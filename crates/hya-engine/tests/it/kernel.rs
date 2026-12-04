@@ -3071,7 +3071,10 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
             round_at(2_000),
             round_at(13_000),
             round_at(17_000),
-            text("## Changes made\n(none)"),
+            vec![
+                FakeStep::Text("## Changes made\n(none)".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
             round_at(14_000),
             round_at(14_500),
             text("done"),
@@ -3109,7 +3112,10 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         FakeProvider::scripted_turns(vec![
             round_at(250_000),
             round_at(330_000),
-            text("## Changes made\nCompacted at 320K"),
+            vec![
+                FakeStep::Text("## Changes made\nCompacted at 320K".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
             text("done"),
             text("checked"),
         ])
@@ -3197,7 +3203,10 @@ async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
         "compact-zero-window",
         FakeProvider::scripted_turns(vec![
             round_at(330_000),
-            text("## Changes made\nRescued zero window"),
+            vec![
+                FakeStep::Text("## Changes made\nRescued zero window".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
             text("done"),
             text("checked"),
         ])
@@ -4942,4 +4951,205 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
             "{label}: expected rewrite={expect_rewrite}, got {rewrote}"
         );
     }
+}
+
+#[tokio::test]
+async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admission() {
+    let dir = super::support::TestDir::new("oversized-tail-admission");
+    let store = SessionStore::connect(":memory:").await.unwrap();
+    let session = SessionId::new();
+    let model = ModelRef::new("fake/model");
+    store
+        .append_events(
+            session,
+            vec![Event::SessionCreated {
+                session,
+                parent: None,
+                agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                model: model.clone(),
+                workdir: dir.path().display().to_string(),
+                project: None,
+                kind: SessionKind::Project,
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Round 0: small bash step so earlier foldable parts exist.
+    // Round 1: bash command emitting ~24,000 chars (~6,000 tokens > raw 4,000 max_context).
+    // Summary call (tools: []): returns a concise handoff.
+    // Round 2: must pass real hard prompt admission (`check_request_context`) and finish!
+    let provider = Arc::new(
+        FakeProvider::scripted_turns(vec![
+            vec![
+                FakeStep::ToolCall {
+                    name: "bash".into(),
+                    input: json!({"command": "echo step0"}),
+                },
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                FakeStep::ToolCall {
+                    name: "bash".into(),
+                    input: json!({
+                        "command": "python3 -c 'print(\"OVERSIZED_PAYLOAD_\" * 1500)'"
+                    }),
+                },
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                FakeStep::Text(
+                    "## Verified findings & evidence\nOversized output observed and folded.".into(),
+                ),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+            text("finished after folding oversized tail"),
+        ])
+        .with_max_context(4_000),
+    );
+    let router = ProviderRouter::new().with(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (perm, _rx) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
+        Action::Bash,
+        "*",
+        Mode::Allow,
+    )]));
+    let engine = super::support::kernel_engine_with_registry(
+        store.clone(),
+        Arc::new(router),
+        perm,
+        hya_core::kernel::tools::standard_registry(),
+    )
+    .with_compact_max_context(4_000);
+    let agent = AgentSpec {
+        name: AgentName::new(hya_engine::BARE_AGENT_ID),
+        model,
+        system_prompt: String::new(),
+        workdir: dir.path().to_path_buf(),
+        reasoning: None,
+    };
+    engine
+        .admit_user_prompt(session, "inspect large output".into())
+        .await
+        .unwrap();
+    let finish = engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        finish,
+        FinishReason::Stop,
+        "oversized final tool result must be folded instead of failing hard prompt admission"
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests[2].tools.is_empty(),
+        "request 2 must be the summarizer call"
+    );
+    let projection = store.read_projection_shared(session).await.unwrap();
+    assert!(
+        projection.session.messages.iter().any(|m| {
+            m.role == Role::System
+                && m.parts.iter().any(|p| match p {
+                    hya_proto::PartProjection::Text { text, .. } => {
+                        text.contains("Oversized output observed and folded.")
+                    }
+                    _ => false,
+                })
+        }),
+        "compaction marker must carry the generated summary"
+    );
+}
+
+#[tokio::test]
+async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
+    let checkpoint_count = |envelopes: &[hya_proto::Envelope]| {
+        envelopes
+            .iter()
+            .filter(|e| match &e.event {
+                Event::TextDelta { delta, .. } => delta.starts_with("[hya] Goal checkpoint:"),
+                _ => false,
+            })
+            .count()
+    };
+
+    // A new turn starting at 65% usage must emit the Goal checkpoint on round 0
+    // when `todo` is in `self.prompt.tools` (even though `self.offered` is still
+    // empty before the first request).
+    let dir = super::support::TestDir::new("ckpt-round-zero");
+    let store = SessionStore::connect(":memory:").await.unwrap();
+    let session = SessionId::new();
+    let model = ModelRef::new("fake/model");
+    store
+        .append_events(
+            session,
+            vec![Event::SessionCreated {
+                session,
+                parent: None,
+                agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                model: model.clone(),
+                workdir: dir.path().display().to_string(),
+                project: None,
+                kind: SessionKind::Project,
+            }],
+        )
+        .await
+        .unwrap();
+    let provider = Arc::new(
+        FakeProvider::scripted_turns(vec![
+            // Turn 1 ends reporting 6,500 input tokens on a 10,000 window (65%).
+            vec![
+                FakeStep::Text("turn 1 done".into()),
+                FakeStep::Usage(TokenUsage {
+                    input: 6_500,
+                    output: 20,
+                    ..TokenUsage::default()
+                }),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+            // Turn 2 round 0: receives the Goal checkpoint on its very first round.
+            text("turn 2 done"),
+        ])
+        .with_max_context(10_000),
+    );
+    let router = ProviderRouter::new().with(provider);
+    let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
+    let engine = super::support::kernel_engine_with_registry(
+        store.clone(),
+        Arc::new(router),
+        perm,
+        hya_core::kernel::tools::standard_registry(),
+    );
+    let agent = AgentSpec {
+        name: AgentName::new(hya_engine::BARE_AGENT_ID),
+        model,
+        system_prompt: String::new(),
+        workdir: dir.path().to_path_buf(),
+        reasoning: None,
+    };
+    engine
+        .admit_user_prompt(session, "first".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(checkpoint_count(&store.replay(session).await.unwrap()), 0);
+
+    engine
+        .admit_user_prompt(session, "second".into())
+        .await
+        .unwrap();
+    let finish = engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(finish, FinishReason::Stop);
+    assert_eq!(
+        checkpoint_count(&store.replay(session).await.unwrap()),
+        1,
+        "turn starting at 65% must emit Goal checkpoint on round 0 when todo is prepared"
+    );
 }

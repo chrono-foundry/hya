@@ -53,6 +53,7 @@ Remaining work, blockers, pending checks, and in-flight or unconfirmed external 
 const MAX_TOOL_INPUT_CHARS: usize = 2_000;
 const MAX_TOOL_OUTPUT_CHARS: usize = 4_000;
 const MAX_HISTORY_CHARS: usize = 160_000;
+const MAX_PRIOR_SUMMARY_CHARS: usize = 40_000;
 const MAX_MODIFIED_FILES: usize = 100;
 const MAX_READ_FILES: usize = 50;
 
@@ -263,6 +264,16 @@ async fn measure(
     }))
 }
 
+/// Summary content placed inside a compaction marker.
+#[derive(Clone, Copy)]
+enum MarkerSummary<'a> {
+    /// Fresh summary generated for this compaction.
+    Fresh(&'a str),
+    /// Previous summary preserved when this compaction's summarizer call failed
+    /// or was skipped, so an earlier handoff is never silently lost.
+    CarriedForward(&'a str),
+}
+
 /// The kernel's own Rewrite of `projection` before the next step: the
 /// marker's estimated tokens, or `None` when nothing was removable.
 async fn commit(
@@ -270,12 +281,41 @@ async fn commit(
     projection: &Projection,
     pressure: Option<Pressure>,
 ) -> Result<Option<usize>, ToolError> {
-    let plan = plan_rewrite(projection, cx.message, Initiator::Harness)
-        .map_err(|error| ToolError::Other(error.to_string()))?;
-    let Some(plan) = plan else {
+    let Some(mut plan) = plan_rewrite_with_mode(projection, cx.message, Initiator::Harness, true)
+        .map_err(|error| ToolError::Other(error.to_string()))?
+    else {
         return Ok(None);
     };
-    let summary = if let Some(models) = cx.models {
+    let prior_summary = plan
+        .earlier_messages
+        .first()
+        .filter(|row| is_marker(row))
+        .and_then(extract_prior_summary);
+    // Keep the current step verbatim only when the post-compaction prompt fits
+    // below the compaction threshold. Otherwise fold the oversized tail step as
+    // well so auto-compaction drops below hard prompt admission and gives the
+    // summarizer a bounded view of that step.
+    if !plan.kept_tail_parts.is_empty()
+        && let Some(window) = cx.window.filter(|window| window.max_context > 0)
+    {
+        let tracked = collect_tracked_files(projection, &plan);
+        let baseline = render_marker_for_plan(
+            projection,
+            Initiator::Harness,
+            &plan,
+            prior_summary.as_deref().map(MarkerSummary::CarriedForward),
+            Some(&tracked),
+        );
+        let projected = estimate_post_compaction_tokens(cx, &plan, baseline, window);
+        if projected >= threshold(window.max_context)
+            && let Some(full) =
+                plan_rewrite_with_mode(projection, cx.message, Initiator::Harness, false)
+                    .map_err(|error| ToolError::Other(error.to_string()))?
+        {
+            plan = full;
+        }
+    }
+    let fresh_summary = if let Some(models) = cx.models {
         let user_prompt = format_summarizer_user_prompt(&plan);
         match models
             .summarize_window(cx.model, SUMMARIZER_SYSTEM_PROMPT, &user_prompt)
@@ -290,14 +330,41 @@ async fn commit(
     } else {
         None
     };
-    let tracked_files = collect_tracked_files(projection, &plan);
+    let marker_summary = match (&fresh_summary, &prior_summary) {
+        (Some(fresh), _) => Some(MarkerSummary::Fresh(fresh.as_str())),
+        (None, Some(prior)) => Some(MarkerSummary::CarriedForward(prior.as_str())),
+        (None, None) => None,
+    };
+    let mut tracked_files = collect_tracked_files(projection, &plan);
+    // If the newly generated summary pushed a kept tail into hard admission
+    // territory, drop the tail so the next round can still be admitted.
+    if !plan.kept_tail_parts.is_empty()
+        && let Some(window) = cx.window.filter(|window| window.max_context > 0)
+    {
+        let candidate = render_marker_for_plan(
+            projection,
+            Initiator::Harness,
+            &plan,
+            marker_summary,
+            Some(&tracked_files),
+        );
+        let projected = estimate_post_compaction_tokens(cx, &plan, candidate, window);
+        if projected >= u64::from(window.max_context)
+            && let Some(full) =
+                plan_rewrite_with_mode(projection, cx.message, Initiator::Harness, false)
+                    .map_err(|error| ToolError::Other(error.to_string()))?
+        {
+            plan = full;
+            tracked_files = collect_tracked_files(projection, &plan);
+        }
+    }
     let (events, _) = build_rewrite_events(
         projection,
         cx.session,
         Initiator::Harness,
         pressure,
         &plan,
-        summary.as_deref(),
+        marker_summary,
         Some(&tracked_files),
     );
     let marker_tokens = events
@@ -387,6 +454,8 @@ pub(super) fn recorded_pressure(
 struct RewritePlan<'a> {
     earlier_messages: &'a [MessageProjection],
     earlier_parts: &'a [PartProjection],
+    kept_messages: &'a [MessageProjection],
+    kept_tail_parts: &'a [PartProjection],
     kept_head: MessageId,
     step_cut: Option<StepCut>,
     from_message: MessageId,
@@ -412,6 +481,15 @@ fn plan_rewrite<'a>(
     message: MessageId,
     initiator: Initiator,
 ) -> Result<Option<RewritePlan<'a>>, CoreError> {
+    plan_rewrite_with_mode(projection, message, initiator, true)
+}
+
+fn plan_rewrite_with_mode<'a>(
+    projection: &'a Projection,
+    message: MessageId,
+    initiator: Initiator,
+    allow_tail: bool,
+) -> Result<Option<RewritePlan<'a>>, CoreError> {
     let visible = compacted_messages(projection);
     let at = visible
         .iter()
@@ -433,11 +511,11 @@ fn plan_rewrite<'a>(
         Initiator::Model => current.last_step_start.unwrap_or(0),
         Initiator::Harness => {
             let tail = current.last_step_start.unwrap_or(0);
-            if earlier_non_marker > 0 || tail > current.folded_parts {
+            if allow_tail && (earlier_non_marker > 0 || tail > current.folded_parts) {
                 tail
             } else {
-                // A single step alone exceeded the threshold; fold it so
-                // auto-compaction always makes forward progress.
+                // Fold the entire current message when a single step alone
+                // exceeded the threshold or the caller rejected an oversized tail.
                 current.parts.len()
             }
         }
@@ -446,6 +524,7 @@ fn plan_rewrite<'a>(
         .parts
         .get(current.folded_parts..step_start)
         .unwrap_or(&[]);
+    let kept_tail_parts = current.parts.get(step_start..).unwrap_or(&[]);
     if earlier_non_marker == 0 && earlier_parts.is_empty() {
         return Ok(None);
     }
@@ -464,12 +543,66 @@ fn plan_rewrite<'a>(
     Ok(Some(RewritePlan {
         earlier_messages: &visible[..head],
         earlier_parts,
+        kept_messages: &visible[head..],
+        kept_tail_parts,
         kept_head,
         step_cut,
         from_message,
         to_message,
         folded_count,
     }))
+}
+
+fn estimate_post_compaction_tokens(
+    cx: &RewriteCtx<'_>,
+    plan: &RewritePlan<'_>,
+    marker_body: String,
+    window: hya_tool::rewrite::ModelWindow,
+) -> u64 {
+    let mut messages = Vec::with_capacity(1 + plan.kept_messages.len());
+    messages.push(hya_proto::Message::System {
+        id: MessageId::new(),
+        content: marker_body,
+    });
+    for row in plan.kept_messages {
+        match row.role {
+            Role::User => messages.push(hya_proto::Message::User {
+                id: row.id,
+                parts: super::request::map_parts(&row.parts),
+            }),
+            Role::Assistant => {
+                let parts = if row.id == cx.message {
+                    super::request::map_parts(plan.kept_tail_parts)
+                } else {
+                    super::request::map_parts(super::request::sent_parts(row))
+                };
+                if !parts.is_empty() {
+                    messages.push(hya_proto::Message::Assistant {
+                        id: row.id,
+                        agent: hya_proto::AgentName::new(super::AGENT),
+                        model: row.served_model().unwrap_or(cx.model).clone(),
+                        parts,
+                        finish: row.finish,
+                        tokens: row.tokens,
+                        last_round: None,
+                        last_step_start: None,
+                    });
+                }
+            }
+            Role::System => {
+                if !is_marker(row) && !is_criteria_checkpoint(row) {
+                    messages.push(hya_proto::Message::System {
+                        id: row.id,
+                        content: collect_text(&row.parts),
+                    });
+                }
+            }
+        }
+    }
+    let accounting = TokenAccounting::new(TokenAccountingMode::Estimate)
+        .with_tool_images(window.sends_tool_images);
+    let tokens = token_cache::uncached_tokens(&accounting, &messages, window, true);
+    tokens.saturating_add(cx.overhead_tokens) as u64
 }
 
 /// Remove everything before the current step of `message`: the visible
@@ -494,15 +627,13 @@ pub(super) fn rewrite_events(
     )))
 }
 
-fn build_rewrite_events(
+fn render_marker_for_plan(
     projection: &Projection,
-    session: SessionId,
     initiator: Initiator,
-    pressure: Option<Pressure>,
     plan: &RewritePlan<'_>,
-    summary: Option<&str>,
+    summary: Option<MarkerSummary<'_>>,
     tracked_files: Option<&TrackedFiles>,
-) -> (Vec<Event>, u32) {
+) -> String {
     let users: Vec<String> = projection
         .session
         .messages
@@ -511,14 +642,26 @@ fn build_rewrite_events(
         .filter(|row| row.role == Role::User)
         .map(|row| collect_text(&row.parts))
         .collect();
+    let todos = projection.session.todos.as_deref().unwrap_or_default();
+    marker_text(initiator, summary, tracked_files, &users, todos)
+}
+
+fn build_rewrite_events(
+    projection: &Projection,
+    session: SessionId,
+    initiator: Initiator,
+    pressure: Option<Pressure>,
+    plan: &RewritePlan<'_>,
+    summary: Option<MarkerSummary<'_>>,
+    tracked_files: Option<&TrackedFiles>,
+) -> (Vec<Event>, u32) {
     let (input_tokens_est, threshold) =
         pressure.map_or((0, 0), |pressure| (pressure.used, pressure.threshold));
     let marker = MessageId::new();
-    let todos = projection.session.todos.as_deref().unwrap_or_default();
     let mut events = system_message_events(
         session,
         marker,
-        marker_text(initiator, summary, tracked_files, &users, todos),
+        render_marker_for_plan(projection, initiator, plan, summary, tracked_files),
     );
     events.push(Event::ContextCompacted {
         session,
@@ -536,7 +679,7 @@ fn build_rewrite_events(
 
 fn marker_text(
     initiator: Initiator,
-    summary: Option<&str>,
+    summary: Option<MarkerSummary<'_>>,
     tracked_files: Option<&TrackedFiles>,
     users: &[String],
     todos: &[TodoItem],
@@ -550,11 +693,22 @@ fn marker_text(
         }
     };
     if let Some(summary) = summary {
-        marker.push_str(
-            "\n\nAssistant summary of earlier work (not a raw tool observation; verify against the workspace if uncertain or contradicted):\n<summary>\n",
-        );
-        marker.push_str(summary);
-        marker.push_str("\n</summary>");
+        match summary {
+            MarkerSummary::Fresh(text) => {
+                marker.push_str(
+                    "\n\nAssistant summary of earlier work (not a raw tool observation; verify against the workspace if uncertain or contradicted):\n<summary>\n",
+                );
+                marker.push_str(text);
+                marker.push_str("\n</summary>");
+            }
+            MarkerSummary::CarriedForward(text) => {
+                marker.push_str(
+                    "\n\nPrevious assistant summary carried forward (latest compacted steps could not be summarized; not a raw tool observation; verify against the workspace if uncertain or contradicted):\n<summary>\n",
+                );
+                marker.push_str(text);
+                marker.push_str("\n</summary>");
+            }
+        }
     }
     if let Some(files) = tracked_files
         && !files.is_empty()
@@ -593,9 +747,19 @@ fn marker_text(
 fn extract_prior_summary(marker: &MessageProjection) -> Option<String> {
     let raw = collect_text(&marker.parts);
     let body = without_marker_criteria(&raw);
-    if let Some(start) = body.find("<summary>\n") {
-        let after = &body[start + "<summary>\n".len()..];
-        if let Some(end) = after.find("\n</summary>") {
+    let section_end = [
+        "\n\n<modified-files>\n",
+        "\n\n<read-files>\n",
+        "\n\nUser messages from the compacted part, verbatim:",
+    ]
+    .iter()
+    .filter_map(|boundary| body.find(boundary))
+    .min()
+    .unwrap_or(body.len());
+    let summary_section = &body[..section_end];
+    if let Some(start) = summary_section.find("<summary>\n") {
+        let after = &summary_section[start + "<summary>\n".len()..];
+        if let Some(end) = after.rfind("\n</summary>") {
             let trimmed = after[..end].trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
@@ -708,9 +872,10 @@ fn format_summarizer_user_prompt(plan: &RewritePlan<'_>) -> String {
     if let Some(marker) = plan.earlier_messages.first().filter(|row| is_marker(row))
         && let Some(prev) = extract_prior_summary(marker)
     {
+        let bounded_prev = truncate_middle(&prev, MAX_PRIOR_SUMMARY_CHARS);
         let _ = write!(
             prefix,
-            "<previous-summary>\n{prev}\n</previous-summary>\n\n"
+            "<previous-summary>\n{bounded_prev}\n</previous-summary>\n\n"
         );
     }
     let mut body = String::new();
@@ -1742,6 +1907,9 @@ mod tests {
             Err(hya_tool::rewrite::ToolError::Other(
                 "transient failure".into(),
             )),
+            Ok(Some(
+                "## Changes made\nEdited src/edited.rs and ran step 2".into(),
+            )),
         ]);
         let proj = log.snapshot();
         let changed = before_round(
@@ -1790,7 +1958,8 @@ mod tests {
         assert_eq!(a1_after1.parts.len() - a1_after1.folded_parts, 1);
 
         // 2nd auto-rewrite: add step 2, trigger rewrite with failing summarizer ->
-        // chains `<previous-summary>` into prompt and fails open cleanly!
+        // chains `<previous-summary>` into prompt, fails open, and preserves
+        // the prior successful handoff instead of dropping it.
         let t2 = PartId::new();
         let c2 = hya_proto::ToolCallId::new();
         log.append(
@@ -1870,7 +2039,298 @@ mod tests {
         let after2 = log.snapshot();
         let visible2 = super::compacted_messages(&after2);
         let marker2_text = super::collect_text(&visible2[0].parts);
-        assert!(!marker2_text.contains("<summary>"));
+        assert!(marker2_text.contains("Previous assistant summary carried forward"));
+        assert!(marker2_text.contains("## Changes made\nEdited src/edited.rs"));
         assert!(marker2_text.contains("<modified-files>\nsrc/edited.rs\n</modified-files>"));
+
+        // 3rd auto-rewrite (success after failure): carries forward the saved
+        // handoff from marker 2 into `<previous-summary>` and writes the fresh
+        // summary into marker 3.
+        let t3 = PartId::new();
+        let c3 = hya_proto::ToolCallId::new();
+        log.append(
+            session,
+            vec![
+                Event::StepStarted {
+                    session,
+                    message: a1,
+                    step: 3,
+                    view: None,
+                },
+                Event::ToolCallRequested {
+                    session,
+                    message: a1,
+                    part: t3,
+                    call: c3,
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "echo step3"}),
+                    provider_data: None,
+                },
+                Event::ToolResult {
+                    session,
+                    message: a1,
+                    part: t3,
+                    call: c3,
+                    output: serde_json::json!("step3_out"),
+                    time_ms: 1,
+                    authorization: None,
+                },
+                Event::UsageRecorded {
+                    session,
+                    message: Some(a1),
+                    step: Some(3),
+                    model: model.clone(),
+                    purpose: UsagePurpose::Turn,
+                    tokens: TokenUsage {
+                        input: 910,
+                        output: 20,
+                        ..TokenUsage::default()
+                    },
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let proj3 = log.snapshot();
+        let changed3 = before_round(
+            RewriteCtx {
+                session,
+                message: a1,
+                model: &model,
+                projection: &proj3,
+                window,
+                overhead_tokens: 0,
+                pressure: None,
+                workdir: Path::new("."),
+                token_accounting: TokenAccountingMode::Auto,
+                log: &log,
+                transcript: &transcript,
+                models: Some(&models),
+                hooks: None,
+                todo_offered: true,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(changed3);
+        {
+            let seen = models.seen.lock().unwrap();
+            assert_eq!(seen.len(), 3);
+            assert!(
+                seen[2].1.contains(
+                    "<previous-summary>\n## Changes made\nEdited src/edited.rs\n</previous-summary>"
+                ),
+                "3rd rewrite must still receive the carried-forward summary"
+            );
+            assert!(seen[2].1.contains("step2_out"));
+        }
+        let after3 = log.snapshot();
+        let visible3 = super::compacted_messages(&after3);
+        let marker3_text = super::collect_text(&visible3[0].parts);
+        assert!(marker3_text.contains("Assistant summary of earlier work"));
+        assert!(marker3_text.contains("Edited src/edited.rs and ran step 2"));
+    }
+
+    #[tokio::test]
+    async fn harness_rewrite_folds_oversized_tail_step_and_bounds_long_previous_summary() {
+        let session = SessionId::new();
+        let model = ModelRef::new("fake/model");
+        let transcript = SimpleTranscript(model.clone());
+        let window = Some(ModelWindow {
+            max_context: 1_000,
+            usage_reporting: true,
+            reasoning_replay: ReasoningReplayPolicy::None,
+            sends_tool_images: false,
+        });
+
+        let u1 = MessageId::new();
+        let a1 = MessageId::new();
+        let t0 = PartId::new();
+        let c0 = hya_proto::ToolCallId::new();
+        let t1 = PartId::new();
+        let c1 = hya_proto::ToolCallId::new();
+        let huge_tail = "OVERSIZED_TAIL_LINE ".repeat(600);
+        let u1p = PartId::new();
+        let log = MemLog::from_events(vec![
+            Event::MessageStarted {
+                session,
+                message: u1,
+                role: Role::User,
+                agent: None,
+                model: None,
+            },
+            Event::TextStart {
+                session,
+                message: u1,
+                part: u1p,
+            },
+            Event::TextDelta {
+                session,
+                message: u1,
+                part: u1p,
+                delta: "investigate".into(),
+            },
+            Event::MessageFinished {
+                session,
+                message: u1,
+                role: Role::User,
+                finish: FinishReason::Stop,
+                tokens: None,
+                cause: None,
+            },
+            Event::MessageStarted {
+                session,
+                message: a1,
+                role: Role::Assistant,
+                agent: None,
+                model: Some(model.clone()),
+            },
+            Event::StepStarted {
+                session,
+                message: a1,
+                step: 0,
+                view: None,
+            },
+            Event::ToolCallRequested {
+                session,
+                message: a1,
+                part: t0,
+                call: c0,
+                name: "bash".into(),
+                input: serde_json::json!({"command": "echo step0"}),
+                provider_data: None,
+            },
+            Event::ToolResult {
+                session,
+                message: a1,
+                part: t0,
+                call: c0,
+                output: serde_json::json!("step0_out"),
+                time_ms: 1,
+                authorization: None,
+            },
+            Event::StepStarted {
+                session,
+                message: a1,
+                step: 1,
+                view: None,
+            },
+            Event::ToolCallRequested {
+                session,
+                message: a1,
+                part: t1,
+                call: c1,
+                name: "bash".into(),
+                input: serde_json::json!({"command": "cat huge.log"}),
+                provider_data: None,
+            },
+            Event::ToolResult {
+                session,
+                message: a1,
+                part: t1,
+                call: c1,
+                output: serde_json::json!(huge_tail),
+                time_ms: 1,
+                authorization: None,
+            },
+        ]);
+
+        // 1. Oversized tail step must be folded instead of kept verbatim.
+        let huge_summary = "PRIOR_SUMMARY_FILLER ".repeat(10_000); // > 200K chars
+        let models = MockModelHost::with_replies(vec![
+            Ok(Some(huge_summary)),
+            Ok(Some("compact handoff".into())),
+        ]);
+        let proj = log.snapshot();
+        let changed = before_round(
+            RewriteCtx {
+                session,
+                message: a1,
+                model: &model,
+                projection: &proj,
+                window,
+                overhead_tokens: 0,
+                pressure: None,
+                workdir: Path::new("."),
+                token_accounting: TokenAccountingMode::Estimate,
+                log: &log,
+                transcript: &transcript,
+                models: Some(&models),
+                hooks: None,
+                todo_offered: false,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(changed);
+        let after = log.snapshot();
+        let visible = super::compacted_messages(&after);
+        let a1_after = visible.iter().find(|m| m.id == a1).unwrap();
+        assert_eq!(
+            a1_after.folded_parts,
+            a1_after.parts.len(),
+            "oversized tail step must be folded completely"
+        );
+        {
+            let seen = models.seen.lock().unwrap();
+            assert!(
+                seen[0].1.contains("OVERSIZED_TAIL_LINE"),
+                "folded oversized tail should still be summarized in bounded form"
+            );
+        }
+
+        // 2. A huge previous summary (> MAX_HISTORY_CHARS) must be bounded so
+        //    newly folded evidence is never starved out of `<history>`.
+        let t2 = PartId::new();
+        let c2 = hya_proto::ToolCallId::new();
+        log.append(
+            session,
+            vec![
+                Event::StepStarted {
+                    session,
+                    message: a1,
+                    step: 2,
+                    view: None,
+                },
+                Event::ToolCallRequested {
+                    session,
+                    message: a1,
+                    part: t2,
+                    call: c2,
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "echo fresh_evidence"}),
+                    provider_data: None,
+                },
+                Event::ToolResult {
+                    session,
+                    message: a1,
+                    part: t2,
+                    call: c2,
+                    output: serde_json::json!("NEW_EVIDENCE_MUST_SURVIVE"),
+                    time_ms: 1,
+                    authorization: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let proj2 = log.snapshot();
+        let plan2 = super::plan_rewrite_with_mode(&proj2, a1, super::Initiator::Harness, false)
+            .unwrap()
+            .unwrap();
+        let prompt2 = super::format_summarizer_user_prompt(&plan2);
+        assert!(
+            prompt2.contains("NEW_EVIDENCE_MUST_SURVIVE"),
+            "new history evidence must not be starved by a huge prior summary"
+        );
+        let prev_start = prompt2.find("<previous-summary>\n").unwrap();
+        let prev_end = prompt2.find("\n</previous-summary>").unwrap();
+        let prev_len = prompt2[prev_start..prev_end].chars().count();
+        assert!(
+            prev_len < super::MAX_PRIOR_SUMMARY_CHARS + 200,
+            "previous summary must be bounded (got {prev_len} chars)"
+        );
     }
 }

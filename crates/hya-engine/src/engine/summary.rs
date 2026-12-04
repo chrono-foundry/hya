@@ -38,8 +38,12 @@ impl SessionEngine {
             actor_claim: None,
             errors: &errors,
         };
+        let (_, depth) = self.session_lineage(session).await?;
         let router = self.provider_router();
         let models = TurnModels {
+            engine: self,
+            session,
+            depth,
             router: &router,
             resolved: None,
             cancel: None,

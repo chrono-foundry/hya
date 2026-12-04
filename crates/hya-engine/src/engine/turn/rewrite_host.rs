@@ -137,6 +137,9 @@ const SUMMARIZE_TIMEOUT: Duration = Duration::from_secs(120);
 /// A rewrite's side model calls: route-native compaction and fail-open
 /// structured summarization.
 pub(in crate::engine) struct TurnModels<'a> {
+    pub(in crate::engine) engine: &'a SessionEngine,
+    pub(in crate::engine) session: SessionId,
+    pub(in crate::engine) depth: u32,
     pub(in crate::engine) router: &'a ProviderRouter,
     pub(in crate::engine) resolved: Option<(&'a ModelRef, Option<&'a ResolvedRoute>)>,
     pub(in crate::engine) cancel: Option<&'a CancellationToken>,
@@ -202,7 +205,14 @@ impl ModelHost for TurnModels<'_> {
             reasoning: None,
             headers: Default::default(),
         };
+        let fallback_cancel = CancellationToken::new();
+        let cancel = self.cancel.unwrap_or(&fallback_cancel);
         let run = async {
+            let (_stream_permit, _legacy_permits) = self
+                .engine
+                .admit_model_stream(self.session, self.depth, cancel)
+                .await
+                .ok()?;
             let sid = SessionId::new();
             let mid = MessageId::new();
             let mut stream = match self.resolved {
@@ -212,17 +222,36 @@ impl ModelHost for TurnModels<'_> {
                 Some((current, None)) if current == model => return None,
                 _ => self.router.stream(request, sid, mid).await.ok()?,
             };
-            let mut text = String::new();
+            let mut parts: Vec<(PartId, String)> = Vec::new();
             let mut finish: Option<FinishReason> = None;
             while let Some(item) = stream.next().await {
                 let Ok(event) = item else {
                     return None;
                 };
                 match event {
-                    Event::TextDelta { delta, .. } => text.push_str(&delta),
+                    Event::TextStart { part, .. } => {
+                        if !parts.iter().any(|(id, _)| *id == part) {
+                            parts.push((part, String::new()));
+                        }
+                    }
+                    Event::TextDelta { part, delta, .. } => {
+                        if let Some((_, buf)) = parts.iter_mut().find(|(id, _)| *id == part) {
+                            buf.push_str(&delta);
+                        } else {
+                            parts.push((part, delta));
+                        }
+                    }
                     Event::TextReplace {
-                        text: replacement, ..
-                    } => text = replacement,
+                        part,
+                        text: replacement,
+                        ..
+                    } => {
+                        if let Some((_, buf)) = parts.iter_mut().find(|(id, _)| *id == part) {
+                            *buf = replacement;
+                        } else {
+                            parts.push((part, replacement));
+                        }
+                    }
                     Event::ToolInputStart { .. } | Event::ToolCallRequested { .. } => {
                         // Reject summaries that try to invoke tools.
                         return None;
@@ -231,9 +260,10 @@ impl ModelHost for TurnModels<'_> {
                     _ => {}
                 }
             }
-            if !matches!(finish, None | Some(FinishReason::Stop)) {
+            if !matches!(finish, Some(FinishReason::Stop)) {
                 return None;
             }
+            let text: String = parts.into_iter().map(|(_, buf)| buf).collect();
             let trimmed = text.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         };
@@ -277,5 +307,230 @@ pub(in crate::engine) struct WindowTranscript;
 impl Transcript for WindowTranscript {
     async fn messages(&self, projection: &Projection) -> Result<Vec<Message>, ToolError> {
         summary_messages(projection).map_err(|error| ToolError::Other(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use futures::stream;
+    use hya_proto::{Event, FinishReason, MessageId, ModelRef, PartId, SessionId};
+    use hya_provider::{
+        Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+    };
+    use hya_store::SessionStore;
+    use hya_tool::permission::{PermissionPlane, PermissionRules};
+    use hya_tool::rewrite::ModelHost as _;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{HostErrors, TurnModels};
+    use crate::EventBus;
+    use crate::engine::{SessionEngine, StreamGovernorPolicy};
+
+    struct ScriptedEventsProvider {
+        batches: Mutex<Vec<Vec<Event>>>,
+        opens: AtomicUsize,
+    }
+
+    impl ScriptedEventsProvider {
+        fn new(batches: Vec<Vec<Event>>) -> Self {
+            Self {
+                batches: Mutex::new(batches),
+                opens: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for ScriptedEventsProvider {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        fn capabilities(&self, _model: &ModelRef) -> Option<Capabilities> {
+            Some(Capabilities {
+                max_context: 100_000,
+                ..Capabilities::default()
+            })
+        }
+
+        async fn stream(
+            &self,
+            _req: CompletionRequest,
+            _session: SessionId,
+            _message: MessageId,
+        ) -> Result<EventStream, ProviderError> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            let events = self.batches.lock().unwrap().remove(0);
+            let mapped = events.into_iter().map(Ok).collect::<Vec<_>>();
+            Ok(Box::pin(stream::iter(mapped)))
+        }
+    }
+
+    async fn test_engine(provider: Arc<dyn Provider>) -> (SessionEngine, Arc<ProviderRouter>) {
+        let store = SessionStore::connect_memory().await.unwrap();
+        let router = Arc::new(ProviderRouter::new().with(provider));
+        let runtime = crate::test_support::runtime(hya_tool::ToolRegistry::default());
+        let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
+        let engine = SessionEngine::new(
+            store,
+            Arc::clone(&router),
+            runtime,
+            perm,
+            EventBus::default(),
+        );
+        (engine, router)
+    }
+
+    #[tokio::test]
+    async fn summarize_window_rejects_eof_without_message_finished_and_preserves_parts_on_text_replace()
+     {
+        let session = SessionId::new();
+        let msg = MessageId::new();
+        let p1 = PartId::new();
+        let p2 = PartId::new();
+        let model = ModelRef::new("fake/model");
+
+        let provider = Arc::new(ScriptedEventsProvider::new(vec![
+            // 1. Truncated stream: TextDelta then EOF without MessageFinished.
+            vec![Event::TextDelta {
+                session,
+                message: msg,
+                part: p1,
+                delta: "truncated summary".into(),
+            }],
+            // 2. Multi-part stream: TextReplace targets only p2, leaving p1 intact.
+            vec![
+                Event::TextDelta {
+                    session,
+                    message: msg,
+                    part: p1,
+                    delta: "Part 1 intact.\n".into(),
+                },
+                Event::TextDelta {
+                    session,
+                    message: msg,
+                    part: p2,
+                    delta: "draft part 2".into(),
+                },
+                Event::TextReplace {
+                    session,
+                    message: msg,
+                    part: p2,
+                    text: "Part 2 finalized.".into(),
+                },
+                Event::MessageFinished {
+                    session,
+                    message: msg,
+                    role: hya_proto::Role::Assistant,
+                    finish: FinishReason::Stop,
+                    tokens: None,
+                    cause: None,
+                },
+            ],
+        ]));
+        let (engine, router) = test_engine(provider).await;
+        let errors = HostErrors::default();
+        let models = TurnModels {
+            engine: &engine,
+            session,
+            depth: 0,
+            router: &router,
+            resolved: None,
+            cancel: None,
+            errors: &errors,
+        };
+
+        let eof_result = models.summarize_window(&model, "sys", "usr").await.unwrap();
+        assert_eq!(
+            eof_result, None,
+            "EOF without MessageFinished must not persist truncated text"
+        );
+
+        let replaced = models.summarize_window(&model, "sys", "usr").await.unwrap();
+        assert_eq!(
+            replaced.as_deref(),
+            Some("Part 1 intact.\nPart 2 finalized."),
+            "TextReplace must replace only its target part"
+        );
+    }
+
+    #[tokio::test]
+    async fn summarize_window_obeys_stream_governor_admission_limit() {
+        let session = SessionId::new();
+        let msg = MessageId::new();
+        let p1 = PartId::new();
+        let model = ModelRef::new("fake/model");
+
+        let provider = Arc::new(ScriptedEventsProvider::new(vec![vec![
+            Event::TextDelta {
+                session,
+                message: msg,
+                part: p1,
+                delta: "admitted summary".into(),
+            },
+            Event::MessageFinished {
+                session,
+                message: msg,
+                role: hya_proto::Role::Assistant,
+                finish: FinishReason::Stop,
+                tokens: None,
+                cause: None,
+            },
+        ]]));
+        let (engine, router) = test_engine(Arc::clone(&provider) as Arc<dyn Provider>).await;
+        let mut policy = StreamGovernorPolicy::default();
+        policy.depths[0].streams = 1;
+        policy.wait_timeout = Duration::from_secs(5);
+        engine.configure_stream_governor(policy).unwrap();
+
+        let cancel = CancellationToken::new();
+        let held = engine
+            .admit_model_stream(session, 0, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(engine.stream_governor_metrics()[0].streams.active, 1);
+
+        let engine_arc = Arc::new(engine);
+        let engine_task = Arc::clone(&engine_arc);
+        let router_task = Arc::clone(&router);
+        let model_task = model.clone();
+        let handle = tokio::spawn(async move {
+            let errors = HostErrors::default();
+            let models = TurnModels {
+                engine: &engine_task,
+                session,
+                depth: 0,
+                router: &router_task,
+                resolved: None,
+                cancel: None,
+                errors: &errors,
+            };
+            models
+                .summarize_window(&model_task, "sys", "usr")
+                .await
+                .unwrap()
+        });
+
+        // While the sole stream permit is held, summarize_window must wait and
+        // not open the provider stream.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            provider.opens.load(Ordering::SeqCst),
+            0,
+            "summarize_window must wait for stream governor admission"
+        );
+
+        drop(held);
+        let summary = handle.await.unwrap();
+        assert_eq!(summary.as_deref(), Some("admitted summary"));
+        assert_eq!(provider.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(engine_arc.stream_governor_metrics()[0].streams.admitted, 2);
+        assert_eq!(engine_arc.stream_governor_metrics()[0].streams.active, 0);
     }
 }
