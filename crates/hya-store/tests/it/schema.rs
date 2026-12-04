@@ -514,3 +514,66 @@ async fn bundle_state_enforces_injective_scope_key_and_concurrent_version_cas() 
     assert_eq!(stored.version, 2);
     assert_eq!(Some(stored.value), winning_value);
 }
+
+/// Existing databases keep validating: the embedded migrator records exactly
+/// the `_sqlx_migrations` rows the former `sqlx::migrate!("./migrations")` wrote.
+#[tokio::test]
+async fn migration_rows_match_the_sqlx_macro_checksums() {
+    const MACRO_ROWS: [(i64, &str, &str); 7] = [
+        (
+            1,
+            "init",
+            "b10483deee3845e071887b84dc8ee11e50c466e69d35537db550b79111f2e66defd744dfa95bbbbb9b595ea2ba5b9b21",
+        ),
+        (
+            2,
+            "session fence claims",
+            "3658c32d9157c6855d73d99fd23e21ea0a129f3f71c4b40e841c874348e655f46f15a0f565207853b78d8e4df0b5c9c3",
+        ),
+        (
+            3,
+            "session fence holder",
+            "28f7e331dc4d279c7a266bfcb6eecfb7ae70dc57d6a08bda0e056e894cedd24baaa8535f71996b2b57bbb60c69e0739e",
+        ),
+        (
+            4,
+            "bundle state scope version",
+            "403477234e84c21a90b65a302d4076f74daaea80efa37a47c8550878e6c686428437491dc7304fcf7d6c792f2d73d633",
+        ),
+        (
+            5,
+            "project changes indexes",
+            "37041dbc315a0a0db0ccf25f62e019175086553eb8a87c3d2bf40ff34ba7f764bbbbe48d2c441a37c7eee9ba5666dee7",
+        ),
+        (
+            6,
+            "permission grant index",
+            "38c31602d8fb741f3421e57681bd601457a48517eaf7e13d0b32fc985799e4a7693e616d17dfc33416eaae13cf4f520a",
+        ),
+        (
+            7,
+            "session archive lookup",
+            "4ce5bcef088f23a607a0cdc0ffddb242b25920b7fed62cab24bf955e015774a26c8c5c2af0addca930e08f6e48a83e98",
+        ),
+    ];
+    let db = TempDb::new();
+    drop(SessionStore::connect(&db.0).await.unwrap());
+    let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, description, checksum FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(&db.pool().await)
+    .await
+    .unwrap();
+    let rows: Vec<(i64, &str, String)> = rows
+        .iter()
+        .map(|(version, description, checksum)| {
+            let hex = checksum.iter().map(|b| format!("{b:02x}")).collect();
+            (*version, description.as_str(), hex)
+        })
+        .collect();
+    let expected: Vec<(i64, &str, String)> = MACRO_ROWS
+        .iter()
+        .map(|&(version, description, hex)| (version, description, hex.to_owned()))
+        .collect();
+    assert_eq!(rows, expected);
+}

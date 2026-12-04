@@ -409,3 +409,52 @@ async fn writer_busy_and_concurrent_registry_opens() {
         }
     }
 }
+
+/// Existing registries keep validating: the embedded migrator records exactly
+/// the `_sqlx_migrations` rows the former `sqlx::migrate!("./bundle_migrations")` wrote.
+#[tokio::test]
+async fn migration_rows_match_the_sqlx_macro_checksums() {
+    const MACRO_ROWS: [(i64, &str, &str); 3] = [
+        (
+            1,
+            "init",
+            "47124d51367fbbf7dfdf7e553c4f6463bd905397739773a0d3d45378ec0ccbbb1dd0b20190a73edec41335db88d9b824",
+        ),
+        (
+            2,
+            "disabled",
+            "ab4d92bf015e194200a4ade84438dee34ec53fd3d14e34f7644d3ec56c1f7018182f472a8f679cec0d31f670f66e6091",
+        ),
+        (
+            3,
+            "trust",
+            "ac8203e9a11925e190c40a0930d8748db901eebb6145ef03ad2aaa28aa964a36e2cf94dcd0b1a7610b0a04b379d73666",
+        ),
+    ];
+    let path = temp_db();
+    drop(BundleRegistry::connect(&path).await.unwrap());
+    let mut conn = SqliteConnection::connect(&format!("sqlite://{path}"))
+        .await
+        .unwrap();
+    let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, description, checksum FROM _sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let rows: Vec<(i64, &str, String)> = rows
+        .iter()
+        .map(|(version, description, checksum)| {
+            let hex = checksum.iter().map(|b| format!("{b:02x}")).collect();
+            (*version, description.as_str(), hex)
+        })
+        .collect();
+    let expected: Vec<(i64, &str, String)> = MACRO_ROWS
+        .iter()
+        .map(|&(version, description, hex)| (version, description, hex.to_owned()))
+        .collect();
+    assert_eq!(rows, expected);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{path}{suffix}"));
+    }
+}

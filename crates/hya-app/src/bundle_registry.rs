@@ -18,6 +18,24 @@ use sqlx::{Row, Sqlite, Transaction};
 
 const FILE_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
+const BUNDLE_MIGRATIONS: hya_store::EmbeddedMigrations = &[
+    (
+        1,
+        "init",
+        include_str!("../bundle_migrations/0001_init.sql"),
+    ),
+    (
+        2,
+        "disabled",
+        include_str!("../bundle_migrations/0002_disabled.sql"),
+    ),
+    (
+        3,
+        "trust",
+        include_str!("../bundle_migrations/0003_trust.sql"),
+    ),
+];
+
 /// Failures from the installed-bundle registry and shared bundle install policy.
 #[derive(Clone, thiserror::Error, Debug)]
 pub enum BundleRegistryError {
@@ -905,7 +923,8 @@ impl BundleRegistry {
         // reading migration history so concurrent openers cannot apply the
         // same version from stale history. Individual migrations use savepoints.
         let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::migrate!("./bundle_migrations")
+        hya_store::embedded_migrator(BUNDLE_MIGRATIONS)
+            .await?
             .run_direct(&mut *transaction)
             .await?;
         transaction.commit().await?;

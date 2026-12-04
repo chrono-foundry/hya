@@ -460,7 +460,6 @@ unsafe extern "C" fn capture_query_work(
 
 async fn pre_index_db() -> (Db, sqlx::SqliteConnection) {
     use sqlx::Connection as _;
-    use sqlx::migrate::Migrator;
 
     let db = Db::new();
     let mut conn = sqlx::SqliteConnection::connect_with(
@@ -470,18 +469,13 @@ async fn pre_index_db() -> (Db, sqlx::SqliteConnection) {
     )
     .await
     .unwrap();
-    let migrations = sqlx::migrate!("./migrations");
-    Migrator {
-        migrations: migrations
-            .iter()
-            .filter(|m| m.version < 5)
-            .cloned()
-            .collect(),
-        ..Migrator::DEFAULT
-    }
-    .run(&mut conn)
-    .await
-    .unwrap();
+    // Migrations 1-4 only: the schema before the project-change indexes.
+    crate::embedded_migrator(&crate::connect::STORE_MIGRATIONS[..4])
+        .await
+        .unwrap()
+        .run(&mut conn)
+        .await
+        .unwrap();
     (db, conn)
 }
 

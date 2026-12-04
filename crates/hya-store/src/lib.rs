@@ -48,6 +48,7 @@ pub use stateful_reducer::{
 
 use connect::MemoryFallbackInfo;
 pub(crate) use connect::run_on_detached_thread;
+pub use connect::{EmbeddedMigrations, embedded_migrator};
 use runtime_owner::RuntimeOwnerState;
 
 pub use bundle_claim::BundleClaim;
