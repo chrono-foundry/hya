@@ -35,7 +35,7 @@ pub struct InterruptedTurnRecovery {
 /// Terminal events that close every open assistant message of `session`:
 /// `ToolError` for each pending/running tool part, then one
 /// `MessageFinished { Cancelled }` per open assistant message carrying `cause`.
-pub fn open_turn_terminal_events(
+pub(crate) fn open_turn_terminal_events(
     session: SessionId,
     projection: &Projection,
     reason: &str,

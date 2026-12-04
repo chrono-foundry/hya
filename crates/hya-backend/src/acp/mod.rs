@@ -164,20 +164,15 @@ fn api(error: hya_sdk::SdkError) -> Error {
 
 pub(super) async fn run(
     db: String,
-    model: Option<String>,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: crate::startup::RunFlags,
     temp: bool,
 ) -> anyhow::Result<()> {
-    let _ = crate::app::builtin_selection_for(bare, bundles.as_deref())?;
+    let _ =
+        crate::app::builtin_selection_for(flags.runtime.bare, flags.runtime.bundles.as_deref())?;
+    let model = flags.model.clone();
     let spec = daemon::DaemonSpec {
         db,
-        model: model.clone(),
-        bare,
-        bundles,
-        pure,
-        yolo: false,
+        flags,
         allow_hosts: Vec::new(),
         exe: std::env::current_exe()?,
     };

@@ -3,36 +3,21 @@ use std::sync::Arc;
 use anyhow::Context as _;
 
 use crate::cli_args::RelayFlags;
+use crate::stop_signals::HangupSignals;
 use crate::{db_lock, serve_relay};
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_serve(
     bind: String,
     db: String,
-    model_override: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: crate::startup::RunFlags,
     relay: RelayFlags,
     allow_hosts: Vec<String>,
 ) -> anyhow::Result<()> {
     let relay_settings = serve_relay::settings(&relay)?;
     let hosts = crate::cli_args::serve_host_policy(&bind, &allow_hosts)?;
     // Restored turns can run tools during bootstrap, so catch stop signals already.
-    let terminate = install_termination_signals().context("install termination handlers")?;
-    let prepared = prepare_server(
-        &bind,
-        db,
-        model_override,
-        yolo,
-        bare,
-        bundles,
-        pure,
-        &relay,
-        &hosts,
-    )
-    .await?;
+    let terminate = HangupSignals::install().context("install termination handlers")?;
+    let prepared = prepare_server(&bind, db, flags, &relay, &hosts).await?;
     let link = match relay_settings {
         Some(settings) => match prepared.relay.connect(settings).await {
             Ok(link) => Some(link),
@@ -47,7 +32,7 @@ pub(crate) async fn cmd_serve(
     if let Some(url) = &prepared.extra_url {
         println!("hya grpc listening on {url}");
     }
-    emit_startup_mark("backend_listen", Some(&prepared.url));
+    crate::app::startup_trace::mark("backend_listen", Some(&prepared.url));
     if let Some(link) = link
         && !relay.relay_quiet_link
     {
@@ -58,15 +43,10 @@ pub(crate) async fn cmd_serve(
 
 /// `hya server start|stop|restart|status|logs` (ADR-0023): control the backend
 /// daemon of `db` (already resolved to the durable default when unset).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_server_action(
     action: crate::cli_args::ServerCommand,
     db: String,
-    model: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: crate::startup::RunFlags,
 ) -> anyhow::Result<()> {
     use crate::cli_args::ServerCommand;
     let validate_relay = |flags: RelayFlags| -> anyhow::Result<RelayFlags> {
@@ -96,14 +76,11 @@ pub(crate) async fn cmd_server_action(
     };
     use crate::daemon;
     let spec = |allow_hosts: Vec<String>| -> anyhow::Result<daemon::DaemonSpec> {
-        let _ = crate::app::builtin_selection_for(bare, bundles.as_deref())?;
+        let runtime = &flags.runtime;
+        let _ = crate::app::builtin_selection_for(runtime.bare, runtime.bundles.as_deref())?;
         Ok(daemon::DaemonSpec {
             db: db.clone(),
-            model: model.clone(),
-            yolo,
-            bare,
-            bundles: bundles.clone(),
-            pure,
+            flags: flags.clone(),
             allow_hosts,
             exe: std::env::current_exe().context("find the hya binary")?,
         })
@@ -287,14 +264,11 @@ async fn cmd_server_logs(db: &str, lines: usize, follow: bool) -> anyhow::Result
         return Ok(());
     }
     let mut pos = file.metadata().map_or(contents.len() as u64, |m| m.len());
-    let (mut sigint, mut sigterm, mut sighup) =
-        install_termination_signals().context("install signal handlers")?;
+    let mut signals = HangupSignals::install().context("install signal handlers")?;
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
     loop {
         tokio::select! {
-            _ = sigint.recv() => break,
-            _ = sigterm.recv() => break,
-            _ = sighup.recv() => break,
+            _ = signals.recv() => break,
             _ = tick.tick() => {
                 let Ok(mut f) = std::fs::File::open(&path) else { continue };
                 let len = f.metadata().map_or(0, |m| m.len());
@@ -354,7 +328,7 @@ pub(crate) struct PreparedServer {
 /// Drain interrupted sessions before releasing the listeners and database locks.
 pub(crate) async fn serve_until(
     prepared: PreparedServer,
-    mut signals: TerminationSignals,
+    mut signals: HangupSignals,
 ) -> anyhow::Result<()> {
     let PreparedServer {
         listener,
@@ -379,7 +353,7 @@ pub(crate) async fn serve_until(
     let (drained, drain_result) = tokio::sync::oneshot::channel();
     server
         .serve(listener, async move {
-            next_signal(&mut signals).await;
+            signals.recv().await;
             let reason = stop_request
                 .as_ref()
                 .and_then(|path| db_lock::take_stop_request(path, std::process::id()))
@@ -422,20 +396,14 @@ async fn shutdown_prepared(prepared: PreparedServer) {
 }
 
 /// Compose the runtime, bind fresh listeners, and publish discovery.
-// The composition inputs of one server; a struct would only rename them.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_server(
     bind: &str,
     db: String,
-    model_override: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: crate::startup::RunFlags,
     relay_flags: &RelayFlags,
     hosts: &crate::server::HostPolicy,
 ) -> anyhow::Result<PreparedServer> {
-    emit_startup_mark("backend_start", None);
+    crate::app::startup_trace::mark("backend_start", None);
     let store = match crate::app::open_runtime_store(&db).await {
         Ok(store) => store,
         Err(error) if error.is_owner_busy() => {
@@ -449,20 +417,7 @@ pub(crate) async fn prepare_server(
         Err(error) => return Err(error.into()),
     };
     let exit_store = store.clone();
-    match prepare_server_with_store(
-        store,
-        bind,
-        &db,
-        model_override,
-        yolo,
-        bare,
-        bundles,
-        pure,
-        relay_flags,
-        hosts,
-    )
-    .await
-    {
+    match prepare_server_with_store(store, bind, &db, flags, relay_flags, hosts).await {
         Ok(prepared) => Ok(prepared),
         Err(error) => {
             exit_store
@@ -473,33 +428,22 @@ pub(crate) async fn prepare_server(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn prepare_server_with_store(
     store: hya_store::SessionStore,
     bind: &str,
     db: &str,
-    model_override: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: crate::startup::RunFlags,
     relay_flags: &RelayFlags,
     hosts: &crate::server::HostPolicy,
 ) -> anyhow::Result<PreparedServer> {
     let has_file_store = store.paths().is_some();
-    emit_startup_mark("store_open", None);
-    crate::first_run_config_bootstrap(false)?;
-    let config = crate::app::resolve_runtime(
-        model_override,
-        crate::app::RuntimeFlags {
-            bare,
-            bundles,
-            pure,
-        },
-    )
-    .await?
-    .with_yolo(yolo);
-    emit_startup_mark("runtime_resolved", None);
+    crate::app::startup_trace::mark("store_open", None);
+    crate::app::config::first_run_config_bootstrap(false)?;
+    let yolo = flags.yolo;
+    let config = crate::app::resolve_runtime(flags.model, flags.runtime)
+        .await?
+        .with_yolo(yolo);
+    crate::app::startup_trace::mark("runtime_resolved", None);
     let selection = config.settings.builtin_bundles().clone();
     let engine = crate::app::ServerEngine::build(store, config).await?;
     let mut lock = if has_file_store {
@@ -507,7 +451,7 @@ async fn prepare_server_with_store(
     } else {
         None
     };
-    emit_startup_mark("engine_built", None);
+    crate::app::startup_trace::mark("engine_built", None);
     let runtime = engine
         .assemble(hosts.clone())?
         .with_bundle_control(Arc::new(
@@ -584,43 +528,6 @@ async fn prepare_server_with_store(
     })
 }
 
-/// Registered SIGTERM/SIGINT/SIGHUP streams, held so the handlers are live before we serve.
-type TerminationSignals = (
-    tokio::signal::unix::Signal,
-    tokio::signal::unix::Signal,
-    tokio::signal::unix::Signal,
-);
-
-/// Register the stop signals eagerly.
-///
-/// Returns the live streams; dropping them restores the default disposition, so the caller
-/// must keep them until shutdown. Registration is eager so it wins the race against an
-/// early SIGTERM (see the race note in `cmd_serve`).
-/// SIGHUP is included because a terminal hangup should drain, not kill.
-fn install_termination_signals() -> std::io::Result<TerminationSignals> {
-    use tokio::signal::unix::{SignalKind, signal};
-    Ok((
-        signal(SignalKind::terminate())?,
-        signal(SignalKind::interrupt())?,
-        signal(SignalKind::hangup())?,
-    ))
-}
-
-/// Resolve when any registered termination signal fires.
-async fn next_signal(signals: &mut TerminationSignals) {
-    let (terminate, interrupt, hangup) = signals;
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = interrupt.recv() => {}
-        _ = hangup.recv() => {}
-    }
-}
-
-/// Emit a structured startup mark when `HYA_STARTUP_TRACE` is truthy.
-fn emit_startup_mark(mark: &str, detail: Option<&str>) {
-    crate::app::startup_trace::mark(mark, detail);
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -643,11 +550,14 @@ mod tests {
         let prepared: PreparedServer = prepare_server(
             "127.0.0.1:0",
             db.to_string_lossy().into_owned(),
-            Some("hya/offline".into()),
-            false,
-            false,
-            None,
-            true,
+            crate::startup::RunFlags {
+                model: Some("hya/offline".into()),
+                yolo: false,
+                runtime: crate::app::RuntimeFlags {
+                    pure: true,
+                    ..Default::default()
+                },
+            },
             &RelayFlags::default(),
             &hosts,
         )

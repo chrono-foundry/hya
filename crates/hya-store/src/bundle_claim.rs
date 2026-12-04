@@ -138,23 +138,6 @@ impl SessionStore {
         .await
     }
 
-    /// Atomically acquire a lease inside an open [`StoreTransaction`].
-    ///
-    /// # Errors
-    /// Returns [`StoreError::BundleClaimConflict`] if an active non-expired lease exists,
-    /// [`StoreError::BundleClaimData`] for invalid inputs, or SQLite errors.
-    pub async fn acquire_bundle_claim_in_tx_at(
-        tx: &mut StoreTransaction<'_>,
-        bundle: &str,
-        claim_key: &str,
-        owner: &str,
-        ttl_ms: Option<u64>,
-        metadata: Option<&serde_json::Value>,
-        now_ms: i64,
-    ) -> Result<BundleClaim, StoreError> {
-        Self::acquire_bundle_claim_on(tx, bundle, claim_key, owner, ttl_ms, metadata, now_ms).await
-    }
-
     pub(super) async fn acquire_bundle_claim_on(
         conn: &mut sqlx::SqliteConnection,
         bundle: &str,
@@ -323,18 +306,6 @@ impl SessionStore {
         .await
     }
 
-    /// Release a lease inside an open [`StoreTransaction`].
-    ///
-    /// # Errors
-    /// Returns [`StoreError::StaleBundleClaim`] when fenced out, or SQLite errors.
-    pub async fn release_bundle_claim_in_tx_at(
-        tx: &mut StoreTransaction<'_>,
-        claim: &BundleClaim,
-        now_ms: i64,
-    ) -> Result<(), StoreError> {
-        Self::release_bundle_claim_on(tx, claim, now_ms).await
-    }
-
     pub(super) async fn release_bundle_claim_on(
         conn: &mut sqlx::SqliteConnection,
         claim: &BundleClaim,
@@ -373,68 +344,6 @@ impl SessionStore {
             bundle: claim.bundle.clone(),
             claim_key: claim.claim_key.clone(),
         })
-    }
-
-    /// Transition all expired active leases (optionally scoped to `bundle`) to `released`.
-    /// Returns the number of expired leases released.
-    ///
-    /// # Errors
-    /// Returns [`StoreError::BundleClaimData`] for invalid inputs or SQLite errors.
-    pub async fn expire_bundle_claims(&self, bundle: Option<&str>) -> Result<u64, StoreError> {
-        self.expire_bundle_claims_at(bundle, now_millis()).await
-    }
-
-    /// Transition all expired active leases at `now_ms` to `released`.
-    ///
-    /// # Errors
-    /// Returns [`StoreError::BundleClaimData`] for invalid inputs or SQLite errors.
-    pub async fn expire_bundle_claims_at(
-        &self,
-        bundle: Option<&str>,
-        now_ms: i64,
-    ) -> Result<u64, StoreError> {
-        if let Some(bundle) = bundle
-            && bundle.trim().is_empty()
-        {
-            return Err(StoreError::BundleClaimData(
-                "bundle identifier must not be empty".to_string(),
-            ));
-        }
-        self.mutate(
-            MutationKind::BundleClaim,
-            bundle.map_or(0, str::len),
-            bundle.map(str::to_owned),
-            move |bundle, conn| {
-                Box::pin(async move {
-                    let res = match bundle.as_deref() {
-                        Some(bundle) => {
-                            sqlx::query(
-                                "UPDATE bundle_claim SET state = 'released', updated_at = ? \
-                     WHERE bundle = ? AND state = 'active' \
-                       AND expires_at IS NOT NULL AND expires_at <= ?",
-                            )
-                            .bind(now_ms)
-                            .bind(bundle)
-                            .bind(now_ms)
-                            .execute(conn)
-                            .await?
-                        }
-                        None => {
-                            sqlx::query(
-                                "UPDATE bundle_claim SET state = 'released', updated_at = ? \
-                     WHERE state = 'active' AND expires_at IS NOT NULL AND expires_at <= ?",
-                            )
-                            .bind(now_ms)
-                            .bind(now_ms)
-                            .execute(conn)
-                            .await?
-                        }
-                    };
-                    Ok(res.rows_affected())
-                })
-            },
-        )
-        .await
     }
 
     /// Take over an active claim under runtime ownership (startup crash recovery),
@@ -480,24 +389,6 @@ impl SessionStore {
             },
         )
         .await
-    }
-
-    /// Take over an active claim inside an open [`StoreTransaction`] (caller must hold runtime ownership).
-    ///
-    /// # Errors
-    /// Returns [`StoreError::BundleClaimUnavailable`] if no active row exists,
-    /// [`StoreError::BundleClaimData`] for invalid inputs, or SQLite errors.
-    pub async fn takeover_bundle_claim_in_tx_at(
-        tx: &mut StoreTransaction<'_>,
-        bundle: &str,
-        claim_key: &str,
-        new_owner: &str,
-        ttl_ms: Option<u64>,
-        metadata: Option<&serde_json::Value>,
-        now_ms: i64,
-    ) -> Result<(BundleClaim, u64), StoreError> {
-        Self::takeover_bundle_claim_on(tx, bundle, claim_key, new_owner, ttl_ms, metadata, now_ms)
-            .await
     }
 
     async fn takeover_bundle_claim_on(
@@ -624,19 +515,6 @@ impl SessionStore {
         }
     }
 
-    /// Fetch the active, non-expired claim for `(bundle, claim_key)`, if any.
-    ///
-    /// # Errors
-    /// Returns [`StoreError::BundleClaimData`] for invalid inputs or SQLite errors.
-    pub async fn get_bundle_claim(
-        &self,
-        bundle: &str,
-        claim_key: &str,
-    ) -> Result<Option<BundleClaim>, StoreError> {
-        self.get_bundle_claim_at(bundle, claim_key, now_millis())
-            .await
-    }
-
     /// Fetch the active, non-expired claim for `(bundle, claim_key)` at `now_ms`.
     ///
     /// # Errors
@@ -660,43 +538,6 @@ impl SessionStore {
         .fetch_optional(self.read_pool_checked()?)
         .await?;
         row.map(decode_claim).transpose()
-    }
-
-    /// Fetch the active, non-expired claim for `(bundle, claim_key)` inside an open [`StoreTransaction`].
-    ///
-    /// # Errors
-    /// Returns [`StoreError::BundleClaimData`] for invalid inputs or SQLite errors.
-    pub async fn get_bundle_claim_in_tx_at(
-        tx: &mut StoreTransaction<'_>,
-        bundle: &str,
-        claim_key: &str,
-        now_ms: i64,
-    ) -> Result<Option<BundleClaim>, StoreError> {
-        validate_bundle_and_key(bundle, claim_key)?;
-        let row = sqlx::query(
-            "SELECT bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at \
-             FROM bundle_claim \
-             WHERE bundle = ? AND claim_key = ? AND state = 'active' \
-               AND (expires_at IS NULL OR expires_at > ?)",
-        )
-        .bind(bundle)
-        .bind(claim_key)
-        .bind(now_ms)
-        .fetch_optional(&mut **tx)
-        .await?;
-        row.map(decode_claim).transpose()
-    }
-
-    /// List all active, non-expired claims for `bundle`, ordered by `claim_key`.
-    ///
-    /// # Errors
-    /// Returns [`StoreError::BundleClaimData`] for invalid inputs or SQLite errors.
-    pub async fn list_active_bundle_claims(
-        &self,
-        bundle: &str,
-    ) -> Result<Vec<BundleClaim>, StoreError> {
-        self.list_active_bundle_claims_at(bundle, now_millis())
-            .await
     }
 
     /// List all active, non-expired claims for `bundle` at `now_ms`.
@@ -723,60 +564,6 @@ impl SessionStore {
         .bind(bundle)
         .bind(now_ms)
         .fetch_all(self.read_pool_checked()?)
-        .await?;
-        rows.into_iter().map(decode_claim).collect()
-    }
-
-    /// Return whether a specific `(bundle, claim_key, owner, epoch)` row is in the `released` state.
-    ///
-    /// # Errors
-    /// Returns [`StoreError::BundleClaimData`] for invalid inputs or SQLite errors.
-    pub async fn is_bundle_claim_released_in_tx(
-        tx: &mut StoreTransaction<'_>,
-        bundle: &str,
-        claim_key: &str,
-        owner: &str,
-        epoch: u64,
-    ) -> Result<bool, StoreError> {
-        validate_claim_args(bundle, claim_key, owner)?;
-        let epoch = epoch_to_i64(epoch)?;
-        let state: Option<String> = sqlx::query_scalar(
-            "SELECT state FROM bundle_claim \
-             WHERE bundle = ? AND claim_key = ? AND owner = ? AND epoch = ?",
-        )
-        .bind(bundle)
-        .bind(claim_key)
-        .bind(owner)
-        .bind(epoch)
-        .fetch_optional(&mut **tx)
-        .await?;
-        Ok(state.as_deref() == Some("released"))
-    }
-
-    /// List all active, non-expired claims for `bundle` inside an open [`StoreTransaction`].
-    ///
-    /// # Errors
-    /// Returns [`StoreError::BundleClaimData`] for invalid inputs or SQLite errors.
-    pub async fn list_active_bundle_claims_in_tx_at(
-        tx: &mut StoreTransaction<'_>,
-        bundle: &str,
-        now_ms: i64,
-    ) -> Result<Vec<BundleClaim>, StoreError> {
-        if bundle.trim().is_empty() {
-            return Err(StoreError::BundleClaimData(
-                "bundle identifier must not be empty".to_string(),
-            ));
-        }
-        let rows = sqlx::query(
-            "SELECT bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at \
-             FROM bundle_claim \
-             WHERE bundle = ? AND state = 'active' \
-               AND (expires_at IS NULL OR expires_at > ?) \
-             ORDER BY claim_key",
-        )
-        .bind(bundle)
-        .bind(now_ms)
-        .fetch_all(&mut **tx)
         .await?;
         rows.into_iter().map(decode_claim).collect()
     }

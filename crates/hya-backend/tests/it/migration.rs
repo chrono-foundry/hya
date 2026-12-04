@@ -1215,9 +1215,10 @@ async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
 
         // `resident_actor_claim` -> `bundle_claim` + `bundle_state`
         let active_claim = store
-            .get_bundle_claim(
+            .get_bundle_claim_at(
                 hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
                 &seeded.child_session.to_string(),
+                hya_native_v3_wire::domain::now_millis(),
             )
             .await
             .unwrap()
@@ -1233,11 +1234,19 @@ async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
         );
         assert_eq!(active_claim.metadata["holder"], json!(BUNDLE_MULTI_AGENT));
 
-        let provenance = store
-            .get_bundle_state_json(BUNDLE_MULTI_AGENT, "migration/v1_resident_claims")
-            .await
-            .unwrap()
-            .expect("bundle_state provenance must be recorded");
+        let provenance: JsonValue = serde_json::from_slice(
+            &store
+                .get_scoped_bundle_state_entry(
+                    BUNDLE_MULTI_AGENT,
+                    "",
+                    "migration/v1_resident_claims",
+                )
+                .await
+                .unwrap()
+                .expect("bundle_state provenance must be recorded")
+                .value,
+        )
+        .unwrap();
         assert_eq!(provenance["migrated_claims"], json!(2));
 
         // Projects & permissions preserved

@@ -119,3 +119,40 @@ impl MigrationError {
         }
     }
 }
+
+/// Wrap a library error in its [`MigrationError`] variant with a context, keeping the
+/// variant's message format.
+pub(crate) trait ResultExt<T> {
+    fn context(self, context: impl Into<String>) -> Result<T>;
+}
+
+macro_rules! result_ext {
+    ($($error:ty => $variant:ident),*) => {$(
+        impl<T> ResultExt<T> for std::result::Result<T, $error> {
+            fn context(self, context: impl Into<String>) -> Result<T> {
+                self.map_err(|source| MigrationError::$variant {
+                    context: context.into(),
+                    source,
+                })
+            }
+        }
+    )*};
+}
+
+result_ext!(
+    sqlx::Error => Sqlx,
+    serde_json::Error => Json,
+    serde_norway::Error => Yaml,
+    hya_store::StoreError => Store
+);
+
+/// Wrap an I/O error in [`MigrationError::Io`] with the affected path.
+pub(crate) trait IoResultExt<T> {
+    fn io_context(self, path: impl Into<PathBuf>, context: &'static str) -> Result<T>;
+}
+
+impl<T> IoResultExt<T> for std::io::Result<T> {
+    fn io_context(self, path: impl Into<PathBuf>, context: &'static str) -> Result<T> {
+        self.map_err(|source| MigrationError::io(path, context, source))
+    }
+}

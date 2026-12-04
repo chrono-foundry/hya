@@ -9,7 +9,7 @@ use hya_bundle::TrustTier;
 use semver::Version;
 
 use super::{
-    FindBackend, Scope, ScopeFilter, bundle_admin, install::install_inspected, project_dir,
+    FindBackend, ReadScope, WriteScope, bundle_admin, install::install_inspected, project_dir,
 };
 use crate::bundle_tooling::registry::{
     ArtifactTarget, BundleSpec, RegistryConfig, RegistryEntry, RegistryError, ResolvedBundle,
@@ -87,14 +87,14 @@ pub(super) async fn search(
     query: &str,
     registry: Option<&str>,
     installed: bool,
-    scope: Option<ScopeFilter>,
+    scope: ReadScope,
     json: bool,
 ) -> anyhow::Result<()> {
     let mut installed_ids = BTreeSet::new();
-    if matches!(scope, None | Some(ScopeFilter::User)) {
+    if scope.admits("user") {
         installed_ids.extend(user_records().await?.into_keys());
     }
-    if matches!(scope, None | Some(ScopeFilter::Project)) {
+    if scope.admits("project") {
         let project = project_dir()?;
         for entry in crate::bundle_tooling::project_install::try_project_bundles(&project)?
             .into_iter()
@@ -163,7 +163,7 @@ pub(super) async fn info(id: &str, registry: Option<&str>) -> anyhow::Result<()>
 
 pub(super) struct InstallOptions<'a> {
     pub(super) policy: NamespaceInstallPolicy,
-    pub(super) scope: Scope,
+    pub(super) scope: WriteScope,
     pub(super) require_official: bool,
     pub(super) yes: bool,
     pub(super) db: &'a str,
@@ -241,7 +241,7 @@ pub(super) async fn install(
     } else {
         vec![spec.context("expected a bundle ID")?]
     };
-    let installed = if options.scope == Scope::User {
+    let installed = if options.scope == WriteScope::User {
         user_records().await?
     } else {
         BTreeMap::new()
@@ -450,7 +450,7 @@ async fn install_package(
 ) -> anyhow::Result<()> {
     install_inspected(
         public,
-        provenance.filter(|_| options.scope == Scope::User),
+        provenance.filter(|_| options.scope == WriteScope::User),
         options.policy,
         options.scope,
         options.yes,

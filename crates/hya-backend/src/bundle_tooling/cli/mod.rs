@@ -49,43 +49,9 @@ pub(crate) enum ReadScope {
     Project,
 }
 
-/// One concrete writable bundle scope.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Scope {
-    User,
-    Project,
-}
-
-impl Scope {
+impl WriteScope {
     fn as_str(self) -> &'static str {
         match self {
-            Self::User => "user",
-            Self::Project => "project",
-        }
-    }
-}
-
-impl From<WriteScope> for Scope {
-    fn from(scope: WriteScope) -> Self {
-        match scope {
-            WriteScope::User => Self::User,
-            WriteScope::Project => Self::Project,
-        }
-    }
-}
-
-/// Concrete read filter for bundle queries.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ScopeFilter {
-    Builtin,
-    User,
-    Project,
-}
-
-impl ScopeFilter {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
             Self::User => "user",
             Self::Project => "project",
         }
@@ -93,12 +59,13 @@ impl ScopeFilter {
 }
 
 impl ReadScope {
-    fn filter(self) -> Option<ScopeFilter> {
+    /// Whether rows of `scope` (`builtin`, `user`, `project`) pass this filter.
+    fn admits(self, scope: &str) -> bool {
         match self {
-            Self::All => None,
-            Self::Builtin => Some(ScopeFilter::Builtin),
-            Self::User => Some(ScopeFilter::User),
-            Self::Project => Some(ScopeFilter::Project),
+            Self::All => true,
+            Self::Builtin => scope == "builtin",
+            Self::User => scope == "user",
+            Self::Project => scope == "project",
         }
     }
 }
@@ -380,7 +347,7 @@ async fn run_inner(
         } => {
             let install = registry::InstallOptions {
                 policy: policy(overwrite),
-                scope: scope.into(),
+                scope,
                 require_official,
                 yes,
                 db: &db,
@@ -441,7 +408,7 @@ async fn run_inner(
                     sigstore,
                 },
                 policy(overwrite),
-                scope.into(),
+                scope,
                 yes,
                 &db,
                 find_backend,
@@ -457,7 +424,7 @@ async fn run_inner(
         } => {
             let options = registry::InstallOptions {
                 policy: NamespaceInstallPolicy::UpgradeNativeAbi,
-                scope: Scope::User,
+                scope: WriteScope::User,
                 require_official: false,
                 yes,
                 db: &db,
@@ -481,7 +448,7 @@ async fn run_inner(
         BundleCommand::Enable { name } => set_enabled(&name, true, &db, find_backend).await,
         BundleCommand::Disable { name } => set_enabled(&name, false, &db, find_backend).await,
         BundleCommand::Refresh => refresh_daemon(&db, None, find_backend).await,
-        BundleCommand::List { scope, json } => list(scope.filter(), selection, pure, json).await,
+        BundleCommand::List { scope, json } => list(scope, selection, pure, json).await,
         BundleCommand::Search {
             query,
             remote,
@@ -491,13 +458,13 @@ async fn run_inner(
             json,
         } => {
             if remote || selected.is_some() {
-                registry::search(&query, selected.as_deref(), installed, scope.filter(), json).await
+                registry::search(&query, selected.as_deref(), installed, scope, json).await
             } else {
-                search(&query, scope.filter(), selection, installed, pure, json).await
+                search(&query, scope, selection, installed, pure, json).await
             }
         }
         BundleCommand::Remove { name, scope, yes } => {
-            remove(&name, scope.into(), yes, &db, find_backend).await
+            remove(&name, scope, yes, &db, find_backend).await
         }
         BundleCommand::Pack { source, output } => pack(&source, &output),
         BundleCommand::Verify {
@@ -519,7 +486,7 @@ async fn run_inner(
             verify(
                 &package,
                 policy(overwrite),
-                scope.into(),
+                scope,
                 strict,
                 protocol_smoke,
                 json,
@@ -538,9 +505,9 @@ async fn run_inner(
             } else if target.ends_with(".hyabundle") && as_file.is_file() {
                 info_file(as_file, json)
             } else {
-                match info(&target, scope.filter(), json).await {
+                match info(&target, scope, json).await {
                     Err(err)
-                        if scope.filter().is_none()
+                        if scope == ReadScope::All
                             && crate::bundle_tooling::registry::qualified_id(&target).is_ok()
                             && matches!(
                                 err.downcast_ref(),
@@ -559,7 +526,7 @@ async fn run_inner(
             target,
             scope,
             json,
-        } => schema(&target, scope.filter(), json).await,
+        } => schema(&target, scope, json).await,
     }
 }
 
@@ -674,16 +641,6 @@ async fn installed_record_if_exists(
         .into_iter()
         .find(|loaded| loaded.record.bundle_id == id)
         .map(|loaded| (loaded, enabled)))
-}
-
-fn hex_digest(digest: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    encoded
 }
 
 #[cfg(test)]

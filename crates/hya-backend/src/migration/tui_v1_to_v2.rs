@@ -21,7 +21,7 @@ use toml::Table as TomlTable;
 use toml::Value as TomlValue;
 
 use crate::migration::bundle_ids::{BundleIdRemap, remap_bundle_id};
-use crate::migration::error::{MigrationError, Result};
+use crate::migration::error::{IoResultExt as _, MigrationError, Result, ResultExt as _};
 
 /// Target `tui.toml` schema version.
 pub(crate) const TUI_TOML_VERSION_V2: i64 = 2;
@@ -138,8 +138,7 @@ fn inspect_tui_toml(path: &Path) -> Result<(TuiCheckStatus, Vec<String>)> {
     if !path.is_file() {
         return Ok((TuiCheckStatus::NotFound, Vec::new()));
     }
-    let raw =
-        fs::read_to_string(path).map_err(|err| MigrationError::io(path, "read tui.toml", err))?;
+    let raw = fs::read_to_string(path).io_context(path, "read tui.toml")?;
     let mut table: TomlTable = toml::from_str(&raw).map_err(|source| MigrationError::TomlDe {
         path: path.to_path_buf(),
         source,
@@ -158,8 +157,7 @@ fn build_migrated_tui_toml(path: &Path) -> Result<Option<String>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let raw =
-        fs::read_to_string(path).map_err(|err| MigrationError::io(path, "read tui.toml", err))?;
+    let raw = fs::read_to_string(path).io_context(path, "read tui.toml")?;
     let mut table: TomlTable = toml::from_str(&raw).map_err(|source| MigrationError::TomlDe {
         path: path.to_path_buf(),
         source,
@@ -298,12 +296,9 @@ fn inspect_tui_json(path: &Path) -> Result<(TuiCheckStatus, Vec<String>)> {
     if !path.is_file() {
         return Ok((TuiCheckStatus::NotFound, Vec::new()));
     }
-    let raw =
-        fs::read_to_string(path).map_err(|err| MigrationError::io(path, "read tui.json", err))?;
-    let mut val: JsonValue = serde_json::from_str(&raw).map_err(|source| MigrationError::Json {
-        context: format!("parse {}", path.display()),
-        source,
-    })?;
+    let raw = fs::read_to_string(path).io_context(path, "read tui.json")?;
+    let mut val: JsonValue =
+        serde_json::from_str(&raw).context(format!("parse {}", path.display()))?;
     let Some(obj) = val.as_object_mut() else {
         return Err(MigrationError::InvalidArtifact {
             path: path.to_path_buf(),
@@ -324,12 +319,9 @@ fn build_migrated_tui_json(path: &Path) -> Result<Option<String>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let raw =
-        fs::read_to_string(path).map_err(|err| MigrationError::io(path, "read tui.json", err))?;
-    let mut val: JsonValue = serde_json::from_str(&raw).map_err(|source| MigrationError::Json {
-        context: format!("parse {}", path.display()),
-        source,
-    })?;
+    let raw = fs::read_to_string(path).io_context(path, "read tui.json")?;
+    let mut val: JsonValue =
+        serde_json::from_str(&raw).context(format!("parse {}", path.display()))?;
     let Some(obj) = val.as_object_mut() else {
         return Err(MigrationError::InvalidArtifact {
             path: path.to_path_buf(),
@@ -341,10 +333,7 @@ fn build_migrated_tui_json(path: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     let mut serialized =
-        serde_json::to_string_pretty(&val).map_err(|source| MigrationError::Json {
-            context: format!("serialize {}", path.display()),
-            source,
-        })?;
+        serde_json::to_string_pretty(&val).context(format!("serialize {}", path.display()))?;
     serialized.push('\n');
     Ok(Some(serialized))
 }

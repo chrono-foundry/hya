@@ -70,7 +70,7 @@ for line in sys.stdin:
     crate::bundle_tooling::cli::verify::verify(
         &src,
         crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::bundle_tooling::cli::Scope::User,
+        crate::bundle_tooling::cli::WriteScope::User,
         true,
         true,
         false,
@@ -84,7 +84,7 @@ for line in sys.stdin:
     crate::bundle_tooling::cli::verify::verify(
         &pkg,
         crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::bundle_tooling::cli::Scope::User,
+        crate::bundle_tooling::cli::WriteScope::User,
         true,
         true,
         false,
@@ -98,7 +98,7 @@ for line in sys.stdin:
     let err = crate::bundle_tooling::cli::verify::verify(
         &src,
         crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::bundle_tooling::cli::Scope::User,
+        crate::bundle_tooling::cli::WriteScope::User,
         false,
         true,
         false,

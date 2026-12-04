@@ -40,8 +40,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use futures::TryStreamExt as _;
 use hashlink::LinkedHashMap;
 use hya_native_v3_wire::domain::{
-    Envelope, EventSeq, PROJECTION_REDUCER_VERSION, Projection, ProjectionReducer,
-    ProjectionReducerRegistry, SessionId,
+    Envelope, EventSeq, PROJECTION_REDUCER_VERSION, Projection, SessionId,
 };
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row as _, SqliteConnection};
@@ -60,7 +59,6 @@ pub const DEFAULT_PROJECTION_CACHE_BYTES: usize = 1_610_612_736;
 /// Shared in-process projection cache (one per opened database).
 pub(crate) struct ProjectionCache {
     entries: Mutex<Entries>,
-    reducers: RwLock<Arc<ProjectionReducerRegistry>>,
     reducers_epoch: AtomicU64,
     stateful: RwLock<Arc<Registry>>,
     snapshot_interval: AtomicU64,
@@ -127,7 +125,7 @@ impl Entry {
         }
     }
 
-    fn apply(&mut self, env: &Envelope, reducers: &ProjectionReducerRegistry) {
+    fn apply(&mut self, env: &Envelope) {
         let shared = Arc::strong_count(&self.projection) > 1;
         if shared
             && (self.overlay.is_some()
@@ -138,7 +136,7 @@ impl Entry {
             let overlay = self
                 .overlay
                 .get_or_insert_with(|| Arc::new(cow::Overlay::new(&self.projection)));
-            if Arc::make_mut(overlay).apply(&self.projection, env, reducers) {
+            if Arc::make_mut(overlay).apply(&self.projection, env) {
                 self.bytes = self.view_bytes + overlay.bytes();
                 return;
             }
@@ -157,7 +155,7 @@ impl Entry {
         if !std::ptr::eq(old, projection) {
             self.bytes = projection_size::projection_bytes(projection);
         }
-        projection_size::apply(projection, &mut self.bytes, env, reducers);
+        projection_size::apply(projection, &mut self.bytes, env);
         self.view_bytes = self.bytes;
     }
 }
@@ -367,7 +365,6 @@ pub(crate) struct Base {
 pub(crate) struct PreparedFold {
     projection: Arc<Projection>,
     tail: Vec<Envelope>,
-    reducers: Arc<ProjectionReducerRegistry>,
     applied: u64,
     rebuilt: bool,
     bytes: Option<usize>,
@@ -398,7 +395,6 @@ impl PreparedFold {
                 &mut bytes,
                 &mut states,
                 &registry,
-                &self.reducers,
                 self.tail.iter(),
                 None,
             )?;
@@ -423,7 +419,7 @@ impl PreparedFold {
         if !self.tail.is_empty() {
             let projection = Arc::make_mut(&mut self.projection);
             for envelope in self.tail {
-                projection.apply_with(&envelope, &self.reducers);
+                projection.apply(&envelope);
             }
         }
         Folded {
@@ -473,7 +469,6 @@ impl ProjectionCache {
                 retained: LinkedHashMap::new(),
                 retained_bytes: 0,
             }),
-            reducers: RwLock::new(Arc::new(ProjectionReducerRegistry::new())),
             reducers_epoch: AtomicU64::new(0),
             stateful: RwLock::default(),
             snapshot_interval: AtomicU64::new(DEFAULT_SNAPSHOT_INTERVAL),
@@ -597,14 +592,13 @@ impl ProjectionCache {
     }
 
     async fn spill_one(&self, writer: &sqlx::SqlitePool, timeout: std::time::Duration) -> bool {
-        let (session, view, epoch, reducers, oversized) = {
+        let (session, view, epoch, oversized) = {
             let mut entries = self.entries();
             if let Some((&session, entry)) = entries.oversized.front() {
                 (
                     session,
                     self.materialized(entry),
                     self.reducers_epoch(),
-                    self.reducers(),
                     true,
                 )
             } else {
@@ -642,7 +636,6 @@ impl ProjectionCache {
                     session,
                     self.materialized(entry),
                     self.reducers_epoch(),
-                    self.reducers(),
                     false,
                 )
             }
@@ -651,7 +644,7 @@ impl ProjectionCache {
         let last_seq = base.projection.last_seq;
         let payload = match self
             .render(session, &base)
-            .and_then(|view| Ok(view.encode_snapshot_with(&self.signature(&reducers))?))
+            .and_then(|view| Ok(view.encode_snapshot_with(&self.signature())?))
         {
             Ok(payload) => payload,
             Err(error) => {
@@ -718,8 +711,8 @@ impl ProjectionCache {
             .clone()
     }
 
-    pub(crate) fn signature(&self, reducers: &ProjectionReducerRegistry) -> String {
-        self.stateful().signature(reducers.signature())
+    pub(crate) fn signature(&self) -> String {
+        self.stateful().signature()
     }
 
     pub(crate) fn set_stateful_reducers(
@@ -736,49 +729,6 @@ impl ProjectionCache {
         *registry = Arc::new(next);
         self.reducers_epoch.fetch_add(1, Ordering::Release);
         Ok(())
-    }
-
-    pub(crate) fn reducers(&self) -> Arc<ProjectionReducerRegistry> {
-        Arc::clone(
-            &self
-                .reducers
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    pub(crate) fn reducer_generation(&self) -> (Arc<ProjectionReducerRegistry>, u64) {
-        let reducers = self
-            .reducers
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (Arc::clone(&reducers), self.reducers_epoch())
-    }
-
-    pub(crate) fn set_reducers(&self, next: ProjectionReducerRegistry) {
-        let mut entries = self.entries();
-        let mut guard = self
-            .reducers
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.signature() != next.signature() {
-            entries.clear();
-            self.reducers_epoch.fetch_add(1, Ordering::Release);
-        }
-        *guard = Arc::new(next);
-    }
-
-    pub(crate) fn register_reducer(&self, reducer: Arc<dyn ProjectionReducer>) {
-        let mut entries = self.entries();
-        let mut guard = self
-            .reducers
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = (**guard).clone();
-        next.register(reducer);
-        entries.clear();
-        self.reducers_epoch.fetch_add(1, Ordering::Release);
-        *guard = Arc::new(next);
     }
 
     fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
@@ -1073,7 +1023,6 @@ impl ProjectionCache {
         registry: &Arc<Registry>,
     ) -> bool {
         let epoch = self.reducers_epoch();
-        let reducers = self.reducers();
         let (mut entry, envelopes) = {
             let mut entries = self.entries();
             if self.reducers_epoch() != epoch || !Arc::ptr_eq(registry, &self.stateful()) {
@@ -1113,7 +1062,6 @@ impl ProjectionCache {
             &mut bytes,
             &mut states,
             registry,
-            &reducers,
             envelopes.iter().copied(),
             Some(&mut changes),
         ) {
@@ -1152,7 +1100,7 @@ impl ProjectionCache {
         env: &Envelope,
         committed: bool,
     ) -> bool {
-        let (reducers, epoch) = self.reducer_generation();
+        let epoch = self.reducers_epoch();
         let base = {
             let mut entries = self.entries();
             if let Some(entry) = entries.get(session) {
@@ -1204,16 +1152,16 @@ impl ProjectionCache {
         if let Some(sidecar) = entry.sidecar.take() {
             entry.bytes -= entry.charged_sidecar_bytes;
             entry.charged_sidecar_bytes = 0;
-            entry.apply(env, &reducers);
+            entry.apply(env);
             entry.sidecar = Sidecar::new(sidecar.states.clone());
             entry.charged_sidecar_bytes = entry.sidecar_bytes();
             entry.bytes += entry.charged_sidecar_bytes;
         } else {
-            entry.apply(env, &reducers);
+            entry.apply(env);
         }
         entry.unpersisted += 1;
         let mut entries = self.entries();
-        if self.reducers_epoch() != epoch || !Arc::ptr_eq(&reducers, &self.reducers()) {
+        if self.reducers_epoch() != epoch {
             return false;
         }
         if let Some(existing) = entries.get(session) {
@@ -1268,7 +1216,6 @@ impl ProjectionCache {
     ) -> Result<(Folded, u64, u64, bool), StoreError> {
         let generation = prepared.generation;
         let mut sidecar = prepared.sidecar;
-        let reducers = prepared.reducers;
         let mut bytes = prepared
             .bytes
             .unwrap_or_else(|| projection_size::projection_bytes(&prepared.projection));
@@ -1288,7 +1235,6 @@ impl ProjectionCache {
                 if Arc::strong_count(&projection) == 2
                     && generation.is_none_or(|epoch| self.reducers_epoch() == epoch)
                     && can_publish()
-                    && Arc::ptr_eq(&reducers, &self.reducers())
                     && entries.get(session).is_some_and(|entry| {
                         entry.overlay.is_none() && Arc::ptr_eq(&entry.projection, &projection)
                     })
@@ -1319,7 +1265,6 @@ impl ProjectionCache {
                     &mut bytes,
                     &mut states,
                     &registry,
-                    &reducers,
                     events.into_iter(),
                     transcript_changes.as_mut(),
                 )?;
@@ -1327,7 +1272,7 @@ impl ProjectionCache {
             } else {
                 let mut apply = |env: &Envelope| {
                     let from = current.last_seq;
-                    projection_size::apply(current, &mut bytes, env, &reducers);
+                    projection_size::apply(current, &mut bytes, env);
                     if let Some(changes) = &mut transcript_changes
                         && current.last_seq > from
                     {
@@ -1346,10 +1291,7 @@ impl ProjectionCache {
             rebuilt: prepared.rebuilt,
         };
         let mut entries = self.entries();
-        if generation.is_some_and(|epoch| self.reducers_epoch() != epoch)
-            || !can_publish()
-            || !Arc::ptr_eq(&reducers, &self.reducers())
-        {
+        if generation.is_some_and(|epoch| self.reducers_epoch() != epoch) || !can_publish() {
             return Ok((folded, persisted_seq, unpersisted, false));
         }
         if let Some(anchor) = prepared.missing_anchor
@@ -1515,16 +1457,14 @@ pub(crate) async fn fold(
     conn: &mut SqliteConnection,
     session: SessionId,
     base: Option<Arc<Projection>>,
-    reducers: Arc<ProjectionReducerRegistry>,
 ) -> Result<PreparedFold, StoreError> {
-    fold_with_states(conn, session, base, reducers, None, None).await
+    fold_with_states(conn, session, base, None, None).await
 }
 
 pub(crate) async fn fold_with_states(
     conn: &mut SqliteConnection,
     session: SessionId,
     base: Option<Arc<Projection>>,
-    reducers: Arc<ProjectionReducerRegistry>,
     sidecar: Option<Arc<Sidecar>>,
     stateful: Option<(Arc<Registry>, u64)>,
 ) -> Result<PreparedFold, StoreError> {
@@ -1564,7 +1504,6 @@ pub(crate) async fn fold_with_states(
             return Ok(PreparedFold {
                 projection: Arc::clone(base),
                 tail,
-                reducers,
                 applied,
                 rebuilt: false,
                 bytes: None,
@@ -1588,7 +1527,7 @@ pub(crate) async fn fold_with_states(
             if stateful.is_some() {
                 tail.push(env);
             } else {
-                projection.apply_with(&env, &reducers);
+                projection.apply(&env);
             }
             applied += 1;
         }
@@ -1597,7 +1536,6 @@ pub(crate) async fn fold_with_states(
     Ok(PreparedFold {
         projection: Arc::new(projection),
         tail,
-        reducers,
         applied,
         rebuilt: true,
         bytes: None,
@@ -1639,31 +1577,6 @@ pub(crate) async fn persist_snapshot(
     Ok(result.rows_affected() != 0)
 }
 
-pub(crate) fn historical_view(
-    session: SessionId,
-    through_seq: EventSeq,
-    events: &[Envelope],
-    registry: &Registry,
-    reducers: &ProjectionReducerRegistry,
-) -> Result<Arc<Projection>, StoreError> {
-    let mut projection = Projection::default();
-    let mut bytes = projection_size::projection_bytes(&projection);
-    let mut states = Arc::default();
-    apply_stateful_tail(
-        session,
-        &mut projection,
-        &mut bytes,
-        &mut states,
-        registry,
-        reducers,
-        events
-            .iter()
-            .take_while(|event| event.seq.0 <= through_seq.0),
-        None,
-    )?;
-    states.view(&Arc::new(projection))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn apply_stateful_tail<'a>(
     session: SessionId,
@@ -1671,7 +1584,6 @@ fn apply_stateful_tail<'a>(
     bytes: &mut usize,
     states: &mut Arc<States>,
     stateful: &Registry,
-    reducers: &ProjectionReducerRegistry,
     events: impl Iterator<Item = &'a Envelope>,
     mut journal: Option<&mut transcript::Journal>,
 ) -> Result<(), StoreError> {
@@ -1683,7 +1595,7 @@ fn apply_stateful_tail<'a>(
             continue;
         }
         let Some((owner, route)) = stateful.route(event) else {
-            projection_size::apply(projection, bytes, event, reducers);
+            projection_size::apply(projection, bytes, event);
             if let Some(journal) = &mut journal {
                 journal.record(from, projection.last_seq, &event.event);
             }
@@ -1698,10 +1610,10 @@ fn apply_stateful_tail<'a>(
         }
         for event in &batch {
             let from = projection.last_seq;
-            if stateful.owns(owner) && reducers.get(owner).is_none() {
+            if stateful.owns(owner) {
                 projection.last_seq = event.seq.0;
             } else {
-                projection_size::apply(projection, bytes, event, reducers);
+                projection_size::apply(projection, bytes, event);
             }
             if let Some(journal) = &mut journal {
                 journal.record(from, projection.last_seq, &event.event);
@@ -1710,11 +1622,7 @@ fn apply_stateful_tail<'a>(
         let overrides = States::apply(states, session, route, &batch)?;
         batch.clear();
         if !overrides.is_empty() {
-            replace_tool_outputs(
-                projection,
-                &mut projection_size::ProjectionHeapDelta::default(),
-                overrides,
-            );
+            replace_tool_outputs(projection, overrides);
             *bytes = projection_size::projection_bytes(projection);
         }
     }

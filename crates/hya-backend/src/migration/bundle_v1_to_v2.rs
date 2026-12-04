@@ -23,7 +23,7 @@ use crate::migration::backup::{
     sha256_hex, sqlite_sidecar_paths, unique_temp_path,
 };
 use crate::migration::bundle_ids::{BundleIdRemap, remap_bundle_id};
-use crate::migration::error::{MigrationError, Result};
+use crate::migration::error::{IoResultExt as _, MigrationError, Result, ResultExt as _};
 
 /// Target `hyabundle` manifest schema version.
 pub(crate) const BUNDLE_SCHEMA_VERSION_V2: u64 = 2;
@@ -249,10 +249,9 @@ fn collect_manifests_in_dir(
             out.push(candidate);
         }
     }
-    let entries =
-        fs::read_dir(dir).map_err(|err| MigrationError::io(dir, "read bundle directory", err))?;
+    let entries = fs::read_dir(dir).io_context(dir, "read bundle directory")?;
     for entry in entries {
-        let entry = entry.map_err(|err| MigrationError::io(dir, "read bundle dir entry", err))?;
+        let entry = entry.io_context(dir, "read bundle dir entry")?;
         let path = entry.path();
         if path.is_dir() {
             let skip = path
@@ -359,8 +358,7 @@ pub(crate) async fn apply_bundles_plan(
 
     for path in &plan.files_to_remove {
         if path.is_file() {
-            fs::remove_file(path)
-                .map_err(|err| MigrationError::io(path, "remove legacy exposure.yaml", err))?;
+            fs::remove_file(path).io_context(path, "remove legacy exposure.yaml")?;
             diagnostics.push(BundleDiagnostic {
                 severity: DiagnosticSeverity::Warning,
                 target: path.display().to_string(),
@@ -428,8 +426,8 @@ pub(crate) async fn apply_bundles_plan(
 fn analyze_manifest(
     manifest_path: &Path,
 ) -> Result<(Option<PlannedManifestWrite>, BundleManifestCheck)> {
-    let raw = fs::read_to_string(manifest_path)
-        .map_err(|err| MigrationError::io(manifest_path, "read bundle manifest", err))?;
+    let raw =
+        fs::read_to_string(manifest_path).io_context(manifest_path, "read bundle manifest")?;
     let is_markdown = manifest_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -447,10 +445,8 @@ fn analyze_manifest(
         (raw.as_str(), None)
     };
 
-    let val: Value = serde_norway::from_str(yaml_text).map_err(|source| MigrationError::Yaml {
-        context: format!("parse {}", manifest_path.display()),
-        source,
-    })?;
+    let val: Value =
+        serde_norway::from_str(yaml_text).context(format!("parse {}", manifest_path.display()))?;
     let Some(mut map) = val.as_mapping().cloned() else {
         return Err(MigrationError::InvalidArtifact {
             path: manifest_path.to_path_buf(),
@@ -459,9 +455,7 @@ fn analyze_manifest(
     };
 
     let target_label = manifest_path.display().to_string();
-    let schema_version = map
-        .get(Value::String("schema_version".to_owned()))
-        .and_then(Value::as_u64);
+    let schema_version = map.get("schema_version").and_then(Value::as_u64);
 
     let mut reasons = Vec::new();
     let mut diagnostics = Vec::new();
@@ -476,15 +470,8 @@ fn analyze_manifest(
     }
 
     // Normalize legacy `version_ref: backend` -> `version_ref: hya`.
-    if map
-        .get(Value::String("version_ref".to_owned()))
-        .and_then(Value::as_str)
-        == Some("backend")
-    {
-        map.insert(
-            Value::String("version_ref".to_owned()),
-            Value::String("hya".to_owned()),
-        );
+    if map.get("version_ref").and_then(Value::as_str) == Some("backend") {
+        map.insert("version_ref".into(), "hya".into());
         reasons.push("normalized `version_ref: backend` -> `version_ref: hya`".to_owned());
         changed = true;
     }
@@ -502,14 +489,14 @@ fn analyze_manifest(
     }
 
     // Upgrade legacy `extensions:` block into `runtime:` and `assets:`.
-    if let Some(ext_val) = map.remove(Value::String("extensions".to_owned())) {
+    if let Some(ext_val) = map.remove("extensions") {
         changed = true;
         reasons.push("migrated legacy `extensions:` block to v2 `runtime:` / `assets:`".to_owned());
         migrate_extensions_block(&mut map, ext_val, &target_label, &mut diagnostics);
     }
 
     // Check `assets:` for legacy `exposure.yaml` entries and remove them with a diagnostic.
-    if let Some(assets_val) = map.get_mut(Value::String("assets".to_owned()))
+    if let Some(assets_val) = map.get_mut("assets")
         && let Some(assets_seq) = assets_val.as_sequence_mut()
     {
         let before = assets_seq.len();
@@ -529,18 +516,10 @@ fn analyze_manifest(
     check_reserved_tools(&map, &target_label, &mut diagnostics);
 
     // Check `runtime.abi_version: 1` -> bump diagnostic to 2.
-    if let Some(runtime_map) = map
-        .get_mut(Value::String("runtime".to_owned()))
-        .and_then(Value::as_mapping_mut)
-        && runtime_map
-            .get(Value::String("abi_version".to_owned()))
-            .and_then(Value::as_u64)
-            == Some(1)
+    if let Some(runtime_map) = map.get_mut("runtime").and_then(Value::as_mapping_mut)
+        && runtime_map.get("abi_version").and_then(Value::as_u64) == Some(1)
     {
-        runtime_map.insert(
-            Value::String("abi_version".to_owned()),
-            Value::Number(2u64.into()),
-        );
+        runtime_map.insert("abi_version".into(), Value::Number(2u64.into()));
         changed = true;
         reasons.push("bumped `runtime.abi_version` from `1` to `2`".to_owned());
         diagnostics.push(BundleDiagnostic {
@@ -564,26 +543,22 @@ fn analyze_manifest(
     }
 
     // Rebuild YAML with `kind` followed by `schema_version: 2`.
-    let kind_val = map.remove(Value::String("kind".to_owned()));
-    map.remove(Value::String("schema_version".to_owned()));
+    let kind_val = map.remove("kind");
+    map.remove("schema_version");
     let mut ordered = Mapping::with_capacity(map.len() + 2);
     if let Some(k) = kind_val {
-        ordered.insert(Value::String("kind".to_owned()), k);
+        ordered.insert("kind".into(), k);
     }
     ordered.insert(
-        Value::String("schema_version".to_owned()),
+        "schema_version".into(),
         Value::Number(BUNDLE_SCHEMA_VERSION_V2.into()),
     );
     for (k, v) in map {
         ordered.insert(k, v);
     }
 
-    let rendered_yaml = serde_norway::to_string(&Value::Mapping(ordered)).map_err(|source| {
-        MigrationError::Yaml {
-            context: format!("serialize upgraded {}", manifest_path.display()),
-            source,
-        }
-    })?;
+    let rendered_yaml = serde_norway::to_string(&Value::Mapping(ordered))
+        .context(format!("serialize upgraded {}", manifest_path.display()))?;
     let new_content = if let Some(body) = markdown_body {
         format!("---\n{rendered_yaml}---\n{body}")
     } else {
@@ -620,15 +595,12 @@ fn migrate_extensions_block(
     };
 
     let mut new_assets: Vec<Value> = manifest
-        .remove(Value::String("assets".to_owned()))
+        .remove("assets")
         .and_then(|v| v.as_sequence().cloned())
         .unwrap_or_default();
 
     // 1. `extensions.files` -> `assets` (excluding `exposure.yaml`).
-    if let Some(files) = ext
-        .get(Value::String("files".to_owned()))
-        .and_then(Value::as_sequence)
-    {
+    if let Some(files) = ext.get("files").and_then(Value::as_sequence) {
         for item in files {
             if is_exposure_resource(item) {
                 diagnostics.push(BundleDiagnostic {
@@ -643,57 +615,43 @@ fn migrate_extensions_block(
     }
 
     let js_items = ext
-        .get(Value::String("js".to_owned()))
+        .get("js")
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default();
     let rust_items = ext
-        .get(Value::String("rust".to_owned()))
+        .get("rust")
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default();
     let lib_items = ext
-        .get(Value::String("libraries".to_owned()))
+        .get("libraries")
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default();
-    let process_map = ext
-        .get(Value::String("process".to_owned()))
-        .and_then(Value::as_mapping);
+    let process_map = ext.get("process").and_then(Value::as_mapping);
 
-    let has_runtime = manifest.contains_key(Value::String("runtime".to_owned()));
+    let has_runtime = manifest.contains_key("runtime");
 
     // 2. Translate `extensions.process` / `extensions.js` / `extensions.libraries`.
     if let Some(proc) = process_map {
-        let kind = proc
-            .get(Value::String("kind".to_owned()))
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let kind = proc.get("kind").and_then(Value::as_str).unwrap_or("");
         match kind {
             "bun" => {
                 if !has_runtime {
                     let mut rt = Mapping::new();
-                    rt.insert(
-                        Value::String("kind".to_owned()),
-                        Value::String("js".to_owned()),
-                    );
-                    rt.insert(
-                        Value::String("mode".to_owned()),
-                        Value::String("process".to_owned()),
-                    );
+                    rt.insert("kind".into(), "js".into());
+                    rt.insert("mode".into(), "process".into());
                     if let Some(entry_path) = js_items.first().and_then(resource_path) {
-                        rt.insert(
-                            Value::String("entry".to_owned()),
-                            Value::String(entry_path.to_owned()),
-                        );
+                        rt.insert("entry".into(), Value::String(entry_path.to_owned()));
                     }
-                    if let Some(cmd) = proc.get(Value::String("command".to_owned())) {
-                        rt.insert(Value::String("command".to_owned()), cmd.clone());
+                    if let Some(cmd) = proc.get("command") {
+                        rt.insert("command".into(), cmd.clone());
                     }
-                    if let Some(timeout) = proc.get(Value::String("timeout_ms".to_owned())) {
-                        rt.insert(Value::String("timeout_ms".to_owned()), timeout.clone());
+                    if let Some(timeout) = proc.get("timeout_ms") {
+                        rt.insert("timeout_ms".into(), timeout.clone());
                     }
-                    manifest.insert(Value::String("runtime".to_owned()), Value::Mapping(rt));
+                    manifest.insert("runtime".into(), Value::Mapping(rt));
                     for item in js_items.into_iter().skip(1) {
                         new_assets.push(item);
                     }
@@ -706,21 +664,15 @@ fn migrate_extensions_block(
             "claude" => {
                 if !has_runtime {
                     let mut rt = Mapping::new();
-                    rt.insert(
-                        Value::String("kind".to_owned()),
-                        Value::String("js".to_owned()),
-                    );
-                    rt.insert(
-                        Value::String("mode".to_owned()),
-                        Value::String("claude".to_owned()),
-                    );
-                    if let Some(cmd) = proc.get(Value::String("command".to_owned())) {
-                        rt.insert(Value::String("command".to_owned()), cmd.clone());
+                    rt.insert("kind".into(), "js".into());
+                    rt.insert("mode".into(), "claude".into());
+                    if let Some(cmd) = proc.get("command") {
+                        rt.insert("command".into(), cmd.clone());
                     }
-                    if let Some(timeout) = proc.get(Value::String("timeout_ms".to_owned())) {
-                        rt.insert(Value::String("timeout_ms".to_owned()), timeout.clone());
+                    if let Some(timeout) = proc.get("timeout_ms") {
+                        rt.insert("timeout_ms".into(), timeout.clone());
                     }
-                    manifest.insert(Value::String("runtime".to_owned()), Value::Mapping(rt));
+                    manifest.insert("runtime".into(), Value::Mapping(rt));
                 }
             }
             "rust" => {
@@ -741,19 +693,10 @@ fn migrate_extensions_block(
     } else if !js_items.is_empty() {
         if !has_runtime && let Some(entry_path) = js_items.first().and_then(resource_path) {
             let mut rt = Mapping::new();
-            rt.insert(
-                Value::String("kind".to_owned()),
-                Value::String("js".to_owned()),
-            );
-            rt.insert(
-                Value::String("mode".to_owned()),
-                Value::String("managed".to_owned()),
-            );
-            rt.insert(
-                Value::String("entry".to_owned()),
-                Value::String(entry_path.to_owned()),
-            );
-            manifest.insert(Value::String("runtime".to_owned()), Value::Mapping(rt));
+            rt.insert("kind".into(), "js".into());
+            rt.insert("mode".into(), "managed".into());
+            rt.insert("entry".into(), Value::String(entry_path.to_owned()));
+            manifest.insert("runtime".into(), Value::Mapping(rt));
             // Additional JS modules beyond the entry file stay packaged as assets.
             for item in js_items.into_iter().skip(1) {
                 new_assets.push(item);
@@ -766,23 +709,11 @@ fn migrate_extensions_block(
     } else if !lib_items.is_empty() {
         if !has_runtime && let Some(lib_path) = lib_items.first().and_then(resource_path) {
             let mut rt = Mapping::new();
-            rt.insert(
-                Value::String("kind".to_owned()),
-                Value::String("native".to_owned()),
-            );
-            rt.insert(
-                Value::String("abi_version".to_owned()),
-                Value::Number(2u64.into()),
-            );
-            rt.insert(
-                Value::String("library".to_owned()),
-                Value::String(lib_path.to_owned()),
-            );
-            rt.insert(
-                Value::String("capabilities".to_owned()),
-                Value::Sequence(vec![Value::String("tools".to_owned())]),
-            );
-            manifest.insert(Value::String("runtime".to_owned()), Value::Mapping(rt));
+            rt.insert("kind".into(), "native".into());
+            rt.insert("abi_version".into(), Value::Number(2u64.into()));
+            rt.insert("library".into(), Value::String(lib_path.to_owned()));
+            rt.insert("capabilities".into(), Value::Sequence(vec!["tools".into()]));
+            manifest.insert("runtime".into(), Value::Mapping(rt));
         }
         diagnostics.push(BundleDiagnostic {
             severity: DiagnosticSeverity::Warning,
@@ -800,17 +731,14 @@ fn migrate_extensions_block(
     }
 
     if !new_assets.is_empty() {
-        manifest.insert(
-            Value::String("assets".to_owned()),
-            Value::Sequence(new_assets),
-        );
+        manifest.insert("assets".into(), Value::Sequence(new_assets));
     }
 }
 
 fn resource_path(value: &Value) -> Option<&str> {
     value
         .as_mapping()
-        .and_then(|m| m.get(Value::String("path".to_owned())))
+        .and_then(|m| m.get("path"))
         .and_then(Value::as_str)
 }
 
@@ -818,12 +746,9 @@ fn is_exposure_resource(value: &Value) -> bool {
     let Some(map) = value.as_mapping() else {
         return false;
     };
-    let id_is_exposure = map
-        .get(Value::String("id".to_owned()))
-        .and_then(Value::as_str)
-        == Some("exposure");
+    let id_is_exposure = map.get("id").and_then(Value::as_str) == Some("exposure");
     let path_is_exposure = map
-        .get(Value::String("path".to_owned()))
+        .get("path")
         .and_then(Value::as_str)
         .is_some_and(|p| p == "exposure.yaml" || p.ends_with("/exposure.yaml"));
     id_is_exposure || path_is_exposure
@@ -835,9 +760,9 @@ fn check_reserved_tools(
     diagnostics: &mut Vec<BundleDiagnostic>,
 ) {
     let Some(tools) = manifest
-        .get(Value::String("resources".to_owned()))
+        .get("resources")
         .and_then(Value::as_mapping)
-        .and_then(|r| r.get(Value::String("tools".to_owned())))
+        .and_then(|r| r.get("tools"))
         .and_then(Value::as_sequence)
     else {
         return;
@@ -846,9 +771,7 @@ fn check_reserved_tools(
         let Some(map) = tool.as_mapping() else {
             continue;
         };
-        if let Some(id) = map
-            .get(Value::String("id".to_owned()))
-            .and_then(Value::as_str)
+        if let Some(id) = map.get("id").and_then(Value::as_str)
             && RESERVED_KERNEL_TOOLS.contains(&id)
         {
             diagnostics.push(BundleDiagnostic {
@@ -859,10 +782,7 @@ fn check_reserved_tools(
                 ),
             });
         }
-        if let Some(aliases) = map
-            .get(Value::String("aliases".to_owned()))
-            .and_then(Value::as_sequence)
-        {
+        if let Some(aliases) = map.get("aliases").and_then(Value::as_sequence) {
             for alias in aliases.iter().filter_map(Value::as_str) {
                 if RESERVED_KERNEL_TOOLS.contains(&alias) {
                     diagnostics.push(BundleDiagnostic {
@@ -908,20 +828,16 @@ impl RegistryStagingCopy {
             .and_then(|n| n.to_str())
             .unwrap_or("hya-reg-stage");
         let dir = std::env::temp_dir().join(format!("hya-migration-{leaf}"));
-        fs::create_dir_all(&dir)
-            .map_err(|err| MigrationError::io(&dir, "create staging registry dir", err))?;
+        fs::create_dir_all(&dir).io_context(&dir, "create staging registry dir")?;
         let dst = dir.join("registry.sqlite3");
-        fs::copy(source, &dst)
-            .map_err(|err| MigrationError::io(source, "copy registry.sqlite3 to staging", err))?;
+        fs::copy(source, &dst).io_context(source, "copy registry.sqlite3 to staging")?;
         let [src_wal, src_shm] = sqlite_sidecar_paths(source);
         let [dst_wal, dst_shm] = sqlite_sidecar_paths(&dst);
         if src_wal.exists() {
-            fs::copy(&src_wal, &dst_wal)
-                .map_err(|err| MigrationError::io(&src_wal, "copy registry wal", err))?;
+            fs::copy(&src_wal, &dst_wal).io_context(&src_wal, "copy registry wal")?;
         }
         if src_shm.exists() {
-            fs::copy(&src_shm, &dst_shm)
-                .map_err(|err| MigrationError::io(&src_shm, "copy registry shm", err))?;
+            fs::copy(&src_shm, &dst_shm).io_context(&src_shm, "copy registry shm")?;
         }
         Ok(Self { dir, db_path: dst })
     }
@@ -950,23 +866,16 @@ async fn check_registry(path: &Path) -> Result<RegistryCheckReport> {
         .filename(&staging.db_path)
         .create_if_missing(false)
         .busy_timeout(Duration::from_secs(5));
-    let mut conn =
-        SqliteConnection::connect_with(&opts)
-            .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: format!("open staging copy of {}", path.display()),
-                source: err,
-            })?;
+    let mut conn = SqliteConnection::connect_with(&opts)
+        .await
+        .context(format!("open staging copy of {}", path.display()))?;
 
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )
     .fetch_all(&mut conn)
     .await
-    .map_err(|err| MigrationError::Sqlx {
-        context: "list registry tables".to_owned(),
-        source: err,
-    })?;
+    .context("list registry tables")?;
     let has_table = |name: &str| tables.iter().any(|t| t == name);
 
     let mut diagnostics = Vec::new();
@@ -979,34 +888,21 @@ async fn check_registry(path: &Path) -> Result<RegistryCheckReport> {
         )
         .fetch_all(&mut conn)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "read installed_bundle".to_owned(),
-            source: err,
-        })?;
+        .context("read installed_bundle")?;
         installed_count = rows.len();
         for row in rows {
-            let bundle_id: String =
-                row.try_get("bundle_id")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read installed_bundle.bundle_id".to_owned(),
-                        source: err,
-                    })?;
-            let version: String = row.try_get("version").map_err(|err| MigrationError::Sqlx {
-                context: "read installed_bundle.version".to_owned(),
-                source: err,
-            })?;
-            let prepared_digest: String =
-                row.try_get("prepared_digest")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read installed_bundle.prepared_digest".to_owned(),
-                        source: err,
-                    })?;
-            let prepared_bytes: Vec<u8> =
-                row.try_get("prepared_bytes")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read installed_bundle.prepared_bytes".to_owned(),
-                        source: err,
-                    })?;
+            let bundle_id: String = row
+                .try_get("bundle_id")
+                .context("read installed_bundle.bundle_id")?;
+            let version: String = row
+                .try_get("version")
+                .context("read installed_bundle.version")?;
+            let prepared_digest: String = row
+                .try_get("prepared_digest")
+                .context("read installed_bundle.prepared_digest")?;
+            let prepared_bytes: Vec<u8> = row
+                .try_get("prepared_bytes")
+                .context("read installed_bundle.prepared_bytes")?;
 
             match PreparedCatalog::decode(&prepared_bytes, &prepared_digest) {
                 Ok(_) => {}
@@ -1038,10 +934,7 @@ async fn check_registry(path: &Path) -> Result<RegistryCheckReport> {
             sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
                 .fetch_all(&mut conn)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: "read bundle_disabled".to_owned(),
-                    source: err,
-                })?;
+                .context("read bundle_disabled")?;
         for id in disabled {
             match remap_bundle_id(&id) {
                 BundleIdRemap::Remapped { from, to } => {
@@ -1123,46 +1016,33 @@ async fn run_registry_migration(
     temp_target: &Path,
 ) -> Result<RegistryMigrationOutcome> {
     // Copy source registry (and WAL/SHM) to `temp_target` so mutation is atomic.
-    fs::copy(source_path, temp_target)
-        .map_err(|err| MigrationError::io(source_path, "copy registry to temp file", err))?;
+    fs::copy(source_path, temp_target).io_context(source_path, "copy registry to temp file")?;
     let [src_wal, src_shm] = sqlite_sidecar_paths(source_path);
     let [dst_wal, dst_shm] = sqlite_sidecar_paths(temp_target);
     if src_wal.exists() {
-        fs::copy(&src_wal, &dst_wal)
-            .map_err(|err| MigrationError::io(&src_wal, "copy registry wal to temp", err))?;
+        fs::copy(&src_wal, &dst_wal).io_context(&src_wal, "copy registry wal to temp")?;
     }
     if src_shm.exists() {
-        fs::copy(&src_shm, &dst_shm)
-            .map_err(|err| MigrationError::io(&src_shm, "copy registry shm to temp", err))?;
+        fs::copy(&src_shm, &dst_shm).io_context(&src_shm, "copy registry shm to temp")?;
     }
 
     let opts = SqliteConnectOptions::new()
         .filename(temp_target)
         .create_if_missing(false)
         .busy_timeout(Duration::from_secs(5));
-    let mut conn =
-        SqliteConnection::connect_with(&opts)
-            .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: format!("open temp registry {}", temp_target.display()),
-                source: err,
-            })?;
+    let mut conn = SqliteConnection::connect_with(&opts)
+        .await
+        .context(format!("open temp registry {}", temp_target.display()))?;
 
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )
     .fetch_all(&mut conn)
     .await
-    .map_err(|err| MigrationError::Sqlx {
-        context: "list temp registry tables".to_owned(),
-        source: err,
-    })?;
+    .context("list temp registry tables")?;
     let has_table = |name: &str| tables.iter().any(|t| t == name);
 
-    let mut tx = conn.begin().await.map_err(|err| MigrationError::Sqlx {
-        context: "begin registry migration tx".to_owned(),
-        source: err,
-    })?;
+    let mut tx = conn.begin().await.context("begin registry migration tx")?;
 
     let mut disabled_remapped = 0usize;
     let mut rows_upgraded = 0usize;
@@ -1174,10 +1054,7 @@ async fn run_registry_migration(
             sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
                 .fetch_all(&mut *tx)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: "read bundle_disabled".to_owned(),
-                    source: err,
-                })?;
+                .context("read bundle_disabled")?;
         for id in disabled {
             match remap_bundle_id(&id) {
                 BundleIdRemap::Remapped { from, to } => {
@@ -1185,19 +1062,13 @@ async fn run_registry_migration(
                         .bind(&from)
                         .execute(&mut *tx)
                         .await
-                        .map_err(|err| MigrationError::Sqlx {
-                            context: format!("delete legacy disabled `{from}`"),
-                            source: err,
-                        })?;
+                        .context(format!("delete legacy disabled `{from}`"))?;
                     for target in to {
                         sqlx::query("INSERT OR IGNORE INTO bundle_disabled (bundle_id) VALUES (?)")
                             .bind(target)
                             .execute(&mut *tx)
                             .await
-                            .map_err(|err| MigrationError::Sqlx {
-                                context: format!("insert remapped disabled `{target}`"),
-                                source: err,
-                            })?;
+                            .context(format!("insert remapped disabled `{target}`"))?;
                     }
                     disabled_remapped += 1;
                 }
@@ -1206,10 +1077,7 @@ async fn run_registry_migration(
                         .bind(&from)
                         .execute(&mut *tx)
                         .await
-                        .map_err(|err| MigrationError::Sqlx {
-                            context: format!("delete promoted disabled `{from}`"),
-                            source: err,
-                        })?;
+                        .context(format!("delete promoted disabled `{from}`"))?;
                     disabled_remapped += 1;
                 }
                 BundleIdRemap::Unchanged(_) => {}
@@ -1223,33 +1091,16 @@ async fn run_registry_migration(
         )
         .fetch_all(&mut *tx)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "read installed_bundle for upgrade".to_owned(),
-            source: err,
-        })?;
+        .context("read installed_bundle for upgrade")?;
         for row in rows {
-            let bundle_id: String =
-                row.try_get("bundle_id")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read bundle_id".to_owned(),
-                        source: err,
-                    })?;
-            let version: String = row.try_get("version").map_err(|err| MigrationError::Sqlx {
-                context: "read version".to_owned(),
-                source: err,
-            })?;
-            let prepared_digest: String =
-                row.try_get("prepared_digest")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read prepared_digest".to_owned(),
-                        source: err,
-                    })?;
-            let prepared_bytes: Vec<u8> =
-                row.try_get("prepared_bytes")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read prepared_bytes".to_owned(),
-                        source: err,
-                    })?;
+            let bundle_id: String = row.try_get("bundle_id").context("read bundle_id")?;
+            let version: String = row.try_get("version").context("read version")?;
+            let prepared_digest: String = row
+                .try_get("prepared_digest")
+                .context("read prepared_digest")?;
+            let prepared_bytes: Vec<u8> = row
+                .try_get("prepared_bytes")
+                .context("read prepared_bytes")?;
 
             if PreparedCatalog::decode(&prepared_bytes, &prepared_digest).is_ok() {
                 continue;
@@ -1266,10 +1117,7 @@ async fn run_registry_migration(
                 .bind(&bundle_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: format!("update upgraded installed_bundle `{bundle_id}`"),
-                    source: err,
-                })?;
+                .context(format!("update upgraded installed_bundle `{bundle_id}`"))?;
                 rows_upgraded += 1;
                 diagnostics.push(BundleDiagnostic {
                     severity: DiagnosticSeverity::Info,
@@ -1298,24 +1146,15 @@ async fn run_registry_migration(
         )
         .execute(&mut *tx)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "bump bundle_registry_generation".to_owned(),
-            source: err,
-        })?;
+        .context("bump bundle_registry_generation")?;
     }
 
-    tx.commit().await.map_err(|err| MigrationError::Sqlx {
-        context: "commit registry migration tx".to_owned(),
-        source: err,
-    })?;
+    tx.commit().await.context("commit registry migration tx")?;
 
     let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_all(&mut conn)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "registry PRAGMA integrity_check".to_owned(),
-            source: err,
-        })?;
+        .context("registry PRAGMA integrity_check")?;
     if integrity != ["ok"] {
         return Err(MigrationError::DatabaseIntegrity {
             path: source_path.to_path_buf(),

@@ -7,74 +7,30 @@ use crate::bundle_tooling::project_install::{ProjectBundle, find_project_bundle}
 use crate::server::BundleListing;
 use hya_bundle::Bundle;
 
-use super::{
-    Scope, ScopeFilter, hex_digest, installed_record_if_exists, project_bundles_dir, project_dir,
-};
+use super::{ReadScope, WriteScope, installed_record_if_exists, project_bundles_dir, project_dir};
 use crate::bundle_tooling::admin as bundle_admin;
 
 pub(super) fn info_file(package: &Path, json: bool) -> anyhow::Result<()> {
-    if json {
-        bundle_admin::validate_package_path(package)?;
-        let inspection = bundle_admin::inspect_package(package)?;
-        let [bundle] = inspection.prepared.bundles() else {
-            anyhow::bail!("public package must contain exactly one bundle")
-        };
-        let identity = bundle.identity();
-        let value = bundle_info_json(
-            bundle,
-            "package",
-            None,
-            "public-v1",
-            "inspected",
-            false,
-            None,
-            Some(hex_digest(&inspection.source_digest)),
-            inspection.prepared.digest(),
-            inspection.prepared.bundle_schemas(&identity.id),
-            inspection.prepared.bundle_process(&identity.id),
-            inspection.prepared.bundle_apis(&identity.id),
-            inspection.prepared.bundle_permission_modes(&identity.id),
-        );
-        println!("{}", serde_json::to_string_pretty(&value)?);
-        return Ok(());
-    }
-    print!("{}", format_info_file(package)?);
-    Ok(())
+    package_info(&inspect(package)?).print(json)
 }
 
-fn format_info_file(package: &Path) -> anyhow::Result<String> {
-    use std::fmt::Write as _;
+fn inspect(package: &Path) -> anyhow::Result<crate::bundle_tooling::PublicPackageInspection> {
     bundle_admin::validate_package_path(package)?;
-    let inspection = bundle_admin::inspect_package(package)?;
-    let [bundle] = inspection.prepared.bundles() else {
-        anyhow::bail!("public package must contain exactly one bundle")
-    };
-    let identity = bundle.identity();
-    let mut out = String::new();
-    let _ = writeln!(out, "format: public-v1");
-    let _ = writeln!(out, "name: {}", identity.id);
-    let _ = writeln!(out, "version: {}", identity.version);
-    let _ = writeln!(out, "publisher: {}", identity.publisher);
-    let _ = writeln!(out, "origin: package");
-    let _ = writeln!(out, "trust_tier: local");
-    let _ = writeln!(out, "state: inspected");
-    let _ = writeln!(out, "immutable: false");
-    let _ = writeln!(
-        out,
-        "source_digest: {}",
-        hex_digest(&inspection.source_digest)
-    );
-    let _ = writeln!(out, "prepared_digest: {}", inspection.prepared.digest());
-    write_static_info(
-        &mut out,
-        bundle,
-        ": ",
-        inspection.prepared.bundle_schemas(&identity.id),
-        inspection.prepared.bundle_process(&identity.id),
-        inspection.prepared.bundle_apis(&identity.id),
-        inspection.prepared.bundle_permission_modes(&identity.id),
-    );
-    Ok(out)
+    Ok(bundle_admin::inspect_package(package)?)
+}
+
+fn package_info(inspection: &crate::bundle_tooling::PublicPackageInspection) -> Info<'_> {
+    Info {
+        catalog: &inspection.prepared,
+        origin: "package",
+        scope: None,
+        trust_tier: "local",
+        format: "public-v1",
+        path: None,
+        state: "inspected",
+        source_digest: Some(hex::encode(inspection.source_digest)),
+        prepared_digest: inspection.prepared.digest(),
+    }
 }
 
 /// Every bundle across scopes as a `bundle list` row plus its search
@@ -104,22 +60,22 @@ async fn catalog_entries(
 
 /// Catalog entries narrowed to one scope, or all of them.
 async fn scoped_entries(
-    filter: Option<ScopeFilter>,
+    scope: ReadScope,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
     pure: bool,
 ) -> anyhow::Result<Vec<SearchEntry>> {
     let mut entries = catalog_entries(selection, pure).await?;
-    entries.retain(|entry| filter.is_none_or(|scope| entry.row.scope == scope.as_str()));
+    entries.retain(|entry| scope.admits(entry.row.scope));
     Ok(entries)
 }
 
 pub(super) async fn list(
-    filter: Option<ScopeFilter>,
+    scope: ReadScope,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
     pure: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let entries = scoped_entries(filter, selection, pure).await?;
+    let entries = scoped_entries(scope, selection, pure).await?;
     if json {
         let rows: Vec<serde_json::Value> =
             entries.iter().map(|entry| entry.row.to_json()).collect();
@@ -167,8 +123,8 @@ fn search_entry(listing: BundleListing) -> SearchEntry {
                 listing.state
             },
             scope: match listing.scope.as_str() {
-                bundle_admin::SCOPE_USER => Scope::User.as_str(),
-                bundle_admin::SCOPE_PROJECT => Scope::Project.as_str(),
+                bundle_admin::SCOPE_USER => WriteScope::User.as_str(),
+                bundle_admin::SCOPE_PROJECT => WriteScope::Project.as_str(),
                 _ => BUILTIN_SCOPE,
             },
             name: listing.id,
@@ -245,13 +201,13 @@ fn filter_search_entries<'a>(
 
 pub(super) async fn search(
     query: &str,
-    filter: Option<ScopeFilter>,
+    scope: ReadScope,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
     installed: bool,
     pure: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let mut entries = scoped_entries(filter, selection, pure).await?;
+    let mut entries = scoped_entries(scope, selection, pure).await?;
     if installed {
         entries.retain(|entry| entry.row.scope != BUILTIN_SCOPE);
     }
@@ -275,32 +231,28 @@ pub(super) async fn search(
     Ok(())
 }
 
-pub(super) async fn info(
-    bundle_id: &str,
-    filter: Option<ScopeFilter>,
-    json: bool,
-) -> anyhow::Result<()> {
+pub(super) async fn info(bundle_id: &str, scope: ReadScope, json: bool) -> anyhow::Result<()> {
     let not_found = || -> anyhow::Error {
         BundleRegistryError::BundleNotFound {
             bundle_id: bundle_id.to_string(),
         }
         .into()
     };
-    match filter {
-        Some(ScopeFilter::Builtin) => return Err(not_found()),
-        Some(ScopeFilter::User) => {
+    match scope {
+        ReadScope::Builtin => return Err(not_found()),
+        ReadScope::User => {
             return if info_installed(bundle_id, json).await? {
                 Ok(())
             } else {
                 Err(not_found())
             };
         }
-        Some(ScopeFilter::Project) => {
+        ReadScope::Project => {
             let bundle = bundle_admin::project_bundle(&project_dir()?, bundle_id)?;
             info_project(&bundle, json)?;
             return Ok(());
         }
-        None => {}
+        ReadScope::All => {}
     }
     if let Ok(bundle) = find_project_bundle(&project_dir()?, bundle_id) {
         info_project(&bundle, json)?;
@@ -316,256 +268,201 @@ async fn info_installed(bundle_id: &str, json: bool) -> anyhow::Result<bool> {
     let Some((loaded, enabled)) = installed_record_if_exists(bundle_id).await? else {
         return Ok(false);
     };
-    let record = &loaded.record;
-    let prepared = &loaded.prepared;
-    let bundle = &prepared.bundles()[0];
-    let state = if enabled { "active" } else { "disabled" };
-    if json {
-        let value = bundle_info_json(
-            bundle,
-            "installed",
-            Some("user"),
-            "public-v1",
-            state,
-            false,
-            None,
-            Some(hex_digest(&record.source_digest)),
-            &record.prepared_digest,
-            prepared.bundle_schemas(bundle_id),
-            prepared.bundle_process(bundle_id),
-            prepared.bundle_apis(bundle_id),
-            prepared.bundle_permission_modes(bundle_id),
-        );
-        println!("{}", serde_json::to_string_pretty(&value)?);
-        return Ok(true);
+    Info {
+        catalog: &loaded.prepared,
+        origin: "installed",
+        scope: Some("user"),
+        trust_tier: crate::app::bundle_registry::trust_tier_label(loaded.trust_tier),
+        format: "public-v1",
+        path: None,
+        state: if enabled { "active" } else { "disabled" },
+        source_digest: Some(hex::encode(loaded.record.source_digest)),
+        prepared_digest: &loaded.record.prepared_digest,
     }
-    let identity = bundle.identity();
-    println!("name={}", identity.id);
-    println!("version={}", identity.version);
-    println!("publisher={}", identity.publisher);
-    println!("origin=installed");
-    println!("scope=user");
-    println!(
-        "trust_tier={}",
-        crate::app::bundle_registry::trust_tier_label(loaded.trust_tier)
-    );
-    println!("format=public-v1");
-    println!("state={state}");
-    println!("immutable=false");
-    println!("source_digest={}", hex_digest(&record.source_digest));
-    println!("prepared_digest={}", record.prepared_digest);
-    print_static_info(
-        bundle,
-        "=",
-        prepared.bundle_schemas(bundle_id),
-        prepared.bundle_process(bundle_id),
-        prepared.bundle_apis(bundle_id),
-        prepared.bundle_permission_modes(bundle_id),
-    );
+    .print(json)?;
     Ok(true)
 }
 
 fn info_project(bundle: &ProjectBundle, json: bool) -> anyhow::Result<()> {
-    let prepared = bundle.prepared();
-    let prepared_bundle = bundle.bundle();
-    let identity = prepared_bundle.identity();
-    if json {
-        let value = bundle_info_json(
-            prepared_bundle,
-            "project",
-            Some("project"),
-            "source",
-            "active",
-            false,
-            Some(bundle.dir().display().to_string()),
-            None,
-            prepared.digest(),
-            prepared.bundle_schemas(&identity.id),
-            prepared.bundle_process(&identity.id),
-            prepared.bundle_apis(&identity.id),
-            prepared.bundle_permission_modes(&identity.id),
-        );
-        println!("{}", serde_json::to_string_pretty(&value)?);
-        return Ok(());
+    Info {
+        catalog: bundle.prepared(),
+        origin: "project",
+        scope: Some("project"),
+        trust_tier: "local",
+        format: "source",
+        path: Some(bundle.dir().display().to_string()),
+        state: "active",
+        source_digest: None,
+        prepared_digest: bundle.prepared().digest(),
     }
-    println!("name={}", identity.id);
-    println!("version={}", identity.version);
-    println!("publisher={}", identity.publisher);
-    println!("origin=project");
-    println!("scope=project");
-    println!("trust_tier=local");
-    println!("format=source");
-    println!("path={}", bundle.dir().display());
-    println!("state=active");
-    println!("immutable=false");
-    println!("prepared_digest={}", prepared.digest());
-    print_static_info(
-        prepared_bundle,
-        "=",
-        prepared.bundle_schemas(&identity.id),
-        prepared.bundle_process(&identity.id),
-        prepared.bundle_apis(&identity.id),
-        prepared.bundle_permission_modes(&identity.id),
-    );
-    Ok(())
+    .print(json)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bundle_info_json(
-    bundle: &Bundle,
-    origin: &str,
-    scope: Option<&str>,
-    format: &str,
-    state: &str,
-    immutable: bool,
+/// One `bundle info` subject: its prepared catalog plus where it came from.
+struct Info<'a> {
+    catalog: &'a hya_bundle::PreparedCatalog,
+    origin: &'static str,
+    scope: Option<&'static str>,
+    trust_tier: &'a str,
+    format: &'static str,
     path: Option<String>,
+    state: &'static str,
     source_digest: Option<String>,
-    prepared_digest: &str,
-    schemas: &[hya_bundle::PreparedSchema],
-    process: Option<&hya_bundle::PreparedProcessExtension>,
-    apis: &[hya_bundle::PreparedApi],
-    permission_modes: &[hya_bundle::PreparedPermissionMode],
-) -> serde_json::Value {
-    let identity = bundle.identity();
-    serde_json::json!({
-        "name": identity.id,
-        "version": identity.version,
-        "publisher": identity.publisher,
-        "origin": origin,
-        "scope": scope,
-        "format": format,
-        "path": path,
-        "state": state,
-        "immutable": immutable,
-        "source_digest": source_digest,
-        "prepared_digest": prepared_digest,
-        "kind": bundle.kind().as_str(),
-        "agents": bundle.agents().iter().map(|a| &a.id).collect::<Vec<_>>(),
-        "skills": bundle.skills().iter().map(|s| &s.stable_id).collect::<Vec<_>>(),
-        "commands": bundle.commands().iter().map(|c| &c.stable_id).collect::<Vec<_>>(),
-        "tools": bundle.tools().iter().map(|t| &t.stable_id).collect::<Vec<_>>(),
-        "mcp": bundle.mcp().iter().map(|m| &m.stable_id).collect::<Vec<_>>(),
-        "hooks": bundle.hooks().iter().map(|h| &h.stable_id).collect::<Vec<_>>(),
-        "extensions": bundle.extensions().iter().map(|e| &e.stable_id).collect::<Vec<_>>(),
-        "schemas": schemas.iter().map(|s| serde_json::json!({
-            "scheme": s.scheme, "tool": s.tool, "writable": s.writable
-        })).collect::<Vec<_>>(),
-        "process": process.map(|p| serde_json::json!({
-            "kind": p.kind.as_str(), "command": p.command
-        })),
-        "apis": apis.iter().map(|a| serde_json::json!({
-            "id": a.id, "method": a.method.to_string(), "scope": a.scope.to_string(),
-            "path": a.path.as_str(), "description": a.description
-        })).collect::<Vec<_>>(),
-        "permission_modes": permission_modes.iter().map(|m| serde_json::json!({
-            "id": m.id, "title": m.title, "description": m.description
-        })).collect::<Vec<_>>(),
-    })
+    prepared_digest: &'a str,
 }
 
-/// Print the static metadata of one prepared bundle, including its declared
-/// schemas, optional `extensions.process` declaration, API endpoints, and
-/// mcp entries. The declaration lines print only when non-empty.
-fn print_static_info(
-    bundle: &Bundle,
-    separator: &str,
-    schemas: &[hya_bundle::PreparedSchema],
-    process: Option<&hya_bundle::PreparedProcessExtension>,
-    apis: &[hya_bundle::PreparedApi],
-    permission_modes: &[hya_bundle::PreparedPermissionMode],
-) {
-    let mut out = String::new();
-    write_static_info(
-        &mut out,
-        bundle,
-        separator,
-        schemas,
-        process,
-        apis,
-        permission_modes,
-    );
-    print!("{out}");
-}
+impl Info<'_> {
+    fn print(&self, json: bool) -> anyhow::Result<()> {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&self.json())?);
+        } else {
+            print!("{}", self.text());
+        }
+        Ok(())
+    }
 
-fn write_static_info(
-    out: &mut String,
-    bundle: &Bundle,
-    separator: &str,
-    schemas: &[hya_bundle::PreparedSchema],
-    process: Option<&hya_bundle::PreparedProcessExtension>,
-    apis: &[hya_bundle::PreparedApi],
-    permission_modes: &[hya_bundle::PreparedPermissionMode],
-) {
-    use std::fmt::Write as _;
-    let _ = writeln!(out, "kind{separator}{}", bundle.kind().as_str());
-    for agent in bundle.agents() {
-        let _ = writeln!(out, "agent{separator}{}", agent.id);
+    fn bundle(&self) -> &Bundle {
+        &self.catalog.bundles()[0]
     }
-    for skill in bundle.skills() {
-        let _ = writeln!(out, "skill{separator}{}", skill.stable_id);
+
+    fn json(&self) -> serde_json::Value {
+        let bundle = self.bundle();
+        let identity = bundle.identity();
+        let id = &identity.id;
+        serde_json::json!({
+            "name": id,
+            "version": identity.version,
+            "publisher": identity.publisher,
+            "origin": self.origin,
+            "scope": self.scope,
+            "format": self.format,
+            "path": self.path,
+            "state": self.state,
+            "immutable": false,
+            "source_digest": self.source_digest,
+            "prepared_digest": self.prepared_digest,
+            "kind": bundle.kind().as_str(),
+            "agents": bundle.agents().iter().map(|a| &a.id).collect::<Vec<_>>(),
+            "skills": bundle.skills().iter().map(|s| &s.stable_id).collect::<Vec<_>>(),
+            "commands": bundle.commands().iter().map(|c| &c.stable_id).collect::<Vec<_>>(),
+            "tools": bundle.tools().iter().map(|t| &t.stable_id).collect::<Vec<_>>(),
+            "mcp": bundle.mcp().iter().map(|m| &m.stable_id).collect::<Vec<_>>(),
+            "hooks": bundle.hooks().iter().map(|h| &h.stable_id).collect::<Vec<_>>(),
+            "extensions": bundle.extensions().iter().map(|e| &e.stable_id).collect::<Vec<_>>(),
+            "schemas": self.catalog.bundle_schemas(id).iter().map(|s| serde_json::json!({
+                "scheme": s.scheme, "tool": s.tool, "writable": s.writable
+            })).collect::<Vec<_>>(),
+            "process": self.catalog.bundle_process(id).map(|p| serde_json::json!({
+                "kind": p.kind.as_str(), "command": p.command
+            })),
+            "apis": self.catalog.bundle_apis(id).iter().map(|a| serde_json::json!({
+                "id": a.id, "method": a.method.to_string(), "scope": a.scope.to_string(),
+                "path": a.path.as_str(), "description": a.description
+            })).collect::<Vec<_>>(),
+            "permission_modes": self.catalog.bundle_permission_modes(id).iter().map(|m| serde_json::json!({
+                "id": m.id, "title": m.title, "description": m.description
+            })).collect::<Vec<_>>(),
+        })
     }
-    for command in bundle.commands() {
-        let _ = writeln!(out, "command{separator}{}", command.stable_id);
-    }
-    for tool in bundle.tools() {
-        let _ = writeln!(out, "tool{separator}{}", tool.stable_id);
-    }
-    for mcp in bundle.mcp() {
-        let _ = writeln!(out, "mcp{separator}{}", mcp.stable_id);
-    }
-    for hook in bundle.hooks() {
-        let _ = writeln!(out, "hook{separator}{}", hook.stable_id);
-    }
-    for extension in bundle.extensions() {
-        let _ = writeln!(out, "extension{separator}{}", extension.stable_id);
-    }
-    for schema in schemas {
-        let _ = writeln!(
-            out,
-            "schema{separator}{scheme} tool={tool} writable={writable}",
-            scheme = schema.scheme,
-            tool = schema.tool,
-            writable = schema.writable
-        );
-    }
-    if let Some(process) = process {
-        let _ = writeln!(
-            out,
-            "process{separator}{kind} command={command}",
-            kind = process.kind.as_str(),
-            command = process.command.join(" ")
-        );
-    }
-    for api in apis {
-        let mut line = format!(
-            "api{separator}{method} {scope} {path} id={id}",
-            method = api.method,
-            scope = api.scope,
-            path = api.path,
-            id = api.id
-        );
-        if let Some(schema) = &api.request_schema {
-            line.push_str(&format!(" request_schema={schema}"));
+
+    /// The text form: a package prints `key: value` lines led by `format`; installed and
+    /// project bundles print `key=value`. Declaration lines print only when non-empty.
+    fn text(&self) -> String {
+        use std::fmt::Write as _;
+        let package = self.origin == "package";
+        let sep = if package { ": " } else { "=" };
+        let bundle = self.bundle();
+        let identity = bundle.identity();
+        let id = &identity.id;
+        let mut header: Vec<(&str, String)> = Vec::new();
+        if package {
+            header.push(("format", self.format.into()));
         }
-        if let Some(schema) = &api.response_schema {
-            line.push_str(&format!(" response_schema={schema}"));
+        header.extend([
+            ("name", id.to_string()),
+            ("version", identity.version.to_string()),
+            ("publisher", identity.publisher.to_string()),
+            ("origin", self.origin.into()),
+        ]);
+        if let Some(scope) = self.scope {
+            header.push(("scope", scope.into()));
         }
-        if !api.description.is_empty() {
-            line.push_str(&format!(" description={}", api.description));
+        header.push(("trust_tier", self.trust_tier.into()));
+        if !package {
+            header.push(("format", self.format.into()));
         }
-        let _ = writeln!(out, "{line}");
-    }
-    for mode in permission_modes {
-        let mut line = format!(
-            "permission_mode{separator}{bundle}/{id} title={title}",
-            bundle = bundle.identity().id,
-            id = mode.id,
-            title = mode.title
-        );
-        if !mode.description.is_empty() {
-            line.push_str(&format!(" description={}", mode.description));
+        if let Some(path) = &self.path {
+            header.push(("path", path.clone()));
         }
-        let _ = writeln!(out, "{line}");
+        header.extend([("state", self.state.into()), ("immutable", "false".into())]);
+        if let Some(digest) = &self.source_digest {
+            header.push(("source_digest", digest.clone()));
+        }
+        header.push(("prepared_digest", self.prepared_digest.into()));
+        header.push(("kind", bundle.kind().as_str().into()));
+        let mut out = String::new();
+        for (key, value) in header {
+            let _ = writeln!(out, "{key}{sep}{value}");
+        }
+        // Component ids in the same order and spelling as the JSON arrays.
+        let json = self.json();
+        for (key, field) in [
+            ("agent", "agents"),
+            ("skill", "skills"),
+            ("command", "commands"),
+            ("tool", "tools"),
+            ("mcp", "mcp"),
+            ("hook", "hooks"),
+            ("extension", "extensions"),
+        ] {
+            for item in json[field].as_array().into_iter().flatten() {
+                let _ = writeln!(out, "{key}{sep}{}", item.as_str().unwrap_or_default());
+            }
+        }
+        for schema in self.catalog.bundle_schemas(id) {
+            let _ = writeln!(
+                out,
+                "schema{sep}{} tool={} writable={}",
+                schema.scheme, schema.tool, schema.writable
+            );
+        }
+        if let Some(process) = self.catalog.bundle_process(id) {
+            let _ = writeln!(
+                out,
+                "process{sep}{} command={}",
+                process.kind.as_str(),
+                process.command.join(" ")
+            );
+        }
+        for api in self.catalog.bundle_apis(id) {
+            let _ = write!(
+                out,
+                "api{sep}{} {} {} id={}",
+                api.method, api.scope, api.path, api.id
+            );
+            if let Some(schema) = &api.request_schema {
+                let _ = write!(out, " request_schema={schema}");
+            }
+            if let Some(schema) = &api.response_schema {
+                let _ = write!(out, " response_schema={schema}");
+            }
+            if !api.description.is_empty() {
+                let _ = write!(out, " description={}", api.description);
+            }
+            out.push('\n');
+        }
+        for mode in self.catalog.bundle_permission_modes(id) {
+            let _ = write!(
+                out,
+                "permission_mode{sep}{id}/{} title={}",
+                mode.id, mode.title
+            );
+            if !mode.description.is_empty() {
+                let _ = write!(out, " description={}", mode.description);
+            }
+            out.push('\n');
+        }
+        out
     }
 }
 

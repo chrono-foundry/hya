@@ -3,7 +3,6 @@
 mod agent_effort_preference;
 mod agent_model_preference;
 mod bundle_claim;
-mod bundle_state;
 mod file_blob;
 mod handoff_resume;
 mod interrupted_recovery;

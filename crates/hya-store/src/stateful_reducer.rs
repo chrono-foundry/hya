@@ -113,7 +113,8 @@ impl Registry {
         self.by_owner.is_empty()
     }
 
-    pub(crate) fn signature(&self, mut signature: String) -> String {
+    pub(crate) fn signature(&self) -> String {
+        let mut signature = String::new();
         if !self.is_empty() {
             use std::fmt::Write;
             for (bundle, reducer) in &self.by_owner {
@@ -321,11 +322,7 @@ impl Sidecar {
 }
 
 /// Replace projected tool output notices with the latest override per part.
-pub fn replace_tool_outputs(
-    projection: &mut Projection,
-    heap: &mut projection_size::ProjectionHeapDelta,
-    outputs: Vec<(PartId, String)>,
-) {
+pub(crate) fn replace_tool_outputs(projection: &mut Projection, outputs: Vec<(PartId, String)>) {
     if outputs.len() == 1 {
         let Some((id, output)) = outputs.into_iter().next() else {
             return;
@@ -340,7 +337,7 @@ pub fn replace_tool_outputs(
             .flat_map(|row| &mut row.parts)
             .find(|part| part.id() == id)
         {
-            heap.replace_eviction_notice(eviction_notice, output);
+            *eviction_notice = Some(output);
         }
         return;
     }
@@ -362,7 +359,7 @@ pub fn replace_tool_outputs(
         } = part
             && let Some(output) = by_part.remove(id)
         {
-            heap.replace_eviction_notice(eviction_notice, output);
+            *eviction_notice = Some(output);
             if by_part.is_empty() {
                 return;
             }

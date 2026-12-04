@@ -166,13 +166,6 @@ impl E2eEnvBuilder {
         self
     }
 
-    /// Disable a built-in bundle id in `config.toml` (`bundles.builtin.disable`).
-    #[must_use]
-    pub fn disable_builtin_bundle(mut self, bundle_id: impl Into<String>) -> Self {
-        self.disabled_builtin_bundles.push(bundle_id.into());
-        self
-    }
-
     /// Enable exactly `bundle_ids` on the empty built-in set in `config.toml`
     /// (`bundles.builtin.profile = "bare"` + `enable`).
     #[must_use]
@@ -511,11 +504,6 @@ impl E2eEnv {
         self.backend.project.join(relative)
     }
 
-    /// True if FakeLlm has recorded at least one chat-completions request.
-    pub fn fake_saw_request(&self) -> Result<bool, E2eError> {
-        Ok(!self.fake.requests()?.is_empty())
-    }
-
     /// Every chat-completions request body FakeLlm has recorded.
     pub fn fake_requests(&self) -> Result<Vec<Value>, E2eError> {
         self.fake.requests()
@@ -541,21 +529,6 @@ impl E2eEnv {
         let text = resp.text().await?;
         if !status.is_success() {
             return Err(E2eError::Http(format!("POST {path} -> {status}: {text}")));
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        Ok(serde_json::from_str(&text)?)
-    }
-
-    /// PUT JSON to a backend path; empty bodies become `null`.
-    pub async fn put_json(&self, path: &str, body: &Value) -> Result<Value, E2eError> {
-        let url = format!("{}{path}", self.backend.url);
-        let resp = self.http.put(url).json(body).send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(E2eError::Http(format!("PUT {path} -> {status}: {text}")));
         }
         if text.trim().is_empty() {
             return Ok(Value::Null);
@@ -628,75 +601,6 @@ impl E2eEnv {
         self.get_json(&format!("/v2/sessions/{session}/todo")).await
     }
 
-    /// Fetch the nested tree from the member rows and roster `hya/multi-agent`
-    /// folds into each session's snapshot.
-    pub async fn session_tree(&self, session: &SessionId) -> Result<Value, E2eError> {
-        const DEPTH_LIMIT: usize = 8;
-        // session -> [(child, subagent_type)]
-        let mut nodes: std::collections::BTreeMap<String, Vec<(String, String)>> =
-            std::collections::BTreeMap::new();
-        let mut roster: std::collections::BTreeMap<String, Value> =
-            std::collections::BTreeMap::new();
-        let mut queue: Vec<(hya_native_v3_wire::domain::SessionId, usize)> = vec![(*session, 0)];
-        let mut seen: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::from([session.to_string()]);
-        while let Some((current, depth)) = queue.pop() {
-            let snapshot = self.get_json(&format!("/v2/sessions/{current}")).await?;
-            let state = &snapshot["extensions"]["hya/multi-agent"];
-            if depth == 0 {
-                for entry in state["roster"]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|r| r.values())
-                {
-                    if let Some(member) = entry["session"].as_str() {
-                        roster.insert(member.to_owned(), entry.clone());
-                    }
-                }
-            }
-            if depth >= DEPTH_LIMIT {
-                continue;
-            }
-            for member in state["members"].as_array().into_iter().flatten() {
-                let Some(child) = member["child"]
-                    .as_str()
-                    .and_then(|child| child.parse::<hya_native_v3_wire::domain::SessionId>().ok())
-                else {
-                    continue;
-                };
-                let child_key = child.to_string();
-                nodes.entry(current.to_string()).or_default().push((
-                    child_key.clone(),
-                    member["subagent_type"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                ));
-                if seen.insert(child_key) {
-                    queue.push((child, depth + 1));
-                }
-            }
-        }
-        fn assemble(
-            key: &str,
-            nodes: &std::collections::BTreeMap<String, Vec<(String, String)>>,
-            roster: &mut std::collections::BTreeMap<String, Value>,
-        ) -> Value {
-            let mut children = Vec::new();
-            if let Some(spawns) = nodes.get(key) {
-                for (child, subagent_type) in spawns {
-                    let mut node = assemble(child, nodes, roster);
-                    node["member"] = serde_json::json!({ "subagent_type": subagent_type });
-                    if let Some(entry) = roster.remove(child) {
-                        node["roster"] = entry;
-                    }
-                    children.push(node);
-                }
-            }
-            serde_json::json!({ "session": key, "children": children })
-        }
-        Ok(assemble(&session.to_string(), &nodes, &mut roster))
-    }
     /// Wait until the session is not listed as busy (v1 session listing).
     pub async fn wait_session_idle(
         &self,
@@ -812,33 +716,6 @@ impl E2eEnv {
         prompt_result
     }
 
-    /// Run `prompt` while auto-replying the first pending question.
-    pub async fn prompt_with_question_reply(
-        &self,
-        session: SessionId,
-        text: impl Into<String>,
-        answers: Value,
-        timeout: Duration,
-    ) -> Result<pb::TurnInfo, E2eError> {
-        let http = self.http.clone();
-        let base = self.backend.url.clone();
-        let replier =
-            tokio::spawn(async move { auto_reply_question(http, base, answers, timeout).await });
-        let prompt_result = self.prompt(session, text).await;
-        match replier.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if prompt_result.is_err() {
-                    return Err(e);
-                }
-            }
-            Err(e) => {
-                return Err(E2eError::Other(format!("question replier join: {e}")));
-            }
-        }
-        prompt_result
-    }
-
     /// Compact diagnostic dump for failed assertions.
     pub fn diagnostics(&self) -> String {
         let fake_n = self.fake.requests().map(|r| r.len()).unwrap_or(0);
@@ -848,43 +725,6 @@ impl E2eEnv {
             self.backend.url,
             self.backend.project.display()
         )
-    }
-
-    /// Every request body attributed to `marker`'s route, joined into one string.
-    ///
-    /// This is the recipient-side observation channel for mailbox delivery: mail
-    /// reaches a resident only by being injected as a `[mail from …] …` user
-    /// prompt into its next turn, so a delivered body shows up here — and in no
-    /// other agent's dump.
-    pub fn route_dump(&self, marker: &str) -> Result<String, E2eError> {
-        let requests = self
-            .fake
-            .route_requests(marker)?
-            .ok_or_else(|| E2eError::Other(format!("no FakeLlm route registered for {marker}")))?;
-        Ok(requests
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n"))
-    }
-
-    /// Wait until `needle` appears in `marker`'s recorded request bodies.
-    ///
-    /// Mailbox delivery is asynchronous (send appends an event, the supervisor
-    /// wakes the recipient, the recipient then asks the model), so scenarios
-    /// must poll on the recipient's own observable state instead of sleeping.
-    pub async fn wait_route_contains(
-        &self,
-        marker: &str,
-        needle: &str,
-        timeout: Duration,
-    ) -> Result<(), E2eError> {
-        wait_until(
-            &format!("route {marker} sees {needle}"),
-            timeout,
-            || async { Ok(self.route_dump(marker)?.contains(needle)) },
-        )
-        .await
     }
 
     /// Wait until `/v2/mcp` reports `name` with status `connected`.
@@ -962,73 +802,6 @@ async fn auto_reply_permission(
     }
 }
 
-async fn auto_reply_question(
-    http: reqwest::Client,
-    base: String,
-    answers: Value,
-    timeout: Duration,
-) -> Result<(), E2eError> {
-    let start = Instant::now();
-    loop {
-        if start.elapsed() > timeout {
-            return Err(E2eError::Timeout("question auto-reply".into()));
-        }
-        let resp = http
-            .get(format!(
-                "{base}/v2/interactions?type=INTERACTION_TYPE_QUESTION"
-            ))
-            .send()
-            .await
-            .map_err(|e| E2eError::Http(e.to_string()))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| E2eError::Http(e.to_string()))?;
-        if status.is_success()
-            && let Ok(body) = serde_json::from_str::<Value>(&text)
-            && let Some(id) = body
-                .get("interactions")
-                .and_then(Value::as_array)
-                .and_then(|rows| rows.first())
-                .and_then(|row| row.get("id"))
-                .and_then(Value::as_str)
-        {
-            let answer = first_answer(&answers);
-            let reply_resp = http
-                .post(format!("{base}/v2/interactions/{id}/respond"))
-                .json(&serde_json::json!({ "question": { "answer": answer } }))
-                .send()
-                .await
-                .map_err(|e| E2eError::Http(e.to_string()))?;
-            if reply_resp.status().is_success() {
-                return Ok(());
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-/// Extract the first selected answer from a legacy answers payload.
-fn first_answer(answers: &Value) -> String {
-    if let Some(text) = answers.as_str() {
-        return text.to_string();
-    }
-    if let Some(rows) = answers.as_array()
-        && let Some(first) = rows.first()
-    {
-        if let Some(text) = first.as_str() {
-            return text.to_string();
-        }
-        if let Some(inner) = first.as_array()
-            && let Some(text) = inner.first().and_then(Value::as_str)
-        {
-            return text.to_string();
-        }
-    }
-    String::new()
-}
-
 fn extract_request_id(body: &Value) -> Option<String> {
     // Compat shapes vary: array, {data:[...]}, single object
     if let Some(arr) = body.as_array() {
@@ -1048,67 +821,6 @@ fn extract_request_id(body: &Value) -> Option<String> {
     body.get("id")
         .and_then(|id| id.as_str())
         .map(str::to_string)
-}
-
-/// Immediate children of a run-tree node (`/session/{id}/tree`).
-pub fn tree_children(tree: &Value) -> &[Value] {
-    tree.get("children")
-        .and_then(|c| c.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-}
-
-/// Max edge depth from `tree` (0 = leaf with no children).
-pub fn tree_max_depth(tree: &Value) -> usize {
-    let kids = tree_children(tree);
-    if kids.is_empty() {
-        return 0;
-    }
-    1 + kids.iter().map(tree_max_depth).max().unwrap_or(0)
-}
-
-/// Collect every session id string present anywhere in the tree (root included).
-pub fn tree_session_ids(tree: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_session_ids(tree, &mut out);
-    out
-}
-
-fn collect_session_ids(node: &Value, out: &mut Vec<String>) {
-    if let Some(id) = node.get("session").and_then(|s| s.as_str()) {
-        out.push(id.to_string());
-    }
-    for child in tree_children(node) {
-        collect_session_ids(child, out);
-    }
-}
-
-/// Collect `member.subagent_type` values from non-root nodes.
-pub fn tree_subagent_types(tree: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_subagent_types(tree, &mut out, true);
-    out
-}
-
-fn collect_subagent_types(node: &Value, out: &mut Vec<String>, is_root: bool) {
-    if !is_root
-        && let Some(kind) = node
-            .get("member")
-            .and_then(|m| m.get("subagent_type"))
-            .and_then(|s| s.as_str())
-    {
-        out.push(kind.to_string());
-    }
-    // Also accept agent field on child nodes when member is sparse.
-    if !is_root
-        && let Some(kind) = node.get("agent").and_then(|a| a.as_str())
-        && !out.iter().any(|existing| existing == kind)
-    {
-        out.push(kind.to_string());
-    }
-    for child in tree_children(node) {
-        collect_subagent_types(child, out, false);
-    }
 }
 
 /// Dump a later FakeLlm request body (index `n` and beyond) as one string.

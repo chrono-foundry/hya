@@ -9,10 +9,10 @@ use hya_bundle::prepare::prepare_package;
 use hya_bundle::{Bundle, BundleSource, inspect_public_package};
 use hya_version::TARGET;
 
+use super::WriteScope;
 use super::install::{action_label, preview_install, report_self_check};
 use super::smoke::run_protocol_smoke;
 use super::strict::verify_strict_bundle;
-use super::{Scope, hex_digest};
 use crate::bundle_tooling::admin as bundle_admin;
 use crate::bundle_tooling::write_public_package;
 
@@ -92,7 +92,7 @@ pub(crate) fn conformance(library: &Path, worker: bool) -> anyhow::Result<()> {
 pub(super) async fn verify(
     package: &Path,
     policy: NamespaceInstallPolicy,
-    scope: Scope,
+    scope: WriteScope,
     strict: bool,
     protocol_smoke: bool,
     json: bool,
@@ -115,8 +115,8 @@ pub(super) async fn verify(
         None
     };
     let registry = match scope {
-        Scope::User => bundle_admin::existing_registry().await?,
-        Scope::Project => None,
+        WriteScope::User => bundle_admin::existing_registry().await?,
+        WriteScope::Project => None,
     };
     let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
     let identity = bundle.identity();
@@ -128,7 +128,7 @@ pub(super) async fn verify(
                 "version": identity.version,
                 "format": "public-v1",
                 "kind": bundle.kind().as_str(),
-                "source_digest": hex_digest(&public.source_digest),
+                "source_digest": hex::encode(public.source_digest),
                 "prepared_digest": public.prepared.digest(),
                 "scope": scope.as_str(),
                 "target": preview.target,
@@ -143,7 +143,7 @@ pub(super) async fn verify(
     println!("verified {} {}", identity.id, identity.version);
     println!("format=public-v1");
     println!("kind={}", bundle.kind().as_str());
-    println!("source_digest={}", hex_digest(&public.source_digest));
+    println!("source_digest={}", hex::encode(public.source_digest));
     println!("prepared_digest={}", public.prepared.digest());
     println!("scope={}", scope.as_str());
     println!("target={}", preview.target);
@@ -163,7 +163,7 @@ pub(super) async fn verify(
 async fn verify_directory(
     dir: &Path,
     policy: NamespaceInstallPolicy,
-    scope: Scope,
+    scope: WriteScope,
     strict: bool,
     protocol_smoke: bool,
     json: bool,
@@ -203,8 +203,8 @@ async fn verify_directory(
     fs::write(&pkg_path, &archive_a).context("write temp package for preview")?;
     let public = bundle_admin::inspect_package(&pkg_path)?;
     let registry = match scope {
-        Scope::User => bundle_admin::existing_registry().await?,
-        Scope::Project => None,
+        WriteScope::User => bundle_admin::existing_registry().await?,
+        WriteScope::Project => None,
     };
     let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
     let action = action_label(&preview.action);

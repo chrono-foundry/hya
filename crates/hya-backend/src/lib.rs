@@ -67,10 +67,6 @@ use cli_args::{
 };
 use stop_signals::{StopSignals, exit_if_stopped, run_until_stopped, start_headless_with_signals};
 
-pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()> {
-    config::first_run_config_bootstrap(interactive)
-}
-
 /// Resolve `--db`: an explicit path (including `""` / `:memory:`) is kept as
 /// given; omitted defaults uniformly to `$XDG_STATE_HOME/hya/sessions.db`.
 fn resolve_default_db(cli_db: Option<&str>) -> String {
@@ -664,82 +660,62 @@ fn print_abi_info(json: bool) -> anyhow::Result<()> {
         })
     };
 
-    if json {
-        let table: Vec<_> = ledger
-            .interfaces
-            .iter()
-            .map(|interface| {
-                let mut entry = row(
-                    &interface.name,
-                    interface.id,
-                    interface.revision,
-                    interface.lifecycle(),
-                    false,
-                );
-                entry["methods"] = serde_json::Value::Array(
-                    interface
-                        .methods
-                        .iter()
-                        .map(|method| {
-                            row(
-                                &method.name,
-                                method.id,
-                                method.revision,
-                                method.lifecycle(),
-                                interface.retired,
-                            )
-                        })
-                        .collect(),
-                );
-                entry
-            })
-            .collect();
-        let mut info = info;
-        info["interface_table"] = serde_json::Value::Array(table);
-        println!("{}", serde_json::to_string_pretty(&info)?);
-    } else {
-        if let Some(fields) = info.as_object() {
-            for (key, value) in fields {
-                println!("{key}={}", value.as_str().unwrap_or(&value.to_string()));
-            }
-        }
-        println!(
-            "\nID   REV  INTRODUCED  DEPRECATED  REMOVE AFTER  STATUS      INTERFACE / METHOD"
-        );
-        let print_row = |name: &str,
-                         id,
-                         revision,
-                         lifecycle: hya_native_v3_wire::lifecycle::Lifecycle<'_>,
-                         inherited_retirement| {
-            let status = if inherited_retirement {
-                "retired"
-            } else {
-                lifecycle.status(host_minor)
-            };
-            println!(
-                "{id:<4} {revision:<4} {:<11} {:<11} {:<13} {status:<11} {name}",
-                lifecycle.introduced_in,
-                lifecycle.deprecated_in.unwrap_or("-"),
-                lifecycle.remove_after.unwrap_or("-"),
-            );
-        };
-        for interface in &ledger.interfaces {
-            print_row(
+    let table: Vec<_> = ledger
+        .interfaces
+        .iter()
+        .map(|interface| {
+            let mut entry = row(
                 &interface.name,
                 interface.id,
                 interface.revision,
                 interface.lifecycle(),
                 false,
             );
-            for method in &interface.methods {
-                print_row(
-                    &format!("  {}", method.name),
-                    method.id,
-                    method.revision,
-                    method.lifecycle(),
-                    interface.retired,
-                );
-            }
+            entry["methods"] = interface
+                .methods
+                .iter()
+                .map(|method| {
+                    row(
+                        &method.name,
+                        method.id,
+                        method.revision,
+                        method.lifecycle(),
+                        interface.retired,
+                    )
+                })
+                .collect();
+            entry
+        })
+        .collect();
+    if json {
+        let mut info = info;
+        info["interface_table"] = serde_json::Value::Array(table);
+        println!("{}", serde_json::to_string_pretty(&info)?);
+        return Ok(());
+    }
+    if let Some(fields) = info.as_object() {
+        for (key, value) in fields {
+            println!("{key}={}", value.as_str().unwrap_or(&value.to_string()));
+        }
+    }
+    println!("\nID   REV  INTRODUCED  DEPRECATED  REMOVE AFTER  STATUS      INTERFACE / METHOD");
+    let print_row = |row: &serde_json::Value, indent: &str| {
+        let text = |key: &str| row[key].as_str().unwrap_or("-").to_owned();
+        println!(
+            "{:<4} {:<4} {:<11} {:<11} {:<13} {:<11} {indent}{}",
+            row["id"].to_string(),
+            row["revision"].to_string(),
+            text("introduced_in"),
+            text("deprecated_in"),
+            text("remove_after"),
+            text("status"),
+            text("name"),
+        );
+    };
+    for interface in &table {
+        print_row(interface, "");
+        for method in interface["methods"].as_array().into_iter().flatten() {
+            print_row(method, "  ");
         }
     }
     Ok(())
@@ -909,6 +885,8 @@ fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result
 }
 
 async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
+    // Lazy: resolving the default creates the state directory.
+    let db = || absolute_db(resolve_default_db(cli.db.as_deref()));
     // `-p / --print <PROMPT>`: permanent single-turn headless shortcut to `exec`.
     if let Some(raw_prompt) = cli.print.clone() {
         cli_args::reject_bare_only_flags(&cli)?;
@@ -923,8 +901,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             session: None,
             continue_session: false,
         };
-        let db = absolute_db(resolve_default_db(cli.db.as_deref()));
-        return exec_entry(run, &db, flags).await;
+        return exec_entry(run, &db(), flags).await;
     }
 
     match cli.command.take() {
@@ -933,7 +910,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
         }
         Some(Command::Permissions { command }) => {
             validate_flag_caps(&cli, "hya permissions", FlagCaps::DB_ONLY)?;
-            let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+            let db = db();
             permissions_cmd::permissions(command, &db).await
         }
         Some(Command::Config { command }) => {
@@ -954,7 +931,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             };
             validate_flag_caps(&cli, "hya config", caps)?;
             let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
-            let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+            let db = db();
             config_cmd::run(
                 command,
                 &db,
@@ -971,7 +948,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             let web_port = cli.web_port.unwrap_or(DEFAULT_WEB_PORT);
             let allow_hosts = cli_args::bare_allow_hosts(&cli)?;
             let resume = cli_args::resolve_resume(cli.continue_session, cli.resume.as_deref());
-            let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+            let flags = run_flags(&cli)?;
             use std::io::IsTerminal as _;
             if frontend::should_launch(
                 std::io::stdin().is_terminal(),
@@ -979,14 +956,10 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             ) {
                 return frontend::run(frontend::LaunchRequest {
                     port: web_port,
-                    db: absolute_db(resolve_default_db(cli.db.as_deref())),
+                    db: db(),
                     backend: None,
                     resume,
-                    model,
-                    yolo: cli.yolo,
-                    bare: cli.bare,
-                    bundles: cli.bundles,
-                    pure: cli.pure,
+                    flags,
                     state_dir: state_dir(),
                     connect: None,
                     connect_relay_ca: None,
@@ -1008,7 +981,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
         Some(Command::Attach(ref args)) => {
             validate_flag_caps(&cli, "hya attach", FlagCaps::ATTACH)?;
             let target = cli_args::resolve_attach_target(args)?;
-            let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+            let flags = run_flags(&cli)?;
             let web_port = args.web_port.unwrap_or(DEFAULT_WEB_PORT);
             let resume = cli_args::resolve_resume(args.continue_session, args.resume.as_deref());
             use std::io::IsTerminal as _;
@@ -1038,11 +1011,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                 db: String::new(),
                 backend,
                 resume,
-                model,
-                yolo: false,
-                bare: false,
-                bundles: None,
-                pure: false,
+                flags,
                 state_dir: state_dir(),
                 connect,
                 connect_relay_ca,
@@ -1073,11 +1042,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             } else {
                 ExecOutput::Transcript
             };
-            let db = if ephemeral {
-                String::new()
-            } else {
-                absolute_db(resolve_default_db(cli.db.as_deref()))
-            };
+            let db = if ephemeral { String::new() } else { db() };
             let run = ExecRun {
                 prompt,
                 output,
@@ -1091,16 +1056,8 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
         Some(Command::Acp(args)) => {
             validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
             startup::preflight_project_trust(&cli)?;
-            let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
-            acp::run(
-                absolute_db(resolve_default_db(cli.db.as_deref())),
-                model,
-                cli.bare,
-                cli.bundles,
-                cli.pure,
-                args.temp,
-            )
-            .await
+            let flags = run_flags(&cli)?;
+            acp::run(db(), flags, args.temp).await
         }
         Some(Command::Server { action }) => match action {
             ServerCommand::Run {
@@ -1113,24 +1070,9 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                 if ephemeral && cli.db.is_some() {
                     anyhow::bail!("--ephemeral conflicts with --db");
                 }
-                let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
-                let db = if ephemeral {
-                    String::new()
-                } else {
-                    absolute_db(resolve_default_db(cli.db.as_deref()))
-                };
-                serve::cmd_serve(
-                    bind,
-                    db,
-                    model,
-                    cli.yolo,
-                    cli.bare,
-                    cli.bundles,
-                    cli.pure,
-                    relay,
-                    allow_host,
-                )
-                .await
+                let flags = run_flags(&cli)?;
+                let db = if ephemeral { String::new() } else { db() };
+                serve::cmd_serve(bind, db, flags, relay, allow_host).await
             }
             action @ (ServerCommand::Start { .. } | ServerCommand::Restart { .. }) => {
                 let label = if matches!(action, ServerCommand::Start { .. }) {
@@ -1139,17 +1081,8 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                     "hya server restart"
                 };
                 validate_flag_caps(&cli, label, FlagCaps::FULL_RUNTIME)?;
-                let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
-                serve::cmd_server_action(
-                    action,
-                    absolute_db(resolve_default_db(cli.db.as_deref())),
-                    model,
-                    cli.yolo,
-                    cli.bare,
-                    cli.bundles,
-                    cli.pure,
-                )
-                .await
+                let flags = run_flags(&cli)?;
+                serve::cmd_server_action(action, db(), flags).await
             }
             action @ (ServerCommand::Stop { .. }
             | ServerCommand::Status { .. }
@@ -1161,16 +1094,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                     _ => "hya server",
                 };
                 validate_flag_caps(&cli, label, FlagCaps::DB_ONLY)?;
-                serve::cmd_server_action(
-                    action,
-                    absolute_db(resolve_default_db(cli.db.as_deref())),
-                    None,
-                    false,
-                    false,
-                    None,
-                    false,
-                )
-                .await
+                serve::cmd_server_action(action, db(), Default::default()).await
             }
         },
         Some(Command::Relay { command }) => match command {
@@ -1189,7 +1113,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             }
             other => {
                 validate_flag_caps(&cli, "hya relay", FlagCaps::DB_ONLY)?;
-                let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+                let db = db();
                 serve_relay::run(other, &db).await
             }
         },
@@ -1203,7 +1127,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                 auth_cmd::AuthCommand::List { .. } => ("hya auth list", FlagCaps::NONE),
             };
             validate_flag_caps(&cli, label, caps)?;
-            let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+            let db = db();
             auth_cmd::run(command, &db, cli.bare, cli.bundles.as_deref(), cli.pure).await
         }
         Some(Command::Provider { command }) => {
@@ -1219,14 +1143,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                 }
             };
             validate_flag_caps(&cli, label, caps)?;
-            provider_cmd::run(
-                command,
-                absolute_db(resolve_default_db(cli.db.as_deref())),
-                cli.bare,
-                cli.bundles.as_deref(),
-                cli.pure,
-            )
-            .await
+            provider_cmd::run(command, db(), cli.bare, cli.bundles.as_deref(), cli.pure).await
         }
         Some(Command::Model { command }) => match command {
             models_cmd::ModelCommand::Default { model, json } => {
@@ -1239,8 +1156,8 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                 json,
             } => {
                 validate_flag_caps(&cli, "hya model list", FlagCaps::BUNDLES_AND_DB)?;
-                first_run_config_bootstrap(false)?;
-                let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+                config::first_run_config_bootstrap(false)?;
+                let db = db();
                 let refreshed = if refresh && !cli.bare && cli.bundles.is_none() && !cli.pure {
                     provider_cmd::refresh_through_backend(&db, provider.as_deref()).await?
                 } else {
@@ -1328,7 +1245,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             let selection = crate::app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
             crate::bundle_tooling::cli::run_with_selection(
                 command,
-                absolute_db(resolve_default_db(cli.db.as_deref())),
+                db(),
                 &daemon::find_backend,
                 &selection,
                 cli.pure,
@@ -1337,7 +1254,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
         }
         Some(Command::Doctor { json }) => {
             validate_flag_caps(&cli, "hya doctor", FlagCaps::BUNDLES_AND_DB)?;
-            let db = absolute_db(resolve_default_db(cli.db.as_deref()));
+            let db = db();
             let code =
                 doctor_cmd::run(&db, cli.bare, cli.bundles.as_deref(), cli.pure, json).await?;
             std::process::exit(code);

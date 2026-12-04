@@ -176,7 +176,7 @@ async fn bundle_claim_acquire_renew_release_and_epoch_advance() {
 }
 
 #[tokio::test]
-async fn bundle_claim_expiry_and_expire_sweep() {
+async fn bundle_claim_expiry() {
     let store = SessionStore::connect_memory().await.unwrap();
 
     let short = store
@@ -235,19 +235,6 @@ async fn bundle_claim_expiry_and_expire_sweep() {
         .unwrap();
     assert_eq!(reacquired.owner, "run-2");
     assert_eq!(reacquired.epoch, 2);
-
-    // Expire sweep transitions expired active claims to released.
-    let expired_count = store
-        .expire_bundle_claims_at(Some("hya/team"), 2_500)
-        .await
-        .unwrap();
-    assert_eq!(expired_count, 1);
-    let active = store
-        .list_active_bundle_claims_at("hya/team", 2_500)
-        .await
-        .unwrap();
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].claim_key, "lease-forever");
 }
 
 #[tokio::test]

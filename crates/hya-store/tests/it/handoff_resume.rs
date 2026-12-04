@@ -79,7 +79,7 @@ async fn restore_lifecycle_survives_new_owner_replaces_unconsumed_and_clears_on_
     let next = OwnerRunId::new();
     store.claim_runtime_owner(next).unwrap();
     let (prompt, envelopes) = store
-        .take_restart_resume(session, next)
+        .take_restart_resume_with_suffix(session, next, None)
         .await
         .unwrap()
         .unwrap();
@@ -87,7 +87,7 @@ async fn restore_lifecycle_survives_new_owner_replaces_unconsumed_and_clears_on_
     assert_eq!(store.list_pending_resumes().await.unwrap().len(), 1);
     assert_eq!(
         store
-            .take_restart_resume(session, next)
+            .take_restart_resume_with_suffix(session, next, None)
             .await
             .unwrap()
             .unwrap(),
@@ -108,7 +108,7 @@ async fn restore_lifecycle_survives_new_owner_replaces_unconsumed_and_clears_on_
     store.delete_session(session).await.unwrap();
     assert!(
         store
-            .take_restart_resume(session, next)
+            .take_restart_resume_with_suffix(session, next, None)
             .await
             .unwrap()
             .is_none()
@@ -136,7 +136,7 @@ async fn restore_lifecycle_survives_new_owner_replaces_unconsumed_and_clears_on_
         .unwrap();
     assert!(
         store
-            .take_restart_resume(archived, next)
+            .take_restart_resume_with_suffix(archived, next, None)
             .await
             .unwrap()
             .is_none()
@@ -215,7 +215,7 @@ async fn restore_reports_noncompleted_tools_and_interrupted_children() {
     });
     store.append_events(session, events).await.unwrap();
     let (_, envelopes) = store
-        .take_restart_resume(session, owner)
+        .take_restart_resume_with_suffix(session, owner, None)
         .await
         .unwrap()
         .unwrap();

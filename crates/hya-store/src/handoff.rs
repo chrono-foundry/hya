@@ -41,22 +41,12 @@ impl SessionStore {
             .collect()
     }
 
-    /// Append a pending prompt once, retaining the row until an assistant starts.
-    /// Returns the prompt's id and the appended events (none when an earlier
-    /// process already injected it). Missing messages, missing/archived/child
-    /// sessions, and an injected prompt that is no longer visible (reverted)
-    /// lose their restore.
-    pub async fn take_restart_resume(
-        &self,
-        session: SessionId,
-        owner: OwnerRunId,
-    ) -> Result<Option<(MessageId, Vec<Envelope>)>, StoreError> {
-        self.take_restart_resume_with_suffix(session, owner, None)
-            .await
-    }
-
-    /// Variant of [`Self::take_restart_resume`] appending an optional extra
-    /// suffix paragraph (such as interrupted subagent handles) to the restore prompt.
+    /// Append a pending prompt once, retaining the row until an assistant starts,
+    /// with an optional extra suffix paragraph (such as interrupted subagent
+    /// handles) on the restore prompt. Returns the prompt's id and the appended
+    /// events (none when an earlier process already injected it). Missing
+    /// messages, missing/archived/child sessions, and an injected prompt that is
+    /// no longer visible (reverted) lose their restore.
     pub async fn take_restart_resume_with_suffix(
         &self,
         session: SessionId,
@@ -235,7 +225,12 @@ mod tests {
         let (session, _) = interrupted(&store).await;
         sqlx::query("CREATE TRIGGER fail_restore BEFORE INSERT ON event_log BEGIN SELECT RAISE(ABORT, 'injected append failure'); END")
         .execute(&store.writer_pool).await.unwrap();
-        assert!(store.take_restart_resume(session, owner).await.is_err());
+        assert!(
+            store
+                .take_restart_resume_with_suffix(session, owner, None)
+                .await
+                .is_err()
+        );
         assert_eq!(store.list_pending_resumes().await.unwrap().len(), 1);
         sqlx::query("DROP TRIGGER fail_restore")
             .execute(&store.writer_pool)
@@ -243,7 +238,7 @@ mod tests {
             .unwrap();
         assert!(
             !store
-                .take_restart_resume(session, owner)
+                .take_restart_resume_with_suffix(session, owner, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -265,7 +260,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .take_restart_resume(session, owner)
+                .take_restart_resume_with_suffix(session, owner, None)
                 .await
                 .unwrap()
                 .is_none()

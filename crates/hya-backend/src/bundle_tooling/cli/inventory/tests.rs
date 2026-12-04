@@ -69,7 +69,7 @@ agents: [{ id: decl-lead, role: main, resource_view: { allow: [query, runtime] }
     let bytes = crate::bundle_tooling::write_public_package(&source).unwrap();
     std::fs::write(&pkg, &bytes).unwrap();
 
-    let info = super::format_info_file(&pkg).unwrap();
+    let info = super::package_info(&super::inspect(&pkg).unwrap()).text();
     for expected in [
         "format: public-v1",
         "name: hya/decl-demo",
@@ -92,7 +92,7 @@ agents: [{ id: decl-lead, role: main, resource_view: { allow: [query, runtime] }
         let bad = dir.join(bad_name);
         std::fs::write(&bad, &bytes).unwrap();
         assert!(
-            super::format_info_file(&bad)
+            super::inspect(&bad)
                 .unwrap_err()
                 .to_string()
                 .contains("exact lowercase .hyabundle suffix")
@@ -109,8 +109,9 @@ agents: [{ id: decl-lead, role: main, resource_view: { allow: [query, runtime] }
     let priv_path = dir.join("private.hyabundle");
     std::fs::write(&priv_path, private).unwrap();
     assert!(
-        super::format_info_file(&priv_path)
-            .unwrap_err()
+        super::inspect(&priv_path)
+            .err()
+            .unwrap()
             .to_string()
             .contains("invalid bundle package format")
     );

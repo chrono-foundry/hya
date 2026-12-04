@@ -6,7 +6,8 @@ use anyhow::Context as _;
 use hya_native_v3_wire::domain::SessionId;
 use hya_store::SessionStore;
 
-/// The model and runtime flags a headless command composes its engine with.
+/// The model and runtime flags a command composes its engine (or daemon) with.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct RunFlags {
     pub(crate) model: Option<String>,
     pub(crate) yolo: bool,
@@ -21,7 +22,7 @@ pub(crate) struct StartedEngine {
 
 pub(crate) async fn start(store: SessionStore, flags: RunFlags) -> anyhow::Result<StartedEngine> {
     let exit_store = store.clone();
-    if let Err(error) = crate::first_run_config_bootstrap(false) {
+    if let Err(error) = crate::app::config::first_run_config_bootstrap(false) {
         exit_store
             .drain_and_report_exit(hya_store::EXIT_DRAIN_TIMEOUT)
             .await;

@@ -15,7 +15,7 @@ use crate::migration::backup::{
     sync_parent_dir,
 };
 use crate::migration::config_v1_to_v2::ConfigMigrationPlan;
-use crate::migration::error::{MigrationError, Result};
+use crate::migration::error::{IoResultExt as _, MigrationError, Result};
 use crate::migration::tui_v1_to_v2::TuiMigrationPlan;
 
 #[derive(Default)]
@@ -56,7 +56,7 @@ impl Plan {
         let mut seen = BTreeSet::new();
         for target in plan.backup_targets() {
             let path = std::path::absolute(&target.path)
-                .map_err(|e| MigrationError::io(&target.path, "resolve migration path", e))?;
+                .io_context(&target.path, "resolve migration path")?;
             if !seen.insert(path) {
                 return Err(invalid(&target.path, "migration paths overlap"));
             }
@@ -102,21 +102,18 @@ impl Plan {
                                 use std::os::unix::fs::DirBuilderExt as _;
                                 builder.mode(0o700);
                             }
-                            builder.create(parent).map_err(|e| {
-                                MigrationError::io(parent, "create private auth directory", e)
-                            })?;
+                            builder
+                                .create(parent)
+                                .io_context(parent, "create private auth directory")?;
                         } else {
                             #[cfg(unix)]
                             {
                                 use std::os::unix::fs::PermissionsExt as _;
                                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                                    .map_err(|e| {
-                                        MigrationError::io(
-                                            parent,
-                                            "restrict private auth directory permissions",
-                                            e,
-                                        )
-                                    })?;
+                                    .io_context(
+                                        parent,
+                                        "restrict private auth directory permissions",
+                                    )?;
                             }
                         }
                     }
@@ -128,9 +125,7 @@ impl Plan {
                 _ => file_mode(path),
             };
             atomic_write_bytes_with_mode(path, bytes, mode)?;
-            if fs::read(path).map_err(|e| MigrationError::io(path, "verify migrated file", e))?
-                != *bytes
-            {
+            if fs::read(path).io_context(path, "verify migrated file")? != *bytes {
                 return Err(invalid(path, "migrated file failed read-back verification"));
             }
             match kind {
@@ -157,8 +152,7 @@ impl Plan {
             }
         }
         for target in &self.deletes {
-            fs::remove_file(&target.path)
-                .map_err(|e| MigrationError::io(&target.path, "remove legacy file", e))?;
+            fs::remove_file(&target.path).io_context(&target.path, "remove legacy file")?;
             sync_parent_dir(&target.path);
         }
         for dir in self.empty_dirs.iter().rev() {
@@ -542,8 +536,7 @@ fn invalid(path: &Path, detail: &str) -> MigrationError {
 }
 
 fn exists(path: &Path) -> Result<bool> {
-    path.try_exists()
-        .map_err(|e| MigrationError::io(path, "inspect migration path", e))
+    path.try_exists().io_context(path, "inspect migration path")
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -563,7 +556,7 @@ fn children(path: &Path) -> Result<Vec<PathBuf>> {
     let mut children = dir
         .map(|entry| entry.map(|e| e.path()))
         .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|e| MigrationError::io(path, "read migration directory entry", e))?;
+        .io_context(path, "read migration directory entry")?;
     children.sort();
     Ok(children)
 }

@@ -1,13 +1,11 @@
 //! Heap accounting for the store's shared projection cache.
 
-use std::cell::Cell;
-use std::collections::btree_map;
 use std::mem::{size_of, size_of_val};
 
 use hya_native_v3_wire::domain::permission::PermissionGrant;
 use hya_native_v3_wire::domain::{
     Envelope, Event, FileState, MessageId, MessageProjection, PartProjection, Projection,
-    ProjectionReducerRegistry, RevertProjection, SessionProjection, TodoItem, ToolPartState,
+    RevertProjection, SessionProjection, TodoItem, ToolPartState,
 };
 use serde_json::Value;
 
@@ -110,7 +108,7 @@ fn file_state_bytes(state: &FileState) -> usize {
 
 #[cfg(test)]
 thread_local! {
-    static PART_MEASUREMENTS: Cell<usize> = const { Cell::new(0) };
+    static PART_MEASUREMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn part_bytes(part: &PartProjection) -> usize {
@@ -376,124 +374,30 @@ pub(super) fn bundle_bytes(projection: &Projection, bundle: &str) -> usize {
             .map_or(0, |(key, state)| key.capacity() + extension_bytes(state))
 }
 
-struct ReducerMeasurement {
-    projection: *const Projection,
-    delta: Cell<Option<ProjectionHeapDelta>>,
-}
-
-tokio::task_local! {
-    static REDUCER_MEASUREMENT: ReducerMeasurement;
-}
-
-/// Tracks the heap changes a host reducer makes through this interface.
-#[derive(Default)]
-pub struct ProjectionHeapDelta {
-    enabled: bool,
-    before: usize,
-    after: usize,
-}
-
-impl ProjectionHeapDelta {
-    /// Update one bundle's state and charge its change in heap use.
-    pub fn update_bundle<T>(
-        &mut self,
-        projection: &mut Projection,
-        bundle: &str,
-        update: impl FnOnce(btree_map::Entry<'_, String, Value>) -> T,
-    ) -> T {
-        if self.enabled {
-            self.before += bundle_bytes(projection, bundle);
-        }
-        let result = update(projection.extensions.entry(bundle.to_owned()));
-        if let Some(state) = projection.extensions.get_mut(bundle) {
-            compact_extension_objects(state);
-        }
-        if self.enabled {
-            self.after += bundle_bytes(projection, bundle);
-        }
-        result
-    }
-
-    /// Replace a tool part's eviction notice and charge the changed string.
-    pub fn replace_eviction_notice(&mut self, notice: &mut Option<String>, text: String) {
-        if self.enabled {
-            self.before += optional_string(notice);
-            self.after += text.capacity();
-        }
-        *notice = Some(text);
-    }
-}
-
-/// Run a host reducer that makes all heap changes through [`ProjectionHeapDelta`].
-/// Replay outside the memory cache applies the same mutations with measurement disabled.
-pub fn measure_projection_reducer(
-    projection: &mut Projection,
-    reduce: impl FnOnce(&mut Projection, &mut ProjectionHeapDelta),
-) {
-    let enabled = REDUCER_MEASUREMENT
-        .try_with(|measurement| std::ptr::eq(measurement.projection, projection))
-        .unwrap_or_default();
-    let mut delta = ProjectionHeapDelta {
-        enabled,
-        ..ProjectionHeapDelta::default()
-    };
-    reduce(projection, &mut delta);
-    if enabled {
-        REDUCER_MEASUREMENT.with(|measurement| measurement.delta.set(Some(delta)));
-    }
-}
-
-pub(crate) fn apply(
-    projection: &mut Projection,
-    bytes: &mut usize,
-    env: &Envelope,
-    reducers: &ProjectionReducerRegistry,
-) {
+pub(crate) fn apply(projection: &mut Projection, bytes: &mut usize, env: &Envelope) {
     if env.seq.0 != 0 && env.seq.0 <= projection.last_seq {
         return;
     }
     if let Event::Extension { bundle, .. } = &env.event {
-        if reducers.get(bundle).is_some() {
-            let measurement = ReducerMeasurement {
-                projection,
-                delta: Cell::new(None),
-            };
-            let delta = REDUCER_MEASUREMENT.sync_scope(measurement, || {
-                projection.apply_with(env, reducers);
-                REDUCER_MEASUREMENT.with(|measurement| measurement.delta.take())
-            });
-            // Generic reducers can mutate any field. Host adapters report the
-            // bundles and tool parts they actually changed.
-            *bytes = match delta {
-                Some(delta) => *bytes + delta.after - delta.before,
-                None => {
-                    for state in projection.extensions.values_mut() {
-                        compact_extension_objects(state);
-                    }
-                    projection_bytes(projection)
-                }
-            };
-        } else {
-            let entry = projection.extensions.get(bundle);
-            let absent = entry.is_none();
-            let old_items = entry.and_then(Value::as_array);
-            let old_len = old_items.map_or(usize::from(entry.is_some()), Vec::len);
-            let old_storage = old_items.map_or(0, vec_storage);
-            let old_map = btree_storage::<String, Value>(projection.extensions.len());
-            projection.apply_with(env, reducers);
-            let (key, value) = projection
-                .extensions
-                .get_key_value(bundle)
-                .unwrap_or_else(|| unreachable!("raw extension fold inserts its bundle"));
-            let items = value
-                .as_array()
-                .unwrap_or_else(|| unreachable!("raw extension fold appends to an array"));
-            *bytes += btree_storage::<String, Value>(projection.extensions.len()) - old_map
-                + if absent { key.capacity() } else { 0 }
-                + vec_storage(items)
-                - old_storage
-                + items[old_len..].iter().map(extension_bytes).sum::<usize>();
-        }
+        let entry = projection.extensions.get(bundle);
+        let absent = entry.is_none();
+        let old_items = entry.and_then(Value::as_array);
+        let old_len = old_items.map_or(usize::from(entry.is_some()), Vec::len);
+        let old_storage = old_items.map_or(0, vec_storage);
+        let old_map = btree_storage::<String, Value>(projection.extensions.len());
+        projection.apply(env);
+        let (key, value) = projection
+            .extensions
+            .get_key_value(bundle)
+            .unwrap_or_else(|| unreachable!("raw extension fold inserts its bundle"));
+        let items = value
+            .as_array()
+            .unwrap_or_else(|| unreachable!("raw extension fold appends to an array"));
+        *bytes += btree_storage::<String, Value>(projection.extensions.len()) - old_map
+            + if absent { key.capacity() } else { 0 }
+            + vec_storage(items)
+            - old_storage
+            + items[old_len..].iter().map(extension_bytes).sum::<usize>();
         return;
     }
 
@@ -538,7 +442,7 @@ pub(crate) fn apply(
                 }
         };
         let before = charge(projection);
-        projection.apply_with(env, reducers);
+        projection.apply(env);
         *bytes = *bytes - before + charge(projection);
         return;
     }
@@ -564,7 +468,7 @@ pub(crate) fn apply(
     } else {
         0
     };
-    projection.apply_with(env, reducers);
+    projection.apply(env);
     *bytes = *bytes - old - hidden_freed + affected_bytes(projection, &env.event, message);
 }
 
@@ -582,7 +486,6 @@ mod tests {
         let reasoning = PartId::new();
         let tool = PartId::new();
         let call = ToolCallId::new();
-        let reducers = ProjectionReducerRegistry::new();
         let mut projection = Projection::default();
         projection.apply(&Envelope {
             seq: EventSeq(1),
@@ -673,7 +576,6 @@ mod tests {
                     ts_millis: 0,
                     event,
                 },
-                &reducers,
             );
             assert!(PART_MEASUREMENTS.get() <= 2);
             assert_eq!(bytes, projection_bytes(&projection));

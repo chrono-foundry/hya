@@ -6,7 +6,7 @@ use crate::app::bundle_registry::BundleRegistryError;
 use crate::bundle_tooling::project_install::{ProjectBundle, find_project_bundle};
 use hya_bundle::PreparedCatalog;
 
-use super::{ScopeFilter, installed_record_if_exists, project_dir};
+use super::{ReadScope, installed_record_if_exists, project_dir};
 use crate::bundle_tooling::admin as bundle_admin;
 
 /// Print the URI-scheme extensions one bundle declares, one
@@ -14,11 +14,7 @@ use crate::bundle_tooling::admin as bundle_admin;
 ///
 /// `name` is a bundle ID resolved like `info` (project, then user), or a `.hyabundle` package file,
 /// which is inspected without installing it.
-pub(super) async fn schema(
-    name: &str,
-    filter: Option<ScopeFilter>,
-    json: bool,
-) -> anyhow::Result<()> {
+pub(super) async fn schema(name: &str, scope: ReadScope, json: bool) -> anyhow::Result<()> {
     let as_file = Path::new(name);
     if name.ends_with(".hyabundle") && as_file.is_file() {
         bundle_admin::validate_package_path(as_file)?;
@@ -45,15 +41,15 @@ pub(super) async fn schema(
                 .map(|(loaded, _)| loaded.prepared),
         )
     };
-    let prepared: PreparedCatalog = match filter {
-        Some(ScopeFilter::Builtin) => return Err(not_found()),
-        Some(ScopeFilter::Project) => {
+    let prepared: PreparedCatalog = match scope {
+        ReadScope::Builtin => return Err(not_found()),
+        ReadScope::Project => {
             let bundle = project()?.ok_or_else(not_found)?;
             print_schema_rows(bundle.prepared().bundle_schemas(name), json)?;
             return Ok(());
         }
-        Some(ScopeFilter::User) => installed().await?.ok_or_else(not_found)?,
-        None => {
+        ReadScope::User => installed().await?.ok_or_else(not_found)?,
+        ReadScope::All => {
             if let Some(bundle) = project()? {
                 print_schema_rows(bundle.prepared().bundle_schemas(name), json)?;
                 return Ok(());
