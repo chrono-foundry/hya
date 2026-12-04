@@ -874,7 +874,12 @@ Reservations cover file capture, the body, after-hooks, and result
 publication. Blocking writes retain their reservation through worker exit.
 Bash is an exclusive step barrier. Its process-wide reservation covers the
 Project roots, session workdir, and any explicit working directory. A
-foreground command retains that reservation through process-group exit.
+normally completed command releases the supervisor's reference once the call
+accepts the shell leader's exit and keeps the step reservation through file
+capture, after-hooks, and result publication; conflicting follow-up tools can
+reserve the workspace after publication even if a `&` job is still running. If
+the call is cancelled or abandoned before accepting completion, the supervisor
+retains its reference until process-group termination finishes.
 A command that yields keeps its step reservation through result publication.
 The detached process remains supervised and a follow-up `tail` or `kill`
 can reserve the workspace after publication. Inline

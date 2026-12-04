@@ -2325,7 +2325,7 @@ async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown
             call(
                 "bash",
                 json!({
-                    "command": "nohup sh -c 'while [ ! -e stop ]; do sleep 0.02; done' >bg.log 2>&1 & echo $! > daemon.pid; echo launched"
+                    "command": "nohup sh -c 'i=0; while [ ! -e stop ] && [ \"$i\" -lt 500 ]; do sleep 0.02; i=$((i+1)); done; echo stopped > daemon.ack' >bg.log 2>&1 & echo $! > daemon.pid; echo launched"
                 }),
             ),
             call("write", json!({"path": "note.txt", "content": "hello\n"})),
@@ -2335,7 +2335,7 @@ async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown
         ]),
     )
     .await;
-    let daemon = PidFile(fx.dir.join("daemon.pid"));
+    let _daemon = PidFile(fx.dir.join("daemon.pid"));
     let cancel = CancellationToken::new();
     let deadline = deadline::install_scoped(Duration::from_secs(900));
     let finish = tokio::time::timeout(Duration::from_secs(10), fx.turn("run", &cancel))
@@ -2344,22 +2344,28 @@ async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown
         .unwrap();
     assert_eq!(finish, FinishReason::Stop);
 
-    // Run shutdown must not kill a background `&`/`nohup` daemon started by a finished shell.
-    deadline.shutdown_background_jobs().await;
+    // Run shutdown must complete promptly and must not kill a background `&`/`nohup`
+    // daemon started by a finished shell.
+    tokio::time::timeout(Duration::from_secs(5), deadline.shutdown_background_jobs())
+        .await
+        .expect("shutdown_background_jobs must not hang on detached daemon");
     drop(deadline);
 
-    let pid: libc::pid_t = std::fs::read_to_string(&daemon.0)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: signal 0 probes whether the background daemon is still alive.
-    assert_eq!(
-        unsafe { libc::kill(pid, 0) },
-        0,
-        "background daemon should survive follow-up tools and run shutdown"
-    );
+    // Prove the daemon is genuinely alive (not a zombie) after shutdown by having it
+    // observe the `stop` file and write `daemon.ack`.
+    assert!(!fx.dir.join("daemon.ack").exists());
     std::fs::write(fx.dir.join("stop"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fx.dir.join("daemon.ack").exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("background daemon should still be alive to acknowledge stop after shutdown");
+    assert_eq!(
+        std::fs::read_to_string(fx.dir.join("daemon.ack")).unwrap(),
+        "stopped\n"
+    );
 
     let log = fx.log().await;
     assert_paired(&log);
