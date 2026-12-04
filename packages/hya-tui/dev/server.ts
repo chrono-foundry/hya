@@ -6,14 +6,12 @@
  */
 import { tuiCatalogEntry, type BundleSource, type TuiCatalogEntry } from "./bundles"
 import { FakeBackend, type FakeBackendSeed } from "./mock/backend"
+import { watchTrees } from "./watch"
 
-export interface LogEntry {
-  at: string
-  method: string
-  path: string
-  status: number
-  ms: number
-}
+/** One line of the dev log: an HTTP request the TUI made, or a bundle TUI rebuilt after its files changed. */
+export type LogEntry =
+  | { kind: "request"; at: string; method: string; path: string; status: number; ms: number }
+  | ({ kind: "bundle"; at: string } & BundleState)
 
 export interface BundleState {
   id: string
@@ -34,6 +32,8 @@ export interface DevServerOptions {
   port?: number
   seed?: FakeBackendSeed
   bundles?: BundleSource[]
+  /** Rebuild a bundle's TUI row when a file in its folder changes. */
+  watch?: boolean
 }
 
 export interface DevServer {
@@ -102,6 +102,14 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
     return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } })
   }
 
+  function reloadBundles(): string[] {
+    const changed = rebuild()
+    for (const id of changed) record({ kind: "bundle", at: new Date().toISOString(), ...bundles.get(id)! })
+    if (changed.length) backend.emitGlobal({ catalogUpdated: {} })
+    return changed
+  }
+  const unwatch = options.watch && sources.length ? watchTrees(sources.map((s) => s.dir), () => reloadBundles()) : undefined
+
   const state = (): DevState => ({ ...(session ? { session } : {}), bundles: [...bundles.values()] })
 
   const server = Bun.serve({
@@ -119,7 +127,7 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
       const response = await backend.fetcher(request.url, { method: request.method, ...(body ? { body } : {}), signal: request.signal })
       const opened = sessionStream.exec(url.pathname)
       if (opened && response.ok) session = decodeURIComponent(opened[1]!)
-      record({ at: new Date().toISOString(), method: request.method, path: `${url.pathname}${url.search}`, status: response.status, ms: Math.round(performance.now() - started) })
+      record({ kind: "request", at: new Date().toISOString(), method: request.method, path: `${url.pathname}${url.search}`, status: response.status, ms: Math.round(performance.now() - started) })
       return response
     },
   })
@@ -129,11 +137,10 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
     backend,
     state,
     reloadBundles() {
-      const changed = rebuild()
-      if (changed.length) backend.emitGlobal({ catalogUpdated: {} })
-      return changed
+      return reloadBundles()
     },
     async stop() {
+      unwatch?.()
       backend.closeAllStreams()
       for (const sink of logSinks) sink.close()
       logSinks.clear()

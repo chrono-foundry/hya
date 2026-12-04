@@ -51,8 +51,8 @@ test("streams the request log and remembers the session the TUI streams", async 
   const log = await fetch(`${server.url}/__dev/log`)
   const session = server.backend.createSession({})
   const stream = await fetch(`${server.url}/v2/sessions/${session.id}/events/stream`)
-  const entry = await readUntil<LogEntry>(log, (e) => e.path === `/v2/sessions/${session.id}/events/stream`)
-  expect(entry.status).toBe(200)
+  const entry = await readUntil<LogEntry>(log, (e) => e.kind === "request" && e.path === `/v2/sessions/${session.id}/events/stream`)
+  expect(entry).toMatchObject({ status: 200 })
   expect(server.state().session).toBe(session.id)
   await stream.body?.cancel()
 })
@@ -71,4 +71,26 @@ test("a broken bundle.yaml is reported and left out of the catalog", async () =>
   expect(server.reloadBundles()).toEqual(["hya/plan"])
   expect(server.state().bundles[0]?.error).toContain("no tui block")
   expect(server.backend.tuiExtensions).toEqual([])
+})
+
+test("watching rebuilds an edited bundle, announces it, and logs it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hya-dev-watch-"))
+  cpSync(join(fixtures, "plan"), join(dir, "plan"), { recursive: true })
+  const watched = startDevServer({ bundles: discoverTuiBundles(dir), watch: true })
+  try {
+    const global = await fetch(`${watched.url}/v2/events/stream`)
+    const log = await fetch(`${watched.url}/__dev/log`)
+    const before = watched.state().bundles[0]!.digest
+    writeFileSync(join(dir, "plan/tui/main.ts"), "export default {}\n")
+    writeFileSync(join(dir, "plan/tui/main.ts"), "export default { edited: true }\n")
+    await readUntil<StreamFrame>(global, (f) => f.event?.catalogUpdated !== undefined)
+    const entry = await readUntil<LogEntry>(log, (e) => e.kind === "bundle")
+    expect(entry).toMatchObject({ kind: "bundle", id: "hya/plan" })
+    expect(watched.state().bundles[0]!.digest).not.toBe(before)
+    const rows = await new HyaClient(watched.url, "/workspace").listTuiExtensions() as { files: { content: string }[] }[]
+    expect(rows[0]!.files.some((f) => f.content.includes("edited: true"))).toBe(true)
+  } finally {
+    await watched.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
