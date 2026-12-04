@@ -116,7 +116,6 @@ fn integration_tests_are_consolidated() {
         "crates/hya-bundle/tests/prepared_only_runtime.rs",
         "crates/hya-core/tests/perf_request.rs",
         "crates/hya-engine/tests/http_retry_body.rs",
-        "crates/hya-migration/tests/integration.rs",
         "crates/hya-native-v3-wire/tests/abi_v3_prototype.rs",
         "crates/hya-native-v3-wire/tests/protojson.rs",
         "crates/hya-server/tests/v2_no_process_cwd.rs",
