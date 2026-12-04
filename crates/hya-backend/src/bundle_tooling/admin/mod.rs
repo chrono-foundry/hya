@@ -1,8 +1,8 @@
 //! Bundle management shared by `hya bundle` and the server's bundle routes
 //! (`ListBundles`, `InstallBundle`, `UninstallBundle`, `SetBundleEnabled`):
 //! the user registry, `.hya/bundles` project directories, package
-//! validation and self-check, and the disabled set. [`BundleManager`] is the
-//! server's [`crate::server::BundleControl`]; the `hya` entry plugs it in.
+//! validation and self-check, and the disabled set. The server calls
+//! [`BundleManager`] directly; the `hya` entry plugs it in.
 
 use std::fs;
 use std::path::Path;

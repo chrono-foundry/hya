@@ -1,6 +1,6 @@
-//! Bundle-driven turns (`HostTurnRunner::run_turn`), declarative user-tool
-//! shell turns (`!cmd`), model catalog snapshots (`HostModelCaller::model_catalog`),
-//! and agent lookup (`get_agent`) on the app host.
+//! Bundle-driven turns (`HostRuntime::run_turn`), declarative user-tool shell
+//! turns (`!cmd`), model catalog snapshots (`HostRuntime::model_catalog`), and
+//! agent lookup (`get_agent`) on the app host.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 

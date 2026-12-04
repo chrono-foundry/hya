@@ -1,8 +1,9 @@
 //! Resolve standalone `models.toml` declarations into live provider routes.
 //!
-//! [`parse`] reads the base configuration and its selected models file.
-//! [`resolve`] combines explicit model metadata with discovery and registry
-//! metadata, then routes models through registered protocols. Saved API keys
+//! [`parse`](crate::app::config::parse) reads the base configuration and its
+//! selected models file. [`resolve`](crate::app::config::resolve) combines
+//! explicit model metadata with discovery and registry metadata, then routes
+//! models through registered protocols. Saved API keys
 //! and renewable OAuth credentials come from `auth.json` in the Hya data root.
 
 use std::collections::BTreeMap;

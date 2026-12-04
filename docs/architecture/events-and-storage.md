@@ -52,8 +52,8 @@ is pending. The tracker subscribes before its startup snapshot.
 merges acknowledged RAM writes. Archive sequence numbers guard against
 older events overlapping the snapshot.
 
-The engine feeds the same tracker `SessionActivity::Turn(session, bool)`
-and `ServiceProbe(session)`, and the server feeds it run edges. These
+The engine feeds the same tracker `SessionActivity::Turn(session, bool)`,
+and the server feeds it run edges. These
 inputs use a FIFO independent of the bounded client event ring. The tracker
 keeps one count per busy Project and updates the affected session and
 Project without folding projections or periodically sweeping sessions.

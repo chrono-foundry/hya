@@ -469,7 +469,8 @@ impl SessionEngine {
     /// Append and publish one event under an optional actor claim fence.
     ///
     /// # Errors
-    /// Returns [`CoreError::StaleActorClaim`] if `claim` was superseded, or a store error.
+    /// Returns [`hya_store::StoreError::StaleBundleClaim`] if `claim` was superseded, or another
+    /// store error.
     pub async fn emit_for_actor(
         &self,
         actor_claim: Option<&ActorClaim>,

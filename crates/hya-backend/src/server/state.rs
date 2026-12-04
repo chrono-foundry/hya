@@ -23,7 +23,7 @@ mod restart_tests;
 /// The public handle of one running server: its state plus the owner of its
 /// background services, which [`AppStateBuilder::build`] started. Every
 /// router, gRPC binding, and [`crate::server::Server`] built from one
-/// `AppState` (or a clone) shares its [`ServerState`]. Dereferences to the
+/// `AppState` (or a clone) shares its `ServerState`. Dereferences to the
 /// state.
 #[derive(Clone)]
 pub struct AppState {

@@ -383,8 +383,7 @@ impl SessionEngine {
         host_runtime::subscribe_transient(&self.transient_state, bundle, session, key)
     }
 
-    /// Stage an extension event with the tool result `during` is committing
-    /// ([`hya_tool::host_runtime::HostRuntime::stage_extension_event`]).
+    /// Stage an extension event with the tool result `during` is committing.
     ///
     /// # Errors
     /// Returns `InvalidInput` when the current future has no active call in `during`.

@@ -1,7 +1,8 @@
 //! The three-primitive kernel (ADR-0033): model append, tool append, and
 //! rewrite over the event log.
 //!
-//! Each round reads a [`View`] of the session projection to build its request.
+//! Each round reads a [`View`](crate::core::kernel::View) of the session
+//! projection to build its request.
 
 /// File snapshots and lightweight workspace observations.
 pub(crate) mod file_snapshot;

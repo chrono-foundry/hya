@@ -43,7 +43,7 @@ pub struct SessionSummaryMeta {
     pub event_count: u64,
 }
 
-/// One atomic write of [`HostSessionStore::append_batch`]: events across
+/// One atomic write of [`HostRuntime::append_batch`]: events across
 /// session logs, with the leases taken and released in the same transaction.
 #[derive(Clone, Debug, Default)]
 pub struct AppendBatch {
@@ -53,9 +53,9 @@ pub struct AppendBatch {
     pub expect: Vec<(SessionId, EventSeq)>,
     /// Events, each appended to its own session's log, in order.
     pub events: Vec<(SessionId, Event)>,
-    /// Leases taken as [`HostBundleStorage::acquire_claim`] takes them.
+    /// Leases taken as [`HostRuntime::acquire_claim`] takes them.
     pub acquire: Vec<BundleClaimRequest>,
-    /// Leases released as [`HostBundleStorage::release_claim`] releases them.
+    /// Leases released as [`HostRuntime::release_claim`] releases them.
     pub release: Vec<BundleClaimLease>,
 }
 
@@ -148,7 +148,7 @@ pub struct TurnStartRequest {
     pub actor_claim: Option<ActorClaim>,
     /// Guidance layer composed into the system prompt for this turn.
     pub guidance: Option<String>,
-    /// Explicit model route resolved with [`HostModelCaller::resolve_model_route`].
+    /// Explicit model route resolved with [`HostRuntime::resolve_model_route`].
     pub route: Option<ResolvedModelRoute>,
     /// Whether the turn queues behind an active turn or starts only when idle.
     pub start: TurnStart,
@@ -157,7 +157,7 @@ pub struct TurnStartRequest {
 /// The [`HostError::Unavailable`] message of a fenced turn whose sidecar was lost.
 pub const SIDECAR_LOST: &str = "sidecar lost";
 
-/// How [`HostTurnRunner::run_turn`] takes the session's single turn lease.
+/// How [`HostRuntime::run_turn`] takes the session's single turn lease.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStart {
@@ -304,7 +304,7 @@ pub struct TurnRouteOutcome {
 }
 
 /// Bundle-owned admission step executed by
-/// [`HostTurnRunner::run_turn_with_admission`] under the session's turn lease
+/// [`HostRuntime::run_turn_with_admission`] under the session's turn lease
 /// and after any fenced sidecar reaches readiness, right before the turn loop
 /// starts.
 #[async_trait]
@@ -426,7 +426,7 @@ pub struct ScopeCatalogSnapshot {
 }
 
 /// Call options of an agent for a one-off model call made in a session
-/// ([`HostCatalogReader::agent_call_options`]).
+/// ([`HostRuntime::agent_call_options`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCallOptions {
     /// The agent's prepared prompt, as the call's system prompt.

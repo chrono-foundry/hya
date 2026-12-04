@@ -3,7 +3,7 @@
 //!
 //! Core has no knowledge of domain post-processing tools; native bundles
 //! register [`PostWriteNormalizer`] adapters, and the
-//! host attaches them to [`crate::ToolCtx::extensions`] as a
+//! host attaches them to [`crate::ToolCtx::post_write`] as a
 //! [`PostWritePlane`].
 
 use std::path::Path;
@@ -32,7 +32,7 @@ pub trait PostWriteNormalizer: Send + Sync {
 }
 
 /// Ordered chain of [`PostWriteNormalizer`] callbacks attached to
-/// [`crate::ToolCtx::extensions`].
+/// [`crate::ToolCtx::post_write`].
 #[derive(Clone, Default)]
 pub struct PostWritePlane {
     normalizers: Arc<[Arc<dyn PostWriteNormalizer>]>,

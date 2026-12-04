@@ -1,8 +1,8 @@
 //! Wall-clock budget of a headless run (`hya exec --time-budget`).
 //!
 //! An outside harness kills the whole process at the budget, so the deadline
-//! is a fact of the process, not of a session: [`install`] once at start,
-//! [`current`] anywhere. The remaining time is split into stages that decide
+//! is a fact of the process, not of a session: [`install`](crate::deadline::install)
+//! once at start, [`current`](crate::deadline::current) anywhere. The remaining time is split into stages that decide
 //! which harness notices the agents get and how long a tool call may block.
 
 use std::cell::Cell;

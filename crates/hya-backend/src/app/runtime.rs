@@ -208,7 +208,7 @@ pub(crate) async fn resolve_headless_agent_name(
 ///
 /// It is carried as *data* on [`RuntimeConfig`] rather than printed at the point
 /// of resolution: that keeps it out of machine-readable surfaces (JSONL RPC,
-/// `exec`/`-p` piping, `serve`), which never call [`OfflineNotice::emit`]. Only
+/// `exec`/`-p` piping, `serve`), which never call [`OfflineNotice::render`]. Only
 /// interactive startup paths surface it, and always to stderr — never stdout.
 pub struct OfflineNotice {
     /// Where a config file is expected (and should be created).

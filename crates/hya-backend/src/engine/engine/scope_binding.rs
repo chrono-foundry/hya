@@ -1253,8 +1253,8 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     }
 
     /// The sources the last refreshes skipped for `scope`, one line each in
-    /// load order (`installed bundle <id>: <error>`, then `project bundle
-    /// <dir>: <error>`).
+    /// load order (`installed bundle <id>: <error>`, then
+    /// `project bundle <dir>: <error>`).
     async fn diagnostics(&self, scope: &crate::engine::catalog_scope::CatalogScope) -> Vec<String> {
         let _ = scope;
         Vec::new()

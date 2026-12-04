@@ -9,7 +9,7 @@
 //! These URLs index *agent* resources, not the workspace. `read`, `write`,
 //! `grep` and `bash` keep treating every ordinary path exactly as they did;
 //! nothing here changes how a filesystem path behaves. A tool opts into handles
-//! by asking the router, and [`HandleRef::looks_like_handle`] is what keeps the
+//! by asking the router, and [`HandleRef::looks_like_handle`](crate::handle::HandleRef::looks_like_handle) is what keeps the
 //! two namespaces from overlapping.
 
 mod artifact;

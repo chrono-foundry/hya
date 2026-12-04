@@ -34,7 +34,7 @@ use crate::server::{AppState, Origin};
 
 /// The `hya.v2` gRPC services over one application state: what
 /// [`crate::server::Server`] routes `application/grpc*` requests to (behind
-/// [`crate::server::GrpcHostLayer`]). Cheap to clone.
+/// its gRPC Host guard layer). Cheap to clone.
 #[derive(Clone)]
 pub struct V2Grpc(Arc<Binding>);
 
