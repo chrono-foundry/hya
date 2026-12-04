@@ -214,7 +214,7 @@ fn catalog_from_bundle(bundle: Bundle, bytes: Vec<u8>, digest: String) -> Prepar
     };
     let index = build_index(std::slice::from_ref(&bundle));
     PreparedCatalog {
-        trust_tier: hya_bundle_trust::TrustTier::Local,
+        trust_tier: crate::TrustTier::Local,
         bundle: std::sync::Arc::new(bundle),
         index,
         schemas,

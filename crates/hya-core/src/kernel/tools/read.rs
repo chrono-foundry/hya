@@ -8,10 +8,10 @@
 
 use std::collections::BinaryHeap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Cursor, Read as _};
+use std::io::{BufRead, BufReader, Read as _};
 use std::path::Path;
 
-use super::media::{max_image_attachment_bytes, sniff_image_mime};
+use super::media::{decode_image, max_image_attachment_bytes, sniff_image_mime};
 use crate::line_window::{BUFFER_BYTES, read_line_window};
 use crate::output_cap::{
     cap_tool_output_with_policy, json_char_len, serialized_string_len,
@@ -23,7 +23,6 @@ use hya_proto::ToolSchema;
 use hya_tool::handle::HandleError;
 use hya_tool::path::display_path;
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy};
-use image::{ImageFormat, ImageReader};
 use memchr::memchr_iter;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -165,9 +164,7 @@ fn read_path(
     if cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
-    if let Some(mime) = sniff_image_mime(sample)
-        && let Some(format) = ImageFormat::from_mime_type(mime)
-    {
+    if let Some(mime) = sniff_image_mime(sample) {
         let limit = max_image_attachment_bytes(mime);
         let mut size = metadata.len();
         let mut bytes = Vec::new();
@@ -192,7 +189,7 @@ fn read_path(
                 ToolResultPolicy::Coding,
             ));
         }
-        if let Err(err) = ImageReader::with_format(Cursor::new(&bytes), format).decode() {
+        if let Err(err) = decode_image(mime, &bytes) {
             return Ok(cap_tool_output_with_policy(
                 json!({
                     "title": title,

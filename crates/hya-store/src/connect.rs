@@ -5,6 +5,8 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use sqlx::error::BoxDynError;
+use sqlx::migrate::{MigrateError, Migration, MigrationSource, MigrationType, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::bench;
@@ -20,6 +22,75 @@ use crate::{
 
 // A busy disk can delay both pool acquisition and release of SQLite locks.
 const FILE_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// SQL migrations embedded as `(version, description, sql)` in version order.
+pub type EmbeddedMigrations = &'static [(i64, &'static str, &'static str)];
+
+pub(crate) const STORE_MIGRATIONS: EmbeddedMigrations = &[
+    (1, "init", include_str!("../migrations/0001_init.sql")),
+    (
+        2,
+        "session fence claims",
+        include_str!("../migrations/0002_session_fence_claims.sql"),
+    ),
+    (
+        3,
+        "session fence holder",
+        include_str!("../migrations/0003_session_fence_holder.sql"),
+    ),
+    (
+        4,
+        "bundle state scope version",
+        include_str!("../migrations/0004_bundle_state_scope_version.sql"),
+    ),
+    (
+        5,
+        "project changes indexes",
+        include_str!("../migrations/0005_project_changes_indexes.sql"),
+    ),
+    (
+        6,
+        "permission grant index",
+        include_str!("../migrations/0006_permission_grant_index.sql"),
+    ),
+    (
+        7,
+        "session archive lookup",
+        include_str!("../migrations/0007_session_archive_lookup.sql"),
+    ),
+];
+
+/// Build a migrator from embedded migrations. Each version, description and
+/// SHA-384 checksum equals what `sqlx::migrate!` recorded in `_sqlx_migrations`
+/// for the same `<version>_<description>.sql` file, so existing databases
+/// still validate.
+pub async fn embedded_migrator(migrations: EmbeddedMigrations) -> Result<Migrator, MigrateError> {
+    #[derive(Debug)]
+    struct Embedded(EmbeddedMigrations);
+    impl MigrationSource<'static> for Embedded {
+        fn resolve(
+            self,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<Vec<Migration>, BoxDynError>> + Send + 'static>,
+        > {
+            let migrations = self
+                .0
+                .iter()
+                .map(|&(version, description, sql)| {
+                    Migration::new(
+                        version,
+                        description.into(),
+                        MigrationType::Simple,
+                        sql.into(),
+                        false,
+                    )
+                })
+                .collect();
+            Box::pin(std::future::ready(Ok(migrations)))
+        }
+    }
+    Migrator::new(Embedded(migrations)).await
+}
 
 pub(crate) async fn run_on_detached_thread<F, T>(f: F) -> Result<T, StoreError>
 where
@@ -48,8 +119,7 @@ pub(super) fn is_open_storage_fault(error: &StoreError) -> bool {
             source.kind() != std::io::ErrorKind::InvalidInput
         }
         StoreError::Migrate(err) => match err.as_ref() {
-            sqlx::migrate::MigrateError::Execute(sqlx_err)
-            | sqlx::migrate::MigrateError::ExecuteMigration(sqlx_err, _) => {
+            MigrateError::Execute(sqlx_err) | MigrateError::ExecuteMigration(sqlx_err, _) => {
                 error::is_sqlite_storage_fault(sqlx_err)
             }
             _ => false,
@@ -638,7 +708,7 @@ impl SessionStore {
         db_path: &str,
     ) -> Result<bool, StoreError> {
         let mut conn = pool.acquire().await?;
-        let migrator = sqlx::migrate!("./migrations");
+        let migrator = embedded_migrator(STORE_MIGRATIONS).await?;
         Self::check_existing_schema(&mut conn, &migrator, db_path).await?;
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'session_file_change')",
@@ -649,7 +719,7 @@ impl SessionStore {
 
     async fn check_existing_schema(
         conn: &mut sqlx::SqliteConnection,
-        migrator: &sqlx::migrate::Migrator,
+        migrator: &Migrator,
         db_path: &str,
     ) -> Result<(), StoreError> {
         let tables: Vec<String> = sqlx::query_scalar(
@@ -699,7 +769,7 @@ impl SessionStore {
     async fn migrate(pool: &sqlx::SqlitePool, db_path: &str) -> Result<(), StoreError> {
         // Serialize baseline inspection with initialization; SQLite sqlx migration locks are a no-op.
         let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let migrator = sqlx::migrate!("./migrations");
+        let migrator = embedded_migrator(STORE_MIGRATIONS).await?;
         Self::check_existing_schema(&mut transaction, &migrator, db_path).await?;
         migrator.run_direct(&mut *transaction).await?;
         transaction.commit().await?;

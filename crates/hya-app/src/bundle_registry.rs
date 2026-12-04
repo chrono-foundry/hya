@@ -4,8 +4,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hya_bundle::TrustTier;
 use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, inspect_public_package};
-use hya_bundle_trust::{OfficialPolicy, TrustTier, TrustedRoot, verify_artifact_bundle};
+use hya_bundle_trust::{OfficialPolicy, TrustedRoot, verify_artifact_bundle};
 use sha2::{Digest, Sha256};
 
 pub use crate::bundle_install::{
@@ -16,6 +17,24 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, Sqlite, Transaction};
 
 const FILE_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+const BUNDLE_MIGRATIONS: hya_store::EmbeddedMigrations = &[
+    (
+        1,
+        "init",
+        include_str!("../bundle_migrations/0001_init.sql"),
+    ),
+    (
+        2,
+        "disabled",
+        include_str!("../bundle_migrations/0002_disabled.sql"),
+    ),
+    (
+        3,
+        "trust",
+        include_str!("../bundle_migrations/0003_trust.sql"),
+    ),
+];
 
 /// Failures from the installed-bundle registry and shared bundle install policy.
 #[derive(Clone, thiserror::Error, Debug)]
@@ -217,7 +236,7 @@ impl BundleInstallProvenance {
         );
         let archive_sha256 = Sha256::digest(&archive).into();
         let root = load_bundle_trusted_root()?;
-        let verified = verify_artifact_bundle(
+        verify_artifact_bundle(
             archive_sha256,
             &sigstore_bundle_json,
             &root,
@@ -227,7 +246,7 @@ impl BundleInstallProvenance {
             archive,
             archive_sha256,
             sigstore_bundle_json,
-            trust_tier: verified.trust_tier,
+            trust_tier: TrustTier::Official,
         })
     }
 
@@ -904,7 +923,8 @@ impl BundleRegistry {
         // reading migration history so concurrent openers cannot apply the
         // same version from stale history. Individual migrations use savepoints.
         let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::migrate!("./bundle_migrations")
+        hya_store::embedded_migrator(BUNDLE_MIGRATIONS)
+            .await?
             .run_direct(&mut *transaction)
             .await?;
         transaction.commit().await?;

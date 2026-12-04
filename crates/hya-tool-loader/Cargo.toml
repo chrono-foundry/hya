@@ -21,7 +21,6 @@ prost.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 hya-proto = { workspace = true }
-hya-provider = { workspace = true, features = ["http-client"] }
 hya-tool = { workspace = true }
 hya-store = { workspace = true }
 hya-version = { workspace = true }
@@ -37,7 +36,6 @@ tempfile = "3"
 
 [dev-dependencies]
 hya-bundle-prepare = { workspace = true }
-hya-provider-test-support = { workspace = true }
 
 [dev-dependencies.hya-native-v3-wire]
 path = "../hya-native-v3-wire"

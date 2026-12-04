@@ -36,7 +36,6 @@ futures = { workspace = true }
 libc = { workspace = true }
 pbjson-types = { workspace = true }
 prost = { workspace = true }
-regex = { workspace = true }
 serde = { workspace = true }
 tonic = { workspace = true }
 tower = { workspace = true }
@@ -56,3 +55,4 @@ async-trait = { workspace = true }
 tower = { workspace = true }
 http-body-util = "0.1"
 tokio-tungstenite = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

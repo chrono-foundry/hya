@@ -42,3 +42,4 @@ hya-bundle-prepare = { workspace = true }
 hya-provider-test-support = { workspace = true }
 libc = { workspace = true }
 sqlx = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

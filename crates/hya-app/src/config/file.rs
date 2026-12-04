@@ -28,7 +28,7 @@ pub struct BundlesConfig {
 }
 
 /// Top-level shape of `~/.config/hya/config.toml` (v3).
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileConfig {
     /// Required schema version (`3` only).
@@ -52,22 +52,14 @@ pub(crate) struct FileConfig {
     #[serde(default)]
     pub(super) default_agent: Option<String>,
     #[serde(default)]
-    #[schemars(skip)]
     providers: Option<serde::de::IgnoredAny>,
     #[serde(default)]
-    #[schemars(!default)]
-    #[schemars(with = "Option<BTreeMap<String, super::schema::Agent>>")]
     pub(crate) agents: BTreeMap<String, crate::agent_model_config::AgentFileSettings>,
     #[serde(default)]
-    #[schemars(!default)]
-    #[schemars(with = "Option<BTreeMap<String, super::schema::Mcp>>")]
     pub(super) mcp: BTreeMap<String, McpServerConfig>,
     #[serde(default)]
-    #[schemars(!default)]
-    #[schemars(with = "Option<BTreeMap<String, super::schema::Plugin>>")]
     pub(crate) plugins: BTreeMap<String, PluginEntry>,
     #[serde(default)]
-    #[schemars(schema_with = "super::schema::bundles")]
     pub(crate) bundles: BundlesConfig,
     #[serde(default)]
     pub(super) tools: Option<ToolsConfig>,
@@ -79,7 +71,6 @@ pub(crate) struct FileConfig {
     #[serde(default)]
     roles: Roles,
     #[serde(default)]
-    #[schemars(skip)]
     permission: Option<serde::de::IgnoredAny>,
     /// Default replay budget for every provider route. Per-provider `retry:`
     /// blocks override individual fields; `HYA_PROVIDER_RETRY_*` env vars win
@@ -97,33 +88,26 @@ pub(crate) struct FileConfig {
     pub(crate) projection_cache_budget_bytes: Option<NonZeroUsize>,
     /// Process-wide stream, step, and leaf tool admission.
     #[serde(default)]
-    #[schemars(!default)]
     admission: AdmissionFile,
 }
 
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdmissionFile {
     /// Concurrent model streams at depths 0, 1, and 2.
     #[serde(default, deserialize_with = "parse_depth_limits")]
-    #[schemars(!default, inner(range(max = 4294967295_u32)))]
     streams: Option<[NonZeroU32; 3]>,
     /// Concurrent steps at depths 0, 1, and 2.
     #[serde(default, deserialize_with = "parse_depth_limits")]
-    #[schemars(!default, inner(range(max = 4294967295_u32)))]
     steps: Option<[NonZeroU32; 3]>,
     /// Concurrent leaf calls at depths 0, 1, and 2.
     #[serde(default, deserialize_with = "parse_depth_limits")]
-    #[schemars(!default, inner(range(max = 4294967295_u32)))]
     tools: Option<[NonZeroU32; 3]>,
     /// Concurrent leaf calls per session.
-    #[schemars(range(max = 4294967295_u32))]
     session_tools: Option<NonZeroU32>,
     /// Waiting slots per depth, separately for streams and steps.
-    #[schemars(range(max = 4294967295_u32))]
     queue_capacity: Option<u32>,
     /// Maximum wait for a step or stream slot in milliseconds.
-    #[schemars(range(max = 4294967295_u32))]
     wait_timeout_ms: Option<NonZeroU32>,
 }
 
@@ -299,7 +283,7 @@ impl EngineSettings {
 }
 
 /// Catalog overlay capacities by tier and the shared idle timeout.
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CatalogScopesFile {
     /// Legacy capacity for both tiers, overridden by the corresponding tier setting.
@@ -316,14 +300,14 @@ struct CatalogScopesFile {
     idle_ttl_secs: Option<u64>,
 }
 
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ToolsConfig {
     #[serde(default)]
     code: CodeToolConfig,
 }
 
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodeToolConfig {
     #[serde(default)]
@@ -332,24 +316,19 @@ struct CodeToolConfig {
 }
 
 /// Jev classifier settings for `models.classify` in Code Mode.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodeJudgeConfig {
     /// Jev request URL. Defaults to `https://api.typesafe.ai/v1/systemone`.
-    #[schemars(regex(pattern = r"\S"))]
     pub endpoint: Option<String>,
     /// Jev model identifier. Defaults to `jev-1.14.0`.
-    #[schemars(regex(pattern = r"\S"))]
     pub model: Option<String>,
     /// Literal credential or a `{env:VAR}` or `{file:path}` reference, resolved on use.
     /// Set exactly one of `api_key` and `api_key_file`.
-    #[schemars(regex(pattern = r"\S"))]
     pub api_key: Option<String>,
     /// Absolute path to a credential file, read on use. Mutually exclusive with `api_key`.
-    #[schemars(regex(pattern = r"\S"))]
     pub api_key_file: Option<String>,
     /// Request deadline in milliseconds. Defaults to 20,000.
-    #[schemars(range(min = 1, max = 3_000_000))]
     pub timeout_ms: Option<u64>,
 }
 
@@ -388,7 +367,7 @@ impl CodeJudgeConfig {
 
 /// `tools.code.mode`: whether built-in agents get the code-mode tool, a tool
 /// that runs a JavaScript program calling the agent's other tools.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeMode {
     /// The tool is not loaded.
@@ -431,13 +410,11 @@ pub(crate) fn configured_builtin_bundles_at(path: &Path) -> anyhow::Result<Built
 }
 
 /// `context:` block of `config.toml`.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextFile {
     /// How window occupancy is measured; `HYA_TOKEN_ACCOUNTING` wins over it.
     #[serde(default)]
-    #[schemars(!default)]
-    #[schemars(with = "Option<super::schema::Accounting>")]
     token_accounting: Option<TokenAccountingMode>,
 }
 
@@ -673,7 +650,7 @@ pub fn resolve_event_bus_capacity() -> usize {
 }
 
 /// A role declaration accepts a model/alias or an ordered candidate list.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Role {
     Single(String),

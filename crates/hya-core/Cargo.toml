@@ -20,7 +20,10 @@ tokio-util = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
-image = { workspace = true }
+gif = { version = "0.14", default-features = false, features = ["std"] }
+image-webp = "0.2"
+png = "0.18"
+zune-jpeg = "0.5"
 regex = { workspace = true }
 memchr = "2"
 serde = { workspace = true }
@@ -33,6 +36,7 @@ libc = { workspace = true }
 [dev-dependencies]
 hya-provider = { workspace = true, features = ["http-client"] }
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 hashlink = "0.10"

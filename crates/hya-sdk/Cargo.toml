@@ -19,7 +19,6 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
 
 [dev-dependencies]
 hya-proto = { workspace = true }
@@ -35,3 +34,4 @@ hya-tool = { workspace = true }
 http-body-util = { workspace = true }
 tower = { workspace = true }
 async-trait = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

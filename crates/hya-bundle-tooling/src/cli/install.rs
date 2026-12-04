@@ -315,9 +315,7 @@ pub(super) async fn install_inspected(
 ) -> anyhow::Result<()> {
     let tier = provenance
         .as_ref()
-        .map_or(hya_bundle_trust::TrustTier::Local, |proof| {
-            proof.trust_tier()
-        });
+        .map_or(hya_bundle::TrustTier::Local, |proof| proof.trust_tier());
     let trust_tier = trust_tier_label(tier);
     let [bundle] = public.prepared.bundles() else {
         anyhow::bail!("public package must contain exactly one bundle");

@@ -134,7 +134,7 @@ impl BundleCatalog {
         let mut catalog = Self::from_shared(bundles)?;
         catalog.official = catalogs
             .iter()
-            .filter(|catalog| catalog.trust_tier == hya_bundle_trust::TrustTier::Official)
+            .filter(|catalog| catalog.trust_tier == crate::TrustTier::Official)
             .map(|catalog| catalog.bundle.identity().id.clone())
             .collect();
         catalog.full_tool_plane = catalogs
@@ -274,9 +274,7 @@ fn encode_verified_catalog_records(
             append_bytes(&mut record, bundle.identity().publisher.as_bytes())?;
             append_bytes(&mut record, bundle.digest().as_bytes())?;
         }
-        record.push(u8::from(
-            catalog.trust_tier == hya_bundle_trust::TrustTier::Official,
-        ));
+        record.push(u8::from(catalog.trust_tier == crate::TrustTier::Official));
         records.push(record);
     }
     records.sort();

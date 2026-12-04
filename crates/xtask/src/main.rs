@@ -7,7 +7,6 @@ mod gen_api;
 mod gen_native;
 mod gen_plugin;
 mod gen_relay;
-mod gen_schemas;
 mod lifecycle_bench;
 mod load_driver;
 mod matrix_check;
@@ -49,7 +48,6 @@ const TASKS: &[(&str, Task)] = &[
     ("check-native", gen_native::run_check),
     ("check-abi-v3", abi_v3::run),
     ("gen-relay", gen_relay::run),
-    ("gen-schemas", gen_schemas::run),
     ("gen-plugin", gen_plugin::run),
 ];
 

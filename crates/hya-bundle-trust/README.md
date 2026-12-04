@@ -11,7 +11,7 @@ use hya_bundle_trust::{
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-fn check(cache_dir: &Path, artifact: &[u8], signature_json: &str) -> Result<bool, TrustError> {
+fn check(cache_dir: &Path, artifact: &[u8], signature_json: &str) -> Result<Option<u64>, TrustError> {
     let root = load_trusted_root(Some(cache_dir))?;
     let provenance = verify_artifact_bundle(
         Sha256::digest(artifact).into(),
@@ -19,13 +19,13 @@ fn check(cache_dir: &Path, artifact: &[u8], signature_json: &str) -> Result<bool
         &root,
         &OfficialPolicy::hya_official_bundles(),
     )?;
-    Ok(provenance.trust_tier.allows_full_tool_plane())
+    Ok(provenance.rekor_log_index)
 }
 ```
 
-Pass the cache directory, typically `$XDG_CACHE_HOME/hya/sigstore`, to `load_trusted_root`. A nonempty `HYA_SIGSTORE_TRUSTED_ROOT` names a required JSON file. Otherwise the loader uses a valid cached `trusted_root.json` or the embedded Sigstore production root. Run `refresh_trusted_root_tuf(cache_dir.join("trusted_root.json").as_path()).await` on Tokio to refresh the production cache over HTTPS. TUF checks metadata and target integrity before the atomic replacement. Keep the cache and any root override under the caller's control.
+Pass the cache directory, typically `$XDG_CACHE_HOME/hya/sigstore`, to `load_trusted_root`. A nonempty `HYA_SIGSTORE_TRUSTED_ROOT` names a required JSON file. Otherwise the loader uses a valid cached `trusted_root.json` or the embedded Sigstore production root. hya never writes `trusted_root.json`; the embedded root ships with each release, so a Sigstore root rotation needs a hya release or an override file. Keep the cache and any root override under the caller's control.
 
-`verify_artifact_bundle` accepts a 32-byte SHA-256 and Sigstore bundle JSON carrying a DSSE/in-toto attestation or message signature. Success returns `VerifiedProvenance` with `TrustTier::Official`, the authenticated Fulcio claims and the optional verified Rekor index. Errors are typed as `TrustError`. The tier serializes as `official`, `verified` or `local`. Only `official` is eligible for the full tool plane.
+`verify_artifact_bundle` accepts a 32-byte SHA-256 and Sigstore bundle JSON carrying a DSSE/in-toto attestation or message signature. Success returns `VerifiedProvenance` with the authenticated Fulcio claims and the optional verified Rekor index; the caller records the artifact as `hya_bundle::TrustTier::Official`, the only tier eligible for the full tool plane. Errors are typed as `TrustError`.
 
 The official bundle policy accepts the exact `chrono-foundry/hya-bundles` and `chrono-foundry/hya-registry` source repository URLs and the `hya-bundles/.github/workflows/release-official-bundle.yml` signer on a tagged ref. The advisory policy accepts `chrono-foundry/hya-registry` and its `.github/workflows/release-advisories.yml` signer on a tagged ref. Both require GitHub Actions issuer v2, owner ID `338064108`, a tagged source ref and `github-hosted` runners. `OfficialPolicy::new` accepts an explicit repository allowlist and workflow URI for deployments with a different workflow filename.
 

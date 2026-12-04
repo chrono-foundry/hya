@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Context as _;
 use clap::Subcommand;
 use hya_app::bundle_registry::{BundleRegistryRecord, NamespaceInstallPolicy};
-use hya_bundle_trust::TrustTier;
+use hya_bundle::TrustTier;
 use semver::Version;
 
 use super::{

@@ -72,17 +72,14 @@ async fn read_verbatim_and_literal_edit_validation() {
     }
 }
 
-fn encoded_test_image(format: image::ImageFormat) -> Vec<u8> {
-    let image = image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0]));
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut encoded, format).unwrap();
-    encoded.into_inner()
-}
+const RED_PNG: &[u8] = include_bytes!("../fixtures/red-2x2.png");
+const RED_JPEG: &[u8] = include_bytes!("../fixtures/red-2x2.jpg");
+const RED_GIF: &[u8] = include_bytes!("../fixtures/red-2x2.gif");
+const RED_WEBP: &[u8] = include_bytes!("../fixtures/red-2x2.webp");
 
 #[tokio::test]
 async fn read_image_validation_and_valid_formats() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use image::ImageFormat;
 
     let dir = tempfile::tempdir().unwrap();
     let read = builtin_tool("read");
@@ -93,14 +90,13 @@ async fn read_image_validation_and_valid_formats() {
     };
 
     // Valid formats attach original bytes.
-    for (format, mime) in [
-        (ImageFormat::Png, "image/png"),
-        (ImageFormat::Jpeg, "image/jpeg"),
-        (ImageFormat::Gif, "image/gif"),
-        (ImageFormat::WebP, "image/webp"),
+    for (bytes, mime) in [
+        (RED_PNG, "image/png"),
+        (RED_JPEG, "image/jpeg"),
+        (RED_GIF, "image/gif"),
+        (RED_WEBP, "image/webp"),
     ] {
-        let bytes = encoded_test_image(format);
-        let result = run_read(&bytes).await.unwrap();
+        let result = run_read(bytes).await.unwrap();
         assert_eq!(
             result["output"],
             format!("Image file ({mime}, {} bytes).", bytes.len())
@@ -110,21 +106,20 @@ async fn read_image_validation_and_valid_formats() {
             json!([{
                 "type": "file",
                 "mime": mime,
-                "url": format!("data:{mime};base64,{}", STANDARD.encode(&bytes)),
+                "url": format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
             }])
         );
     }
 
     // Corrupt/truncated images report decode errors without attachments.
-    let mut corrupt_png = encoded_test_image(ImageFormat::Png);
+    let mut corrupt_png = RED_PNG.to_vec();
     assert_eq!(&corrupt_png[37..41], b"IDAT");
     corrupt_png[41] = 0;
-    let mut trunc_jpeg = encoded_test_image(ImageFormat::Jpeg);
-    trunc_jpeg.truncate(32);
+    let trunc_jpeg = &RED_JPEG[..32];
     for (bytes, mime) in [
         (corrupt_png.as_slice(), "image/png"),
         (b"\x89PNG\r\n\x1a\n".as_slice(), "image/png"),
-        (trunc_jpeg.as_slice(), "image/jpeg"),
+        (trunc_jpeg, "image/jpeg"),
     ] {
         let result = run_read(bytes).await.unwrap();
         assert!(result.get("attachments").is_none());

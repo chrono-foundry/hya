@@ -13,8 +13,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use clap::Parser;
+use hya_bundle::TrustTier;
 use hya_bundle::{BundleSource, SourceFile};
-use hya_bundle_trust::TrustTier;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 

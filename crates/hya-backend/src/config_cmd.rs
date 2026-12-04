@@ -4,9 +4,7 @@ use anyhow::Context as _;
 use clap::Subcommand;
 use hya_app::config::{
     ConfigSource, EffectiveConfigReport, active_config_path, load_effective_config,
-    models_path_from_report, profile_path,
-    schema::{ConfigSchemaKind, render_schema_json},
-    validate_models_file,
+    models_path_from_report, profile_path, schema::published_schema, validate_models_file,
 };
 use serde_json::{Value, json};
 
@@ -48,8 +46,7 @@ pub(crate) enum ConfigCommand {
 }
 
 pub(crate) fn schema(kind: &str, output: Option<PathBuf>) -> anyhow::Result<()> {
-    let kind = ConfigSchemaKind::parse(kind).context("unknown configuration schema")?;
-    let schema = render_schema_json(kind)?;
+    let schema = published_schema(kind).context("unknown configuration schema")?;
     if let Some(path) = output {
         std::fs::write(&path, schema).with_context(|| format!("write {}", path.display()))?;
     } else {

@@ -159,7 +159,7 @@ async fn stage_native_replacement_inner(
         version,
         artifact,
     };
-    let require_official = installed.trust_tier == hya_bundle_trust::TrustTier::Official
+    let require_official = installed.trust_tier == hya_bundle::TrustTier::Official
         || bundle.registry.is_official()
         || bundle.manifest.trust_tier == "official";
     let (bytes, provenance) = if bundle.artifact.is_some() {

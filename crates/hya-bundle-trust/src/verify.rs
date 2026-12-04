@@ -1,13 +1,12 @@
 use sigstore_types::{ArtifactDigest, Bundle, KindVersion, Sha256Hash};
 use sigstore_verify::{VerificationPolicy, Verifier};
 
-use crate::{FulcioExtensions, OfficialPolicy, TrustError, TrustTier, TrustedRoot};
+use crate::{FulcioExtensions, OfficialPolicy, TrustError, TrustedRoot};
 
-/// Provenance authenticated by Sigstore and accepted by the official policy.
+/// Provenance authenticated by Sigstore and accepted by the official policy,
+/// which makes the artifact eligible for the official trust tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProvenance {
-    /// Official trust tier assigned by the supplied policy.
-    pub trust_tier: TrustTier,
     /// Authenticated claims from the signing certificate.
     pub extensions: FulcioExtensions,
     /// First verified Rekor inclusion-proof leaf index, or signed entry index.
@@ -37,7 +36,6 @@ pub fn verify_artifact_bundle(
     let extensions = FulcioExtensions::from_certificate_der(cert.as_bytes())?;
     policy.evaluate(&extensions)?;
     Ok(VerifiedProvenance {
-        trust_tier: TrustTier::Official,
         extensions,
         rekor_log_index: bundle
             .verification_material

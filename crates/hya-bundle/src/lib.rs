@@ -4,6 +4,8 @@
 //! `hya-bundle-prepare` (`bundle_tooling`). Runtime callers decode immutable
 //! pre-prepared data via [`PreparedCatalog::decode`] or [`read_public_package`].
 
+use serde::{Deserialize, Serialize};
+
 mod catalog;
 mod catalog_document;
 mod chat_params;
@@ -28,7 +30,6 @@ pub use hook::{
     IdentityReaderFn, SourcePreparerFn, has_source_preparer, prepare_source_via_hook,
     read_bundle_identity_via_hook, register_source_preparer,
 };
-pub use hya_bundle_trust::TrustTier;
 pub use hya_proto::bundle::*;
 pub use native_v3::{
     MissingNativeV3Interface, NativeV3Encoding, NativeV3Interface, NativeV3Metadata,
@@ -59,9 +60,28 @@ pub mod validation {
     };
 }
 
+/// Origin-based trust tier for a bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrustTier {
+    /// Artifact verified against the official Sigstore identity policy.
+    Official,
+    /// Artifact verified under a downstream policy outside the official tier.
+    Verified,
+    /// Artifact trusted locally.
+    Local,
+}
+
+impl TrustTier {
+    /// Whether this tier is eligible for the full tool plane.
+    pub const fn allows_full_tool_plane(self) -> bool {
+        matches!(self, Self::Official)
+    }
+}
+
 /// Whether a bundle requests the full Harness plane and has verified provenance for it.
 #[must_use]
-pub fn grants_full_tool_plane_for_tier(bundle: &Bundle, tier: hya_bundle_trust::TrustTier) -> bool {
+pub fn grants_full_tool_plane_for_tier(bundle: &Bundle, tier: TrustTier) -> bool {
     bundle.tool_plane() == crate::BundleToolPlane::Full && tier.allows_full_tool_plane()
 }
 

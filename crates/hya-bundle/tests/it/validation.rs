@@ -3,9 +3,10 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use hya_bundle::{
-    BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog, SourceFile,
+    BundleCatalog, BundleError, BundleSource, ExportKind, PreparedCatalog, SourceFile, TrustTier,
 };
 use hya_bundle_prepare::prepare_package;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 fn agent_source(root: &str, bundle_id: &str, stable_id: &str, can_spawn: &[&str]) -> BundleSource {
@@ -691,4 +692,20 @@ fn v2_bundles_reject_exposure_yaml_undeclared_and_under_assets() {
         Err(BundleError::InvalidManifest { detail, .. })
             if detail.contains("exposure.yaml") && detail.contains("removed")
     ));
+}
+
+#[test]
+fn only_official_tier_allows_full_tools() {
+    for (tier, value, full) in [
+        (TrustTier::Official, "official", true),
+        (TrustTier::Verified, "verified", false),
+        (TrustTier::Local, "local", false),
+    ] {
+        assert_eq!(serde_json::to_value(tier).unwrap(), json!(value));
+        assert_eq!(
+            serde_json::from_value::<TrustTier>(json!(value)).unwrap(),
+            tier
+        );
+        assert_eq!(tier.allows_full_tool_plane(), full);
+    }
 }

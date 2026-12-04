@@ -39,7 +39,6 @@ rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 url = "2"
 secrecy = { workspace = true }
-tracing = { workspace = true }
 
 
 [dev-dependencies]
@@ -50,3 +49,4 @@ hyper-util = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

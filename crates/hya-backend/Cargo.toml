@@ -33,12 +33,10 @@ hya-app = { workspace = true }
 hya-sdk = { workspace = true }
 hya-updater = { workspace = true }
 hya-relay = { workspace = true }
-tokio-stream = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 tokio-util = { workspace = true }
 libc = { workspace = true }
-axum = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
@@ -46,9 +44,11 @@ serde_json = { workspace = true }
 base64 = { workspace = true }
 reqwest = { workspace = true }
 futures = { workspace = true }
-async-trait = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
+tokio-stream = { workspace = true }
 sqlx = { workspace = true }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
 sevenz-rust2 = { workspace = true, features = ["compress"] }
