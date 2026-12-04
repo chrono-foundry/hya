@@ -5,6 +5,8 @@ mod minimal_host;
 mod tool_descriptors;
 mod v3;
 
+#[cfg(unix)]
+pub use library::register_native_cache_dir;
 pub use minimal_host::{MinimalHostRuntime, noop_host_runtime};
 pub use tool_descriptors::tool_effect_selector;
 #[cfg(unix)]

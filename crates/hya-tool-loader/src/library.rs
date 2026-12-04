@@ -119,12 +119,37 @@ pub(crate) fn verify_private_library_path(
     }
 }
 
+#[cfg(unix)]
+fn extra_native_cache_dirs() -> &'static std::sync::Mutex<Vec<std::path::PathBuf>> {
+    static DIRS: std::sync::OnceLock<std::sync::Mutex<Vec<std::path::PathBuf>>> =
+        std::sync::OnceLock::new();
+    DIRS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Register a registry-owned native library cache directory (`<registry_parent>/native`)
+/// so [`crate::load_bundle_v3`] and [`crate::has_v3_library_available`] can locate
+/// pre-extracted content-addressed libraries when the registry lives outside the
+/// default `$XDG_DATA_HOME/hya/bundles` directory.
+#[cfg(unix)]
+pub fn register_native_cache_dir(dir: std::path::PathBuf) {
+    let mut dirs = extra_native_cache_dirs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dirs.retain(|existing| existing != &dir && existing.is_dir());
+    if dirs.len() >= 64 {
+        let drop_count = dirs.len() - 63;
+        dirs.drain(..drop_count);
+    }
+    dirs.push(dir);
+}
+
 /// Locate a previously verified, content-addressed native library on disk without
 /// decoding inline base64 or re-hashing the file.
 ///
 /// Checks the bundle registry's pre-extracted native directory first
-/// (`$XDG_DATA_HOME/hya/bundles/native/<sha256>.<ext>`), then the tool-loader's
-/// own content-addressed cache (`$XDG_CACHE_HOME/hya/native-tools/<sha256>/libhya-native-v3.<ext>`).
+/// (`$XDG_DATA_HOME/hya/bundles/native/<sha256>.<ext>`), then any registered
+/// custom registry native cache directories, then the tool-loader's own
+/// content-addressed cache (`$XDG_CACHE_HOME/hya/native-tools/<sha256>/libhya-native-v3.<ext>`).
 #[cfg(unix)]
 pub(crate) fn find_cached_library_path(digest_hex: &str) -> Option<std::path::PathBuf> {
     if digest_hex.len() != 64 || !digest_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -137,6 +162,16 @@ pub(crate) fn find_cached_library_path(digest_hex: &str) -> Option<std::path::Pa
             .join("bundles")
             .join("native")
             .join(format!("{lower}.{ext}"));
+        if verify_private_library_path(&candidate, None).is_ok() {
+            return Some(candidate);
+        }
+    }
+    let extra_dirs = extra_native_cache_dirs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for dir in extra_dirs.iter().rev() {
+        let candidate = dir.join(format!("{lower}.{ext}"));
         if verify_private_library_path(&candidate, None).is_ok() {
             return Some(candidate);
         }

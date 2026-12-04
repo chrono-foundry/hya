@@ -456,6 +456,8 @@ impl BundleRegistry {
             return Err(error);
         }
         let native_cache_dir = resolve_native_cache_dir(path);
+        #[cfg(unix)]
+        hya_tool_loader::register_native_cache_dir(native_cache_dir.clone());
         Ok(Self {
             pool,
             native_cache_dir,

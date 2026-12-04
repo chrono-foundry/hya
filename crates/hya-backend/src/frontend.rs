@@ -1139,6 +1139,7 @@ async fn run_tui(
     let mut current_argv = argv.to_vec();
     let mut reload_state: Option<String> = None;
     let mut is_reload = false;
+    hya_app::startup_trace::mark("tui_supervisor_entry", None);
     loop {
         let mut child = spawn_tui(
             &current_argv,
