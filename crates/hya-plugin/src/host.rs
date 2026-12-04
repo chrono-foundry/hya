@@ -51,181 +51,15 @@ pub struct PluginHost {
 }
 
 /// One successfully connected plugin, ready for tool registration and dispatch.
-#[derive(Clone)]
-pub struct PreparedPlugin {
-    conn: Arc<PluginConn>,
-}
-
-impl PreparedPlugin {
-    /// Whether this connection belongs to a session-private activation.
-    #[must_use]
-    pub fn is_activation(&self) -> bool {
-        self.conn.is_activation()
-    }
-
-    /// Whether the plugin declared this hook during initialization.
-    #[must_use]
-    pub fn has_hook(&self, hook: HookName) -> bool {
-        self.conn.has_hook(hook)
-    }
-
-    /// Scope declared by this plugin's chat-params hook.
-    pub fn chat_params_scope(&self) -> crate::messages::ChatParamsScope {
-        self.conn.chat_params_scope()
-    }
-
-    /// The hooks the plugin registered during initialization.
-    pub fn hook_ids(&self) -> impl Iterator<Item = &crate::messages::HookId> {
-        self.conn.hooks.iter()
-    }
-
-    /// Whether the plugin registered the bundle-declared hook point `point`.
-    #[must_use]
-    pub fn declares(&self, point: &str) -> bool {
-        self.conn.declares(point)
-    }
-
-    /// Call a registered bundle-declared hook point with JSON params.
-    ///
-    /// # Errors
-    /// Returns a diagnostic for transport or reply failures.
-    pub async fn call_declared(&self, point: &str, params: Value) -> Result<Value, String> {
-        self.conn
-            .call_hook(crate::messages::HookId::Declared(point.to_string()), params)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    /// Send typed hook params and decode the reply for a registered hook.
-    ///
-    /// # Errors
-    /// Returns a diagnostic for serialization, transport, or reply decoding failures.
-    pub async fn call_hook<P: Serialize, O: DeserializeOwned>(
-        &self,
-        hook: HookName,
-        params: P,
-    ) -> Result<O, String> {
-        let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
-        let reply = self
-            .conn
-            .call_hook(hook, params)
-            .await
-            .map_err(|error| error.to_string())?;
-        serde_json::from_value(reply).map_err(|error| error.to_string())
-    }
-
-    /// Track an accepted observation, or return `None` when shutdown has closed admission.
-    pub fn track_observation(&self) -> Option<tokio_util::task::task_tracker::TaskTrackerToken> {
-        let observations = self
-            .conn
-            .tool_observations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (!observations.is_closed()).then(|| observations.token())
-    }
-
-    /// Deliver best-effort observation to the connected process.
-    pub async fn observe_hook(&self, hook: HookName, params: impl Serialize) -> Result<(), String> {
-        let client = self
-            .conn
-            .lock_live()
-            .as_ref()
-            .map(|live| live.client.clone())
-            .ok_or_else(|| PluginError::Closed.to_string())?;
-        let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
-        client
-            .call_observation(&hook.method(), params, self.conn.timeout)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    /// Deliver a notification-style hook and log any failure.
-    pub async fn notify_hook(&self, hook: HookName, params: impl Serialize) {
-        let value = match serde_json::to_value(params) {
-            Ok(value) => value,
-            Err(failed) => {
-                tracing::warn!(
-                    plugin = %self.id(),
-                    hook = hook.as_str(),
-                    "hook params failed to serialize: {failed}"
-                );
-                return;
-            }
-        };
-        if let Err(failed) = self.conn.call_hook(hook, value).await {
-            tracing::warn!(
-                plugin = %self.id(),
-                hook = hook.as_str(),
-                "notification hook failed: {failed}"
-            );
-        }
-    }
-
-    /// Stop this connection and join its I/O even while tools retain it.
-    pub async fn shutdown(&self) -> Result<(), PluginError> {
-        self.conn.shutdown(false).await
-    }
-
-    /// Transport-loss signal for a session-private activation. Shared sources respawn instead.
-    #[must_use]
-    pub fn loss_token(&self) -> Option<tokio_util::sync::CancellationToken> {
-        self.conn.activation_loss.clone()
-    }
-
-    /// Bind an exported tool under a consumer's canonical name.
-    /// Selection changes the adapter only; the connection retains all exports.
-    #[must_use]
-    pub fn tool(&self, local: &str, canonical: &str) -> Option<Arc<dyn Tool>> {
-        let info = self
-            .conn
-            .contributions
-            .tools
-            .iter()
-            .find(|tool| tool.name == local)?;
-        Some(PluginTool::named(
-            self.conn.clone(),
-            info.clone(),
-            canonical,
-        ))
-    }
-
-    /// Configured plugin id.
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.conn.id
-    }
-
-    /// Canonical bytes of the initialize declaration (identity / drift checks).
-    #[must_use]
-    pub fn canonical_declaration(&self) -> &[u8] {
-        &self.conn.canonical_declaration
-    }
-
-    /// Typed tool, Skill, hook, and workspace-adapter declarations.
-    #[must_use]
-    pub fn contributions(&self) -> &PluginContributionSet {
-        &self.conn.contributions
-    }
-
-    /// Tool adapters for this plugin's validated complete declaration.
-    #[must_use]
-    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.conn
-            .contributions
-            .tools
-            .iter()
-            .map(|tool| PluginTool::bind(self.conn.clone(), tool.clone()))
-            .collect()
-    }
-}
+pub type PreparedPlugin = Arc<PluginConn>;
 
 struct LiveClient {
     client: PluginClient,
     guard: ChildGuard,
 }
 
-pub(crate) struct PluginConn {
+/// A configured plugin process with its validated declaration and restart policy.
+pub struct PluginConn {
     io_tasks: Option<tokio_util::task::TaskTracker>,
     pub(crate) id: String,
     pub(crate) hooks: HashSet<crate::messages::HookId>,
@@ -274,7 +108,136 @@ impl Drop for PluginConn {
 }
 
 impl PluginConn {
-    async fn shutdown(&self, force: bool) -> Result<(), PluginError> {
+    /// The hooks the plugin registered during initialization.
+    pub fn hook_ids(&self) -> impl Iterator<Item = &crate::messages::HookId> {
+        self.hooks.iter()
+    }
+
+    /// Call a registered bundle-declared hook point with JSON params.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for transport or reply failures.
+    pub async fn call_declared(&self, point: &str, params: Value) -> Result<Value, String> {
+        self.call_hook_value(crate::messages::HookId::Declared(point.to_string()), params)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Send typed hook params and decode the reply for a registered hook.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for serialization, transport, or reply decoding failures.
+    pub async fn call_hook<P: Serialize, O: DeserializeOwned>(
+        &self,
+        hook: HookName,
+        params: P,
+    ) -> Result<O, String> {
+        let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
+        let reply = self
+            .call_hook_value(hook, params)
+            .await
+            .map_err(|error| error.to_string())?;
+        serde_json::from_value(reply).map_err(|error| error.to_string())
+    }
+
+    /// Track an accepted observation, or return `None` when shutdown has closed admission.
+    pub fn track_observation(&self) -> Option<tokio_util::task::task_tracker::TaskTrackerToken> {
+        let observations = self
+            .tool_observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!observations.is_closed()).then(|| observations.token())
+    }
+
+    /// Deliver best-effort observation to the connected process.
+    pub async fn observe_hook(&self, hook: HookName, params: impl Serialize) -> Result<(), String> {
+        let client = self
+            .lock_live()
+            .as_ref()
+            .map(|live| live.client.clone())
+            .ok_or_else(|| PluginError::Closed.to_string())?;
+        let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
+        client
+            .call_observation(&hook.method(), params, self.timeout)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Deliver a notification-style hook and log any failure.
+    pub async fn notify_hook(&self, hook: HookName, params: impl Serialize) {
+        let value = match serde_json::to_value(params) {
+            Ok(value) => value,
+            Err(failed) => {
+                tracing::warn!(
+                    plugin = %self.id(),
+                    hook = hook.as_str(),
+                    "hook params failed to serialize: {failed}"
+                );
+                return;
+            }
+        };
+        if let Err(failed) = self.call_hook_value(hook, value).await {
+            tracing::warn!(
+                plugin = %self.id(),
+                hook = hook.as_str(),
+                "notification hook failed: {failed}"
+            );
+        }
+    }
+
+    /// Stop this connection and join its I/O even while tools retain it.
+    pub async fn shutdown(&self) -> Result<(), PluginError> {
+        self.close(false).await
+    }
+
+    /// Transport-loss signal for a session-private activation. Shared sources respawn instead.
+    #[must_use]
+    pub fn loss_token(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.activation_loss.clone()
+    }
+
+    /// Bind an exported tool under a consumer's canonical name.
+    /// Selection changes the adapter only; the connection retains all exports.
+    #[must_use]
+    pub fn tool(self: &Arc<Self>, local: &str, canonical: &str) -> Option<Arc<dyn Tool>> {
+        let info = self
+            .contributions
+            .tools
+            .iter()
+            .find(|tool| tool.name == local)?;
+        Some(PluginTool::named(Arc::clone(self), info.clone(), canonical))
+    }
+
+    /// Configured plugin id.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Canonical bytes of the initialize declaration (identity / drift checks).
+    #[must_use]
+    pub fn canonical_declaration(&self) -> &[u8] {
+        &self.canonical_declaration
+    }
+
+    /// Typed tool, Skill, hook, and workspace-adapter declarations.
+    #[must_use]
+    pub fn contributions(&self) -> &PluginContributionSet {
+        &self.contributions
+    }
+
+    /// Tool adapters for this plugin's validated complete declaration.
+    #[must_use]
+    pub fn tools(self: &Arc<Self>) -> Vec<Arc<dyn Tool>> {
+        self.contributions
+            .tools
+            .iter()
+            .map(|tool| PluginTool::bind(Arc::clone(self), tool.clone()))
+            .collect()
+    }
+
+    async fn close(&self, force: bool) -> Result<(), PluginError> {
         self.stopped.store(true, Ordering::Relaxed);
         let observations = self.close_tool_observations();
         if !force {
@@ -309,7 +272,8 @@ impl PluginConn {
         observations.clone()
     }
 
-    pub(crate) fn is_activation(&self) -> bool {
+    /// Whether this connection belongs to a session-private activation.
+    pub fn is_activation(&self) -> bool {
         self.spec.is_activation()
     }
 
@@ -321,16 +285,19 @@ impl PluginConn {
                 .is_some_and(|token| token.is_cancelled())
     }
 
-    pub(crate) fn has_hook(&self, hook: HookName) -> bool {
+    /// Whether the plugin declared this hook during initialization.
+    pub fn has_hook(&self, hook: HookName) -> bool {
         self.hooks.contains(&crate::messages::HookId::Core(hook))
     }
 
-    pub(crate) fn declares(&self, point: &str) -> bool {
+    /// Whether the plugin registered the bundle-declared hook point `point`.
+    pub fn declares(&self, point: &str) -> bool {
         self.hooks
             .contains(&crate::messages::HookId::Declared(point.to_string()))
     }
 
-    fn chat_params_scope(&self) -> crate::messages::ChatParamsScope {
+    /// Scope declared by this plugin's chat-params hook.
+    pub fn chat_params_scope(&self) -> crate::messages::ChatParamsScope {
         self.contributions
             .hooks
             .iter()
@@ -338,7 +305,7 @@ impl PluginConn {
             .map_or_else(Default::default, |hook| hook.scope)
     }
 
-    pub(crate) async fn call_hook(
+    pub(crate) async fn call_hook_value(
         &self,
         hook: impl Into<crate::messages::HookId>,
         params: Value,
@@ -681,7 +648,7 @@ impl PluginHost {
     async fn stop(&self, force: bool) -> Result<(), PluginError> {
         let mut first_error = None;
         for conn in &self.plugins {
-            if let Err(error) = conn.shutdown(force).await {
+            if let Err(error) = conn.close(force).await {
                 first_error.get_or_insert(error);
             }
         }
@@ -786,24 +753,13 @@ impl PluginHost {
     /// All plugin tools as host [`Tool`] adapters.
     #[must_use]
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.plugins
-            .iter()
-            .flat_map(|conn| {
-                conn.contributions
-                    .tools
-                    .iter()
-                    .map(|tool| PluginTool::bind(conn.clone(), tool.clone()))
-            })
-            .collect()
+        self.plugins.iter().flat_map(PluginConn::tools).collect()
     }
 
     /// Connected plugins as [`PreparedPlugin`] handles (same order as connect).
     #[must_use]
     pub fn prepared_plugins(&self) -> Vec<PreparedPlugin> {
-        self.plugins
-            .iter()
-            .map(|conn| PreparedPlugin { conn: conn.clone() })
-            .collect()
+        self.plugins.clone()
     }
 
     /// Current lifecycle status for `id`, if that plugin is loaded.
@@ -997,7 +953,7 @@ for line in sys.stdin:
             .as_ref()
             .unwrap()
             .abort_handle();
-        let retained = super::PreparedPlugin { conn: conn.clone() };
+        let retained = conn.clone();
         let host = super::PluginHost {
             plugins: vec![conn.clone()],
         };
@@ -1022,7 +978,7 @@ for line in sys.stdin:
     async fn concurrent_old_failures_do_not_invalidate_replacement() {
         let (conn, listener, mut child) = controlled_connection(5000).await;
         let mut calls = (0..8)
-            .map(|_| Box::pin(conn.call_hook(HookName::ToolExecuteBefore, json!({}))))
+            .map(|_| Box::pin(conn.call_hook_value(HookName::ToolExecuteBefore, json!({}))))
             .collect::<Vec<_>>();
         for call in &mut calls {
             poll_fn(|cx| {
@@ -1041,7 +997,7 @@ for line in sys.stdin:
             Err(crate::PluginError::Closed)
         ));
         let (fresh, _child) = tokio::join!(
-            conn.call_hook(HookName::ToolExecuteBefore, json!({})),
+            conn.call_hook_value(HookName::ToolExecuteBefore, json!({})),
             control(&listener, "reply"),
         );
         fresh.unwrap();
@@ -1066,7 +1022,7 @@ for line in sys.stdin:
     async fn ordinary_hook_timeout_reuses_the_live_sidecar() {
         let (conn, _listener, mut child) = controlled_connection(100).await;
         let old = conn.ensure_client().await.unwrap();
-        let call = conn.call_hook(HookName::ToolExecuteBefore, json!({}));
+        let call = conn.call_hook_value(HookName::ToolExecuteBefore, json!({}));
         let mut line = String::new();
         let (result, received) = tokio::join!(call, child.read_line(&mut line));
         assert!(received.unwrap() > 0);
@@ -1075,7 +1031,7 @@ for line in sys.stdin:
         let current = conn.ensure_client().await.unwrap();
         assert!(old.same_connection(&current));
         assert_eq!(
-            conn.call_hook(HookName::ToolExecuteBefore, json!({"ready": true}))
+            conn.call_hook_value(HookName::ToolExecuteBefore, json!({"ready": true}))
                 .await
                 .unwrap(),
             json!({})
