@@ -275,6 +275,10 @@ pub struct RuntimeConfig {
     pub pure: bool,
     /// Parsed startup settings for engine composition.
     pub settings: config::EngineSettings,
+    /// Preloaded active bundles from startup resolution so `ServerEngine::build`
+    /// and `InstalledBundleRefresh` reuse one `BundleRegistry` open instead of
+    /// connecting three times.
+    pub(crate) active_bundles: Option<crate::installed_bundle_refresh::ActiveBundles>,
 }
 
 /// Read a non-empty [`hya_bundle::BUILTIN_BUNDLES_ENV`] value from the process
@@ -346,6 +350,7 @@ impl RuntimeConfig {
             self.settings
                 .set_builtin_bundles(hya_bundle::BuiltinBundleSelection::bare());
             self.default_agent = None;
+            self.active_bundles = None;
         } else if let Some(spec) = flags.bundles.as_deref()
             && let Ok(selection) = hya_bundle::BuiltinBundleSelection::parse_spec(spec)
         {
@@ -355,11 +360,13 @@ impl RuntimeConfig {
                 self.default_agent = None;
             }
             self.settings.set_builtin_bundles(selection);
+            self.active_bundles = None;
         }
         if flags.pure {
             self.mcp.clear();
             self.plugins.clear();
             self.pure = true;
+            self.active_bundles = None;
         }
         self
     }
@@ -443,6 +450,7 @@ pub fn offline_runtime(
         pending_discovery: Vec::new(),
         settings: config::EngineSettings::default(),
         pure: false,
+        active_bundles: None,
     }
 }
 
@@ -483,7 +491,9 @@ pub async fn resolve_runtime(
         };
         (from_config, false)
     };
-    let kinds = crate::provider_kinds::load(&selection, flags.pure).await?;
+    let active_bundles =
+        crate::installed_bundle_refresh::resolve_active_bundles(&selection, flags.pure).await?;
+    let kinds = crate::provider_kinds::load_from_active(&active_bundles).await?;
     let permission_settings = parsed
         .as_ref()
         .map(config::ParsedConfig::permission_settings);
@@ -526,7 +536,9 @@ pub async fn resolve_runtime(
         runtime.settings.set_builtin_bundles(selection);
     }
     runtime.settings.startup_provider_kinds = Some(Arc::clone(&runtime.kinds));
-    Ok(runtime.with_flags(flags))
+    let mut runtime = runtime.with_flags(flags);
+    runtime.active_bundles = Some(active_bundles);
+    Ok(runtime)
 }
 
 /// The runtime of a parsed config resolved against `kinds`.
@@ -555,6 +567,7 @@ async fn configured_runtime(
         pending_discovery: cfg.pending_discovery,
         settings: cfg.settings,
         pure: false,
+        active_bundles: None,
     })
 }
 
@@ -975,6 +988,30 @@ async fn build_session_engine_with_mcp_defer(
     tool_config: (InvocationPolicy, config::EngineSettings),
     options: EngineBuildOptions,
 ) -> anyhow::Result<BuiltSessionEngine> {
+    build_session_engine_inner(
+        store,
+        router,
+        agent,
+        mcp,
+        plugins,
+        tool_config,
+        options,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_session_engine_inner(
+    store: SessionStore,
+    router: ProviderRouter,
+    agent: &AgentSpec,
+    mcp: BTreeMap<String, McpServerConfig>,
+    plugins: Vec<PluginSpec>,
+    tool_config: (InvocationPolicy, config::EngineSettings),
+    options: EngineBuildOptions,
+    preloaded_bundles: Option<crate::installed_bundle_refresh::PreloadedRegistry>,
+) -> anyhow::Result<BuiltSessionEngine> {
     let (invocation_policy, mut settings) = tool_config;
     let startup_provider_kinds = settings.startup_provider_kinds.take();
     let store = match settings.file.projection_cache_budget_bytes {
@@ -1105,7 +1142,8 @@ async fn build_session_engine_with_mcp_defer(
         .with_io_tasks(lifecycle.io_tasks.clone())
         .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
         .with_host_runtime(app_host_runtime.clone())
-        .with_startup_provider_kinds(startup_provider_kinds.clone());
+        .with_startup_provider_kinds(startup_provider_kinds.clone())
+        .with_preloaded_registry(preloaded_bundles);
     let installed_refresh = Arc::new(installed_refresh);
     let catalog_refresh = Arc::new(RuntimeExtensionsRefresh::new(
         crate::ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
@@ -1322,16 +1360,25 @@ pub struct ServerEngine {
 
 impl ServerEngine {
     /// Build the server engine from its resolved provider and tool policy.
-    pub async fn build(store: SessionStore, runtime: RuntimeConfig) -> anyhow::Result<Self> {
+    pub async fn build(store: SessionStore, mut runtime: RuntimeConfig) -> anyhow::Result<Self> {
         // The server retains the base. Per-turn guidance is resolved by the harness.
         let builtin_selection = runtime.settings.builtin_bundles().clone();
-        let catalog = installed_agent_catalog(&builtin_selection, runtime.pure).await?;
+        let (catalog, preloaded_bundles) = match runtime.active_bundles.take() {
+            Some(active) => {
+                let catalog = catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())?;
+                (catalog, active.preloaded)
+            }
+            None => (
+                installed_agent_catalog(&builtin_selection, runtime.pure).await?,
+                None,
+            ),
+        };
         let agent = Arc::new(AgentSpec {
             name: AgentName::new(catalog.default_agent_id()),
             ..agent_base_with_model(&runtime.model, None)
         });
         let tool_config = (runtime.permission, runtime.settings);
-        let built = build_session_engine_with_mcp_defer(
+        let built = build_session_engine_inner(
             store,
             runtime.router,
             &agent,
@@ -1343,6 +1390,7 @@ impl ServerEngine {
                 pure: runtime.pure,
                 project_plugins: true,
             },
+            preloaded_bundles,
         )
         .await?;
         Ok(Self {

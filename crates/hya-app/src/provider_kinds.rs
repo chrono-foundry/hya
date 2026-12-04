@@ -179,6 +179,7 @@ impl BundleKinds {
         Arc::ptr_eq(old, next)
     }
 
+    #[cfg(any(test, not(unix)))]
     pub(crate) fn load(bundle: &Bundle, official: bool) -> anyhow::Result<Self> {
         #[cfg(unix)]
         return Ok(Self::negotiated(
@@ -245,7 +246,22 @@ pub async fn load(
     pure: bool,
 ) -> anyhow::Result<Arc<ProviderKinds>> {
     let active = crate::installed_bundle_refresh::resolve_active_bundles(selection, pure).await?;
-    let mut bundles = BTreeMap::new();
+    load_from_active(&active).await
+}
+
+/// Load core provider kinds and the kinds registered by an already-resolved
+/// [`crate::installed_bundle_refresh::ActiveBundles`] set.
+///
+/// Uses cached native `DescribeResponse` manifests to register lazy provider
+/// proxies without calling `dlopen` at startup; any cache misses are loaded in
+/// parallel across blocking worker threads and persisted in one batch.
+///
+/// # Errors
+/// A provider bundle fails compatibility or loading checks, or kinds collide.
+pub(crate) async fn load_from_active(
+    active: &crate::installed_bundle_refresh::ActiveBundles,
+) -> anyhow::Result<Arc<ProviderKinds>> {
+    let mut provider_specs = Vec::new();
     for catalog in &active.installed {
         for bundle in catalog.bundles() {
             if let Some(runtime) = bundle
@@ -255,12 +271,65 @@ pub async fn load(
                 hya_bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
             }
             if provides_kinds(bundle) {
-                let id = &bundle.identity().id;
-                let catalog = hya_bundle::BundleCatalog::from_verified_catalogs(&[catalog])?;
-                let kinds = BundleKinds::load(bundle, catalog.is_official(id))
-                    .map_err(|error| anyhow::anyhow!("{id}: {error:#}"))?;
-                bundles.insert(id.clone(), Arc::new(kinds));
+                let id = bundle.identity().id.clone();
+                let verified = hya_bundle::BundleCatalog::from_verified_catalogs(&[catalog])?;
+                let official = verified.is_official(&id);
+                provider_specs.push((id, bundle.clone(), official));
             }
+        }
+    }
+
+    let mut bundles = BTreeMap::new();
+    #[cfg(unix)]
+    {
+        let mut misses = Vec::new();
+        for (id, bundle, official) in provider_specs {
+            match crate::native_v3::Negotiated::try_load_cached(&bundle, official)
+                .map_err(|error| anyhow::anyhow!("{id}: {error:#}"))?
+            {
+                Some(negotiated) => {
+                    let kinds = BundleKinds::negotiated(&bundle, official, Arc::new(negotiated));
+                    bundles.insert(id, Arc::new(kinds));
+                }
+                None => {
+                    misses.push((id, bundle, official));
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let handles = misses
+                .into_iter()
+                .map(|(id, bundle, official)| {
+                    tokio::task::spawn_blocking(move || {
+                        let loaded = crate::native_v3::Negotiated::load_eager_with_pending(
+                            &bundle, official,
+                        )
+                        .map_err(|error| anyhow::anyhow!("{id}: {error:#}"))?;
+                        Ok::<_, anyhow::Error>((id, bundle, official, loaded))
+                    })
+                })
+                .collect::<Vec<_>>();
+            let results = futures::future::join_all(handles).await;
+            let mut pending = Vec::new();
+            for joined in results {
+                let (id, bundle, official, (negotiated, entry)) = joined.map_err(|error| {
+                    anyhow::anyhow!("join provider bundle load task: {error}")
+                })??;
+                if let Some(entry) = entry {
+                    pending.push(entry);
+                }
+                let kinds = BundleKinds::negotiated(&bundle, official, Arc::new(negotiated));
+                bundles.insert(id, Arc::new(kinds));
+            }
+            crate::native_v3::descriptor_cache::store_batch(pending);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        for (id, bundle, official) in provider_specs {
+            let kinds = BundleKinds::load(&bundle, official)
+                .map_err(|error| anyhow::anyhow!("{id}: {error:#}"))?;
+            bundles.insert(id, Arc::new(kinds));
         }
     }
     Ok(Arc::new(ProviderKinds::from_bundles(bundles)?))

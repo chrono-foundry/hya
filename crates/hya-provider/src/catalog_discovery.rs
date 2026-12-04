@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 #[cfg(feature = "http-client")]
+use std::sync::OnceLock;
+#[cfg(feature = "http-client")]
 use std::time::Duration;
 
 #[cfg(feature = "http-client")]
@@ -382,6 +384,51 @@ pub enum ProviderDiscoveryOutcome {
     },
 }
 
+#[cfg(feature = "http-client")]
+fn http_discovery_client() -> Result<&'static reqwest::Client, CatalogFailure> {
+    static CLIENT: OnceLock<Result<reqwest::Client, ()>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            // Plain HTTP endpoints never perform a TLS handshake; supply an empty
+            // root store so reqwest never reads `/etc/ssl/certs/ca-certificates.crt`.
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+            let tls = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(rustls::ALL_VERSIONS)
+                .map_err(|_| ())?
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .use_preconfigured_tls(tls)
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|()| CatalogFailure::Transport)
+}
+
+#[cfg(feature = "http-client")]
+fn https_discovery_client() -> Result<&'static reqwest::Client, CatalogFailure> {
+    static CLIENT: OnceLock<Result<reqwest::Client, ()>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let tls = crate::http::shared_tls().map_err(|_| ())?.clone();
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .use_preconfigured_tls(tls)
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|()| CatalogFailure::Transport)
+}
+
 /// Discover models from one declared provider using bounded HTTP semantics.
 #[cfg(feature = "http-client")]
 pub async fn discover_models(request: CatalogDiscoveryRequest) -> ProviderDiscoveryOutcome {
@@ -416,18 +463,14 @@ pub async fn discover_models(request: CatalogDiscoveryRequest) -> ProviderDiscov
             error: CatalogFailure::UnsafeUrl,
         };
     }
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-    {
+    let client = if endpoint.starts_with("http://") {
+        http_discovery_client()
+    } else {
+        https_discovery_client()
+    };
+    let client = match client {
         Ok(client) => client,
-        Err(_) => {
-            return ProviderDiscoveryOutcome::Failed {
-                error: CatalogFailure::Transport,
-            };
-        }
+        Err(error) => return ProviderDiscoveryOutcome::Failed { error },
     };
 
     let mut models = Vec::new();
@@ -441,7 +484,7 @@ pub async fn discover_models(request: CatalogDiscoveryRequest) -> ProviderDiscov
             Ok(url) => url,
             Err(error) => return ProviderDiscoveryOutcome::Failed { error },
         };
-        let response = match send_page(&client, url, &headers).await {
+        let response = match send_page(client, url, &headers).await {
             Ok(response) => response,
             Err(error) => {
                 return classify_failure(error, auth);

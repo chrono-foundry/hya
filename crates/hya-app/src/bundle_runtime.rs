@@ -33,7 +33,7 @@ pub(crate) struct CachedBundleSource {
 
 #[cfg(unix)]
 pub(crate) struct NativeGeneration {
-    pub(crate) loaded: Arc<hya_tool_loader::LoadedV3>,
+    pub(crate) loaded: Arc<crate::native_v3::LazyLoaded>,
     pub(crate) providers: Option<Arc<crate::provider_kinds::BundleKinds>>,
     pub(crate) services: Vec<Arc<crate::native_v3::Service>>,
     pub(crate) reducer: Option<Arc<dyn hya_store::StatefulReducer>>,
@@ -45,7 +45,11 @@ pub(crate) struct NativeGeneration {
 #[cfg(unix)]
 impl NativeGeneration {
     pub(crate) async fn start_services(&self) -> Result<(), CoreError> {
-        for service in &self.services {
+        if self.services.is_empty() {
+            return Ok(());
+        }
+        if self.services.len() == 1 {
+            let service = &self.services[0];
             if let Err(error) = service.start().await {
                 if let Some(instance) = &self.governor {
                     instance.retire();
@@ -56,6 +60,22 @@ impl NativeGeneration {
                     service.name()
                 )));
             }
+            return Ok(());
+        }
+        let results = futures::future::join_all(
+            self.services
+                .iter()
+                .map(|service| async move { (service.name(), service.start().await) }),
+        )
+        .await;
+        if let Some((name, Err(error))) = results.into_iter().find(|(_, res)| res.is_err()) {
+            if let Some(instance) = &self.governor {
+                instance.retire();
+            }
+            self.loaded.shutdown().await;
+            return Err(CoreError::Invalid(format!(
+                "start native v3 service `{name}`: {error}",
+            )));
         }
         Ok(())
     }
@@ -524,7 +544,8 @@ pub(crate) async fn prepare_source(
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
             })?;
             let (generation, mut registrations, services) =
-                crate::native_v3::load_generation(bundle, host, official, preload)
+                crate::native_v3::load_generation_async(bundle, host, official, preload)
+                    .await
                     .map_err(|error| CoreError::Invalid(error.to_string()))?;
             let loaded = Arc::clone(&generation.loaded);
             let providers = declares_providers.then(|| {
@@ -533,16 +554,36 @@ pub(crate) async fn prepare_source(
                 ))
             });
             let stateful = crate::native_v3::is_stateful(bundle, &loaded);
-            let tools =
-                hya_tool_loader::prepare_v3_tools(bundle, &loaded).map_err(CoreError::Invalid)?;
-            let native_hooks = crate::native_v3::hooks::entries(
-                bundle,
-                &loaded,
-                host,
-                !permission_modes.is_empty(),
-            )?;
+            let (tools, native_hooks, reducer) = if let Some(raw) = loaded.get_if_loaded() {
+                let tools =
+                    hya_tool_loader::prepare_v3_tools(bundle, raw).map_err(CoreError::Invalid)?;
+                let native_hooks = crate::native_v3::hooks::entries(
+                    bundle,
+                    raw,
+                    host,
+                    !permission_modes.is_empty(),
+                )?;
+                let reducer = raw.stateful_reducer()?;
+                (tools, native_hooks, reducer)
+            } else {
+                if !permission_modes.is_empty() {
+                    return Err(CoreError::Invalid(format!(
+                        "bundle `{id}` native hooks: permission modes require a permission.approve interceptor"
+                    )));
+                }
+                let tools = hya_tool_loader::prepare_v3_tools_lazy(
+                    bundle,
+                    &loaded.description,
+                    Arc::clone(&loaded) as Arc<dyn hya_tool_loader::LazyV3Loader>,
+                )
+                .map_err(CoreError::Invalid)?;
+                let reducer = hya_tool_loader::stateful_reducer_lazy(
+                    &loaded.description,
+                    Arc::clone(&loaded) as Arc<dyn hya_tool_loader::LazyV3Loader>,
+                )?;
+                (tools, Vec::new(), reducer)
+            };
             let native_apis = crate::native_v3::apis(bundle, &loaded)?;
-            let reducer = loaded.stateful_reducer()?;
             let governor = registrations.governor.take();
             let drivers = std::mem::take(&mut registrations.drivers);
             (

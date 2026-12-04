@@ -19,14 +19,14 @@ use hya_tool::host_runtime::{
     DriverReport, DriverRequest, HostError, HostRuntime, NativeDriver, UriContent, UriResolveCtx,
     UriSchemaHandler,
 };
-use hya_tool_loader::{Attachment, HostRpc, Incoming, LoadedV3, Reply};
+use hya_tool_loader::{Attachment, HostRpc, Incoming, Reply};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 use hya_tool::host_runtime::ServiceHealth;
 
-use super::{Peer, attach_json, decode_json};
+use super::{LazyLoaded, Peer, attach_json, decode_json};
 use crate::host_runtime::AppHostRuntime;
 
 #[derive(Default)]
@@ -192,7 +192,9 @@ impl Service {
             leases.retire(self.handle);
             return Err(error);
         }
-        self.peer.client.record_service_running(self.handle, true);
+        if let Some((client, _)) = self.peer.try_resolved() {
+            client.record_service_running(self.handle, true);
+        }
         *started = true;
         Ok(())
     }
@@ -227,8 +229,10 @@ impl Service {
             leases.retire(self.handle);
         }
         *started = false;
-        if reply.is_ok() {
-            self.peer.client.record_service_running(self.handle, false);
+        if reply.is_ok()
+            && let Some((client, _)) = self.peer.try_resolved()
+        {
+            client.record_service_running(self.handle, false);
         }
         reply.map(|_| ())
     }
@@ -439,7 +443,7 @@ impl UriSchemaHandler for Uri {
 
 pub(super) fn exports(
     bundle: &Bundle,
-    loaded: &LoadedV3,
+    loaded: &Arc<LazyLoaded>,
     leases: &Arc<Leases>,
     rewrites: &Arc<super::rewrite::Scopes>,
 ) -> Result<(super::Registrations, Vec<Arc<Service>>), HostError> {

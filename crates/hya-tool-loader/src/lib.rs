@@ -16,9 +16,10 @@ pub use v3::{
 #[cfg(unix)]
 pub use v3::{
     Attachment, Call, CallOptions, Conduit, ConduitItem, CountedCall, EventStager, Frame,
-    HOST_MESSAGE_BYTES, HostDispatch, HostRpc, Incoming, NativeTools, Payload, PreparedApi,
-    PreparedApiReply, RUNTIME_HOST_INTERFACES, Reply, ShutdownReport, Slab, ToolBatchMetrics,
-    V3Client, decode_v3_event, decode_v3_message, encode_v3_message, load_bundle_v3_with_host,
-    prepare_v3_tools, register_v3_tools, reserve_v3_scope_token, runtime_host_rpc,
-    runtime_host_rpc_with_events, wire_actor_claim, wire_model_ref,
+    HOST_MESSAGE_BYTES, HostDispatch, HostRpc, Incoming, LazyV3Loader, NativeTools, Payload,
+    PreparedApi, PreparedApiReply, RUNTIME_HOST_INTERFACES, Reply, ShutdownReport, Slab,
+    ToolBatchMetrics, V3Client, decode_v3_event, decode_v3_message, encode_v3_message,
+    has_v3_library_available, load_bundle_v3_from_path, load_bundle_v3_with_host, prepare_v3_tools,
+    prepare_v3_tools_lazy, register_v3_tools, reserve_v3_scope_token, runtime_host_rpc,
+    runtime_host_rpc_with_events, stateful_reducer_lazy, wire_actor_claim, wire_model_ref,
 };

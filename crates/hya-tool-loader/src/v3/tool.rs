@@ -49,11 +49,42 @@ pub(super) struct Reservation {
     pub guards: Vec<Arc<dyn Send + Sync>>,
 }
 
+enum ToolTarget {
+    Eager {
+        client: V3Client,
+        encoding: u32,
+    },
+    Lazy {
+        loader: Arc<dyn super::LazyV3Loader>,
+        resolved: std::sync::OnceLock<(V3Client, u32)>,
+    },
+}
+
+impl ToolTarget {
+    async fn resolve(&self) -> Result<(V3Client, u32), ToolError> {
+        match self {
+            Self::Eager { client, encoding } => Ok((client.clone(), *encoding)),
+            Self::Lazy { loader, resolved } => {
+                if let Some((client, encoding)) = resolved.get() {
+                    return Ok((client.clone(), *encoding));
+                }
+                let loader = Arc::clone(loader);
+                let loaded = tokio::task::spawn_blocking(move || loader.load_v3())
+                    .await
+                    .map_err(|error| ToolError::Other(error.to_string()))?
+                    .map_err(ToolError::Other)?;
+                let pair = (loaded.client(), loaded.encoding as u32);
+                let (client, encoding) = resolved.get_or_init(|| pair);
+                Ok((client.clone(), *encoding))
+            }
+        }
+    }
+}
+
 struct NativeTool {
     handle: u64,
     schema: ToolSchema,
-    client: V3Client,
-    encoding: u32,
+    target: ToolTarget,
     bundle: String,
     policy: ToolResultPolicy,
     notices: Notices,
@@ -137,11 +168,38 @@ impl NativeTools {
 /// # Errors
 /// Returns a diagnostic for invalid descriptors or missing implementations.
 pub fn prepare_v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<NativeTools, String> {
+    prepare_v3_tools_from_target(bundle, &loaded.description, || ToolTarget::Eager {
+        client: loaded.client(),
+        encoding: loaded.encoding as u32,
+    })
+}
+
+/// Prepare all declared tool exports lazily from a cached [`DescribeResponse`],
+/// deferring `dlopen` + handshake until the first tool invocation or effect query.
+///
+/// # Errors
+/// Returns a diagnostic for invalid descriptors or missing implementations.
+pub fn prepare_v3_tools_lazy(
+    bundle: &Bundle,
+    description: &hya_native_v3_wire::wire::handshake::DescribeResponse,
+    loader: Arc<dyn super::LazyV3Loader>,
+) -> Result<NativeTools, String> {
+    prepare_v3_tools_from_target(bundle, description, || ToolTarget::Lazy {
+        loader: Arc::clone(&loader),
+        resolved: std::sync::OnceLock::new(),
+    })
+}
+
+fn prepare_v3_tools_from_target(
+    bundle: &Bundle,
+    description: &hya_native_v3_wire::wire::handshake::DescribeResponse,
+    make_target: impl Fn() -> ToolTarget,
+) -> Result<NativeTools, String> {
     let registry = ToolRegistry::default();
     let mut tools = NativeTools {
         bundle: bundle.identity().id.clone(),
         declared: crate::tool_descriptors::declared_tools(bundle)?,
-        tools: v3_tools(bundle, loaded)?,
+        tools: v3_tools(bundle, description, make_target)?,
         exports: registry.snapshot(),
     };
     tools.register(&registry)?;
@@ -150,12 +208,15 @@ pub fn prepare_v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<NativeTool
 }
 
 /// Construct adapters for the tool registrations in one negotiated generation.
-fn v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<Vec<Arc<NativeTool>>, String> {
+fn v3_tools(
+    bundle: &Bundle,
+    description: &hya_native_v3_wire::wire::handshake::DescribeResponse,
+    make_target: impl Fn() -> ToolTarget,
+) -> Result<Vec<Arc<NativeTool>>, String> {
     use w::handshake::registration::Descriptor;
     let id = &bundle.identity().id;
     let mut tools = Vec::new();
-    let limit = loaded
-        .description
+    let limit = description
         .registrations
         .iter()
         .filter_map(|entry| match &entry.descriptor {
@@ -166,7 +227,7 @@ fn v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<Vec<Arc<NativeTool>>, 
         })
         .min();
     let permits = limit.map(|limit| Arc::new(tokio::sync::Semaphore::new(limit as usize)));
-    for registration in &loaded.description.registrations {
+    for registration in &description.registrations {
         let Some(Descriptor::Tool(tool)) = &registration.descriptor else {
             continue;
         };
@@ -220,8 +281,7 @@ fn v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<Vec<Arc<NativeTool>>, 
             ends_turn: tool.ends_turn,
             conduit: tool.conduit_completions,
             permits: permits.clone(),
-            client: loaded.client(),
-            encoding: loaded.encoding as u32,
+            target: make_target(),
             bundle: id.clone(),
         }));
     }
@@ -286,6 +346,7 @@ impl hya_tool::effects::EffectQuery for NativeTool {
         candidates: &[hya_tool::effects::Candidate<'_>],
     ) -> Result<Vec<hya_tool::effects::ReportedEffects>, ToolError> {
         use hya_tool::effects::{EffectClass, Exclusivity, ReportedEffects};
+        let (client, encoding) = self.target.resolve().await?;
         let mut effects = Vec::with_capacity(candidates.len());
         for candidates in candidates.chunks(batch::MAX_CALLS) {
             let mut packet = Packet::new(b::EffectsRequest {
@@ -296,21 +357,20 @@ impl hya_tool::effects::EffectQuery for NativeTool {
             for candidate in candidates {
                 let reference = packet
                     .attach(raw_arguments(
-                        &self.client.outbound.tool_metrics,
+                        &client.outbound.tool_metrics,
                         candidate.raw,
                         candidate.input,
                     )?)
                     .map_err(call_error)?;
                 packet.message.arguments.push(reference);
             }
-            self.client
+            client
                 .outbound
                 .tool_metrics
                 .effects
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let response = self
-                .client
-                .call(tool::EFFECTS, batch::options(self.encoding), packet)
+            let response = client
+                .call(tool::EFFECTS, batch::options(encoding), packet)
                 .await
                 .map_err(call_error)?;
             if response.message.footprints.len() != candidates.len() {
@@ -374,6 +434,7 @@ impl Tool for NativeTool {
     }
 
     async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+        let (client, encoding) = self.target.resolve().await?;
         let token = next_call_id().ok_or_else(|| call_error(STATUS_RESOURCE_EXHAUSTED.into()))?;
         let (message, depth, reserve, tasks, stage, raw, notices, extend, host_slot) =
             hya_tool::tool_host::CONTEXT
@@ -430,7 +491,7 @@ impl Tool for NativeTool {
         let mut options = CallOptions {
             interface_id: tool::ID,
             method_id: tool::SUBMIT_BATCH.id.method,
-            encoding: self.encoding,
+            encoding,
             deadline_mono_ns: 0,
             budget_ns: 0,
             context_token: token,
@@ -475,13 +536,13 @@ impl Tool for NativeTool {
             stage,
             tool: Some(scope.clone()),
         };
-        let attachment = raw_arguments(&self.client.outbound.tool_metrics, raw.as_deref(), &input)?;
+        let attachment = raw_arguments(&client.outbound.tool_metrics, raw.as_deref(), &input)?;
         if self.conduit {
             let (send, receive) = tokio::sync::oneshot::channel();
             let pending = batch::Pending {
-                client: self.client.clone(),
+                client: client.clone(),
                 handle: self.handle,
-                encoding: self.encoding,
+                encoding,
                 item,
                 attachment,
                 context,
@@ -510,12 +571,11 @@ impl Tool for NativeTool {
         };
         invocation.arguments = Some(packet.attach(attachment).map_err(call_error)?);
         packet.message.calls.push(item);
-        let payload = packet.encode(self.encoding).map_err(call_error)?;
+        let payload = packet.encode(encoding).map_err(call_error)?;
         if payload.message.len() > HOST_MESSAGE_BYTES {
             return Err(call_error(STATUS_RESOURCE_EXHAUSTED.into()));
         }
-        let call = self
-            .client
+        let call = client
             .outbound
             .invoke_scoped(token, options, payload, None, Some(context), false)
             .map_err(|code| call_error(code.into()))?;
@@ -541,7 +601,7 @@ impl Tool for NativeTool {
             return Err(call_error(STATUS_RESOURCE_EXHAUSTED.into()));
         }
         let mut reply = reply
-            .decode::<b::SubmitBatchResponse>(self.encoding)
+            .decode::<b::SubmitBatchResponse>(encoding)
             .map_err(call_error)?;
         let [completion] = reply.message.completions.as_mut_slice() else {
             return Err(ToolError::Other("expected one v3 tool completion".into()));

@@ -16,6 +16,17 @@ use crate::ProviderManager;
 use crate::bundle_config::BundleConfigResolver;
 use crate::provider_kinds::BundleKinds;
 
+/// Already-connected bundle registry and generation snapshot threaded from
+/// startup (`resolve_runtime`) into [`InstalledBundleRefresh`] so startup opens
+/// `registry.sqlite3` once instead of three times.
+pub(crate) struct PreloadedRegistry {
+    pub(crate) path: PathBuf,
+    pub(crate) identity: crate::file_changes::FileIdentity,
+    pub(crate) registry: BundleRegistry,
+    pub(crate) loaded: Arc<InstalledCatalogs>,
+    pub(crate) disabled: BTreeSet<String>,
+}
+
 /// Active installed bundles after applying `selection`, registry `disabled`
 /// ids, and `requires` satisfaction.
 pub(crate) struct ActiveBundles {
@@ -25,6 +36,8 @@ pub(crate) struct ActiveBundles {
     pub(crate) disabled: BTreeSet<String>,
     /// Unreadable installed rows `(bundle_id, error)` not in `disabled`.
     pub(crate) unreadable: Vec<(String, String)>,
+    /// Already-opened registry snapshot reusable by [`InstalledBundleRefresh`].
+    pub(crate) preloaded: Option<PreloadedRegistry>,
 }
 
 /// Resolve the active user-installed bundles from the default
@@ -48,16 +61,16 @@ pub(crate) async fn resolve_active_bundles_at(
     } else {
         crate::file_changes::FileIdentity::read(registry_path)?
     };
-    let (all_installed, disabled, unreadable) = match identity {
-        None => (Vec::new(), BTreeSet::new(), Vec::new()),
+    let (all_installed, disabled, unreadable, preloaded) = match identity {
+        None => (Vec::new(), BTreeSet::new(), Vec::new(), None),
         Some(identity) => {
             let read = async {
                 let registry = BundleRegistry::connect(&registry_path.to_string_lossy()).await?;
                 let disabled = registry.disabled_bundle_ids().await?;
-                let loaded = installed_catalogs(&registry, registry_path, identity).await?;
-                Ok::<_, crate::bundle_registry::BundleRegistryError>((disabled, loaded))
+                let loaded = installed_catalogs(&registry, registry_path, identity.clone()).await?;
+                Ok::<_, crate::bundle_registry::BundleRegistryError>((registry, disabled, loaded))
             };
-            let (disabled, loaded) = read
+            let (registry, disabled, loaded) = read
                 .await
                 .map_err(|error| anyhow::anyhow!("read installed bundles: {error}"))?;
             let unreadable = loaded
@@ -71,11 +84,19 @@ pub(crate) async fn resolve_active_bundles_at(
                 .iter()
                 .map(|catalog| PreparedCatalog::clone(catalog))
                 .collect();
-            (all_installed, disabled, unreadable)
+            let preloaded = Some(PreloadedRegistry {
+                path: registry_path.to_path_buf(),
+                identity,
+                registry,
+                loaded,
+                disabled: disabled.clone(),
+            });
+            (all_installed, disabled, unreadable, preloaded)
         }
     };
     let mut resolved = resolve_active_bundles_from(selection, all_installed, disabled);
     resolved.unreadable = unreadable;
+    resolved.preloaded = preloaded;
     Ok(resolved)
 }
 
@@ -141,6 +162,7 @@ pub(crate) fn resolve_active_bundles_from(
         installed,
         disabled,
         unreadable: Vec::new(),
+        preloaded: None,
     }
 }
 
@@ -515,6 +537,7 @@ pub struct InstalledBundleRefresh {
     io_tasks: Option<tokio_util::task::TaskTracker>,
     registry_path: PathBuf,
     registry: Mutex<Option<(crate::file_changes::FileIdentity, BundleRegistry)>>,
+    preloaded: Mutex<Option<PreloadedRegistry>>,
     applied_generation: Mutex<u64>,
     config_file: PathBuf,
     /// `config.toml` files of the spawning bundles last published, with the
@@ -541,6 +564,7 @@ impl InstalledBundleRefresh {
             registry_path,
             io_tasks: None,
             registry: Mutex::new(None),
+            preloaded: Mutex::new(None),
             applied_generation: Mutex::new(0),
             config_file: crate::config::active_config_path(),
             watched_configs: Mutex::new(Vec::new()),
@@ -566,6 +590,11 @@ impl InstalledBundleRefresh {
         kinds: Option<Arc<crate::provider_kinds::ProviderKinds>>,
     ) -> Self {
         self.sources.lock().startup_provider_kinds = kinds;
+        self
+    }
+
+    pub(crate) fn with_preloaded_registry(mut self, preloaded: Option<PreloadedRegistry>) -> Self {
+        self.preloaded = Mutex::new(preloaded);
         self
     }
 
@@ -718,6 +747,7 @@ impl InstalledBundleRefresh {
         #[cfg(test)]
         let _bench_hold = crate::read_in_code_tests::acquired(bench_wait, 0);
         let mut registry = self.registry.lock().await;
+        let preloaded = self.preloaded.lock().await.take();
         let identity = if self.builtin_selection.is_bare() {
             None
         } else {
@@ -725,25 +755,40 @@ impl InstalledBundleRefresh {
                 CoreError::Invalid(format!("inspect installed Bundle registry path: {error}"))
             })?
         };
+        let mut preloaded_snapshot = None;
         let replaced = registry.as_ref().map(|(identity, _)| identity) != identity.as_ref();
         if replaced {
             *registry = if let Some(identity) = identity {
-                let path = self.registry_path.to_str().ok_or_else(|| {
-                    CoreError::Invalid("installed Bundle registry path is not UTF-8".to_string())
-                })?;
-                let opened = BundleRegistry::connect(path)
-                    .await
-                    .map_err(CoreError::bundle)?;
-                Some((identity, opened))
+                if let Some(pre) = preloaded
+                    && pre.path == self.registry_path
+                    && pre.identity == identity
+                {
+                    let opened = pre.registry;
+                    preloaded_snapshot = Some((pre.loaded, pre.disabled));
+                    Some((identity, opened))
+                } else {
+                    let path = self.registry_path.to_str().ok_or_else(|| {
+                        CoreError::Invalid(
+                            "installed Bundle registry path is not UTF-8".to_string(),
+                        )
+                    })?;
+                    let opened = BundleRegistry::connect(path)
+                        .await
+                        .map_err(CoreError::bundle)?;
+                    Some((identity, opened))
+                }
             } else {
                 None
             };
             self.initialized.store(false, Ordering::Release);
         }
         let registry = registry.as_ref();
-        let registry_generation = match registry {
-            Some((_, registry)) => Some(registry.generation().await.map_err(CoreError::bundle)?),
-            None => None,
+        let registry_generation = match (&preloaded_snapshot, registry) {
+            (Some((loaded, _)), _) => Some(loaded.generation),
+            (None, Some((_, registry))) => {
+                Some(registry.generation().await.map_err(CoreError::bundle)?)
+            }
+            (None, None) => None,
         };
         #[cfg(test)]
         let bench_wait = crate::read_in_code_tests::begin_wait();
@@ -760,20 +805,26 @@ impl InstalledBundleRefresh {
             return Ok(false);
         }
 
-        let loaded = match registry {
-            Some((identity, registry)) => Some(
-                installed_catalogs(registry, &self.registry_path, identity.clone())
-                    .await
-                    .map_err(CoreError::bundle)?,
-            ),
-            None => None,
-        };
-        let disabled = match registry {
-            Some((_, registry)) => registry
-                .disabled_bundle_ids()
-                .await
-                .map_err(CoreError::bundle)?,
-            None => BTreeSet::new(),
+        let (loaded, disabled) = match preloaded_snapshot {
+            Some((loaded, disabled)) => (Some(loaded), disabled),
+            None => {
+                let loaded = match registry {
+                    Some((identity, registry)) => Some(
+                        installed_catalogs(registry, &self.registry_path, identity.clone())
+                            .await
+                            .map_err(CoreError::bundle)?,
+                    ),
+                    None => None,
+                };
+                let disabled = match registry {
+                    Some((_, registry)) => registry
+                        .disabled_bundle_ids()
+                        .await
+                        .map_err(CoreError::bundle)?,
+                    None => BTreeSet::new(),
+                };
+                (loaded, disabled)
+            }
         };
         let unreadable_errors = loaded.as_ref().map_or_else(Vec::new, |loaded| {
             loaded
@@ -826,97 +877,233 @@ impl InstalledBundleRefresh {
                 Some((id.clone(), previous_native.get(id)?.providers.clone()?))
             })
             .collect::<BTreeMap<_, _>>();
-        let mut published = Vec::new();
+        let mut published = Vec::with_capacity(installed.len());
         let mut sources = BTreeMap::new();
         let mut watched = Vec::new();
+        enum BundleSlot {
+            Skipped(Arc<PreparedCatalog>),
+            Active {
+                catalog: Arc<PreparedCatalog>,
+                id: String,
+            },
+        }
+        let mut slots = Vec::with_capacity(installed.len());
         for catalog in installed {
             let bundle = &catalog.bundles()[0];
-            let id = &bundle.identity().id;
-            if disabled.contains(id) || !self.builtin_selection.is_enabled(id) {
-                published.push(catalog);
+            let id = bundle.identity().id.clone();
+            if disabled.contains(&id) || !self.builtin_selection.is_enabled(&id) {
+                slots.push(BundleSlot::Skipped(catalog));
                 continue;
             }
             // Remember attempted config even on failure, so binds retry only
             // when input changes. Explicit refresh forces another attempt.
             let config = crate::bundle_runtime::BundleRuntimeConfig::capture(
                 bundle,
-                catalog.bundle_process(id),
+                catalog.bundle_process(&id),
                 config_resolver
-                    .location(id)
+                    .location(&id)
                     .map_err(|error| CoreError::Invalid(error.to_string()))?,
             );
             if config.watched() {
                 watched.push((config.location().clone(), config.digest()));
             }
-            let composition = compose(
-                &[],
-                &[catalog.as_ref()],
-                &disabled,
-                &config_resolver,
-                &self.sources,
-                self.host_reads.as_ref(),
-                self.host_runtime(),
-            )
-            .await;
-            #[cfg(unix)]
-            let composition = async {
-                let composition = composition?;
-                let providers = composition
-                    .sources
-                    .values()
-                    .find_map(|source| source.native.as_ref()?.providers.as_ref());
-                let updated = if let Some(next) = providers
-                    && !provider_candidates
-                        .get(id)
-                        .is_some_and(|old| Arc::ptr_eq(old, next))
-                {
-                    let mut updated = provider_candidates.clone();
-                    updated.insert(id.clone(), Arc::clone(next));
-                    crate::provider_kinds::ProviderKinds::from_bundles(updated.clone())
-                        .map_err(|error| CoreError::Invalid(error.to_string()))?;
-                    Some(updated)
-                } else {
-                    None
-                };
-                for source in composition.sources.values() {
-                    if let Some(native) = &source.native
-                        && !previous_native
-                            .get(id)
-                            .is_some_and(|old| Arc::ptr_eq(old, native))
-                        && !native.services.is_empty()
-                    {
-                        let _starting = StartingServices::new(&self.starting_services);
-                        native.start_services().await?;
-                    }
+            slots.push(BundleSlot::Active { catalog, id });
+        }
+
+        // Compose all enabled bundles concurrently so native dlopen/handshakes
+        // run in parallel across blocking worker threads.
+        let compose_futures = slots.iter().map(|slot| {
+            let disabled = &disabled;
+            let config_resolver = &config_resolver;
+            let source_cache = &self.sources;
+            let host_reads = self.host_reads.as_ref();
+            let host_runtime = self.host_runtime();
+            async move {
+                match slot {
+                    BundleSlot::Skipped(_) => None,
+                    BundleSlot::Active { catalog, .. } => Some(
+                        compose(
+                            &[],
+                            &[catalog.as_ref()],
+                            disabled,
+                            config_resolver,
+                            source_cache,
+                            host_reads,
+                            host_runtime,
+                        )
+                        .await,
+                    ),
                 }
-                if let Some(updated) = updated {
-                    provider_candidates = updated;
-                } else if providers.is_none() {
-                    provider_candidates.remove(id);
-                }
-                Ok::<_, CoreError>(composition)
             }
-            .await;
-            match composition {
-                Ok(composition) => {
-                    sources.extend(composition.sources);
-                    published.push(catalog);
-                }
-                Err(error) => {
-                    errors.push((id.clone(), error.to_string()));
-                    if let Some(old) = previous
-                        .installed
-                        .iter()
-                        .find(|old| old.bundles()[0].identity().id == *id)
-                    {
-                        published.push(Arc::clone(old));
-                        let cache = self.sources.lock();
-                        for key in cache.base.iter().filter(|key| key.0 == *id) {
-                            if let Some((source, _)) = cache.entries.get(key) {
-                                sources.insert(key.clone(), source.clone());
-                            }
+        });
+        let composed_results = futures::future::join_all(compose_futures).await;
+
+        let fallback_previous =
+            |id: &str,
+             previous: &BaseCatalogs,
+             cache: &SourceCache,
+             published: &mut Vec<Arc<PreparedCatalog>>,
+             sources: &mut BTreeMap<SourceKey, CachedBundleSource>| {
+                if let Some(old) = previous
+                    .installed
+                    .iter()
+                    .find(|old| old.bundles()[0].identity().id == *id)
+                {
+                    published.push(Arc::clone(old));
+                    let cache = cache.lock();
+                    for key in cache.base.iter().filter(|key| key.0 == *id) {
+                        if let Some((source, _)) = cache.entries.get(key) {
+                            sources.insert(key.clone(), source.clone());
                         }
                     }
+                }
+            };
+
+        // Validate provider kind conflicts in deterministic registry order and
+        // collect newly-loaded service bundles for parallel start.
+        struct StagedBundle {
+            catalog: Arc<PreparedCatalog>,
+            id: String,
+            composition: Composition,
+            #[cfg(unix)]
+            services_to_start: Vec<Arc<crate::bundle_runtime::NativeGeneration>>,
+        }
+        enum ResolvedSlot {
+            Skipped(Arc<PreparedCatalog>),
+            Failed(String),
+            Staged(StagedBundle),
+        }
+        let mut resolved_slots = Vec::with_capacity(slots.len());
+        for (slot, composed) in slots.into_iter().zip(composed_results) {
+            match (slot, composed) {
+                (BundleSlot::Skipped(catalog), _) => {
+                    resolved_slots.push(ResolvedSlot::Skipped(catalog));
+                }
+                (BundleSlot::Active { catalog, id }, Some(Ok(composition))) => {
+                    #[cfg(unix)]
+                    let validation: Result<
+                        Vec<Arc<crate::bundle_runtime::NativeGeneration>>,
+                        CoreError,
+                    > = (|| {
+                        let providers = composition
+                            .sources
+                            .values()
+                            .find_map(|source| source.native.as_ref()?.providers.as_ref());
+                        let updated = if let Some(next) = providers
+                            && !provider_candidates
+                                .get(&id)
+                                .is_some_and(|old| Arc::ptr_eq(old, next))
+                        {
+                            let mut updated = provider_candidates.clone();
+                            updated.insert(id.clone(), Arc::clone(next));
+                            crate::provider_kinds::ProviderKinds::from_bundles(updated.clone())
+                                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                            Some(updated)
+                        } else {
+                            None
+                        };
+                        let mut to_start = Vec::new();
+                        for source in composition.sources.values() {
+                            if let Some(native) = &source.native
+                                && !previous_native
+                                    .get(&id)
+                                    .is_some_and(|old| Arc::ptr_eq(old, native))
+                                && !native.services.is_empty()
+                            {
+                                to_start.push(Arc::clone(native));
+                            }
+                        }
+                        if let Some(updated) = updated {
+                            provider_candidates = updated;
+                        } else if providers.is_none() {
+                            provider_candidates.remove(&id);
+                        }
+                        Ok(to_start)
+                    })();
+                    #[cfg(unix)]
+                    match validation {
+                        Ok(services_to_start) => {
+                            resolved_slots.push(ResolvedSlot::Staged(StagedBundle {
+                                catalog,
+                                id,
+                                composition,
+                                services_to_start,
+                            }));
+                        }
+                        Err(error) => {
+                            errors.push((id.clone(), error.to_string()));
+                            resolved_slots.push(ResolvedSlot::Failed(id));
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        resolved_slots.push(ResolvedSlot::Staged(StagedBundle {
+                            catalog,
+                            id,
+                            composition,
+                        }));
+                    }
+                }
+                (BundleSlot::Active { id, .. }, Some(Err(error))) => {
+                    errors.push((id.clone(), error.to_string()));
+                    resolved_slots.push(ResolvedSlot::Failed(id));
+                }
+                (BundleSlot::Active { id, .. }, None) => {
+                    resolved_slots.push(ResolvedSlot::Failed(id));
+                }
+            }
+        }
+
+        // Start services across all newly-loaded bundles concurrently.
+        #[cfg(unix)]
+        let service_results: Vec<Option<Result<(), CoreError>>> = {
+            let any_services = resolved_slots.iter().any(|slot| {
+                matches!(slot, ResolvedSlot::Staged(staged) if !staged.services_to_start.is_empty())
+            });
+            if any_services {
+                let _starting = StartingServices::new(&self.starting_services);
+                let futures = resolved_slots.iter().map(|slot| async move {
+                    match slot {
+                        ResolvedSlot::Staged(staged) if !staged.services_to_start.is_empty() => {
+                            for native in &staged.services_to_start {
+                                if let Err(error) = native.start_services().await {
+                                    return Some(Err(error));
+                                }
+                            }
+                            Some(Ok(()))
+                        }
+                        _ => None,
+                    }
+                });
+                futures::future::join_all(futures).await
+            } else {
+                vec![None; resolved_slots.len()]
+            }
+        };
+        #[cfg(not(unix))]
+        let service_results: Vec<Option<Result<(), CoreError>>> = vec![None; resolved_slots.len()];
+
+        for (slot, service_result) in resolved_slots.into_iter().zip(service_results) {
+            match (slot, service_result) {
+                (ResolvedSlot::Skipped(catalog), _) => {
+                    published.push(catalog);
+                }
+                (ResolvedSlot::Failed(id), _) => {
+                    fallback_previous(&id, &previous, &self.sources, &mut published, &mut sources);
+                }
+                (ResolvedSlot::Staged(staged), Some(Err(error))) => {
+                    errors.push((staged.id.clone(), error.to_string()));
+                    fallback_previous(
+                        &staged.id,
+                        &previous,
+                        &self.sources,
+                        &mut published,
+                        &mut sources,
+                    );
+                }
+                (ResolvedSlot::Staged(staged), _) => {
+                    sources.extend(staged.composition.sources);
+                    published.push(staged.catalog);
                 }
             }
         }
