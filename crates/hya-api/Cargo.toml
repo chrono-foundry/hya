@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 # The generated tonic clients (`hya_api::v2::*_client`).
-client = []
+client = ["tonic/channel"]
 
 [dependencies]
 base64 = { workspace = true }
