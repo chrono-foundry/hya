@@ -52,7 +52,7 @@ Releases are published exclusively by `.github/workflows/release.yml` when a can
    git push origin v0.53.0
    ```
 3. **What CI publishes (`.github/workflows/release.yml`):**
-   - **Unified release archives:** `hya-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, containing `bin/hya`, `bin/hya-migration`, pinned Bun (`1.4.2`), `lib/hya/bun-adapter`, `lib/hya/claude-adapter`, `lib/hya/tui`, `lib/hya/tui-web`, and `lib/hya/tui-sdk`. *(No `.hyabundle` packages are embedded in the core archive; `scripts/hya-install.sh` installs the official `default` profile from the registry unless `--bare` or `--profile <name>` is passed.)*
+   - **Unified release archives:** `hya-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, containing `bin/hya`, `bin/hya-migration` (a hard link to `bin/hya`), pinned Bun (`1.4.2`), `lib/hya/bun-adapter`, `lib/hya/claude-adapter`, `lib/hya/tui`, `lib/hya/tui-web`, and `lib/hya/tui-sdk`. *(No `.hyabundle` packages are embedded in the core archive; `scripts/hya-install.sh` installs the official `default` profile from the registry unless `--bare` or `--profile <name>` is passed.)*
    - **ABI manifests:** Each target publishes `abi-manifest-<target>.json` with its ABI v3 interface IDs and revisions.
    - **Native ABI v3 Kit and Rust SDK** ship as `hya-abi-v3-kit-<abi_semver>-<target>.tar.gz` and `hya-abi-v3-sdk-<sdk_version>-<target>.tar.gz`. Each archive includes a detached Sigstore proof and is recorded in `ABI-SDK-SHA256SUMS`.
    - **Host checksums and attestations:** Host releases publish `SHA256SUMS`. CI generates GitHub build provenance attestations.

@@ -55,6 +55,14 @@ impl Drop for TempWorkspace {
     }
 }
 
+/// `hya` runs the migration CLI when invoked under the name `hya-migration`.
+fn migration_bin(root: &Path) -> PathBuf {
+    let link = root.join("bin/hya-migration");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(crate::common::hya_bin(), &link).unwrap();
+    link
+}
+
 struct SeededV1Fixtures {
     targets: MigrationTargets,
     root_session: SessionId,
@@ -1448,9 +1456,7 @@ async fn cli_binary_check_dry_run_run_and_rollback() {
     let ws = TempWorkspace::new("cli");
     let seeded = seed_all_v1_fixtures(&ws.root).await;
     let backup_dir = ws.root.join("cli-backup");
-    let bin = std::env::var("NEXTEST_BIN_EXE_hya-migration")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_hya-migration"))
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hya-migration").to_owned());
+    let bin = migration_bin(&ws.root);
 
     let common_args = vec![
         "--db".to_owned(),
@@ -2036,11 +2042,9 @@ bundles:
         command
     };
     let backup = ws.root.join("backup");
-    let migration_bin = std::env::var("NEXTEST_BIN_EXE_hya-migration")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_hya-migration"))
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hya-migration").to_owned());
+    let migration_bin = migration_bin(&ws.root);
     let run = |args: &[&str], success: bool| {
-        let output = command(Path::new(&migration_bin))
+        let output = command(&migration_bin)
             .arg("--json")
             .args(args)
             .output()
@@ -2140,7 +2144,7 @@ bundles:
     let output = command(&std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "verify_migrated_v2_loaders",
+            "migration::verify_migrated_v2_loaders",
             "--ignored",
             "--nocapture",
         ])

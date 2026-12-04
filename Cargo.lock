@@ -1611,9 +1611,11 @@ dependencies = [
  "hya-api",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-bundle-tooling",
  "hya-cli-driver-example",
  "hya-engine",
+ "hya-migration",
  "hya-native-v3-wire",
  "hya-paths",
  "hya-proto",
@@ -1640,7 +1642,9 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml",
  "tonic",
+ "uuid",
 ]
 
 [[package]]

@@ -12,11 +12,14 @@
 pub mod backup;
 pub mod bundle_ids;
 pub mod bundle_v1_to_v2;
+mod cli;
 pub mod config_v1_to_v2;
 pub mod db_v1_to_v2;
 pub mod error;
 pub mod tui_v1_to_v2;
 mod v3;
+
+pub use cli::main;
 
 use std::path::{Path, PathBuf};
 

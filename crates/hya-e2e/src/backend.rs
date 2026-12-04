@@ -766,37 +766,13 @@ fn resolve_backend_bin(
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hya"))
 }
 
-/// Resolve the standalone `hya-migration` binary: `HYA_E2E_MIGRATION_BIN`, then
-/// sibling of [`default_backend_bin`], then `CARGO_TARGET_DIR/debug/hya-migration`,
-/// else the workspace `target/debug/hya-migration`.
-pub fn default_migration_bin() -> PathBuf {
-    if let Some(override_bin) = std::env::var_os("HYA_E2E_MIGRATION_BIN")
-        && !override_bin.is_empty()
-    {
-        let bin = PathBuf::from(override_bin);
-        return bin.canonicalize().unwrap_or(bin);
-    }
-    let backend = default_backend_bin();
-    if let Some(parent) = backend.parent() {
-        let sibling = parent.join("hya-migration");
-        if sibling.is_file() {
-            return sibling.canonicalize().unwrap_or(sibling);
-        }
-    }
-    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR")
-        && !target_dir.is_empty()
-    {
-        let bin = PathBuf::from(target_dir).join("debug/hya-migration");
-        if bin.is_file() {
-            return bin.canonicalize().unwrap_or(bin);
-        }
-    }
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/debug/hya-migration")
-        .canonicalize()
-        .unwrap_or_else(|_| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hya-migration")
-        })
+/// A `hya-migration` symlink to [`default_backend_bin`] in `dir`: `hya` runs the
+/// migration CLI when invoked under that name.
+pub fn migration_bin(dir: &Path) -> PathBuf {
+    let link = dir.join("hya-migration");
+    std::os::unix::fs::symlink(default_backend_bin(), &link)
+        .unwrap_or_else(|error| panic!("link {}: {error}", link.display()));
+    link
 }
 
 /// Relative project path for the stdio MCP echo fixture written by the harness.

@@ -41,6 +41,7 @@ hya-plugin = { path = "crates/hya-plugin" }
 hya-plugin-claude = { path = "crates/hya-plugin-claude" }
 hya-app = { path = "crates/hya-app" }
 hya-sdk = { path = "crates/hya-sdk" }
+hya-migration = { path = "crates/hya-migration" }
 hya-updater = { path = "crates/hya-updater" }
 hya-relay = { path = "crates/hya-relay" }
 # --- external (pinned intent; each crate opts in per phase via `{ workspace = true }`) ---

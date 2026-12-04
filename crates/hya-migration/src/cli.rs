@@ -1,16 +1,16 @@
-//! `hya-migration`: standalone offline migration and SHA-256 rollback CLI.
+//! The `hya-migration` command line: `hya` runs it when invoked under that name.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
-use hya_migration::bundle_v1_to_v2::{BundleCheckStatus, DiagnosticSeverity, RegistryCheckStatus};
-use hya_migration::config_v1_to_v2::ConfigCheckStatus;
-use hya_migration::db_v1_to_v2::DbCheckStatus;
-use hya_migration::tui_v1_to_v2::TuiCheckStatus;
-use hya_migration::{
+use crate::bundle_v1_to_v2::{BundleCheckStatus, DiagnosticSeverity, RegistryCheckStatus};
+use crate::config_v1_to_v2::ConfigCheckStatus;
+use crate::db_v1_to_v2::DbCheckStatus;
+use crate::tui_v1_to_v2::TuiCheckStatus;
+use crate::{
     CheckReport, MigrationTargets, RunOptions, RunReport, check_all, rollback, run_migration,
 };
+use clap::{Args, Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -125,8 +125,9 @@ impl TargetArgs {
     }
 }
 
+/// Parse the process arguments and run one `hya-migration` command.
 #[tokio::main]
-async fn main() -> ExitCode {
+pub async fn main() -> ExitCode {
     let cli = Cli::parse();
     match execute(cli).await {
         Ok(()) => ExitCode::SUCCESS,

@@ -172,7 +172,6 @@ jobs:
           cargo nextest archive --locked --profile ci --workspace \
             --archive-file "${RUNNER_TEMP}/ci-nextest-archive.tar.zst"
           test -x target/debug/hya
-          test -x target/debug/hya-migration
           test -x target/debug/xtask
       - name: load Rust SDK example built with the SDK MSRV
         if: ${{ needs.changes.outputs.rust == 'true' }}
@@ -192,7 +191,7 @@ jobs:
         id: build-only
         if: ${{ needs.changes.outputs.rust != 'true' }}
         run: |
-          cargo build --locked -p hya-backend -p hya-migration -p xtask --bins
+          cargo build --locked -p hya-backend -p xtask --bins
           cargo build --locked -p hya-cli-driver-example -p hya-mini-agents-example --lib
       - name: verify pinned source builds and ABI SDK packaging offline
         if: ${{ needs.changes.outputs.rust == 'true' }}
@@ -227,7 +226,7 @@ jobs:
           set -euo pipefail
           stage="${RUNNER_TEMP}/ci-bins"
           mkdir -p "$stage/deps"
-          cp target/debug/hya target/debug/hya-migration target/debug/xtask "$stage/"
+          cp target/debug/hya target/debug/xtask "$stage/"
           cp target/debug/libhya_cli_driver_example.so target/debug/libhya_mini_agents_example.so "$stage/deps/"
       - name: upload prebuilt binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -298,7 +297,7 @@ jobs:
           name: ci-bins
           path: ${{ runner.temp }}/ci-bins
       - name: make prebuilt binaries executable
-        run: chmod +x "${RUNNER_TEMP}/ci-bins/hya" "${RUNNER_TEMP}/ci-bins/hya-migration" "${RUNNER_TEMP}/ci-bins/xtask"
+        run: chmod +x "${RUNNER_TEMP}/ci-bins/hya" "${RUNNER_TEMP}/ci-bins/xtask"
       - name: download nextest archive
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -307,7 +306,6 @@ jobs:
       - name: agent process e2e (Track P, including installed bundle fixtures and hya-migration)
         env:
           HYA_E2E_BACKEND_BIN: ${{ runner.temp }}/ci-bins/hya
-          HYA_E2E_MIGRATION_BIN: ${{ runner.temp }}/ci-bins/hya-migration
         run: |
           cargo-nextest nextest run \
             --archive-file "${RUNNER_TEMP}/ci-nextest-archive.tar.zst" \

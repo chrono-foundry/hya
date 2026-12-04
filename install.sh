@@ -22,7 +22,7 @@ Options:
 
 Installs the release layout:
   bin/hya                   unified CLI: exec, serve, login, bundles, models, update, ...
-  bin/hya-migration         standalone v1-to-v2 migration and SHA-256 rollback CLI
+  bin/hya-migration         offline migration and SHA-256 rollback CLI (a link to bin/hya)
   lib/hya/bun-adapter       Bun adapter for JavaScript bundle extensions
   lib/hya/claude-adapter    Claude Code plugin import and runtime adapter
   lib/hya/tui-sdk           TUI extension SDK and QuickJS VM host
@@ -213,10 +213,10 @@ preflight_path "$bin_dir"
 preflight_path "$lib_dir"
 say "Bun preflight: bun"
 run bun --version
-run cargo build --locked ${profile_args[@]+"${profile_args[@]}"} -p hya-backend -p hya-migration --bins
+run cargo build --locked ${profile_args[@]+"${profile_args[@]}"} -p hya-backend --bins
 run mkdir -p "$bin_dir" "$lib_dir"
 run install -m 0755 "$target_dir/hya" "$tmp_backend"
-run install -m 0755 "$target_dir/hya-migration" "$tmp_migration"
+run ln -f "$tmp_backend" "$tmp_migration"
 run cargo run --locked -p xtask -- stage-bun-programs --package-root "$tmp_programs"
 if [[ "$dry_run" -eq 0 ]]; then
   for program in "$tmp_programs"/lib/hya/*; do
