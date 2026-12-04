@@ -239,7 +239,7 @@ mod directory_handshake {
             let error = super::super::verify_directory(
                 dir.path(),
                 crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-                super::super::Scope::User,
+                super::super::WriteScope::User,
                 false,
                 false,
                 false,

@@ -45,27 +45,13 @@ fn schema_rows_confirmation_prompts_and_scope_helpers() {
         .to_string();
         assert!(err.contains("cancelled"), "{input:?}: {err}");
     }
+    use crate::bundle_tooling::cli::{ReadScope, WriteScope};
     assert_eq!(
-        (
-            crate::bundle_tooling::cli::Scope::from(
-                crate::bundle_tooling::cli::WriteScope::default()
-            ),
-            crate::bundle_tooling::cli::ReadScope::default().filter()
-        ),
-        (crate::bundle_tooling::cli::Scope::User, None)
+        (WriteScope::default(), ReadScope::default()),
+        (WriteScope::User, ReadScope::All)
     );
-    assert_eq!(
-        crate::bundle_tooling::cli::Scope::from(crate::bundle_tooling::cli::WriteScope::Project),
-        crate::bundle_tooling::cli::Scope::Project
-    );
-    assert_eq!(
-        crate::bundle_tooling::cli::ReadScope::User.filter(),
-        Some(crate::bundle_tooling::cli::ScopeFilter::User)
-    );
-    assert_eq!(
-        crate::bundle_tooling::cli::ReadScope::Builtin.filter(),
-        Some(crate::bundle_tooling::cli::ScopeFilter::Builtin)
-    );
+    assert!(ReadScope::All.admits("builtin") && ReadScope::User.admits("user"));
+    assert!(!ReadScope::Builtin.admits("user") && !ReadScope::Project.admits("builtin"));
     assert_eq!(
         super::action_label(&crate::app::bundle_registry::BundleInstallAction::Replace {
             installed_version: "1.0.0".into()

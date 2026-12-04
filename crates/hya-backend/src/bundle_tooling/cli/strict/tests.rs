@@ -19,7 +19,7 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
     crate::bundle_tooling::cli::verify::verify(
         &src,
         crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::bundle_tooling::cli::Scope::User,
+        crate::bundle_tooling::cli::WriteScope::User,
         true,
         false,
         false,
@@ -33,7 +33,7 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
     crate::bundle_tooling::cli::verify::verify(
         &pkg,
         crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::bundle_tooling::cli::Scope::User,
+        crate::bundle_tooling::cli::WriteScope::User,
         true,
         false,
         false,
@@ -50,7 +50,7 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
     let err = crate::bundle_tooling::cli::verify::verify(
         &src,
         crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::bundle_tooling::cli::Scope::User,
+        crate::bundle_tooling::cli::WriteScope::User,
         true,
         false,
         false,
@@ -69,7 +69,7 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
     let err = crate::bundle_tooling::cli::verify::verify(
         &src,
         crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::bundle_tooling::cli::Scope::User,
+        crate::bundle_tooling::cli::WriteScope::User,
         true,
         false,
         false,
@@ -93,7 +93,7 @@ async fn verify_strict_validates_descriptors_and_rejects_secrets() {
     let err = crate::bundle_tooling::cli::verify::verify(
         &src,
         crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-        crate::bundle_tooling::cli::Scope::User,
+        crate::bundle_tooling::cli::WriteScope::User,
         true,
         false,
         false,
@@ -124,7 +124,7 @@ async fn strict_verify_scans_either_manifest_for_secrets_in_source_and_package()
             let err = crate::bundle_tooling::cli::verify::verify(
                 target,
                 crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-                crate::bundle_tooling::cli::Scope::User,
+                crate::bundle_tooling::cli::WriteScope::User,
                 true,
                 false,
                 false,
@@ -159,7 +159,7 @@ async fn strict_verify_rejects_empty_descriptor_in_markdown_manifest() {
             crate::bundle_tooling::cli::verify::verify(
                 dir.path(),
                 crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
-                crate::bundle_tooling::cli::Scope::User,
+                crate::bundle_tooling::cli::WriteScope::User,
                 strict,
                 false,
                 false,

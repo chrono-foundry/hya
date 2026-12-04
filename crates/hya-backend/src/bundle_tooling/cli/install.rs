@@ -12,7 +12,7 @@ use crate::bundle_tooling::project_install::plan_project_install;
 use anyhow::Context as _;
 
 use super::claude::stage_claude_source;
-use super::{FindBackend, Scope, project_dir, refresh_daemon, report_refresh_errors};
+use super::{FindBackend, WriteScope, project_dir, refresh_daemon, report_refresh_errors};
 use crate::bundle_tooling::PublicPackageInspection;
 use crate::bundle_tooling::admin::{self as bundle_admin, InstallTarget, Removed, SelfCheck};
 
@@ -26,7 +26,7 @@ pub(super) struct InstallInput {
 pub(super) async fn install_dispatch(
     input: InstallInput,
     policy: NamespaceInstallPolicy,
-    scope: Scope,
+    scope: WriteScope,
     yes: bool,
     db: &str,
     find_backend: &FindBackend,
@@ -37,7 +37,7 @@ pub(super) async fn install_dispatch(
         sigstore,
     } = input;
     anyhow::ensure!(
-        sigstore.is_none() || (scope == Scope::User && package.is_some() && claude.is_none()),
+        sigstore.is_none() || (scope == WriteScope::User && package.is_some() && claude.is_none()),
         "--sigstore requires a user-scope .hyabundle install"
     );
     match (package, claude) {
@@ -86,7 +86,7 @@ pub(super) fn report_self_check(check: SelfCheck) {
 /// published. Without a running backend it loads at the next start.
 async fn prove_activation(
     db: &str,
-    scope: Scope,
+    scope: WriteScope,
     id: &str,
     digest: &str,
     find_backend: &FindBackend,
@@ -104,8 +104,8 @@ async fn prove_activation(
         return Ok(());
     };
     let directory = match scope {
-        Scope::User => String::new(),
-        Scope::Project => std::env::current_dir()
+        WriteScope::User => String::new(),
+        WriteScope::Project => std::env::current_dir()
             .context("read the current directory")?
             .to_string_lossy()
             .into_owned(),
@@ -150,7 +150,7 @@ async fn prove_activation(
         );
         return Ok(());
     }
-    if scope == Scope::Project && body.scope == "directory" {
+    if scope == WriteScope::Project && body.scope == "directory" {
         println!(
             "activation: {directory} is not inside a registered Project, so no session loads its \
              `.hya/bundles`; add it to a Project (TUI `/project`) to activate the bundle"
@@ -177,12 +177,12 @@ pub(super) struct InstallPreview {
 pub(super) async fn preview_install(
     public: &PublicPackageInspection,
     policy: NamespaceInstallPolicy,
-    scope: Scope,
+    scope: WriteScope,
     registry: Option<&BundleRegistry>,
 ) -> anyhow::Result<InstallPreview> {
     let reserved = bundle_admin::reserved_agent_ids();
     match scope {
-        Scope::User => {
+        WriteScope::User => {
             let registry_path = crate::app::bundle_registry_path();
             let plan = if let Some(registry) = registry {
                 registry
@@ -217,7 +217,7 @@ pub(super) async fn preview_install(
                 displaced: plan.displaced,
             })
         }
-        Scope::Project => {
+        WriteScope::Project => {
             let dir = project_dir()?;
             let plan = plan_project_install(&dir, &public.files, &reserved, policy)
                 .map_err(bundle_admin::project_error)?;
@@ -296,7 +296,7 @@ async fn install(
     package: &Path,
     sigstore: Option<&Path>,
     policy: NamespaceInstallPolicy,
-    scope: Scope,
+    scope: WriteScope,
     yes: bool,
     db: &str,
     find_backend: &FindBackend,
@@ -312,7 +312,7 @@ pub(super) async fn install_inspected(
     public: PublicPackageInspection,
     provenance: Option<BundleInstallProvenance>,
     policy: NamespaceInstallPolicy,
-    scope: Scope,
+    scope: WriteScope,
     yes: bool,
     db: &str,
     find_backend: &FindBackend,
@@ -329,8 +329,8 @@ pub(super) async fn install_inspected(
     // Preview against an existing registry without creating `registry.sqlite3`
     // before confirmation and self-check succeed.
     let mut registry = match scope {
-        Scope::User => bundle_admin::existing_registry().await?,
-        Scope::Project => None,
+        WriteScope::User => bundle_admin::existing_registry().await?,
+        WriteScope::Project => None,
     };
     let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
     if preview.action == BundleInstallAction::Unchanged && provenance.is_none() {
@@ -393,12 +393,12 @@ pub(super) async fn install_inspected(
         .await?,
     );
 
-    if scope == Scope::User && registry.is_none() {
+    if scope == WriteScope::User && registry.is_none() {
         registry = Some(bundle_admin::open_registry().await?);
     }
     let project = match scope {
-        Scope::User => None,
-        Scope::Project => Some(project_dir()?),
+        WriteScope::User => None,
+        WriteScope::Project => Some(project_dir()?),
     };
     let target = match (&registry, &project) {
         (Some(registry), _) => InstallTarget::User(registry),
@@ -430,14 +430,14 @@ pub(super) async fn install_inspected(
 
 pub(super) async fn remove(
     bundle_id: &str,
-    scope: Scope,
+    scope: WriteScope,
     yes: bool,
     db: &str,
     find_backend: &FindBackend,
 ) -> anyhow::Result<()> {
     let project = match scope {
-        Scope::User => None,
-        Scope::Project => Some(project_dir()?),
+        WriteScope::User => None,
+        WriteScope::Project => Some(project_dir()?),
     };
     let summary = match &project {
         None => {

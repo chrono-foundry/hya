@@ -7,9 +7,7 @@ use crate::bundle_tooling::project_install::{ProjectBundle, find_project_bundle}
 use crate::server::BundleListing;
 use hya_bundle::Bundle;
 
-use super::{
-    Scope, ScopeFilter, hex_digest, installed_record_if_exists, project_bundles_dir, project_dir,
-};
+use super::{ReadScope, WriteScope, installed_record_if_exists, project_bundles_dir, project_dir};
 use crate::bundle_tooling::admin as bundle_admin;
 
 pub(super) fn info_file(package: &Path, json: bool) -> anyhow::Result<()> {
@@ -30,7 +28,7 @@ fn package_info(inspection: &crate::bundle_tooling::PublicPackageInspection) -> 
         format: "public-v1",
         path: None,
         state: "inspected",
-        source_digest: Some(hex_digest(&inspection.source_digest)),
+        source_digest: Some(hex::encode(inspection.source_digest)),
         prepared_digest: inspection.prepared.digest(),
     }
 }
@@ -62,22 +60,22 @@ async fn catalog_entries(
 
 /// Catalog entries narrowed to one scope, or all of them.
 async fn scoped_entries(
-    filter: Option<ScopeFilter>,
+    scope: ReadScope,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
     pure: bool,
 ) -> anyhow::Result<Vec<SearchEntry>> {
     let mut entries = catalog_entries(selection, pure).await?;
-    entries.retain(|entry| filter.is_none_or(|scope| entry.row.scope == scope.as_str()));
+    entries.retain(|entry| scope.admits(entry.row.scope));
     Ok(entries)
 }
 
 pub(super) async fn list(
-    filter: Option<ScopeFilter>,
+    scope: ReadScope,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
     pure: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let entries = scoped_entries(filter, selection, pure).await?;
+    let entries = scoped_entries(scope, selection, pure).await?;
     if json {
         let rows: Vec<serde_json::Value> =
             entries.iter().map(|entry| entry.row.to_json()).collect();
@@ -125,8 +123,8 @@ fn search_entry(listing: BundleListing) -> SearchEntry {
                 listing.state
             },
             scope: match listing.scope.as_str() {
-                bundle_admin::SCOPE_USER => Scope::User.as_str(),
-                bundle_admin::SCOPE_PROJECT => Scope::Project.as_str(),
+                bundle_admin::SCOPE_USER => WriteScope::User.as_str(),
+                bundle_admin::SCOPE_PROJECT => WriteScope::Project.as_str(),
                 _ => BUILTIN_SCOPE,
             },
             name: listing.id,
@@ -203,13 +201,13 @@ fn filter_search_entries<'a>(
 
 pub(super) async fn search(
     query: &str,
-    filter: Option<ScopeFilter>,
+    scope: ReadScope,
     selection: Option<&hya_bundle::BuiltinBundleSelection>,
     installed: bool,
     pure: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let mut entries = scoped_entries(filter, selection, pure).await?;
+    let mut entries = scoped_entries(scope, selection, pure).await?;
     if installed {
         entries.retain(|entry| entry.row.scope != BUILTIN_SCOPE);
     }
@@ -233,32 +231,28 @@ pub(super) async fn search(
     Ok(())
 }
 
-pub(super) async fn info(
-    bundle_id: &str,
-    filter: Option<ScopeFilter>,
-    json: bool,
-) -> anyhow::Result<()> {
+pub(super) async fn info(bundle_id: &str, scope: ReadScope, json: bool) -> anyhow::Result<()> {
     let not_found = || -> anyhow::Error {
         BundleRegistryError::BundleNotFound {
             bundle_id: bundle_id.to_string(),
         }
         .into()
     };
-    match filter {
-        Some(ScopeFilter::Builtin) => return Err(not_found()),
-        Some(ScopeFilter::User) => {
+    match scope {
+        ReadScope::Builtin => return Err(not_found()),
+        ReadScope::User => {
             return if info_installed(bundle_id, json).await? {
                 Ok(())
             } else {
                 Err(not_found())
             };
         }
-        Some(ScopeFilter::Project) => {
+        ReadScope::Project => {
             let bundle = bundle_admin::project_bundle(&project_dir()?, bundle_id)?;
             info_project(&bundle, json)?;
             return Ok(());
         }
-        None => {}
+        ReadScope::All => {}
     }
     if let Ok(bundle) = find_project_bundle(&project_dir()?, bundle_id) {
         info_project(&bundle, json)?;
@@ -282,7 +276,7 @@ async fn info_installed(bundle_id: &str, json: bool) -> anyhow::Result<bool> {
         format: "public-v1",
         path: None,
         state: if enabled { "active" } else { "disabled" },
-        source_digest: Some(hex_digest(&loaded.record.source_digest)),
+        source_digest: Some(hex::encode(loaded.record.source_digest)),
         prepared_digest: &loaded.record.prepared_digest,
     }
     .print(json)?;
