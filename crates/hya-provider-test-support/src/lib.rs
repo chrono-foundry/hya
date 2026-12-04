@@ -13,8 +13,8 @@ use hya_native_v3_wire::domain::{
     TokenUsage, ToolCallId, ToolName, ToolPartState,
 };
 use hya_provider::{
-    CompletionRequest, Decoder, OpenAiChatProtocol, Protocol, ProviderError, ProviderKindEntry,
-    ProviderKinds, ReasoningEffort, RetryConfig, RouteCredential,
+    CompletionRequest, Decoder, OpenAiChatProtocol, Protocol, ProviderError, ReasoningEffort,
+    RetryConfig, RouteCredential,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -164,25 +164,6 @@ impl Protocol for StubProtocol {
 #[must_use]
 pub fn stub_protocol(label: &str) -> Arc<dyn Protocol> {
     Arc::new(StubProtocol(label.to_string()))
-}
-
-/// The core kinds plus a [`stub_protocol`] under each of `labels`, for tests
-/// that need kind labels whose bundles they cannot load.
-#[must_use]
-pub fn stub_kinds(labels: &[&str]) -> ProviderKinds {
-    let mut kinds = ProviderKinds::core();
-    for label in labels {
-        kinds
-            .register(
-                "test",
-                ProviderKindEntry {
-                    protocol: stub_protocol(label),
-                    auth_flow: None,
-                },
-            )
-            .unwrap();
-    }
-    kinds
 }
 
 /// Decode SSE data `frames` with a fresh decoder of `protocol`.
