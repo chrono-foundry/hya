@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::host_runtime::AppHostRuntime;
 
+pub(crate) mod descriptor_cache;
 mod exports;
 pub(crate) mod governor;
 pub(crate) mod hooks;
@@ -27,6 +28,208 @@ pub(crate) mod model_provider;
 mod rewrite;
 
 pub(crate) use exports::Service;
+
+/// Deferred or eagerly loaded native ABI v3 bundle generation.
+///
+/// When constructed from a cached [`DescribeResponse`], dynamic loading
+/// (`dlopen` + `Describe`/`Negotiate`) is deferred until the first actual RPC,
+/// tool invocation, OAuth flow, or reducer replay.
+pub(crate) struct LazyLoaded {
+    pub(crate) description: Arc<w::handshake::DescribeResponse>,
+    bundle: Bundle,
+    official: bool,
+    granted_interfaces: Vec<u32>,
+    oauth: Arc<model_provider::Flows>,
+    runtime: Arc<std::sync::OnceLock<hya_tool_loader::HostRpc>>,
+    loaded: std::sync::OnceLock<Result<Arc<LoadedV3>, String>>,
+    services_ready: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl LazyLoaded {
+    fn from_eager(
+        bundle: &Bundle,
+        official: bool,
+        loaded: Arc<LoadedV3>,
+        oauth: Arc<model_provider::Flows>,
+        runtime: Arc<std::sync::OnceLock<hya_tool_loader::HostRpc>>,
+    ) -> Self {
+        let description = Arc::new(loaded.description.clone());
+        let granted_interfaces = granted_interfaces_of(&loaded);
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(Ok(loaded));
+        Self {
+            description,
+            bundle: bundle.clone(),
+            official,
+            granted_interfaces,
+            oauth,
+            runtime,
+            loaded: cell,
+            services_ready: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn from_cached(
+        bundle: &Bundle,
+        official: bool,
+        cached: descriptor_cache::CachedDescriptor,
+        oauth: Arc<model_provider::Flows>,
+        runtime: Arc<std::sync::OnceLock<hya_tool_loader::HostRpc>>,
+    ) -> Self {
+        Self {
+            description: cached.description,
+            bundle: bundle.clone(),
+            official,
+            granted_interfaces: cached.granted_interfaces,
+            oauth,
+            runtime,
+            loaded: std::sync::OnceLock::new(),
+            services_ready: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn set_services_ready_rx(&self, rx: tokio::sync::watch::Receiver<bool>) {
+        let _ = self.services_ready.set(rx);
+    }
+
+    pub(crate) async fn wait_services_ready(&self) {
+        let Some(rx) = self.services_ready.get() else {
+            return;
+        };
+        if *rx.borrow() {
+            return;
+        }
+        let mut rx = rx.clone();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn get_if_loaded(&self) -> Option<&Arc<LoadedV3>> {
+        self.loaded.get().and_then(|res| res.as_ref().ok())
+    }
+
+    pub(crate) fn get_or_load_sync(&self) -> Result<Arc<LoadedV3>, String> {
+        self.loaded
+            .get_or_init(|| {
+                load_native_v3_raw(&self.bundle, self.official, &self.oauth, &self.runtime)
+                    .map(Arc::new)
+                    .map_err(|error| error.to_string())
+            })
+            .clone()
+    }
+
+    pub(crate) async fn get_or_load_async(self: &Arc<Self>) -> Result<Arc<LoadedV3>, String> {
+        if let Some(result) = self.loaded.get() {
+            return result.clone();
+        }
+        let this = Arc::clone(self);
+        tokio::task::spawn_blocking(move || this.get_or_load_sync())
+            .await
+            .map_err(|error| format!("join native v3 load task: {error}"))?
+    }
+
+    pub(crate) fn granted(&self, id: u32) -> bool {
+        if let Some(loaded) = self.get_if_loaded() {
+            loaded.granted(id)
+        } else {
+            self.granted_interfaces.contains(&id)
+        }
+    }
+
+    pub(crate) fn can_stay_lazy(&self) -> bool {
+        use hya_native_v3_wire::dispatch::host;
+        let has_service = self
+            .description
+            .exports
+            .iter()
+            .any(|export| export.interface == "hya.native.v3.bundle.Service");
+        let has_governor = self.granted(host::stream_governor::ID);
+        !has_service && !has_governor
+    }
+
+    pub(crate) async fn shutdown(&self) -> hya_tool_loader::ShutdownReport {
+        match self.get_if_loaded() {
+            Some(loaded) => loaded.shutdown().await,
+            None => hya_tool_loader::ShutdownReport {
+                finish_status: Some(hya_native_v3_wire::ffi::STATUS_OK),
+                service_errors: Vec::new(),
+                leaked_handles: 0,
+                leaked_slabs: 0,
+            },
+        }
+    }
+}
+
+impl hya_tool_loader::LazyV3Loader for LazyLoaded {
+    fn load_v3(&self) -> Result<Arc<LoadedV3>, String> {
+        self.get_or_load_sync()
+    }
+}
+
+fn granted_interfaces_of(loaded: &LoadedV3) -> Vec<u32> {
+    use hya_native_v3_wire::dispatch::host;
+    [
+        host::stream_governor::ID,
+        host::bundle_storage::ID,
+        host::event_bus::ID,
+        host::rewrite_host::ID,
+    ]
+    .into_iter()
+    .filter(|&id| loaded.granted(id))
+    .collect()
+}
+
+fn load_native_v3_raw(
+    bundle: &Bundle,
+    official: bool,
+    oauth: &Arc<model_provider::Flows>,
+    runtime: &Arc<std::sync::OnceLock<hya_tool_loader::HostRpc>>,
+) -> anyhow::Result<LoadedV3> {
+    use hya_native_v3_wire::dispatch::{host, provider::oauth_host};
+    use hya_tool_loader::{HostRpc, RUNTIME_HOST_INTERFACES, Reply};
+    let dispatch_runtime = Arc::clone(runtime);
+    let mut interfaces = RUNTIME_HOST_INTERFACES.to_vec();
+    interfaces.push((
+        "hya.native.v3.host.RewriteHost",
+        host::rewrite_host::ID,
+        host::rewrite_host::REVISION,
+    ));
+    if official {
+        interfaces.push((
+            "hya.native.v3.host.StreamGovernor",
+            host::stream_governor::ID,
+            host::stream_governor::REVISION,
+        ));
+    }
+    let mut oauth_rpc = if declares_providers(bundle) {
+        oauth.offer()
+    } else {
+        HostRpc::default()
+    };
+    interfaces.append(&mut oauth_rpc.interfaces);
+    let rpc = HostRpc {
+        interfaces,
+        dispatch: Some(Arc::new(move |call, packet| {
+            let dispatch = if call.options.interface_id == oauth_host::ID {
+                oauth_rpc.dispatch.clone()
+            } else {
+                dispatch_runtime.get().and_then(|rpc| rpc.dispatch.clone())
+            };
+            match dispatch {
+                Some(dispatch) => dispatch(call, packet),
+                None => Box::pin(async {
+                    Reply::new(hya_native_v3_wire::ffi::STATUS_UNAVAILABLE, vec![])
+                }),
+            }
+        })),
+    };
+    let loaded = hya_tool_loader::load_bundle_v3_with_host(bundle, rpc)?;
+    loaded.manage_services_externally();
+    Ok(loaded)
+}
 
 pub(crate) fn load_read_only(
     bundle: &Bundle,
@@ -41,61 +244,73 @@ pub(crate) fn load_read_only(
 }
 
 pub(crate) struct Negotiated {
-    pub(crate) loaded: Arc<LoadedV3>,
+    pub(crate) loaded: Arc<LazyLoaded>,
     pub(crate) kinds: Vec<crate::provider_kinds::NativeKind>,
-    runtime: Arc<std::sync::OnceLock<hya_tool_loader::HostRpc>>,
+    pub(crate) runtime: Arc<std::sync::OnceLock<hya_tool_loader::HostRpc>>,
 }
 
 impl Negotiated {
     pub(crate) fn load(bundle: &Bundle, official: bool) -> anyhow::Result<Self> {
-        use hya_native_v3_wire::dispatch::{host, provider::oauth_host};
-        use hya_tool_loader::{HostRpc, RUNTIME_HOST_INTERFACES, Reply};
-        let runtime = Arc::new(std::sync::OnceLock::<HostRpc>::new());
-        let dispatch_runtime = Arc::clone(&runtime);
-        let mut interfaces = RUNTIME_HOST_INTERFACES.to_vec();
-        interfaces.push((
-            "hya.native.v3.host.RewriteHost",
-            host::rewrite_host::ID,
-            host::rewrite_host::REVISION,
-        ));
-        if official {
-            interfaces.push((
-                "hya.native.v3.host.StreamGovernor",
-                host::stream_governor::ID,
-                host::stream_governor::REVISION,
-            ));
+        let (negotiated, pending) = Self::load_eager_with_pending(bundle, official)?;
+        if let Some(pending) = pending {
+            descriptor_cache::store_batch(vec![pending]);
         }
+        Ok(negotiated)
+    }
+
+    pub(crate) fn load_eager_with_pending(
+        bundle: &Bundle,
+        official: bool,
+    ) -> anyhow::Result<(Self, Option<descriptor_cache::PendingDescriptor>)> {
+        let runtime = Arc::new(std::sync::OnceLock::<hya_tool_loader::HostRpc>::new());
         let oauth = Arc::new(model_provider::Flows::default());
-        let mut oauth_rpc = if declares_providers(bundle) {
-            oauth.offer()
-        } else {
-            HostRpc::default()
-        };
-        interfaces.append(&mut oauth_rpc.interfaces);
-        let rpc = HostRpc {
-            interfaces,
-            dispatch: Some(Arc::new(move |call, packet| {
-                let dispatch = if call.options.interface_id == oauth_host::ID {
-                    oauth_rpc.dispatch.clone()
-                } else {
-                    dispatch_runtime.get().and_then(|rpc| rpc.dispatch.clone())
-                };
-                match dispatch {
-                    Some(dispatch) => dispatch(call, packet),
-                    None => Box::pin(async {
-                        Reply::new(hya_native_v3_wire::ffi::STATUS_UNAVAILABLE, vec![])
-                    }),
-                }
-            })),
-        };
-        let loaded = Arc::new(hya_tool_loader::load_bundle_v3_with_host(bundle, rpc)?);
-        loaded.manage_services_externally();
+        let raw = Arc::new(load_native_v3_raw(bundle, official, &oauth, &runtime)?);
+        let granted = granted_interfaces_of(&raw);
+        let pending = descriptor_cache::prepare_entry(bundle, official, &raw.description, granted);
+        let loaded = Arc::new(LazyLoaded::from_eager(
+            bundle,
+            official,
+            raw,
+            Arc::clone(&oauth),
+            Arc::clone(&runtime),
+        ));
         let kinds = model_provider::registrations(bundle, &loaded, &oauth)?;
-        Ok(Self {
+        Ok((
+            Self {
+                loaded,
+                kinds,
+                runtime,
+            },
+            pending,
+        ))
+    }
+
+    /// Construct a lazy generation from a cached [`DescribeResponse`] without
+    /// calling `dlopen`. Returns `Ok(None)` on cache miss so callers can load
+    /// eagerly (possibly in parallel across bundles).
+    pub(crate) fn try_load_cached(bundle: &Bundle, official: bool) -> anyhow::Result<Option<Self>> {
+        hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
+        if !hya_tool_loader::has_v3_library_available(bundle) {
+            return Ok(None);
+        }
+        let Some(cached) = descriptor_cache::lookup(bundle, official) else {
+            return Ok(None);
+        };
+        let runtime = Arc::new(std::sync::OnceLock::<hya_tool_loader::HostRpc>::new());
+        let oauth = Arc::new(model_provider::Flows::default());
+        let loaded = Arc::new(LazyLoaded::from_cached(
+            bundle,
+            official,
+            cached,
+            Arc::clone(&oauth),
+            Arc::clone(&runtime),
+        ));
+        let kinds = model_provider::registrations(bundle, &loaded, &oauth)?;
+        Ok(Some(Self {
             loaded,
             kinds,
             runtime,
-        })
+        }))
     }
 }
 
@@ -104,10 +319,15 @@ pub(crate) fn load(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
 ) -> anyhow::Result<(Arc<LoadedV3>, Registrations, Vec<Arc<Service>>)> {
-    let (loaded, registrations, services) = load_generation(bundle, host, false, None)?;
-    Ok((Arc::clone(&loaded.loaded), registrations, services))
+    let (negotiated, registrations, services) = load_generation(bundle, host, false, None)?;
+    let raw = negotiated
+        .loaded
+        .get_or_load_sync()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok((raw, registrations, services))
 }
 
+#[cfg(test)]
 pub(crate) fn load_generation(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
@@ -118,6 +338,48 @@ pub(crate) fn load_generation(
         Some(generation) => generation,
         None => Arc::new(Negotiated::load(bundle, official)?),
     };
+    attach_generation(bundle, host, official, generation)
+}
+
+pub(crate) async fn load_generation_async(
+    bundle: &Bundle,
+    host: &Arc<AppHostRuntime>,
+    official: bool,
+    preload: Option<Arc<Negotiated>>,
+    defer_cached_services: bool,
+) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
+    let generation = match preload {
+        Some(generation) => generation,
+        None => match Negotiated::try_load_cached(bundle, official)? {
+            Some(cached) => Arc::new(cached),
+            None => {
+                let bundle = bundle.clone();
+                tokio::task::spawn_blocking(move || Negotiated::load(&bundle, official))
+                    .await
+                    .map_err(|error| anyhow::anyhow!("join native v3 load task: {error}"))??
+                    .into()
+            }
+        },
+    };
+    let (generation, registrations, services) =
+        attach_generation(bundle, host, official, generation)?;
+    let defer_now = defer_cached_services && generation.loaded.get_if_loaded().is_none();
+    if !generation.loaded.can_stay_lazy() && !defer_now {
+        generation
+            .loaded
+            .get_or_load_async()
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    Ok((generation, registrations, services))
+}
+
+fn attach_generation(
+    bundle: &Bundle,
+    host: &Arc<AppHostRuntime>,
+    official: bool,
+    generation: Arc<Negotiated>,
+) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
     let leases = Arc::new(exports::Leases::default());
     let rewrites = Arc::new(rewrite::Scopes::default());
     let events = Arc::clone(host);
@@ -147,15 +409,21 @@ pub(crate) fn load_generation(
 }
 
 /// Whether a negotiated native instance uses a process-wide capability.
-pub(crate) fn is_stateful(bundle: &Bundle, loaded: &LoadedV3) -> bool {
-    use hya_native_v3_wire::dispatch::{bundle, host};
+pub(crate) fn is_stateful(bundle: &Bundle, loaded: &LazyLoaded) -> bool {
+    use hya_native_v3_wire::dispatch::host;
+    use w::handshake::registration::Descriptor;
+    let has_stateful_export = loaded.description.exports.iter().any(|export| {
+        matches!(
+            export.interface.as_str(),
+            "hya.native.v3.bundle.Service" | "hya.native.v3.bundle.Driver"
+        )
+    }) || loaded
+        .description
+        .registrations
+        .iter()
+        .any(|reg| matches!(reg.descriptor, Some(Descriptor::Reducer(_))));
     declares_providers(bundle)
-        || loaded.registrations.iter().any(|&(id, _)| {
-            matches!(
-                id,
-                bundle::service::ID | bundle::reducer::ID | bundle::driver::ID
-            )
-        })
+        || has_stateful_export
         || [
             host::stream_governor::ID,
             host::bundle_storage::ID,
@@ -195,18 +463,109 @@ use hya_tool::host_runtime::HostError;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
-struct Peer {
-    client: V3Client,
-    encoding: u32,
+enum PeerTarget {
+    Eager { client: V3Client, encoding: u32 },
+    Lazy(Arc<LazyLoaded>),
+}
+
+pub(crate) trait PeerSource {
+    fn into_peer(self) -> Peer;
+    fn description_ref(&self) -> &w::handshake::DescribeResponse;
+}
+
+impl PeerSource for &LoadedV3 {
+    fn into_peer(self) -> Peer {
+        Peer {
+            target: PeerTarget::Eager {
+                client: self.client(),
+                encoding: self.encoding as u32,
+            },
+            bundle: self.description.bundle_id.clone(),
+        }
+    }
+
+    fn description_ref(&self) -> &w::handshake::DescribeResponse {
+        &self.description
+    }
+}
+
+impl PeerSource for &Arc<LoadedV3> {
+    fn into_peer(self) -> Peer {
+        self.as_ref().into_peer()
+    }
+
+    fn description_ref(&self) -> &w::handshake::DescribeResponse {
+        &self.description
+    }
+}
+
+impl PeerSource for &Arc<LazyLoaded> {
+    fn into_peer(self) -> Peer {
+        Peer {
+            target: PeerTarget::Lazy(Arc::clone(self)),
+            bundle: self.description.bundle_id.clone(),
+        }
+    }
+
+    fn description_ref(&self) -> &w::handshake::DescribeResponse {
+        &self.description
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Peer {
+    target: PeerTarget,
     bundle: String,
 }
 
 impl Peer {
-    fn new(loaded: &LoadedV3) -> Self {
-        Self {
-            client: loaded.client(),
-            encoding: loaded.encoding as u32,
-            bundle: loaded.description.bundle_id.clone(),
+    fn new(source: impl PeerSource) -> Self {
+        source.into_peer()
+    }
+
+    async fn resolve(&self) -> Result<(V3Client, u32), HostError> {
+        match &self.target {
+            PeerTarget::Eager { client, encoding } => Ok((client.clone(), *encoding)),
+            PeerTarget::Lazy(lazy) => {
+                lazy.wait_services_ready().await;
+                let loaded = lazy
+                    .get_or_load_async()
+                    .await
+                    .map_err(HostError::Unavailable)?;
+                Ok((loaded.client(), loaded.encoding as u32))
+            }
+        }
+    }
+
+    async fn resolve_for_service_lifecycle(&self) -> Result<(V3Client, u32), HostError> {
+        match &self.target {
+            PeerTarget::Eager { client, encoding } => Ok((client.clone(), *encoding)),
+            PeerTarget::Lazy(lazy) => {
+                let loaded = lazy
+                    .get_or_load_async()
+                    .await
+                    .map_err(HostError::Unavailable)?;
+                Ok((loaded.client(), loaded.encoding as u32))
+            }
+        }
+    }
+
+    async fn call_lifecycle<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        request: Packet<I, Attachment>,
+    ) -> Result<Packet<O, Attachment>, HostError> {
+        let (client, encoding) = self.resolve_for_service_lifecycle().await?;
+        let running = Self::start_with(&client, encoding, method, request, None, 0)?;
+        self.finish_with(&client, encoding, running, None).await
+    }
+
+    fn try_resolved(&self) -> Option<(V3Client, u32)> {
+        match &self.target {
+            PeerTarget::Eager { client, encoding } => Some((client.clone(), *encoding)),
+            PeerTarget::Lazy(lazy) => lazy
+                .get_if_loaded()
+                .map(|loaded| (loaded.client(), loaded.encoding as u32)),
         }
     }
 
@@ -217,8 +576,8 @@ impl Peer {
         session: Option<SessionId>,
         cancel: Option<&CancellationToken>,
     ) -> Result<Packet<O, Attachment>, HostError> {
-        let running = self.start(method, request, session, 0)?;
-        self.finish(running, cancel).await
+        let (running, client, encoding) = self.start_async(method, request, session, 0).await?;
+        self.finish_with(&client, encoding, running, cancel).await
     }
 
     /// Call a method the bundle may leave unimplemented; `None` when it does.
@@ -228,23 +587,65 @@ impl Peer {
         request: Packet<I, Attachment>,
         session: Option<SessionId>,
     ) -> Result<Option<Packet<O, Attachment>>, HostError> {
-        let running = self.start(method, request, session, 0)?;
-        let reply = self.wait(running, None).await;
-        self.optional_reply(reply)
+        let (running, client, encoding) = self.start_async(method, request, session, 0).await?;
+        let reply = Self::wait_with(&client, running, None).await;
+        Self::optional_reply_with(encoding, reply)
     }
 
+    #[cfg(test)]
     fn optional_reply<O: WireMessage>(
         &self,
+        reply: hya_tool_loader::Reply,
+    ) -> Result<Option<Packet<O, Attachment>>, HostError> {
+        let encoding = self
+            .try_resolved()
+            .map_or(hya_native_v3_wire::ffi::ENCODING_PROTOBUF, |(_, enc)| enc);
+        Self::optional_reply_with(encoding, reply)
+    }
+
+    fn optional_reply_with<O: WireMessage>(
+        encoding: u32,
         reply: hya_tool_loader::Reply,
     ) -> Result<Option<Packet<O, Attachment>>, HostError> {
         if reply.code == hya_native_v3_wire::ffi::STATUS_UNIMPLEMENTED {
             return Ok(None);
         }
-        self.decode_reply(reply).map(Some)
+        Self::decode_reply_with(encoding, reply).map(Some)
     }
 
-    fn start<I: WireMessage, O>(
+    async fn start_async<I: WireMessage, O>(
         &self,
+        method: Method<I, O>,
+        request: Packet<I, Attachment>,
+        session: Option<SessionId>,
+        context_token: u64,
+    ) -> Result<(hya_tool_loader::Call, V3Client, u32), HostError> {
+        let (client, encoding) = self.resolve().await?;
+        let call = Self::start_with(&client, encoding, method, request, session, context_token)?;
+        Ok((call, client, encoding))
+    }
+
+    fn start_if_loaded<I: WireMessage, O>(
+        &self,
+        method: Method<I, O>,
+        request: Packet<I, Attachment>,
+        session: Option<SessionId>,
+        context_token: u64,
+    ) -> Option<Result<hya_tool_loader::Call, HostError>> {
+        let (client, encoding) = self.try_resolved()?;
+        Some(Self::start_with(
+            &client,
+            encoding,
+            method,
+            request,
+            session,
+            context_token,
+        ))
+    }
+
+    fn start_with<I: WireMessage, O>(
+        client: &V3Client,
+        encoding: u32,
         method: Method<I, O>,
         request: Packet<I, Attachment>,
         session: Option<SessionId>,
@@ -253,40 +654,40 @@ impl Peer {
         let options = CallOptions {
             interface_id: method.id.interface,
             method_id: method.id.method,
-            encoding: self.encoding,
+            encoding,
             deadline_mono_ns: 0,
             budget_ns: 0,
             context_token,
         };
-        let encoded = request.encode(self.encoding).map_err(rpc_error)?;
+        let encoded = request.encode(encoding).map_err(rpc_error)?;
         if encoded.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
             return Err(rpc_error(STATUS_RESOURCE_EXHAUSTED.into()));
         }
         match session {
-            Some(session) => self
-                .client
-                .invoke_for_session(session, options, encoded, None),
-            None => self.client.invoke(options, encoded, None),
+            Some(session) => client.invoke_for_session(session, options, encoded, None),
+            None => client.invoke(options, encoded, None),
         }
         .map_err(|code| rpc_error(code.into()))
     }
 
-    async fn finish<O: WireMessage>(
+    async fn finish_with<O: WireMessage>(
         &self,
+        client: &V3Client,
+        encoding: u32,
         running: hya_tool_loader::Call,
         cancel: Option<&CancellationToken>,
     ) -> Result<Packet<O, Attachment>, HostError> {
-        let reply = self.wait(running, cancel).await;
-        self.decode_reply(reply)
+        let reply = Self::wait_with(client, running, cancel).await;
+        Self::decode_reply_with(encoding, reply)
     }
 
-    async fn wait(
-        &self,
+    async fn wait_with(
+        client: &V3Client,
         running: hya_tool_loader::Call,
         cancel: Option<&CancellationToken>,
     ) -> hya_tool_loader::Reply {
         let mut guard = CancelCall {
-            client: &self.client,
+            client,
             id: Some(running.id()),
         };
         let reply = match cancel {
@@ -297,8 +698,8 @@ impl Peer {
         reply
     }
 
-    fn decode_reply<O: WireMessage>(
-        &self,
+    fn decode_reply_with<O: WireMessage>(
+        encoding: u32,
         reply: hya_tool_loader::Reply,
     ) -> Result<Packet<O, Attachment>, HostError> {
         let reply: Result<Encoded<Attachment>, CallError> = reply.into();
@@ -306,7 +707,7 @@ impl Peer {
         if reply.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
             return Err(rpc_error(STATUS_RESOURCE_EXHAUSTED.into()));
         }
-        reply.decode(self.encoding).map_err(rpc_error)
+        reply.decode(encoding).map_err(rpc_error)
     }
 }
 
@@ -395,7 +796,10 @@ struct Provider {
 /// The APIs a v3 bundle declares and the provider that serves them.
 type BundleApis = (Vec<SourceApi>, Arc<dyn BundleApiProvider>);
 
-pub(crate) fn apis(bundle: &Bundle, loaded: &LoadedV3) -> Result<Option<BundleApis>, CoreError> {
+pub(crate) fn apis(
+    bundle: &Bundle,
+    loaded: impl PeerSource,
+) -> Result<Option<BundleApis>, CoreError> {
     let declares_apis = bundle.runtime().is_some_and(|runtime| {
         runtime
             .capabilities
@@ -405,7 +809,7 @@ pub(crate) fn apis(bundle: &Bundle, loaded: &LoadedV3) -> Result<Option<BundleAp
     let invalid = |message| CoreError::Invalid(format!("bundle `{bundle}` native API: {message}"));
     let mut apis: Vec<SourceApi> = Vec::new();
     let mut handles = BTreeMap::new();
-    for registration in &loaded.description.registrations {
+    for registration in &loaded.description_ref().registrations {
         let Some(w::handshake::registration::Descriptor::Api(descriptor)) =
             &registration.descriptor
         else {

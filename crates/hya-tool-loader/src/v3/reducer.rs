@@ -17,42 +17,117 @@ use super::{Attachment, CallOptions, LoadedV3, V3Client, generation::executor, r
 impl LoadedV3 {
     /// Bind this generation's reducer descriptor to the store interface.
     pub fn stateful_reducer(&self) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
-        let mut reducers = self.description.registrations.iter().filter_map(|entry| {
-            if let Some(Descriptor::Reducer(descriptor)) = &entry.descriptor {
-                Some((entry.handle, descriptor))
-            } else {
-                None
-            }
-        });
-        let Some((handle, descriptor)) = reducers.next() else {
+        let Some((handle, descriptor)) = parse_reducer_descriptor(&self.description)? else {
             return Ok(None);
         };
-        let bundle = &self.description.bundle_id;
-        if reducers.next().is_some()
-            || descriptor.owner_bundle != *bundle
-            || descriptor.schema_version == 0
-            || descriptor.observed_bundles.iter().any(String::is_empty)
-        {
-            return Err(StoreError::Reducer(format!(
-                "{bundle}: invalid reducer registration"
-            )));
-        }
         Ok(Some(Arc::new(NativeReducer {
-            descriptor: descriptor.clone(),
-            calls: Arc::new(Calls {
+            descriptor,
+            target: ReducerTarget::Eager(Arc::new(Calls {
                 client: self.client(),
-                bundle: bundle.clone(),
+                bundle: self.description.bundle_id.clone(),
                 handle,
                 encoding: self.encoding as u32,
                 pending_releases: Mutex::default(),
-            }),
+            })),
         })))
+    }
+}
+
+/// Bind a reducer descriptor lazily from a cached [`DescribeResponse`],
+/// deferring `dlopen` + handshake until the first session replay needs it.
+///
+/// # Errors
+/// Returns `StoreError::Reducer` if the cached reducer descriptor is invalid.
+pub fn stateful_reducer_lazy(
+    description: &hya_native_v3_wire::wire::handshake::DescribeResponse,
+    loader: Arc<dyn super::LazyV3Loader>,
+) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
+    let Some((handle, descriptor)) = parse_reducer_descriptor(description)? else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(NativeReducer {
+        descriptor,
+        target: ReducerTarget::Lazy {
+            loader,
+            bundle: description.bundle_id.clone(),
+            handle,
+            resolved: std::sync::OnceLock::new(),
+        },
+    })))
+}
+
+fn parse_reducer_descriptor(
+    description: &hya_native_v3_wire::wire::handshake::DescribeResponse,
+) -> Result<Option<(u64, b::ReducerRegistration)>, StoreError> {
+    let mut reducers = description.registrations.iter().filter_map(|entry| {
+        if let Some(Descriptor::Reducer(descriptor)) = &entry.descriptor {
+            Some((entry.handle, descriptor))
+        } else {
+            None
+        }
+    });
+    let Some((handle, descriptor)) = reducers.next() else {
+        return Ok(None);
+    };
+    let bundle = &description.bundle_id;
+    if reducers.next().is_some()
+        || descriptor.owner_bundle != *bundle
+        || descriptor.schema_version == 0
+        || descriptor.observed_bundles.iter().any(String::is_empty)
+    {
+        return Err(StoreError::Reducer(format!(
+            "{bundle}: invalid reducer registration"
+        )));
+    }
+    Ok(Some((handle, descriptor.clone())))
+}
+
+enum ReducerTarget {
+    Eager(Arc<Calls>),
+    Lazy {
+        loader: Arc<dyn super::LazyV3Loader>,
+        bundle: String,
+        handle: u64,
+        resolved: std::sync::OnceLock<Result<Arc<Calls>, String>>,
+    },
+}
+
+impl ReducerTarget {
+    fn resolve(&self) -> Result<&Arc<Calls>, StoreError> {
+        match self {
+            Self::Eager(calls) => Ok(calls),
+            Self::Lazy {
+                loader,
+                bundle,
+                handle,
+                resolved,
+            } => resolved
+                .get_or_init(|| {
+                    let loaded = loader.load_v3()?;
+                    Ok(Arc::new(Calls {
+                        client: loaded.client(),
+                        bundle: bundle.clone(),
+                        handle: *handle,
+                        encoding: loaded.encoding as u32,
+                        pending_releases: Mutex::default(),
+                    }))
+                })
+                .as_ref()
+                .map_err(|error| StoreError::Reducer(format!("{bundle}: {error}"))),
+        }
+    }
+
+    fn get_if_loaded(&self) -> Option<&Arc<Calls>> {
+        match self {
+            Self::Eager(calls) => Some(calls),
+            Self::Lazy { resolved, .. } => resolved.get().and_then(|res| res.as_ref().ok()),
+        }
     }
 }
 
 struct NativeReducer {
     descriptor: b::ReducerRegistration,
-    calls: Arc<Calls>,
+    target: ReducerTarget,
 }
 
 struct Calls {
@@ -149,7 +224,7 @@ impl StatefulReducer for NativeReducer {
     }
 
     fn create_initial(&self, session: SessionId) -> Result<ReducerState, StoreError> {
-        self.calls.init(session, 0, None)
+        self.target.resolve()?.init(session, 0, None)
     }
 
     fn restore_snapshot(
@@ -158,7 +233,7 @@ impl StatefulReducer for NativeReducer {
         seq: u64,
         json: &[u8],
     ) -> Result<ReducerState, StoreError> {
-        self.calls.init(session, seq, Some(json))
+        self.target.resolve()?.init(session, seq, Some(json))
     }
 
     fn apply_batch(
@@ -166,7 +241,7 @@ impl StatefulReducer for NativeReducer {
         base: StateHandle,
         events: &[&Envelope],
     ) -> Result<ReducerBatch, StoreError> {
-        let calls = &self.calls;
+        let calls = self.target.resolve()?;
         let through_seq = events[events.len() - 1].seq.0;
         let mut packet = Packet::new(b::ApplyRequest {
             handle: calls.handle,
@@ -207,7 +282,7 @@ impl StatefulReducer for NativeReducer {
     }
 
     fn snapshot(&self, handle: StateHandle) -> Result<Arc<RawValue>, StoreError> {
-        let calls = &self.calls;
+        let calls = self.target.resolve()?;
         let reply = futures::executor::block_on(calls.call(
             reducer::READ,
             Packet::new(b::ReducerReadRequest {
@@ -230,14 +305,17 @@ impl StatefulReducer for NativeReducer {
     }
 
     fn release_states(&self, handles: &[StateHandle]) {
-        let mut pending = lock(&self.calls.pending_releases);
+        let Some(calls) = self.target.get_if_loaded() else {
+            return;
+        };
+        let mut pending = lock(&calls.pending_releases);
         let start = pending.is_empty();
         pending.extend(handles.iter().map(|handle| handle.0));
         drop(pending);
         if !start {
             return;
         }
-        let calls = self.calls.clone();
+        let calls = calls.clone();
         // A V3Client can only exist after the executor was initialized.
         if let Ok(runtime) = executor() {
             runtime.spawn(async move {

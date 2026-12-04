@@ -7,6 +7,9 @@ package hya.v2;
 import "google/protobuf/struct.proto";
 import "hya/v2/catalog.proto";
 import "hya/v2/interaction.proto";
+import "hya/v2/message.proto";
+import "hya/v2/project.proto";
+import "hya/v2/session.proto";
 
 // Process-wide surface: health, location metadata, the runtime config bag,
 // process disposal/upgrade, and the one-round-trip bootstrap snapshot.
@@ -37,6 +40,14 @@ service Process {
   //
   // hya.http: GET /v2/bootstrap
   rpc GetBootstrap(GetBootstrapRequest) returns (Bootstrap);
+
+  // One-round-trip TUI startup hydration: process identity, project trust
+  // check, optional project ensure, scoped catalogs with diagnostics,
+  // sessions, initial session selection (or ephemeral creation) with
+  // trailing messages and todos, TUI extensions, and bundle inventory.
+  //
+  // hya.http: POST /v2/tui-hydrate
+  rpc HydrateTui(HydrateTuiRequest) returns (HydrateTuiResponse);
 }
 
 message GetHealthRequest {}
@@ -131,4 +142,96 @@ message ContextFile {
   string scope = 2;
   // File size in bytes.
   uint64 bytes = 3;
+}
+
+// Request for one-round-trip TUI startup hydration.
+message HydrateTuiRequest {
+  // Absolute working directory on the backend machine; empty for remote or
+  // global startup.
+  string directory = 1;
+  // Whether the frontend is connecting in remote mode (skips local trust
+  // enforcement and automatic project ensure).
+  bool remote = 2;
+  // Explicit session identifier to open (`--session <id>`).
+  string session = 3;
+  // Explicit session identifier to resume (`--resume <id>`).
+  string resume_session = 4;
+  // Whether `--resume` picker mode is active (do not auto-select or
+  // auto-create an initial session).
+  bool resume_picker = 5;
+  // Whether `--continue` was passed (select newest non-archived root
+  // session of the active project).
+  bool continue_session = 6;
+  // Maximum trailing messages to include for `initial_session` (0 defaults
+  // to 50; clamped to 500).
+  uint32 tail_messages = 7;
+  // Known TUI extension prepared digests (64-character lowercase hex);
+  // matching descriptors omit `files` and set `cached = true`.
+  repeated string known_extensions = 8;
+  // When true, `!remote`, and the directory is trusted, ensure a Project
+  // exists for `directory`.
+  bool ensure_project = 9;
+  // When true, `!remote`, trusted, `!resume_picker`, `!continue_session`,
+  // and no session was selected, create an initial ephemeral session in the
+  // active project so cold startup finishes in one round trip.
+  bool create_ephemeral_if_none = 10;
+  // When true, unarchive `initial_session` if it was selected as an
+  // archived prior session to resume.
+  bool unarchive_initial = 11;
+}
+
+// One-round-trip TUI startup hydration snapshot.
+message HydrateTuiResponse {
+  // Process identity (directory, hostname, pid, version); always populated.
+  LocationInfo location = 1;
+  // Whether the requested local directory (and any enclosing project's
+  // roots) is trusted. Always true for `remote = true` or empty `directory`.
+  // When false, project-scoped catalogs and sessions are omitted and `trust`
+  // holds the entries to prompt or report on.
+  bool trusted = 2;
+  // Resolved project for `directory` (or ensured project when trusted).
+  ProjectInfo active_project = 3;
+  // Whether `ensure_project` created `active_project` during this call.
+  bool project_created = 4;
+  // Project trust views for `[directory, ...resolved_project.roots]`
+  // (deduplicated by canonical path).
+  repeated GetProjectTrustResponse trust = 5;
+  // Full scoped bootstrap snapshot (populated when `trusted = true`).
+  Bootstrap bootstrap = 6;
+  // Non-archived projects, most recently updated first.
+  repeated ProjectInfo projects = 7;
+  // Registered provider protocols (same as `ListProvidersResponse.protocols`).
+  repeated ProviderProtocol protocols = 8;
+  // Permission modes for the active scope (or `initial_session` when set).
+  repeated PermissionModeSummary permission_modes = 9;
+  // Slash-command catalog diagnostics for the active scope.
+  repeated CatalogDiagnostic command_diagnostics = 10;
+  // Skill catalog diagnostics for the active scope.
+  repeated CatalogDiagnostic skill_diagnostics = 11;
+  // Non-archived sessions list.
+  repeated SessionInfo sessions = 12;
+  // Selected or newly created initial session, if any.
+  SessionInfo initial_session = 13;
+  // Whether `initial_session` was freshly created as an ephemeral session.
+  bool initial_session_created = 14;
+  // Whether `initial_session` was resumed from an existing prior or explicit
+  // session.
+  bool initial_session_resumed = 15;
+  // Diagnostic notice when an explicit `session`, `resume_session`, or
+  // `continue_session` target was not found.
+  string initial_session_missing = 16;
+  // Trailing messages of `initial_session` in append order.
+  repeated MessageInfo initial_messages = 17;
+  // Whether `initial_session` has older messages preceding
+  // `initial_messages[0]`.
+  bool has_older_messages = 18;
+  // Opaque `before` cursor for `Messages.ListMessages` to load the page
+  // preceding `initial_messages`.
+  string older_messages_cursor = 19;
+  // Todo list projection of `initial_session`.
+  TodoList initial_todos = 20;
+  // Verified TUI extension descriptors for the active scope.
+  repeated TuiExtensionDescriptor tui_extensions = 21;
+  // Bundle inventory for the active scope.
+  repeated BundleSummary bundles = 22;
 }

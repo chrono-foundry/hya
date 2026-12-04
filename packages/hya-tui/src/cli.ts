@@ -34,6 +34,10 @@ export interface Options {
   webTab?: boolean
   /** The WebUI bare `hya` serves next to this TUI (`--web-url`), or why it could not (`--web-error`). */
   web?: WebInfo
+  /** File where bare `hya` atomically writes `{url}` or `{error}` once the concurrent WebUI host settles (`--web-status-file`). */
+  webStatusFile?: string
+  /** File where bare `hya` atomically writes `{url, pid, version, startedAt, db, started}` or `{error}` once a concurrent cold daemon starts (`--server-ready-file`). */
+  serverReadyFile?: string
   /**
    * `--remote`: the backend's filesystem is not this machine's, so `--dir`
    * names no Project there — start without one (no `EnsureProjectForPath`)
@@ -97,6 +101,12 @@ Options:
                     the WebUI next to this TUI)
   --web-error TEXT  Show "WebUI unavailable: TEXT" (set by bare hya when the
                     WebUI could not start)
+  --web-status-file PATH
+                    Read WebUI readiness JSON asynchronously from PATH (set by
+                    bare hya when starting the WebUI concurrently)
+  --server-ready-file PATH
+                    Read backend daemon readiness JSON asynchronously from PATH
+                    (set by bare hya when starting a cold daemon concurrently)
   -h, --help        Show this help
 
 Environment:
@@ -121,6 +131,8 @@ export function parseArguments(argv: string[], cwd = process.cwd()): Options | n
   let session: string | undefined
   let webUrl: string | undefined
   let webError: string | undefined
+  let webStatusFile: string | undefined
+  let serverReadyFile: string | undefined
   let resume = false
   let remote = false
   let reopen: { id?: string } | undefined
@@ -147,12 +159,14 @@ export function parseArguments(argv: string[], cwd = process.cwd()): Options | n
     else if (arg === "--session" || arg === "-s") session = argv[++index]!
     else if (arg === "--web-url") webUrl = argv[++index]!
     else if (arg === "--web-error") webError = argv[++index]!
+    else if (arg === "--web-status-file") webStatusFile = argv[++index]!
+    else if (arg === "--server-ready-file") serverReadyFile = argv[++index]!
     else if (arg === "--server-label") serverLabel = argv[++index]!
     else throw new Error(`Unknown or incomplete option: ${arg}`)
   }
   if (resume && session) throw new Error("--continue and --session cannot be combined")
   if (reopen && (resume || session)) throw new Error("--resume cannot be combined with --continue or --session")
-  if (grpc !== undefined && (server !== undefined || db !== undefined)) throw new Error("--grpc cannot be combined with --server or --db")
+  if (grpc !== undefined && (server !== undefined || db !== undefined || serverReadyFile !== undefined)) throw new Error("--grpc cannot be combined with --server or --db")
   const options: Options = { directory: resolve(directory), continue: resume }
   if (grpc !== undefined) {
     const address = grpc.replace(/^grpc:\/\//, "")
@@ -175,6 +189,8 @@ export function parseArguments(argv: string[], cwd = process.cwd()): Options | n
   if (reopen) options.resume = reopen
   if (webTab) options.webTab = true
   if (webUrl !== undefined && webError !== undefined) throw new Error("--web-url and --web-error cannot be combined")
+  if (webStatusFile !== undefined) options.webStatusFile = webStatusFile
+  if (serverReadyFile !== undefined) options.serverReadyFile = serverReadyFile
   if (webUrl !== undefined) {
     const url = new URL(webUrl)
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("--web-url needs an HTTP URL")

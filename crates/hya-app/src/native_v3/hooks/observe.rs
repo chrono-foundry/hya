@@ -1,16 +1,32 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use hya_native_v3_wire::{ffi::*, rpc::Packet, wire::stream::HookObservation};
 use hya_proto::{Event, SessionId};
 use hya_tool_loader::{Conduit, Slab};
 use serde::Serialize;
 
-pub(in crate::native_v3) struct ObservationSink {
+use crate::native_v3::LazyLoaded;
+
+struct ResolvedConduit {
     conduit: Conduit,
-    dropped: AtomicU64,
-    key: AtomicU64,
     encoding: u32,
     max_record_bytes: usize,
+}
+
+enum SinkTarget {
+    Eager(ResolvedConduit),
+    Lazy {
+        loaded: Arc<LazyLoaded>,
+        conduit_name: String,
+        resolved: OnceLock<Result<ResolvedConduit, String>>,
+    },
+}
+
+pub(in crate::native_v3) struct ObservationSink {
+    target: SinkTarget,
+    dropped: AtomicU64,
+    key: AtomicU64,
 }
 
 impl ObservationSink {
@@ -18,11 +34,58 @@ impl ObservationSink {
         let max_record_bytes =
             conduit.config().session_byte_cap as usize - size_of::<ConduitRecordHeader>();
         Self {
-            conduit,
+            target: SinkTarget::Eager(ResolvedConduit {
+                conduit,
+                encoding,
+                max_record_bytes,
+            }),
             key: AtomicU64::new(1),
             dropped: AtomicU64::new(0),
-            encoding,
-            max_record_bytes,
+        }
+    }
+
+    pub(in crate::native_v3) fn lazy(loaded: Arc<LazyLoaded>, conduit_name: String) -> Self {
+        Self {
+            target: SinkTarget::Lazy {
+                loaded,
+                conduit_name,
+                resolved: OnceLock::new(),
+            },
+            key: AtomicU64::new(1),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn resolve(&self) -> Result<&ResolvedConduit, &str> {
+        match &self.target {
+            SinkTarget::Eager(resolved) => Ok(resolved),
+            SinkTarget::Lazy {
+                loaded,
+                conduit_name,
+                resolved,
+            } => resolved
+                .get_or_init(|| {
+                    let raw = loaded.get_or_load_sync()?;
+                    let id = raw
+                        .conduits
+                        .iter()
+                        .find(|grant| grant.name == *conduit_name)
+                        .and_then(|grant| grant.conduit.as_ref())
+                        .ok_or_else(|| format!("missing observe conduit {conduit_name:?}"))?
+                        .id;
+                    let conduit = raw.client().take_conduit(id).map_err(|code| {
+                        format!("take observe conduit {conduit_name:?}: status {code}")
+                    })?;
+                    let max_record_bytes = conduit.config().session_byte_cap as usize
+                        - size_of::<ConduitRecordHeader>();
+                    Ok(ResolvedConduit {
+                        conduit,
+                        encoding: raw.encoding as u32,
+                        max_record_bytes,
+                    })
+                })
+                .as_ref()
+                .map_err(String::as_str),
         }
     }
 
@@ -43,6 +106,13 @@ impl ObservationSink {
         session: Option<SessionId>,
         value: &impl Serialize,
     ) {
+        let resolved = match self.resolve() {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                tracing::warn!(%error, point, "cannot load observe conduit for hook observation");
+                return;
+            }
+        };
         fn encode(
             handle: u64,
             point: &str,
@@ -60,18 +130,18 @@ impl ObservationSink {
             .map_err(|error| error.to_string())
             .and_then(|observation| {
                 Packet::<_, ()>::new(observation)
-                    .encode(self.encoding)
+                    .encode(resolved.encoding)
                     .map(|packet| packet.message)
                     .map_err(|error| error.to_string())
             });
         match data {
-            Ok(data) if data.len() <= self.max_record_bytes => {
-                let media = if self.encoding == ENCODING_PROTOJSON {
+            Ok(data) if data.len() <= resolved.max_record_bytes => {
+                let media = if resolved.encoding == ENCODING_PROTOJSON {
                     MEDIA_JSON
                 } else {
                     MEDIA_OPAQUE
                 };
-                let status = self.conduit.push_observation(
+                let status = resolved.conduit.push_observation(
                     session,
                     key,
                     Slab::new(media, data.into_boxed_slice()),

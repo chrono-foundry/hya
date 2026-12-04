@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseArguments } from "../src/cli"
-import { reloadArguments, reloadExitCode, reloadFileEnv, reloadStateEnv, requestReload, supervisorEnv, takeReloadState, takeSupervision } from "../src/reload"
+import { reloadArguments, reloadExitCode, reloadFileEnv, reloadStateEnv, requestReload, supervisedEnv, supervisorEnv, takeReloadState, takeSupervision } from "../src/reload"
 import { supervise, type SupervisedChild } from "../src/supervisor"
 
 const scratch: string[] = []
@@ -26,12 +26,17 @@ test("reload arguments reopen the open session and drop every other startup choi
   expect(reloadArguments(["-s", "hysec_a", "--dir", "/w"], { session: "hysec_b" })).toEqual(["--dir", "/w", "--session", "hysec_b"])
   // No --server before: none is added (the database's daemon is found again).
   expect(reloadArguments(["--db", "/s.db", "--continue"], { server: "http://127.0.0.1:9/" })).toEqual(["--db", "/s.db"])
+  // Concurrent cold start's `--server-ready-file` is replaced with the resolved `--server` URL on reload.
+  expect(reloadArguments(["--server-ready-file", "/tmp/ready.json", "--dir", "/w"], { server: "http://127.0.0.1:9/", session: "hysec_1" })).toEqual([
+    "--server", "http://127.0.0.1:9/", "--dir", "/w", "--session", "hysec_1",
+  ])
 })
 
 test("the app takes its reload environment once, so no child (shell, editor, nested TUI) inherits it", () => {
   const env: Record<string, string | undefined> = {
     [reloadFileEnv]: "/tmp/r.json",
     [supervisorEnv]: "4242",
+    [supervisedEnv]: "1",
     [reloadStateEnv]: JSON.stringify({ draft: { text: "half typed", cursor: 4 } }),
   }
   expect(takeSupervision(env)).toEqual({ file: "/tmp/r.json", parent: 4242 })

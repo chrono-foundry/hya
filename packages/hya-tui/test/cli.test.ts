@@ -101,3 +101,12 @@ test("--server-label shows a name for the server instead of its URL (bare hya --
   expect(() => parseArguments(["--server-label"], "/cwd")).toThrow("--server-label")
   expect(usage).toContain("--server-label")
 })
+
+test("--web-status-file and --server-ready-file support concurrent launcher handoff", () => {
+  expect(parseArguments(["--server-ready-file", "/tmp/server.json", "--web-status-file", "/tmp/web.json"], "/cwd")).toEqual({
+    directory: "/cwd", continue: false, serverReadyFile: "/tmp/server.json", webStatusFile: "/tmp/web.json",
+  })
+  expect(() => parseArguments(["--grpc", "127.0.0.1:22104", "--server-ready-file", "/tmp/server.json"], "/cwd")).toThrow("--grpc cannot be combined")
+  expect(() => parseArguments(["--server-ready-file"], "/cwd")).toThrow("--server-ready-file")
+  expect(() => parseArguments(["--web-status-file"], "/cwd")).toThrow("--web-status-file")
+})

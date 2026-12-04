@@ -267,6 +267,48 @@ impl SessionEngine {
         .await
     }
 
+    /// Same as [`Self::effective_effort`], resolving against pre-loaded
+    /// preference maps to avoid repeated store queries in batch session listings.
+    #[must_use]
+    pub fn effective_effort_with_preferences(
+        &self,
+        model: &ModelRef,
+        agent_id: Option<&str>,
+        authored: Option<ReasoningEffort>,
+        binding: Option<&TurnBinding>,
+        agent_prefs: &BTreeMap<String, ReasoningEffort>,
+        model_prefs: &BTreeMap<(String, String), ReasoningEffort>,
+    ) -> crate::EffectiveEffort {
+        let router = self.provider_router();
+        let agent = match agent_id {
+            Some(id) => {
+                let preference = agent_prefs.get(id).copied();
+                let configured = binding
+                    .and_then(|binding| binding.project_agent_effort(id).flatten())
+                    .or_else(|| self.runtime.agent_effort_configuration().get(id).copied());
+                crate::agent_effort(preference, configured, authored).map(|(effort, _)| effort)
+            }
+            None => authored,
+        };
+        let base = model
+            .as_str()
+            .rsplit_once('#')
+            .map_or(model.as_str(), |(b, _)| b);
+        let preference = base.split_once('/').and_then(|(provider, model_id)| {
+            model_prefs
+                .get(&(provider.to_owned(), model_id.to_owned()))
+                .copied()
+        });
+        crate::resolve_effort(
+            model,
+            agent,
+            preference,
+            router.reasoning_default(model),
+            self.global_reasoning,
+            None,
+        )
+    }
+
     pub(super) async fn effective_effort_with(
         &self,
         reasoning_default: Option<ReasoningEffort>,

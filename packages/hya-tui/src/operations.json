@@ -630,6 +630,12 @@
     "streaming": false
   },
   {
+    "method": "POST",
+    "path": "/v2/tui-hydrate",
+    "operationId": "Process.HydrateTui",
+    "streaming": false
+  },
+  {
     "method": "GET",
     "path": "/v2/vcs",
     "operationId": "Project.GetVcsStatus",

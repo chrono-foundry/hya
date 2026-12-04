@@ -152,6 +152,7 @@ async fn exec_entry(
     session_arg: Option<String>,
     continue_session: bool,
 ) -> anyhow::Result<()> {
+    hya_bundle_tooling::install_source_preparer();
     match db_writer::claim_or_memory(db, "exec").await? {
         db_writer::Writer::Server(server) => {
             if trust_override {
@@ -833,20 +834,25 @@ pub fn cli_main() -> anyhow::Result<()> {
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
     }
-    hya_bundle_tooling::install_source_preparer();
     let argv: Vec<_> = std::env::args_os().collect();
     match bundle_cli::parse_core(&argv)? {
         Ok(cli) => run(cli, None),
         Err(scan) => {
-            let runtime = build_runtime()?;
+            let runtime = build_current_thread_runtime()?;
             match runtime.block_on(bundle_cli::parse_bundled(argv, scan))? {
-                bundle_cli::Parsed::Core(cli) => run(cli, Some(runtime)),
+                bundle_cli::Parsed::Core(cli) => {
+                    let reused = uses_current_thread_runtime(&cli).then_some(runtime);
+                    run(cli, reused)
+                }
                 bundle_cli::Parsed::Bundle {
                     cli,
                     route,
                     args,
                     label,
-                } => runtime.block_on(run_bundle_command(cli, route, args, &label)),
+                } => {
+                    drop(runtime);
+                    build_runtime()?.block_on(run_bundle_command(cli, route, args, &label))
+                }
             }
         }
     }
@@ -859,6 +865,39 @@ fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
         .context("build the Tokio runtime")
 }
 
+fn build_current_thread_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build the single-threaded Tokio runtime")
+}
+
+fn uses_current_thread_runtime(cli: &Cli) -> bool {
+    if cli.print.is_some() {
+        return false;
+    }
+    matches!(
+        &cli.command,
+        None | Some(
+            Command::Attach(_)
+                | Command::Permissions { .. }
+                | Command::Config { .. }
+                | Command::Auth { .. }
+                | Command::Provider { .. }
+                | Command::Bundle {
+                    command: hya_bundle_tooling::cli::BundleCommand::List { .. }
+                }
+                | Command::Server {
+                    action: cli_args::ServerCommand::Start { .. }
+                        | cli_args::ServerCommand::Stop { .. }
+                        | cli_args::ServerCommand::Restart { .. }
+                        | cli_args::ServerCommand::Status { .. }
+                        | cli_args::ServerCommand::Logs { .. }
+                }
+        )
+    )
+}
+
 /// A bundle-contributed command (top-level or nested under a namespace).
 async fn run_bundle_command(
     cli: Cli,
@@ -866,6 +905,7 @@ async fn run_bundle_command(
     args: serde_json::Value,
     label: &str,
 ) -> anyhow::Result<()> {
+    hya_bundle_tooling::install_source_preparer();
     if cli.print.is_some() {
         anyhow::bail!("-p/--print cannot be combined with `{label}`");
     }
@@ -994,6 +1034,7 @@ fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result
             cli.command = command;
             let runtime = match runtime {
                 Some(runtime) => runtime,
+                None if uses_current_thread_runtime(&cli) => build_current_thread_runtime()?,
                 None => build_runtime()?,
             };
             runtime.block_on(run_async(cli))
@@ -1196,6 +1237,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             .await
         }
         Some(Command::Acp(args)) => {
+            hya_bundle_tooling::install_source_preparer();
             validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
             startup::preflight_project_trust(&cli)?;
             let model = cli_args::merge_model_effort(cli.model, cli.effort)?;

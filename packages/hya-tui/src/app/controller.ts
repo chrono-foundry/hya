@@ -193,6 +193,10 @@ export interface ControllerOptions {
   home?: () => Promise<ServerSwitch>
   /** The backend scope changed (server, Project, or temporary session directory): reload the bundle TUI extensions (app/run.tsx). */
   onScopeChanged?: () => void | Promise<void>
+  /** Wait for a concurrently started backend daemon (`--server-ready-file`) before hydrating. */
+  waitForServer?: () => Promise<void>
+  /** Hand off the extension catalog already returned by `POST /v2/tui-hydrate` (avoids a redundant `GET /v2/tui-extensions`). */
+  loadPreloadedExtensions?: (catalog: unknown[]) => void
   /** `/reload-tui`: restart this TUI from its files through the launcher's supervisor (src/reload.ts); absent without one. */
   reloadTui?: () => void
   /** Bundle TUI extension submit interceptors (extensions/manager.ts `interceptSubmit`): a prompt may be rewritten or blocked before it is sent. */
@@ -232,7 +236,7 @@ type FileRead = { size: number; data?: string } | { error: string }
 const fileLookupLimit = 50
 export const fileSuggestionLimit = 8
 
-export function createController({ client, store, directory, remote: startedRemote = false, registry = createCommandRegistry(), quit = () => undefined, startup = { continue: false }, connectionHint = "run hya server start", preferencesPath, preferredPermissionMode, terminal, env = process.env, reconnect, find, onRestarted, refreshExtensions, probe, bridge: startRemoteBridge, home, onScopeChanged, interceptSubmit, structure, reloadTui }: ControllerOptions) {
+export function createController({ client, store, directory, remote: startedRemote = false, registry = createCommandRegistry(), quit = () => undefined, startup = { continue: false }, connectionHint = "run hya server start", preferencesPath, preferredPermissionMode, terminal, env = process.env, reconnect, find, onRestarted, refreshExtensions, probe, bridge: startRemoteBridge, home, onScopeChanged, waitForServer, loadPreloadedExtensions, interceptSubmit, structure, reloadTui }: ControllerOptions) {
   const sessionViews = new SessionViews(client)
 
   /** Asks a desktop notification was considered for: the open tree's asks arrive on both streams. */
@@ -256,13 +260,17 @@ export function createController({ client, store, directory, remote: startedRemo
 
   const backend = createBackendLifecycle({
     allowProject: trust.allow,
+    allowProjectDecisions: trust.allowDecisions,
+    ...(waitForServer ? { waitForServer } : {}),
+    ...(loadPreloadedExtensions ? { loadPreloadedExtensions } : {}),
+    markSessionCreated: (id) => keeper.created(id),
     client, store, directory, startedRemote, startup, connectionHint, reconnect, find, onRestarted, probe,
     startRemoteBridge, home, onScopeChanged, status, isClosing: () => subscriptions.closing, refresh, refreshVcs,
     subscribeFocus: () => { unsubscribeFocus = terminal?.onFocusChange?.((focused) => store.setFocused(focused)) },
-    startGlobalStream: () => subscriptions.startGlobalStream(), startStream: (id) => subscriptions.startStream(id),
+    startGlobalStream: (options) => subscriptions.startGlobalStream(options), startStream: (id) => subscriptions.startStream(id),
     stopGlobalStream: () => subscriptions.stopGlobalStream(),
     stopSessionStream: () => subscriptions.stopSessionStream(), leaveOpenSession,
-    activateProject, openProjectOverlay, openSession, newSession, resume: (id, onCancel) => resumer.resume(id, onCancel),
+    activateProject, openProjectOverlay, openSession, newSession, resume: (id, onCancel, options) => resumer.resume(id, onCancel, options),
   })
 
   /** Desktop notifications (src/notify.ts): only while unfocused and the preference is on. */
@@ -292,7 +300,7 @@ export function createController({ client, store, directory, remote: startedRemo
   const subscriptions = createSubscriptions({
     store, client, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged: rules.grantsChanged,
   })
-  const { refreshMessages, scheduleRefresh, startStream, deleteSession } = subscriptions
+  const { refreshMessages, loadOlderMessages, scheduleRefresh, startStream, deleteSession } = subscriptions
   const modes = createModeSwitcher({
     store,
     client,
@@ -373,11 +381,11 @@ export function createController({ client, store, directory, remote: startedRemo
     store.setVcs(await client.getVcsStatus().catch(() => undefined))
   }
 
-  async function openSession(sessionId: string, beforeOpen?: (session: SessionInfo) => Promise<SessionInfo>): Promise<boolean> {
+  async function openSession(sessionId: string, beforeOpen?: (session: SessionInfo) => Promise<SessionInfo>, options?: { prefetched?: SessionInfo; skipMessages?: boolean }): Promise<boolean> {
     if (trust.exiting || backend.projectOpeningBlocked) return false
-    const listed = store.state.sessions.find((row) => row.id === sessionId)
-    // A fresh read gives the current `lastSeq`, so the stream gap-fill stays small.
-    const session = await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sessionId)}`)
+    const listed = options?.prefetched ?? store.state.sessions.find((row) => row.id === sessionId)
+    // A fresh read gives the current `lastSeq`, so the stream gap-fill stays small (skipped when `prefetched` just came from `CreateSession`).
+    const session = options?.prefetched ?? await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sessionId)}`)
       .catch((error: unknown) => {
         if (listed) return listed
         throw error
@@ -393,12 +401,13 @@ export function createController({ client, store, directory, remote: startedRemo
     if (!session.parent) {
       if (project) activateProject(project)
       else if (session.kind === "SESSION_KIND_TEMPORARY" && session.workdir) {
+        const changed = client.directory !== session.workdir
         client.setDirectory(session.workdir)
-        void onScopeChanged?.()
+        if (changed) void onScopeChanged?.()
       }
     }
     store.openSession(opened)
-    await refreshMessages()
+    if (!options?.skipMessages) await refreshMessages()
     void refreshTodos()
     void refreshVcs()
     // Leaving `previous` closes its session stream: an unused ephemeral one is the daemon's to drop.
@@ -407,11 +416,13 @@ export function createController({ client, store, directory, remote: startedRemo
   }
 
   /** Make `project` active and scope the client to it (`--dir` when inside, else the primary root). */
-  function activateProject(project: ProjectInfo): void {
+  function activateProject(project: ProjectInfo, options?: { skipScopeRefresh?: boolean }): void {
+    const nextScope = projectScope(project, directory, backend.remote)
+    const scopeChanged = store.state.activeProjectId !== project.id || client.directory !== nextScope
     if (!store.state.projects.some((row) => row.id === project.id)) store.setProjects([project, ...store.state.projects])
     store.setActiveProject(project.id)
-    client.setDirectory(projectScope(project, directory, backend.remote))
-    void onScopeChanged?.()
+    client.setDirectory(nextScope)
+    if (scopeChanged && !options?.skipScopeRefresh) void onScopeChanged?.()
   }
 
   async function allowInteractiveProject(paths: readonly string[]): Promise<boolean> {
@@ -478,7 +489,7 @@ export function createController({ client, store, directory, remote: startedRemo
     // catalog refresh here (sessions, models, providers, and bundles); update
     // only the session index and let the normal live stream refresh catalogs.
     store.upsertSession(session)
-    if (!await openSession(session.id)) return
+    if (!await openSession(session.id, undefined, { prefetched: session, skipMessages: true })) return
     status(`Created ${session.id}`)
     // A mode chosen before any session existed applies before the first prompt is admitted.
     await modes.applyPending()
@@ -1370,6 +1381,7 @@ export function createController({ client, store, directory, remote: startedRemo
     secretPaste,
     closeSecretEntry: () => { closeSecretEntry(); status("Not connected · /connect-remote cancelled") },
     ui,
+    loadOlderMessages,
     refreshAll,
     start: backend.start,
     close,

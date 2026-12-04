@@ -36,7 +36,8 @@ pub use native_v3::{
 };
 pub use package::{
     PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES, PackageFormat, closure_paths,
-    detect_package_format, inspect_public_package, read_public_package,
+    detect_package_format, inspect_public_package, inspect_public_package_prepared_only,
+    read_public_package,
 };
 pub use prerequisites::missing_prerequisites;
 pub use selection::{
@@ -149,6 +150,146 @@ pub fn without_binary_payloads(bundle: &Bundle) -> Bundle {
         permission_modes: permission_modes.clone(),
         cli: cli.clone(),
     }
+}
+
+/// Copy of `bundle` whose native runtime library resource omits its Base64
+/// payload while keeping `runtime.library`, `runtime.native_artifact.library_sha256`,
+/// and the extension resource's `source_path` and `digest` intact.
+///
+/// Non-native binary resources (e.g. executable helpers materialized by process
+/// bundles) are left untouched.
+#[must_use]
+pub fn without_native_library_payload(bundle: &Bundle) -> Bundle {
+    let native_library = bundle
+        .runtime()
+        .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
+        .and_then(|rt| rt.library.as_deref());
+    let Some(library_path) = native_library else {
+        return bundle.clone();
+    };
+    let Bundle {
+        format_version,
+        identity,
+        check,
+        namespace,
+        overrides,
+        requires,
+        default_agent,
+        tool_plane,
+        digest,
+        agents,
+        tools,
+        skills,
+        commands,
+        mcp,
+        hooks,
+        extensions,
+        tui,
+        schemas,
+        process,
+        runtime,
+        apis,
+        permission_modes,
+        cli,
+    } = bundle;
+    let extensions = extensions
+        .iter()
+        .map(|resource| {
+            if resource.source_path == library_path {
+                PreparedResource {
+                    local_id: resource.local_id.clone(),
+                    stable_id: resource.stable_id.clone(),
+                    source_path: resource.source_path.clone(),
+                    digest: resource.digest.clone(),
+                    content: resource.content.clone(),
+                    binary_base64: None,
+                    aliases: resource.aliases.clone(),
+                    overrides: resource.overrides.clone(),
+                }
+            } else {
+                resource.clone()
+            }
+        })
+        .collect();
+    Bundle {
+        format_version: *format_version,
+        identity: identity.clone(),
+        check: check.clone(),
+        namespace: namespace.clone(),
+        overrides: overrides.clone(),
+        requires: requires.clone(),
+        default_agent: default_agent.clone(),
+        tool_plane: *tool_plane,
+        digest: digest.clone(),
+        agents: agents.clone(),
+        tools: tools.clone(),
+        skills: skills.clone(),
+        commands: commands.clone(),
+        mcp: mcp.clone(),
+        hooks: hooks.clone(),
+        extensions,
+        tui: tui.clone(),
+        schemas: schemas.clone(),
+        process: process.clone(),
+        runtime: runtime.clone(),
+        apis: apis.clone(),
+        permission_modes: permission_modes.clone(),
+        cli: cli.clone(),
+    }
+}
+
+/// Default directory for pre-extracted content-addressed native bundle libraries:
+/// `$XDG_DATA_HOME/hya/bundles/native` (falling back to `.local/share/hya/bundles/native`).
+#[must_use]
+pub fn default_native_cache_dir() -> std::path::PathBuf {
+    hya_paths::data_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from(".local/share/hya"))
+        .join("bundles/native")
+}
+
+/// Content-addressed native library path (`<cache_dir>/<sha256_lower>.<DLL_EXTENSION>`).
+///
+/// Returns `None` if `library_sha256` is not a valid 64-character hexadecimal SHA-256 digest.
+#[must_use]
+pub fn native_library_path_in(
+    cache_dir: &std::path::Path,
+    library_sha256: &str,
+) -> Option<std::path::PathBuf> {
+    if library_sha256.len() != 64 || !library_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let lower = library_sha256.to_ascii_lowercase();
+    Some(cache_dir.join(format!("{lower}.{}", std::env::consts::DLL_EXTENSION)))
+}
+
+/// Content-addressed native library path inside [`default_native_cache_dir`].
+///
+/// Returns `None` if `library_sha256` is not a valid 64-character hexadecimal SHA-256 digest.
+#[must_use]
+pub fn default_native_library_path(library_sha256: &str) -> Option<std::path::PathBuf> {
+    native_library_path_in(&default_native_cache_dir(), library_sha256)
+}
+
+/// If `bundle` declares a native runtime (`runtime.kind: native`), return its
+/// `(library_source_path, library_sha256_hex)`.
+#[must_use]
+pub fn native_library_identity(bundle: &Bundle) -> Option<(&str, &str)> {
+    let runtime = bundle
+        .runtime()
+        .filter(|rt| rt.kind == PreparedRuntimeKind::Native)?;
+    let library_path = runtime.library.as_deref()?;
+    let sha256 = runtime
+        .native_artifact
+        .as_ref()
+        .map(|artifact| artifact.library_sha256.as_str())
+        .or_else(|| {
+            bundle
+                .extensions()
+                .iter()
+                .find(|resource| resource.source_path == library_path)
+                .map(|resource| resource.digest.as_str())
+        })?;
+    Some((library_path, sha256))
 }
 
 /// Require an explicit, supported ABI major when preparing, installing or

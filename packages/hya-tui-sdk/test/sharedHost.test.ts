@@ -2,6 +2,8 @@
 // process, the host channel on stdin/stdout, this test playing the TUI
 // (including answering the host's fs requests).
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { VM_STOPPED_ERROR_CODE } from "../src/protocol";
 import { join } from "node:path";
 import type { Subprocess } from "bun";
@@ -199,3 +201,28 @@ test("v2 host bridge relays bundle/api and extension_state/read and prevents VM 
     running = undefined;
   }
 }, 20_000);
+
+test("host/load returns bundled JS on cache miss and loads directly from bundledPath on cache hit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hya-sdk-bundle-cache-"));
+  try {
+    const h = host();
+    running = h.child;
+    const first = await h.request("host/load", { ext: "cached-jit", entry: fixture("hello.ts"), permissions: [], jit: true, returnBundled: true });
+    expect(first.error).toBeUndefined();
+    const bundled = (first.result as { bundled?: string } | undefined)?.bundled;
+    expect(typeof bundled).toBe("string");
+    expect(bundled!.length).toBeGreaterThan(20);
+
+    const cachedFile = join(dir, "cached.js");
+    writeFileSync(cachedFile, bundled!);
+
+    // Load from cachedFile without re-running Bun.build() (even with a non-existent entry path).
+    const second = await h.request("host/load", { ext: "from-cache", entry: join(dir, "nonexistent.ts"), bundledPath: cachedFile, permissions: [], jit: true });
+    expect(second.error).toBeUndefined();
+    await h.call("from-cache", "tui/initialize", { api_version: 2, sdk_version: "2.0.0", extension_id: "from-cache", permissions: [] });
+    await h.call("from-cache", "tui/activate", { context: { terminal: { columns: 80, rows: 24 } } });
+    expect((await h.render("from-cache", "hello")).result).toEqual({ root: { kind: "text", text: "hello ?" } });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

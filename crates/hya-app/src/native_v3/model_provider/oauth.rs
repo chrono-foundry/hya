@@ -17,7 +17,7 @@ use hya_native_v3_wire::{
 use hya_provider::{
     OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, oauth::ProviderAuthFlow,
 };
-use hya_tool_loader::{Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3, Reply};
+use hya_tool_loader::{Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use tokio::{
@@ -25,7 +25,7 @@ use tokio::{
     net::TcpListener,
 };
 
-use super::super::{Peer, attach_json, decode_json, scope_token};
+use super::super::{LazyLoaded, Peer, attach_json, decode_json, scope_token};
 use crate::oauth::decode_jwt_payload;
 
 #[derive(Default)]
@@ -288,7 +288,7 @@ impl oauth_host::Handler<Incoming, Attachment> for Operation {
 }
 
 pub(super) struct Flow {
-    _generation: Arc<LoadedV3>,
+    _generation: Arc<LazyLoaded>,
     peer: Peer,
     handle: u64,
     revision: u32,
@@ -299,7 +299,7 @@ pub(super) struct Flow {
 
 impl Flow {
     pub(super) fn register(
-        generation: Arc<LoadedV3>,
+        generation: Arc<LazyLoaded>,
         handle: u64,
         facts: p::OAuthRegistration,
         flows: Arc<Flows>,
@@ -389,9 +389,9 @@ impl Flow {
         let id_token_hint = hints.and_then(|login| login.id_token_hint.as_ref());
         let hint_token = id_token_hint.map(|_| scope_token());
         let (operation, mut guard) = self.operation(http, data, false);
-        let call = self
+        let (call, client, encoding) = self
             .peer
-            .start(
+            .start_async(
                 oauth::START,
                 Packet::new(p::StartRequest {
                     handle: self.handle,
@@ -418,8 +418,9 @@ impl Flow {
                 None,
                 guard.context,
             )
+            .await
             .map_err(protocol_error)?;
-        let mut reply = guard.step(call, &operation).await?;
+        let mut reply = guard.step(&client, encoding, call, &operation).await?;
         let flow = reply.flow;
 
         loop {
@@ -543,9 +544,9 @@ impl Flow {
         let mut data = OperationData::default();
         let credential_token = data.insert(credential.refresh_token.clone());
         let (operation, mut guard) = self.operation(http, data, true);
-        let call = self
+        let (call, client, encoding) = self
             .peer
-            .start(
+            .start_async(
                 oauth::REVOKE,
                 Packet::new(p::RevokeRequest {
                     handle: self.handle,
@@ -555,8 +556,9 @@ impl Flow {
                 None,
                 guard.context,
             )
+            .await
             .map_err(protocol_error)?;
-        let mut reply = guard.step(call, &operation).await?;
+        let mut reply = guard.step(&client, encoding, call, &operation).await?;
         loop {
             match reply.outcome {
                 Some(Outcome::Revoked(_)) => return Ok(()),
@@ -587,13 +589,15 @@ struct FlowGuard<'a> {
 impl FlowGuard<'_> {
     async fn step(
         &mut self,
+        client: &hya_tool_loader::V3Client,
+        encoding: u32,
         call: hya_tool_loader::Call,
         operation: &Operation,
     ) -> Result<p::OAuthStepResponse, OAuthError> {
         let reply = self
             .flow
             .peer
-            .finish::<p::OAuthStepResponse>(call, None)
+            .finish_with::<p::OAuthStepResponse>(client, encoding, call, None)
             .await
             .map_err(protocol_error)?
             .message;
@@ -620,12 +624,13 @@ impl FlowGuard<'_> {
         request: p::AdvanceRequest,
         operation: &Operation,
     ) -> Result<p::OAuthStepResponse, OAuthError> {
-        let call = self
+        let (call, client, encoding) = self
             .flow
             .peer
-            .start(oauth::ADVANCE, Packet::new(request), None, self.context)
+            .start_async(oauth::ADVANCE, Packet::new(request), None, self.context)
+            .await
             .map_err(protocol_error)?;
-        self.step(call, operation).await
+        self.step(&client, encoding, call, operation).await
     }
 }
 
@@ -638,7 +643,7 @@ impl Drop for FlowGuard<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.context);
         if let Some(flow) = self.handle {
-            let _ = self.flow.peer.start(
+            let _ = self.flow.peer.start_if_loaded(
                 oauth::RELEASE,
                 Packet::new(p::ReleaseRequest { flow }),
                 None,

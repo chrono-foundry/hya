@@ -12,7 +12,7 @@ import { packageRoot } from "../packageRoot"
  * `best-effort` runs with the VM boundary only (with a warning) and `required`
  * refuses.
  */
-import { readFile, realpath, mkdir, writeFile } from "node:fs/promises"
+import { readFile, realpath, mkdir, stat, writeFile } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { release as osRelease } from "node:os"
 import { join } from "node:path"
@@ -40,6 +40,8 @@ export interface SandboxRequest {
   readonly probe?: SandboxProbe
   /** Persistent cache directory for the sandbox capability probe. */
   readonly cacheRoot?: string
+  /** Native `hya` binary supporting `hya __confine <readable>... -- <program> <args>...` (Linux). */
+  readonly confineBin?: string
 }
 
 export class SandboxUnavailableError extends Error {}
@@ -54,7 +56,15 @@ export const confineScript = join(packageRoot, "src/extensions/confine.ts")
  */
 const probed = new Map<string, Promise<string | undefined>>()
 
-async function probeCacheKey(argv: readonly string[], platform: NodeJS.Platform): Promise<string> {
+async function probeCacheKey(argv: readonly string[], platform: NodeJS.Platform, confineBin?: string): Promise<string> {
+  if (confineBin) {
+    let mtime = 0
+    try { mtime = Math.floor((await stat(confineBin)).mtimeMs) } catch { /* best effort */ }
+    return createHash("sha256").update(JSON.stringify({
+      bun: argv[0], bunVersion: process.versions.bun ?? process.version,
+      confineBin, mtime, platform, release: osRelease(),
+    })).digest("hex")
+  }
   const confine = await readFile(confineScript)
   return createHash("sha256").update(JSON.stringify({
     bun: argv[0], bunVersion: process.versions.bun ?? process.version,
@@ -97,14 +107,22 @@ export async function planSandbox(request: SandboxRequest): Promise<SandboxPlan>
   let reason: string | undefined
   if (platform === "linux" || platform === "darwin") {
     const readable = [...new Set(await Promise.all(request.readable.map(async (path) => { try { return await realpath(path) } catch { return path } })))]
-    const launcher = [argv[0]!, confineScript, ...readable, "--"]
-    const key = JSON.stringify(launcher)
-    let probe = probed.get(key)
-    if (!probe) {
-      const cacheKey = await probeCacheKey(argv, platform)
-      probed.set(key, probe = cachedProbe(request.cacheRoot, cacheKey, request.probe ?? runProbe, [...launcher, argv[0]!, "--version"]))
+    const tryLauncher = async (launcher: string[], confineBin?: string): Promise<string | undefined> => {
+      const key = JSON.stringify(launcher)
+      let probe = probed.get(key)
+      if (!probe) {
+        const cacheKey = await probeCacheKey(argv, platform, confineBin)
+        probed.set(key, probe = cachedProbe(request.cacheRoot, cacheKey, request.probe ?? runProbe, [...launcher, argv[0]!, "--version"]))
+      }
+      return probe
     }
-    reason = await probe
+    if (platform === "linux" && request.confineBin && !request.probe) {
+      const nativeLauncher = [request.confineBin, "__confine", ...readable, "--"]
+      const nativeReason = await tryLauncher(nativeLauncher, request.confineBin)
+      if (nativeReason === undefined) return { argv: [...nativeLauncher, ...argv], isolated: true }
+    }
+    const launcher = [argv[0]!, "--config=/dev/null", confineScript, ...readable, "--"]
+    reason = await tryLauncher(launcher)
     if (reason === undefined) return { argv: [...launcher, ...argv], isolated: true }
   } else {
     reason = "unsupported platform"

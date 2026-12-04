@@ -8,7 +8,7 @@ import { packageRoot } from "../packageRoot"
  * `packages/hya-tui-sdk` in the repository.
  */
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import { access, mkdir, rename, rm, writeFile } from "node:fs/promises"
 import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path"
 import { hyaCacheDir } from "../paths"
@@ -28,7 +28,7 @@ export interface CatalogExtension {
   readonly cached: boolean
 }
 
-export interface InstalledSdk { readonly dir: string; readonly version: string }
+export interface InstalledSdk { readonly dir: string; readonly version: string; readonly cacheTag?: string }
 
 const maxFiles = 256
 const maxBytes = 8 * 1024 * 1024
@@ -80,7 +80,11 @@ export function locateSdk(from = resolve(packageRoot, "src/extensions")): Instal
     const dir = resolve(from, "../../..", name)
     try {
       const manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version?: unknown }
-      if (typeof manifest.version === "string" && existsSync(join(dir, "src/main.ts"))) return { dir, version: manifest.version }
+      if (typeof manifest.version === "string" && existsSync(join(dir, "src/main.ts"))) {
+        let mtime = 0
+        try { mtime = Math.floor(statSync(join(dir, "src/runtime.ts")).mtimeMs) } catch { /* fallback to version only */ }
+        return { dir, version: manifest.version, cacheTag: `${manifest.version}-${mtime}` }
+      }
     } catch { /* try the next layout */ }
   }
   return undefined
@@ -91,6 +95,23 @@ export function sdkCompatible(required: string, installed: string): boolean {
   const [major, minor = 0] = required.split(".").map(Number)
   const [hasMajor, hasMinor = 0] = installed.split(".").map(Number)
   return major === extensionSdkMajor && hasMajor === extensionSdkMajor && Number.isInteger(minor) && minor <= hasMinor
+}
+
+/** Path of the cached pre-bundled extension script under `<cacheRoot>/<preparedDigest>/`. */
+export function bundledScriptPath(dir: string, sdk: InstalledSdk): string {
+  const tag = (sdk.cacheTag ?? sdk.version).replace(/[^A-Za-z0-9._-]/g, "_")
+  return join(dir, `.hya-bundle-${tag}.js`)
+}
+
+/** Atomically cache a pre-bundled extension script; best effort (never blocks or throws). */
+export async function writeBundledScript(path: string, script: string): Promise<void> {
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`
+  try {
+    await writeFile(tmp, script, { mode: 0o444 })
+    await rename(tmp, path)
+  } catch {
+    await rm(tmp, { force: true }).catch(() => undefined)
+  }
 }
 
 /** The TUI extension installation directory under the Hya cache root. */

@@ -48,6 +48,7 @@ pub(crate) async fn cmd_serve(
         println!("hya grpc listening on {url}");
     }
     emit_startup_mark("backend_listen", Some(&prepared.url));
+    notify_ready_fd(&prepared);
     if let Some(link) = link
         && !relay.relay_quiet_link
     {
@@ -615,6 +616,55 @@ async fn next_signal(signals: &mut TerminationSignals) {
 /// Emit a structured startup mark when `HYA_STARTUP_TRACE` is truthy.
 fn emit_startup_mark(mark: &str, detail: Option<&str>) {
     hya_app::startup_trace::mark(mark, detail);
+}
+
+/// If launched by [`crate::daemon`] with an inherited `HYA_READY_FD` pipe,
+/// write the published [`db_lock::Discovery`] JSON line and close the fd so
+/// the starter wakes immediately without polling `/v2/health`.
+fn notify_ready_fd(prepared: &PreparedServer) {
+    use std::io::Write as _;
+    use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
+
+    let Ok(raw) = std::env::var(crate::daemon::READY_FD_ENV) else {
+        return;
+    };
+    let Ok(fd) = raw.trim().parse::<RawFd>() else {
+        return;
+    };
+    if fd <= libc::STDERR_FILENO {
+        return;
+    }
+    let payload = prepared
+        .lock
+        .as_ref()
+        .and_then(|lock| std::fs::read(lock.discovery_path()).ok())
+        .filter(|bytes| !bytes.is_empty())
+        .unwrap_or_else(|| {
+            let started_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let discovery = db_lock::Discovery {
+                url: prepared.url.clone(),
+                pid: std::process::id(),
+                version: hya_version::BACKEND_VERSION.to_owned(),
+                started_at,
+                relay: None,
+                allow_hosts: Vec::new(),
+            };
+            serde_json::to_vec(&discovery).unwrap_or_default()
+        });
+    // SAFETY: `HYA_READY_FD` is an inherited pipe write-end handed exclusively
+    // to this daemon by its starter (`daemon::spawn`); wrapping it in `OwnedFd`
+    // ensures we write once and close it immediately on drop.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut file = std::fs::File::from(owned);
+    if !payload.is_empty() {
+        let _ = file.write_all(&payload);
+        if !payload.ends_with(b"\n") {
+            let _ = file.write_all(b"\n");
+        }
+        let _ = file.flush();
+    }
 }
 
 #[cfg(test)]

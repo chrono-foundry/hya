@@ -17,15 +17,17 @@
  * `{"ext","line"}` JSON lines.
  */
 import { encodeFrame, JSONRPC_VERSION, MAX_FRAME_BYTES, parseFrame, type JsonValue, type RpcEnvelope, type RpcId } from "./protocol"
-import { bundleExtension } from "./host"
+import { bundleExtension } from "./bundle"
 import type { FromWorker, ToWorker } from "./hostMessages"
 import { JitThread } from "./jitThread"
 
-// One VM thread. More start slower, not faster: each extra thread made 20 VMs
+// One VM thread, created lazily only when a non-JIT (`jit: false`) extension
+// loads so trusted-only sessions never spawn a worker or compile QuickJS WASM.
+// More VM threads start slower, not faster: each extra thread made 20 VMs
 // ready ~25 ms later on macOS and ~120 ms later on Linux (Docker), and a
 // runaway VM is bounded anyway (2 s deadline; the TUI restarts the extension
 // within its budget, then leaves it failed).
-const worker = new Worker(new URL("./worker.ts", import.meta.url))
+let worker: Worker | undefined
 /** Extensions with a VM in the worker (or one being created). */
 const loaded = new Set<string>()
 /** Trusted extensions, each on its own JIT thread. */
@@ -56,20 +58,26 @@ function askTui(ext: string, method: string, params: Record<string, unknown>, ta
   send({ jsonrpc: JSONRPC_VERSION, id, method, params: { ...params, ext } as JsonValue })
 }
 
-worker.onmessage = (event: MessageEvent<FromWorker>) => {
-  const message = event.data
-  if (message.type === "log") {
-    log(message.ext, message.line)
-    return
+function ensureWorker(): Worker {
+  if (worker) return worker
+  const created = new Worker(new URL("./worker.ts", import.meta.url))
+  created.onmessage = (event: MessageEvent<FromWorker>) => {
+    const message = event.data
+    if (message.type === "log") {
+      log(message.ext, message.line)
+      return
+    }
+    if (message.type === "host") {
+      askTui(message.ext, message.method, message.params, { call: message.call })
+      return
+    }
+    const waiter = waiting.get(message.seq)
+    waiting.delete(message.seq)
+    if (message.error !== undefined) waiter?.reject(new Error(message.error))
+    else waiter?.resolve(message.response === undefined ? {} : { response: message.response })
   }
-  if (message.type === "host") {
-    askTui(message.ext, message.method, message.params, { call: message.call })
-    return
-  }
-  const waiter = waiting.get(message.seq)
-  waiting.delete(message.seq)
-  if (message.error !== undefined) waiter?.reject(new Error(message.error))
-  else waiter?.resolve(message.response === undefined ? {} : { response: message.response })
+  worker = created
+  return created
 }
 
 /** Post to the worker and wait for its `done`. */
@@ -77,7 +85,7 @@ function ask(message: (seq: number) => ToWorker): Promise<{ response?: string }>
   const seq = nextSeq++
   const waiter = Promise.withResolvers<{ response?: string }>()
   waiting.set(seq, waiter)
-  worker.postMessage(message(seq))
+  ensureWorker().postMessage(message(seq))
   return waiter.promise
 }
 
@@ -96,9 +104,23 @@ async function serve(method: string, params: Params): Promise<JsonValue> {
       await unload(ext)
       const jit = params.jit === true
       const deadlineMs = typeof params.deadlineMs === "number" && Number.isFinite(params.deadlineMs) && params.deadlineMs > 0 ? Math.floor(params.deadlineMs) : undefined
+      const bundledPath = typeof params.bundledPath === "string" && params.bundledPath ? params.bundledPath : undefined
+      const returnBundled = params.returnBundled === true
       if (!jit) loaded.add(ext)
+      let builtScript: string | undefined
+      const resolveScript = async (): Promise<string> => {
+        if (bundledPath) {
+          try {
+            const cached = await Bun.file(bundledPath).text()
+            if (cached) return cached
+          } catch { /* cache miss; fall through to bundling */ }
+        }
+        const script = await bundleExtension(field(params, "entry"))
+        if (returnBundled) builtScript = script
+        return script
+      }
       // Calls that arrive while the entry is bundled wait for it (the worker sees the load first).
-      const load = bundleExtension(field(params, "entry")).then(async (script) => {
+      const load = resolveScript().then(async (script) => {
         if (!jit) {
           await ask((seq) => ({ type: "load", seq, ext, script, ...(deadlineMs !== undefined ? { deadlineMs } : {}) }))
           return
@@ -123,7 +145,7 @@ async function serve(method: string, params: Params): Promise<JsonValue> {
       } finally {
         if (loading.get(ext) === load) loading.delete(ext)
       }
-      return null
+      return builtScript !== undefined ? { bundled: builtScript } : null
     }
     case "host/unload": {
       const ext = field(params, "ext")
@@ -166,7 +188,7 @@ function receive(frame: RpcEnvelope): void {
     if (!target) return
     const result = "error" in frame ? { error: frame.error.message } : { value: frame.result }
     if (target.jit) target.jit.hostResult(target.call, result)
-    else worker.postMessage({ type: "hostResult", call: target.call, ...result } satisfies ToWorker)
+    else worker?.postMessage({ type: "hostResult", call: target.call, ...result } satisfies ToWorker)
     return
   }
   // Every host method takes named parameters.

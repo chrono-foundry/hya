@@ -82,6 +82,10 @@ export interface AppState {
   readonly ready: boolean
   readonly sessions: SessionInfo[]
   readonly messages: MessageInfo[]
+  /** True when the open session was loaded with a tail slice and older messages remain on the server. */
+  readonly hasOlderMessages: boolean
+  /** Server pagination cursor for fetching the next older slice (`GET /v2/sessions/:id/messages?before=`). */
+  readonly olderMessagesCursor: string | undefined
   readonly interactions: Interaction[]
   /** Child/descendant session IDs observed on the open session's stream before `listSessions()` refreshes. */
   readonly descendantIds: readonly string[]
@@ -330,6 +334,8 @@ function initialState(): StateFields {
     ready: false,
     sessions: [],
     messages: [],
+    hasOlderMessages: false,
+    olderMessagesCursor: undefined,
     interactions: [],
     descendantIds: [],
     agents: [],
@@ -623,6 +629,8 @@ export function createAppStore() {
         set("view", "chat")
         set("cursor", fold.lastSeq)
         set("messages", [])
+        set("hasOlderMessages", false)
+        set("olderMessagesCursor", undefined)
         set("descendantIds", [])
         publishOverlay()
         set("queued", [])
@@ -665,6 +673,8 @@ export function createAppStore() {
         set("view", "chat")
         set("cursor", fold.lastSeq)
         set("messages", [])
+        set("hasOlderMessages", false)
+        set("olderMessagesCursor", undefined)
         set("descendantIds", [])
         publishOverlay()
         set("queued", [])
@@ -736,12 +746,33 @@ export function createAppStore() {
      * selected. Overlay messages the projection shows finished are dropped in
      * the same batch, so the handover never shows a message twice.
      */
-    setMessages(sessionId: string, rows: MessageInfo[]): boolean {
+    setMessages(sessionId: string, rows: MessageInfo[], pagination?: { readonly hasOlder?: boolean; readonly olderCursor?: string }): boolean {
       if (state.selected?.id !== sessionId) return false
       fold.prune(rows)
       batch(() => {
         set("messages", rows)
+        if (pagination !== undefined) {
+          set("hasOlderMessages", pagination.hasOlder === true)
+          set("olderMessagesCursor", pagination.olderCursor || undefined)
+        }
         publishOverlay()
+      })
+      return true
+    },
+
+    /** Prepend an older slice of server-projected messages (loaded on scroll-up); deduplicates by id. */
+    prependMessages(sessionId: string, olderRows: MessageInfo[], pagination: { readonly hasOlder: boolean; readonly olderCursor?: string }): boolean {
+      if (state.selected?.id !== sessionId) return false
+      const existing = state.messages
+      const seen = new Set(existing.map((row) => row.id))
+      const fresh = olderRows.filter((row) => !seen.has(row.id))
+      const merged = fresh.length ? [...fresh, ...existing] : existing
+      fold.prune(merged)
+      batch(() => {
+        if (fresh.length) set("messages", merged)
+        set("hasOlderMessages", pagination.hasOlder)
+        set("olderMessagesCursor", pagination.olderCursor || undefined)
+        if (fresh.length) publishOverlay()
       })
       return true
     },
