@@ -73,8 +73,7 @@ fn foundation_crates_have_no_feature_splits() {
 fn dev_profile_stays_slim() {
     let cargo = toml_file("Cargo.toml");
     let expect = [
-        ("profile.dev.debug", toml::Value::from("line-tables-only")),
-        ("profile.dev.split-debuginfo", toml::Value::from("unpacked")),
+        ("profile.dev.debug", toml::Value::from(0)),
         ("profile.dev.package.\"*\".debug", toml::Value::from(0)),
         ("profile.dev.build-override.debug", toml::Value::from(0)),
         ("profile.dev-full.debug", toml::Value::from(2)),
