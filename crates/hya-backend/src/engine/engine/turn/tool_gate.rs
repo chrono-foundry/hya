@@ -51,6 +51,15 @@ use tokio_util::task::TaskTracker;
 
 /// One round's tool calls.
 pub(super) struct TurnToolGate<'a> {
+    pub(super) ctx: GateCtx<'a>,
+    pub(super) state: &'a mut ToolState,
+    /// Engine handle for nested tool calls, cloned once per turn on first use.
+    pub(super) nested_engine: &'a mut Option<Arc<SessionEngine>>,
+}
+
+/// The turn-wide inputs every tool call of a round shares.
+#[derive(Clone, Copy)]
+pub(super) struct GateCtx<'a> {
     pub(super) engine: &'a SessionEngine,
     pub(super) session: SessionId,
     pub(super) message: MessageId,
@@ -62,10 +71,7 @@ pub(super) struct TurnToolGate<'a> {
     pub(super) workspace: &'a SessionWorkspace,
     pub(super) actor_claim: Option<&'a ActorClaim>,
     pub(super) guidance: &'a Option<Arc<str>>,
-    pub(super) cancel: &'a tokio_util::sync::CancellationToken,
-    pub(super) state: &'a mut ToolState,
-    /// Engine handle for nested tool calls, cloned once per turn on first use.
-    pub(super) nested_engine: &'a mut Option<Arc<SessionEngine>>,
+    pub(super) cancel: &'a CancellationToken,
     pub(super) parent_session: Option<SessionId>,
     /// Tool schemas the round's request offered.
     pub(super) offered: &'a [ToolSchema],
@@ -805,17 +811,19 @@ impl TurnToolGate<'_> {
         self.state.step_number = step;
         self.state.mixed_audit = mixed_order.map(BatchAudit::for_order);
         self.state.step_lifetime = Some(
-            self.engine
+            self.ctx
+                .engine
                 .session_permissions
                 .grants
-                .begin_step(self.session),
+                .begin_step(self.ctx.session),
         );
     }
 
     pub(super) async fn end_step(&mut self) -> Result<(), CoreError> {
         let checkpoint = self
+            .ctx
             .engine
-            .flush_permission_budget(self.session, self.actor_claim)
+            .flush_permission_budget(self.ctx.session, self.ctx.actor_claim)
             .await;
         self.state.step_lifetime = None;
         checkpoint
@@ -825,8 +833,9 @@ impl TurnToolGate<'_> {
         let mut events = Vec::new();
         self.prepare(calls, &mut events).await?;
         if !events.is_empty() {
-            self.engine
-                .emit_batch_for_actor(self.actor_claim, self.session, events)
+            self.ctx
+                .engine
+                .emit_batch_for_actor(self.ctx.actor_claim, self.ctx.session, events)
                 .await?;
         }
         Ok(())
@@ -839,9 +848,12 @@ impl TurnToolGate<'_> {
     ) -> Result<(), CoreError> {
         self.state.step = PreparedStep::default();
         let mut step = PreparedStep::default();
-        self.engine.validate_actor_claim(self.actor_claim).await?;
-        let activation_hooks = activation_hook_for(self.session);
-        let tool_hooks = self.engine.active_hook_dispatcher(self.session);
+        self.ctx
+            .engine
+            .validate_actor_claim(self.ctx.actor_claim)
+            .await?;
+        let activation_hooks = activation_hook_for(self.ctx.session);
+        let tool_hooks = self.ctx.engine.active_hook_dispatcher(self.ctx.session);
         let before = tool_hooks
             .as_ref()
             .filter(|hooks| hooks.handles(HookPoint::ToolExecuteBefore));
@@ -849,14 +861,16 @@ impl TurnToolGate<'_> {
             let mut inputs = Vec::with_capacity(calls.len());
             let mut wave: Vec<(&ToolCall, Option<ToolCallEffects>)> = Vec::new();
             let capacity = self
+                .ctx
                 .engine
                 .stream_governor
-                .step_tool_capacity(self.depth, false);
+                .step_tool_capacity(self.ctx.depth, false);
             for &call in calls {
                 let effects = if hooks.needs_before_effects(&call.name, calls.len() > 1) {
-                    self.resources
+                    self.ctx
+                        .resources
                         .resolve_tool(&call.name)
-                        .map(|tool| call_effects(self.binding, &tool, &call.input, None))
+                        .map(|tool| call_effects(self.ctx.binding, &tool, &call.input, None))
                 } else {
                     None
                 };
@@ -873,7 +887,7 @@ impl TurnToolGate<'_> {
             inputs.extend(self.intercept_wave(hooks, &activation_hooks, &wave).await?);
             inputs
         } else {
-            if self.cancel.is_cancelled() {
+            if self.ctx.cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
             calls
@@ -885,9 +899,9 @@ impl TurnToolGate<'_> {
             .iter()
             .filter_map(|(call, input)| {
                 let input = input.as_ref().ok()?;
-                (!self.own_call && *input != call.input).then(|| Event::ToolPartUpdated {
-                    session: self.session,
-                    message: self.message,
+                (!self.ctx.own_call && *input != call.input).then(|| Event::ToolPartUpdated {
+                    session: self.ctx.session,
+                    message: self.ctx.message,
                     part: call.part,
                     state: hya_native_v3_wire::domain::ToolPartState::Running {
                         input: input.clone(),
@@ -902,7 +916,7 @@ impl TurnToolGate<'_> {
                 let effects = tool
                     .as_ref()
                     .ok()
-                    .map(|(resolved, _)| call_effects(self.binding, resolved, &input, None));
+                    .map(|(resolved, _)| call_effects(self.ctx.binding, resolved, &input, None));
                 PreparedCall {
                     effects,
                     input,
@@ -940,7 +954,7 @@ impl TurnToolGate<'_> {
                     },
                 ));
         }
-        let workdir = self.binding.workdir();
+        let workdir = self.ctx.binding.workdir();
         let reported =
             futures::future::join_all(queries.into_values().map(|(query, group)| async move {
                 let (ids, candidates): (Vec<_>, Vec<_>) = group.into_iter().unzip();
@@ -949,7 +963,7 @@ impl TurnToolGate<'_> {
             }));
         let reported = tokio::select! {
             biased;
-            () = self.cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = self.ctx.cancel.cancelled() => return Err(CoreError::Cancelled),
             effects = reported => effects,
         };
         for (ids, result) in reported {
@@ -963,7 +977,7 @@ impl TurnToolGate<'_> {
                             unreachable!("prepared calls queried for effects have a resolved tool");
                         };
                         prepared.effects = Some(call_effects(
-                            self.binding,
+                            self.ctx.binding,
                             resolved,
                             &prepared.input,
                             Some(&effect),
@@ -991,7 +1005,7 @@ impl TurnToolGate<'_> {
                     call.call,
                     resolved,
                     invocation,
-                    self.own_call,
+                    self.ctx.own_call,
                     &prepared.input,
                 ))
             })
@@ -999,13 +1013,14 @@ impl TurnToolGate<'_> {
         if !batch.is_empty() {
             let perm_t = hya_native_v3_wire::domain::bench::phase::start();
             let permission = self
+                .ctx
                 .engine
                 .tool_call_permission(
-                    self.binding,
-                    self.session,
-                    &self.agent.name,
-                    self.external_dirs,
-                    self.workspace,
+                    self.ctx.binding,
+                    self.ctx.session,
+                    &self.ctx.agent.name,
+                    self.ctx.external_dirs,
+                    self.ctx.workspace,
                     activation_hooks.as_ref(),
                 )
                 .await?;
@@ -1014,10 +1029,10 @@ impl TurnToolGate<'_> {
                 authorizations(decide_batch(
                     snapshot.as_ref(),
                     &batch,
-                    self.binding.workdir(),
+                    self.ctx.binding.workdir(),
                 ))
                 .collect()
-            } else if !self.own_call {
+            } else if !self.ctx.own_call {
                 let mut decisions = Vec::with_capacity(batch.len());
                 for call in &batch {
                     decisions.push((call.call, plane.legacy_call_approval(call).await));
@@ -1032,8 +1047,8 @@ impl TurnToolGate<'_> {
                 };
                 let paths = PathFence::new(
                     &approval,
-                    self.binding.workdir(),
-                    &self.engine.workspace_watches,
+                    self.ctx.binding.workdir(),
+                    &self.ctx.engine.workspace_watches,
                     0,
                 );
                 prepared.approval = Some(PreparedApproval {
@@ -1063,8 +1078,8 @@ impl TurnToolGate<'_> {
     ) -> Result<Vec<(&'a ToolCall, Result<serde_json::Value, String>)>, CoreError> {
         let calls = futures::future::join_all(wave.iter().map(|(call, effects)| async move {
             let context = ToolHookContext {
-                session: self.session,
-                message: self.message,
+                session: self.ctx.session,
+                message: self.ctx.message,
                 call: call.call,
                 tool: &call.name,
                 effect: effects.as_ref().map(|effects| effects.effect_class),
@@ -1074,14 +1089,14 @@ impl TurnToolGate<'_> {
                     hooks,
                     call.input.clone(),
                     &self.state.hook_grants,
-                    self.binding.workdir(),
+                    self.ctx.binding.workdir(),
                 )
                 .await;
             (*call, input)
         }));
         let inputs = tokio::select! {
             biased;
-            () = self.cancel.cancelled() => return Err(CoreError::Cancelled),
+            () = self.ctx.cancel.cancelled() => return Err(CoreError::Cancelled),
             inputs = calls => inputs,
         };
         if activation_hooks
@@ -1127,8 +1142,9 @@ impl TurnToolGate<'_> {
             .await;
         if let Err(error) = prepared {
             if !before.is_empty() {
-                self.engine
-                    .emit_batch_for_actor(self.actor_claim, self.session, before)
+                self.ctx
+                    .engine
+                    .emit_batch_for_actor(self.ctx.actor_claim, self.ctx.session, before)
                     .await?;
             }
             return Err(error);
@@ -1157,7 +1173,7 @@ impl TurnToolGate<'_> {
             })
             .collect();
         let step = prepared;
-        let finished = self.cancel.child_token();
+        let finished = self.ctx.cancel.child_token();
         let _finish = finished.clone().drop_guard();
         let mut parked = FuturesUnordered::new();
         let mut asks = Vec::new();
@@ -1179,10 +1195,10 @@ impl TurnToolGate<'_> {
                 };
                 let mut decision = approval.decision.clone();
                 permission.apply_grants(slot.call.call, &mut decision, parent_roots.as_ref());
-                let call_plane = plane.for_tool_call(self.message, slot.call.call);
+                let call_plane = plane.for_tool_call(self.ctx.message, slot.call.call);
                 let result = tokio::select! {
                     biased;
-                    () = self.cancel.cancelled() => break,
+                    () = self.ctx.cancel.cancelled() => break,
                     result = decision.park(&call_plane) => result,
                 };
                 let mut evidence_groups = match &result {
@@ -1220,8 +1236,8 @@ impl TurnToolGate<'_> {
         let generation = step.generation;
         if (!mixed && !audit.initial.is_empty()) || !groups.is_empty() {
             before.push(audit.event(
-                self.session,
-                self.message,
+                self.ctx.session,
+                self.ctx.message,
                 self.state.step_number,
                 generation,
                 groups,
@@ -1231,15 +1247,17 @@ impl TurnToolGate<'_> {
         }
         if !before.is_empty() {
             let committed = self
+                .ctx
                 .engine
                 .store
-                .commit_durable(self.actor_claim, self.session, before)
+                .commit_durable(self.ctx.actor_claim, self.ctx.session, before)
                 .await?;
-            self.engine.emit_committed(committed).await;
+            self.ctx.engine.emit_committed(committed).await;
         }
         if !asks.is_empty() {
             let permission = step.permission();
-            self.engine
+            self.ctx
+                .engine
                 .publish_step_approvals(
                     permission,
                     &permission.plane(),
@@ -1257,16 +1275,17 @@ impl TurnToolGate<'_> {
                 .is_some_and(|(tool, _)| tool.is_hashline_reader())
         });
         let capacity = self
+            .ctx
             .engine
             .stream_governor
-            .step_tool_capacity(self.depth, hashline);
+            .step_tool_capacity(self.ctx.depth, hashline);
         let nested_engine = Arc::clone(
             self.nested_engine
-                .get_or_insert_with(|| Arc::new(self.engine.clone())),
+                .get_or_insert_with(|| Arc::new(self.ctx.engine.clone())),
         );
         let shell_jobs = self.state.shell_jobs.clone();
         let mut pending: BTreeSet<_> = (0..slots.len()).collect();
-        let cancel = self.cancel.clone();
+        let cancel = self.ctx.cancel.clone();
         let mut running = FuturesUnordered::new();
         let submissions = Arc::new(hya_tool::tool_host::Batch::default());
         let mut running_effects = BTreeMap::<usize, RunningFootprint>::new();
@@ -1282,7 +1301,7 @@ impl TurnToolGate<'_> {
                         && let Ok((resolved, _)) = &prepared.tool
                     {
                         let effects = call_effects(
-                            self.binding,
+                            self.ctx.binding,
                             resolved,
                             &prepared.input,
                             prepared.reported.as_deref(),
@@ -1297,7 +1316,7 @@ impl TurnToolGate<'_> {
                 for footprint in running_effects.values_mut() {
                     if let Some((resolved, input, reported)) = &footprint.input {
                         let current =
-                            call_effects(self.binding, resolved, input, reported.as_deref());
+                            call_effects(self.ctx.binding, resolved, input, reported.as_deref());
                         footprint.current =
                             (footprint.original.as_ref() != Some(&current)).then_some(current);
                     }
@@ -1310,7 +1329,7 @@ impl TurnToolGate<'_> {
                     && (failure.is_some()
                         || cancel.is_cancelled()
                         || self.state.done
-                        || !span.accepts(slots[span.next].as_ref(), self.binding.workdir()))
+                        || !span.accepts(slots[span.next].as_ref(), self.ctx.binding.workdir()))
             });
             if failure.is_none() && !cancel.is_cancelled() && !self.state.done {
                 let mut earlier = Vec::new();
@@ -1380,7 +1399,7 @@ impl TurnToolGate<'_> {
                         slot.consent = Some(consent);
                         continue;
                     }
-                    () = self.cancel.cancelled(), if running.is_empty() => break,
+                    () = self.ctx.cancel.cancelled(), if running.is_empty() => break,
                     else => break,
                 }
             }
@@ -1426,10 +1445,10 @@ impl TurnToolGate<'_> {
                                     next,
                                     reservation: reservation.clone(),
                                 };
-                                if span.accepts(slots[next].as_ref(), self.binding.workdir())
+                                if span.accepts(slots[next].as_ref(), self.ctx.binding.workdir())
                                     && span
                                         .capture
-                                        .shell_unchanged(&self.engine.workspace_watches)
+                                        .shell_unchanged(&self.ctx.engine.workspace_watches)
                                         .await
                                 {
                                     // Only a clean pre-image may outlive this tool result.
@@ -1473,14 +1492,7 @@ impl TurnToolGate<'_> {
             // phase the sole mutable view of turn notices and terminal flags.
             if !completed.is_empty() {
                 let commit = Self::commit_calls(
-                    self.engine,
-                    self.actor_claim,
-                    self.session,
-                    self.message,
-                    self.binding,
-                    self.resources,
-                    self.offered,
-                    self.own_call,
+                    self.ctx,
                     self.state,
                     completed,
                     Some(&mut audit),
@@ -1498,8 +1510,8 @@ impl TurnToolGate<'_> {
                 let groups = audit.new_groups(&asks);
                 if !groups.is_empty() {
                     let notice = Event::PermissionBatchDecided {
-                        session: self.session,
-                        message: self.message,
+                        session: self.ctx.session,
+                        message: self.ctx.message,
                         batch: Box::new(PermissionBatch {
                             snapshot_generation: generation,
                             step: self.state.step_number,
@@ -1515,9 +1527,9 @@ impl TurnToolGate<'_> {
                             closed_groups: Vec::new(),
                         }),
                     };
-                    let persist = self.engine.store.commit_durable(
-                        self.actor_claim,
-                        self.session,
+                    let persist = self.ctx.engine.store.commit_durable(
+                        self.ctx.actor_claim,
+                        self.ctx.session,
                         vec![notice],
                     );
                     match drive_while(&submissions, persist, &mut running, &mut ready_completions)
@@ -1526,7 +1538,7 @@ impl TurnToolGate<'_> {
                         Ok(envelopes) => {
                             drive_while(
                                 &submissions,
-                                self.engine.emit_committed(envelopes),
+                                self.ctx.engine.emit_committed(envelopes),
                                 &mut running,
                                 &mut ready_completions,
                             )
@@ -1541,7 +1553,7 @@ impl TurnToolGate<'_> {
                 }
                 let permission = step.permission();
                 let plane = permission.plane();
-                let publish = self.engine.publish_step_approvals(
+                let publish = self.ctx.engine.publish_step_approvals(
                     permission,
                     &plane,
                     generation,
@@ -1551,7 +1563,7 @@ impl TurnToolGate<'_> {
                 drive_while(&submissions, publish, &mut running, &mut ready_completions).await;
             }
         }
-        let last_batch = last_batch || self.state.done || self.cancel.is_cancelled();
+        let last_batch = last_batch || self.state.done || self.ctx.cancel.is_cancelled();
         if let Some(mixed) = &mut self.state.mixed_audit {
             mixed.actual.extend(audit.initial);
             mixed.actual.extend(audit.actual);
@@ -1566,23 +1578,24 @@ impl TurnToolGate<'_> {
                 .unwrap_or_else(|| unreachable!("mixed step"));
         }
         // A cancelled or vetoed last call can skip its completion transaction.
-        self.engine
-            .flush_permission_budget(self.session, self.actor_claim)
+        self.ctx
+            .engine
+            .flush_permission_budget(self.ctx.session, self.ctx.actor_claim)
             .await?;
-        let ledger = &self.engine.session_permissions.grants;
+        let ledger = &self.ctx.engine.session_permissions.grants;
         let step_end = if last_batch {
             Some(ledger.mutation.lock().await)
         } else {
             None
         };
-        let closes_step = last_batch && ledger.has_step_grant(self.session);
+        let closes_step = last_batch && ledger.has_step_grant(self.ctx.session);
         if last_batch {
             self.state.step_lifetime = None;
         }
         if closes_step || audit.changed() {
             let event = audit.event(
-                self.session,
-                self.message,
+                self.ctx.session,
+                self.ctx.message,
                 self.state.step_number,
                 generation,
                 Vec::new(),
@@ -1590,12 +1603,13 @@ impl TurnToolGate<'_> {
                 closes_step,
             );
             let envelopes = self
+                .ctx
                 .engine
                 .store
-                .commit_durable(self.actor_claim, self.session, vec![event])
+                .commit_durable(self.ctx.actor_claim, self.ctx.session, vec![event])
                 .await?;
             drop(step_end);
-            self.engine.emit_committed(envelopes).await;
+            self.ctx.engine.emit_committed(envelopes).await;
         }
         failure.map_or(Ok(()), Err)
     }
@@ -1606,14 +1620,15 @@ impl TurnToolGate<'_> {
         input: &serde_json::Value,
     ) -> Result<(ResolvedTool, Invocation), ToolError> {
         let resolved = self
+            .ctx
             .resources
             .resolve_tool(&call.name)
             .ok_or_else(|| ToolError::Other(format!("unknown tool: {}", call.name)))?;
         // The model's offer does not bind the user's own call.
-        if !self.own_call
+        if !self.ctx.own_call
             && let Some(code) = hidden_behind(
-                self.offered,
-                self.engine.code_tool.as_ref(),
+                self.ctx.offered,
+                self.ctx.engine.code_tool.as_ref(),
                 &call.name,
                 resolved.is_code_only(),
             )
@@ -1654,7 +1669,7 @@ impl TurnToolGate<'_> {
         };
         let nested_engine = Arc::clone(
             self.nested_engine
-                .get_or_insert_with(|| Arc::new(self.engine.clone())),
+                .get_or_insert_with(|| Arc::new(self.ctx.engine.clone())),
         );
         let shell_jobs = self.state.shell_jobs.clone();
         let completed = match self
@@ -1665,7 +1680,7 @@ impl TurnToolGate<'_> {
                 &nested_engine,
                 &shell_jobs,
                 None,
-                self.cancel,
+                self.ctx.cancel,
             )
             .await
             .1?
@@ -1675,19 +1690,12 @@ impl TurnToolGate<'_> {
             CallProgress::Parked(..) => unreachable!("a direct call handles its own approvals"),
         };
         Self::commit_calls(
-            self.engine,
-            self.actor_claim,
-            self.session,
-            self.message,
-            self.binding,
-            self.resources,
-            self.offered,
-            self.own_call,
+            self.ctx,
             self.state,
             vec![completed],
             None,
             true,
-            self.cancel,
+            self.ctx.cancel,
         )
         .await
     }
@@ -1706,73 +1714,28 @@ impl TurnToolGate<'_> {
     where
         Self: 'b,
     {
-        let Self {
-            engine,
-            session,
-            message,
-            binding,
-            resources,
-            agents,
-            agent,
-            external_dirs,
-            workspace,
-            actor_claim,
-            guidance,
-            parent_session,
-            depth,
-            own_call,
-            ..
-        } = *self;
+        let ctx = self.ctx;
         let defer_notices = self.state.defer_notices || self.state.done;
         let hook_grants = self.state.hook_grants.clone();
         Box::pin(async move {
-            (
-                index,
-                Self::call_body(
-                    engine,
-                    session,
-                    message,
-                    binding,
-                    resources,
-                    agents,
-                    agent,
-                    external_dirs,
-                    workspace,
-                    actor_claim,
-                    guidance,
-                    parent_session,
-                    depth,
-                    own_call,
-                    defer_notices,
-                    hook_grants,
-                    slot,
-                    step,
-                    nested_engine,
-                    shell_jobs,
-                    span,
-                    cancel,
-                )
-                .await,
-            )
+            let body = Self::call_body(
+                ctx,
+                defer_notices,
+                hook_grants,
+                slot,
+                step,
+                nested_engine,
+                shell_jobs,
+                span,
+                cancel,
+            );
+            (index, body.await)
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn call_body<'a>(
-        engine: &'a SessionEngine,
-        session: SessionId,
-        message: MessageId,
-        binding: &TurnBinding,
-        resources: &Arc<CompiledResourceView>,
-        agents: &Arc<[AgentDef]>,
-        live_agent: &AgentSpec,
-        external_dirs: &[PathBuf],
-        workspace: &SessionWorkspace,
-        actor_claim: Option<&ActorClaim>,
-        guidance: &Option<Arc<str>>,
-        parent_session: Option<SessionId>,
-        depth: u32,
-        own_call: bool,
+        ctx: GateCtx<'a>,
         defer_notices: bool,
         hook_grants: TurnHookGrants,
         ScheduledCall {
@@ -1787,6 +1750,23 @@ impl TurnToolGate<'_> {
         span: Option<(Arc<ToolReservation>, FileCapture)>,
         cancel: &CancellationToken,
     ) -> Result<CallProgress<'a>, CoreError> {
+        let GateCtx {
+            engine,
+            session,
+            message,
+            binding,
+            resources,
+            agents,
+            agent: live_agent,
+            external_dirs,
+            workspace,
+            actor_claim,
+            guidance,
+            parent_session,
+            depth,
+            own_call,
+            ..
+        } = ctx;
         let tc = &mut call;
         let consent = consent.unwrap_or_else(|| unreachable!("ready call has consent"));
         engine.validate_actor_claim(actor_claim).await?;
@@ -2312,20 +2292,20 @@ impl TurnToolGate<'_> {
 
     #[allow(clippy::too_many_arguments)]
     async fn commit_calls(
-        engine: &SessionEngine,
-        actor_claim: Option<&ActorClaim>,
-        session: SessionId,
-        message: MessageId,
-        binding: &TurnBinding,
-        resources: &CompiledResourceView,
-        offered: &[ToolSchema],
-        own_call: bool,
+        ctx: GateCtx<'_>,
         state: &mut ToolState,
         calls: Vec<CompletedCall<'_>>,
         mut audit: Option<&mut BatchAudit>,
         checkpoint: bool,
         cancel: &CancellationToken,
     ) -> Result<(bool, Option<String>), CoreError> {
+        let GateCtx {
+            engine,
+            actor_claim,
+            session,
+            message,
+            ..
+        } = ctx;
         engine.validate_actor_claim(actor_claim).await?;
         let mut completion = engine.lock_tool_completion(session, cancel).await?;
         let mut batch = CompletionBatch {
@@ -2372,13 +2352,7 @@ impl TurnToolGate<'_> {
                 }
                 CompletedCall::Ran(call) => {
                     Self::finish_call(
-                        engine,
-                        session,
-                        message,
-                        binding,
-                        resources,
-                        offered,
-                        own_call,
+                        ctx,
                         state,
                         *call,
                         audit.as_deref_mut(),
@@ -2424,13 +2398,7 @@ impl TurnToolGate<'_> {
 
     #[allow(clippy::too_many_arguments)]
     async fn finish_call(
-        engine: &SessionEngine,
-        session: SessionId,
-        message: MessageId,
-        binding: &TurnBinding,
-        resources: &CompiledResourceView,
-        offered: &[ToolSchema],
-        own_call: bool,
+        ctx: GateCtx<'_>,
         state: &mut ToolState,
         RanCall {
             call: tc,
@@ -2458,6 +2426,16 @@ impl TurnToolGate<'_> {
         cancel: &CancellationToken,
         capture_wave: &mut CaptureWave,
     ) -> Result<CallReceipt, CoreError> {
+        let GateCtx {
+            engine,
+            session,
+            message,
+            binding,
+            resources,
+            offered,
+            own_call,
+            ..
+        } = ctx;
         let mut own_audit = None;
         let mut final_authorization = None;
         if let Some(audit) = audit {

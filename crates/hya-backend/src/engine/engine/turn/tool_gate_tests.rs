@@ -2185,7 +2185,7 @@ async fn parallel_step_cancellation_reaps_bash_and_terminalizes_all_requested_ca
 #[ignore = "file-backed timing probe; run separately in release mode"]
 async fn parallel_step_2560_noop_latency_and_commits() {
     use super::super::super::roots::SessionWorkspace;
-    use super::{ToolState, TurnToolGate};
+    use super::{GateCtx, ToolState, TurnToolGate};
     use crate::core::kernel::ToolCall;
     use hya_native_v3_wire::domain::{MessageId, PartId, ToolCallId};
 
@@ -2250,27 +2250,29 @@ async fn parallel_step_2560_noop_latency_and_commits() {
             let emits_before = emit_count();
             let started = std::time::Instant::now();
             TurnToolGate {
-                engine: &engine,
-                session,
-                message,
-                binding: &binding,
-                resources: &resources,
-                agents: &Arc::from([]),
-                agent: &agent,
-                external_dirs: &[],
-                workspace: &SessionWorkspace {
-                    roots: vec![agent.workdir.clone()],
-                    grant_scope: hya_tool::GrantScope::Session(session),
+                ctx: GateCtx {
+                    engine: &engine,
+                    session,
+                    message,
+                    binding: &binding,
+                    resources: &resources,
+                    agents: &Arc::from([]),
+                    agent: &agent,
+                    external_dirs: &[],
+                    workspace: &SessionWorkspace {
+                        roots: vec![agent.workdir.clone()],
+                        grant_scope: hya_tool::GrantScope::Session(session),
+                    },
+                    actor_claim: None,
+                    guidance: &None,
+                    cancel: &CancellationToken::new(),
+                    parent_session: None,
+                    offered: &resources.tool_schemas(),
+                    depth: 0,
+                    own_call: false,
                 },
-                actor_claim: None,
-                guidance: &None,
-                cancel: &CancellationToken::new(),
                 state: &mut ToolState::default(),
                 nested_engine: &mut None,
-                parent_session: None,
-                offered: &resources.tool_schemas(),
-                depth: 0,
-                own_call: false,
             }
             .execute_step(calls, Vec::new(), true)
             .await

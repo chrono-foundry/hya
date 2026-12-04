@@ -25,7 +25,7 @@ use super::super::{
 use super::hooks::{self as turn_hooks, OpenRequest, TurnHook};
 use super::messages::{AttachmentData, prompt_digests, system_prompt};
 use super::rewrite_host::{HostErrors, TurnLog, TurnModels, TurnTranscript, resolved_window};
-use super::tool_gate::{ToolState, TurnToolGate};
+use super::tool_gate::{GateCtx, ToolState, TurnToolGate};
 use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
 use crate::core::error::CoreError;
 use crate::core::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
@@ -158,24 +158,26 @@ impl SessionEngine {
             let mut tool_state = ToolState::default();
             let mut nested_engine = None;
             let mut gate = TurnToolGate {
-                engine: self,
-                session,
-                message,
-                binding: &binding,
-                resources: &resources,
-                agents: &agents,
-                agent,
-                external_dirs,
-                workspace: &workspace,
-                actor_claim,
-                guidance: &guidance,
-                cancel,
+                ctx: GateCtx {
+                    engine: self,
+                    session,
+                    message,
+                    binding: &binding,
+                    resources: &resources,
+                    agents: &agents,
+                    agent,
+                    external_dirs,
+                    workspace: &workspace,
+                    actor_claim,
+                    guidance: &guidance,
+                    cancel,
+                    parent_session,
+                    offered: &[],
+                    depth,
+                    own_call: true,
+                },
                 state: &mut tool_state,
                 nested_engine: &mut nested_engine,
-                parent_session,
-                offered: &[],
-                depth,
-                own_call: true,
             };
             let result = gate
                 .call(ToolCall {
@@ -712,24 +714,26 @@ impl ToolGate for EngineHarness<'_> {
 impl EngineHarness<'_> {
     fn tool_gate(&mut self) -> TurnToolGate<'_> {
         TurnToolGate {
-            engine: self.engine,
-            session: self.session,
-            message: self.message,
-            binding: &self.binding,
-            resources: &self.resources,
-            agents: &self.agents,
-            agent: &self.live_agent,
-            external_dirs: self.external_dirs,
-            workspace: &self.workspace,
-            actor_claim: self.actor_claim,
-            guidance: &self.guidance,
-            cancel: self.cancel,
+            ctx: GateCtx {
+                engine: self.engine,
+                session: self.session,
+                message: self.message,
+                binding: &self.binding,
+                resources: &self.resources,
+                agents: &self.agents,
+                agent: &self.live_agent,
+                external_dirs: self.external_dirs,
+                workspace: &self.workspace,
+                actor_claim: self.actor_claim,
+                guidance: &self.guidance,
+                cancel: self.cancel,
+                parent_session: self.parent_session,
+                offered: &self.offered,
+                depth: self.depth,
+                own_call: false,
+            },
             state: &mut self.tool_state,
             nested_engine: &mut self.nested_engine,
-            parent_session: self.parent_session,
-            offered: &self.offered,
-            depth: self.depth,
-            own_call: false,
         }
     }
 }
