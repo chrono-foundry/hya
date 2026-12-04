@@ -482,7 +482,9 @@ async fn relay_tunnel_serves_rest_sse_and_pty_websocket() {
     assert_eq!(resp.status(), 101);
     socket
         .send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({"input": b64_encode(b"echo relay-pty-ok\n")}).to_string(),
+            json!({"input": b64_encode(b"echo relay-pty-ok\n")})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();

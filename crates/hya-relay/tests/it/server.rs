@@ -353,12 +353,11 @@ where
     Rx: prost::Message + Default + Send + 'static,
 {
     let (write, read) = socket.split();
-    let sink =
-        write
-            .sink_map_err(|e| e.to_string())
-            .with(|message: Tx| async move {
-                Ok::<_, String>(WsMessage::Binary(message.encode_to_vec()))
-            });
+    let sink = write
+        .sink_map_err(|e| e.to_string())
+        .with(|message: Tx| async move {
+            Ok::<_, String>(WsMessage::Binary(message.encode_to_vec().into()))
+        });
     let stream = read
         .filter_map(|item| async move {
             match item {

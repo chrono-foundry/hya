@@ -569,7 +569,7 @@ async fn pty_echo(bridge: &str, cwd: &Path) {
     let input =
         base64::engine::general_purpose::STANDARD.encode(b"printf '%s-%s\\n' RELAYPTY 51f7ac\n");
     socket
-        .send(Message::Text(json!({"input": input}).to_string()))
+        .send(Message::Text(json!({"input": input}).to_string().into()))
         .await
         .expect("send PTY input");
     let seen = tokio::time::timeout(WAIT, async {

@@ -36,11 +36,9 @@ pub(crate) async fn connect_route(
             kind: ProbeFailureKind::Connect,
             detail: format!("invalid WebSocket URL {url}: {error}"),
         })?;
-    let limits = WebSocketConfig {
-        max_message_size: Some(super::MAX_CLIENT_MESSAGE_SIZE),
-        max_frame_size: Some(super::MAX_CLIENT_MESSAGE_SIZE),
-        ..WebSocketConfig::default()
-    };
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(super::MAX_CLIENT_MESSAGE_SIZE))
+        .max_frame_size(Some(super::MAX_CLIENT_MESSAGE_SIZE));
     let handshake = tokio_tungstenite::client_async_with_config(request, io, Some(limits));
     match tokio::time::timeout(config.connect_timeout, handshake).await {
         Err(_) => Err(ProbeFailure {
@@ -124,7 +122,7 @@ impl<Tx: prost::Message, Rx> Sink<Tx> for WsTransport<Tx, Rx> {
 
     fn start_send(mut self: Pin<&mut Self>, item: Tx) -> Result<(), Self::Error> {
         Pin::new(&mut self.socket)
-            .start_send(Message::Binary(item.encode_to_vec()))
+            .start_send(Message::Binary(item.encode_to_vec().into()))
             .map_err(|e| ws_error(&e))
     }
 
@@ -162,7 +160,7 @@ where
                 Poll::Ready(message) => message,
             };
             let item = match message {
-                Some(Ok(Message::Binary(bytes))) => match Rx::decode(bytes.as_slice()) {
+                Some(Ok(Message::Binary(bytes))) => match Rx::decode(bytes) {
                     Ok(frame) => match frame.into_result() {
                         Ok(frame) => Ok(frame),
                         Err(relay_error) => {
@@ -213,7 +211,7 @@ where
 }
 
 /// The error a close frame reports, or `None` for a normal close.
-fn close_error(frame: Option<&CloseFrame<'_>>) -> Option<TransportError> {
+fn close_error(frame: Option<&CloseFrame>) -> Option<TransportError> {
     let frame = frame?;
     let code = u16::from(frame.code);
     if matches!(frame.code, CloseCode::Normal | CloseCode::Away) {

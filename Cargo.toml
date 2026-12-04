@@ -64,7 +64,7 @@ tokio = { version = "1", features = [
 ] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-tungstenite = "0.24"
+tokio-tungstenite = "0.29"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "http1", "http2", "tokio"] }
 # TLS for the relay proxy (`hya proxy --tls-cert/--tls-key`): ring provider only, no aws-lc.
