@@ -1075,8 +1075,26 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
         PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]),
     )
     .await
-    .with_rewriters(vec![Arc::new(CountingRewriter(Arc::clone(&calls)))])
     .with_hooks(hook);
+    engine
+        .runtime_registry()
+        .refresh(|candidate| {
+            candidate.upsert_sources(vec![
+                hya_backend::engine::RuntimeSource::new(
+                    hya_backend::engine::RuntimeSourceId::bundle("test/rewriter"),
+                    [0; 32],
+                    Arc::new(()),
+                    Vec::new(),
+                )
+                .with_native_integrations(
+                    Vec::new(),
+                    vec![Arc::new(CountingRewriter(Arc::clone(&calls)))],
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ])
+        })
+        .unwrap();
     let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
     let agent = support::agent_spec("hya-main", "fake", dir.path());
 

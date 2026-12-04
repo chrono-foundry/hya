@@ -1267,6 +1267,7 @@ Provider detail with its model rows.
 | Field | Type | Description |
 |---|---|---|
 | `directory` (1) | `string` | Directory scope: its Project's bundles are refreshed too; empty: global. |
+| `session` (2) | `optional string` | Session whose root tree should activate the refreshed stateless bundles. When set, the session determines the scope and directory. |
 
 ### `RefreshBundlesResponse`
 
@@ -1277,6 +1278,7 @@ Provider detail with its model rows.
 | `bundles` (2) | `repeated RefreshedBundle` | Every bundle published for the scope after the refresh. |
 | `errors` (3) | `repeated BundleRefreshError` | Refresh failures; each kept the previous generation published. |
 | `scope` (4) | `string` | `global`, `directory` (not inside a registered Project: no project bundles load), or `project`. |
+| `session_idle_secs` (5) | `optional uint64` | The backend's idle interval for stateless bundle activation. |
 
 ### `RefreshedBundle`
 
@@ -1762,7 +1764,7 @@ Why the server is going away.
 
 | Field | Type | Description |
 |---|---|---|
-| `reason` (1) | `string` | `stop`: stopped on purpose (`hya serve stop`); do not start another. `restart`: `hya serve restart`; a new server of the same database follows, attach to it. `signal`: SIGTERM/SIGINT/SIGHUP from anything else (a foreground `hya serve` interrupted, a supervisor); treat like `stop`. A stream that ends without this frame lost its server unexpectedly (crash, kill, network). |
+| `reason` (1) | `string` | `stop`: stopped on purpose (`hya server stop`); do not start another. `restart`: `hya server restart`; a new server of the same database follows, attach to it. `signal`: SIGTERM/SIGINT/SIGHUP from anything else (a foreground `hya server` interrupted, a supervisor); treat like `stop`. A stream that ends without this frame lost its server unexpectedly (crash, kill, network). |
 
 ### `PartsAdded`
 
@@ -2590,7 +2592,7 @@ One-round-trip startup snapshot for frontends.
 | `interactions` (9) | `repeated Interaction` | Pending permission/question requests across sessions. |
 | `saved_rules` (10) | `repeated SavedRule` | Saved permission rules. |
 | `sessions_cursor` (12) | `string` | Cursor for the session list; fetch sessions with `Session.List`. |
-| `context_files` (13) | `repeated ContextFile` | `AGENTS.md` files a full-mode session in this directory reads into its initial context, parent first (from the directory up to `$HOME`). Empty without a directory scope and with `hya serve --pure`. |
+| `context_files` (13) | `repeated ContextFile` | `AGENTS.md` files a full-mode session in this directory reads into its initial context, parent first (from the directory up to `$HOME`). Empty without a directory scope and with `hya server run --pure`. |
 
 ### `ContextFile`
 
@@ -2898,7 +2900,7 @@ Client-to-server terminal frame.
 | `input` (1) | `oneof `frame`: bytes` | Terminal input bytes (keystrokes, paste). |
 | `resize` (2) | `oneof `frame`: PtyResize` | Terminal resize. |
 | `ping` (3) | `oneof `frame`: bool` | Liveness ping. |
-| `upload` (5) | `oneof `frame`: PtyUpload` | A file pasted or dropped into a WebUI tab (ADR-0037). The WebUI host stores it and answers `uploaded` with its path or `upload_failed`; `hya serve` PTY sessions always answer `upload_failed`. |
+| `upload` (5) | `oneof `frame`: PtyUpload` | A file pasted or dropped into a WebUI tab (ADR-0037). The WebUI host stores it and answers `uploaded` with its path or `upload_failed`; `hya server` PTY sessions always answer `upload_failed`. |
 
 ### `PtyUpload`
 
@@ -3041,6 +3043,7 @@ Projection summary of one session.
 | `effective_effort` (22) | `string` | Effective reasoning effort selected for the current model. Empty means no effort. |
 | `effort_source` (23) | `EffortSource` | Precedence layer that selected effective_effort. |
 | `temp_chat` (24) | `bool` | Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`): the server deletes it, used or not, once no client watches it. |
+| `bundles_outdated` (25) | `bool` | The session tree is still using an older selection of stateless bundles. |
 
 ### `ForkSource`
 

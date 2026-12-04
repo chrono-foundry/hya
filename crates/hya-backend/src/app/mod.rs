@@ -54,7 +54,7 @@ mod runtime_extensions_refresh;
 mod runtime_mcp_control;
 mod runtime_mcp_source;
 mod runtime_reconcile;
-/// Opt-in `HYA_STARTUP_TRACE` phase marks for `hya serve` startup.
+/// Opt-in `HYA_STARTUP_TRACE` phase marks for `hya server` startup.
 pub(crate) mod startup_trace;
 #[cfg(test)]
 mod test_env;

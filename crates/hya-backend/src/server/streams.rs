@@ -3,7 +3,7 @@
 //! `StreamSessionEvents` / `StreamGlobalEvents` streams (HTTP SSE and gRPC)
 //! never finish on their own, so a graceful shutdown would wait for every
 //! connected client to hang up. The backend is a daemon that outlives its
-//! clients (`hya serve stop` must work while TUIs are attached), so
+//! clients (`hya server stop` must work while TUIs are attached), so
 //! [`StreamShutdown::close`] ends every open stream, and every stream opened
 //! later, and makes `GET /v2/health` answer `unavailable`. The last frame of
 //! each stream is a live `serverStopping {reason}`: after `stop` (or a plain
@@ -20,11 +20,11 @@ use tokio::sync::watch;
 /// server themselves (docs/protocol/README.md "Server shutdown").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownReason {
-    /// Stopped on purpose (`hya serve stop`): clients must not start another.
+    /// Stopped on purpose (`hya server stop`): clients must not start another.
     Stop,
-    /// `hya serve restart`: a new server of the same database follows.
+    /// `hya server restart`: a new server of the same database follows.
     Restart,
-    /// A termination signal from anything else (a foreground `hya serve`
+    /// A termination signal from anything else (a foreground `hya server`
     /// interrupted, a supervisor). Clients treat it like [`Self::Stop`].
     Signal,
 }

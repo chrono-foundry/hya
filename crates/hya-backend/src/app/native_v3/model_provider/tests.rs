@@ -32,53 +32,349 @@ use hya_tool::{
 use serde_json::{Value, json};
 
 use super::*;
+use crate::app::provider_kinds::ProviderKinds;
 
-fn bundle() -> &'static Bundle {
-    static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
-    &CATALOG
-        .get_or_init(|| {
-            let path = std::env::current_exe()
-                .unwrap()
-                .ancestors()
-                .map(|path| {
-                    path.join(format!(
-                        "examples/{}test_v3_provider_peer{}",
-                        std::env::consts::DLL_PREFIX,
-                        std::env::consts::DLL_SUFFIX
-                    ))
-                })
-                .find(|path| path.is_file())
-                .expect("Cargo must build the test peer example");
-            hya_bundle::prepare::prepare_package(BundleSource::new(
-                "test-provider-peer",
-                vec![
-                    SourceFile::new(
-                        "bundle.yaml",
-                        r#"kind: Bundle
+fn peer_library() -> Vec<u8> {
+    let path = std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .map(|path| {
+            path.join(format!(
+                "examples/{}test_v3_provider_peer{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ))
+        })
+        .find(|path| path.is_file())
+        .expect("Cargo must build the test peer example");
+    std::fs::read(path).unwrap()
+}
+
+fn prepare_peer(publisher: &str, version: &str) -> PreparedCatalog {
+    let manifest = format!(
+        r#"kind: Bundle
 schema_version: 2
-identity: { id: test/provider-peer, version: 1.0.0, publisher: test }
+identity: {{ id: test/provider-peer, version: {version}, publisher: {publisher} }}
 runtime:
   kind: native
   abi_version: 3
+  required_interfaces:
+    - {{ interface_id: 2, min_revision: 1 }}
+    - {{ interface_id: 203, min_revision: 2 }}
   optional_interfaces:
-    - { interface_id: 12, min_revision: 2 }
-    - { interface_id: 203, min_revision: 2 }
+    - {{ interface_id: 12, min_revision: 2 }}
   library: native/libprovider-peer.so
-  capabilities: [providers, rewriters, tools]
-"#,
-                    ),
-                    SourceFile::new("native/libprovider-peer.so", std::fs::read(path).unwrap()),
-                ],
-            ))
-            .unwrap()
-        })
-        .bundles()[0]
+  capabilities: [providers, rewriters, tools, services]
+"#
+    );
+    hya_bundle::prepare::prepare_package(BundleSource::new(
+        "test-provider-peer",
+        vec![
+            SourceFile::new("bundle.yaml", manifest.into_bytes()),
+            SourceFile::new("native/libprovider-peer.so", peer_library()),
+        ],
+    ))
+    .unwrap()
+}
+
+fn catalog() -> &'static PreparedCatalog {
+    static CATALOG: OnceLock<PreparedCatalog> = OnceLock::new();
+    CATALOG.get_or_init(|| prepare_peer("test", "1.0.0"))
+}
+
+fn bundle() -> &'static Bundle {
+    &catalog().bundles()[0]
 }
 
 fn kinds() -> ProviderKinds {
-    let mut kinds = ProviderKinds::core();
-    register(&mut kinds, bundle()).unwrap();
-    kinds
+    ProviderKinds::from_bundles(BTreeMap::from([(
+        bundle().identity().id.clone(),
+        Arc::new(crate::app::provider_kinds::BundleKinds::load(bundle(), false).unwrap()),
+    )]))
+    .unwrap()
+}
+
+/// An installed-bundle refresh wired to provider kinds, over a temporary registry.
+struct ProviderReload {
+    dir: tempfile::TempDir,
+    _env: crate::app::test_env::EnvGuard,
+    registry: crate::app::bundle_registry::BundleRegistry,
+    runtime: Arc<crate::engine::RuntimeRegistry>,
+    refresh: Arc<crate::app::runtime_extensions_refresh::RuntimeExtensionsRefresh>,
+    engine: Arc<crate::engine::SessionEngine>,
+    providers: Arc<crate::app::ProviderManager>,
+}
+
+impl ProviderReload {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = crate::app::test_env::EnvGuard::with_home(dir.path(), dir.path());
+        env.set("XDG_CACHE_HOME", dir.path());
+        env.set("HYA_DISABLE_MODELS_FETCH", "1");
+        let config = dir.path().join("config.toml");
+        let models = dir.path().join("models.toml");
+        env.set("HYA_CONFIG", &config);
+        env.set("HYA_MODELS_CONFIG", &models);
+        std::fs::write(&config, "schema_version = 3\n").unwrap();
+        std::fs::write(
+            models,
+            r#"schema_version = 1
+[providers.demo]
+kind = "fixture-alias"
+base_url = "https://example.invalid/v1"
+api_key = "test-token"
+models = ["fixture"]
+"#,
+        )
+        .unwrap();
+
+        let path = dir.path().join("registry.sqlite3");
+        let registry = crate::app::bundle_registry::BundleRegistry::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let runtime = Arc::new(crate::engine::RuntimeRegistry::new(
+            hya_tool::ToolRegistry::default(),
+            crate::app::runtime::builtin_agent_catalog().unwrap(),
+        ));
+        let store = hya_store::SessionStore::connect_memory().await.unwrap();
+        let host = Arc::new(crate::app::host_runtime::AppHostRuntime::new(
+            store.clone(),
+            hya_native_v3_wire::domain::OwnerRunId::new(),
+            config.clone(),
+            Arc::new(hya_provider::ProviderRouter::new()),
+            crate::engine::AgentSpec {
+                name: "build".into(),
+                model: ModelRef::new("demo/fixture"),
+                workdir: dir.path().into(),
+                system_prompt: String::new(),
+                reasoning: None,
+            },
+            Arc::new(crate::engine::CategoryRegistry::default()),
+        ));
+        let refresh = Arc::new(
+            crate::app::runtime_extensions_refresh::RuntimeExtensionsRefresh::new(
+                crate::app::ProjectScopeRefresh::new(Arc::new(
+                    crate::app::InstalledBundleRefresh::new(path)
+                        .with_config_file(config)
+                        .with_host_runtime(host.clone()),
+                )),
+                Arc::new(crate::app::runtime_reconcile::RuntimeReconciler::new(
+                    runtime.clone(),
+                )),
+                false,
+            )
+            .unwrap(),
+        );
+        let engine = Arc::new(
+            crate::engine::SessionEngine::new(
+                store,
+                Arc::new(hya_provider::ProviderRouter::new()),
+                runtime.clone(),
+                PermissionPlane::new(PermissionRules::default()).0,
+                crate::engine::EventBus::default(),
+            )
+            .with_catalog_refresh(refresh.clone()),
+        );
+        host.attach_engine(&engine);
+        let providers = Arc::new(crate::app::ProviderManager::new(
+            engine.clone(),
+            Arc::new(ProviderKinds::core()),
+        ));
+        refresh.catalogs.installed().attach_providers(&providers);
+        let harness = Self {
+            dir,
+            _env: env,
+            registry,
+            runtime,
+            refresh,
+            engine,
+            providers,
+        };
+        harness.bind().await;
+        assert!(!harness.oauth_available());
+        assert!(!harness.resolves());
+        harness
+    }
+
+    async fn install(&self, prepared: &PreparedCatalog, revision: u8) {
+        use crate::app::bundle_registry::{BundleInstallCandidate, NamespaceInstallPolicy};
+        self.registry
+            .install(
+                &[],
+                NamespaceInstallPolicy::DenyConflicts,
+                BundleInstallCandidate {
+                    source_digest: [revision; 32],
+                    prepared_digest: prepared.digest().to_owned(),
+                    prepared_bytes: prepared.bytes().to_vec(),
+                    installed_at: i64::from(revision),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn bind(&self) {
+        self.engine
+            .bind_scope_runtime(&crate::engine::CatalogScope::Global, self.dir.path())
+            .await
+            .unwrap();
+    }
+
+    async fn refresh_now(&self) -> crate::engine::BundleRefresh {
+        self.engine
+            .refresh_bundles(&crate::engine::CatalogScope::Global, self.dir.path())
+            .await
+            .unwrap()
+    }
+
+    fn router(&self) -> Arc<hya_provider::ProviderRouter> {
+        self.engine.provider_router()
+    }
+
+    fn resolves(&self) -> bool {
+        self.router()
+            .resolve(&ModelRef::new("demo/fixture"))
+            .is_some()
+    }
+
+    fn oauth_available(&self) -> bool {
+        use crate::server::ProviderControl as _;
+        self.providers
+            .list_protocols()
+            .iter()
+            .any(|protocol| protocol.kind == "fixture" && protocol.supports_oauth)
+    }
+
+    fn published(&self) -> Option<String> {
+        self.runtime
+            .base_catalog()
+            .bundles()
+            .bundles()
+            .iter()
+            .find(|entry| entry.identity().id == bundle().identity().id)
+            .map(|entry| entry.digest().to_owned())
+    }
+}
+
+/// This peer describes itself as 1.0.0, so Describe fails identity validation.
+fn mismatched_peer() -> PreparedCatalog {
+    prepare_peer("test", "2.0.0")
+}
+
+fn assert_handshake_failure(result: &crate::engine::BundleRefresh) {
+    assert!(
+        result.errors.iter().any(|error| matches!(
+            error,
+            crate::core::CoreError::BundleRefresh(errors) if errors.iter().any(|(id, error)| {
+                id == &bundle().identity().id && error.contains("1.0.0") && error.contains("2.0.0")
+            })
+        )),
+        "{:?}",
+        result.errors
+    );
+}
+
+#[tokio::test]
+async fn provider_bundle_refresh_rebuilds_routes_with_unchanged_models_file() {
+    use crate::server::ProviderControl as _;
+
+    let harness = ProviderReload::new().await;
+    harness.install(catalog(), 1).await;
+    harness.bind().await;
+    let first = harness.router();
+    assert!(harness.oauth_available());
+    assert_eq!(
+        first.reasoning_replay_policy(&ModelRef::new("demo/fixture")),
+        ReasoningReplayPolicy::SignedCurrentTurn
+    );
+    assert!(!harness.providers.reload_catalog().await.unwrap());
+
+    let native = harness
+        .refresh
+        .catalogs
+        .installed()
+        .native_generation(&bundle().identity().id)
+        .unwrap();
+    let generation = &native.providers.as_ref().unwrap().generation;
+    assert!(Arc::ptr_eq(&native.loaded, &generation.loaded));
+    assert!(
+        native
+            .loaded
+            .granted(hya_native_v3_wire::dispatch::host::bundle_storage::ID)
+    );
+    assert_eq!(native.services.len(), 1);
+
+    let replacement = prepare_peer("test-alternate", "1.0.0");
+    harness
+        .registry
+        .uninstall("test/provider-peer")
+        .await
+        .unwrap();
+    harness.install(&replacement, 2).await;
+    assert!(harness.refresh_now().await.errors.is_empty());
+    assert_eq!(
+        harness.published().as_deref(),
+        Some(replacement.bundles()[0].digest())
+    );
+    assert!(!Arc::ptr_eq(&first, &harness.router()));
+    assert!(harness.resolves());
+    assert!(first.resolve(&ModelRef::new("demo/fixture")).is_some());
+
+    harness
+        .registry
+        .set_bundle_enabled("test/provider-peer", false)
+        .await
+        .unwrap();
+    harness.refresh_now().await;
+    assert!(!harness.oauth_available());
+    assert!(!harness.resolves());
+    assert!(first.resolve(&ModelRef::new("demo/fixture")).is_some());
+
+    harness
+        .registry
+        .set_bundle_enabled("test/provider-peer", true)
+        .await
+        .unwrap();
+    harness.refresh_now().await;
+    assert!(harness.oauth_available());
+    assert!(harness.resolves());
+
+    harness
+        .registry
+        .uninstall("test/provider-peer")
+        .await
+        .unwrap();
+    harness.bind().await;
+    assert!(!harness.oauth_available());
+    assert!(!harness.resolves());
+}
+
+#[tokio::test]
+async fn provider_bundle_failed_handshake_keeps_the_previous_publication() {
+    let harness = ProviderReload::new().await;
+    let broken = mismatched_peer();
+    harness.install(&broken, 1).await;
+    assert_handshake_failure(&harness.refresh_now().await);
+    assert_eq!(harness.published(), None);
+    assert!(!harness.oauth_available());
+    assert!(!harness.resolves());
+
+    harness
+        .registry
+        .uninstall("test/provider-peer")
+        .await
+        .unwrap();
+    harness.install(catalog(), 2).await;
+    harness.bind().await;
+    let latest = harness.router();
+    assert!(harness.resolves());
+
+    harness.install(&broken, 3).await;
+    assert_handshake_failure(&harness.refresh_now().await);
+    assert_eq!(harness.published().as_deref(), Some(bundle().digest()));
+    assert!(Arc::ptr_eq(&latest, &harness.router()));
+    assert!(harness.resolves());
+    assert!(harness.oauth_available());
 }
 
 fn user(text: &str) -> Message {
@@ -900,11 +1196,15 @@ async fn rewrite_through_peer(tools: usize) {
 #[tokio::test]
 async fn post_write_keeps_reservation_until_peer_acknowledges_cancellation() {
     let scopes = Arc::new(super::super::rewrite::Scopes::default());
-    let loaded =
-        crate::tool_loader::load_bundle_v3_with_host(bundle(), scopes.offer(Default::default()))
-            .unwrap();
+    let generation = super::super::Negotiated::load(bundle(), false).unwrap();
+    assert!(
+        generation
+            .runtime
+            .set(scopes.offer(Default::default()))
+            .is_ok()
+    );
     let normalizer = Arc::new(super::super::rewrite::Normalizer {
-        peer: Peer::new(&loaded),
+        peer: Peer::new(&generation.loaded),
         handle: 4,
     });
     let dir = tempfile::tempdir().unwrap();

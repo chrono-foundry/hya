@@ -214,7 +214,7 @@ export interface AppState {
   readonly vcs: VcsStatus | undefined
   /** The session event stream is connected (status bar "connection state"). */
   readonly connected: boolean
-  /** The backend was stopped on purpose (`hya serve stop`, app/reconnect.ts): no server is started until `/reconnect`, and prompts are refused. */
+  /** The backend was stopped on purpose (`hya server stop`, app/reconnect.ts): no server is started until `/reconnect`, and prompts are refused. */
   readonly backendStopped: boolean
   /** Live `CompactionApplied` events and permission mode switches rendered as transcript notices, oldest first (compactions from before the session was opened are derived from their summary messages at render: state/messages.ts `withDividers`). */
   readonly dividers: readonly Divider[]

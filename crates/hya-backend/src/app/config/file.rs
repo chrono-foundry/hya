@@ -17,14 +17,26 @@ use super::provider::ProviderRetryFile;
 pub(crate) const CONFIG_SCHEMA_VERSION: u32 = 3;
 
 /// Bundle loading configuration (`bundles:` block in `config.toml` v3).
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct BundlesConfig {
     /// Installed bundle profile and selective enable/disable lists.
     pub builtin: BuiltinBundleSelection,
+    /// Continuous quiescence before a root turn activates newly published bundles.
+    pub session_idle_secs: u64,
     /// Inline config tables, keyed by canonical bundle identity.
     #[serde(flatten)]
     pub inline: BTreeMap<String, toml::Table>,
+}
+
+impl Default for BundlesConfig {
+    fn default() -> Self {
+        Self {
+            builtin: BuiltinBundleSelection::default(),
+            session_idle_secs: 3600,
+            inline: BTreeMap::new(),
+        }
+    }
 }
 
 /// Top-level shape of `~/.config/hya/config.toml` (v3).
@@ -150,6 +162,8 @@ impl AdmissionFile {
 /// Immutable on-disk startup settings shared with the engine builder.
 #[derive(Debug, Default)]
 pub struct EngineSettings {
+    pub(crate) startup_provider_kinds:
+        Option<std::sync::Arc<crate::app::provider_kinds::ProviderKinds>>,
     pub(crate) file: FileConfig,
     pub(super) config_file: Option<PathBuf>,
     pub(crate) permissions_store: Option<std::sync::Arc<super::PermissionsStore>>,
@@ -216,6 +230,11 @@ impl EngineSettings {
     #[must_use]
     pub(crate) fn builtin_bundles(&self) -> &BuiltinBundleSelection {
         &self.file.bundles.builtin
+    }
+
+    /// Idle interval for session bundle activation.
+    pub fn bundle_session_idle(&self) -> Duration {
+        Duration::from_secs(self.file.bundles.session_idle_secs)
     }
 
     /// Override the active built-in bundle selection (for example `--bare`).

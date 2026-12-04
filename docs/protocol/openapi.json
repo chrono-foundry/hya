@@ -1863,6 +1863,9 @@
         "properties": {
           "directory": {
             "type": "string"
+          },
+          "session": {
+            "type": "string"
           }
         }
       },
@@ -1888,6 +1891,10 @@
           },
           "scope": {
             "type": "string"
+          },
+          "session_idle_secs": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -4982,6 +4989,9 @@
             "$ref": "#/components/schemas/EffortSource"
           },
           "temp_chat": {
+            "type": "boolean"
+          },
+          "bundles_outdated": {
             "type": "boolean"
           }
         }

@@ -201,7 +201,7 @@ pub(crate) struct BundleManager {
 
 impl BundleManager {
     /// Construct a manager pinned to an explicit built-in bundle selection
-    /// (such as `--bare` on `hya serve --bare`).
+    /// (such as `--bare` on `hya server run --bare`).
     #[must_use]
     pub(crate) fn with_selection(selection: hya_bundle::BuiltinBundleSelection) -> Self {
         Self {

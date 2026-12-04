@@ -134,7 +134,7 @@ message PtyClientFrame {
     bool ping = 3;
     // A file pasted or dropped into a WebUI tab (ADR-0037). The WebUI host
     // stores it and answers `uploaded` with its path or `upload_failed`;
-    // `hya serve` PTY sessions always answer `upload_failed`.
+    // `hya server` PTY sessions always answer `upload_failed`.
     PtyUpload upload = 5;
   }
 }

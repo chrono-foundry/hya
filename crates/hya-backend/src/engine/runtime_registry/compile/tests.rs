@@ -961,14 +961,17 @@ fn dispatch_identity_and_base_semantic_fingerprint_invariants() {
             Arc::new(RuntimeSnapshot {
                 generation,
                 catalog: verified_catalog(&[&pkg]),
+                base_tools: tools.clone(),
                 basic_tools: tools.clone(),
+                configure_tools: None,
+                source_tools: tools.clone(),
                 tools,
                 skills: BTreeMap::new(),
                 sources: BTreeMap::new(),
                 global_plugin_hooks: None,
                 masks: Arc::new(BTreeMap::new()),
                 schemes: Arc::new(BTreeMap::new()),
-                native_bundle_apis: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+                native: Arc::default(),
             }),
             "/tmp/rf",
             &perm,
@@ -1058,14 +1061,17 @@ fn semantic_fingerprint_tracks_selected_workdir_skills() {
             Arc::new(RuntimeSnapshot {
                 generation: ConfigGeneration::INITIAL,
                 catalog: verified_catalog(&[&pkg]),
+                base_tools: tools.clone(),
                 basic_tools: tools.clone(),
+                configure_tools: None,
+                source_tools: tools.clone(),
                 tools,
                 skills,
                 sources: BTreeMap::new(),
                 global_plugin_hooks: None,
                 masks: Arc::new(BTreeMap::new()),
                 schemes: Arc::new(BTreeMap::new()),
-                native_bundle_apis: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+                native: Arc::default(),
             }),
             "/tmp/rf-sk",
             &perm,
@@ -2492,4 +2498,49 @@ impl crate::engine::NativeHook for PrivateProcessHook {
     fn hook_points(&self) -> &[crate::engine::HookPoint] {
         &[crate::engine::HookPoint::ChatParams]
     }
+}
+
+#[test]
+fn project_binding_inherits_stateful_source_without_retaining_it_in_the_overlay() {
+    let package = prepare_package(BundleSource::new(
+        "stateful-projection",
+        vec![SourceFile::new(
+            "bundle.yaml",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: test/stateful, version: 1.0.0, publisher: test }\n",
+        )],
+    ))
+    .unwrap();
+    let catalog = verified_catalog(&[&package]);
+    let registry = RuntimeRegistry::new(
+        crate::core::kernel::tools::standard_registry(),
+        catalog.clone(),
+    );
+    let owner = Arc::new(());
+    let retained = Arc::downgrade(&owner);
+    let id = RuntimeSourceId::bundle("test/stateful");
+    registry
+        .refresh(|candidate| {
+            candidate.upsert_sources(vec![
+                RuntimeSource::new(id.clone(), [0; 32], owner, Vec::new()).with_stateful(true),
+            ])
+        })
+        .unwrap();
+
+    let workdir = PathBuf::from("/tmp/hya-stateful-project");
+    let scope = CatalogScope::Project {
+        id: hya_native_v3_wire::domain::ProjectId::new(),
+        roots: vec![workdir.clone()],
+    };
+    registry
+        .publish_scope(scope.key(), ScopeOverlay::new(catalog))
+        .unwrap();
+    let binding = registry.bind_scoped(&scope, &workdir).unwrap();
+    assert!(binding.snapshot.sources.contains_key(&id));
+
+    registry
+        .refresh(|candidate| candidate.replace_sources_of_kind(RuntimeSourceKind::Bundle, vec![]))
+        .unwrap();
+    assert!(retained.upgrade().is_some());
+    drop(binding);
+    assert!(retained.upgrade().is_none());
 }

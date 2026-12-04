@@ -1904,8 +1904,8 @@ impl TurnToolGate<'_> {
                             if let Some(parent) = parent_session {
                                 extensions.insert(hya_tool::ParentSession(parent));
                             }
-                            if !engine.post_write.is_empty() {
-                                extensions.insert(engine.post_write.clone());
+                            if !binding.post_write().is_empty() {
+                                extensions.insert(binding.post_write().clone());
                             }
                             let mut ctx = ToolCtx {
                                 workdir: binding.workdir().to_path_buf(),
@@ -1918,7 +1918,7 @@ impl TurnToolGate<'_> {
                                 interaction: engine.interaction.for_session(session),
                                 skills: resources.skill_plane(),
                                 artifacts: engine.artifacts,
-                                schemas: engine.schemas.clone(),
+                                schemas: binding.uri_plane().clone(),
                                 nested: hya_tool::NestedToolPlane::disconnected(),
                                 extensions,
                                 guidance: guidance.clone(),

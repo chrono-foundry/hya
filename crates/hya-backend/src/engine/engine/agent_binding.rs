@@ -59,9 +59,13 @@ impl SessionEngine {
             .ok_or_else(|| CoreError::Invalid(format!("session has no workdir: {session}")))?;
         drop(projection);
         let router = self.provider_router();
-        let binding = self
-            .bind_session_runtime_with_router(session, &workdir, &router)
-            .await?;
+        let binding = match self.active_turn_binding(session) {
+            Some(binding) => binding,
+            None => {
+                self.bind_session_runtime_with_router(session, &workdir, &router)
+                    .await?
+            }
+        };
         Ok(binding.resolve_agent(agent).map(|definition| {
             side_call_options_from_definition(
                 &definition,

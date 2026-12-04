@@ -11,6 +11,7 @@ use super::fingerprint::runtime_source_dispatch_identity;
 pub struct RuntimeCandidate {
     pub(super) catalog: Arc<AgentCatalog>,
     pub(super) discover_skills: Option<SharedSkillDiscover>,
+    configure_tools: Option<ConfigureTools>,
     pub(super) tools: ToolRegistry,
     pub(super) skills: BTreeMap<PathBuf, Arc<Vec<SkillCatalogEntry>>>,
     pub(super) sources: BTreeMap<RuntimeSourceId, RuntimeSource>,
@@ -49,6 +50,26 @@ pub trait RuntimeSourceOwner: Send + Sync {
         None
     }
 
+    /// Apply this source's native Harness tool exports to a candidate registry.
+    fn register_native_tools(&self, _registry: &ToolRegistry) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Native tool exports with their bundle-local invocation metadata.
+    fn native_tools(&self) -> Option<&ToolRegistrySnapshot> {
+        None
+    }
+
+    /// Native background services this source exports in the base publication.
+    fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
+        Vec::new()
+    }
+
+    /// The drivers this source instance exports.
+    fn drivers(&self) -> &[Arc<dyn hya_tool::host_runtime::NativeDriver>] {
+        &[]
+    }
+
     /// Static sources have no connection work to stop.
     fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
@@ -70,6 +91,22 @@ pub struct RuntimeSourceExport {
     namespace: Option<Arc<hya_tool::ToolNamespace>>,
 }
 
+/// One prompt-template command discovered from an active bundle's `commands`
+/// asset (`commands.yaml` + referenced template files).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleCommandTemplate {
+    /// Slash command name (without leading `/`).
+    pub name: String,
+    /// Human-readable description shown in command listings.
+    pub description: String,
+    /// Prompt template body (`${path}`, `$1`, `$ARGUMENTS` placeholders).
+    pub template: String,
+    /// Argument placeholder hints.
+    pub hints: Vec<String>,
+    /// Whether this command prefers subtask execution.
+    pub subtask: Option<bool>,
+}
+
 /// Published bundle/MCP/plugin source with tools, Skills, and opaque resources.
 #[derive(Clone)]
 pub struct RuntimeSource {
@@ -82,6 +119,12 @@ pub struct RuntimeSource {
     pub(super) resources: Arc<BTreeMap<String, Value>>,
     pub(super) schemas: Vec<SourceSchema>,
     pub(super) hooks: Vec<crate::engine::hooks::HookEntry>,
+    pub(super) native_hooks: Vec<crate::engine::hooks::HookEntry>,
+    rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>,
+    normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
+    uri_handlers: Vec<(String, Arc<dyn hya_tool::handle::DynamicUriHandler>)>,
+    stateful: bool,
+    pub(super) commands: Vec<BundleCommandTemplate>,
     pub(super) apis: Option<crate::engine::bundle_apis::SourceApis>,
     pub(super) permission_modes: Vec<crate::engine::permission_mode::RuntimePermissionMode>,
 }
@@ -143,39 +186,92 @@ impl RuntimeCandidate {
     pub(super) fn into_snapshot(
         self,
         generation: ConfigGeneration,
-        basic_tools: ToolRegistrySnapshot,
-        native_bundle_apis: Arc<
-            std::sync::RwLock<BTreeMap<String, crate::engine::bundle_apis::SourceApis>>,
-        >,
-    ) -> RuntimeSnapshot {
+        base_tools: ToolRegistrySnapshot,
+    ) -> Result<RuntimeSnapshot, RuntimeRefreshError> {
         let Self {
             catalog,
             tools,
             skills,
             discover_skills: _,
+            configure_tools,
             sources,
             masks,
             schemes,
         } = self;
-        RuntimeSnapshot {
+        let source_tools = tools.snapshot();
+        let same_planes = tools.logically_matches(&base_tools);
+        let basic = ToolRegistry::from_snapshot(&base_tools);
+        let mut native = NativeTurn::default();
+        let mut normalizers = Vec::new();
+        let mut hooks = Vec::new();
+        let mut stateful_hooks = Vec::new();
+        let mut uri_schemes = BTreeMap::new();
+        let mut uri_plane = hya_tool::handle::UriSchemaPlane::default();
+        for source in sources.values() {
+            source
+                .owner
+                .register_native_tools(&tools)
+                .map_err(RuntimeRefreshError::InvalidCandidate)?;
+            if !same_planes {
+                source
+                    .owner
+                    .register_native_tools(&basic)
+                    .map_err(RuntimeRefreshError::InvalidCandidate)?;
+            }
+            hooks.extend(source.native_hooks.iter().cloned());
+            if source.is_stateful() {
+                stateful_hooks.extend(source.native_hooks.iter().cloned());
+            }
+            native.rewriters.extend(source.rewriters.iter().cloned());
+            normalizers.extend(source.normalizers.iter().cloned());
+            for (description, handler) in &source.uri_handlers {
+                uri_schemes.insert(handler.scheme().to_owned(), description.clone());
+                uri_plane = uri_plane
+                    .with_uri_handler(Arc::clone(handler))
+                    .map_err(|error| RuntimeRefreshError::InvalidCandidate(error.to_string()))?;
+            }
+        }
+        native.post_write = hya_tool::PostWritePlane::new(normalizers);
+        native.uri_plane = uri_plane;
+        native.uri_schemes = Arc::new(uri_schemes);
+        native.hooks = (!hooks.is_empty()).then(|| Arc::new(HookChain::new(hooks)));
+        native.stateful_hooks =
+            (!stateful_hooks.is_empty()).then(|| Arc::new(HookChain::new(stateful_hooks)));
+        if let Some(configure) = &configure_tools {
+            configure(&tools)?;
+            if !same_planes {
+                configure(&basic)?;
+            }
+        }
+        let tools = tools.snapshot();
+        let basic_tools = if same_planes {
+            tools.clone()
+        } else {
+            basic.snapshot()
+        };
+        Ok(RuntimeSnapshot {
             generation,
             catalog,
+            base_tools,
             basic_tools,
-            tools: tools.snapshot(),
+            configure_tools,
+            source_tools,
+            tools,
             skills,
             sources,
             global_plugin_hooks: None,
             masks: Arc::new(masks),
             schemes: Arc::new(schemes),
-            native_bundle_apis,
-        }
+            native: Arc::new(native),
+        })
     }
 
     pub(super) fn from_snapshot(snapshot: &RuntimeSnapshot) -> Self {
         Self {
             catalog: Arc::clone(&snapshot.catalog),
             discover_skills: None,
-            tools: ToolRegistry::from_snapshot(&snapshot.tools),
+            configure_tools: snapshot.configure_tools.clone(),
+            tools: ToolRegistry::from_snapshot(&snapshot.source_tools),
             skills: snapshot.skills.clone(),
             sources: snapshot.sources.clone(),
             masks: snapshot.masks.as_ref().clone(),
@@ -381,7 +477,7 @@ impl RuntimeCandidate {
 
     pub(super) fn logically_matches(&self, snapshot: &RuntimeSnapshot) -> bool {
         self.catalog.bundles().bundles() == snapshot.catalog.bundles().bundles()
-            && self.tools.logically_matches(&snapshot.tools)
+            && self.tools.logically_matches(&snapshot.source_tools)
             && self.skills == snapshot.skills
             && sources_match(&self.sources, &snapshot.sources)
     }
@@ -566,10 +662,55 @@ impl RuntimeSource {
             resources: Arc::new(BTreeMap::new()),
             schemas: Vec::new(),
             hooks: Vec::new(),
+            native_hooks: Vec::new(),
+            rewriters: Vec::new(),
+            normalizers: Vec::new(),
+            uri_handlers: Vec::new(),
+            stateful: false,
+            commands: Vec::new(),
             apis: None,
             permission_modes: Vec::new(),
             project_plugin: false,
         }
+    }
+
+    /// Attach the bundle's prepared prompt-template commands.
+    #[must_use]
+    pub fn with_commands(mut self, commands: Vec<BundleCommandTemplate>) -> Self {
+        self.commands = commands;
+        self
+    }
+
+    /// Mark a bundle source whose negotiated instance owns shared state.
+    #[must_use]
+    pub fn with_stateful(mut self, stateful: bool) -> Self {
+        self.stateful = stateful;
+        self
+    }
+
+    /// Whether this bundle source must follow the newest publication.
+    #[must_use]
+    pub fn is_stateful(&self) -> bool {
+        self.stateful
+    }
+
+    /// Retain the native extensions of this source in each composed binding.
+    #[must_use]
+    pub fn with_native_integrations(
+        mut self,
+        hooks: Vec<crate::engine::hooks::HookEntry>,
+        rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>,
+        normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
+        uri_handlers: Vec<(String, Arc<dyn hya_tool::handle::DynamicUriHandler>)>,
+    ) -> Self {
+        self.native_hooks = hooks
+            .into_iter()
+            .map(|entry| entry.retain_owner(Arc::clone(&self.owner)))
+            .collect();
+        self.rewriters = rewriters;
+        self.normalizers = normalizers;
+        self.uri_handlers = uri_handlers;
+        self
     }
 
     /// The API endpoints attached with [`Self::with_apis`], if any.
@@ -699,6 +840,8 @@ fn sources_match(
         && left.iter().all(|(id, left)| {
             right.get(id).is_some_and(|right| {
                 left.declaration_digest == right.declaration_digest
+                    && left.stateful == right.stateful
+                    && left.commands == right.commands
                     && Arc::ptr_eq(&left.owner, &right.owner)
                     && left.hooks.len() == right.hooks.len()
                     && left

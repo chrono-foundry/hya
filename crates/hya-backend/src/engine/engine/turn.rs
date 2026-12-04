@@ -821,7 +821,6 @@ impl SessionEngine {
         self.validate_actor_claim(actor_claim).await?;
         let router = self.provider_router();
         let mut projection = self.store.read_projection_core(session).await?;
-        let workdir = session_workdir(agent, &projection);
         // Uncomposed base spec, captured before the prepared agent shadows it
         // below; round-boundary rebinds re-materialize from this.
         let base_agent = agent;
@@ -836,7 +835,7 @@ impl SessionEngine {
                     let binding = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return Ok(FinishReason::Cancelled),
-                        binding = self.bind_session_runtime_with_router(session, &workdir, &router) => binding?,
+                        binding = self.prepare_turn_runtime(lease) => binding?,
                     };
                     if user_agent_override.is_none()
                         && self
@@ -1142,9 +1141,13 @@ impl SessionEngine {
     ) -> Result<ModelRef, CoreError> {
         let projection = self.store.read_projection_core(session).await?;
         let workdir = session_workdir(agent, &projection);
-        let binding = self
-            .bind_session_runtime_with_router(session, &workdir, router)
-            .await?;
+        let binding = match self.active_turn_binding(session) {
+            Some(binding) => binding,
+            None => {
+                self.bind_session_runtime_with_router(session, &workdir, router)
+                    .await?
+            }
+        };
         let stable_id = projection
             .session
             .agent

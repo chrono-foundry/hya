@@ -303,7 +303,7 @@ impl IntoResponse for V2Error {
 /// message field). Headers are never consulted — the removed
 /// `x-hya-directory` header is refused before any route runs.
 ///
-/// `hya serve` has no working directory of its own (ADR-0024), so there is
+/// `hya server` has no working directory of its own (ADR-0024), so there is
 /// no fallback: `Ok(None)` means the request named no scope. A relative
 /// scope would resolve against the server process's cwd, so it is
 /// `invalid_argument`.
@@ -366,7 +366,7 @@ pub(crate) fn scope_directory(requested: &str) -> Result<std::path::PathBuf, V2E
     request_scope(requested)?.ok_or_else(|| {
         V2Error::invalid_argument(
             "this rpc needs a directory scope: set the request's `directory` field \
-             (hya serve has no working directory)",
+             (hya server has no working directory)",
         )
     })
 }

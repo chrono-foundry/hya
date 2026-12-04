@@ -15,7 +15,7 @@ A **Skill** is a directory containing a single `SKILL.md` file:
     └── checklist.sql     # optional helper files the skill tells Hya to read
 ```
 
-Hya scans only **immediate subdirectories** of each skill root. At the start of a chat, Hya puts only each skill's `name` and `description` into the model's index—keeping your context window lean. The full Markdown body is loaded only when the model calls the `skill` tool or when you run `/skill:<name>`.
+Hya scans only **immediate subdirectories** (including symlinks to directories, bounded to the repository for project roots) of each skill root. At the start of a chat, Hya puts only each skill's `name` and `description` into the model's index—keeping your context window lean. The full Markdown body is loaded only when the model calls the `skill` tool or when you run `/skill:<name>`.
 
 ### `SKILL.md` format
 
@@ -43,11 +43,11 @@ disable-model-invocation: false
 | `description` | **Yes** | — | Up to 1,024 chars explaining *what* the skill covers and *when* the model should load it. |
 | `disable` | No | `false` | When `true`, Hya skips the skill completely. |
 | `disable-model-invocation` | No | `false` | When `true`, hides the skill from the model's auto-discovery list so it runs *only* when a user types `/skill:<name>` manually. |
-| `allowed-tools`, `model`, `license` | No | — | Accepted for compatibility with Claude/Agent Skills files; stored in catalog metadata (not enforced as runtime tool/model overrides). |
+| `allowed-tools`, `model`, `license` | No | — | Accepted for compatibility with Claude/Agent Skills files; `allowed-tools` accepts YAML lists as well as comma- or space-separated strings (stored in catalog metadata, not enforced as runtime tool/model overrides). Unknown frontmatter fields (such as `argument-hint` or `user-invocable`) are ignored even when their values use loose YAML syntax. |
 
 ### Discovery order (first name wins)
 
-When two directories define a skill with the same `name`, the **first** one found wins:
+When multiple search roots define a skill with the same `name`, the **first** root in precedence order wins and silently shadows lower-priority roots (no collision warning):
 
 1. `<workdir>/.hya/skills` (then each additional root in your Project, in root order)
 2. `~/.config/hya/skills`
@@ -74,7 +74,7 @@ add an index on users.email
 
 ### Checking for syntax errors
 
-If a `SKILL.md` is missing its `---` fence, missing `name`/`description`, or shadowed by an earlier folder, Hya never fails silently—it highlights the warning in the startup list and at the top of **`/skills`**. After editing a skill on disk, run **`/reload-skills`** to update your open session.
+If a `SKILL.md` is missing its `---` fence, missing `name`/`description`, or collides with another skill of the same name in the **same** folder, Hya never fails silently—it highlights the warning in the startup list and at the top of **`/skills`**. After editing a skill on disk, run **`/reload-skills`** to update your open session.
 
 ---
 

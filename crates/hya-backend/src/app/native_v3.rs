@@ -41,48 +41,84 @@ pub(crate) fn load_read_only(
     Ok(loaded)
 }
 
-pub(crate) fn load_scoped(
-    bundle: &Bundle,
-    host: Option<&Arc<AppHostRuntime>>,
-) -> Result<Arc<LoadedV3>, V3LoadError> {
-    let Some(host) = host else {
-        let loaded = crate::tool_loader::load_bundle_v3(bundle)?;
-        loaded.manage_services_externally();
-        return Ok(Arc::new(loaded));
-    };
-    // Scoped API publication must reach the same instance as Service.Start.
-    if let Some(generation) = host.native_generation(bundle) {
-        return Ok(generation);
-    }
-    let events = Arc::clone(host);
-    let loaded = crate::tool_loader::load_bundle_v3_with_host(
-        bundle,
-        crate::tool_loader::runtime_host_rpc_with_events(
-            &bundle.identity().id,
-            host.clone(),
-            Some(host.clone()),
-            Some(Arc::new(move |interest| {
-                events.subscribe_native_events(interest)
+pub(crate) struct Negotiated {
+    pub(crate) loaded: Arc<LoadedV3>,
+    pub(crate) kinds: Vec<crate::app::provider_kinds::NativeKind>,
+    runtime: Arc<std::sync::OnceLock<crate::tool_loader::HostRpc>>,
+}
+
+impl Negotiated {
+    pub(crate) fn load(bundle: &Bundle, official: bool) -> anyhow::Result<Self> {
+        use crate::tool_loader::{HostRpc, RUNTIME_HOST_INTERFACES, Reply};
+        use hya_native_v3_wire::dispatch::{host, provider::oauth_host};
+        let runtime = Arc::new(std::sync::OnceLock::<HostRpc>::new());
+        let dispatch_runtime = Arc::clone(&runtime);
+        let mut interfaces = RUNTIME_HOST_INTERFACES.to_vec();
+        interfaces.push((
+            "hya.native.v3.host.RewriteHost",
+            host::rewrite_host::ID,
+            host::rewrite_host::REVISION,
+        ));
+        if official {
+            interfaces.push((
+                "hya.native.v3.host.StreamGovernor",
+                host::stream_governor::ID,
+                host::stream_governor::REVISION,
+            ));
+        }
+        let oauth = Arc::new(model_provider::Flows::default());
+        let mut oauth_rpc = if declares_providers(bundle) {
+            oauth.offer()
+        } else {
+            HostRpc::default()
+        };
+        interfaces.append(&mut oauth_rpc.interfaces);
+        let rpc = HostRpc {
+            interfaces,
+            dispatch: Some(Arc::new(move |call, packet| {
+                let dispatch = if call.options.interface_id == oauth_host::ID {
+                    oauth_rpc.dispatch.clone()
+                } else {
+                    dispatch_runtime.get().and_then(|rpc| rpc.dispatch.clone())
+                };
+                match dispatch {
+                    Some(dispatch) => dispatch(call, packet),
+                    None => Box::pin(async {
+                        Reply::new(hya_native_v3_wire::ffi::STATUS_UNAVAILABLE, vec![])
+                    }),
+                }
             })),
-        ),
-    )?;
-    loaded.manage_services_externally();
-    Ok(Arc::new(loaded))
+        };
+        let loaded = Arc::new(crate::tool_loader::load_bundle_v3_with_host(bundle, rpc)?);
+        loaded.manage_services_externally();
+        let kinds = model_provider::registrations(bundle, &loaded, &oauth)?;
+        Ok(Self {
+            loaded,
+            kinds,
+            runtime,
+        })
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn load(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
-) -> anyhow::Result<(LoadedV3, Registrations, Vec<Arc<Service>>)> {
-    load_with_governor(bundle, host, None)
+) -> anyhow::Result<(Arc<LoadedV3>, Registrations, Vec<Arc<Service>>)> {
+    let (loaded, registrations, services) = load_generation(bundle, host, false, None)?;
+    Ok((Arc::clone(&loaded.loaded), registrations, services))
 }
 
-pub(crate) fn load_with_governor(
+pub(crate) fn load_generation(
     bundle: &Bundle,
     host: &Arc<AppHostRuntime>,
-    governor: Option<&Arc<governor::Control>>,
-) -> anyhow::Result<(LoadedV3, Registrations, Vec<Arc<Service>>)> {
+    official: bool,
+    preload: Option<Arc<Negotiated>>,
+) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
+    let generation = match preload {
+        Some(generation) => generation,
+        None => Arc::new(Negotiated::load(bundle, official)?),
+    };
     let leases = Arc::new(exports::Leases::default());
     let rewrites = Arc::new(rewrite::Scopes::default());
     let events = Arc::clone(host);
@@ -95,14 +131,47 @@ pub(crate) fn load_with_governor(
         })),
     );
     let rpc = rewrites.offer(leases.offer(rpc, host.clone()));
-    let rpc = match governor {
-        Some(governor) => governor.offer(&bundle.identity().id, rpc),
-        None => rpc,
+    let (rpc, governor) = if official {
+        let (rpc, instance) = host.governor().offer(&bundle.identity().id, rpc);
+        (rpc, Some(instance))
+    } else {
+        (rpc, None)
     };
-    let loaded = crate::tool_loader::load_bundle_v3_with_host(bundle, rpc)?;
-    loaded.manage_services_externally();
-    let (registrations, services) = exports::exports(bundle, &loaded, &leases, &rewrites)?;
-    Ok((loaded, registrations, services))
+    let (mut registrations, services) =
+        exports::exports(bundle, &generation.loaded, &leases, &rewrites)?;
+    generation
+        .runtime
+        .set(rpc)
+        .map_err(|_| anyhow::anyhow!("runtime already attached for {}", bundle.identity().id))?;
+    registrations.governor = governor;
+    Ok((generation, registrations, services))
+}
+
+/// Whether a negotiated native instance uses a process-wide capability.
+pub(crate) fn is_stateful(bundle: &Bundle, loaded: &LoadedV3) -> bool {
+    use hya_native_v3_wire::dispatch::{bundle, host};
+    declares_providers(bundle)
+        || loaded.registrations.iter().any(|&(id, _)| {
+            matches!(
+                id,
+                bundle::service::ID | bundle::reducer::ID | bundle::driver::ID
+            )
+        })
+        || [
+            host::stream_governor::ID,
+            host::bundle_storage::ID,
+            host::event_bus::ID,
+        ]
+        .into_iter()
+        .any(|id| loaded.granted(id))
+}
+
+pub(crate) fn declares_providers(bundle: &Bundle) -> bool {
+    bundle.runtime().is_some_and(|runtime| {
+        runtime
+            .capabilities
+            .contains(&hya_bundle::PreparedNativeCapability::Providers)
+    })
 }
 
 fn require(
@@ -481,6 +550,7 @@ pub(crate) mod conformance;
 
 #[derive(Default)]
 pub(crate) struct Registrations {
+    pub governor: Option<Arc<governor::Instance>>,
     pub rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>,
     pub post_write_normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
     pub uri_schema_handlers: Vec<Arc<dyn hya_tool::host_runtime::UriSchemaHandler>>,

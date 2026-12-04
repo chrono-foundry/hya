@@ -183,7 +183,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     // A fresh ask of the open session's own turn (not a descendant's, which never reaches applyEvent).
     const asked = event.permissionRequested?.interaction ?? event.questionRequested?.interaction
     if (asked) notifyAsk(asked.id, event.permissionRequested ? "permission" : "question", asked.title ?? "")
-    if (event.tokensRecorded && effect.durable) sessionDue = true
+    if (effect.durable && (event.tokensRecorded || (effect.finished && store.state.selected?.bundlesOutdated))) sessionDue = true
     // A revert or redo (maybe another client's): re-read the session row (`revert`) with the transcript.
     if (event.sessionReverted && effect.durable) {
       sessionDue = true

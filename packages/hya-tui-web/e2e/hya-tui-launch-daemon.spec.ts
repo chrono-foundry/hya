@@ -1,7 +1,7 @@
 // Consolidated real-process lifecycle seam suite for the persistent backend
 // daemon (ADR-0022, ADR-0023): auto-start, archive/resume/continue, empty
-// session reaping, background exit, `hya serve stop` + `/reconnect`,
-// `hya serve restart` hot-update preserving session & draft, multi-client live
+// session reaping, background exit, `hya server stop` + `/reconnect`,
+// `hya server restart` hot-update preserving session & draft, multi-client live
 // sync + SIGKILL crash recovery, launch errors, and cold startup tracing.
 
 import { execFileSync } from "node:child_process"
@@ -205,7 +205,7 @@ test.describe("background exit and SIGKILL orphan cleanup", () => {
 test.describe("daemon stop, restart hot-update, and multi-client crash recovery", () => {
   test.use({ model: { steps: [textStep("Before the stop."), textStep("After the new server."), textStep("Reply seen by both."), textStep("Spare.")] } })
 
-  test("`hya serve stop` keeps the TUI stopped until `/reconnect` starts a successor daemon", async ({ tui, workspace }) => {
+  test("`hya server stop` keeps the TUI stopped until `/reconnect` starts a successor daemon", async ({ tui, workspace }) => {
     await writeFile(join(workspace.env.XDG_CONFIG_HOME!, "hya", "tui.toml"),
       'version = 2\n[statusline]\nsegments = ["model", "connection"]\n')
     const term = await tui(...selfLaunch(workspace))
@@ -240,7 +240,7 @@ test.describe("daemon stop, restart hot-update, and multi-client crash recovery"
     await term.waitForText("After the new server.", 20_000)
   })
 
-  test("`hya serve restart` hot-updates the TUI supervisor preserving session and unsent draft", async ({ tui, workspace }) => {
+  test("`hya server restart` hot-updates the TUI supervisor preserving session and unsent draft", async ({ tui, workspace }) => {
     const trace = join(workspace.dir, "reload.jsonl")
     const term = await tui([hyaBin, "--web-port", "0"], {
       cwd: workspace.dir,

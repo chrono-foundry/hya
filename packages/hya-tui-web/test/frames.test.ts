@@ -27,7 +27,7 @@ describe("hya.v2 PTY frames", () => {
     expect(decodeClientFrame(JSON.stringify({ upload: { id: "u2", data: "" } }))).toEqual({ upload: { id: "u2", name: "", mime: "", data: new Uint8Array() } })
     expect(decodeServerFrame(encodeServerFrame({ uploaded: { id: "u1", path: "/tmp/x/shot 1.png" } }))).toEqual({ uploaded: { id: "u1", path: "/tmp/x/shot 1.png" } })
     expect(JSON.parse(encodeServerFrame({ uploadFailed: { id: "u1", reason: "too large" } }))).toEqual({ uploadFailed: { id: "u1", reason: "too large" } })
-    expect(decodeServerFrame(JSON.stringify({ uploadFailed: { id: "u1", reason: "uploads are not supported by hya serve PTY sessions" } }))).toEqual({ uploadFailed: { id: "u1", reason: "uploads are not supported by hya serve PTY sessions" } })
+    expect(decodeServerFrame(JSON.stringify({ uploadFailed: { id: "u1", reason: "uploads are not supported by hya server PTY sessions" } }))).toEqual({ uploadFailed: { id: "u1", reason: "uploads are not supported by hya server PTY sessions" } })
     expect(decodeClientFrame(JSON.stringify({ upload: { id: 3, data: "" } }))).toBeNull()
   })
 

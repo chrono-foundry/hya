@@ -23498,9 +23498,15 @@ impl serde::Serialize for RefreshBundlesRequest {
         if !self.directory.is_empty() {
             len += 1;
         }
+        if self.session.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.RefreshBundlesRequest", len)?;
         if !self.directory.is_empty() {
             struct_ser.serialize_field("directory", &self.directory)?;
+        }
+        if let Some(v) = self.session.as_ref() {
+            struct_ser.serialize_field("session", v)?;
         }
         struct_ser.end()
     }
@@ -23513,11 +23519,13 @@ impl<'de> serde::Deserialize<'de> for RefreshBundlesRequest {
     {
         const FIELDS: &[&str] = &[
             "directory",
+            "session",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Directory,
+            Session,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -23540,6 +23548,7 @@ impl<'de> serde::Deserialize<'de> for RefreshBundlesRequest {
                     {
                         match value {
                             "directory" => Ok(GeneratedField::Directory),
+                            "session" => Ok(GeneratedField::Session),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -23560,6 +23569,7 @@ impl<'de> serde::Deserialize<'de> for RefreshBundlesRequest {
                     V: serde::de::MapAccess<'de>,
             {
                 let mut directory__ = None;
+                let mut session__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Directory => {
@@ -23568,10 +23578,17 @@ impl<'de> serde::Deserialize<'de> for RefreshBundlesRequest {
                             }
                             directory__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::Session => {
+                            if session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("session"));
+                            }
+                            session__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(RefreshBundlesRequest {
                     directory: directory__.unwrap_or_default(),
+                    session: session__,
                 })
             }
         }
@@ -23598,6 +23615,9 @@ impl serde::Serialize for RefreshBundlesResponse {
         if !self.scope.is_empty() {
             len += 1;
         }
+        if self.session_idle_secs.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.RefreshBundlesResponse", len)?;
         if self.generation != 0 {
             #[allow(clippy::needless_borrow)]
@@ -23613,6 +23633,11 @@ impl serde::Serialize for RefreshBundlesResponse {
         if !self.scope.is_empty() {
             struct_ser.serialize_field("scope", &self.scope)?;
         }
+        if let Some(v) = self.session_idle_secs.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("sessionIdleSecs", ToString::to_string(&v).as_str())?;
+        }
         struct_ser.end()
     }
 }
@@ -23627,6 +23652,8 @@ impl<'de> serde::Deserialize<'de> for RefreshBundlesResponse {
             "bundles",
             "errors",
             "scope",
+            "session_idle_secs",
+            "sessionIdleSecs",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -23635,6 +23662,7 @@ impl<'de> serde::Deserialize<'de> for RefreshBundlesResponse {
             Bundles,
             Errors,
             Scope,
+            SessionIdleSecs,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -23660,6 +23688,7 @@ impl<'de> serde::Deserialize<'de> for RefreshBundlesResponse {
                             "bundles" => Ok(GeneratedField::Bundles),
                             "errors" => Ok(GeneratedField::Errors),
                             "scope" => Ok(GeneratedField::Scope),
+                            "sessionIdleSecs" | "session_idle_secs" => Ok(GeneratedField::SessionIdleSecs),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -23683,6 +23712,7 @@ impl<'de> serde::Deserialize<'de> for RefreshBundlesResponse {
                 let mut bundles__ = None;
                 let mut errors__ = None;
                 let mut scope__ = None;
+                let mut session_idle_secs__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Generation => {
@@ -23711,6 +23741,14 @@ impl<'de> serde::Deserialize<'de> for RefreshBundlesResponse {
                             }
                             scope__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::SessionIdleSecs => {
+                            if session_idle_secs__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sessionIdleSecs"));
+                            }
+                            session_idle_secs__ =
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                     }
                 }
                 Ok(RefreshBundlesResponse {
@@ -23718,6 +23756,7 @@ impl<'de> serde::Deserialize<'de> for RefreshBundlesResponse {
                     bundles: bundles__.unwrap_or_default(),
                     errors: errors__.unwrap_or_default(),
                     scope: scope__.unwrap_or_default(),
+                    session_idle_secs: session_idle_secs__,
                 })
             }
         }
@@ -27429,6 +27468,9 @@ impl serde::Serialize for SessionInfo {
         if self.temp_chat {
             len += 1;
         }
+        if self.bundles_outdated {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.SessionInfo", len)?;
         if !self.id.is_empty() {
             struct_ser.serialize_field("id", &self.id)?;
@@ -27508,6 +27550,9 @@ impl serde::Serialize for SessionInfo {
         if self.temp_chat {
             struct_ser.serialize_field("tempChat", &self.temp_chat)?;
         }
+        if self.bundles_outdated {
+            struct_ser.serialize_field("bundlesOutdated", &self.bundles_outdated)?;
+        }
         struct_ser.end()
     }
 }
@@ -27552,6 +27597,8 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
             "effortSource",
             "temp_chat",
             "tempChat",
+            "bundles_outdated",
+            "bundlesOutdated",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -27580,6 +27627,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
             EffectiveEffort,
             EffortSource,
             TempChat,
+            BundlesOutdated,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -27625,6 +27673,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                             "effectiveEffort" | "effective_effort" => Ok(GeneratedField::EffectiveEffort),
                             "effortSource" | "effort_source" => Ok(GeneratedField::EffortSource),
                             "tempChat" | "temp_chat" => Ok(GeneratedField::TempChat),
+                            "bundlesOutdated" | "bundles_outdated" => Ok(GeneratedField::BundlesOutdated),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -27668,6 +27717,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                 let mut effective_effort__ = None;
                 let mut effort_source__ = None;
                 let mut temp_chat__ = None;
+                let mut bundles_outdated__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Id => {
@@ -27816,6 +27866,12 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                             }
                             temp_chat__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::BundlesOutdated => {
+                            if bundles_outdated__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bundlesOutdated"));
+                            }
+                            bundles_outdated__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(SessionInfo {
@@ -27843,6 +27899,7 @@ impl<'de> serde::Deserialize<'de> for SessionInfo {
                     effective_effort: effective_effort__.unwrap_or_default(),
                     effort_source: effort_source__.unwrap_or_default(),
                     temp_chat: temp_chat__.unwrap_or_default(),
+                    bundles_outdated: bundles_outdated__.unwrap_or_default(),
                 })
             }
         }

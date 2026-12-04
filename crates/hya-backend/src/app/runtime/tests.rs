@@ -1187,8 +1187,8 @@ async fn engine_snapshot_rejects_builder_bypass_and_publishes_deferred_set_atomi
 
 #[tokio::test]
 async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
-    let _env = StableEnvGuard::new();
     let root = tempdir();
+    let _env = EnvGuard::with_home(&root.join("home"), &root);
     let log = root.join("bad-plugin-starts");
     let (router, model) = offline_router(None);
     let agent = agent_with_model(&model, None);
@@ -1296,17 +1296,30 @@ async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
 
 #[tokio::test]
 async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
-    let _env = StableEnvGuard::new();
+    let home = tempfile::tempdir().unwrap();
+    let _env = EnvGuard::with_home(home.path(), home.path());
     let (router, model) = offline_router(None);
     let agent = agent_with_model(&model, None);
-    // The `hya/multi-agent` service binds a scope at start (its channels
-    // probe), which takes registry generations; without it the count below
-    // is the startup's own publications.
-    let mut settings = config::EngineSettings::default();
-    settings.set_builtin_bundles(hya_bundle::BuiltinBundleSelection {
-        disable: vec!["hya/multi-agent".into()],
-        ..hya_bundle::BuiltinBundleSelection::full()
-    });
+    let bundle = prepare_package(BundleSource::new("startup-catalog-fixture", vec![
+        SourceFile::new("bundle.yaml", "kind: Bundle\nschema_version: 2\nidentity: { id: test/startup, version: 1.0.0, publisher: test }\n"),
+    ])).unwrap();
+    let registry_path = crate::app::bundle_registry_path();
+    std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
+    BundleRegistry::connect(registry_path.to_str().unwrap())
+        .await
+        .unwrap()
+        .install(
+            &[],
+            NamespaceInstallPolicy::DenyConflicts,
+            BundleInstallCandidate {
+                source_digest: [1; 32],
+                prepared_digest: bundle.digest().to_owned(),
+                prepared_bytes: bundle.bytes().to_vec(),
+                installed_at: 1,
+            },
+        )
+        .await
+        .unwrap();
     let mut built = build_session_engine_with_mcp_defer(
         SessionStore::connect_memory().await.unwrap(),
         router,
@@ -1329,7 +1342,10 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
             plugin_dir: None,
             launch: Default::default(),
         }],
-        (InvocationPolicy::default(), settings),
+        (
+            InvocationPolicy::default(),
+            config::EngineSettings::default(),
+        ),
         EngineBuildOptions {
             defer_mcp: false,
             pure: false,
@@ -1342,7 +1358,12 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
     let manifest = engine.runtime_registry().effective_manifest();
     assert_eq!(
         manifest.generation.get(),
-        hya_native_v3_wire::domain::ConfigGeneration::INITIAL.get() + 2
+        hya_native_v3_wire::domain::ConfigGeneration::INITIAL.get() + 3
+    );
+    assert!(
+        manifest
+            .sources
+            .contains_key(&crate::engine::RuntimeSourceId::bundle("test/startup"))
     );
     assert!(manifest.sources.contains_key(&SourceId::mcp("mixed")));
     assert!(
@@ -2232,8 +2253,9 @@ for line in sys.stdin:
             permission_modes: &[],
             reads: None,
             host_runtime: None,
-            startup_native_hooks: None,
-            project_native_hooks: false,
+            official: false,
+            #[cfg(unix)]
+            preload: None,
         },
         &crate::app::bundle_runtime::BundleRuntimeConfig::capture(bundle, process_extension, cfg),
     )
@@ -3304,6 +3326,7 @@ mod native_v3 {
         .unwrap_err();
         assert!(error.to_string().contains("at most 524288"));
 
+        registry.set_bundle_enabled(id, false).await?;
         let (providers, model) = offline_router(None);
         let mut agent = agent_with_model(&model, None);
         agent.workdir = workdir.clone();
@@ -3319,7 +3342,14 @@ mod native_v3 {
             ),
         )
         .await?;
-        let service = &built.native_v3_services[0];
+        assert!(built.installed_refresh.native_generation(id).is_none());
+        registry.set_bundle_enabled(id, true).await?;
+        built
+            .installed_refresh
+            .refresh_watched(&built.engine().runtime_registry())
+            .await?;
+        let generation = built.installed_refresh.native_generation(id).unwrap();
+        let service = &generation.services[0];
         assert_eq!(service.health().await?.status, "ready");
         let engine = built.engine();
         let project = engine
@@ -3459,10 +3489,53 @@ mod native_v3 {
             .await?;
         assert_eq!(service.health().await?.status, "stopped");
         assert!(!busy().await, "stop must retire unreleased leases");
+        let old_binding = engine.bind_root_runtime(&workdir).await?;
+        let broken = prepare_package(BundleSource::new(
+            "broken-native-upgrade",
+            vec![
+                SourceFile::new(
+                    "bundle.yaml",
+                    "kind: Bundle\nschema_version: 2\nidentity: { id: acme/v3-demo, version: 1.0.1, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libfixture.so, capabilities: [services, apis, drivers] }\n",
+                ),
+                SourceFile::new("libfixture.so", b"broken native library"),
+            ],
+        ))?;
+        registry
+            .install(
+                &[],
+                NamespaceInstallPolicy::DenyConflicts,
+                BundleInstallCandidate {
+                    source_digest: [18; 32],
+                    prepared_digest: broken.digest().to_string(),
+                    prepared_bytes: broken.bytes().to_vec(),
+                    installed_at: 1_725_000_031,
+                },
+            )
+            .await?;
+        let error = built
+            .installed_refresh
+            .refresh_watched(&engine.runtime_registry())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(id));
+        assert!(Arc::ptr_eq(
+            &generation,
+            &built.installed_refresh.native_generation(id).unwrap()
+        ));
+        assert!(built.driver("acme/v3-demo:fixture").is_some());
+        assert!(engine.runtime_registry().bundle_apis(id).is_some());
+
+        registry.set_bundle_enabled(id, false).await?;
+        built
+            .installed_refresh
+            .refresh_watched(&engine.runtime_registry())
+            .await?;
+        assert!(built.driver("acme/v3-demo:fixture").is_none());
+        assert!(engine.runtime_registry().bundle_apis(id).is_none());
+        assert!(old_binding.bundle_apis(id).is_some());
         state.shutdown().await;
-        let generation = built._native_v3[0].clone();
         built.shutdown().await?;
-        let shutdown = generation.shutdown().await;
+        let shutdown = generation.loaded.shutdown().await;
         assert_eq!(
             shutdown.finish_status,
             Some(hya_native_v3_wire::ffi::STATUS_OK)
@@ -3568,7 +3641,16 @@ mod native_v3 {
             (InvocationPolicy::default(), settings),
         )
         .await?;
-        assert_eq!(built._native_v3[0].description.bundle_id, id);
+        assert_eq!(
+            built
+                .installed_refresh
+                .native_generation(id)
+                .unwrap()
+                .loaded
+                .description
+                .bundle_id,
+            id
+        );
 
         let engine = built.engine();
         let project = engine

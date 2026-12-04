@@ -1,7 +1,7 @@
 //! Writing commands that go through the server owning their database
 //! (docs/cli.md "Database lock and the backend daemon"; [`crate::db_writer`]).
 //!
-//! When a live server (the backend daemon, or a foreground `hya serve`)
+//! When a live server (the backend daemon, or a foreground `hya server`)
 //! holds a file `--db`, `hya exec`/`run` and the `database: true` bundle
 //! commands run over its `/v2` API instead of opening the database a second
 //! time. The

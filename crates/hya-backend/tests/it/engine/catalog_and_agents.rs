@@ -3379,7 +3379,7 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
         builtin_only_catalog(),
     );
     let eng_l = eng_with(
-        builtin_only_catalog(),
+        cat_a.clone(),
         Arc::new(FakeProvider::scripted_turns(vec![
             vec![FakeStep::Finish(FinishReason::Stop)],
             vec![FakeStep::Finish(FinishReason::Stop)],
@@ -3766,7 +3766,7 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
     // Both rounds ran on the captured binding: no catalog refresh.
     assert_eq!((cm.load(Ordering::SeqCst), pm.requests().len()), (0, 2));
 
-    // Part C: root round 2 adopts a newly published bundle hook when round 1 had none.
+    // Part C: an installed hook becomes visible after session activation.
     let pkg = prepare_package(BundleSource::new(
         "hook",
         vec![SourceFile::new(
@@ -3819,8 +3819,18 @@ async fn round_rebind_initial_context_member_isolation_and_hooks() {
             .iter()
             .map(|r| r.temperature)
             .collect::<Vec<_>>(),
-        vec![None, Some(0.9)]
+        vec![None, None]
     );
+    eh.refresh_session_bundles(sh).await.unwrap();
+    prompt_turn(
+        &eh,
+        sh,
+        "after reload",
+        &agent_spec("general", "fake", dir.path()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ph.requests().last().unwrap().temperature, Some(0.9));
 }
 
 // ===========================================================================
@@ -4208,7 +4218,7 @@ async fn root_sidecar_ack_gate_generation_length_and_shutdown_error() {
     let dir = TestDir::new("root-sidecar-ack");
     let spec = agent_spec("hya-main", "session-model", dir.path());
 
-    // Part A: ACK gate blocks dispatch/model poll/assistant events; second turn picks up N+1 generation.
+    // Part A: ACK gates dispatch, and the next turn after reload uses the new publication.
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let spy = Arc::new(SidecarSpy {
         ready_gate: Some((entered.clone(), release.clone())),
@@ -4270,6 +4280,7 @@ async fn root_sidecar_ack_gate_generation_length_and_shutdown_error() {
         (rec_gen, 1, 1, 0)
     );
 
+    eng.refresh_session_bundles(sess).await.unwrap();
     eng.admit_user_prompt(sess, "second".into()).await.unwrap();
     let (e2, s2) = (eng.clone(), spec.clone());
     let t2 = tokio::spawn(async move { e2.run_turn(sess, &s2, CancellationToken::new()).await });

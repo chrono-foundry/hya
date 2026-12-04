@@ -12,6 +12,8 @@ export interface SessionInfo {
   title?: string
   model?: { providerId?: string; modelId?: string; variant?: string }
   busy?: boolean
+  /** This session tree can activate newer stateless bundles with /reload. */
+  bundlesOutdated?: boolean
   lastSeq?: string
   /** A built-in or `<bundle-id>/<mode-id>` permission mode. Older sessions may report `manual` or `yolo`. */
   permissionMode?: string
@@ -602,7 +604,7 @@ export interface StreamEvent {
   projectsUpdated?: Record<string, never>
   /**
    * Live-only, empty `session`: the server is shutting down; the last frame
-   * of every stream. `reason` is `stop` (`hya serve stop`: do not start
+   * of every stream. `reason` is `stop` (`hya server stop`: do not start
    * another), `restart` (wait for the next one), or `signal` (treat like
    * stop). A stream that ends without it lost its server unexpectedly
    * (`docs/protocol/README.md` "Server shutdown").
@@ -1008,8 +1010,8 @@ export class HyaClient {
   }
 
   /** `RefreshBundles`: publish disk edits before reloading catalogs. Shared by HTTP and gRPC. */
-  async refreshBundles(signal?: AbortSignal): Promise<void> {
-    const result = await this.request<{ errors?: Array<{ bundleId: string; message: string }> }>("POST", "/v2/bundles:refresh", { directory: this.directory }, signal)
+  async refreshBundles(signal?: AbortSignal, session?: string): Promise<void> {
+    const result = await this.request<{ errors?: Array<{ bundleId: string; message: string }> }>("POST", "/v2/bundles:refresh", { directory: this.directory, session }, signal)
     if (result.errors?.length) throw new Error(result.errors.map((error) => `${error.bundleId}: ${error.message}`).join("; "))
   }
 

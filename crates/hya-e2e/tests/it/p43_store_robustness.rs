@@ -327,7 +327,7 @@ async fn wait_for_sync_file(ready: &Path, child: &mut tokio::process::Child, lab
 /// Fast (< 1.5 s) PR-gate smoke for T2.54:
 /// - healthy `hya exec --json` persists cleanly with empty stderr and pure JSONL matching disk replay,
 /// - healthy short writing command (`hya sessions archive`) drains cleanly with empty stderr,
-/// - strict `hya serve` fails fast on an unopenable DB without falling back to memory,
+/// - strict `hya server` fails fast on an unopenable DB without falling back to memory,
 /// - headless `hya exec` against an unopenable DB falls back in memory and reports exit durability.
 #[tokio::test]
 async fn p43_clean_exit_durability_and_strict_open_smoke() {
@@ -388,7 +388,7 @@ async fn p43_clean_exit_durability_and_strict_open_smoke() {
         );
     }
 
-    // 2. Strict `hya serve` rejects an unopenable DB fast without memory fallback, while
+    // 2. Strict `hya server` rejects an unopenable DB fast without memory fallback, while
     // headless `hya exec` falls back in memory and prints durability notices on stderr.
     {
         let fake = FakeLlm::start(vec![text_step("FALLBACK_SMOKE_OK")])
@@ -779,7 +779,7 @@ impl Drop for ChildGuard {
 }
 
 async fn assert_strict_open_rejects(env: &IsolatedRunEnv, bad_db: &Path, label: &str) {
-    // Foreground `hya serve` must fail promptly with a reason and never fall back to memory.
+    // Foreground `hya server` must fail promptly with a reason and never fall back to memory.
     let fg = tokio::time::timeout(
         Duration::from_secs(15),
         env.command(bad_db)
@@ -804,7 +804,7 @@ async fn assert_strict_open_rejects(env: &IsolatedRunEnv, bad_db: &Path, label: 
         "{label}: foreground serve must not fall back to memory: stdout={fg_stdout:?} stderr={fg_stderr:?}"
     );
 
-    // Detached `hya serve start --json` must fail promptly (never wait 60s on a memory daemon).
+    // Detached `hya server start --json` must fail promptly (never wait 60s on a memory daemon).
     let detached = tokio::time::timeout(
         Duration::from_secs(15),
         env.command(bad_db)
@@ -900,7 +900,7 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn healthy hya serve");
+            .expect("spawn healthy hya server");
         let mut guard = ChildGuard::new(spawned);
         let pid = guard.id() as libc::pid_t;
         let (stdout, stderr) = guard.take_stdio();
@@ -980,7 +980,7 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
         assert!(!turn_info.id.is_empty(), "expected non-empty turn id");
 
         let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
-        assert_eq!(rc, 0, "send SIGTERM to hya serve");
+        assert_eq!(rc, 0, "send SIGTERM to hya server");
 
         let status = guard
             .wait_with_timeout(Duration::from_secs(20), "serve-replace SIGTERM")
@@ -990,13 +990,13 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
         let stderr_text = stderr_handle.join().expect("join stderr reader");
         assert!(
             status.success(),
-            "hya serve did not exit cleanly on SIGTERM: {status:?}; stderr={stderr_text}"
+            "hya server did not exit cleanly on SIGTERM: {status:?}; stderr={stderr_text}"
         );
         assert!(
             stderr_text.contains("unpersisted")
                 && stderr_text.contains("replaced")
                 && stderr_text.contains(&healthy_db.display().to_string()),
-            "hya serve stderr missing replaced/unpersisted durability report: {stderr_text}"
+            "hya server stderr missing replaced/unpersisted durability report: {stderr_text}"
         );
         assert_eq!(
             fs::read(&healthy_db).expect("read server sentinel file"),

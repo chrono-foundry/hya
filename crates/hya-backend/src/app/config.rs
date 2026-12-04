@@ -39,6 +39,7 @@ pub(crate) use catalog::DiscoverMode;
 pub(crate) use catalog::DiscoveryResult;
 pub use catalog::ParsedConfig;
 pub use catalog::PendingCatalogDiscovery;
+pub(crate) use catalog::ProviderRebuild;
 pub use catalog::parse;
 pub(crate) use catalog::probe_provider;
 pub(crate) use catalog::rebuild_providers;

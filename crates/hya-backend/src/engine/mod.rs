@@ -135,6 +135,7 @@ pub(crate) use permission_mode::SessionPermissionMode;
 pub(crate) use prompt::context_file_entries;
 pub use runtime_registry::AgentModelConfiguration;
 pub use runtime_registry::AgentResourcePolicy;
+pub use runtime_registry::BundleCommandTemplate;
 pub use runtime_registry::RuntimeCandidate;
 pub use runtime_registry::RuntimeEffectiveManifest;
 pub use runtime_registry::RuntimeRefreshError;

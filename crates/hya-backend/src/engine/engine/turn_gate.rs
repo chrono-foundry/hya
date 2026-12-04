@@ -63,6 +63,7 @@ struct ActiveTurn {
     /// admitted during the turn inherit the caller's catalog binding even if a
     /// newer catalog is published concurrently.
     binding: Option<crate::engine::TurnBinding>,
+    _bundle_work: super::bundle_sessions::BundleWork,
 }
 
 #[derive(Default)]
@@ -168,6 +169,7 @@ impl Drop for TurnOutcomeWatch {
 
 /// Per-engine registry of the one active turn per session.
 pub(crate) struct TurnGate {
+    pub(super) bundle_sessions: Arc<super::bundle_sessions::BundleSessions>,
     state: Mutex<GateState>,
     store: SessionStore,
     grants: Arc<ScopedGrants>,
@@ -179,6 +181,7 @@ pub(crate) struct TurnGate {
 impl TurnGate {
     pub fn new(store: SessionStore, grants: Arc<ScopedGrants>, bus: EventBus) -> Self {
         Self {
+            bundle_sessions: Arc::default(),
             state: Mutex::default(),
             store,
             grants,
@@ -241,6 +244,7 @@ impl TurnGate {
                 answers_prompt: false,
                 message_lock: Arc::default(),
                 binding: None,
+                _bundle_work: self.bundle_sessions.start(session, true),
             },
         );
         self.bus
@@ -692,6 +696,15 @@ impl SessionEngine {
         self.turn_gate.try_acquire(session)
     }
 
+    /// Claim a session turn and resolve its lineage before counting activity.
+    ///
+    /// # Errors
+    /// Returns lineage lookup errors or the same errors as [Self::try_begin_turn].
+    pub async fn try_begin_session_turn(&self, session: SessionId) -> Result<TurnLease, CoreError> {
+        self.bundle_root(session).await?;
+        self.try_begin_turn(session)
+    }
+
     /// Whether `session` currently has an active turn.
     #[must_use]
     pub fn turn_active(&self, session: SessionId) -> bool {
@@ -723,11 +736,15 @@ impl SessionEngine {
 
     /// Claim `session`'s turn, queueing behind an active one. `Ok(None)` when
     /// `cancel` fires while waiting.
-    pub(crate) async fn begin_turn(
+    ///
+    /// # Errors
+    /// Returns lineage lookup or turn admission errors.
+    pub async fn begin_turn(
         &self,
         session: SessionId,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<TurnLease>, CoreError> {
+        self.bundle_root(session).await?;
         self.turn_gate.acquire(session, cancel).await
     }
 
@@ -753,6 +770,7 @@ impl SessionEngine {
         cancel: &tokio_util::sync::CancellationToken,
         admit: impl std::future::Future<Output = Result<Option<MessageId>, E>>,
     ) -> Result<Option<AdmittedTurn>, E> {
+        self.bundle_root(session).await?;
         let lease = match start {
             TurnStart::Always => match self.begin_turn(session, cancel).await? {
                 Some(lease) => lease,
@@ -765,6 +783,7 @@ impl SessionEngine {
         if cancel.is_cancelled() {
             self.turn_gate.cancel(session, FinishCause::UserCancel);
         }
+        self.prepare_turn_runtime(&lease).await?;
         Ok(admit.await?.map(|prompt| AdmittedTurn {
             lease,
             prompt,

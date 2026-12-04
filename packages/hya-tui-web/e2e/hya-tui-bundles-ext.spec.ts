@@ -3,7 +3,7 @@
 //    reaches sidebar panels, Context fields, composer decorations, submit
 //    interceptors, click/key events, and `/extensions`.
 // 2. `.hyabundle` install/disable/enable/trust/uninstall lifecycle through
-//    `/bundles` against a real `hya serve`.
+//    `/bundles` against a real `hya server`.
 // 3. `xtask package-bundle` real package install of a JS process + TUI bundle,
 //    bundle HTTP route `/api/info`, and opt-in extension pane split/resize/close.
 

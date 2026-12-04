@@ -78,33 +78,77 @@ pub(crate) fn wire_actor_claim(claim: ActorClaim, bundle: &str) -> w::SessionFen
 
 /// Register v3 tools using the same manifest-owned permissions, names, effects,
 /// overrides and aliases as in-process native tools.
+#[cfg(test)]
 pub(crate) fn register_v3_tools(
     registry: &ToolRegistry,
     bundle: &Bundle,
     loaded: &LoadedV3,
 ) -> Result<(), String> {
-    let tools = v3_tools(bundle, loaded)?;
-    let bundle_slots = tools.first().and_then(|tool| tool.permits.clone());
-    let queries = tools
-        .iter()
-        .filter(|tool| tool.conduit)
-        .map(|tool| {
-            (
-                tool.name().to_owned(),
-                tool.clone() as Arc<dyn hya_tool::effects::EffectQuery>,
-            )
-        })
-        .collect();
-    crate::tool_loader::tool_descriptors::register_native_tools(
-        registry,
-        bundle,
-        tools
-            .into_iter()
-            .map(|tool| tool as Arc<dyn Tool>)
-            .collect(),
-        queries,
-        bundle_slots,
-    )
+    prepare_v3_tools(bundle, loaded)?.register(registry)
+}
+
+/// Native tool exports validated and retained by a loaded source generation.
+pub(crate) struct NativeTools {
+    bundle: String,
+    declared: Vec<crate::tool_loader::tool_descriptors::DeclaredTool>,
+    tools: Vec<Arc<NativeTool>>,
+    exports: hya_tool::ToolRegistrySnapshot,
+}
+
+impl NativeTools {
+    /// The tools and invocation metadata exported by this instance.
+    #[must_use]
+    pub fn exports(&self) -> &hya_tool::ToolRegistrySnapshot {
+        &self.exports
+    }
+
+    /// Apply this generation's exports to a candidate Harness registry.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for unsupported overrides or conflicting names.
+    pub fn register(&self, registry: &ToolRegistry) -> Result<(), String> {
+        let bundle_slots = self.tools.first().and_then(|tool| tool.permits.clone());
+        let queries = self
+            .tools
+            .iter()
+            .filter(|tool| tool.conduit)
+            .map(|tool| {
+                (
+                    tool.name().to_owned(),
+                    tool.clone() as Arc<dyn hya_tool::effects::EffectQuery>,
+                )
+            })
+            .collect();
+        crate::tool_loader::tool_descriptors::register_native_tools(
+            registry,
+            &self.bundle,
+            self.declared.clone(),
+            self.tools
+                .iter()
+                .cloned()
+                .map(|tool| tool as Arc<dyn Tool>)
+                .collect(),
+            queries,
+            bundle_slots,
+        )
+    }
+}
+
+/// Prepare all the declared tool exports from a negotiated native bundle.
+///
+/// # Errors
+/// Returns a diagnostic for invalid descriptors or missing implementations.
+pub(crate) fn prepare_v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<NativeTools, String> {
+    let registry = ToolRegistry::default();
+    let mut tools = NativeTools {
+        bundle: bundle.identity().id.clone(),
+        declared: crate::tool_loader::tool_descriptors::declared_tools(bundle)?,
+        tools: v3_tools(bundle, loaded)?,
+        exports: registry.snapshot(),
+    };
+    tools.register(&registry)?;
+    tools.exports = registry.snapshot();
+    Ok(tools)
 }
 
 /// Construct adapters for the tool registrations in one negotiated generation.

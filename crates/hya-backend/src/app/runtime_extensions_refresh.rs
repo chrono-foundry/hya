@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::engine::RuntimeRegistry;
+use crate::core::CoreError;
+use crate::engine::{RuntimeCatalogRefresh, RuntimeRegistry};
 
 use crate::app::runtime_reconcile::RuntimeReconciler;
 
@@ -42,10 +43,23 @@ fn read_plugin_config(path: &Path) -> Result<Option<String>, crate::core::CoreEr
 }
 
 impl RuntimeExtensionsRefresh {
-    async fn refresh_plugins(&self, explicit: bool) -> Result<(), crate::core::CoreError> {
+    async fn refresh(&self, runtime: &RuntimeRegistry, explicit: bool) -> Result<bool, CoreError> {
         if self.pure {
-            return Ok(());
+            return Ok(false);
         }
+        let before = runtime.effective_manifest().generation;
+        let catalogs = if explicit {
+            self.catalogs.refresh_explicit(runtime).await
+        } else {
+            self.catalogs.refresh_if_changed(runtime).await
+        };
+        let plugins = self.refresh_plugins(explicit).await;
+        catalogs?;
+        plugins?;
+        Ok(runtime.effective_manifest().generation != before)
+    }
+
+    async fn refresh_plugins(&self, explicit: bool) -> Result<(), crate::core::CoreError> {
         let mut applied = self.applied.lock().await;
         let loaded = match read_plugin_config(&self.config_file) {
             Ok(next) => {
@@ -85,7 +99,7 @@ impl RuntimeExtensionsRefresh {
 }
 
 #[async_trait::async_trait]
-impl crate::engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
+impl RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
     fn input_generation(&self) -> Option<u64> {
         self.catalogs.input_generation()
     }
@@ -123,30 +137,14 @@ impl crate::engine::RuntimeCatalogRefresh for RuntimeExtensionsRefresh {
         &self,
         runtime: &RuntimeRegistry,
     ) -> Result<bool, crate::core::CoreError> {
-        if self.pure {
-            return Ok(false);
-        }
-        let before = runtime.effective_manifest().generation;
-        let catalogs = self.catalogs.refresh_if_changed(runtime).await;
-        let plugins = self.refresh_plugins(false).await;
-        catalogs?;
-        plugins?;
-        Ok(runtime.effective_manifest().generation != before)
+        self.refresh(runtime, false).await
     }
 
     async fn refresh_explicit(
         &self,
         runtime: &RuntimeRegistry,
     ) -> Result<bool, crate::core::CoreError> {
-        if self.pure {
-            return Ok(false);
-        }
-        let before = runtime.effective_manifest().generation;
-        let catalogs = self.catalogs.refresh_explicit(runtime).await;
-        let plugins = self.refresh_plugins(true).await;
-        catalogs?;
-        plugins?;
-        Ok(runtime.effective_manifest().generation != before)
+        self.refresh(runtime, true).await
     }
 
     async fn refresh_scope(

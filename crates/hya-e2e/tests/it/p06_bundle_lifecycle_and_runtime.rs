@@ -426,7 +426,7 @@ resources:
     );
     let activation = write_and_install(&env, tmp.path(), "process.hyabundle", &proc_source);
     assert!(activation.contains(&format!(
-        "activation: active in the backend (pid {original_pid})"
+        "activation: published in the backend (pid {original_pid})"
     )));
     let before = env.fake.requests().unwrap().len();
     env.fake
@@ -1031,6 +1031,33 @@ apis:
     assert_eq!(
         bad.json::<Value>().await.unwrap()["error"]["code"],
         "bundle_api_bad_request"
+    );
+
+    uninstall(&env, "acme/usage-apis");
+    let (status, _) = call(
+        &env,
+        reqwest::Method::POST,
+        &format!("{global}/echo/a/1"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        call(&env, reqwest::Method::GET, &usage_path, None).await.0,
+        200
+    );
+
+    let (status, result) = call(
+        &env,
+        reqwest::Method::POST,
+        "/v2/bundles:refresh",
+        Some(json!({ "session": session })),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(
+        call(&env, reqwest::Method::GET, &usage_path, None).await.0,
+        404
     );
 }
 

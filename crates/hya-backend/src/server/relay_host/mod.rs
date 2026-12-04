@@ -16,7 +16,7 @@
 //! slot.
 //!
 //! The connector is controlled through the loopback-only `RelayControl`
-//! rpcs (`hya serve relay …`) and by `hya serve --relay`.
+//! rpcs (`hya relay …`) and by `hya server run --relay`.
 
 mod conn;
 pub(crate) mod identity;
@@ -101,7 +101,7 @@ impl Default for RelayHostConfig {
     }
 }
 
-/// What to connect to (`hya serve --relay`, `ConnectRelay`).
+/// What to connect to (`hya server run --relay`, `ConnectRelay`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelaySettings {
     /// The relay's public URL: `https://…`, `http://…`, `hya://…`, or

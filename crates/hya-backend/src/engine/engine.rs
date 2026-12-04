@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId, ToolCallId};
 use hya_provider::{ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
-use hya_tool::handle::{ArtifactPlane, UriSchemaPlane};
+use hya_tool::handle::ArtifactPlane;
 use hya_tool::{InteractionPlane, PermissionPlane, ResolvedTool, ToolError};
 use serde_json::Value;
 
@@ -18,6 +18,7 @@ use crate::engine::{CategoryRegistry, RuntimeRegistry};
 
 mod admission;
 mod agent_binding;
+pub(crate) mod bundle_sessions;
 mod events;
 mod fork;
 mod host_runtime;
@@ -153,23 +154,13 @@ pub struct SessionEngine {
     permission: PermissionPlane,
     session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
-    push_services: Vec<Arc<dyn crate::engine::PushService>>,
     service_leases: Arc<crate::engine::service_activity::ServiceActivity>,
     native_services: Arc<RwLock<Vec<Arc<dyn hya_tool::host_runtime::NativeService>>>>,
     /// Spilled tool-output artifact store carried to every tool call.
     artifacts: ArtifactPlane,
-    /// Dynamic URI scheme handlers carried to every tool call.
-    schemas: UriSchemaPlane,
-    /// Generic in-lock post-write normalizers carried to every tool call via
-    /// [`hya_tool::ToolCtx::extensions`].
-    post_write: hya_tool::PostWritePlane,
     bus: EventBus,
     token_accounting: TokenAccounting,
-    /// Context-reduction extensions the kernel runs before its own Rewrite,
-    /// before each round and on `/summarize`.
-    rewriters: Arc<[Arc<dyn hya_tool::rewrite::Rewriter>]>,
-    /// Process-wide hook chain: entries from every enabled source, in
-    /// registration order. Per-binding bundle and plugin entries follow it.
+    /// Host hooks supplied by an embedder. Bound bundle and plugin hooks follow.
     hooks: Arc<crate::engine::hooks::HookChain>,
     /// Captured per-session lifecycle/event hooks ([`session_hooks`]).
     session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
@@ -183,6 +174,7 @@ pub struct SessionEngine {
     runtime_owner: hya_native_v3_wire::domain::OwnerRunId,
     /// Single-active-turn registry shared by every clone of this engine.
     turn_gate: Arc<turn_gate::TurnGate>,
+    bundle_session_idle: Duration,
     stream_governor: Arc<stream_governor::StreamGovernor>,
     permission_mode_revisions: permissions::ModeRevisions,
     /// Per-retry backoff schedule for transient/interrupted provider rounds.
@@ -208,15 +200,11 @@ impl Clone for SessionEngine {
             permission: self.permission.clone(),
             session_permissions: Arc::clone(&self.session_permissions),
             interaction: self.interaction.clone(),
-            push_services: self.push_services.clone(),
             service_leases: self.service_leases.clone(),
             native_services: Arc::clone(&self.native_services),
             artifacts: self.artifacts,
-            schemas: self.schemas.clone(),
-            post_write: self.post_write.clone(),
             bus: self.bus.clone(),
             token_accounting: self.token_accounting.clone(),
-            rewriters: Arc::clone(&self.rewriters),
             hooks: Arc::clone(&self.hooks),
             session_bundle_hooks: Arc::clone(&self.session_bundle_hooks),
             transient_state: Arc::clone(&self.transient_state),
@@ -226,6 +214,7 @@ impl Clone for SessionEngine {
             fenced_sidecars: self.fenced_sidecars.clone(),
             runtime_owner: self.runtime_owner,
             turn_gate: Arc::clone(&self.turn_gate),
+            bundle_session_idle: self.bundle_session_idle,
             stream_governor: Arc::clone(&self.stream_governor),
             permission_mode_revisions: self.permission_mode_revisions.clone(),
             round_retry_waits: self.round_retry_waits,
@@ -282,15 +271,11 @@ impl SessionEngine {
             permission,
             session_permissions,
             interaction,
-            push_services: Vec::new(),
             service_leases: Arc::default(),
             native_services: Arc::new(RwLock::new(Vec::new())),
             artifacts,
-            schemas: UriSchemaPlane::default(),
-            post_write: hya_tool::PostWritePlane::default(),
             bus,
             token_accounting: TokenAccounting::default(),
-            rewriters: Arc::from([]),
             hooks: Arc::new(crate::engine::hooks::HookChain::default()),
             session_bundle_hooks: Arc::default(),
             transient_state: Arc::default(),
@@ -300,28 +285,12 @@ impl SessionEngine {
             fenced_sidecars: Arc::default(),
             runtime_owner,
             turn_gate,
+            bundle_session_idle: Duration::from_secs(bundle_sessions::DEFAULT_IDLE_SECS),
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
             round_retry_waits: &crate::core::kernel::ROUND_RETRY_WAITS,
             event_observers,
         }
-    }
-
-    /// Install native context rewriters in registration order.
-    #[must_use]
-    pub fn with_rewriters(mut self, rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>) -> Self {
-        self.rewriters = rewriters.into();
-        self
-    }
-
-    /// Install generic in-lock post-write file normalizers in registration order.
-    #[must_use]
-    pub(crate) fn with_post_write_normalizers(
-        mut self,
-        normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
-    ) -> Self {
-        self.post_write = hya_tool::PostWritePlane::new(normalizers);
-        self
     }
 
     /// Record the id claimed with `SessionStore::claim_runtime_owner`.
@@ -420,42 +389,6 @@ impl SessionEngine {
     #[must_use]
     pub(crate) fn process_hooks(&self) -> &Arc<crate::engine::hooks::HookChain> {
         &self.hooks
-    }
-
-    /// Replace dynamic URI scheme handlers on this engine's [`UriSchemaPlane`]
-    /// with the given ABI v2 [`hya_tool::host_runtime::UriSchemaHandler`] list.
-    ///
-    /// Passing an empty list clears any default URI handlers.
-    #[must_use]
-    pub(crate) fn with_uri_schema_handlers(
-        mut self,
-        handlers: Vec<Arc<dyn hya_tool::host_runtime::UriSchemaHandler>>,
-        runtime: Arc<dyn hya_tool::host_runtime::HostRuntime>,
-    ) -> Self {
-        let mut schemas = self.schemas.clear_uri_handlers();
-        let mut described = BTreeMap::new();
-        for handler in handlers {
-            let scheme = (
-                handler.scheme().to_owned(),
-                handler.description().to_owned(),
-            );
-            let adapted = hya_tool::host_runtime::adapt_uri_schema_handler(
-                handler,
-                Some(Arc::clone(&runtime)),
-            );
-            match schemas.clone().with_uri_handler(adapted) {
-                Ok(updated) => {
-                    schemas = updated;
-                    described.insert(scheme.0, scheme.1);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "skipping duplicate or protected ABI v2 URI handler");
-                }
-            }
-        }
-        self.schemas = schemas;
-        self.runtime.set_uri_schemes(described);
-        self
     }
 
     /// Read a process-local bundle value scoped to one session.
@@ -604,18 +537,20 @@ impl SessionEngine {
             .extend(services);
     }
 
-    /// Install async background service controls before the engine is published.
-    pub(crate) fn with_push_services(
-        mut self,
-        services: Vec<Arc<dyn crate::engine::PushService>>,
-    ) -> Self {
-        self.push_services = services;
-        self
-    }
-
     /// Hold a busy reference from acquisition until the service releases it.
-    pub(crate) fn acquire_service_lease(&self, session: SessionId) -> crate::engine::ServiceLease {
-        self.service_leases.acquire(self.bus.clone(), session)
+    ///
+    /// # Errors
+    /// Returns store errors resolving the session's lineage.
+    pub async fn acquire_service_lease(
+        &self,
+        session: SessionId,
+    ) -> Result<crate::engine::ServiceLease, CoreError> {
+        self.bundle_root(session).await?;
+        let work = self.turn_gate.bundle_sessions.start(session, false);
+        Ok(self
+            .service_leases
+            .acquire(self.bus.clone(), session)
+            .with_bundle_work(work))
     }
 
     /// Query only services on the legacy pull interface.
@@ -698,9 +633,10 @@ impl SessionEngine {
             cancelled |= service.cancel_session(session);
         }
         for result in futures::future::join_all(
-            self.push_services
-                .iter()
-                .map(|service| service.cancel_session(session)),
+            self.runtime
+                .push_services()
+                .into_iter()
+                .map(|service| async move { service.cancel_session(session).await }),
         )
         .await
         {
@@ -720,7 +656,7 @@ impl SessionEngine {
     /// Returns [`CoreError::Invalid`] if a native service reports a wait error.
     pub(crate) async fn wait_service_work_idle(&self, session: SessionId) -> Result<(), CoreError> {
         self.wait_admitted_scope_work(session).await;
-        for service in &self.push_services {
+        for service in self.runtime.push_services() {
             service
                 .wait_session_idle(session)
                 .await

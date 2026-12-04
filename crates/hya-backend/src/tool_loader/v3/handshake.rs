@@ -201,7 +201,6 @@ fn load_entry(
         encoding: request.encoding(),
         registrations,
         conduits: request.conduits,
-        #[cfg(test)]
         grants: request.granted,
         lifecycle,
     })

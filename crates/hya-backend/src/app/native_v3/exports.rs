@@ -17,11 +17,14 @@ use hya_native_v3_wire::{
     wire::{self as w, bundle as b, host as h},
 };
 use hya_tool::host_runtime::{
-    DriverReport, DriverRequest, HostError, HostRuntime, NativeDriver, ServiceHealth, UriContent,
-    UriResolveCtx, UriSchemaHandler,
+    DriverReport, DriverRequest, HostError, HostRuntime, NativeDriver, UriContent, UriResolveCtx,
+    UriSchemaHandler,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+use hya_tool::host_runtime::ServiceHealth;
 
 use super::{Peer, attach_json, decode_json};
 use crate::app::host_runtime::AppHostRuntime;
@@ -109,6 +112,10 @@ impl busy_leases::Handler<Incoming, Attachment> for BusyHost {
         {
             return Err(STATUS_NOT_FOUND.into());
         }
+        let activity = engine
+            .acquire_service_lease(session)
+            .await
+            .map_err(|_| hya_native_v3_wire::ffi::STATUS_INTERNAL)?;
         let mut state = self
             .leases
             .0
@@ -122,11 +129,7 @@ impl busy_leases::Handler<Incoming, Attachment> for BusyHost {
         let lease = state.next;
         state.held.insert(
             lease,
-            (
-                handle,
-                engine.acquire_service_lease(session),
-                engine.store().pin_projection(session),
-            ),
+            (handle, activity, engine.store().pin_projection(session)),
         );
         Ok(Packet::new(h::AcquireResponse { lease }))
     }
@@ -233,6 +236,7 @@ impl Service {
         reply.map(|_| ())
     }
 
+    #[cfg(test)]
     pub(crate) async fn health(&self) -> Result<ServiceHealth, HostError> {
         let reply = self
             .peer

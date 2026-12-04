@@ -23,7 +23,7 @@ Both connect to the same **background server** on your computer. Start a chat in
 - **Undo mistakes in one command.** Did an edit go wrong? Run `/undo` and Hya rewinds both the chat message and the files it changed on disk.
 - **Bring in helper agents.** For big jobs, Hya can spin up smaller helper agents (*subagents*) to search the codebase or work on subtasks in parallel, then report back to the main chat.
 - **Run on autopilot from scripts.** Use `hya exec` for a quick one-off answer, `hya -p` to keep working until a goal passes a check, or `hya loop` to repeat until your test command succeeds.
-- **Work from another computer.** Going out with just a laptop? Start Hya with a relay link (`hya serve start --relay ...`) and connect from anywhere (`hya --connect -`). Everything between your two machines is end-to-end encrypted.
+- **Work from another computer.** Going out with just a laptop? Start Hya with a relay link (`hya server start --relay ...`) and connect from anywhere (`hya --connect -`). Everything between your two machines is end-to-end encrypted.
 
 ## Ways to run Hya
 

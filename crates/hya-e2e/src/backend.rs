@@ -1,4 +1,4 @@
-//! Spawn and tear down a real `hya serve` process.
+//! Spawn and tear down a real `hya server` process.
 
 use std::io::{self, BufRead, BufReader};
 use std::os::unix::process::CommandExt as _;
@@ -65,7 +65,7 @@ pub struct BackendSpec {
     pub preinstall_bundles: Vec<PathBuf>,
     /// Extra environment variables passed to the backend process.
     pub env: Vec<(String, String)>,
-    /// Extra arguments appended to `hya serve --bind 127.0.0.1:0` (e.g. `--relay <url>`).
+    /// Extra arguments appended to `hya server run --bind 127.0.0.1:0` (e.g. `--relay <url>`).
     pub serve_args: Vec<String>,
     /// Built-in bundle ids disabled under `bundles.builtin.disable` in config.toml.
     pub disabled_builtin_bundles: Vec<String>,
@@ -149,7 +149,7 @@ pub(crate) struct MaterializedRoot {
 }
 
 /// Create isolated directories, write config/auth/project fixtures, and run
-/// `preinstall_bundles` without spawning `hya serve`.
+/// `preinstall_bundles` without spawning `hya server`.
 pub(crate) fn materialize_root(spec: &BackendSpec) -> Result<MaterializedRoot, E2eError> {
     if !spec.binary.is_file() {
         return Err(E2eError::Backend(format!(

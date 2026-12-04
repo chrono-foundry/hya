@@ -135,9 +135,17 @@ for each mode's behavior.
 | `/layout ...` | Manage panes in the `workspace` preset (`split`, `focus`, `close`, `reset`, `show`). |
 | `/reload` (`/reload-<target>`) | Hot-reload all resources (or just `-config`, `-keybindings`, `-theme`, `-bundles`, `-extensions`, `-mcp`, `-commands`, `-skills`, `-context`, `-layout`, `-tui`). |
 | `/refresh` | Re-fetch sessions, messages, models, skills, and commands from the server. |
-| `/reconnect` | Reconnect to (or restart) the local database daemon after `hya serve stop`. |
+| `/reconnect` | Reconnect to (or restart) the local database daemon after `hya server stop`. |
 | `/connect-remote [<link>]` / `/disconnect-remote` | Switch this TUI to a remote backend over a `hya://` relay link, or return to the local daemon. |
 | `/api [METHOD /v2/path [JSON]]` | Browse `/v2` endpoints or send a raw JSON API call directly against the connected server. |
+
+`/reload` and `/reload-bundles` publish bundle changes and activate the latest
+stateless bundles for the open session tree. If work is running anywhere in
+the tree, activation waits until the next root turn. The TUI shows
+**newer bundles installed · /reload to use them** when the session still has
+an older bundle selection. New sessions use the published bundles, and an
+existing session can adopt them on its next root turn after
+[the configured idle interval](configuration.md#bundlessession_idle_secs).
 
 ---
 

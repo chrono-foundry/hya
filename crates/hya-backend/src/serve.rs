@@ -319,7 +319,7 @@ async fn cmd_server_logs(db: &str, lines: usize, follow: bool) -> anyhow::Result
     Ok(())
 }
 
-/// The `--allow-host` names of the daemon `hya serve restart` starts: the
+/// The `--allow-host` names of the daemon `hya server restart` starts: the
 /// ones given to `restart`, else the old backend's (its discovery file).
 pub(crate) fn restart_allow_hosts(
     explicit: Vec<String>,
@@ -346,7 +346,7 @@ pub(crate) struct PreparedServer {
     runtime: crate::app::ServerRuntime,
     /// Published discovery metadata, removed before releasing database ownership.
     lock: Option<db_lock::DbLock>,
-    /// The relay host connector (joined by `--relay` or `hya serve relay
+    /// The relay host connector (joined by `--relay` or `hya server relay
     /// connect`); left after the drain.
     pub(crate) relay: crate::server::RelayHost,
 }

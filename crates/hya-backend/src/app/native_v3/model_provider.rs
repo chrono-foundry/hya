@@ -1,6 +1,6 @@
 //! Mount negotiated provider descriptors on the host HTTP codec.
 
-use crate::app::provider_kinds::ProviderKinds;
+use crate::app::provider_kinds::NativeKind;
 use std::sync::Arc;
 
 use crate::tool_loader::{Attachment, Conduit, LoadedV3, decode_v3_event, encode_v3_message};
@@ -29,15 +29,15 @@ use super::{Peer, rpc_error, scope_token};
 
 mod oauth;
 
-pub(crate) fn register(kinds: &mut ProviderKinds, bundle: &Bundle) -> anyhow::Result<()> {
+pub(super) use oauth::Flows;
+
+pub(super) fn registrations(
+    bundle: &Bundle,
+    loaded: &Arc<LoadedV3>,
+    oauth: &Arc<Flows>,
+) -> anyhow::Result<Vec<NativeKind>> {
     use w::handshake::registration::Descriptor;
-    let oauth = Arc::new(oauth::Flows::default());
-    let loaded = Arc::new(crate::tool_loader::load_bundle_v3_with_host(
-        bundle,
-        oauth.offer(),
-    )?);
-    loaded.manage_services_externally();
-    let peer = Peer::new(&loaded);
+    let peer = Peer::new(loaded);
     let mut flows = std::collections::HashMap::new();
     for registration in &loaded.description.registrations {
         if let Some(Descriptor::Oauth(facts)) = &registration.descriptor {
@@ -63,6 +63,7 @@ pub(crate) fn register(kinds: &mut ProviderKinds, bundle: &Bundle) -> anyhow::Re
             );
         }
     }
+    let mut kinds = Vec::new();
     for registration in &loaded.description.registrations {
         let Some(Descriptor::Protocol(facts)) = &registration.descriptor else {
             continue;
@@ -80,17 +81,16 @@ pub(crate) fn register(kinds: &mut ProviderKinds, bundle: &Bundle) -> anyhow::Re
             facts: facts.clone(),
             replay: replay_policy(facts.reasoning_replay)?,
         });
-        kinds.register_host_codec(
-            &bundle.identity().id,
-            ProviderKindEntry {
+        kinds.push(NativeKind {
+            entry: ProviderKindEntry {
                 protocol: Arc::new(Facts(codec.clone())),
                 auth_flow: flows.remove(&registration.handle),
             },
             codec,
-            &facts.aliases,
-        )?;
+            aliases: facts.aliases.clone(),
+        });
     }
-    Ok(())
+    Ok(kinds)
 }
 
 pub(super) fn replay_policy(code: i32) -> anyhow::Result<ReasoningReplayPolicy> {

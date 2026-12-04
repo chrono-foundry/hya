@@ -77,7 +77,10 @@ impl SessionEngine {
             .as_deref()
             .map(std::path::PathBuf::from)
             .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))?;
-        let binding = self.bind_session_runtime(session, &workdir).await?;
+        let binding = match self.active_turn_binding(session) {
+            Some(binding) => binding,
+            None => self.bind_session_runtime(session, &workdir).await?,
+        };
         let stable_id = projection
             .session
             .agent
@@ -139,7 +142,11 @@ impl SessionEngine {
         if depth == 0 {
             return Ok(());
         }
-        let hooks = self.turn_admit_hooks(session);
+        let (binding, _) = self.admission_binding(session).await?;
+        let hooks = HookChain::concat([
+            &self.global_hooks(),
+            &HookChain::new(binding.native_hooks().cloned().collect()),
+        ]);
         if !hooks.handles(HookPoint::TurnAdmit) {
             return Ok(());
         }

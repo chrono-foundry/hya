@@ -140,8 +140,12 @@ async fn prove_activation(
         .iter()
         .any(|bundle| bundle.id == id && bundle.prepared_digest == digest);
     if published {
+        let idle = body.session_idle_secs.map_or_else(
+            || "the configured idle period".to_owned(),
+            |seconds| format!("{seconds}s idle"),
+        );
         println!(
-            "activation: active in the backend (pid {}); the next turn uses it",
+            "activation: published in the backend (pid {}). Stateless bundles take effect in new sessions now and in existing sessions after /reload or {idle}",
             found.pid
         );
         return Ok(());

@@ -1,9 +1,9 @@
 //! The persistent backend daemon (ADR-0023; docs/cli.md "Backend daemon").
 //!
 //! The backend outlives its clients. A client (the TUI, bare `hya`, or
-//! `hya serve start`) looks for the running server of a database through its
+//! `hya server start`) looks for the running server of a database through its
 //! discovery file and a health probe (ADR-0022); when none answers it starts
-//! `hya serve --bind 127.0.0.1:0 --db <db>` **detached**: its own session
+//! `hya server run --bind 127.0.0.1:0 --db <db>` **detached**: its own session
 //! (`setsid`), stdin `/dev/null`, stdout and stderr appended to
 //! `<db>.server.log`. Nothing stops the daemon when the client exits; `hya
 //! serve stop` (SIGTERM, wait until the database lock is released) does. It
@@ -104,7 +104,7 @@ pub(crate) async fn start(spec: &DaemonSpec, wait: Duration) -> anyhow::Result<R
 }
 
 /// [`start`], and a daemon it starts joins the relay of `relay` (absolute
-/// paths; `hya serve start|restart --relay`). An already running server is
+/// paths; `hya server start|restart --relay`). An already running server is
 /// left as it is.
 pub(crate) async fn start_with_relay(
     spec: &DaemonSpec,
@@ -143,7 +143,7 @@ pub(crate) async fn start_with_relay(
                     // Read owner metadata while waiting for its server or exit.
                 }
                 Some(status) => anyhow::bail!(
-                    "hya serve (daemon) exited with {status} before it was ready; see {}{}",
+                    "hya server (daemon) exited with {status} before it was ready; see {}{}",
                     paths.log.display(),
                     log_tail(&paths.log)
                 ),
@@ -164,7 +164,7 @@ pub(crate) async fn start_with_relay(
             }
             anyhow::bail!(match holder {
                 Some(busy) => format!(
-                    "database {} is held by pid {}, which serves no reachable server (waited {} s); stop it (`hya serve stop --force --db {}`) or pass another --db",
+                    "database {} is held by pid {}, which serves no reachable server (waited {} s); stop it (`hya server stop --force --db {}`) or pass another --db",
                     spec.db,
                     busy.holder_pid
                         .map_or_else(|| "unknown".to_string(), |pid| pid.to_string()),
@@ -212,7 +212,7 @@ fn daemon_dir(home: Option<std::ffi::OsString>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// `hya serve --bind 127.0.0.1:0 --db <db>` (plus the spec's `--model`,
+/// `hya server run --bind 127.0.0.1:0 --db <db>` (plus the spec's `--model`,
 /// `--yolo`, `--pure`, and relay flags) run in `dir`; stdio and the session
 /// are the caller's.
 fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -> Command {
@@ -386,7 +386,7 @@ pub(crate) async fn stop(
     }
     if !force {
         anyhow::bail!(
-            "hya server pid {pid} did not stop within {} s; run `hya serve stop --force` to kill it",
+            "hya server pid {pid} did not stop within {} s; run `hya server stop --force` to kill it",
             timeout.as_secs()
         );
     }
@@ -444,7 +444,7 @@ pub(crate) fn uptime(started_at: u64) -> Duration {
     Duration::from_millis(unix_ms().saturating_sub(started_at))
 }
 
-/// The JSON `hya serve start --json` / `restart --json` print.
+/// The JSON `hya server start --json` / `restart --json` print.
 pub(crate) fn ready_json(ready: &Ready, db: &str) -> serde_json::Value {
     serde_json::json!({
         "url": ready.discovery.url,
@@ -457,7 +457,7 @@ pub(crate) fn ready_json(ready: &Ready, db: &str) -> serde_json::Value {
     })
 }
 
-/// The human line `hya serve start` / `restart` print.
+/// The human line `hya server start` / `restart` print.
 pub(crate) fn ready_line(ready: &Ready, db: &str) -> String {
     let found = &ready.discovery;
     if ready.started {
@@ -480,7 +480,7 @@ pub(crate) fn ready_line(ready: &Ready, db: &str) -> String {
 pub(crate) fn version_note(found: &Discovery) -> Option<String> {
     (found.version != env!("CARGO_PKG_VERSION")).then(|| {
         format!(
-            "note: the running server is hya {}, this is hya {}; run `hya serve restart` to switch",
+            "note: the running server is hya {}, this is hya {}; run `hya server restart` to switch",
             found.version,
             env!("CARGO_PKG_VERSION")
         )
@@ -512,7 +512,7 @@ mod tests {
         };
         assert_eq!(version_note(&found), None);
         found.version = "0.0.1".into();
-        assert!(version_note(&found).unwrap().contains("hya serve restart"));
+        assert!(version_note(&found).unwrap().contains("hya server restart"));
 
         let home = std::env::temp_dir();
         assert_eq!(daemon_dir(Some(home.clone().into_os_string())), home);

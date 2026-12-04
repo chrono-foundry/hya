@@ -29,7 +29,7 @@
 //! When the terminal TUI exits (or `hya` gets SIGINT/SIGTERM/SIGHUP) the web
 //! host is stopped (SIGTERM, SIGKILL after a grace period; it stops its tabs'
 //! TUIs itself) and `hya` exits with the TUI's status. The backend keeps
-//! running (`hya serve stop` stops it). While the TUI owns the terminal, this
+//! running (`hya server stop` stops it). While the TUI owns the terminal, this
 //! process's stdin is `/dev/null` and its stdout/stderr (web host output) go
 //! to the log file `<state dir>/hya.log`; the daemon logs to
 //! `<db>.server.log`.
@@ -181,7 +181,7 @@ pub(crate) fn check_bun(found: Option<PathBuf>) -> Result<PathBuf, String> {
             path.display()
         )),
         None => Err(
-            "Bun is required for the TUI and the WebUI but was not found: install the release with `hya update`, or install Bun from https://bun.sh or set BUN=<path>. Other subcommands (`hya serve`, `hya exec`, …) do not need it."
+            "Bun is required for the TUI and the WebUI but was not found: install the release with `hya update`, or install Bun from https://bun.sh or set BUN=<path>. Other subcommands (`hya server`, `hya exec`, …) do not need it."
                 .to_string(),
         ),
     }

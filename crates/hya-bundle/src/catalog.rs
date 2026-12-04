@@ -2,16 +2,46 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::{
-    Bundle, BundleError, ExportKind, PreparedAgent, PreparedCatalog, PreparedResource,
+    Bundle, BundleError, ExportKind, PreparedAgent, PreparedCatalog, PreparedResource, TrustTier,
     prepared::validate_bundle_hook_local_id,
 };
 
 const SEMANTIC_IDENTITY_DOMAIN_V1: &[u8] = b"hya.bundle-catalog.semantic-identity/v1";
 
+/// A single catalog entry and the provenance verified for its prepared bytes.
+#[derive(Clone)]
+pub struct BundleCatalogEntry {
+    bundle: Arc<Bundle>,
+    verified: Option<(String, TrustTier)>,
+}
+
+impl BundleCatalogEntry {
+    /// Keep the retained payload's provenance within the current entry's trust.
+    #[must_use]
+    pub fn restrict_trust(mut self, current: &Self) -> Self {
+        if let Some((_, tier)) = &mut self.verified
+            && *tier == TrustTier::Official
+            && current
+                .verified
+                .as_ref()
+                .is_none_or(|(_, tier)| *tier != TrustTier::Official)
+        {
+            *tier = TrustTier::Local;
+        }
+        self
+    }
+
+    /// The prepared bundle payload.
+    pub fn bundle(&self) -> &Bundle {
+        &self.bundle
+    }
+}
+
 /// Pure immutable catalog built only from prepared installable bundle data.
 #[derive(Debug)]
 pub struct BundleCatalog {
     bundles: Vec<Arc<Bundle>>,
+    verified: BTreeMap<String, (String, TrustTier)>,
     official: BTreeSet<String>,
     full_tool_plane: BTreeSet<String>,
     agents: BTreeMap<String, (usize, usize)>,
@@ -33,6 +63,7 @@ impl BundleCatalog {
     fn from_shared(bundles: Vec<Arc<Bundle>>) -> Result<Self, BundleError> {
         let mut catalog = Self {
             bundles,
+            verified: BTreeMap::new(),
             official: BTreeSet::new(),
             full_tool_plane: BTreeSet::new(),
             agents: BTreeMap::new(),
@@ -127,25 +158,50 @@ impl BundleCatalog {
     /// Build a catalog from verified [`PreparedCatalog`]s and record semantic
     /// identity provenance from their prepared digests and payload kinds.
     pub fn from_verified_catalogs(catalogs: &[&PreparedCatalog]) -> Result<Self, BundleError> {
-        let bundles = catalogs
-            .iter()
-            .map(|catalog| Arc::clone(&catalog.bundle))
-            .collect::<Vec<_>>();
-        let mut catalog = Self::from_shared(bundles)?;
-        catalog.official = catalogs
-            .iter()
-            .filter(|catalog| catalog.trust_tier == crate::TrustTier::Official)
-            .map(|catalog| catalog.bundle.identity().id.clone())
-            .collect();
-        catalog.full_tool_plane = catalogs
-            .iter()
-            .filter(|catalog| {
-                crate::grants_full_tool_plane_for_tier(&catalog.bundle, catalog.trust_tier)
-            })
-            .map(|catalog| catalog.bundle.identity().id.clone())
-            .collect();
-        let records = encode_verified_catalog_records(catalogs)?;
-        catalog.semantic_identity_v1 = Some(encode_semantic_identity_v1(&records)?);
+        Self::from_entries(catalogs.iter().map(|catalog| BundleCatalogEntry {
+            bundle: Arc::clone(&catalog.bundle),
+            verified: Some((catalog.digest.clone(), catalog.trust_tier)),
+        }))
+    }
+
+    /// The entries of this catalog can be retained independently of its other bundles.
+    pub fn entries(&self) -> impl Iterator<Item = BundleCatalogEntry> + '_ {
+        self.bundles.iter().map(|bundle| BundleCatalogEntry {
+            bundle: Arc::clone(bundle),
+            verified: self.verified.get(&bundle.identity().id).cloned(),
+        })
+    }
+
+    /// Index a selection of prepared entries and retain their verified provenance.
+    ///
+    /// # Errors
+    /// Returns the same catalog validation errors as [Self::from_prepared].
+    pub fn from_entries(
+        entries: impl IntoIterator<Item = BundleCatalogEntry>,
+    ) -> Result<Self, BundleError> {
+        let entries = entries.into_iter().collect::<Vec<_>>();
+        let mut catalog =
+            Self::from_shared(entries.iter().map(|e| Arc::clone(&e.bundle)).collect())?;
+        let mut records = Vec::new();
+        for entry in &entries {
+            let Some((digest, tier)) = &entry.verified else {
+                continue;
+            };
+            let bundle = entry.bundle();
+            let id = &bundle.identity().id;
+            catalog.verified.insert(id.clone(), (digest.clone(), *tier));
+            if *tier == TrustTier::Official {
+                catalog.official.insert(id.clone());
+            }
+            if crate::grants_full_tool_plane_for_tier(bundle, *tier) {
+                catalog.full_tool_plane.insert(id.clone());
+            }
+            records.push(encode_verified_catalog_record(bundle, digest, *tier)?);
+        }
+        if records.len() == entries.len() {
+            records.sort();
+            catalog.semantic_identity_v1 = Some(encode_semantic_identity_v1(&records)?);
+        }
         Ok(catalog)
     }
 
@@ -257,28 +313,21 @@ fn unknown_resource(bundle_id: &str, kind: ExportKind, reference: &str) -> Bundl
     }
 }
 
-fn encode_verified_catalog_records(
-    catalogs: &[&PreparedCatalog],
-) -> Result<Vec<Vec<u8>>, BundleError> {
-    let mut records = Vec::with_capacity(catalogs.len());
-    for catalog in catalogs {
-        let mut record = Vec::new();
-        append_bytes(&mut record, catalog.digest.as_bytes())?;
-        let mut bundles = catalog.bundles().iter().collect::<Vec<_>>();
-        bundles.sort_by(|left, right| compare_bundle_identity(left, right));
-        append_count(&mut record, bundles.len())?;
-        for bundle in bundles {
-            append_bytes(&mut record, bundle.kind().as_str().as_bytes())?;
-            append_bytes(&mut record, bundle.identity().id.as_bytes())?;
-            append_bytes(&mut record, bundle.identity().version.as_bytes())?;
-            append_bytes(&mut record, bundle.identity().publisher.as_bytes())?;
-            append_bytes(&mut record, bundle.digest().as_bytes())?;
-        }
-        record.push(u8::from(catalog.trust_tier == crate::TrustTier::Official));
-        records.push(record);
-    }
-    records.sort();
-    Ok(records)
+fn encode_verified_catalog_record(
+    bundle: &Bundle,
+    digest: &str,
+    tier: TrustTier,
+) -> Result<Vec<u8>, BundleError> {
+    let mut record = Vec::new();
+    append_bytes(&mut record, digest.as_bytes())?;
+    append_count(&mut record, 1)?;
+    append_bytes(&mut record, bundle.kind().as_str().as_bytes())?;
+    append_bytes(&mut record, bundle.identity().id.as_bytes())?;
+    append_bytes(&mut record, bundle.identity().version.as_bytes())?;
+    append_bytes(&mut record, bundle.identity().publisher.as_bytes())?;
+    append_bytes(&mut record, bundle.digest().as_bytes())?;
+    record.push(u8::from(tier == TrustTier::Official));
+    Ok(record)
 }
 
 fn encode_semantic_identity_v1(records: &[Vec<u8>]) -> Result<Vec<u8>, BundleError> {
@@ -289,27 +338,6 @@ fn encode_semantic_identity_v1(records: &[Vec<u8>]) -> Result<Vec<u8>, BundleErr
         append_bytes(&mut identity, record)?;
     }
     Ok(identity)
-}
-
-fn compare_bundle_identity(left: &Bundle, right: &Bundle) -> std::cmp::Ordering {
-    left.identity()
-        .id
-        .as_bytes()
-        .cmp(right.identity().id.as_bytes())
-        .then_with(|| {
-            left.identity()
-                .version
-                .as_bytes()
-                .cmp(right.identity().version.as_bytes())
-        })
-        .then_with(|| {
-            left.identity()
-                .publisher
-                .as_bytes()
-                .cmp(right.identity().publisher.as_bytes())
-        })
-        .then_with(|| left.kind().as_str().cmp(right.kind().as_str()))
-        .then_with(|| left.digest().as_bytes().cmp(right.digest().as_bytes()))
 }
 
 fn append_count(bytes: &mut Vec<u8>, count: usize) -> Result<(), BundleError> {

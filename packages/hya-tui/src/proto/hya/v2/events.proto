@@ -251,10 +251,10 @@ message ProjectsUpdated {}
 
 // Why the server is going away.
 message ServerStopping {
-  // `stop`: stopped on purpose (`hya serve stop`); do not start another.
-  // `restart`: `hya serve restart`; a new server of the same database
+  // `stop`: stopped on purpose (`hya server stop`); do not start another.
+  // `restart`: `hya server restart`; a new server of the same database
   // follows, attach to it. `signal`: SIGTERM/SIGINT/SIGHUP from anything
-  // else (a foreground `hya serve` interrupted, a supervisor); treat like
+  // else (a foreground `hya server` interrupted, a supervisor); treat like
   // `stop`. A stream that ends without this frame lost its server
   // unexpectedly (crash, kill, network).
   string reason = 1;

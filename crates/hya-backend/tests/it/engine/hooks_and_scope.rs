@@ -682,7 +682,7 @@ async fn text_complete_replaces_assistant_text_before_projection_finishes() {
 }
 
 #[tokio::test]
-async fn removed_plugin_hooks_leave_fresh_bindings_but_remain_live_on_old_bindings() {
+async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
     let prepared = prepare_package(BundleSource::new(
         "plugin",
         vec![SourceFile::new(
@@ -773,6 +773,16 @@ async fn removed_plugin_hooks_leave_fresh_bindings_but_remain_live_on_old_bindin
             .bundle_hooks_for_agent("hya-main")
             .is_empty()
     );
+
+    let pinned_msg = engine
+        .admit_user_prompt(session, "pinned".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        text_of(&engine.read_projection(session).await.unwrap(), pinned_msg),
+        "pinned/old"
+    );
+    engine.refresh_session_bundles(session).await.unwrap();
 
     let fresh_msg = engine
         .admit_user_prompt(session, "fresh".into())
@@ -896,7 +906,7 @@ async fn admit_hi(engine: &SessionEngine, session: SessionId) {
 }
 
 #[tokio::test]
-async fn scoped_plugin_respawn_swaps_active_and_releases_idle_sessions() {
+async fn scoped_plugin_respawn_swaps_hooks_on_each_sessions_own_bind() {
     let dir = TestDir::new("hook-follow-respawn");
 
     // Part A: Single session swaps cleanly on respawn and emits session.end only on delete.
@@ -936,7 +946,7 @@ async fn scoped_plugin_respawn_swaps_active_and_releases_idle_sessions() {
     assert_eq!(new.ends(session), 1);
     assert_eq!(h.config.ends(session), 1);
 
-    // Part B: Another session's bind releases the retired process held by an idle sibling.
+    // Part B: Each session follows its own newly bound chain.
     let root_b = subdir(&dir, "b");
     let h2 = scope_hook_harness(None).await;
     let project_b = make_project(&h2.engine, "demo-b", &[&root_b]).await;
@@ -949,13 +959,17 @@ async fn scoped_plugin_respawn_swaps_active_and_releases_idle_sessions() {
     admit_hi(&h2.engine, busy).await;
     let new_b = h2.refresh.process(1);
     assert!(
-        !old_b.alive(),
-        "idle session must not keep retired process alive"
+        old_b.alive(),
+        "the idle session still owns its captured hooks"
     );
     assert_eq!(new_b.starts(busy), 1);
     assert_eq!(new_b.starts(idle), 0, "idle session rebinds lazily");
 
     admit_hi(&h2.engine, idle).await;
+    assert!(
+        !old_b.alive(),
+        "the idle session releases the old chain at its own bind"
+    );
     assert_eq!(new_b.starts(idle), 1);
     assert!(new_b.events(idle) > 0);
     admit_hi(&h2.engine, idle).await;

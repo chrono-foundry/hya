@@ -1,5 +1,5 @@
 //! T2.38–T2.44, T2.46–T2.49 (exec side), T2.53 — headless `hya exec` golden paths
-//! (running directly against `HeadlessEnv` without booting an unused `hya serve`):
+//! (running directly against `HeadlessEnv` without booting an unused `hya server`):
 //! - live subagent notices, `--include-subagents` JSONL, 2-notice cap, stalled-worker archive,
 //! - time-budget opening & single `FINAL` header, grace cutoff, open-todo non-continuation,
 //! - announcement continuation, ignored-notice cap, DSML leak & spurious `<summary>` recovery,

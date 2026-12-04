@@ -25,8 +25,10 @@ mod reducer;
 mod rpc;
 #[cfg(unix)]
 mod tool;
+#[cfg(all(unix, test))]
+pub(crate) use tool::register_v3_tools;
 #[cfg(unix)]
-pub(crate) use tool::{register_v3_tools, wire_actor_claim};
+pub(crate) use tool::{NativeTools, prepare_v3_tools, wire_actor_claim};
 
 #[cfg(unix)]
 pub(crate) use conduit::{Conduit, ConduitItem};
@@ -35,6 +37,7 @@ pub(crate) use generation::V3Client;
 pub(crate) use host_services::HOST_MESSAGE_BYTES;
 pub(crate) use host_services::PreparedApi;
 pub(crate) use host_services::PreparedApiReply;
+pub(crate) use host_services::RUNTIME_HOST_INTERFACES;
 pub(crate) use host_services::decode_v3_event;
 #[cfg(unix)]
 pub use host_services::decode_v3_message;
@@ -109,7 +112,7 @@ pub(crate) struct LoadedV3 {
     pub registrations: Vec<(u32, u64)>,
     /// Host-to-bundle conduits granted during negotiation.
     pub conduits: Vec<hya_native_v3_wire::wire::handshake::ConduitGrant>,
-    #[cfg(all(unix, test))]
+    #[cfg(unix)]
     grants: Vec<hya_native_v3_wire::wire::handshake::InterfaceGrant>,
     #[cfg(unix)]
     lifecycle: std::sync::Arc<generation::Lifecycle>,
@@ -118,7 +121,6 @@ pub(crate) struct LoadedV3 {
 #[cfg(unix)]
 impl LoadedV3 {
     /// Whether the bundle negotiated a reverse interface.
-    #[cfg(test)]
     pub(crate) fn granted(&self, id: u32) -> bool {
         self.grants.iter().any(|grant| grant.interface_id == id)
     }

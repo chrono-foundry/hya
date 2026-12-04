@@ -15,11 +15,12 @@ use hya_native_v3_wire::domain::SessionId;
 
 use crate::server::ServerState;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct CatalogPlace {
     scope: CatalogScope,
     workdir: Option<PathBuf>,
     trusted_roots: Option<Vec<PathBuf>>,
+    binding: Option<TurnBinding>,
 }
 
 impl CatalogPlace {
@@ -29,6 +30,7 @@ impl CatalogPlace {
             scope: CatalogScope::Global,
             workdir: None,
             trusted_roots: None,
+            binding: None,
         }
     }
 
@@ -48,6 +50,7 @@ impl CatalogPlace {
                 scope,
                 workdir: directory,
                 trusted_roots: None,
+                binding: None,
             },
         })
     }
@@ -57,14 +60,27 @@ impl CatalogPlace {
         st: &ServerState,
         session: SessionId,
     ) -> Result<Self, CoreError> {
-        let (scope, workdir) = st.engine.catalog_place_for_session(session).await?;
+        Ok(Self::from_binding(
+            st,
+            st.engine.acquire_session_catalog(session).await?,
+        ))
+    }
+
+    pub(crate) fn from_binding(st: &ServerState, binding: TurnBinding) -> Self {
         Self {
-            scope,
-            workdir: Some(workdir),
-            trusted_roots: None,
+            scope: binding.scope().clone(),
+            workdir: Some(binding.workdir().to_path_buf()),
+            trusted_roots: Self::trusted_roots(st, &binding),
+            binding: Some(binding),
         }
-        .with_trust(st)
-        .await
+    }
+
+    fn trusted_roots(st: &ServerState, binding: &TurnBinding) -> Option<Vec<PathBuf>> {
+        match binding.trusted_skill_roots() {
+            Some(roots) => Some(roots.to_vec()),
+            None if st.permissions_control.is_some() => Some(Vec::new()),
+            None => None,
+        }
     }
 
     /// A plain directory (no Project), for unit tests.
@@ -74,6 +90,7 @@ impl CatalogPlace {
             scope: CatalogScope::Directory(PathBuf::from(dir)),
             workdir: Some(PathBuf::from(dir)),
             trusted_roots: None,
+            binding: None,
         }
     }
 
@@ -95,11 +112,8 @@ impl CatalogPlace {
     pub(crate) async fn with_trust(mut self, st: &ServerState) -> Result<Self, CoreError> {
         if self.workdir.is_some() {
             let binding = self.bind(st).await?;
-            self.trusted_roots = match binding.trusted_skill_roots() {
-                Some(roots) => Some(roots.to_vec()),
-                None if st.permissions_control.is_some() => Some(Vec::new()),
-                None => None,
-            };
+            self.trusted_roots = Self::trusted_roots(st, &binding);
+            self.binding = Some(binding);
         }
         Ok(self)
     }
@@ -136,6 +150,9 @@ impl CatalogPlace {
 
     /// Bind the runtime of this place (agents, the scope's bundle overlay).
     pub(crate) async fn bind(&self, st: &ServerState) -> Result<TurnBinding, CoreError> {
+        if let Some(binding) = &self.binding {
+            return Ok(binding.clone());
+        }
         st.engine
             .bind_scope_runtime(&self.scope, self.workdir().unwrap_or(Path::new("")))
             .await
@@ -155,6 +172,7 @@ mod tests {
             },
             workdir: Some(PathBuf::from("/b")),
             trusted_roots: None,
+            binding: None,
         };
         assert_eq!(place.dirs(), vec![Path::new("/b"), Path::new("/a")]);
         assert!(CatalogPlace::global().dirs().is_empty());

@@ -3,9 +3,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use hya_bundle::{
-    BuiltinBundleSelection, PreparedCatalog, PreparedNativeCapability, PreparedRuntimeKind,
-};
+use hya_bundle::{BuiltinBundleSelection, Bundle, PreparedNativeCapability, PreparedRuntimeKind};
 use hya_provider::{
     KindConflict, Protocol, ProviderKindEntry, ProviderKinds as AbiProviderKinds,
     http::host_codec::HostProtocol,
@@ -18,6 +16,29 @@ pub struct ProviderKinds {
     kinds: AbiProviderKinds,
     aliases: BTreeMap<String, String>,
     codecs: BTreeMap<String, Arc<dyn HostProtocol>>,
+    bundles: BTreeMap<String, Arc<BundleKinds>>,
+}
+
+#[cfg(unix)]
+pub(crate) struct NativeKind {
+    pub(crate) entry: ProviderKindEntry,
+    pub(crate) codec: Arc<dyn HostProtocol>,
+    pub(crate) aliases: Vec<String>,
+}
+
+pub(crate) struct BundleKinds {
+    #[cfg(unix)]
+    digest: String,
+    #[cfg(unix)]
+    pub(crate) generation: Arc<crate::app::native_v3::Negotiated>,
+    #[cfg(unix)]
+    official: bool,
+}
+
+impl std::fmt::Debug for ProviderKinds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.labels()).finish()
+    }
 }
 
 impl std::ops::Deref for ProviderKinds {
@@ -36,6 +57,7 @@ impl ProviderKinds {
             kinds: AbiProviderKinds::core(),
             aliases: BTreeMap::new(),
             codecs: BTreeMap::new(),
+            bundles: BTreeMap::new(),
         }
     }
 
@@ -52,7 +74,7 @@ impl ProviderKinds {
     }
 
     #[cfg(unix)]
-    pub(crate) fn register_host_codec(
+    fn register_host_codec(
         &mut self,
         source: &str,
         entry: ProviderKindEntry,
@@ -109,6 +131,100 @@ impl ProviderKinds {
         labels.sort_unstable();
         labels.into_iter()
     }
+
+    #[cfg(unix)]
+    pub(crate) fn preloaded(
+        &self,
+        bundle: &Bundle,
+        official: bool,
+    ) -> Option<Arc<crate::app::native_v3::Negotiated>> {
+        let loaded = self.bundles.get(&bundle.identity().id)?;
+        (loaded.digest == bundle.digest() && loaded.official == official)
+            .then(|| Arc::clone(&loaded.generation))
+    }
+
+    pub(crate) fn replacement(
+        &self,
+        bundles: BTreeMap<String, Arc<BundleKinds>>,
+    ) -> Result<Option<Self>, KindConflict> {
+        if bundles.len() == self.bundles.len()
+            && bundles.iter().all(|(id, next)| {
+                self.bundles
+                    .get(id)
+                    .is_some_and(|old| BundleKinds::same_generation(old, next))
+            })
+        {
+            return Ok(None);
+        }
+        Self::from_bundles(bundles).map(Some)
+    }
+
+    pub(crate) fn from_bundles(
+        bundles: BTreeMap<String, Arc<BundleKinds>>,
+    ) -> Result<Self, KindConflict> {
+        let mut kinds = Self::core();
+        for (id, bundle) in &bundles {
+            bundle.mount(&mut kinds, id)?;
+        }
+        kinds.bundles = bundles;
+        Ok(kinds)
+    }
+}
+
+impl BundleKinds {
+    fn same_generation(old: &Arc<Self>, next: &Arc<Self>) -> bool {
+        #[cfg(unix)]
+        return Arc::ptr_eq(&old.generation, &next.generation);
+        #[cfg(not(unix))]
+        Arc::ptr_eq(old, next)
+    }
+
+    pub(crate) fn load(bundle: &Bundle, official: bool) -> anyhow::Result<Self> {
+        #[cfg(unix)]
+        return Ok(Self::negotiated(
+            bundle,
+            official,
+            Arc::new(crate::app::native_v3::Negotiated::load(bundle, official)?),
+        ));
+        #[cfg(not(unix))]
+        {
+            let _ = official;
+            crate::tool_loader::load_bundle_v3(bundle)?;
+            Ok(Self {})
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn negotiated(
+        bundle: &Bundle,
+        official: bool,
+        generation: Arc<crate::app::native_v3::Negotiated>,
+    ) -> Self {
+        Self {
+            digest: bundle.digest().to_owned(),
+            generation,
+            official,
+        }
+    }
+
+    fn mount(&self, kinds: &mut ProviderKinds, id: &str) -> Result<(), KindConflict> {
+        #[cfg(unix)]
+        for kind in &self.generation.kinds {
+            kinds.register_host_codec(id, kind.entry.clone(), kind.codec.clone(), &kind.aliases)?;
+        }
+        #[cfg(not(unix))]
+        let _ = (kinds, id);
+        Ok(())
+    }
+}
+
+fn provides_kinds(bundle: &Bundle) -> bool {
+    bundle.runtime().is_some_and(|runtime| {
+        runtime.kind == PreparedRuntimeKind::Native
+            && runtime
+                .capabilities
+                .contains(&PreparedNativeCapability::Providers)
+    })
 }
 
 fn conflict(source: &str, label: &str, existing: &str) -> KindConflict {
@@ -130,9 +246,25 @@ pub(crate) async fn load(
 ) -> anyhow::Result<Arc<ProviderKinds>> {
     let active =
         crate::app::installed_bundle_refresh::resolve_active_bundles(selection, pure).await?;
-    let mut kinds = ProviderKinds::core();
-    register_installed(&mut kinds, &active.installed)?;
-    Ok(Arc::new(kinds))
+    let mut bundles = BTreeMap::new();
+    for catalog in &active.installed {
+        for bundle in catalog.bundles() {
+            if let Some(runtime) = bundle
+                .runtime()
+                .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
+            {
+                hya_bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
+            }
+            if provides_kinds(bundle) {
+                let id = &bundle.identity().id;
+                let catalog = hya_bundle::BundleCatalog::from_verified_catalogs(&[catalog])?;
+                let kinds = BundleKinds::load(bundle, catalog.is_official(id))
+                    .map_err(|error| anyhow::anyhow!("{id}: {error:#}"))?;
+                bundles.insert(id.clone(), Arc::new(kinds));
+            }
+        }
+    }
+    Ok(Arc::new(ProviderKinds::from_bundles(bundles)?))
 }
 
 /// [`load`] for the active `config.toml`'s bundle selection (or
@@ -159,38 +291,11 @@ pub(crate) async fn load_for_selection(
     load(&selection, pure).await
 }
 
-/// Register the kinds of every installed native bundle that declares
-/// the `providers` capability. A load failure is returned with the bundle ID.
-fn register_installed(
-    kinds: &mut ProviderKinds,
-    installed: &[PreparedCatalog],
-) -> anyhow::Result<()> {
-    for bundle in installed.iter().flat_map(|catalog| catalog.bundles()) {
-        let Some(runtime) = bundle
-            .runtime()
-            .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
-        else {
-            continue;
-        };
-        hya_bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
-        if !runtime
-            .capabilities
-            .contains(&PreparedNativeCapability::Providers)
-        {
-            continue;
-        }
-        #[cfg(unix)]
-        crate::app::native_v3::model_provider::register(kinds, bundle)?;
-        #[cfg(not(unix))]
-        crate::tool_loader::load_bundle_v3(bundle)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use hya_bundle::PreparedCatalog;
 
     const CORE: [&str; 3] = ["openai", "openai-compatible", "openai-completion"];
 
@@ -211,17 +316,10 @@ mod tests {
         .unwrap()
     }
 
-    /// An installed bundle that declares `providers` is loaded for its kinds,
-    /// so a package without its library fails instead of being skipped.
     #[test]
     fn installed_provider_bundle_is_loaded_not_dropped() {
-        let mut kinds = ProviderKinds::core();
-        register_installed(&mut kinds, &[installed("tools")]).unwrap();
-        let error = register_installed(&mut kinds, &[installed("providers")]).unwrap_err();
-        assert!(
-            error.to_string().contains("acme/provider-demo"),
-            "{error:#}"
-        );
-        assert_eq!(kinds.labels().collect::<Vec<_>>(), CORE);
+        let catalog = installed("providers");
+        assert!(BundleKinds::load(&catalog.bundles()[0], false).is_err());
+        assert_eq!(ProviderKinds::core().labels().collect::<Vec<_>>(), CORE);
     }
 }

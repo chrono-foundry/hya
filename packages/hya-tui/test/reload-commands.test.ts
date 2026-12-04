@@ -23,7 +23,7 @@ function prefs(content: object): string {
 
 function fakeClient(calls: string[], overrides: Partial<HyaClient> = {}): HyaClient {
   return {
-    refreshBundles: async () => { calls.push("refreshBundles") },
+    refreshBundles: async (_signal: AbortSignal | undefined, session?: string) => { calls.push(session ? `refreshBundles ${session}` : "refreshBundles") },
     getMcpStatus: async () => { calls.push("mcp"); return [{ name: "echo", state: "MCP_SERVER_STATE_CONNECTED" }, { name: "broken", state: "MCP_SERVER_STATE_FAILED" }] },
     listCommands: async () => { calls.push("commands"); return [{ name: "review", source: "command" }, { name: "skill:greet", source: "skill" }] },
     refreshSessionContext: async (id: string) => { calls.push(`context ${id}`); return { pending: true } },
@@ -45,7 +45,7 @@ test("/reload runs every target in order once, refreshing bundles a single time,
     readSkills: async () => { calls.push("skills"); store.setSkills(listing); return listing },
   })
   const outcomes = await reloader.run(reloadAllTargets)
-  expect(calls).toEqual(["refreshBundles", "extensions", "mcp", "commands", "skills", "context hysec_1"])
+  expect(calls).toEqual(["refreshBundles hysec_1", "extensions", "mcp", "commands", "skills", "context hysec_1"])
   expect(outcomes.map((outcome) => outcome.target)).toEqual([...reloadAllTargets])
   expect(Object.keys(customKeybindings())).toEqual(["F5"])
   expect(themeSetting()).toBe("light")

@@ -198,8 +198,8 @@ fn collect_bundle_tool_candidates(
     bundle_id: &str,
     out: &mut BTreeMap<String, ResourceCandidate>,
 ) -> Result<(), BundleError> {
-    // Native bundles register their tools into the harness ToolRegistry at
-    // startup rather than through a per-activation sidecar.
+    // Native sources expose Harness tool exports by default. An explicit
+    // bundle-local reference can select the supplying source directly.
     if catalog.bundles().iter().any(|bundle| {
         bundle.identity().id == bundle_id
             && bundle

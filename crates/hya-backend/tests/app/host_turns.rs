@@ -210,6 +210,18 @@ async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
         .publish_catalog(Arc::new(fixture))
         .unwrap();
     let catalog = fx.host.catalog_reader();
+    assert!(
+        catalog
+            .get_agent(&AgentName::new("hya-scout"), Some(fx.child))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fx.built
+        .engine()
+        .refresh_session_bundles(fx.child)
+        .await
+        .unwrap();
     let scout = catalog
         .get_agent(&AgentName::new("hya-scout"), Some(fx.child))
         .await

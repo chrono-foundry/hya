@@ -835,7 +835,7 @@ impl Harness for EngineHarness<'_> {
             models: Some(&models),
             hooks: Some(engine),
         };
-        kernel::before_round_cached(cx, &engine.rewriters, &self.transcript)
+        kernel::before_round_cached(cx, self.binding.rewriters(), &self.transcript)
             .await
             .map_err(|error| errors.into_error(error))
     }

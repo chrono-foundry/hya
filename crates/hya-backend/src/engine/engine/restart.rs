@@ -47,7 +47,9 @@ impl SessionEngine {
     /// A bundle failed to start its recovered work: startup fails as it did
     /// when the core installed recovered episodes.
     pub(crate) async fn notify_runtime_restored(&self) -> Result<(), CoreError> {
-        self.global_hooks()
+        let global = self.global_hooks();
+        let native = self.runtime.native_hook_chain(false);
+        crate::engine::HookChain::concat([Some(&global), native.as_deref()].into_iter().flatten())
             .runtime_restored()
             .await
             .map_err(|error| CoreError::Tool(std::sync::Arc::new(error.into())))

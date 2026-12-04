@@ -18,6 +18,11 @@
     "bundles": {
       "type": "object",
       "properties": {
+        "session_idle_secs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 3600
+        },
         "builtin": {
           "type": "object",
           "properties": {
@@ -46,7 +51,10 @@
       "propertyNames": {
         "anyOf": [
           {
-            "const": "builtin"
+            "enum": [
+              "builtin",
+              "session_idle_secs"
+            ]
           },
           {
             "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"

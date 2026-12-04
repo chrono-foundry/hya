@@ -1,4 +1,4 @@
-//! `hya serve --relay` and `hya serve relay …` (ADR-0025): joins an in-process
+//! `hya server run --relay` and `hya relay …` (ADR-0025): joins an in-process
 //! relay, prints its link once, persists identity, and rejoins across restart.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]

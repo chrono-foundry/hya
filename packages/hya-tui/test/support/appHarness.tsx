@@ -3,7 +3,7 @@
  *
  * Exercises the real Solid/OpenTUI component tree, real `HyaClient`
  * serialization/SSE decoding, real `createController`, and real
- * `createStructureController` without spawning `hya serve`, SQLite, or a PTY.
+ * `createStructureController` without spawning `hya server`, SQLite, or a PTY.
  */
 import type { RGBA } from "@opentui/core"
 import type { KeyInput, MouseButton } from "@opentui/core/testing"

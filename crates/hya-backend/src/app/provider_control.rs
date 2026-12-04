@@ -10,10 +10,13 @@
 //! concurrent rebuilds never lose each other's routes.
 
 use crate::app::provider_kinds::ProviderKinds;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
+
+use crate::core::CoreError;
 use crate::engine::SessionEngine;
 use crate::server::{
     PROVIDER_CONTROL_FAILURE, PROVIDER_INVALID_REQUEST, PROVIDER_NOT_FOUND, ProviderChange,
@@ -46,8 +49,25 @@ impl ModelsRevision {
 #[derive(Clone)]
 pub struct ProviderManager {
     engine: Arc<SessionEngine>,
-    kinds: Arc<ProviderKinds>,
+    kinds: Arc<ArcSwap<ProviderKinds>>,
     lock: Arc<tokio::sync::Mutex<Option<ModelsRevision>>>,
+}
+
+pub(crate) struct PreparedProviderPublication<'a> {
+    manager: &'a ProviderManager,
+    _guard: tokio::sync::MutexGuard<'a, Option<ModelsRevision>>,
+    kinds: Arc<ProviderKinds>,
+    router: Arc<hya_provider::ProviderRouter>,
+    catalog: Arc<hya_provider::ProviderCatalogSnapshot>,
+}
+
+impl PreparedProviderPublication<'_> {
+    pub(crate) fn publish(&self) {
+        self.manager
+            .engine
+            .publish_provider_catalog(Arc::clone(&self.router), Arc::clone(&self.catalog));
+        self.manager.kinds.store(Arc::clone(&self.kinds));
+    }
 }
 
 fn failure(error: impl std::fmt::Display) -> ProviderControlError {
@@ -137,9 +157,59 @@ impl ProviderManager {
     pub fn new(engine: Arc<SessionEngine>, kinds: Arc<ProviderKinds>) -> Self {
         Self {
             engine,
-            kinds,
+            kinds: Arc::new(ArcSwap::from(kinds)),
             lock: Arc::new(tokio::sync::Mutex::new(ModelsRevision::read().ok())),
         }
+    }
+
+    /// Stage the routes while holding the provider mutation lock through publication.
+    pub(crate) async fn prepare_bundle_publication(
+        &self,
+        bundles: BTreeMap<String, Arc<crate::app::provider_kinds::BundleKinds>>,
+    ) -> Result<Option<PreparedProviderPublication<'_>>, CoreError> {
+        let guard = self.lock.lock().await;
+        let Some(kinds) = self
+            .kinds
+            .load()
+            .replacement(bundles)
+            .map_err(|error| CoreError::Invalid(error.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let rebuilt = self
+            .build_catalog(&kinds)
+            .await
+            .map_err(|error| CoreError::Invalid(format!("rebuild provider routes: {error:#}")))?;
+        Ok(Some(PreparedProviderPublication {
+            manager: self,
+            _guard: guard,
+            kinds: Arc::new(kinds),
+            router: Arc::new(rebuilt.router),
+            catalog: rebuilt.catalog,
+        }))
+    }
+
+    async fn build_catalog(
+        &self,
+        kinds: &ProviderKinds,
+    ) -> anyhow::Result<config::ProviderRebuild> {
+        let snapshot = self.engine.provider_snapshot();
+        config::rebuild_providers(
+            None,
+            DiscoverMode::Never,
+            snapshot.catalog(),
+            snapshot.router(),
+            kinds,
+        )
+        .await
+    }
+
+    async fn rebuild_catalog(&self, kinds: &ProviderKinds) -> anyhow::Result<bool> {
+        let rebuilt = self.build_catalog(kinds).await?;
+        let changed = self.engine.provider_snapshot().catalog() != rebuilt.catalog.as_ref();
+        self.engine
+            .publish_provider_catalog(Arc::new(rebuilt.router), rebuilt.catalog);
+        Ok(changed)
     }
 
     /// Run the startup background refresh for `pending` providers under the
@@ -150,12 +220,16 @@ impl ProviderManager {
     /// Returns route-build failures.
     pub(crate) async fn refresh_pending(
         &self,
-        pending: Vec<PendingCatalogDiscovery>,
+        mut pending: Vec<PendingCatalogDiscovery>,
     ) -> anyhow::Result<bool> {
         if pending.is_empty() {
             return Ok(false);
         }
         let _guard = self.lock.lock().await;
+        let kinds = self.kinds.load_full();
+        for entry in &mut pending {
+            entry.kinds = Arc::clone(&kinds);
+        }
         let snapshot = self.engine.provider_snapshot();
         let (router, catalog) =
             config::refresh_pending_catalogs(pending, snapshot.catalog(), snapshot.router())
@@ -178,7 +252,7 @@ impl ProviderManager {
             mode,
             snapshot.catalog(),
             snapshot.router(),
-            &self.kinds,
+            &self.kinds.load_full(),
         )
         .await
         .map_err(failure)?;
@@ -230,19 +304,10 @@ impl ProviderControl for ProviderManager {
             if previous.as_ref() == Some(&revision) {
                 return Ok(false);
             }
-            let snapshot = self.engine.provider_snapshot();
-            let rebuilt = config::rebuild_providers(
-                None,
-                DiscoverMode::Never,
-                snapshot.catalog(),
-                snapshot.router(),
-                &self.kinds,
-            )
-            .await
-            .map_err(failure)?;
-            let changed = snapshot.catalog() != rebuilt.catalog.as_ref();
-            self.engine
-                .publish_provider_catalog(Arc::new(rebuilt.router), rebuilt.catalog);
+            let changed = self
+                .rebuild_catalog(&self.kinds.load_full())
+                .await
+                .map_err(failure)?;
             *previous = Some(revision);
             Ok(changed)
         })
@@ -270,14 +335,15 @@ impl ProviderControl for ProviderManager {
     }
 
     fn list_protocols(&self) -> Vec<ProviderProtocol> {
-        self.kinds
+        let kinds = self.kinds.load();
+        kinds
             .labels()
             .filter_map(|label| {
-                let protocol = self.kinds.protocol(label)?;
+                let protocol = kinds.protocol(label)?;
                 (protocol.kind() == label).then(|| ProviderProtocol {
                     kind: label.to_string(),
                     description: protocol.description().to_string(),
-                    supports_oauth: self.kinds.supports_oauth(label),
+                    supports_oauth: kinds.supports_oauth(label),
                 })
             })
             .collect()
@@ -324,7 +390,7 @@ impl ProviderControl for ProviderManager {
                     .as_deref()
                     .map_or(SavedProviderKey::Keep, SavedProviderKey::Set),
                 None,
-                &self.kinds,
+                &self.kinds.load_full(),
             )
             .await;
             // The declaration is written before the credential update, which may fail.
