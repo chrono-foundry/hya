@@ -348,10 +348,14 @@ export class FakeBackend {
     this.globalStreams.clear()
   }
 
-  /** Append a completed user+assistant exchange to `sessionId` and notify streams. */
-  emitReply(sessionId: string, userText: string, reply: { text: string; reasoning?: string; finish?: string; model?: string; agent?: string }): void {
+  /**
+   * Append a completed user+assistant exchange to `sessionId` and notify
+   * streams. `userId` is the turn's ID when it answers a `CreateTurn` (the
+   * server names a turn after its user message), so the TUI can match the
+   * reply even when it arrives before the `CreateTurn` response.
+   */
+  emitReply(sessionId: string, userText: string, reply: { text: string; reasoning?: string; finish?: string; model?: string; agent?: string }, userId = `msg_u${++this.messageCounter}`): void {
     const session = this.sessions.find((s) => s.id === sessionId)
-    const userId = `msg_u${++this.messageCounter}`
     const asstId = `msg_a${++this.messageCounter}`
     const model = reply.model ?? (session?.model?.providerId && session.model.modelId ? `${session.model.providerId}/${session.model.modelId}` : "fake/model")
     const agent = reply.agent ?? session?.agent ?? "hya-main"

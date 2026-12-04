@@ -4,6 +4,7 @@
  * dev tools (state, request log). It outlives TUI restarts, so the mock
  * state does too.
  */
+import { join } from "node:path"
 import { tuiCatalogEntry, type BundleSource, type TuiCatalogEntry } from "./bundles"
 import { FakeBackend, type FakeBackendSeed } from "./mock/backend"
 import { watchTrees } from "./watch"
@@ -22,6 +23,8 @@ export interface BundleState {
 }
 
 export interface DevState {
+  /** The terminal page running the TUI. */
+  tui?: string
   /** The session the TUI streams most recently, which a restarted TUI reopens. */
   session?: string
   bundles: BundleState[]
@@ -34,6 +37,8 @@ export interface DevServerOptions {
   bundles?: BundleSource[]
   /** Rebuild a bundle's TUI row when a file in its folder changes. */
   watch?: boolean
+  /** The terminal page running the TUI, embedded by the dev page at `/`. */
+  tuiUrl?: string
 }
 
 export interface DevServer {
@@ -110,7 +115,7 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
   }
   const unwatch = options.watch && sources.length ? watchTrees(sources.map((s) => s.dir), () => reloadBundles()) : undefined
 
-  const state = (): DevState => ({ ...(session ? { session } : {}), bundles: [...bundles.values()] })
+  const state = (): DevState => ({ ...(options.tuiUrl ? { tui: options.tuiUrl } : {}), ...(session ? { session } : {}), bundles: [...bundles.values()] })
 
   const server = Bun.serve({
     hostname: options.hostname ?? "127.0.0.1",
@@ -119,6 +124,7 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
     idleTimeout: 0,
     async fetch(request) {
       const url = new URL(request.url)
+      if (url.pathname === "/") return new Response(Bun.file(join(import.meta.dir, "page.html")))
       if (url.pathname === "/__dev/state") return Response.json(state())
       if (url.pathname === "/__dev/log") return logStream(request.signal)
       if (!url.pathname.startsWith("/v2/")) return new Response("not found", { status: 404 })

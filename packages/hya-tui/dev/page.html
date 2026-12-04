@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>hya TUI dev</title>
+<style>
+  :root { color-scheme: dark; --bg: #0f1115; --panel: #161a21; --line: #262c36; --text: #d6dae1; --muted: #8b93a1; --ok: #6cc28a; --bad: #e5737a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: grid; grid-template-columns: 1fr 380px; background: var(--bg); color: var(--text); font: 13px/1.45 ui-sans-serif, system-ui, sans-serif; }
+  iframe { width: 100%; height: 100%; border: 0; background: #000; }
+  aside { display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); background: var(--panel); }
+  h1 { margin: 0; padding: 10px 14px; font-size: 14px; border-bottom: 1px solid var(--line); }
+  h2 { margin: 0; padding: 8px 14px 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  section { padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+  section.grow { flex: 1; min-height: 0; display: flex; flex-direction: column; border-bottom: 0; }
+  ul { list-style: none; margin: 0; padding: 0 14px; }
+  li { padding: 2px 0; font: 12px/1.4 ui-monospace, monospace; overflow-wrap: anywhere; }
+  .grow ul { overflow: auto; flex: 1; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+</style>
+</head>
+<body>
+<iframe id="tui" title="TUI"></iframe>
+<aside>
+  <h1>hya TUI dev</h1>
+  <section><h2>Session</h2><ul><li id="session" class="muted">none yet</li></ul></section>
+  <section><h2>Bundle TUIs</h2><ul id="bundles"></ul></section>
+  <section class="grow"><h2>Log</h2><ul id="log"></ul></section>
+</aside>
+<script>
+  const $ = (id) => document.getElementById(id)
+  const item = (text, cls) => { const li = document.createElement("li"); li.textContent = text; if (cls) li.className = cls; return li }
+
+  async function refresh() {
+    const state = await (await fetch("/__dev/state")).json()
+    if (!$("tui").src && state.tui) $("tui").src = state.tui
+    $("session").textContent = state.session ?? "none yet"
+    $("bundles").replaceChildren(...(state.bundles.length
+      ? state.bundles.map((b) => item(b.error ? `✗ ${b.id}: ${b.error}` : `✓ ${b.id} ${b.digest.slice(0, 8)}`, b.error ? "bad" : "ok"))
+      : [item("none (pass --bundles or --bundle)", "muted")]))
+  }
+
+  function show(entry) {
+    const time = entry.at.slice(11, 19)
+    const line = entry.kind === "bundle"
+      ? item(`${time} ↻ ${entry.id} ${entry.error ? entry.error : "reloaded"}`, entry.error ? "bad" : "ok")
+      : item(`${time} ${entry.method} ${entry.path} ${entry.status} ${entry.ms}ms`, entry.status >= 400 ? "bad" : "")
+    $("log").prepend(line)
+    while ($("log").childElementCount > 300) $("log").lastElementChild.remove()
+    if (entry.kind === "bundle" || entry.path?.includes("/events/stream")) void refresh()
+  }
+
+  new EventSource("/__dev/log").onmessage = (event) => show(JSON.parse(event.data))
+  void refresh()
+</script>
+</body>
+</html>

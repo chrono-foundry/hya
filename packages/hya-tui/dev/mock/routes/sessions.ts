@@ -81,7 +81,7 @@ export async function sessionRoutes(b: FakeBackend, { method, url, pathname, bod
       if (b.seed.autoReply !== undefined) {
         const out = typeof b.seed.autoReply === "function" ? b.seed.autoReply(text, id) : b.seed.autoReply
         const replyObj = typeof out === "string" ? { text: out } : out
-        queueMicrotask(() => b.emitReply(id, text, replyObj))
+        queueMicrotask(() => b.emitReply(id, text, replyObj, turnId))
       }
       return jsonResponse({ turn: { id: turnId, state: "TURN_STATE_RUNNING" } })
     }
