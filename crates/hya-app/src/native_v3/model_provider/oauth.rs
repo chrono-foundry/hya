@@ -392,6 +392,8 @@ impl Flow {
                         None => login.as_ref().and_then(|login| login.client_id.clone()),
                     },
                     host_id,
+                    login_hint: None,
+                    id_token_hint: None,
                 }),
                 None,
                 context,
@@ -435,6 +437,9 @@ impl Flow {
                         .map(|(_, credential)| credential);
                     return result
                         .ok_or_else(|| protocol_error("invalid OAuth credential receipt"));
+                }
+                Outcome::Revoked(_) => {
+                    return Err(protocol_error("unexpected OAuth revocation outcome"));
                 }
                 Outcome::PollAfterMillis(delay) => {
                     tokio::time::sleep(Duration::from_millis(delay.max(1))).await
