@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use hya_api::v2 as pb;
-use hya_api::v2::bundle_api_server::BundleApi as _;
+use hya_api::v2::bundle_api_client::BundleApiClient;
 use hya_engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     EventBus, RuntimeSource, RuntimeSourceId, SessionEngine, SourceApi,
@@ -353,8 +353,8 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
     }
 
     // gRPC passthrough preserves status as data and maps host errors canonically.
-    let grpc = V2Grpc::new(state);
-    let g_req = |method: &str, path: &str, body: Option<pbjson_types::Value>| {
+    let mut grpc = BundleApiClient::new(V2Grpc::new(state));
+    let g_req = |method: &str, path: &str, body: Option<hya_api::protobuf::Value>| {
         tonic::Request::new(pb::InvokeGlobalBundleApiRequest {
             body_json: None,
             bundle: BUNDLE.into(),
@@ -536,7 +536,7 @@ async fn native_bundle_apis_dispatch_uniformly_over_http_and_grpc() {
     ));
     let state = state_of(engine, std::env::temp_dir());
     let app = router(state.clone());
-    let grpc = V2Grpc::new(state);
+    let mut grpc = BundleApiClient::new(V2Grpc::new(state));
 
     let listed = ok_get(&app, "/v2/bundle-apis").await;
     let apis = listed["apis"].as_array().unwrap();

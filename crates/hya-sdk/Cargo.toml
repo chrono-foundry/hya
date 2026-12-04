@@ -13,7 +13,6 @@ workspace = true
 [dependencies]
 futures = { workspace = true }
 hya-api = { workspace = true }
-pbjson-types = { workspace = true }
 eventsource-stream = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

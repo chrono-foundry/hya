@@ -223,20 +223,20 @@ pub(crate) fn reverted_file(file: &hya_proto::FileRestore) -> pb::RevertedFile {
 }
 
 /// Unix milliseconds → wire timestamp.
-pub(crate) fn timestamp(millis: i64) -> Option<pbjson_types::Timestamp> {
-    Some(pbjson_types::Timestamp {
+pub(crate) fn timestamp(millis: i64) -> Option<hya_api::protobuf::Timestamp> {
+    Some(hya_api::protobuf::Timestamp {
         seconds: millis.div_euclid(1000),
         nanos: (millis.rem_euclid(1000) * 1_000_000) as i32,
     })
 }
 
 /// Convert a JSON object into the wire `Struct` form.
-pub(crate) fn to_struct(value: serde_json::Value) -> pbjson_types::Struct {
+pub(crate) fn to_struct(value: serde_json::Value) -> hya_api::protobuf::Struct {
     let map = match value {
         serde_json::Value::Object(map) => map,
         _ => serde_json::Map::new(),
     };
-    pbjson_types::Struct {
+    hya_api::protobuf::Struct {
         fields: map
             .into_iter()
             .map(|(key, value)| (key, to_pb_value(value)))
@@ -244,24 +244,24 @@ pub(crate) fn to_struct(value: serde_json::Value) -> pbjson_types::Struct {
     }
 }
 
-pub(crate) fn to_pb_value(value: serde_json::Value) -> pbjson_types::Value {
-    use pbjson_types::value::Kind;
+pub(crate) fn to_pb_value(value: serde_json::Value) -> hya_api::protobuf::Value {
+    use hya_api::protobuf::value::Kind;
     use serde_json::Value as Json;
     let kind = match value {
         Json::Null => Kind::NullValue(0),
         Json::Bool(flag) => Kind::BoolValue(flag),
         Json::Number(number) => Kind::NumberValue(number.as_f64().unwrap_or(0.0)),
         Json::String(text) => Kind::StringValue(text),
-        Json::Array(items) => Kind::ListValue(pbjson_types::ListValue {
+        Json::Array(items) => Kind::ListValue(hya_api::protobuf::ListValue {
             values: items.into_iter().map(to_pb_value).collect(),
         }),
         Json::Object(map) => Kind::StructValue(to_struct(Json::Object(map))),
     };
-    pbjson_types::Value { kind: Some(kind) }
+    hya_api::protobuf::Value { kind: Some(kind) }
 }
 
 /// Convert a wire `Struct` back into a JSON object.
-pub(crate) fn from_struct(value: &pbjson_types::Struct) -> serde_json::Value {
+pub(crate) fn from_struct(value: &hya_api::protobuf::Struct) -> serde_json::Value {
     serde_json::Value::Object(
         value
             .fields
@@ -271,8 +271,8 @@ pub(crate) fn from_struct(value: &pbjson_types::Struct) -> serde_json::Value {
     )
 }
 
-fn from_pb_value(value: &pbjson_types::Value) -> serde_json::Value {
-    use pbjson_types::value::Kind;
+fn from_pb_value(value: &hya_api::protobuf::Value) -> serde_json::Value {
+    use hya_api::protobuf::value::Kind;
     use serde_json::Value as Json;
     match value.kind.as_ref() {
         Some(Kind::NullValue(_)) | None => Json::Null,

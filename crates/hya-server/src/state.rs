@@ -287,14 +287,6 @@ impl AppState {
         self.reconfigured()
     }
 
-    /// Control whether default first-party bundle prompt-template commands are
-    /// loaded (disabled in bare mode so zero builtin bundles are touched).
-    #[must_use]
-    pub fn with_core_commands(mut self, enabled: bool) -> Self {
-        self.bundle_commands = if enabled { None } else { Some(Arc::from([])) };
-        self.reconfigured()
-    }
-
     /// Set the agent selected by default when a workdir does not configure one.
     #[must_use]
     pub fn with_default_agent(mut self, agent: Option<String>) -> Self {
@@ -332,11 +324,6 @@ impl AppState {
             .await
     }
 
-    /// Number of process-local permission and question requests still awaiting
-    /// a client reply.
-    pub(crate) async fn pending_interactions(&self) -> usize {
-        self.permission_requests.count().await + self.question_requests.count().await
-    }
     /// Attach the user-question receiver and start the pending-question bridge.
     #[must_use]
     pub fn with_question_requests(mut self, rx: mpsc::UnboundedReceiver<QuestionRequest>) -> Self {
@@ -402,12 +389,6 @@ impl AppState {
     #[must_use]
     pub fn streams(&self) -> StreamShutdown {
         self.streams.clone()
-    }
-
-    /// Clone the catalog-update publisher for background refresh tasks.
-    #[must_use]
-    pub fn catalog_updates_sender(&self) -> broadcast::Sender<Value> {
-        self.catalog_updates.clone()
     }
 }
 

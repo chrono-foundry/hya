@@ -19,9 +19,9 @@ use super::{V2Error, catalog_scope};
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
         .route("/v2/agent-models", get(list_agent_models))
-        .route("/v2/agent-models/:agent_id", put(set_agent_model))
+        .route("/v2/agent-models/{agent_id}", put(set_agent_model))
         .route(
-            "/v2/agent-models/:agent_id/configuration",
+            "/v2/agent-models/{agent_id}/configuration",
             put(save_agent_model_configuration),
         )
         .route(
@@ -29,10 +29,10 @@ pub(crate) fn router() -> Router<ServerState> {
             get(list_model_effort_preferences),
         )
         .route(
-            "/v2/model-effort-preferences/:provider_id/:model_id",
+            "/v2/model-effort-preferences/{provider_id}/{model_id}",
             put(set_model_effort_preference),
         )
-        .route("/v2/agent-efforts/:agent_id", put(set_agent_effort))
+        .route("/v2/agent-efforts/{agent_id}", put(set_agent_effort))
 }
 fn selection(identity: &AgentModelIdentity) -> pb::AgentModelSelection {
     pb::AgentModelSelection {

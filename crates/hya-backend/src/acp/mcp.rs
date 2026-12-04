@@ -68,15 +68,24 @@ impl Peers {
         let transport = tonic::transport::Endpoint::from_shared(url.to_owned())?
             .connect()
             .await?;
-        let mut lease = pb::mcp_client::McpClient::new(transport)
-            .open_mcp_session(pb::OpenMcpSessionRequest {
-                workdir: cwd.to_string_lossy().into_owned(),
-                model,
-                peers,
-                session: session.unwrap_or_default().to_owned(),
-                ephemeral: session.is_none(),
-                temp_chat,
-            })
+        let mut grpc = tonic::client::Grpc::new(transport);
+        grpc.ready()
+            .await
+            .map_err(|error| tonic::Status::unknown(format!("Service was not ready: {error}")))?;
+        let request = pb::OpenMcpSessionRequest {
+            workdir: cwd.to_string_lossy().into_owned(),
+            model,
+            peers,
+            session: session.unwrap_or_default().to_owned(),
+            ephemeral: session.is_none(),
+            temp_chat,
+        };
+        let mut lease: tonic::Streaming<pb::OpenMcpSessionResponse> = grpc
+            .server_streaming(
+                tonic::Request::new(request),
+                tonic::codegen::http::uri::PathAndQuery::from_static("/hya.v2.Mcp/OpenMcpSession"),
+                tonic::codec::ProstCodec::default(),
+            )
             .await?
             .into_inner();
         let id = lease

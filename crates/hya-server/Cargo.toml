@@ -34,7 +34,6 @@ tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 futures = { workspace = true }
 libc = { workspace = true }
-pbjson-types = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }
 tonic = { workspace = true }
@@ -47,6 +46,7 @@ tower-http = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+hya-api = { workspace = true, features = ["client"] }
 hya-sdk = { workspace = true }
 hya-bundle-prepare = { workspace = true }
 hya-provider-test-support = { workspace = true }

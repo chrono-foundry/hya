@@ -5,7 +5,6 @@
 //! [`WS_CLOSE_ERROR_BASE`]` + code` after a final `RelayError` frame, and
 //! [`WS_CLOSE_UNSUPPORTED_DATA`] when the client sent a text frame.
 
-use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -148,7 +147,7 @@ where
             message = ws_rx.next(), if to_core.is_some() => {
                 let item = match message {
                     Some(Ok(Message::Binary(bytes))) => {
-                        Rx::decode(bytes.as_slice()).map_err(TransportError::from)
+                        Rx::decode(bytes).map_err(TransportError::from)
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     Some(Ok(Message::Text(_))) => {
@@ -201,14 +200,14 @@ async fn write_loop<Tx>(
 {
     let mut close = CloseFrame {
         code: 1000,
-        reason: Cow::Borrowed(""),
+        reason: "".into(),
     };
     while let Some(message) = out_rx.recv().await {
         if let Some(error) = message.final_error() {
             close = error_close(error.error_code(), &error.message);
         }
         if ws_tx
-            .send(Message::Binary(message.encode_to_vec()))
+            .send(Message::Binary(message.encode_to_vec().into()))
             .await
             .is_err()
         {
@@ -218,14 +217,14 @@ async fn write_loop<Tx>(
     if text_received.load(Ordering::SeqCst) {
         close = CloseFrame {
             code: WS_CLOSE_UNSUPPORTED_DATA,
-            reason: Cow::Borrowed("binary frames only"),
+            reason: "binary frames only".into(),
         };
     }
     let _ = ws_tx.send(Message::Close(Some(close))).await;
 }
 
 /// The close frame after a final relay error: `4000 + code`.
-fn error_close(code: RelayErrorCode, message: &str) -> CloseFrame<'static> {
+fn error_close(code: RelayErrorCode, message: &str) -> CloseFrame {
     let code = match code {
         RelayErrorCode::Unspecified => RelayErrorCode::Unknown,
         code => code,
@@ -236,7 +235,7 @@ fn error_close(code: RelayErrorCode, message: &str) -> CloseFrame<'static> {
     }
     CloseFrame {
         code: WS_CLOSE_ERROR_BASE + code as u16,
-        reason: Cow::Owned(message[..end].to_owned()),
+        reason: message[..end].into(),
     }
 }
 

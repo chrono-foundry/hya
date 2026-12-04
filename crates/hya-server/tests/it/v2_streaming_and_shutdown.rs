@@ -506,18 +506,16 @@ async fn global_stream_pushes_root_session_list_and_hides_children_over_sse_and_
 
 async fn public_delete(state: AppState, session: SessionId, grpc: bool) -> Result<(), String> {
     if grpc {
-        pb::session_server::Session::delete_session(
-            &V2Grpc::new(state),
-            tonic::Request::new(pb::DeleteSessionRequest {
+        pb::session_client::SessionClient::new(V2Grpc::new(state))
+            .delete_session(pb::DeleteSessionRequest {
                 session: session.to_string(),
-            }),
-        )
-        .await
-        .map(|_| ())
-        .map_err(|e| {
-            assert_eq!(e.code(), tonic::Code::InvalidArgument);
-            e.message().to_owned()
-        })
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                assert_eq!(e.code(), tonic::Code::InvalidArgument);
+                e.message().to_owned()
+            })
     } else {
         let (s, body) = del(&router(state), &format!("/v2/sessions/{session}")).await;
         if s == StatusCode::OK {

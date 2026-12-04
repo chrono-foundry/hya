@@ -21,7 +21,7 @@ eventsource-stream = { workspace = true }
 flate2 = "1"
 futures = { workspace = true }
 heck = "0.5"
-hya-api = { workspace = true }
+hya-api = { workspace = true, features = ["client"] }
 hya-app = { workspace = true }
 hya-bundle = { workspace = true }
 hya-bundle-tooling = { workspace = true }

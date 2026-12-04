@@ -27,13 +27,13 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v2/pty/shells", get(list_shells))
         .route("/v2/pty", post(create_pty))
         .route(
-            "/v2/pty/:id",
+            "/v2/pty/{id}",
             get(get_pty)
                 .put(axum::routing::put(update_pty))
                 .delete(delete_pty),
         )
-        .route("/v2/pty/:id/connect-token", post(connect_token))
-        .route("/v2/pty/:id/connect", get(connect))
+        .route("/v2/pty/{id}/connect-token", post(connect_token))
+        .route("/v2/pty/{id}/connect", get(connect))
 }
 
 fn pty_session(info: &crate::support::pty_state::PtyInfo) -> pb::PtySession {
@@ -286,7 +286,7 @@ async fn send_frame(
 ) -> Result<(), axum::Error> {
     let message = pb::PtyServerFrame { frame: Some(frame) };
     let text = serde_json::to_string(&message).unwrap_or_default();
-    tx.send(Message::Text(text)).await
+    tx.send(Message::Text(text.into())).await
 }
 
 #[cfg(test)]

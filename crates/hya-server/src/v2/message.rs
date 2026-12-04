@@ -18,13 +18,13 @@ use super::session::parse_session;
 
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
-        .route("/v2/sessions/:id/messages", get(list_messages))
-        .route("/v2/sessions/:id/messages/:message", get(get_message))
+        .route("/v2/sessions/{id}/messages", get(list_messages))
+        .route("/v2/sessions/{id}/messages/{message}", get(get_message))
         .route(
-            "/v2/sessions/:id/messages/:message/parts/:part",
+            "/v2/sessions/{id}/messages/{message}/parts/{part}",
             axum::routing::delete(delete_message_part),
         )
-        .route("/v2/sessions/:id/todo", get(get_session_todo))
+        .route("/v2/sessions/{id}/todo", get(get_session_todo))
 }
 
 async fn list_messages(

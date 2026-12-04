@@ -21,13 +21,13 @@ use super::V2Error;
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
         .route("/v2/interactions", get(list_interactions))
-        .route("/v2/interactions/:id/respond", post(respond_interaction))
+        .route("/v2/interactions/{id}/respond", post(respond_interaction))
         .route(
-            "/v2/interactions/:id/members",
+            "/v2/interactions/{id}/members",
             get(list_interaction_members),
         )
         .route("/v2/permissions/grants", get(list_session_grants))
-        .route("/v2/permissions/grants/:id", delete(revoke_session_grant))
+        .route("/v2/permissions/grants/{id}", delete(revoke_session_grant))
 }
 
 async fn list_interactions(

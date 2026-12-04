@@ -23,23 +23,23 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v2/agents", get(list_agents))
         .route("/v2/models", get(list_models))
         .route("/v2/bundles", get(list_bundles))
-        .route("/v2/bundles:verb", post(bundle_verb))
+        .route("/v2/bundles:{verb}", post(bundle_verb))
         .route("/v2/providers", get(list_providers))
         .route(
-            "/v2/providers/:provider_id",
+            "/v2/providers/{provider_id}",
             get(get_provider).put(super::providers::upsert_provider),
         )
         .route(
-            "/v2/providers/:provider_id/refresh",
+            "/v2/providers/{provider_id}/refresh",
             post(super::providers::refresh_provider),
         )
         .route(
-            "/v2/providers/:provider_id/models",
+            "/v2/providers/{provider_id}/models",
             put(super::providers::set_provider_model)
                 .delete(super::providers::remove_provider_model),
         )
         .route(
-            "/v2/providers/:provider_id/test",
+            "/v2/providers/{provider_id}/test",
             post(super::providers::test_provider_model),
         )
         .route("/v2/commands", get(list_commands))
@@ -49,13 +49,12 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v2/tui-extensions", get(list_tui_extensions))
         .route("/v2/runtime/schemas", get(list_runtime_schemas))
         .route("/v2/permissions/rules", get(list_saved_rules))
-        .route("/v2/permissions/rules/:rule", delete(delete_saved_rule))
+        .route("/v2/permissions/rules/{rule}", delete(delete_saved_rule))
 }
 
-/// `POST /v2/bundles:<verb>`: the router reads `:refresh` in
-/// `/v2/bundles:refresh` as a path parameter, so every custom verb of
-/// `/v2/bundles` (`refresh`, `install`, `uninstall`, `set-enabled`) shares
-/// one route and is dispatched here.
+/// `POST /v2/bundles:<verb>`: every custom verb of `/v2/bundles`
+/// (`refresh`, `install`, `uninstall`, `set-enabled`) shares one route and
+/// is dispatched here.
 async fn bundle_verb(
     State(st): State<ServerState>,
     AxumPath(verb): AxumPath<String>,
@@ -68,7 +67,7 @@ async fn bundle_verb(
             .map_err(|error| V2Error::invalid_argument(format!("invalid request body: {error}")))
     }
     let state = State(st);
-    Ok(match verb.trim_start_matches(':') {
+    Ok(match verb.as_str() {
         "refresh" => refresh_bundles(state, parse(body)?).await?.into_response(),
         "install" => install_bundle(state, parse(body)?).await?.into_response(),
         "uninstall" => uninstall_bundle(state, parse(body)?).await?.into_response(),

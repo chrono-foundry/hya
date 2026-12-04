@@ -231,6 +231,7 @@ impl PermissionRequests {
         pending.get(id)?.session
     }
 
+    #[cfg(test)]
     pub(crate) async fn count(&self) -> usize {
         let mut pending = self.inner.lock().await;
         self.prune(&mut pending);

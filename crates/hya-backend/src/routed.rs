@@ -488,7 +488,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v2/interactions/:id/respond",
+                "/v2/interactions/{id}/respond",
                 post({
                     let replies = Arc::clone(&replies);
                     move |Path(id): Path<String>,

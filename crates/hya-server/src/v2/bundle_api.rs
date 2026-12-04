@@ -39,11 +39,11 @@ pub(crate) fn router() -> Router<ServerState> {
     Router::new()
         .route("/v2/bundle-apis", get(list_bundle_apis))
         .route(
-            "/v2/sessions/:id/bundles/:bundle/*path",
+            "/v2/sessions/{id}/bundles/{bundle}/{*path}",
             every_method(invoke_session_http),
         )
         .route(
-            "/v2/bundles/:bundle/api/*path",
+            "/v2/bundles/{bundle}/api/{*path}",
             every_method(invoke_global_http),
         )
 }

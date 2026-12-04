@@ -17,10 +17,10 @@ use super::V2Error;
 pub(crate) fn router() -> Router<ServerState> {
     Router::new()
         .route("/v2/mcp", get(get_status).post(add_server))
-        .route("/v2/mcp/:name/connect", post(connect))
-        .route("/v2/mcp/:name/disconnect", post(disconnect))
-        .route("/v2/mcp/:name/auth", post(start_auth).delete(remove_auth))
-        .route("/v2/mcp/:name/auth/complete", post(complete_auth))
+        .route("/v2/mcp/{name}/connect", post(connect))
+        .route("/v2/mcp/{name}/disconnect", post(disconnect))
+        .route("/v2/mcp/{name}/auth", post(start_auth).delete(remove_auth))
+        .route("/v2/mcp/{name}/auth/complete", post(complete_auth))
 }
 
 /// One server's wire status; `tools` (the server's namespaced tool names)

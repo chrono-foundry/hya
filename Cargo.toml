@@ -63,7 +63,7 @@ tokio = { version = "1", features = [
 ] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-tungstenite = "0.24"
+tokio-tungstenite = "0.29"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "http1", "http2", "tokio"] }
 # TLS for the relay proxy (`hya proxy --tls-cert/--tls-key`): ring provider only, no aws-lc.
@@ -95,7 +95,7 @@ ed25519-dalek = "2"
 snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 zeroize = "1"
 secrecy = "0.8"
-axum = { version = "0.7", features = ["ws"] }
+axum = { version = "0.8", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
@@ -127,8 +127,7 @@ prost = { version = "0.13", features = ["prost-derive"] }
 prost-types = "0.13"
 prost-build = "0.13"
 pbjson = "0.7"
-tonic = "0.13"
-pbjson-types = "0.7"
+tonic = { version = "0.13", default-features = false, features = ["codegen", "prost"] }
 tonic-build = "0.13"
 pbjson-build = "0.7"
 protoc-bin-vendored = "3"

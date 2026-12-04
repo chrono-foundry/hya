@@ -736,7 +736,7 @@ async fn scoped_rpcs_require_absolute_directory_field_and_honor_it() {
 
 #[tokio::test]
 async fn grpc_scope_field_and_removed_x_hya_directory_header_guard() {
-    use hya_api::v2::{process_server::Process as _, pty_server::Pty as _};
+    use hya_api::v2::{process_client::ProcessClient, pty_client::PtyClient};
 
     let state = nonexistent_cwd_state().await;
     let app = router(state.clone());
@@ -783,7 +783,8 @@ async fn grpc_scope_field_and_removed_x_hya_directory_header_guard() {
     assert!(cors.headers().contains_key("access-control-allow-origin"));
 
     // The transport honors the explicit location and PTY scopes.
-    let grpc = V2Grpc::new(state.clone());
+    let mut grpc = ProcessClient::new(V2Grpc::new(state.clone()));
+    let mut pty_grpc = PtyClient::new(V2Grpc::new(state.clone()));
     let location_req = || pb::GetLocationRequest {
         directory: scope.clone(),
     };
@@ -795,7 +796,7 @@ async fn grpc_scope_field_and_removed_x_hya_directory_header_guard() {
             .directory,
         scope
     );
-    let pty = grpc
+    let pty = pty_grpc
         .create_pty(tonic::Request::new(pb::CreatePtyRequest {
             directory: scope.clone(),
             shell: "/bin/sh".into(),
@@ -805,7 +806,7 @@ async fn grpc_scope_field_and_removed_x_hya_directory_header_guard() {
         .unwrap()
         .into_inner();
     assert_eq!(pty.cwd, scope);
-    let _ = grpc
+    let _ = pty_grpc
         .delete_pty(tonic::Request::new(pb::DeletePtyRequest { id: pty.id }))
         .await;
 
@@ -1267,11 +1268,12 @@ async fn project_mutations_and_provider_updates_emit_catalog_updated() {
 
 #[tokio::test]
 async fn scoped_tui_extensions_permission_modes_and_bundle_apis() {
-    use pb::{bundle_api_server::BundleApi as _, catalog_server::Catalog as _};
+    use pb::{bundle_api_client::BundleApiClient, catalog_client::CatalogClient};
 
     let state = catalog_state().await;
     let app = router(state.clone());
-    let grpc = V2Grpc::new(state);
+    let mut grpc = CatalogClient::new(V2Grpc::new(state.clone()));
+    let mut bundle_grpc = BundleApiClient::new(V2Grpc::new(state));
     let f = catalog_fixture("scoped-exts");
     create_project(
         &app,
@@ -1375,11 +1377,12 @@ async fn scoped_tui_extensions_permission_modes_and_bundle_apis() {
         );
         assert_eq!(
             grpc_json(
-                grpc.list_bundle_apis(tonic::Request::new(pb::ListBundleApisRequest {
-                    directory,
-                    session
-                }))
-                .await
+                bundle_grpc
+                    .list_bundle_apis(tonic::Request::new(pb::ListBundleApisRequest {
+                        directory,
+                        session
+                    }))
+                    .await
             ),
             ok_get(&app, &format!("/v2/bundle-apis{q}")).await
         );

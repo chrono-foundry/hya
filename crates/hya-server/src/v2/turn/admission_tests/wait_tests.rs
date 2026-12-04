@@ -1,5 +1,5 @@
 use super::*;
-use hya_api::v2::turn_server::Turn;
+use hya_api::v2::turn_client::TurnClient;
 use hya_proto::Role;
 use hya_store::count_projection_reads;
 use tokio::sync::Notify;
@@ -213,7 +213,7 @@ async fn wait_timeout_and_cancellation_match_over_http_and_grpc() {
     };
     let grpc_wait = |timeout_ms| {
         let request = request(timeout_ms);
-        let grpc = &grpc;
+        let mut grpc = TurnClient::new(grpc.clone());
         async move { grpc.wait_turn(request).await.unwrap().into_inner() }
     };
     let http_wait = |timeout_ms| {
@@ -644,7 +644,7 @@ async fn historical_wait_uses_its_own_prompt_boundary_over_http_and_grpc() {
         .await
         .unwrap();
     let http: pb::TurnInfo = serde_json::from_slice(&bytes).unwrap();
-    let grpc = crate::V2Grpc::new(app.clone())
+    let grpc = TurnClient::new(crate::V2Grpc::new(app.clone()))
         .wait_turn(tonic::Request::new(pb::WaitTurnRequest {
             session: session.to_string(),
             turn: first.to_string(),

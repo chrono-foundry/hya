@@ -133,7 +133,7 @@ mod tests {
         );
         let app = axum::Router::new()
             .route(
-                "/v2/sessions/:id/events/stream",
+                "/v2/sessions/{id}/events/stream",
                 get(move || {
                     let frames = stream.lock().unwrap().take().unwrap();
                     async move {
@@ -151,7 +151,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v2/sessions/:id/turns",
+                "/v2/sessions/{id}/turns",
                 post({
                     let (ended, count) = (ended.clone(), count.clone());
                     move || {

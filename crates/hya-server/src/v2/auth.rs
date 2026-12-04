@@ -21,7 +21,7 @@ pub(crate) fn router() -> Router<ServerState> {
     Router::new()
         .route("/v2/auth", get(list_provider_auth))
         .route(
-            "/v2/auth/:provider_id",
+            "/v2/auth/{provider_id}",
             put(set_provider_auth).delete(remove_provider_auth),
         )
 }

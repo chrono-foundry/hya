@@ -297,12 +297,12 @@ pub(crate) fn router() -> Router<ServerState> {
         // Prompt attachments ride in the body (base64 in JSON): lift the
         // default 2 MB extractor limit for this route only.
         .route(
-            "/v2/sessions/:id/turns",
+            "/v2/sessions/{id}/turns",
             post(create_turn).layer(DefaultBodyLimit::max(crate::MAX_TURN_REQUEST_BYTES)),
         )
-        .route("/v2/sessions/:id/turns/:turn", get(get_turn))
-        .route("/v2/sessions/:id/turns/:turn/wait", post(wait_turn))
-        .route("/v2/sessions/:id/turns/:turn/cancel", post(cancel_turn))
+        .route("/v2/sessions/{id}/turns/{turn}", get(get_turn))
+        .route("/v2/sessions/{id}/turns/{turn}/wait", post(wait_turn))
+        .route("/v2/sessions/{id}/turns/{turn}/cancel", post(cancel_turn))
 }
 
 async fn ensure_session(st: &ServerState, session: SessionId) -> Result<(), V2Error> {
@@ -844,8 +844,10 @@ mod admission_tests {
     async fn interactive_http_and_grpc_finish_during_three_times_step_capacity() {
         use axum::body::Body;
         use axum::http::Request;
-        use hya_api::v2::interactions_server::Interactions;
-        use hya_api::v2::session_server::Session;
+        use hya_api::v2::{
+            interactions_client::InteractionsClient, session_client::SessionClient,
+            turn_client::TurnClient,
+        };
         use hya_tool::{Action, Resource};
         use tower::ServiceExt as _;
 
@@ -935,18 +937,16 @@ mod admission_tests {
         };
         assert_eq!(refused.code, hya_api::error::Code::Overloaded);
         assert_eq!(refused.code.http_status(), 429);
-        let refused = hya_api::v2::turn_server::Turn::create_turn(
-            &grpc,
-            tonic::Request::new(pb::CreateTurnRequest {
+        let refused = TurnClient::new(grpc.clone())
+            .create_turn(pb::CreateTurnRequest {
                 session: excess.to_string(),
                 kind: Some(Kind::Prompt(pb::PromptTurn {
                     text: "hold".into(),
                     ..Default::default()
                 })),
-            }),
-        )
-        .await
-        .unwrap_err();
+            })
+            .await
+            .unwrap_err();
         assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
         assert_eq!(
             refused.metadata().get(V2Error::GRPC_ERROR_CODE_HEADER),
@@ -1007,7 +1007,7 @@ mod admission_tests {
                     .id;
                 let reply = async {
                     let started = std::time::Instant::now();
-                    let response = grpc
+                    let response = InteractionsClient::new(grpc.clone())
                         .respond_interaction(tonic::Request::new(pb::RespondInteractionRequest {
                             request,
                             response: Some(pb::respond_interaction_request::Response::Permission(
@@ -1025,7 +1025,7 @@ mod admission_tests {
                 };
                 let set_mode = async {
                     let started = std::time::Instant::now();
-                    let info = grpc
+                    let info = SessionClient::new(grpc.clone())
                         .update_session(tonic::Request::new(pb::UpdateSessionRequest {
                             session: first.to_string(),
                             permission_mode: Some(mode.into()),
