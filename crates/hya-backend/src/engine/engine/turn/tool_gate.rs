@@ -1375,7 +1375,6 @@ impl TurnToolGate<'_> {
                                 .as_ref()
                                 .filter(|span| index == span.next)
                                 .map(|span| (span.reservation.clone(), span.capture.clone())),
-                            &cancel,
                         ),
                     );
                 }
@@ -1497,7 +1496,6 @@ impl TurnToolGate<'_> {
                     completed,
                     Some(&mut audit),
                     last_batch && pending.is_empty(),
-                    &cancel,
                 );
                 if let Err(error) =
                     drive_while(&submissions, commit, &mut running, &mut ready_completions).await
@@ -1673,15 +1671,7 @@ impl TurnToolGate<'_> {
         );
         let shell_jobs = self.state.shell_jobs.clone();
         let completed = match self
-            .call_body_boxed(
-                0,
-                slot,
-                &step,
-                &nested_engine,
-                &shell_jobs,
-                None,
-                self.ctx.cancel,
-            )
+            .call_body_boxed(0, slot, &step, &nested_engine, &shell_jobs, None)
             .await
             .1?
         {
@@ -1689,18 +1679,9 @@ impl TurnToolGate<'_> {
             CallProgress::Retry(_) => unreachable!("direct calls have no cached footprint"),
             CallProgress::Parked(..) => unreachable!("a direct call handles its own approvals"),
         };
-        Self::commit_calls(
-            self.ctx,
-            self.state,
-            vec![completed],
-            None,
-            true,
-            self.ctx.cancel,
-        )
-        .await
+        Self::commit_calls(self.ctx, self.state, vec![completed], None, true).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn call_body_boxed<'b>(
         &self,
         index: usize,
@@ -1709,7 +1690,6 @@ impl TurnToolGate<'_> {
         nested_engine: &'b Arc<SessionEngine>,
         shell_jobs: &'b TaskTracker,
         span: Option<(Arc<ToolReservation>, FileCapture)>,
-        cancel: &'b CancellationToken,
     ) -> futures::future::BoxFuture<'b, (usize, Result<CallProgress<'b>, CoreError>)>
     where
         Self: 'b,
@@ -1727,7 +1707,6 @@ impl TurnToolGate<'_> {
                 nested_engine,
                 shell_jobs,
                 span,
-                cancel,
             );
             (index, body.await)
         })
@@ -1748,7 +1727,6 @@ impl TurnToolGate<'_> {
         nested_engine: &Arc<SessionEngine>,
         shell_jobs: &TaskTracker,
         span: Option<(Arc<ToolReservation>, FileCapture)>,
-        cancel: &CancellationToken,
     ) -> Result<CallProgress<'a>, CoreError> {
         let GateCtx {
             engine,
@@ -1765,6 +1743,7 @@ impl TurnToolGate<'_> {
             parent_session,
             depth,
             own_call,
+            cancel,
             ..
         } = ctx;
         let tc = &mut call;
@@ -2285,20 +2264,19 @@ impl TurnToolGate<'_> {
         ))))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn commit_calls(
         ctx: GateCtx<'_>,
         state: &mut ToolState,
         calls: Vec<CompletedCall<'_>>,
         mut audit: Option<&mut BatchAudit>,
         checkpoint: bool,
-        cancel: &CancellationToken,
     ) -> Result<(bool, Option<String>), CoreError> {
         let GateCtx {
             engine,
             actor_claim,
             session,
             message,
+            cancel,
             ..
         } = ctx;
         engine.validate_actor_claim(actor_claim).await?;
@@ -2346,15 +2324,8 @@ impl TurnToolGate<'_> {
                     }
                 }
                 CompletedCall::Ran(call) => {
-                    Self::finish_call(
-                        ctx,
-                        state,
-                        *call,
-                        audit.as_deref_mut(),
-                        cancel,
-                        &mut capture_wave,
-                    )
-                    .await?
+                    Self::finish_call(ctx, state, *call, audit.as_deref_mut(), &mut capture_wave)
+                        .await?
                 }
             };
             batch.has_staged |= !receipt.staged.is_empty();
@@ -2391,7 +2362,6 @@ impl TurnToolGate<'_> {
         failure.map_or(Ok(outcome), Err)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn finish_call(
         ctx: GateCtx<'_>,
         state: &mut ToolState,
@@ -2418,7 +2388,6 @@ impl TurnToolGate<'_> {
             actual,
         }: RanCall<'_>,
         audit: Option<&mut BatchAudit>,
-        cancel: &CancellationToken,
         capture_wave: &mut CaptureWave,
     ) -> Result<CallReceipt, CoreError> {
         let GateCtx {
@@ -2429,6 +2398,7 @@ impl TurnToolGate<'_> {
             resources,
             offered,
             own_call,
+            cancel,
             ..
         } = ctx;
         let mut own_audit = None;
