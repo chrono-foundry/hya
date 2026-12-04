@@ -6,7 +6,7 @@ Workspace automation lives in `crates/xtask` (dev-only, never shipped in release
 
 ## 1. Developer Tasks (`cargo run -p xtask -- ...`)
 
-Run `cargo run -p xtask -- --help` to list all available tasks:
+Run `cargo run -p xtask -- --help` to list all available tasks. A plain `cargo build -p xtask` holds only the release, packaging and check tasks. The code generators and ABI gates (`gen-*`, `check-native`, `check-abi-v3`) need the `codegen` feature and `load-driver`/`perf-gate` the `perf` feature; an xtask built without the feature re-runs the task through `cargo run -p xtask --features <name>` in the same profile. `cargo test -p xtask --all-features` runs every xtask test.
 
 | Command | When to run it & what it does |
 | --- | --- |
@@ -17,8 +17,8 @@ Run `cargo run -p xtask -- --help` to list all available tasks:
 | `cargo test -p xtask --bin xtask boundary` | **When touching crate dependencies or core identifiers.** Runs the core/bundle and ring boundary guard from `crates/xtask/boundary.toml`: no crate may depend on an outer ring, and core identifiers may not name a denied bundle domain word. There is no allowlist; fix the code instead. |
 | `cargo run -p xtask -- matrix-check` | **After editing `crates/hya-e2e` tests or `matrix.toml`.** Verifies 1:1 Track P scenario registration with zero orphan files or numbering holes. |
 | `bash .github/scripts/check-retired-native-abi.sh` | Rejects retired entry symbols and lockfile references in active code and CI configuration. |
-| `cargo run -p xtask -- package-bundle <src-dir> <out.hyabundle>` | Validates a `schema_version: 2` bundle source directory and writes a deterministic `.hyabundle` archive. |
-| `cargo run -p xtask -- package-native-tool-library <bundle-dir> <lib.so\|.dylib> <out.hyabundle>` | Packages a compiled Native ABI v3 dynamic library into its deterministic `.hyabundle` archive. |
+| `cargo run -p xtask -- package-bundle <src-dir> <out.hyabundle>` | Validates a `schema_version: 2` bundle source directory and writes a deterministic `.hyabundle` archive with `hya bundle pack`, using the `hya` built next to `xtask` or else `cargo run -p hya-backend --bin hya`. |
+| `cargo run -p xtask -- package-native-tool-library <bundle-dir> <lib.so\|.dylib> <out.hyabundle>` | Adds a compiled Native ABI v3 dynamic library under `native/` to a copy of the bundle source, names it in `runtime.library` (declaring structured `tools/` descriptors when the manifest has none), and packs the copy like `package-bundle`. |
 | `cargo run -p xtask -- generate-profiles ...` | Generates official static registry profile JSON manifests (`default`, `minimal`, `tui`, `providers`). |
 | `cargo run -p xtask -- stage-release --bin-dir <dir> --package-root <dir>` | Stages the unified release directory layout (`bin/hya`, `bin/hya-migration`, pinned Bun, adapters, TUI, WebUI, and `@hya/tui-sdk`). Used by `.github/workflows/release.yml`. |
 | `cargo run -p xtask -- stage-bun-programs ...` | Stages the Bun runtime programs (`bun-adapter`, `claude-adapter`, `tui`, `tui-web`, `tui-sdk`) for source installs. |

@@ -254,6 +254,8 @@ pub fn run(raw: Vec<String>) -> anyhow::Result<()> {
                 "--release",
                 "-p",
                 "xtask",
+                "--features",
+                "perf",
                 "--",
                 "perf-gate",
             ])

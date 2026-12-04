@@ -1,7 +1,18 @@
 use std::{fs, path::Path};
 
 use anyhow::{Context as _, bail};
-use hya_bundle_tooling::registry::RegistryProfile;
+use serde::{Deserialize, Serialize};
+
+/// A registry v1 profile document (`hya bundle install --profile`).
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryProfile {
+    schema_version: u32,
+    name: String,
+    version: String,
+    description: String,
+    bundles: Vec<String>,
+}
 
 const DEFAULT: &[&str] = &[
     "hya/hashline",

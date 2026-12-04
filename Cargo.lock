@@ -6238,8 +6238,6 @@ dependencies = [
  "heck",
  "hya-api",
  "hya-app",
- "hya-bundle",
- "hya-bundle-tooling",
  "hya-native-v3-wire",
  "hya-version",
  "libc",
