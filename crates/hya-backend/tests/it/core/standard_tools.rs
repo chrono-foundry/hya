@@ -1434,10 +1434,10 @@ fn tool_registry_forbids_registering_or_aliasing_todo_and_rewrite() {
             called: Arc::new(Mutex::new(false)),
         });
         let alias_err = registry
-            .register_with_permission_and_aliases(
-                aliased,
-                ToolPermission::Tool,
+            .register_resolved(
+                hya_tool::ResolvedTool::new(aliased, ToolPermission::Tool),
                 &[reserved.to_string()],
+                None,
             )
             .unwrap_err();
         assert_eq!(alias_err.name, reserved);

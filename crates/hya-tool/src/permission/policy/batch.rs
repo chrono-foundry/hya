@@ -536,14 +536,6 @@ impl CallApproval {
         Ok((asks, ParkedApproval(waiting), consent))
     }
 
-    /// Canonical file targets used to preserve same-path write order.
-    pub fn file_targets(&self) -> impl Iterator<Item = &Path> {
-        self.0
-            .iter()
-            .filter(|check| is_file_action(&check.action))
-            .filter_map(|check| check.resolved_path.as_deref())
-    }
-
     /// Lexical and canonical paths whose watch revisions can invalidate this decision.
     pub fn watched_paths(&self, workdir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         let workdir = workdir.to_path_buf();

@@ -133,12 +133,6 @@ pub fn display_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Build the `file://` spelling used by the LSP tool plane.
-#[must_use]
-pub fn file_uri(path: &Path) -> String {
-    format!("file://{}", display_path(path))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

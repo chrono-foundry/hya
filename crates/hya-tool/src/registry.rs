@@ -335,32 +335,7 @@ impl ToolRegistry {
         tool: Arc<dyn Tool>,
         permission: ToolPermission,
     ) -> Result<(), DuplicateName> {
-        self.register_with_permission_and_aliases(tool, permission, &[])
-    }
-
-    /// Register one canonical tool plus aliases after validating the entire
-    /// name set. Candidate builders use this before an immutable publication.
-    pub fn register_with_permission_and_aliases(
-        &self,
-        tool: Arc<dyn Tool>,
-        permission: ToolPermission,
-        aliases: &[String],
-    ) -> Result<(), DuplicateName> {
-        self.register_resolved(ResolvedTool::new(tool, permission), aliases, None)
-    }
-
-    /// Register a tool with aliases and an explicit dispatch-identity digest.
-    ///
-    /// # Errors
-    /// Returns [`DuplicateName`] when the canonical name or any alias collides.
-    pub fn register_with_permission_and_aliases_and_dispatch_identity(
-        &self,
-        tool: Arc<dyn Tool>,
-        permission: ToolPermission,
-        aliases: &[String],
-        identity: [u8; 32],
-    ) -> Result<(), DuplicateName> {
-        self.register_resolved(ResolvedTool::new(tool, permission), aliases, Some(identity))
+        self.register_resolved(ResolvedTool::new(tool, permission), &[], None)
     }
 
     /// Register a resolved tool and share its metadata with its aliases.

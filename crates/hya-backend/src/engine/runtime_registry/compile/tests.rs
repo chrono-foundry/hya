@@ -934,13 +934,8 @@ fn dispatch_identity_and_base_semantic_fingerprint_invariants() {
             custom.reverse();
         }
         for (t, d) in custom {
-            tr.register_with_permission_and_aliases_and_dispatch_identity(
-                t,
-                ToolPermission::Tool,
-                &[],
-                d,
-            )
-            .unwrap();
+            tr.register_resolved(ResolvedTool::new(t, ToolPermission::Tool), &[], Some(d))
+                .unwrap();
         }
         let pol = InvocationPolicy::default();
         let (perm, _asks) = PermissionPlane::new_with_policy(
