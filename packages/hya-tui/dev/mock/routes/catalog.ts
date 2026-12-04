@@ -1,31 +1,13 @@
 import type { ModelSummary, ProjectInfo, ProviderSummary } from "../../../src/client"
 import { errorResponse, jsonResponse, type FakeBackend, type MockRequest } from "../backend"
 
-function globMatch(path: string, pattern: string): boolean {
-  if (!pattern || pattern === "*" || pattern === "**/*") return true
-  const normalized = pattern.replace(/^\*\*\//, "")
-  const escaped = normalized.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "§§").replace(/\*/g, "[^/]*").replace(/§§/g, ".*")
-  const needle = normalized.replace(/\*/g, "").toLowerCase()
-  return new RegExp(`^${escaped}$`, "i").test(path) || (needle.length > 0 && path.toLowerCase().includes(needle))
-}
-
 export async function catalogRoutes(b: FakeBackend, { method, url, pathname, body }: MockRequest): Promise<Response | undefined> {
   // Projects
   if (pathname === "/v2/projects/trust") {
     if (method === "GET") return jsonResponse({ canonicalPath: url.searchParams.get("path"), trust: "all", detectedArtifacts: [] })
     if (method === "PUT") return jsonResponse({ canonicalPath: body?.path, trust: body?.trust })
   }
-  if (method === "POST" && pathname === "/v2/projects/ensure") {
-    const path = String(body?.path ?? b.directory)
-    let project = b.projects.find((p) => p.roots.some((r) => path === r || path.startsWith(`${r}/`)))
-    let created = false
-    if (!project) {
-      project = { id: `prj_${b.projects.length + 1}`, name: path.split("/").filter(Boolean).at(-1) ?? "project", roots: [path], sessionCount: 0, busy: false }
-      b.projects.push(project)
-      created = true
-    }
-    return jsonResponse({ project, created })
-  }
+  if (method === "POST" && pathname === "/v2/projects/ensure") return jsonResponse(b.ensureProject(String(body?.path ?? b.directory)))
   if (method === "GET" && pathname === "/v2/projects/resolve") {
     const path = url.searchParams.get("path") ?? ""
     const project = b.projects.find((p) => p.roots.some((r) => path === r || path.startsWith(`${r}/`)))
@@ -71,7 +53,7 @@ export async function catalogRoutes(b: FakeBackend, { method, url, pathname, bod
   // Catalogs & views
   if (method === "GET" && pathname === "/v2/models") return jsonResponse({ models: b.models })
   if (method === "GET" && pathname === "/v2/agents") return jsonResponse({ agents: b.agents })
-  if (method === "GET" && (pathname === "/v2/workflows" || pathname === "/v2/bundles/hya%2Fworkflow/api/workflows")) {
+  if (method === "GET" && pathname === "/v2/workflows") {
     if (b.workflowsUnavailable) return errorResponse(404, "not_found", "bundle hya/workflow is not loaded")
     return jsonResponse({ workflows: b.workflows })
   }
@@ -245,21 +227,6 @@ export async function catalogRoutes(b: FakeBackend, { method, url, pathname, bod
       }
     }
     return jsonResponse({ agentId, ...(effort ? { effort } : {}) })
-  }
-
-  // Files
-  if (method === "GET" && pathname === "/v2/bundles/hya%2Fworkspace-files/api/fs/find") {
-    const pattern = url.searchParams.get("pattern") ?? "*"
-    const limit = Number(url.searchParams.get("limit") ?? "50")
-    const paths = [...b.files.keys()].filter((p) => globMatch(p, pattern)).slice(0, limit)
-    return jsonResponse({ paths })
-  }
-  if (method === "GET" && pathname === "/v2/bundles/hya%2Fworkspace-files/api/fs/read") {
-    const path = url.searchParams.get("path") ?? ""
-    const bytes = b.files.get(path)
-    if (!bytes) return errorResponse(404, "not_found", `file not found: ${path}`)
-    const mime = path.endsWith(".png") ? "image/png" : path.endsWith(".bmp") ? "image/bmp" : "text/plain"
-    return jsonResponse({ content: Buffer.from(bytes).toString("base64"), text: mime === "text/plain", mime })
   }
 
   return undefined

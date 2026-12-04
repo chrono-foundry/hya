@@ -33,7 +33,10 @@ import type {
 } from "../../src/client"
 import { minimumBackendVersion } from "../../frontend-version"
 import type { PermissionModeInfo } from "../../src/state/modes"
+import { bundleApiRoutes, type BundleApiRoutes } from "./bundleApi"
+import { officialBundleApi } from "./officialBundles"
 import { catalogRoutes } from "./routes/catalog"
+import { hydrateRoutes } from "./routes/hydrate"
 import { sessionRoutes } from "./routes/sessions"
 
 export interface WorkflowSummary {
@@ -77,6 +80,10 @@ export interface FakeBackendSeed {
   bundles?: BundleSummary[]
   /** Raw rows served by `GET /v2/tui-extensions` (default `[]`). */
   tuiExtensions?: unknown[]
+  /** Bundle API mocks by bundle ID, replacing the official defaults route by route (dev/mock/officialBundles.ts). */
+  bundleApi?: Record<string, BundleApiRoutes>
+  /** Serve `POST /v2/tui-hydrate` (the real startup fast path); without it the TUI falls back to per-catalog reads. */
+  hydrate?: boolean
   /** Simulate `hya --bare` where `hya/workflow` is not loaded (workflow bundle routes return 404). */
   workflowsUnavailable?: boolean
   vcs?: VcsStatus
@@ -172,6 +179,7 @@ export class FakeBackend {
   diff: string
   files = new Map<string, Uint8Array>()
   calls: RecordedCall[] = []
+  bundleApi = new Map<string, BundleApiRoutes>()
   readonly seed: FakeBackendSeed
   private sessionStreams = new Map<string, Set<StreamSink>>()
   private globalStreams = new Set<StreamSink>()
@@ -241,6 +249,73 @@ export class FakeBackend {
     this.diff = seed.diff ?? ""
     for (const [path, data] of Object.entries(seed.files ?? {})) {
       this.files.set(path, typeof data === "string" ? encoder.encode(data) : data)
+    }
+    for (const [id, routes] of Object.entries(officialBundleApi)) this.mockBundleApi(id, routes)
+    for (const [id, routes] of Object.entries(seed.bundleApi ?? {})) this.mockBundleApi(id, routes)
+  }
+
+  /** Add or replace bundle API handlers (keys `"GET /path"`) for `bundleId`. */
+  mockBundleApi(bundleId: string, routes: BundleApiRoutes): void {
+    this.bundleApi.set(bundleId, { ...this.bundleApi.get(bundleId), ...routes })
+  }
+
+  /** A bundle event on `sessionId`'s stream; the TUI re-reads the session (and its `extensions`) after one. */
+  emitExtensionEvent(sessionId: string, bundle: string, kind: string, payload: unknown = {}): void {
+    this.emitSession(sessionId, { extensionEvent: { bundle, kind, payload } })
+  }
+
+  /** Replace `bundle`'s projected state on `sessionId` (what `api.extensionState.read` returns) and announce it. */
+  setExtensionState(sessionId: string, bundle: string, state: unknown): void {
+    const session = this.sessions.find((s) => s.id === sessionId)
+    if (!session) throw new Error(`setExtensionState: no session ${sessionId}`)
+    session.extensions = { ...session.extensions, [bundle]: state }
+    this.emitExtensionEvent(sessionId, bundle, "state_changed")
+  }
+
+  /** The Project whose roots contain `path`, created if none does. */
+  ensureProject(path: string): { project: ProjectInfo; created: boolean } {
+    const found = this.projects.find((p) => p.roots.some((r) => path === r || path.startsWith(`${r}/`)))
+    if (found) return { project: found, created: false }
+    const project: ProjectInfo = { id: `prj_${this.projects.length + 1}`, name: path.split("/").filter(Boolean).at(-1) ?? "project", roots: [path], sessionCount: 0, busy: false }
+    this.projects.push(project)
+    return { project, created: true }
+  }
+
+  /** `POST /v2/sessions`. */
+  createSession(body: Record<string, unknown> | undefined): SessionInfo {
+    const id = `hysec_${++this.sessionCounter}`
+    const modelStr = typeof body?.model === "string" && body.model ? body.model : "fake/model"
+    const [providerId, ...rest] = modelStr.split("/")
+    const modelPart = rest.join("/")
+    const [modelId, variant] = modelPart.includes("#") ? modelPart.split("#") : [modelPart, undefined]
+    const session: SessionInfo = {
+      id,
+      agent: typeof body?.agent === "string" && body.agent ? body.agent : (this.agents[0]?.name ?? "hya-main"),
+      workdir: String(body?.workdir ?? (body?.kind === "SESSION_KIND_TEMPORARY" ? "/tmp/scratch" : this.directory)),
+      model: providerId && modelId ? { providerId, modelId, ...(variant ? { variant } : {}) } : { providerId: "fake", modelId: "model" },
+      ...(body?.projectId ? { projectId: String(body.projectId) } : {}),
+      kind: (body?.kind as SessionInfo["kind"]) ?? "SESSION_KIND_PROJECT",
+      ...(body?.ephemeral ? { ephemeral: true } : {}),
+      permissionMode: "manual",
+      lastSeq: "0",
+      timeCreated: new Date().toISOString(),
+      timeUpdated: new Date().toISOString(),
+    }
+    this.sessions.push(session)
+    this.messages.set(id, [])
+    return session
+  }
+
+  /** `GET /v2/bootstrap`. */
+  bootstrap(): Bootstrap {
+    return {
+      location: { version: this.version, directory: this.directory, pid: this.pid },
+      agents: this.agents,
+      models: this.models,
+      interactions: this.interactions,
+      skills: this.skills,
+      commands: this.commands,
+      contextFiles: this.contextFiles,
     }
   }
 
@@ -335,20 +410,12 @@ export class FakeBackend {
     }
 
     if (method === "GET" && pathname === "/v2/health") return jsonResponse({ ok: true })
-    if (method === "GET" && pathname === "/v2/bootstrap") {
-      return jsonResponse({
-        location: { version: this.version, directory: this.directory, pid: this.pid },
-        agents: this.agents,
-        models: this.models,
-        interactions: this.interactions,
-        skills: this.skills,
-        commands: this.commands,
-        contextFiles: this.contextFiles,
-      })
-    }
+    if (method === "GET" && pathname === "/v2/bootstrap") return jsonResponse(this.bootstrap())
 
     const request: MockRequest = { method, url, pathname, body, signal: init?.signal ?? undefined }
-    return await sessionRoutes(this, request)
+    return await bundleApiRoutes(this, request)
+      ?? (this.seed.hydrate ? await hydrateRoutes(this, request) : undefined)
+      ?? await sessionRoutes(this, request)
       ?? await catalogRoutes(this, request)
       ?? errorResponse(404, "not_found", `unhandled fake route: ${method} ${pathname}`)
   }
