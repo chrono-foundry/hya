@@ -161,17 +161,6 @@ impl Fixture {
         };
         let engine = Arc::new(engine);
         host.attach_engine(&engine);
-        let root = engine
-            .create(CreateSession {
-                parent: None,
-                agent: "build".into(),
-                model: "fake".into(),
-                workdir,
-                project: Some(project),
-                kind: SessionKind::Project,
-            })
-            .await
-            .unwrap();
         let (apis, provider) = super::apis(bundle, &loaded).unwrap().unwrap();
         engine
             .runtime_registry()
@@ -186,6 +175,17 @@ impl Fixture {
                     .with_apis(apis, provider),
                 ])
             })
+            .unwrap();
+        let root = engine
+            .create(CreateSession {
+                parent: None,
+                agent: "build".into(),
+                model: "fake".into(),
+                workdir,
+                project: Some(project),
+                kind: SessionKind::Project,
+            })
+            .await
             .unwrap();
         hook.peer
             .set((Arc::downgrade(&engine), loaded.client()))
