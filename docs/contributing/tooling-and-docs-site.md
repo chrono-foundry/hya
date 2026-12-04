@@ -19,7 +19,7 @@ Run `cargo run -p xtask -- --help` to list all available tasks. A plain `cargo b
 | `cargo run -p xtask -- package-bundle <src-dir> <out.hyabundle>` | Validates a `schema_version: 2` bundle source directory and writes a deterministic `.hyabundle` archive with `hya bundle pack`, using the `hya` built next to `xtask` or else `cargo run -p hya-backend --bin hya`. |
 | `cargo run -p xtask -- package-native-tool-library <bundle-dir> <lib.so\|.dylib> <out.hyabundle>` | Adds a compiled Native ABI v3 dynamic library under `native/` to a copy of the bundle source, names it in `runtime.library` (declaring structured `tools/` descriptors when the manifest has none), and packs the copy like `package-bundle`. |
 | `cargo run -p xtask -- generate-profiles ...` | Generates official static registry profile JSON manifests (`default`, `minimal`, `tui`, `providers`). |
-| `cargo run -p xtask -- stage-release --bin-dir <dir> --package-root <dir>` | Stages the unified release directory layout (`bin/hya`, `bin/hya-migration`, pinned Bun, adapters, TUI, WebUI, and `@hya/tui-sdk`). Used by `.github/workflows/release.yml`. |
+| `cargo run -p xtask -- stage-release --bin-dir <dir> --package-root <dir>` | Stages the unified release directory layout (`bin/hya`, `bin/hya-migration` hard-linked to it, pinned Bun, adapters, TUI, WebUI, and `@hya/tui-sdk`). Used by `.github/workflows/release.yml`. |
 | `cargo run -p xtask -- stage-bun-programs ...` | Stages the Bun runtime programs (`bun-adapter`, `claude-adapter`, `tui`, `tui-web`, `tui-sdk`) for source installs. |
 
 ---

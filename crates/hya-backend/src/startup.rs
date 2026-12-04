@@ -6,20 +6,21 @@ use hya_engine::{AgentSpec, CreateSession};
 use hya_proto::SessionId;
 use hya_store::SessionStore;
 
+/// The model and runtime flags a headless command composes its engine with.
+#[derive(Default)]
+pub(crate) struct RunFlags {
+    pub(crate) model: Option<String>,
+    pub(crate) yolo: bool,
+    pub(crate) runtime: hya_app::RuntimeFlags,
+}
+
 pub(crate) struct StartedEngine {
     pub(crate) built: BuiltSessionEngine,
     pub(crate) agent: AgentSpec,
     pub(crate) default_agent: Option<String>,
 }
 
-pub(crate) async fn start(
-    store: SessionStore,
-    model: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
-) -> anyhow::Result<StartedEngine> {
+pub(crate) async fn start(store: SessionStore, flags: RunFlags) -> anyhow::Result<StartedEngine> {
     let exit_store = store.clone();
     if let Err(error) = crate::first_run_config_bootstrap(false) {
         exit_store
@@ -27,16 +28,7 @@ pub(crate) async fn start(
             .await;
         return Err(error);
     }
-    let runtime = match hya_app::resolve_runtime(
-        model,
-        hya_app::RuntimeFlags {
-            bare,
-            bundles,
-            pure,
-        },
-    )
-    .await
-    {
+    let runtime = match hya_app::resolve_runtime(flags.model, flags.runtime).await {
         Ok(runtime) => runtime,
         Err(error) => {
             exit_store
@@ -46,7 +38,7 @@ pub(crate) async fn start(
         }
     };
     hya_app::startup_trace::mark("runtime_resolved", None);
-    start_with(store, runtime, yolo, true).await
+    start_with(store, runtime, flags.yolo, true).await
 }
 
 /// [`start`] on an already resolved runtime configuration; `project_plugins`
@@ -129,42 +121,26 @@ pub(crate) struct HeadlessRuntime {
 }
 
 impl HeadlessRuntime {
-    pub(crate) async fn start(
-        store: SessionStore,
-        model: Option<String>,
-        yolo: bool,
-        bare: bool,
-        bundles: Option<String>,
-        pure: bool,
-    ) -> anyhow::Result<Self> {
-        let explicit_model = model.is_some();
-        Self::from_started(
-            start(store, model, yolo, bare, bundles, pure).await?,
-            explicit_model,
-        )
-        .await
+    pub(crate) async fn start(store: SessionStore, flags: RunFlags) -> anyhow::Result<Self> {
+        let explicit_model = flags.model.is_some();
+        Self::from_started(start(store, flags).await?, explicit_model).await
     }
 
     /// A runtime on the offline provider that reads no `config.yaml`
     /// providers, MCP servers, or plugins, loads no project plugins or provider
-    /// cdylibs, honors `bundles.builtin`, and writes no config file.
+    /// cdylibs, honors `bundles.builtin`, and writes no config file. It
+    /// ignores `--yolo`.
     pub(crate) async fn start_offline(
         store: SessionStore,
-        model: Option<String>,
-        bare: bool,
-        bundles: Option<String>,
-        pure: bool,
+        flags: RunFlags,
     ) -> anyhow::Result<Self> {
-        let explicit_model = model.is_some();
-        let selection = hya_app::builtin_selection_for(bare, bundles.as_deref())?;
+        let explicit_model = flags.model.is_some();
+        let selection =
+            hya_app::builtin_selection_for(flags.runtime.bare, flags.runtime.bundles.as_deref())?;
         let kinds = std::sync::Arc::new(hya_app::provider_kinds::ProviderKinds::core());
-        let mut runtime = hya_app::offline_runtime(model, false, kinds)
+        let mut runtime = hya_app::offline_runtime(flags.model, false, kinds)
             .with_active_permissions()?
-            .with_flags(hya_app::RuntimeFlags {
-                bare,
-                bundles,
-                pure,
-            });
+            .with_flags(flags.runtime);
         runtime.settings.set_builtin_bundles(selection);
         Self::from_started(
             start_with(store, runtime, false, false).await?,
@@ -325,14 +301,10 @@ impl HeadlessSession {
     /// root session, or the existing `session` reopened.
     pub(crate) async fn start(
         store: SessionStore,
-        model: Option<String>,
-        yolo: bool,
-        bare: bool,
-        bundles: Option<String>,
-        pure: bool,
+        flags: RunFlags,
         session: Option<SessionId>,
     ) -> anyhow::Result<Self> {
-        let mut runtime = HeadlessRuntime::start(store, model, yolo, bare, bundles, pure).await?;
+        let mut runtime = HeadlessRuntime::start(store, flags).await?;
         let session = match runtime.open_session(session, "headless").await {
             Ok(session) => session,
             Err(error) => {
@@ -412,11 +384,14 @@ mod tests {
         }
         let headless = super::HeadlessSession::start(
             hya_store::SessionStore::connect_memory().await?,
-            Some("hya/offline".into()),
-            false,
-            false,
-            None,
-            true,
+            super::RunFlags {
+                model: Some("hya/offline".into()),
+                yolo: false,
+                runtime: hya_app::RuntimeFlags {
+                    pure: true,
+                    ..Default::default()
+                },
+            },
             None,
         )
         .await?;

@@ -92,9 +92,9 @@ pub(crate) fn stage(root: &Path, binaries: &Path, package: &Path, bun: &Path) ->
     let backend = package.join("bin/hya");
     copy_file(&binaries.join("hya"), &backend)?;
     set_executable(&backend)?;
+    // `hya` runs the migration CLI when invoked as `hya-migration`.
     let migration = package.join("bin/hya-migration");
-    copy_file(&binaries.join("hya-migration"), &migration)?;
-    set_executable(&migration)?;
+    fs::hard_link(&backend, &migration).with_context(|| format!("link {}", migration.display()))?;
     for file in ["README.md", "THIRD_PARTY_NOTICES"] {
         copy_file(&root.join(file), &package.join(file))?;
     }

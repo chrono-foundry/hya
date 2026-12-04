@@ -7,7 +7,7 @@ format v2. If Hya finds a legacy `config.yaml` beside a missing default
 `config.toml`, startup fails fast and directs you to run `hya-migration run`
 so it cannot silently boot with defaults in place of your existing settings.
 
-The standalone `hya-migration` binary (shipped alongside `bin/hya`) performs
+The `hya-migration` command (shipped as `bin/hya-migration`, a link to `bin/hya`) performs
 an **atomic offline upgrade** from Config v2 (and seamlessly chains v1 → v2 →
 v3 in a single run when older v1 artifacts are present) with a SHA-256 backup
 snapshot and byte-exact rollback.

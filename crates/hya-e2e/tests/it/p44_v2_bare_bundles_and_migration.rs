@@ -8,8 +8,7 @@ use std::time::Duration;
 
 use hya_api::v2 as pb;
 use hya_e2e::{
-    E2eEnvBuilder, default_backend_bin, default_migration_bin, text_step, tool_step,
-    unique_temp_dir,
+    E2eEnvBuilder, default_backend_bin, migration_bin, text_step, tool_step, unique_temp_dir,
 };
 use hya_proto::{FinishReason, MessageId, OwnerRunId, PartId, Role, SessionId};
 use serde_json::{Value, json};
@@ -476,19 +475,14 @@ CREATE TABLE agent_effort_preference (
 #[tokio::test]
 async fn hya_migration_check_run_v2_replay_and_rollback() {
     let hya_bin = default_backend_bin();
-    let migration_bin = default_migration_bin();
     assert!(
         hya_bin.is_file(),
         "hya binary missing at {}",
         hya_bin.display()
     );
-    assert!(
-        migration_bin.is_file(),
-        "hya-migration binary missing at {} (run: cargo build -p hya-migration --bin hya-migration)",
-        migration_bin.display()
-    );
 
     let scratch = TempCleanup(unique_temp_dir("hya-e2e-migration").unwrap());
+    let migration_bin = migration_bin(&scratch.0);
     let home = scratch.0.join("home");
     let config_dir = scratch.0.join("config/hya");
     let data_dir = scratch.0.join("data");

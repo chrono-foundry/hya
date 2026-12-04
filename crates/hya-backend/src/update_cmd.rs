@@ -1,4 +1,5 @@
 //! Release preflight, activation and daemon handover.
+use crate::release_install::{ReleaseInstallArgs, ReleaseStage, stage_release_install};
 use anyhow::Context as _;
 use hya_app::bundle_registry::{BundleRegistry, LoadedBundleRegistrySnapshot, StagedNativeAbi};
 use hya_bundle::PreparedRuntimeKind;
@@ -8,7 +9,6 @@ use hya_bundle_tooling::{
         ArtifactTarget, RegistryConfig, source_build::BuildOptions, stage_native_replacement,
     },
 };
-use hya_updater::release_install::{ReleaseInstallArgs, ReleaseStage, stage_release_install};
 use std::path::Path;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};

@@ -1,4 +1,4 @@
-//! Stage and activate a verified GitHub release with the embedded installer.
+//! `hya update`: stage and activate a verified GitHub release with the embedded installer.
 //!
 //! It trusts HTTPS to the release host and each release's `SHA256SUMS`
 //! (docs/getting-started/installation.md).
@@ -13,29 +13,29 @@ const INSTALLER_SCRIPT: &str = include_str!("../../../scripts/hya-install.sh");
 
 /// Options of bare `hya update`.
 #[derive(Debug, Default, Args)]
-pub struct ReleaseInstallArgs {
+pub(crate) struct ReleaseInstallArgs {
     /// Install this release instead of the latest stable one
     /// (`0.47.0`, `v0.47.0`, or `v0.47.0-dev.1`).
     #[arg(long, value_name = "VERSION")]
-    pub version: Option<String>,
+    pub(crate) version: Option<String>,
     /// Reinstall even when that version is already installed.
     #[arg(long)]
-    pub force: bool,
+    pub(crate) force: bool,
     /// Install prefix (`<prefix>/bin/hya`); defaults to the running hya's prefix.
     #[arg(long, value_name = "DIR")]
-    pub prefix: Option<PathBuf>,
+    pub(crate) prefix: Option<PathBuf>,
     /// Registry name or direct URL used to find native ABI replacements.
     #[arg(long, value_name = "NAME_OR_URL")]
-    pub registry: Option<String>,
+    pub(crate) registry: Option<String>,
     /// Allow pinned source builds when a matching native archive is unavailable.
     #[arg(long)]
-    pub from_source: bool,
+    pub(crate) from_source: bool,
     /// Install and select the pinned Rust toolchain for native source builds.
     #[arg(long, requires = "from_source")]
-    pub auto_toolchain: bool,
+    pub(crate) auto_toolchain: bool,
     /// Confirm building source without a prompt.
     #[arg(short = 'y', long, requires = "from_source")]
-    pub yes: bool,
+    pub(crate) yes: bool,
 }
 
 // Resolve symlinks before deriving the prefix from the executable path.
@@ -68,7 +68,7 @@ fn install_prefix(args: &ReleaseInstallArgs) -> Result<PathBuf, String> {
 }
 
 /// Result of checking and staging a release.
-pub enum ReleaseStage {
+pub(crate) enum ReleaseStage {
     /// Both the live executable and installed version already match.
     AlreadyInstalled,
     /// A verified release ready for application preflight.
@@ -76,7 +76,7 @@ pub enum ReleaseStage {
 }
 
 /// A verified release whose live prefix has not been changed.
-pub struct StagedRelease {
+pub(crate) struct StagedRelease {
     prefix: PathBuf,
     dir: PathBuf,
     _lock: File,
@@ -85,7 +85,7 @@ pub struct StagedRelease {
 
 impl StagedRelease {
     /// Executable to use for ABI preflight before activation.
-    pub fn staged_executable(&self) -> PathBuf {
+    pub(crate) fn staged_executable(&self) -> PathBuf {
         self.dir.join("bin/hya")
     }
 
@@ -93,7 +93,7 @@ impl StagedRelease {
     ///
     /// # Errors
     /// A filesystem operation fails. Completed renames are reversed on error.
-    pub fn activate(self) -> Result<ActivatedRelease, String> {
+    pub(crate) fn activate(self) -> Result<ActivatedRelease, String> {
         let mut activated = ActivatedRelease {
             staged: self,
             swaps: Vec::new(),
@@ -125,14 +125,14 @@ struct PathSwap {
 }
 
 /// An activated release with its original prefix trees retained.
-pub struct ActivatedRelease {
+pub(crate) struct ActivatedRelease {
     staged: StagedRelease,
     swaps: Vec<PathSwap>,
 }
 
 impl ActivatedRelease {
     /// Backend executable in the activated prefix.
-    pub fn executable(&self) -> PathBuf {
+    pub(crate) fn executable(&self) -> PathBuf {
         self.staged.prefix.join("bin/hya")
     }
 
@@ -140,7 +140,7 @@ impl ActivatedRelease {
     ///
     /// # Errors
     /// Cleanup fails. The activated release remains in place.
-    pub fn commit(mut self) -> Result<(), String> {
+    pub(crate) fn commit(mut self) -> Result<(), String> {
         self.swaps.clear();
         self.clean_up()
     }
@@ -149,7 +149,7 @@ impl ActivatedRelease {
     ///
     /// # Errors
     /// A rename or cleanup fails. A failed rename preserves the backup.
-    pub fn rollback(mut self) -> Result<(), String> {
+    pub(crate) fn rollback(mut self) -> Result<(), String> {
         self.restore()?;
         self.clean_up()
     }
@@ -356,7 +356,7 @@ fn rename(from: &Path, to: &Path) -> Result<(), String> {
 ///
 /// # Errors
 /// The prefix cannot be locked or the installer fails to stage the release.
-pub fn stage_release_install(args: &ReleaseInstallArgs) -> Result<ReleaseStage, String> {
+pub(crate) fn stage_release_install(args: &ReleaseInstallArgs) -> Result<ReleaseStage, String> {
     let prefix = install_prefix(args)?;
     create_dir_all(&prefix)?;
     let prefix = prefix

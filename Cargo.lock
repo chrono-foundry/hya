@@ -1503,9 +1503,11 @@ dependencies = [
  "hya-api",
  "hya-app",
  "hya-bundle",
+ "hya-bundle-prepare",
  "hya-bundle-tooling",
  "hya-cli-driver-example",
  "hya-engine",
+ "hya-migration",
  "hya-native-v3-wire",
  "hya-paths",
  "hya-proto",
@@ -1516,7 +1518,6 @@ dependencies = [
  "hya-store",
  "hya-tool",
  "hya-tool-loader",
- "hya-updater",
  "hya-version",
  "hyper",
  "hyper-util",
@@ -1532,7 +1533,9 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml",
  "tonic",
+ "uuid",
 ]
 
 [[package]]
@@ -2101,14 +2104,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
-]
-
-[[package]]
-name = "hya-updater"
-version = "0.0.0"
-dependencies = [
- "clap",
- "hya-version",
 ]
 
 [[package]]

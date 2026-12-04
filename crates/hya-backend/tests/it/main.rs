@@ -2,6 +2,7 @@
 
 mod bare_launch;
 mod bare_runtime;
+mod break_glass;
 mod bridge_cli;
 mod bundle_api;
 mod bundle_cli;
@@ -13,11 +14,13 @@ mod db_writers;
 mod installed_cli;
 mod loop_cli;
 mod lsp_runtime;
+mod migration;
 mod permissions_cli;
 mod profiles;
 mod provider_cli;
 mod proxy_cli;
 mod relay_doctor;
+mod release_install;
 mod serve_daemon;
 mod serve_grpc;
 mod serve_lock;

@@ -12,11 +12,14 @@
 pub mod backup;
 pub mod bundle_ids;
 pub mod bundle_v1_to_v2;
+mod cli;
 pub mod config_v1_to_v2;
 pub mod db_v1_to_v2;
 pub mod error;
 pub mod tui_v1_to_v2;
 mod v3;
+
+pub use cli::main;
 
 use std::path::{Path, PathBuf};
 
@@ -289,13 +292,11 @@ pub async fn run_migration(targets: &MigrationTargets, options: &RunOptions) -> 
     let config = ConfigMigrationReport {
         path: targets.config.with_file_name("config.toml"),
         migrated: applied(ArtifactKind::ConfigToml),
-        bundle_configs_written: Vec::new(),
         notes: plan.notes,
     };
     let tui = TuiMigrationReport {
         tui_toml_migrated: applied(ArtifactKind::TuiToml),
         tui_json_migrated: applied(ArtifactKind::TuiStateJson),
-        notes: Vec::new(),
     };
 
     Ok(RunReport {

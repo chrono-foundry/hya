@@ -4,18 +4,13 @@ version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Standalone offline migration and SHA-256 rollback CLI for hya"
+description = "Offline migration and SHA-256 rollback behind `hya` invoked as `hya-migration`"
 
 [package.metadata.hya]
 version-reference = "hya"
 
 [lints]
 workspace = true
-
-[[bin]]
-name = "hya-migration"
-path = "src/main.rs"
-test = false
 
 [dependencies]
 hya-paths.workspace = true

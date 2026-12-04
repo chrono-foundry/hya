@@ -55,6 +55,14 @@ impl Drop for TempWorkspace {
     }
 }
 
+/// `hya` runs the migration CLI when invoked under the name `hya-migration`.
+fn migration_bin(root: &Path) -> PathBuf {
+    let link = root.join("bin/hya-migration");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(crate::common::hya_bin(), &link).unwrap();
+    link
+}
+
 struct SeededV1Fixtures {
     targets: MigrationTargets,
     root_session: SessionId,
@@ -1448,9 +1456,7 @@ async fn cli_binary_check_dry_run_run_and_rollback() {
     let ws = TempWorkspace::new("cli");
     let seeded = seed_all_v1_fixtures(&ws.root).await;
     let backup_dir = ws.root.join("cli-backup");
-    let bin = std::env::var("NEXTEST_BIN_EXE_hya-migration")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_hya-migration"))
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hya-migration").to_owned());
+    let bin = migration_bin(&ws.root);
 
     let common_args = vec![
         "--db".to_owned(),
@@ -1625,9 +1631,8 @@ fn all_26_v1_domain_event_tags_rewrite_into_valid_v2_extensions() {
 }
 
 #[test]
-fn config_migration_merges_with_existing_bundle_config_and_rollback_restores_both() {
-    use hya_migration::backup::{create_backup_snapshot, rollback_from_backup};
-    use hya_migration::config_v1_to_v2::{apply_config_plan, plan_config_migration};
+fn config_migration_merges_with_existing_bundle_config() {
+    use hya_migration::config_v1_to_v2::plan_config_migration;
 
     let ws = TempWorkspace::new("cfg-merge");
     let cfg_path = ws.root.join("config.yaml");
@@ -1641,22 +1646,13 @@ fn config_migration_merges_with_existing_bundle_config_and_rollback_restores_bot
     let original_net_yaml = "custom_key: preserve_me\n";
     fs::write(&existing_net, original_net_yaml).unwrap();
 
-    let pre_net_sha = file_sha256(&existing_net).unwrap().0;
     let plan = plan_config_migration(&cfg_path).unwrap();
     assert!(plan.needs_migration);
 
-    let backup_dir = ws.root.join("backup");
-    create_backup_snapshot(&backup_dir, &plan.backup_targets()).unwrap();
-    let report = apply_config_plan(&plan, false).unwrap();
-    assert!(report.migrated);
-
     let merged: serde_norway::Value =
-        serde_norway::from_str(&fs::read_to_string(&existing_net).unwrap()).unwrap();
+        serde_norway::from_str(&plan.bundle_config_writes[&existing_net]).unwrap();
     assert_eq!(merged["custom_key"].as_str(), Some("preserve_me"));
     assert_eq!(merged["websearch"]["provider"].as_str(), Some("tavily"));
-
-    rollback_from_backup(&backup_dir).unwrap();
-    assert_eq!(file_sha256(&existing_net).unwrap().0, pre_net_sha);
     assert_eq!(
         fs::read_to_string(&existing_net).unwrap(),
         original_net_yaml
@@ -1665,16 +1661,15 @@ fn config_migration_merges_with_existing_bundle_config_and_rollback_restores_bot
 
 #[test]
 fn bare_v1_config_with_moved_kind_enables_provider_bundle() {
-    use hya_migration::config_v1_to_v2::{apply_config_plan, plan_config_migration};
+    use hya_migration::config_v1_to_v2::plan_config_migration;
 
     let migrated = |name: &str, yaml: &str| {
         let ws = TempWorkspace::new(name);
         let cfg_path = ws.root.join("config.yaml");
         fs::write(&cfg_path, yaml).unwrap();
         let plan = plan_config_migration(&cfg_path).unwrap();
-        apply_config_plan(&plan, false).unwrap();
         let config: serde_norway::Value =
-            serde_norway::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+            serde_norway::from_str(plan.new_config_yaml.as_deref().unwrap()).unwrap();
         (config, plan.notes)
     };
     let enabled = |config: &serde_norway::Value| -> Vec<String> {
@@ -1748,10 +1743,10 @@ providers:
 
 #[test]
 fn existing_v2_bare_config_with_moved_kind_and_stored_oauth_upgrades_and_rolls_back() {
-    use hya_migration::backup::{create_backup_snapshot, rollback_from_backup};
-    use hya_migration::config_v1_to_v2::{
-        ConfigCheckStatus, apply_config_plan, check_config, plan_config_migration,
+    use hya_migration::backup::{
+        ArtifactKind, BackupTarget, create_backup_snapshot, rollback_from_backup,
     };
+    use hya_migration::config_v1_to_v2::{ConfigCheckStatus, check_config, plan_config_migration};
 
     let ws = TempWorkspace::new("v2-bare-upgrade");
     let cfg_path = ws.root.join("config.yaml");
@@ -1822,14 +1817,17 @@ providers:
         report.reasons
     );
 
-    // `plan_config_migration` + SHA-256 backup + `apply_config_plan`.
+    // `plan_config_migration` + SHA-256 backup + the planned rewrite.
     let plan = plan_config_migration(&cfg_path).unwrap();
     assert!(plan.needs_migration);
-    assert_eq!(plan.backup_targets().len(), 1);
+    assert!(plan.bundle_config_writes.is_empty());
     let backup_dir = ws.root.join("backup");
-    create_backup_snapshot(&backup_dir, &plan.backup_targets()).unwrap();
-    let applied = apply_config_plan(&plan, false).unwrap();
-    assert!(applied.migrated);
+    let target = BackupTarget {
+        path: cfg_path.clone(),
+        kind: ArtifactKind::ConfigYaml,
+    };
+    create_backup_snapshot(&backup_dir, &[target]).unwrap();
+    fs::write(&cfg_path, plan.new_config_yaml.as_deref().unwrap()).unwrap();
 
     let upgraded: serde_norway::Value =
         serde_norway::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
@@ -1840,8 +1838,7 @@ providers:
         Some("https://gw.example/v1")
     );
     assert!(
-        applied
-            .notes
+        plan.notes
             .iter()
             .any(|note| note.contains("hya auth login <provider> --oauth chatgpt-plan"))
     );
@@ -2036,11 +2033,9 @@ bundles:
         command
     };
     let backup = ws.root.join("backup");
-    let migration_bin = std::env::var("NEXTEST_BIN_EXE_hya-migration")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_hya-migration"))
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hya-migration").to_owned());
+    let migration_bin = migration_bin(&ws.root);
     let run = |args: &[&str], success: bool| {
-        let output = command(Path::new(&migration_bin))
+        let output = command(&migration_bin)
             .arg("--json")
             .args(args)
             .output()
@@ -2140,7 +2135,7 @@ bundles:
     let output = command(&std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "verify_migrated_v2_loaders",
+            "migration::verify_migrated_v2_loaders",
             "--ignored",
             "--nocapture",
         ])

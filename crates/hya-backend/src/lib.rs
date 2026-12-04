@@ -26,6 +26,7 @@ mod prompt;
 mod provider_cmd;
 mod proxy_cmd;
 mod relay_doctor;
+mod release_install;
 mod routed;
 mod serve;
 mod serve_relay;
@@ -136,103 +137,76 @@ async fn resolve_continue_session(store: &SessionStore) -> anyhow::Result<Sessio
     fallback.ok_or_else(|| anyhow::anyhow!("no active session found to --continue"))
 }
 
-/// `hya exec` on `db`, respecting the database lock ([`db_writer`]).
-#[allow(clippy::too_many_arguments)]
-async fn exec_entry(
+/// One `hya exec` or `hya -p` run.
+struct ExecRun {
     prompt: String,
-    model_override: Option<String>,
-    db: &str,
-    yolo: bool,
     output: ExecOutput,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
     time_budget: Option<u64>,
     trust_override: bool,
-    session_arg: Option<String>,
+    session: Option<String>,
     continue_session: bool,
-) -> anyhow::Result<()> {
+}
+
+/// `hya exec` on `db`, respecting the database lock ([`db_writer`]).
+async fn exec_entry(run: ExecRun, db: &str, flags: startup::RunFlags) -> anyhow::Result<()> {
     match db_writer::claim_or_memory(db, "exec").await? {
         db_writer::Writer::Server(server) => {
-            if trust_override {
-                db_writer::exit_unroutable(
-                    "exec",
-                    db,
-                    &server,
+            let refusal = [
+                (
+                    run.trust_override,
                     "--trust is local to the process that runs the session",
-                );
-            }
-            if output == ExecOutput::TreeJson {
-                db_writer::exit_unroutable(
-                    "exec",
-                    db,
-                    &server,
+                ),
+                (
+                    run.output == ExecOutput::TreeJson,
                     "--include-subagents requires an in-process JSON stream",
-                );
-            }
-            if bare {
-                db_writer::exit_unroutable(
-                    "exec",
-                    db,
-                    &server,
+                ),
+                (
+                    flags.runtime.bare,
                     "--bare cannot apply to a running server (it loaded its own bundle profile)",
-                );
-            }
-            if bundles.is_some() {
-                db_writer::exit_unroutable(
-                    "exec",
-                    db,
-                    &server,
+                ),
+                (
+                    flags.runtime.bundles.is_some(),
                     "--bundles cannot apply to a running server (it loaded its own bundle profile)",
-                );
-            }
-            if pure {
-                db_writer::exit_unroutable(
-                    "exec",
-                    db,
-                    &server,
+                ),
+                (
+                    flags.runtime.pure,
                     "--pure cannot apply to a running server (it loaded its own context)",
-                );
-            }
-            if time_budget.is_some() {
-                db_writer::exit_unroutable(
-                    "exec",
-                    db,
-                    &server,
+                ),
+                (
+                    run.time_budget.is_some(),
                     "--time-budget cannot apply to a running server (its clock is not this run's)",
-                );
+                ),
+            ];
+            if let Some((_, reason)) = refusal.into_iter().find(|(refused, _)| *refused) {
+                db_writer::exit_unroutable("exec", db, &server, reason);
             }
             routed::exec(
                 &server.url,
                 routed::ExecRequest {
-                    prompt,
-                    model: model_override,
-                    yolo,
-                    json: output == ExecOutput::Json,
-                    session: session_arg,
-                    continue_session,
+                    prompt: run.prompt,
+                    model: flags.model,
+                    yolo: flags.yolo,
+                    json: run.output == ExecOutput::Json,
+                    session: run.session,
+                    continue_session: run.continue_session,
                 },
             )
             .await
         }
         db_writer::Writer::Direct(store) => {
-            let existing = if let Some(id) = session_arg {
+            let existing = if let Some(id) = run.session {
                 Some(id.parse::<SessionId>().context("parse --session id")?)
-            } else if continue_session {
+            } else if run.continue_session {
                 Some(resolve_continue_session(&store).await?)
             } else {
                 None
             };
             cmd_exec(
-                prompt,
-                model_override,
+                run.prompt,
                 store,
-                yolo,
-                output,
-                bare,
-                bundles,
-                pure,
-                time_budget,
+                flags,
+                run.output,
+                run.time_budget,
                 existing,
             )
             .await
@@ -240,16 +214,11 @@ async fn exec_entry(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn cmd_exec(
     prompt: String,
-    model_override: Option<String>,
     store: SessionStore,
-    yolo: bool,
+    flags: startup::RunFlags,
     output: ExecOutput,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
     time_budget: Option<u64>,
     existing_session: Option<SessionId>,
 ) -> anyhow::Result<()> {
@@ -258,17 +227,8 @@ async fn cmd_exec(
         hya_tool::deadline::install(std::time::Duration::from_secs(seconds));
     }
     let exit_store = store.clone();
-    let mut headless = start_headless_with_signals(
-        &mut signals,
-        store,
-        model_override,
-        yolo,
-        bare,
-        bundles,
-        pure,
-        existing_session,
-    )
-    .await?;
+    let mut headless =
+        start_headless_with_signals(&mut signals, store, flags, existing_session).await?;
     let body_result: anyhow::Result<(
         anyhow::Result<hya_proto::FinishReason>,
         Option<stop_signals::StopSignal>,
@@ -379,24 +339,11 @@ async fn cmd_exec(
 async fn cmd_driver(
     driver: &str,
     args: serde_json::Value,
-    model_override: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: startup::RunFlags,
 ) -> anyhow::Result<()> {
     let mut signals = StopSignals::install()?;
-    let headless = start_headless_with_signals(
-        &mut signals,
-        open_store("").await?,
-        model_override,
-        yolo,
-        bare,
-        bundles,
-        pure,
-        None,
-    )
-    .await?;
+    let headless =
+        start_headless_with_signals(&mut signals, open_store("").await?, flags, None).await?;
     let (report, stop) = headless
         .run(async move |headless| {
             let cancel = CancellationToken::new();
@@ -426,7 +373,7 @@ async fn cmd_database_api(
     api: &str,
     database: &bundle_cli::Database,
     args: serde_json::Value,
-    model: Option<String>,
+    flags: startup::RunFlags,
 ) -> anyhow::Result<()> {
     let db_path = resolve_default_db(cli.db.as_deref());
     hya_store::validate_database_arg(&db_path)?;
@@ -440,30 +387,16 @@ async fn cmd_database_api(
             body,
             cwd,
             project_roots,
-            cli.bare,
-            cli.bundles.as_deref(),
-            cli.pure,
+            flags.runtime.bare,
+            flags.runtime.bundles.as_deref(),
+            flags.runtime.pure,
         )
         .await?
         {
             return print_api_report(bundle, api, reply.body);
         }
         let store = read_scope_store(&db_path).await?;
-        return cmd_bundle_api(
-            bundle,
-            api,
-            args,
-            store,
-            None,
-            command,
-            model,
-            cli.yolo,
-            cli.bare,
-            cli.bundles.clone(),
-            cli.pure,
-            true,
-        )
-        .await;
+        return cmd_bundle_api(bundle, api, args, store, None, command, flags, true).await;
     }
     let session = database
         .session(&args)
@@ -496,7 +429,7 @@ async fn cmd_database_api(
                     bundle,
                     api,
                     session,
-                    model,
+                    model: flags.model,
                     args,
                 },
             )
@@ -504,21 +437,7 @@ async fn cmd_database_api(
             print_api_report(bundle, api, reply)
         }
         db_writer::Writer::Direct(store) => {
-            cmd_bundle_api(
-                bundle,
-                api,
-                args,
-                store,
-                session,
-                command,
-                model,
-                cli.yolo,
-                cli.bare,
-                cli.bundles.clone(),
-                cli.pure,
-                false,
-            )
-            .await
+            cmd_bundle_api(bundle, api, args, store, session, command, flags, false).await
         }
     }
 }
@@ -583,11 +502,7 @@ async fn cmd_bundle_api(
     store: SessionStore,
     session: Option<SessionId>,
     command: &str,
-    model_override: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: startup::RunFlags,
     offline: bool,
 ) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("resolve current directory")?;
@@ -596,11 +511,9 @@ async fn cmd_bundle_api(
     let mut signals = StopSignals::install()?;
     let started = async {
         let mut runtime = if offline {
-            startup::HeadlessRuntime::start_offline(store, model_override, bare, bundles, pure)
-                .await?
+            startup::HeadlessRuntime::start_offline(store, flags).await?
         } else {
-            startup::HeadlessRuntime::start(store, model_override, yolo, bare, bundles, pure)
-                .await?
+            startup::HeadlessRuntime::start(store, flags).await?
         };
         let prepared = async {
             let endpoint = runtime
@@ -876,42 +789,41 @@ async fn run_bundle_command(
     } else {
         startup::apply_trust_override(&cli);
     }
-    let model = cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?;
+    let flags = run_flags(&cli)?;
     if let bundle_cli::Route::Api {
         bundle,
         api,
         database: Some(database),
     } = &route
     {
-        return cmd_database_api(&cli, bundle, api, database, args, model).await;
+        return cmd_database_api(&cli, bundle, api, database, args, flags).await;
     }
     let err_label = route.label().to_string();
-    run_route(
-        route,
-        args,
-        model,
-        cli.yolo,
-        cli.bare,
-        cli.bundles,
-        cli.pure,
-    )
-    .await
-    .inspect_err(|error| eprintln!("{err_label} error: {error:#}"))
+    run_route(route, args, flags)
+        .await
+        .inspect_err(|error| eprintln!("{err_label} error: {error:#}"))
+}
+
+/// The global model and runtime flags, with `--effort` merged into the model.
+fn run_flags(cli: &Cli) -> anyhow::Result<startup::RunFlags> {
+    Ok(startup::RunFlags {
+        model: cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?,
+        yolo: cli.yolo,
+        runtime: hya_app::RuntimeFlags {
+            bare: cli.bare,
+            bundles: cli.bundles.clone(),
+            pure: cli.pure,
+        },
+    })
 }
 
 async fn run_route(
     route: bundle_cli::Route,
     args: serde_json::Value,
-    model: Option<String>,
-    yolo: bool,
-    bare: bool,
-    bundles: Option<String>,
-    pure: bool,
+    flags: startup::RunFlags,
 ) -> anyhow::Result<()> {
     match route {
-        bundle_cli::Route::Driver(driver) => {
-            cmd_driver(&driver, args, model, yolo, bare, bundles, pure).await
-        }
+        bundle_cli::Route::Driver(driver) => cmd_driver(&driver, args, flags).await,
         bundle_cli::Route::Api { bundle, api, .. } => {
             let cwd = std::env::current_dir().context("resolve current directory")?;
             let body = serde_json::json!({ "args": &args, "cwd": cwd.to_string_lossy() });
@@ -920,29 +832,16 @@ async fn run_route(
                 &api,
                 body,
                 cwd,
-                bare,
-                bundles.as_deref(),
-                pure,
+                flags.runtime.bare,
+                flags.runtime.bundles.as_deref(),
+                flags.runtime.pure,
             )
             .await?
             {
                 return print_api_report(&bundle, &api, reply.body);
             }
-            cmd_bundle_api(
-                &bundle,
-                &api,
-                args,
-                open_store("").await?,
-                None,
-                &api,
-                model,
-                yolo,
-                bare,
-                bundles,
-                pure,
-                false,
-            )
-            .await
+            let store = open_store("").await?;
+            cmd_bundle_api(&bundle, &api, args, store, None, &api, flags, false).await
         }
     }
 }
@@ -1007,25 +906,17 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
         cli_args::reject_bare_only_flags(&cli)?;
         validate_flag_caps(&cli, "hya -p", FlagCaps::HEADLESS_RUNTIME)?;
         startup::preflight_project_trust(&cli)?;
-        let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
-        let prompt = read_prompt_arg(raw_prompt)?;
+        let flags = run_flags(&cli)?;
+        let run = ExecRun {
+            prompt: read_prompt_arg(raw_prompt)?,
+            output: ExecOutput::Transcript,
+            time_budget: None,
+            trust_override: cli.trust.is_some(),
+            session: None,
+            continue_session: false,
+        };
         let db = absolute_db(resolve_default_db(cli.db.as_deref()));
-        let trust_override = cli.trust.is_some();
-        return exec_entry(
-            prompt,
-            model,
-            &db,
-            cli.yolo,
-            ExecOutput::Transcript,
-            cli.bare,
-            cli.bundles,
-            cli.pure,
-            None,
-            trust_override,
-            None,
-            false,
-        )
-        .await;
+        return exec_entry(run, &db, flags).await;
     }
 
     match cli.command.take() {
@@ -1165,7 +1056,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             if ephemeral && cli.db.is_some() {
                 anyhow::bail!("--ephemeral conflicts with --db");
             }
-            let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
+            let flags = run_flags(&cli)?;
             let prompt = read_prompt_arg(prompt)?;
             let output = if include_subagents {
                 ExecOutput::TreeJson
@@ -1179,21 +1070,15 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             } else {
                 absolute_db(resolve_default_db(cli.db.as_deref()))
             };
-            exec_entry(
+            let run = ExecRun {
                 prompt,
-                model,
-                &db,
-                cli.yolo,
                 output,
-                cli.bare,
-                cli.bundles,
-                cli.pure,
                 time_budget,
-                cli.trust.is_some(),
+                trust_override: cli.trust.is_some(),
                 session,
                 continue_session,
-            )
-            .await
+            };
+            exec_entry(run, &db, flags).await
         }
         Some(Command::Acp(args)) => {
             validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;

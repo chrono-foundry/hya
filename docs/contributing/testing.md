@@ -42,10 +42,10 @@ Use the standard tool registry, an in-test tool, or a local native/JS fixture (`
 
 ## 3. Running process E2E tests (`crates/hya-e2e`)
 
-Build the host, migration binary, and native mini-agents fixture. Track P drives the real host with `FakeLlm`:
+Build the host and native mini-agents fixture (the migration scenario links `hya-migration` to `hya` itself). Track P drives the real host with `FakeLlm`:
 
 ```sh
-cargo build --locked -p hya-backend -p hya-migration -p hya-mini-agents-example --bins --lib
+cargo build --locked -p hya-backend -p hya-mini-agents-example --bins --lib
 cargo test -p hya-e2e --test it p06_bundle_lifecycle_and_runtime:: -- --test-threads=4
 cargo test -p hya-e2e --test it p38_relay:: -- --test-threads=4
 ```
@@ -115,4 +115,4 @@ The official bundle repository owns official bundle implementation checks. This 
 
 Manual runs via `workflow_dispatch` accept a `scope` input (`all`, `auto`, `rust`, `frontend`, `docs`, defaulting to `all`).
 
-When `rust=true`, `build-bin` compiles `hya`, `hya-migration`, `xtask`, the two native fixture `cdylib`s (`hya-cli-driver-example`, `hya-mini-agents-example`), and the workspace test archive (`ci-nextest-archive`), runs offline ABI SDK packaging and pinned source-build checks, and runs `xtask check-abi` alongside `xtask gen-api` drift verification and `xtask matrix-check`. For an intentional ABI change, bump the ABI version and run `cargo run -p xtask -- update-abi-lock` to refresh `abi-contract.lock` before rechecking. Downstream `test`, `e2e`, and `tui` jobs reuse those prebuilt artifacts. Frontend-only runs build the core binaries and fixtures needed for the PTY gate.
+When `rust=true`, `build-bin` compiles `hya`, `xtask`, the two native fixture `cdylib`s (`hya-cli-driver-example`, `hya-mini-agents-example`), and the workspace test archive (`ci-nextest-archive`), runs offline ABI SDK packaging and pinned source-build checks, and runs `xtask check-abi` alongside `xtask gen-api` drift verification and `xtask matrix-check`. For an intentional ABI change, bump the ABI version and run `cargo run -p xtask -- update-abi-lock` to refresh `abi-contract.lock` before rechecking. Downstream `test`, `e2e`, and `tui` jobs reuse those prebuilt artifacts. Frontend-only runs build the core binaries and fixtures needed for the PTY gate.

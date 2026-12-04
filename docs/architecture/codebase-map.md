@@ -32,7 +32,7 @@ publishes independent bundle releases.
 
 ## Rust workspace crates (`crates/`)
 
-Lower-level crates never depend on `hya-backend` or frontend packages. `hya-proto` stays dependency-light, `hya-relay` and `hya-updater` do not depend on runtime crates.
+Lower-level crates never depend on `hya-backend` or frontend packages. `hya-proto` stays dependency-light, `hya-relay` does not depend on runtime crates.
 
 | Crate | Role |
 | --- | --- |
@@ -57,11 +57,10 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-prot
 | **`hya-app`** | Runtime composition: Config v3 (`config.toml`, `models.toml`, profiles, and per-bundle TOML), OAuth/provider loading, core `code_mode` adapter (`crates/hya-code-mode`), `HostRuntime` implementation, project bundle/plugin watchers, and `HyaRuntime` shutdown orchestration. |
 | **`hya-server`** | Single-port `/v2` Axum HTTP/SSE/WS router + `V2Grpc` (`BundleApi` mounting native + JS handlers), Host allowlist guard, ephemeral session reaper, and `relay_host` connector. |
 | **`hya-sdk`** | Typed Rust `/v2` HTTP + SSE client (`Sdk`, `Client`) and `SessionMirror` transcript + `extensions` reducer. |
-| **`hya-migration`** | Standalone offline v1-to-v2 migration & SHA-256 rollback CLI (`bin/hya-migration`) for `sessions.db`, `config.yaml`, `tui.toml`, `tui.json`, `.hya/bundles/`, and `registry.sqlite3` (see **[Migrating v1 to v2](../guide/migration-v1-to-v2.md)**). |
+| **`hya-migration`** | Offline v1-to-v2 and config v2-to-v3 migration & SHA-256 rollback CLI, linked into `hya` and run when the binary is invoked as `bin/hya-migration` for `sessions.db`, `config.yaml`, `tui.toml`, `tui.json`, `.hya/bundles/`, and `registry.sqlite3` (see **[Migrating v1 to v2](../guide/migration-v1-to-v2.md)**). |
 | **`hya-relay`** | Standalone `hya.relay.v1` protocol, `RelayLink` parser, `Noise_NKpsk0` tunnel, stateless room `proxy`, and gRPC + WebSocket client/server bindings. |
-| **`hya-updater`** | Standalone release updater embedding `scripts/hya-install.sh` for `hya update`. |
 | **`hya-bundle-tooling`** | Offline bundle tooling: the deterministic package writer, staging of untrusted packages, install/remove/enable administration and listings (`BundleManager`, the server's `BundleControl`), and the `hya bundle` CLI. Only `hya-backend` and repository tooling depend on it. |
-| **`hya-backend`** | Unified `hya` CLI binary: global `--bare`/`--pure`, subcommand dispatch (`exec`, `-p`, `loop`, `workflow`, `serve`, `bundle` through `hya-bundle-tooling`, `relay`, `acp`), detached daemon manager (`daemon.rs`), and Bun TUI/WebUI process supervisor (`frontend.rs`). |
+| **`hya-backend`** | Unified `hya` CLI binary: global `--bare`/`--pure`, subcommand dispatch (`exec`, `-p`, `loop`, `workflow`, `serve`, `bundle` through `hya-bundle-tooling`, `relay`, `acp`), detached daemon manager (`daemon.rs`), Bun TUI/WebUI process supervisor (`frontend.rs`), and `hya update`, which runs the embedded `scripts/hya-install.sh` (`release_install.rs`). |
 | **`hya-e2e`** | Process-level E2E test harness (Track P: real `hya` binary + scripted `FakeLlm`, registered in `matrix.toml`). |
 | **`xtask`** | Developer CLI for `gen-api`, `gen-relay`, `gen-plugin`, `package-bundle`, `matrix-check`, and the performance gate and load driver. |
 
@@ -78,7 +77,7 @@ flowchart BT
     Engine["hya-engine (SessionEngine + Extension Host)"]
     Bundles["Installed and project bundles"]
     App["hya-app (Composition · HostRuntime · Code Mode)"]
-    Surface["hya-server · hya-sdk · hya-migration · hya-relay · hya-updater"]
+    Surface["hya-server · hya-sdk · hya-migration · hya-relay"]
     Tooling["hya-bundle-tooling (package writer · install admin · hya bundle CLI)"]
     CLI["hya-backend (bin/hya)"]
 

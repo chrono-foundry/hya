@@ -46,7 +46,7 @@ exempt = [
 [rings]
 r0 = ["crates/hya-proto", "crates/hya-version", "crates/hya-paths", "crates/hya-store", "crates/hya-provider", "crates/hya-tool", "crates/hya-core", "crates/hya-native-v3-wire"]
 r1 = ["crates/hya-tool-loader", "crates/hya-bundle", "crates/hya-bundle-trust", "crates/hya-engine", "crates/hya-mcp", "crates/hya-plugin", "crates/hya-plugin-bun", "crates/hya-plugin-claude", "crates/hya-child-io", "crates/hya-code-mode"]
-r2 = ["crates/hya-server", "crates/hya-api", "crates/hya-app", "crates/hya-relay", "crates/hya-updater", "proto"]
+r2 = ["crates/hya-server", "crates/hya-api", "crates/hya-app", "crates/hya-relay", "proto"]
 entry = ["crates/hya-backend"]
 clients = ["crates/hya-sdk", "packages/hya-tui", "packages/hya-tui-web", "packages/hya-tui-sdk"]
 bundle_sdk = ["crates/hya-bundle-sdk"]
