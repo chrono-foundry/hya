@@ -85,20 +85,19 @@ process.stdout.write(`hya TUI dev: open ${server.url}/\n`)
 process.stdout.write(`  ${bundles.length} bundle TUI${bundles.length === 1 ? "" : "s"}${bundles.length ? `: ${bundles.map((b) => b.id).join(", ")}` : ""}\n`)
 
 let stopping = false
-async function stop(code: number): Promise<never> {
-  if (!stopping) {
-    stopping = true
-    host.kill("SIGTERM")
-    await host.exited
-    await server.stop()
-    rmSync(home, { recursive: true, force: true })
-  }
+// A closing terminal sends more signals while this runs; only the first one stops.
+async function stop(code: number): Promise<void> {
+  if (stopping) return
+  stopping = true
+  host.kill("SIGTERM")
+  await host.exited
+  await server.stop()
+  rmSync(home, { recursive: true, force: true })
   process.exit(code)
 }
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => void stop(0))
 void host.exited.then((code) => {
-  if (!stopping) {
-    process.stderr.write(`hya TUI dev: the terminal host exited (${code})\n`)
-    void stop(1)
-  }
+  if (stopping) return
+  process.stderr.write(`hya TUI dev: the terminal host exited (${code})\n`)
+  void stop(1)
 })
