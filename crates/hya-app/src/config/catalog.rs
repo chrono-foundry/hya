@@ -6,7 +6,7 @@ use hya_provider::{
     AuthPresence, CatalogDiscoveryRequest, CatalogFailure, HttpProvider, ModelCatalogSource,
     Protocol, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,
     ProviderCatalogSource, ProviderCatalogState, ProviderDiscoveryOutcome, ProviderModel,
-    ProviderRouter, ReasoningEffort, discover_models,
+    ProviderRouter, ReasoningEffort, RouteCredential, discover_models,
 };
 
 use super::ResolvedConfig;
@@ -27,7 +27,6 @@ pub struct PendingCatalogDiscovery {
     pub provider_id: String,
     /// Catalog base URL from config.
     pub base_url: String,
-    pub(crate) credential: ProviderCredential,
     pub(crate) provider: ParsedProvider,
     pub(crate) kinds: Arc<ProviderKinds>,
 }
@@ -180,6 +179,31 @@ async fn discover_provider(
     credential: &ProviderCredential,
     protocol: Arc<dyn Protocol>,
 ) -> DiscoveryResult {
+    let current = if credential.saved
+        && let Some(dir) = crate::auth::auth_dir()
+    {
+        match crate::auth::cached_auth(&dir).credential(&provider.id, true) {
+            Ok(saved) => saved.map(|saved| {
+                RouteCredential::new(
+                    saved.credential().access_token(),
+                    saved
+                        .credential()
+                        .oauth()
+                        .and_then(|oauth| oauth.account_id.clone()),
+                )
+            }),
+            Err(error) => {
+                return DiscoveryResult {
+                    auth: ProviderAuthState::AuthRequired,
+                    result: ProviderCatalogResult::Unavailable,
+                    cache: CacheAction::Keep,
+                    error: Some(error.to_string()),
+                };
+            }
+        }
+    } else {
+        credential.route_credential()
+    };
     let presence = |auth: AuthPresence| match auth {
         AuthPresence::Credentialed => ProviderAuthState::Credentialed,
         AuthPresence::Unauthenticated => ProviderAuthState::Unauthenticated,
@@ -189,7 +213,7 @@ async fn discover_provider(
         provider.id.clone(),
         protocol.clone(),
         provider.base_url.clone(),
-        credential.route_credential(),
+        current.clone(),
     )
     .with_headers(provider.headers.clone());
     let discover = async {
@@ -198,7 +222,7 @@ async fn discover_provider(
                 hya_provider::http::host_codec::discover(
                     codec.as_ref(),
                     &provider.base_url,
-                    credential.route_credential(),
+                    current,
                     &provider.headers,
                 )
                 .await
@@ -437,6 +461,11 @@ fn plan_supported(
         result,
     };
     if merged.is_empty() {
+        if auth == ProviderAuthState::AuthRequired
+            && let Some(error) = discovery.and_then(DiscoveryResult::error_message)
+        {
+            eprintln!("hya: {error}");
+        }
         return Ok(ProviderPlanResult {
             routes: Vec::new(),
             models: Vec::new(),
@@ -669,7 +698,6 @@ pub async fn resolve(
         let pending = PendingCatalogDiscovery {
             provider_id: provider.id.clone(),
             base_url: provider.base_url.clone(),
-            credential: credential.clone(),
             provider: provider.clone(),
             kinds: Arc::clone(kinds),
         };
@@ -887,21 +915,18 @@ pub async fn refresh_pending_catalogs(
     let mut cache = crate::model_cache::read_all_or_empty().await;
     let mut plans = Vec::with_capacity(pending.len());
     for entry in pending {
-        let support = match provider_support(&entry.provider, &entry.credential, &entry.kinds) {
+        let credential = resolve_provider_credential(&entry.provider)?;
+        let support = match provider_support(&entry.provider, &credential, &entry.kinds) {
             Ok(support) => support,
             Err(reason) => {
-                plans.push(unsupported_plan(
-                    &entry.provider,
-                    &entry.credential,
-                    &reason,
-                ));
+                plans.push(unsupported_plan(&entry.provider, &credential, &reason));
                 continue;
             }
         };
         let discovery = discover_provider(
             &entry.kinds,
             &entry.provider,
-            &entry.credential,
+            &credential,
             Arc::clone(&support.protocol),
         )
         .await;
@@ -909,7 +934,7 @@ pub async fn refresh_pending_catalogs(
         let rows = apply_discovery(&entry.provider_id, cached, &discovery).await;
         plans.push(plan_supported(
             &entry.provider,
-            &entry.credential,
+            &credential,
             &support,
             &rows,
             Some(&discovery),

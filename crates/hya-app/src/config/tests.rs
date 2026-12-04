@@ -1436,7 +1436,7 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
             "oauth-test",
             &crate::auth::AuthCredential::OAuth(crate::auth::OAuthCredential {
                 oauth_type: issuer.into(),
-                client_id: None,
+                client_id: Some(format!("client-{issuer}")),
                 access_token: access.into(),
                 refresh_token: "refresh".into(),
                 expires_at: "2099-01-01T00:00:00Z".into(),
@@ -1472,6 +1472,35 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
                 .await?,
         );
     }
+    let store = crate::auth::JsonFileCredentialStore::new(crate::auth::auth_file_in(&dir));
+    let logout = store.begin_logout("oauth-test", 1)?.unwrap();
+    let Err(during) = route
+        .stream(
+            request(),
+            hya_proto::SessionId::new(),
+            hya_proto::MessageId::new(),
+        )
+        .await
+    else {
+        panic!("route used an account during revocation");
+    };
+    assert!(during.to_string().contains("is signing out"));
+    logout.finish(false)?;
+    let Err(after) = route
+        .stream(
+            request(),
+            hya_proto::SessionId::new(),
+            hya_proto::MessageId::new(),
+        )
+        .await
+    else {
+        panic!("route used a signed-out account");
+    };
+    assert!(
+        after
+            .to_string()
+            .contains("hya auth login oauth-test --oauth grok-build --account 1")
+    );
     let requests = requests.lock().unwrap();
     for (request, token) in
         requests

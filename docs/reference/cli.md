@@ -78,9 +78,9 @@ Global configuration flags (`--config`, `--profile`) apply across commands that 
 | `acp` | yes | no | yes | yes | no |
 | `attach` | yes | no | no | no | no |
 | `config show` | yes | yes | `--bare` / `--bundles` | yes | no |
-| `auth login`, `provider add\|list`, `model list`, `doctor`, `workflow list\|info` | no | no | yes | yes | `workflow` |
+| `auth login\|logout`, `provider add\|list`, `model list`, `doctor`, `workflow list\|info` | no | no | yes | yes | `workflow` |
 | `agent list`, `bundle list\|search`, `completions` | no | no | yes | no | no |
-| `config validate\|paths`, `permissions *`, `server stop\|status\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth logout\|use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
+| `config validate\|paths`, `permissions *`, `server stop\|status\|logs`, `relay connect\|disconnect\|status\|link\|rotate`, `auth use`, `provider remove`, `session *`, `bundle install\|upgrade\|remove\|enable\|disable\|refresh`, `update` | no | no | no | yes | no |
 | `config schema`, `profile list\|show`, `trust *`, `relay proxy\|bridge\|doctor`, `auth list`, `model default`, `abi info`, `bundle registry\|mirror\|info\|schema\|pack\|verify` | no | no | no | no | no |
 
 ### Built-in bundle selection (`--bundles`)
@@ -308,10 +308,10 @@ All relay infrastructure and daemon relay-control commands live under `hya relay
 | Command | Description |
 | --- | --- |
 | `hya auth login <PROVIDER> [--api-key-stdin]` | Save a static API key for `<PROVIDER>` (replacing its earlier API key) in data-root `auth.json` (`$XDG_DATA_HOME/hya/auth.json`, mode `0600`). Prompts with hidden echo on a TTY, or reads stdin with `--api-key-stdin`. Never accepts raw secrets in argv. |
-| `hya auth login <PROVIDER> --oauth <TYPE> [--account <ID>] [--browser\|--no-browser] [--loopback] [--register-model <ID>] [--base-url <URL>]` | Sign in via subscription OAuth. For ChatGPT, enable `hya/openai-oauth` and run `hya auth login chatgpt --oauth chatgpt-plan`. This flow always uses a localhost callback. Adds an account and makes it active; a flow that returns a saved registration (the same issued client id, or for flows without client ids the same account identity) replaces that account instead. `--account <ID>` signs in again to that saved account: it reuses its issued client id, fails without saving when the sign-in returns a different identity or none, and replaces the account. Honors `--bare`, `--bundles`, and `--pure`. |
-| `hya auth logout <PROVIDER> [<ACCOUNT>]` | Remove one saved account of `<PROVIDER>` from `auth.json` and sync any running daemon. `<ACCOUNT>` may be omitted when the provider has one account. If the removed account was active, the lowest remaining account becomes active. |
-| `hya auth use <PROVIDER> <ACCOUNT>` | Make a saved account the one requests to `<PROVIDER>` use, and sync any running daemon. |
-| `hya auth list [<PROVIDER>] [--json]` | List configured providers and their saved accounts: account number, active marker, credential type, OAuth type, account email (from the ID token) or account id, and expiry. No secrets. Alias: `status`. |
+| `hya auth login <PROVIDER> --oauth <TYPE> [--account <ID>] [--browser\|--no-browser] [--loopback] [--register-model <ID>] [--base-url <URL>]` | Sign in via subscription OAuth. For ChatGPT, enable `hya/openai-oauth` and run `hya auth login chatgpt --oauth chatgpt-plan`. This flow always uses a localhost callback. Adds an account and makes it active; a flow that returns a saved registration (the same issued client id, or for flows without client ids the same account identity) replaces that account instead. `--account <ID>` signs in again to that saved account: it reuses its issued client id, fails without saving when the sign-in returns a different identity or none, and replaces the account. For ChatGPT, saved-account sign-in sends the saved email when available and sends the retained ID token as a browser hint while the account is signed in. Honors `--bare`, `--bundles`, and `--pure`. |
+| `hya auth logout <PROVIDER> [<ACCOUNT>] [--forget]` | Sign out of one saved account and sync any running daemon. Omit `<ACCOUNT>` when the provider has one account. OAuth logout attempts remote revocation through the selected bundle, then clears the tokens and keeps the issued registration if one exists. Hya warns if remote revocation could not be confirmed. `--forget` deletes the registration and is required to remove an already signed-out account. API keys and OAuth accounts without an issued client ID are deleted. If the active account signs out, the lowest-numbered signed-in account becomes active. Honors `--bare`, `--bundles`, and `--pure`. |
+| `hya auth use <PROVIDER> <ACCOUNT>` | Make a signed-in account the one requests to `<PROVIDER>` use, and sync any running daemon. Sign in again with `hya auth login <PROVIDER> --oauth <TYPE> --account <ACCOUNT>` before switching to a signed-out account. |
+| `hya auth list [<PROVIDER>] [--json]` | List configured providers and their saved accounts: account number, active marker, sign-in state, credential type, OAuth type, account email or ID, and expiry when available. JSON includes the boolean `signed_in` on each account. Alias: `status`. |
 
 ### `hya provider`
 

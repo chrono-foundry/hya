@@ -419,6 +419,7 @@ async fn list(
         let mut rows = Vec::with_capacity(declared.len());
         for provider in &declared {
             let auth_source = match auth::load_credential(&provider.id)? {
+                Some(credential) if !credential.signed_in() => "signed_out",
                 Some(credential) if credential.oauth().is_some() => "oauth",
                 Some(_) => "saved_key",
                 None if provider.inline_api_key => "config_api_key",
@@ -443,6 +444,7 @@ async fn list(
     }
     for provider in &declared {
         let key = match auth::load_credential(&provider.id)? {
+            Some(credential) if !credential.signed_in() => "signed out",
             Some(credential) if credential.oauth().is_some() => "oauth",
             Some(_) => "saved key",
             None if provider.inline_api_key => "config api_key",
@@ -465,7 +467,7 @@ async fn list(
             println!();
         }
         println!(
-            "Saved credentials without a provider in models.toml (`hya auth logout <id>` deletes one):"
+            "Saved credentials without a provider in models.toml (`hya auth logout <id> --forget` deletes one):"
         );
         for id in orphans {
             println!("  {id}");

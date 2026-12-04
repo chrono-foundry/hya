@@ -207,6 +207,7 @@ impl ProviderManager {
     ) -> Result<ProviderKeySource, ProviderControlError> {
         Ok(
             match crate::auth::load_credential(provider_id).map_err(failure)? {
+                Some(credential) if !credential.signed_in() => ProviderKeySource::None,
                 Some(credential) if credential.oauth().is_some() => ProviderKeySource::Oauth,
                 Some(_) => ProviderKeySource::Saved,
                 None if inline_api_key => ProviderKeySource::Config,

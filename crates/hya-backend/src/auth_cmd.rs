@@ -52,12 +52,15 @@ pub(crate) enum AuthCommand {
         #[arg(long = "api-key-stdin", conflicts_with = "oauth_type")]
         api_key_stdin: bool,
     },
-    /// Delete one saved account of a provider (see `hya auth list` for ids).
+    /// Sign out of one saved account (see `hya auth list` for ids).
     Logout {
         /// Provider id the account belongs to.
         provider: String,
         /// Account id; may be omitted when the provider has a single account.
         account: Option<u32>,
+        /// Delete the account registration and its credentials.
+        #[arg(long)]
+        forget: bool,
     },
     /// Make a saved account the one requests to the provider use.
     Use {
@@ -185,7 +188,11 @@ pub(crate) async fn run(
             }
             Ok(())
         }
-        AuthCommand::Logout { provider, account } => {
+        AuthCommand::Logout {
+            provider,
+            account,
+            forget,
+        } => {
             let store = auth::default_store()?;
             let accounts = store.accounts(&provider)?;
             let id = match (account, accounts.as_slice()) {
@@ -208,19 +215,25 @@ pub(crate) async fn run(
                     account_choices(&provider, &accounts)
                 ),
             };
-            let Some(removed) = store
-                .remove_account(&provider, id)
-                .with_context(|| format!("remove account {id} of `{provider}`"))?
-            else {
+            let Some(logout) = store.begin_logout(&provider, id)? else {
                 anyhow::bail!(
                     "`{provider}` has no account {id}; saved: {}",
                     account_choices(&provider, &accounts)
                 );
             };
-            println!(
-                "Logged out `{provider}` account {id} ({}).",
-                credential_label(&removed)
-            );
+            let credential = logout.credential();
+            let label = credential_label(credential);
+            let kinds = if credential.oauth().is_some() {
+                hya_app::provider_kinds::load_for_selection(bare, bundles, pure)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if let Some(warning) = oauth::logout(logout, forget, kinds.as_deref()).await? {
+                eprintln!("hya: `{provider}` account {id}: {warning}");
+            }
+            println!("Logged out `{provider}` account {id} ({label}).");
             if let Some(active) = store.accounts(&provider)?.into_iter().find(|a| a.active) {
                 println!(
                     "`{provider}` now uses account {} ({}).",
@@ -259,13 +272,26 @@ pub(crate) async fn run(
 
 /// `oauth chatgpt-plan, me@example.com` or `api key`.
 fn credential_label(credential: &auth::AuthCredential) -> String {
-    let Some(oauth) = credential.oauth() else {
-        return "api key".to_owned();
+    let (oauth_type, identity, state) = match credential {
+        auth::AuthCredential::OAuth(oauth) => (
+            &oauth.oauth_type,
+            oauth
+                .id_token
+                .as_deref()
+                .and_then(oauth::id_token_email)
+                .or_else(|| oauth.account_id.clone()),
+            "",
+        ),
+        auth::AuthCredential::SignedOut(account) => (
+            &account.oauth_type,
+            account.email.clone().or_else(|| account.account_id.clone()),
+            ", signed out",
+        ),
+        auth::AuthCredential::Api { .. } => return "api key".into(),
     };
-    let email = oauth.id_token.as_deref().and_then(oauth::id_token_email);
-    match email.as_ref().or(oauth.account_id.as_ref()) {
-        Some(account) => format!("oauth {}, {account}", oauth.oauth_type),
-        None => format!("oauth {}", oauth.oauth_type),
+    match identity {
+        Some(account) => format!("oauth {oauth_type}, {account}{state}"),
+        None => format!("oauth {oauth_type}{state}"),
     }
 }
 
@@ -323,6 +349,7 @@ fn list(provider: Option<&str>, json: bool) -> anyhow::Result<()> {
                     "accounts": accounts.iter().map(|s| serde_json::json!({
                         "id": s.account,
                         "active": s.active,
+                        "signed_in": s.signed_in,
                         "credential": s.kind,
                         "oauth_type": s.oauth_type,
                         "account_id": s.account_id,
@@ -355,7 +382,9 @@ fn list(provider: Option<&str>, json: bool) -> anyhow::Result<()> {
                 status.account,
                 status_label(status)
             );
-            if let Some(oauth_type) = &status.oauth_type {
+            if !status.signed_in {
+                print!("  signed out");
+            } else if let Some(oauth_type) = &status.oauth_type {
                 let exp = status.expires_at.as_deref().unwrap_or("?");
                 print!("  expires={exp}");
                 if status.expired {

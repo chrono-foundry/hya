@@ -190,7 +190,7 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     assert_success("auth list", &auth_list);
     let rows: serde_json::Value = serde_json::from_slice(&auth_list.stdout)?;
     let api_account = serde_json::json!({
-        "id": 1, "active": true, "credential": "api", "oauth_type": null,
+        "id": 1, "active": true, "signed_in": true, "credential": "api", "oauth_type": null,
         "account_id": null, "email": null, "expires_at": null, "expired": false,
     });
     assert_eq!(
@@ -225,7 +225,9 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     let oauth = |account: &str| {
         serde_json::json!({
             "type": "oauth", "oauth_type": "chatgpt-plan", "access_token": format!("at-{account}"),
-            "refresh_token": "rt", "expires_at": "2099-01-01T00:00:00Z", "account_id": account,
+            "refresh_token": "secret-refresh", "expires_at": "2099-01-01T00:00:00Z", "account_id": account,
+            "client_id": format!("client-{account}"),
+            "id_token": "e30.eyJlbWFpbCI6Im1lQGV4YW1wbGUuaW52YWxpZCJ9.secret-id-token",
         })
     };
     fs::write(
@@ -237,14 +239,14 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     )?;
     let listed = String::from_utf8(hya(&s).args(["auth", "list", "fake"]).output()?.stdout)?;
     assert!(
-        listed.contains("fake  openai\n    1  oauth chatgpt-plan, alice  expires=2099-01-01T00:00:00Z\n  * 2  oauth chatgpt-plan, bob"),
+        listed.contains("fake  openai\n    1  oauth chatgpt-plan, me@example.invalid  expires=2099-01-01T00:00:00Z\n  * 2  oauth chatgpt-plan, me@example.invalid"),
         "{listed}"
     );
     let ambiguous = hya(&s).args(["auth", "logout", "fake"]).output()?;
     assert!(
         !ambiguous.status.success()
             && combined_text(&ambiguous).contains(
-                "`fake` has 2 accounts; name one: 1 (oauth chatgpt-plan, alice), 2 (oauth chatgpt-plan, bob)"
+                "`fake` has 2 accounts; name one: 1 (oauth chatgpt-plan, me@example.invalid), 2 (oauth chatgpt-plan, me@example.invalid)"
             ),
         "{}",
         combined_text(&ambiguous)
@@ -260,24 +262,61 @@ async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
         "auth use",
         &hya(&s).args(["auth", "use", "fake", "1"]).output()?,
     );
-    let logout = hya(&s).args(["auth", "logout", "fake", "1"]).output()?;
+    let logout = hya(&s)
+        .args(["--bare", "--pure", "auth", "logout", "fake", "1"])
+        .output()?;
     assert_success("auth logout fake 1", &logout);
     assert!(
-        combined_text(&logout).contains("Logged out `fake` account 1 (oauth chatgpt-plan, alice).")
+        combined_text(&logout)
+            .contains("Logged out `fake` account 1 (oauth chatgpt-plan, me@example.invalid).")
             && combined_text(&logout)
-                .contains("`fake` now uses account 2 (oauth chatgpt-plan, bob)."),
+                .contains("`fake` now uses account 2 (oauth chatgpt-plan, me@example.invalid)."),
         "{}",
         combined_text(&logout)
     );
+    let warning = String::from_utf8(logout.stderr)?;
+    assert!(warning.contains("remote revocation was not confirmed"));
+    assert!(warning.contains("ChatGPT Settings"));
     let auth: serde_json::Value = serde_json::from_slice(&fs::read(&key_file)?)?;
     assert_eq!(
         auth["fake"],
-        serde_json::json!({"active": 2, "accounts": {"2": oauth("bob")}})
+        serde_json::json!({"active": 2, "accounts": {
+            "1": {"type": "signed_out", "oauth_type": "chatgpt-plan", "client_id": "client-alice",
+                  "account_id": "alice", "email": "me@example.invalid"},
+            "2": oauth("bob"),
+        }})
+    );
+    let status = hya(&s).args(["auth", "list", "fake", "--json"]).output()?;
+    assert_success("auth list signed-out account", &status);
+    let output = combined_text(&status);
+    for secret in ["at-alice", "at-bob", "secret-refresh", "secret-id-token"] {
+        assert!(!output.contains(secret) && !warning.contains(secret));
+    }
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(status[0]["accounts"][0]["signed_in"], false);
+    assert_eq!(status[0]["accounts"][0]["active"], false);
+    let switch = hya(&s).args(["auth", "use", "fake", "1"]).output()?;
+    assert!(!switch.status.success());
+    assert!(combined_text(&switch).contains(
+        "`fake` account 1 is signed out; run `hya auth login fake --oauth chatgpt-plan --account 1`"
+    ));
+    let again = hya(&s).args(["auth", "logout", "fake", "1"]).output()?;
+    assert!(!again.status.success());
+    assert!(combined_text(&again).contains("hya auth logout fake 1 --forget"));
+    assert_success(
+        "forget signed-out account",
+        &hya(&s)
+            .args(["auth", "logout", "fake", "1", "--forget"])
+            .output()?,
     );
     assert_success(
-        "auth logout fake",
-        &hya(&s).args(["auth", "logout", "fake"]).output()?,
+        "forget signed-in account",
+        &hya(&s)
+            .args(["--bare", "--pure", "auth", "logout", "fake", "--forget"])
+            .output()?,
     );
+    let auth: serde_json::Value = serde_json::from_slice(&fs::read(&key_file)?)?;
+    assert!(auth.get("fake").is_none());
     assert!(!provider(&s, &["remove", "fake"], "n\n")?.status.success());
     assert_success("remove", &provider(&s, &["remove", "fake"], "y\n")?);
     assert!(!config(root).contains("[providers.fake]"));

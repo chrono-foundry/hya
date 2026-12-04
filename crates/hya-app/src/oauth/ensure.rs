@@ -30,6 +30,8 @@ pub struct OAuthStatus {
     pub account: u32,
     /// Whether requests to the provider use this account.
     pub active: bool,
+    /// Whether this account has credentials.
+    pub signed_in: bool,
     /// `api` or `oauth`.
     pub kind: String,
     /// OAuth type, for OAuth credentials.
@@ -80,6 +82,7 @@ pub(crate) async fn ensure_access_token_cached(
 
     match cred.credential() {
         AuthCredential::Api { token } => Ok(SecretString::new(token.clone())),
+        AuthCredential::SignedOut(_) => unreachable!("cached usable credential"),
         AuthCredential::OAuth(oauth) => {
             verify_oauth_type(provider, flow.oauth_type(), &oauth.oauth_type)?;
             if !cred.expired(DEFAULT_SKEW)? {
@@ -195,6 +198,7 @@ where
     let oauth = match latest.credential() {
         AuthCredential::Api { token } => return Ok(SecretString::new(token.clone())),
         AuthCredential::OAuth(oauth) => oauth,
+        AuthCredential::SignedOut(_) => unreachable!("cached usable credential"),
     };
     verify_oauth_type(provider, expected_oauth_type, &oauth.oauth_type)?;
     let needs_refresh = match stale_access_token {
@@ -232,6 +236,7 @@ where
             }
             Err(outcome)
         }
+        Some(AuthCredential::SignedOut(_)) => unreachable!("cached usable credential"),
         None => Err(outcome),
     }
 }
@@ -288,6 +293,7 @@ pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthSt
                 provider: p.clone(),
                 account: account.id,
                 active: account.active,
+                signed_in: account.credential.signed_in(),
                 kind: "api".into(),
                 oauth_type: None,
                 expires_at: None,
@@ -295,14 +301,23 @@ pub fn oauth_status_in(dir: &Path, provider: Option<&str>) -> Result<Vec<OAuthSt
                 account_id: None,
                 email: None,
             };
-            if let AuthCredential::OAuth(oauth) = account.credential {
-                status.kind = "oauth".into();
-                status.expired =
-                    is_expired(&oauth.expires_at, Duration::from_secs(0)).unwrap_or(true);
-                status.email = oauth.id_token.as_deref().and_then(super::id_token_email);
-                status.oauth_type = Some(oauth.oauth_type);
-                status.expires_at = Some(oauth.expires_at);
-                status.account_id = oauth.account_id;
+            match account.credential {
+                AuthCredential::OAuth(oauth) => {
+                    status.kind = "oauth".into();
+                    status.expired =
+                        is_expired(&oauth.expires_at, Duration::from_secs(0)).unwrap_or(true);
+                    status.email = oauth.id_token.as_deref().and_then(super::id_token_email);
+                    status.oauth_type = Some(oauth.oauth_type);
+                    status.expires_at = Some(oauth.expires_at);
+                    status.account_id = oauth.account_id;
+                }
+                AuthCredential::SignedOut(account) => {
+                    status.kind = "oauth".into();
+                    status.email = account.email;
+                    status.oauth_type = Some(account.oauth_type);
+                    status.account_id = account.account_id;
+                }
+                AuthCredential::Api { .. } => {}
             }
             out.push(status);
         }

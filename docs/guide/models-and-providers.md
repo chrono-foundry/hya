@@ -30,7 +30,7 @@ Changes you make in `/key` take effect **immediately**—no restart needed.
 
 ## Option 2: Sign in with a subscription (OAuth)
 
-Use browser sign-in for a ChatGPT subscription or xAI Grok Build. Enable the `hya/openai-oauth` bundle for ChatGPT sign-in. It uses a localhost callback and opens your browser by default.
+Use browser sign-in for a ChatGPT subscription or xAI Grok Build. Enable the `hya/openai-oauth` bundle for ChatGPT sign-in. It uses a loopback callback and opens your browser by default.
 
 ```sh
 # Sign in with ChatGPT
@@ -46,13 +46,16 @@ hya auth list
 
 Add `--browser` if you want Hya to open the login URL in your default browser automatically.
 
-A provider can hold several accounts. Each login adds an account with a number (`1`, `2`, ...) and makes it the one requests use. To sign in again to a saved account without adding one, pass `--account <ID>`: Hya reuses that account's registration and refuses a sign-in as anyone else. An API key replaces the provider's earlier API key.
+A provider can hold several numbered accounts. To sign in again to a saved account, pass `--account <ID>`. Hya reuses its issued client ID, verifies the account identity, and makes it active after sign-in. For ChatGPT, the browser receives the saved email when available and the ID-token hint while that account is signed in. An API key replaces the provider's earlier API key.
 
 ```sh
-hya auth use grok 1       # send requests with account 1
-hya auth logout grok 2    # remove account 2 (the number may be left out when there is only one)
-hya auth login chatgpt --oauth chatgpt-plan --account 1   # sign in again to account 1
+hya auth use chatgpt 1
+hya auth logout chatgpt 1
+hya auth login chatgpt --oauth chatgpt-plan --account 1
+hya auth logout chatgpt 1 --forget
 ```
+
+Logout attempts to revoke the renewable session and then clears the local tokens. Hya keeps the issued client ID, saved identity, and host ID for a later sign-in. Use `--forget` to delete the account registration locally. If remote revocation could not be confirmed, you can disconnect the app in ChatGPT Settings. The lowest-numbered signed-in account takes over when the active one signs out.
 
 ---
 

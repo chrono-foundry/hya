@@ -155,28 +155,41 @@ pub async fn login(
                         "`{provider}` has no account {id} (see `hya auth list`)"
                     ))
                 })?;
-            let oauth = account
-                .credential
-                .oauth()
-                .filter(|oauth| oauth.oauth_type == flow.oauth_type())
-                .ok_or_else(|| {
-                    OAuthError::Config(format!(
-                        "account {id} of `{provider}` is not a {} account",
-                        flow.oauth_type()
-                    ))
-                })?;
-            Some((id, oauth.clone()))
+            Some(account)
         }
         None => None,
     };
-    let client_id = selected
-        .as_ref()
-        .and_then(|(_, oauth)| oauth.client_id.clone());
+    let (client_id, login_hint, id_token_hint, identity) = match selected.as_ref() {
+        Some(account) => match &account.credential {
+            AuthCredential::OAuth(oauth) if oauth.oauth_type == flow.oauth_type() => (
+                oauth.client_id.clone(),
+                oauth.id_token.as_deref().and_then(id_token_email),
+                oauth.id_token.clone().map(hya_provider::SecretString::new),
+                crate::auth::account_identity(oauth),
+            ),
+            AuthCredential::SignedOut(saved) if saved.oauth_type == flow.oauth_type() => (
+                Some(saved.client_id.clone()),
+                saved.email.clone(),
+                None,
+                saved.account_id.clone().or_else(|| saved.email.clone()),
+            ),
+            _ => {
+                return Err(OAuthError::Config(format!(
+                    "account {} of `{provider}` is not a {} account",
+                    account.id,
+                    flow.oauth_type()
+                )));
+            }
+        },
+        None => (None, None, None, None),
+    };
     let http = ensure::default_oauth_http()?;
     let credential = flow
         .login(
             OAuthLoginRequest {
                 client_id,
+                login_hint,
+                id_token_hint,
                 loopback: options.loopback,
                 browser: options.browser,
                 timeout: options.timeout,
@@ -187,10 +200,11 @@ pub async fn login(
 
     let auth_cred = AuthCredential::OAuth(credential.clone());
     let account = match selected {
-        Some((id, previous)) => {
+        Some(account) => {
+            let id = account.id;
             // Signing in again must return the selected account's identity;
             // only an account saved without one cannot be checked.
-            if let Some(was) = crate::auth::account_identity(&previous) {
+            if let Some(was) = identity {
                 let now = crate::auth::account_identity(&credential);
                 if now.as_ref() != Some(&was) {
                     let now = now.unwrap_or_else(|| "an unidentified account".to_owned());
@@ -280,6 +294,43 @@ pub async fn login(
     })
 }
 
+/// Attempt remote revocation, then finish local sign-out and return any warning.
+pub async fn logout(
+    account: crate::auth::AccountLogout<'_>,
+    forget: bool,
+    kinds: Option<&ProviderKinds>,
+) -> std::io::Result<Option<&'static str>> {
+    logout_with_http(account, forget, kinds, ensure::default_oauth_http).await
+}
+
+pub(crate) async fn logout_with_http(
+    account: crate::auth::AccountLogout<'_>,
+    forget: bool,
+    kinds: Option<&ProviderKinds>,
+    http: impl FnOnce() -> Result<Arc<dyn hya_provider::OAuthHttpClient>, OAuthError>,
+) -> std::io::Result<Option<&'static str>> {
+    let mut warning = None;
+    if let Some(credential) = account.credential().oauth() {
+        let flow = kinds
+            .and_then(|kinds| kinds.auth_flow(&credential.oauth_type))
+            .filter(|flow| flow.supports_revoke());
+        let confirmed = if let Some(flow) = flow
+            && let Ok(http) = http()
+        {
+            flow.revoke(credential, http).await.is_ok()
+        } else {
+            false
+        };
+        if !confirmed {
+            warning = Some(
+                "remote revocation was not confirmed. You can disconnect the app in ChatGPT Settings.",
+            );
+        }
+    }
+    account.finish(forget)?;
+    Ok(warning)
+}
+
 fn validate_provider_id(provider: &str) -> Result<(), OAuthError> {
     crate::auth::validate_provider_id(provider).map_err(|e| OAuthError::Protocol(e.to_string()))
 }
@@ -345,6 +396,8 @@ mod tests {
     }
     struct CustomFlow {
         expected_client_id: Option<&'static str>,
+        expected_email: Option<&'static str>,
+        expected_id_token: Option<&'static str>,
         /// Account id of the credential the login returns (`""`: none); `None` stops it.
         signs_in: Option<&'static str>,
     }
@@ -364,7 +417,18 @@ mod tests {
             req: OAuthLoginRequest,
             _http: Arc<dyn hya_provider::OAuthHttpClient>,
         ) -> Result<hya_provider::OAuthCredential, OAuthError> {
+            use hya_provider::ExposeSecret as _;
             assert_eq!(req.client_id.as_deref(), self.expected_client_id);
+            assert_eq!(req.login_hint.as_deref(), self.expected_email);
+            assert_eq!(
+                req.id_token_hint
+                    .as_ref()
+                    .map(|token| token.expose_secret().as_str()),
+                self.expected_id_token
+            );
+            if let Some(token) = self.expected_id_token {
+                assert!(!format!("{req:?}").contains(token));
+            }
             let account = self
                 .signs_in
                 .ok_or_else(|| OAuthError::Protocol("fixture login stopped".into()))?;
@@ -401,16 +465,22 @@ mod tests {
         expected_client_id: Option<&'static str>,
         signs_in: Option<&'static str>,
     ) -> ProviderKinds {
+        kinds_with_flow(CustomFlow {
+            expected_client_id,
+            expected_email: None,
+            expected_id_token: None,
+            signs_in,
+        })
+    }
+
+    fn kinds_with_flow(flow: CustomFlow) -> ProviderKinds {
         let mut kinds = ProviderKinds::core();
         kinds
             .register(
                 "acme/provider",
                 hya_provider::ProviderKindEntry {
                     protocol: Arc::new(CustomProtocol),
-                    auth_flow: Some(Arc::new(CustomFlow {
-                        expected_client_id,
-                        signs_in,
-                    })),
+                    auth_flow: Some(Arc::new(flow)),
                 },
             )
             .unwrap();
@@ -505,6 +575,74 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains(error), "{account:?}: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn saved_login_supplies_hints_according_to_sign_in_state_and_checks_identity() {
+        const TOKEN: &str = "e30.eyJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuaW52YWxpZCJ9.sig";
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonFileCredentialStore::new(crate::auth::auth_file_in(dir.path()));
+        let mut alice = acme_credential("alice", Some("client-alice".into()));
+        alice.id_token = Some(TOKEN.into());
+        store.save("acme", &AuthCredential::OAuth(alice)).unwrap();
+        let options = |account| OAuthLoginOptions {
+            provider: "acme".into(),
+            oauth_type: "acme-sso".into(),
+            account,
+            loopback: false,
+            browser: None,
+            model: None,
+            base_url: None,
+            auth_dir: Some(dir.path().to_owned()),
+            config_path: None,
+            timeout: Duration::from_secs(5),
+        };
+        for (account, signed_in) in [(None, true), (Some(1), true), (Some(1), false)] {
+            if !signed_in {
+                store
+                    .begin_logout("acme", 1)
+                    .unwrap()
+                    .unwrap()
+                    .finish(false)
+                    .unwrap();
+            }
+            let result = login(
+                options(account),
+                &kinds_with_flow(CustomFlow {
+                    expected_client_id: account.map(|_| "client-alice"),
+                    expected_email: account.map(|_| "alice@example.invalid"),
+                    expected_id_token: account.filter(|_| signed_in).map(|_| TOKEN),
+                    signs_in: Some("bob").filter(|_| !signed_in),
+                }),
+            )
+            .await
+            .unwrap_err();
+            let expected = if signed_in {
+                "fixture login stopped"
+            } else {
+                "signed in as `bob`, but account 1 of `acme` is `alice`"
+            };
+            assert!(result.to_string().contains(expected), "{result}");
+        }
+        assert!(!store.load("acme").unwrap().unwrap().signed_in());
+        let result = login(
+            OAuthLoginOptions {
+                config_path: Some(dir.path().join("config.toml")),
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                ..options(Some(1))
+            },
+            &kinds_with_flow(CustomFlow {
+                expected_client_id: Some("client-alice"),
+                expected_email: Some("alice@example.invalid"),
+                expected_id_token: None,
+                signs_in: Some("alice"),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.account, 1);
+        assert!(store.accounts("acme").unwrap()[0].active);
+        assert!(store.load("acme").unwrap().unwrap().signed_in());
     }
 
     #[tokio::test]
