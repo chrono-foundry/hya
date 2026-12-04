@@ -194,212 +194,108 @@ impl PluginContributionSet {
     ///
     /// The plugin id is included in every failure so callers can report which
     /// initialize handshake was rejected without parsing an untyped payload.
+    ///
+    /// # Errors
+    /// `InvalidContribution` for a malformed field and `DuplicateContribution`
+    /// for a repeated id; a bad hook registration is a `Json` error.
     #[allow(deprecated, reason = "validate legacy workspace adapter contributions")]
     pub fn validate(&self, plugin: &str) -> Result<(), PluginError> {
-        let mut tool_ids = BTreeSet::new();
-        let mut exported_ids = BTreeSet::new();
-        for tool in &self.tools {
-            validate_text_field(
-                plugin,
-                "tool",
-                &tool.name,
-                "name",
-                &tool.name,
-                MAX_SKILL_ID_BYTES,
-            )?;
-            if !tool_ids.insert(tool.name.clone()) {
-                return Err(PluginError::DuplicateContribution {
-                    plugin: plugin.to_string(),
-                    kind: "tool".to_string(),
-                    id: tool.name.clone(),
-                });
+        let invalid = |kind: &str, id: &str, detail: String| PluginError::InvalidContribution {
+            plugin: plugin.to_string(),
+            kind: kind.to_string(),
+            id: id.to_string(),
+            detail,
+        };
+        let duplicate = |kind: &str, id: &str| PluginError::DuplicateContribution {
+            plugin: plugin.to_string(),
+            kind: kind.to_string(),
+            id: id.to_string(),
+        };
+        let text = |kind: &str, id: &str, field: &str, value: &str, max: usize| {
+            if value.is_empty() || value.len() > max || value.as_bytes().contains(&0) {
+                let detail = format!("{field} must be non-empty and at most {max} bytes");
+                return Err(invalid(kind, id, detail));
             }
-            if !exported_ids.insert(tool.name.clone()) {
-                return Err(PluginError::DuplicateContribution {
-                    plugin: plugin.to_string(),
-                    kind: "tool".to_string(),
-                    id: tool.name.clone(),
-                });
+            Ok(())
+        };
+        // Tools and skills share one exported id namespace.
+        let mut exported = BTreeSet::new();
+        for tool in &self.tools {
+            text("tool", &tool.name, "name", &tool.name, MAX_SKILL_ID_BYTES)?;
+            if !exported.insert(tool.name.as_str()) {
+                return Err(duplicate("tool", &tool.name));
             }
             if tool.input_schema.get("type").and_then(Value::as_str) != Some("object") {
-                return Err(PluginError::InvalidContribution {
-                    plugin: plugin.to_string(),
-                    kind: "tool".to_string(),
-                    id: tool.name.clone(),
-                    detail: "inputSchema.type must be `object`".to_string(),
-                });
+                let detail = "inputSchema.type must be `object`".to_string();
+                return Err(invalid("tool", &tool.name, detail));
             }
         }
-
-        let mut skill_ids = BTreeSet::new();
         for skill in &self.skills {
-            validate_text_field(
-                plugin,
+            let id = skill.id.as_str();
+            text("skill", id, "id", id, MAX_SKILL_ID_BYTES)?;
+            text(
                 "skill",
-                &skill.id,
-                "id",
-                &skill.id,
-                MAX_SKILL_ID_BYTES,
-            )?;
-            validate_text_field(
-                plugin,
-                "skill",
-                &skill.id,
+                id,
                 "content",
                 &skill.content,
                 MAX_SKILL_CONTENT_BYTES,
             )?;
-            validate_text_field(
-                plugin,
-                "skill",
-                &skill.id,
-                "digest",
-                &skill.digest,
-                MAX_SKILL_DIGEST_BYTES,
-            )?;
-            validate_skill_digest(plugin, skill)?;
-            if !skill_ids.insert(skill.id.clone()) || !exported_ids.insert(skill.id.clone()) {
-                return Err(PluginError::DuplicateContribution {
-                    plugin: plugin.to_string(),
-                    kind: "skill".to_string(),
-                    id: skill.id.clone(),
-                });
+            text("skill", id, "digest", &skill.digest, MAX_SKILL_DIGEST_BYTES)?;
+            let is_lower_hex = skill.digest.len() == MAX_SKILL_DIGEST_BYTES
+                && (skill.digest.bytes()).all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+            if !is_lower_hex {
+                let detail = "digest must be 64 lowercase SHA-256 hex characters".to_string();
+                return Err(invalid("skill", id, detail));
+            }
+            let expected = Sha256::digest(skill.content.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            if skill.digest != expected {
+                let detail = format!("digest does not match UTF-8 content (expected {expected})");
+                return Err(invalid("skill", id, detail));
+            }
+            if !exported.insert(id) {
+                return Err(duplicate("skill", id));
             }
         }
-
-        let mut hook_registrations = std::collections::HashSet::new();
-        let mut registration_ids = std::collections::HashSet::new();
+        let mut hooks = std::collections::HashSet::new();
         for hook in &self.hooks {
+            let name = hook.name.as_str();
             if hook.scope != ChatParamsScope::ParamsOnly
                 && hook.name != HookId::Core(HookName::ChatParams)
             {
-                return Err(PluginError::Json(format!(
-                    "hook {} does not accept a chat.params scope",
-                    hook.name.as_str()
-                )));
+                let message = format!("hook {name} does not accept a chat.params scope");
+                return Err(PluginError::Json(message));
             }
-            let matcher = hook.tool_matcher().map_err(|error| {
-                PluginError::Json(format!("hook {}: {error}", hook.name.as_str()))
-            })?;
+            let matcher = (hook.tool_matcher())
+                .map_err(|error| PluginError::Json(format!("hook {name}: {error}")))?;
             let unique = match &hook.registration_id {
-                Some(id) => registration_ids.insert((&hook.name, id)),
-                None => hook_registrations.insert((&hook.name, matcher)),
+                Some(id) => hooks.insert((&hook.name, Err(id))),
+                None => hooks.insert((&hook.name, Ok(matcher))),
             };
             if !unique {
-                return Err(PluginError::DuplicateContribution {
-                    plugin: plugin.to_string(),
-                    kind: "hook".to_string(),
-                    id: hook.name.as_str().to_string(),
-                });
+                return Err(duplicate("hook", name));
             }
         }
-
         let mut apis = BTreeSet::new();
         for api in &self.apis {
-            validate_text_field(
-                plugin,
-                "api",
-                &api.name,
-                "name",
-                &api.name,
-                MAX_SKILL_ID_BYTES,
-            )?;
+            text("api", &api.name, "name", &api.name, MAX_SKILL_ID_BYTES)?;
             if !apis.insert(api.name.as_str()) {
-                return Err(PluginError::DuplicateContribution {
-                    plugin: plugin.to_string(),
-                    kind: "api".to_string(),
-                    id: api.name.clone(),
-                });
+                return Err(duplicate("api", &api.name));
             }
         }
-
-        let mut workspace_adapters = BTreeSet::new();
+        let mut adapters = BTreeSet::new();
         for adapter in &self.workspace_adapters {
-            validate_text_field(
-                plugin,
-                "workspace adapter",
-                &adapter.name,
-                "type",
-                &adapter.r#type,
-                MAX_SKILL_ID_BYTES,
-            )?;
-            validate_text_field(
-                plugin,
-                "workspace adapter",
-                &adapter.name,
-                "name",
-                &adapter.name,
-                MAX_SKILL_ID_BYTES,
-            )?;
-            if !workspace_adapters.insert((adapter.r#type.clone(), adapter.name.clone())) {
-                return Err(PluginError::DuplicateContribution {
-                    plugin: plugin.to_string(),
-                    kind: "workspace adapter".to_string(),
-                    id: format!("{}:{}", adapter.r#type, adapter.name),
-                });
+            let (kind, name) = ("workspace adapter", adapter.name.as_str());
+            text(kind, name, "type", &adapter.r#type, MAX_SKILL_ID_BYTES)?;
+            text(kind, name, "name", name, MAX_SKILL_ID_BYTES)?;
+            if !adapters.insert((adapter.r#type.as_str(), name)) {
+                return Err(duplicate(kind, &format!("{}:{name}", adapter.r#type)));
             }
         }
         Ok(())
     }
-}
-
-/// Validate a bounded textual contribution field and reject control bytes.
-fn validate_text_field(
-    plugin: &str,
-    kind: &str,
-    id: &str,
-    field: &str,
-    value: &str,
-    max_bytes: usize,
-) -> Result<(), PluginError> {
-    if value.is_empty() || value.len() > max_bytes || value.as_bytes().contains(&0) {
-        return Err(PluginError::InvalidContribution {
-            plugin: plugin.to_string(),
-            kind: kind.to_string(),
-            id: id.to_string(),
-            detail: format!("{field} must be non-empty and at most {max_bytes} bytes"),
-        });
-    }
-    Ok(())
-}
-
-/// Validate the canonical lowercase SHA-256 digest for one Skill body.
-fn validate_skill_digest(plugin: &str, skill: &SkillContribution) -> Result<(), PluginError> {
-    let is_lower_hex = skill.digest.len() == MAX_SKILL_DIGEST_BYTES
-        && skill
-            .digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'));
-    if !is_lower_hex {
-        return Err(PluginError::InvalidContribution {
-            plugin: plugin.to_string(),
-            kind: "skill".to_string(),
-            id: skill.id.clone(),
-            detail: "digest must be 64 lowercase SHA-256 hex characters".to_string(),
-        });
-    }
-    let expected = sha256_hex(skill.content.as_bytes());
-    if skill.digest != expected {
-        return Err(PluginError::InvalidContribution {
-            plugin: plugin.to_string(),
-            kind: "skill".to_string(),
-            id: skill.id.clone(),
-            detail: format!("digest does not match UTF-8 content (expected {expected})"),
-        });
-    }
-    Ok(())
-}
-
-/// Encode SHA-256 bytes as canonical lowercase hexadecimal text.
-fn sha256_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let digest = Sha256::digest(bytes);
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest.as_slice() {
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
 }
 
 /// Plugin→host initialize result with one flattened contribution set.
