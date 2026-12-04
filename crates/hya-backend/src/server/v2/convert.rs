@@ -415,19 +415,6 @@ fn part(part: &PartProjection) -> Option<pb::PartInfo> {
     })
 }
 
-/// `sessionUpdated` carrying only the archived flag.
-fn archived_update(archived: bool) -> hya_api::v2::stream_event::Payload {
-    hya_api::v2::stream_event::Payload::SessionUpdated(pb::SessionUpdated {
-        title: None,
-        model: None,
-        agent: None,
-        background: None,
-        permission_mode: None,
-        archived: Some(archived),
-        busy: None,
-    })
-}
-
 /// Project one envelope onto the curated wire event stream.
 ///
 /// Returns `None` for internal-only events that the v2 surface does not
@@ -457,42 +444,26 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
         }),
         Event::SessionTitled { title, .. } => P::SessionUpdated(pb::SessionUpdated {
             title: Some(title.clone()),
-            model: None,
-            agent: None,
-            background: None,
-            permission_mode: None,
-            archived: None,
-            busy: None,
+            ..Default::default()
         }),
         Event::AgentSwitched { agent, .. } => P::SessionUpdated(pb::SessionUpdated {
-            title: None,
-            model: None,
             agent: Some(agent.to_string()),
-            background: None,
-            permission_mode: None,
-            archived: None,
-            busy: None,
+            ..Default::default()
         }),
         Event::ModelSwitched { model, .. } => P::SessionUpdated(pb::SessionUpdated {
-            title: None,
             model: Some(model.to_string()),
-            agent: None,
-            background: None,
-            permission_mode: None,
-            archived: None,
-            busy: None,
+            ..Default::default()
         }),
         Event::SessionPermissionModeSet { mode, .. } => P::SessionUpdated(pb::SessionUpdated {
-            title: None,
-            model: None,
-            agent: None,
-            background: None,
             permission_mode: Some(mode.clone()),
-            archived: None,
-            busy: None,
+            ..Default::default()
         }),
-        Event::SessionArchived { .. } => archived_update(true),
-        Event::SessionUnarchived { .. } => archived_update(false),
+        Event::SessionArchived { .. } | Event::SessionUnarchived { .. } => {
+            P::SessionUpdated(pb::SessionUpdated {
+                archived: Some(matches!(envelope.event, Event::SessionArchived { .. })),
+                ..Default::default()
+            })
+        }
         Event::MessageStarted {
             message,
             role,
@@ -524,6 +495,18 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             part,
             delta,
             ..
+        }
+        | Event::ReasoningDelta {
+            message,
+            part,
+            delta,
+            ..
+        }
+        | Event::ToolInputDelta {
+            message,
+            part,
+            delta,
+            ..
         } => P::PartAppended(pb::PartAppended {
             message: message.to_string(),
             part: part.to_string(),
@@ -545,27 +528,15 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             part: part.to_string(),
             text: text.clone(),
         }),
-        Event::TextEnd { message, part, .. } => P::PartCompleted(pb::PartCompleted {
-            message: message.to_string(),
-            part: part.to_string(),
-        }),
+        Event::TextEnd { message, part, .. } | Event::ReasoningEnd { message, part, .. } => {
+            P::PartCompleted(pb::PartCompleted {
+                message: message.to_string(),
+                part: part.to_string(),
+            })
+        }
         Event::ReasoningStart { message, part, .. } => {
             P::PartStarted(part_started(message, part, "reasoning"))
         }
-        Event::ReasoningDelta {
-            message,
-            part,
-            delta,
-            ..
-        } => P::PartAppended(pb::PartAppended {
-            message: message.to_string(),
-            part: part.to_string(),
-            text_delta: delta.clone(),
-        }),
-        Event::ReasoningEnd { message, part, .. } => P::PartCompleted(pb::PartCompleted {
-            message: message.to_string(),
-            part: part.to_string(),
-        }),
         Event::ToolInputStart {
             message,
             part,
@@ -576,16 +547,6 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             tool: name.to_string(),
             call_id: call.to_string(),
             ..part_started(message, part, "tool_call")
-        }),
-        Event::ToolInputDelta {
-            message,
-            part,
-            delta,
-            ..
-        } => P::PartAppended(pb::PartAppended {
-            message: message.to_string(),
-            part: part.to_string(),
-            text_delta: delta.clone(),
         }),
         Event::ToolCallRequested {
             message,
@@ -613,14 +574,13 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             P::ToolStateChanged(pb::ToolStateChanged {
                 message: message.to_string(),
                 part: part.to_string(),
-                call_id: String::new(),
                 state: full.state,
                 error_code: full.error_code,
                 error_message: full.error_message,
                 input_json: full.input_json,
                 output_json: full.output_json,
                 duration_ms: full.duration_ms,
-                tool: String::new(),
+                ..Default::default()
             })
         }
         Event::ToolResult {
@@ -753,8 +713,7 @@ fn part_started(
         message: message.to_string(),
         part: part.to_string(),
         kind: kind.to_owned(),
-        tool: String::new(),
-        call_id: String::new(),
+        ..Default::default()
     }
 }
 
