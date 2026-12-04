@@ -411,6 +411,8 @@ pub(crate) struct BundleRuntimeParts<'a> {
     pub(crate) official: bool,
     #[cfg(unix)]
     pub(crate) preload: Option<Arc<crate::native_v3::Negotiated>>,
+    #[cfg(unix)]
+    pub(crate) defer_cached_services: bool,
 }
 
 /// Publishable endpoint declarations: parsed path templates plus the JSON
@@ -473,6 +475,8 @@ pub(crate) async fn prepare_source(
         official,
         #[cfg(unix)]
         preload,
+        #[cfg(unix)]
+        defer_cached_services,
     } = parts;
     let bundle_config = config.location();
     let id = &bundle.identity().id;
@@ -544,9 +548,15 @@ pub(crate) async fn prepare_source(
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
             })?;
             let (generation, mut registrations, services) =
-                crate::native_v3::load_generation_async(bundle, host, official, preload)
-                    .await
-                    .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                crate::native_v3::load_generation_async(
+                    bundle,
+                    host,
+                    official,
+                    preload,
+                    defer_cached_services,
+                )
+                .await
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
             let loaded = Arc::clone(&generation.loaded);
             let providers = declares_providers.then(|| {
                 Arc::new(crate::provider_kinds::BundleKinds::negotiated(
@@ -1008,6 +1018,8 @@ for line in sys.stdin:
                 official: false,
                 #[cfg(unix)]
                 preload: None,
+                #[cfg(unix)]
+                defer_cached_services: false,
             },
             &BundleRuntimeConfig::capture(
                 &prepared.bundles()[0],
@@ -1148,6 +1160,8 @@ for line in sys.stdin:
                 official: false,
                 #[cfg(unix)]
                 preload: None,
+                #[cfg(unix)]
+                defer_cached_services: false,
             },
             &BundleRuntimeConfig::capture(
                 &prepared.bundles()[0],
@@ -1226,6 +1240,8 @@ for line in sys.stdin:
                 official: false,
                 #[cfg(unix)]
                 preload: None,
+                #[cfg(unix)]
+                defer_cached_services: false,
             },
             &BundleRuntimeConfig::capture(bundle, process, test_config("acme/approver")),
         )

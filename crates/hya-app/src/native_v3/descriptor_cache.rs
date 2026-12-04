@@ -60,6 +60,8 @@ static CACHE: Mutex<CacheState> = Mutex::new(CacheState {
     path: None,
     entries: BTreeMap::new(),
 });
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn cache_disabled() -> bool {
     std::env::var_os("HYA_DISABLE_NATIVE_DESCRIPTOR_CACHE").is_some_and(|v| v == "1")
@@ -148,7 +150,7 @@ pub(crate) fn store_batch(entries: Vec<PendingDescriptor>) {
     let Some(path) = cache_file_path() else {
         return;
     };
-    let snapshot = {
+    let (seq, snapshot) = {
         let mut state = CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -167,17 +169,25 @@ pub(crate) fn store_batch(entries: Vec<PendingDescriptor>) {
         if !changed {
             return;
         }
-        encode_cache_file(&state.entries)
+        let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        (seq, encode_cache_file(&state.entries))
     };
     let Some(bytes) = snapshot else {
         return;
     };
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || {
-            let _ = write_cache_file(&path, &bytes);
-        });
-    } else {
+    let flush = move || {
+        let _guard = WRITE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if WRITE_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq {
+            return;
+        }
         let _ = write_cache_file(&path, &bytes);
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(flush);
+    } else {
+        flush();
     }
 }
 

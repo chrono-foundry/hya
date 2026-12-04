@@ -409,6 +409,32 @@ pub(crate) async fn compose(
     reads: Option<&Arc<dyn hya_engine::HostSessionReads>>,
     host_runtime: Option<&Arc<crate::host_runtime::AppHostRuntime>>,
 ) -> Result<Composition, CoreError> {
+    compose_with_options(
+        project,
+        installed,
+        disabled,
+        resolver,
+        cache,
+        reads,
+        host_runtime,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compose_with_options(
+    project: &[&PreparedCatalog],
+    installed: &[&PreparedCatalog],
+    disabled: &BTreeSet<String>,
+    resolver: &BundleConfigResolver,
+    cache: &SourceCache,
+    reads: Option<&Arc<dyn hya_engine::HostSessionReads>>,
+    host_runtime: Option<&Arc<crate::host_runtime::AppHostRuntime>>,
+    defer_cached_services: bool,
+) -> Result<Composition, CoreError> {
+    #[cfg(not(unix))]
+    let _ = defer_cached_services;
     let single = |catalog: &&PreparedCatalog| {
         catalog
             .bundles()
@@ -511,6 +537,8 @@ pub(crate) async fn compose(
                         official,
                         #[cfg(unix)]
                         preload,
+                        #[cfg(unix)]
+                        defer_cached_services,
                     },
                     &config,
                 )
@@ -546,6 +574,15 @@ pub struct InstalledBundleRefresh {
     initialized: AtomicBool,
     #[cfg(unix)]
     starting_services: AtomicBool,
+    #[cfg(unix)]
+    defer_cached_services: AtomicBool,
+    #[cfg(unix)]
+    pending_deferred_services: std::sync::Mutex<
+        Vec<(
+            Arc<crate::bundle_runtime::NativeGeneration>,
+            tokio::sync::watch::Sender<bool>,
+        )>,
+    >,
     sources: Arc<SourceCache>,
     base: std::sync::Mutex<Arc<BaseCatalogs>>,
     /// Read-only host services behind bundle process capabilities.
@@ -571,6 +608,10 @@ impl InstalledBundleRefresh {
             initialized: AtomicBool::new(false),
             #[cfg(unix)]
             starting_services: AtomicBool::new(false),
+            #[cfg(unix)]
+            defer_cached_services: AtomicBool::new(false),
+            #[cfg(unix)]
+            pending_deferred_services: std::sync::Mutex::new(Vec::new()),
             sources: Arc::new(SourceCache::default()),
             builtin_selection: hya_bundle::BuiltinBundleSelection::full(),
             base: std::sync::Mutex::new(Arc::new(BaseCatalogs {
@@ -596,6 +637,29 @@ impl InstalledBundleRefresh {
     pub(crate) fn with_preloaded_registry(mut self, preloaded: Option<PreloadedRegistry>) -> Self {
         self.preloaded = Mutex::new(preloaded);
         self
+    }
+
+    pub(crate) fn with_defer_cached_services(self, defer: bool) -> Self {
+        #[cfg(unix)]
+        self.defer_cached_services.store(defer, Ordering::Release);
+        #[cfg(not(unix))]
+        let _ = defer;
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn take_deferred_services(
+        &self,
+    ) -> Vec<(
+        Arc<crate::bundle_runtime::NativeGeneration>,
+        tokio::sync::watch::Sender<bool>,
+    )> {
+        std::mem::take(
+            &mut *self
+                .pending_deferred_services
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     pub(crate) fn with_io_tasks(mut self, tasks: tokio_util::task::TaskTracker) -> Self {
@@ -730,7 +794,7 @@ impl InstalledBundleRefresh {
         let _ = explicit;
         hya_child_io::io_tasks::scope(
             self.io_tasks(),
-            self.refresh_scoped(runtime, inspect_configs),
+            self.refresh_scoped(runtime, inspect_configs, explicit),
         )
         .await
     }
@@ -739,7 +803,10 @@ impl InstalledBundleRefresh {
         &self,
         runtime: &RuntimeRegistry,
         inspect_configs: bool,
+        explicit: bool,
     ) -> Result<bool, CoreError> {
+        #[cfg(not(unix))]
+        let _ = explicit;
         let config_resolver = BundleConfigResolver::new(self.config_file.clone(), BTreeMap::new());
         #[cfg(test)]
         let bench_wait = crate::read_in_code_tests::begin_wait();
@@ -912,6 +979,11 @@ impl InstalledBundleRefresh {
 
         // Compose all enabled bundles concurrently so native dlopen/handshakes
         // run in parallel across blocking worker threads.
+        #[cfg(unix)]
+        let defer_this_refresh =
+            !explicit && self.defer_cached_services.swap(false, Ordering::AcqRel);
+        #[cfg(not(unix))]
+        let defer_this_refresh = false;
         let compose_futures = slots.iter().map(|slot| {
             let disabled = &disabled;
             let config_resolver = &config_resolver;
@@ -922,7 +994,7 @@ impl InstalledBundleRefresh {
                 match slot {
                     BundleSlot::Skipped(_) => None,
                     BundleSlot::Active { catalog, .. } => Some(
-                        compose(
+                        compose_with_options(
                             &[],
                             &[catalog.as_ref()],
                             disabled,
@@ -930,6 +1002,7 @@ impl InstalledBundleRefresh {
                             source_cache,
                             host_reads,
                             host_runtime,
+                            defer_this_refresh,
                         )
                         .await,
                     ),
@@ -1054,9 +1127,30 @@ impl InstalledBundleRefresh {
             }
         }
 
-        // Start services across all newly-loaded bundles concurrently.
+        // Start services across all newly-loaded bundles concurrently. Cached
+        // service bundles on initial server startup may be deferred to a
+        // background task so the HTTP listener binds immediately.
+        #[cfg(unix)]
+        let mut deferred_services = Vec::new();
         #[cfg(unix)]
         let service_results: Vec<Option<Result<(), CoreError>>> = {
+            if defer_this_refresh {
+                for slot in &mut resolved_slots {
+                    if let ResolvedSlot::Staged(staged) = slot {
+                        let mut eager = Vec::new();
+                        for native in std::mem::take(&mut staged.services_to_start) {
+                            if native.loaded.get_if_loaded().is_none() {
+                                let (tx, rx) = tokio::sync::watch::channel(false);
+                                native.loaded.set_services_ready_rx(rx);
+                                deferred_services.push((native, tx));
+                            } else {
+                                eager.push(native);
+                            }
+                        }
+                        staged.services_to_start = eager;
+                    }
+                }
+            }
             let any_services = resolved_slots.iter().any(|slot| {
                 matches!(slot, ResolvedSlot::Staged(staged) if !staged.services_to_start.is_empty())
             });
@@ -1228,6 +1322,13 @@ impl InstalledBundleRefresh {
         runtime.set_known_bundle_tools(known_tools);
         self.sources
             .commit_base(composition.sources, &runtime.scope_keys());
+        #[cfg(unix)]
+        if !deferred_services.is_empty() {
+            self.pending_deferred_services
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(deferred_services);
+        }
         *watched_configs = composition.watched;
         {
             let mut base = self
@@ -1315,11 +1416,11 @@ mod tests {
         let refresh =
             InstalledBundleRefresh::new(path).with_config_file(dir.path().join("config.toml"));
         let runtime = runtime();
-        refresh.refresh_scoped(&runtime, true).await.unwrap();
+        refresh.refresh_scoped(&runtime, true, false).await.unwrap();
         for sample in 0..5 {
             for concurrency in [1, 8, 32] {
                 refresh_batch("installed", sample, concurrency, async || {
-                    assert!(!refresh.refresh_scoped(&runtime, true).await.unwrap());
+                    assert!(!refresh.refresh_scoped(&runtime, true, false).await.unwrap());
                 })
                 .await;
             }

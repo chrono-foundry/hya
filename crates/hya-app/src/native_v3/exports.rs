@@ -167,6 +167,9 @@ impl Service {
 
     pub(crate) async fn start(&self) -> Result<(), HostError> {
         let mut started = self.lifecycle.lock().await;
+        if *started {
+            return Ok(());
+        }
         let leases = self
             .leases
             .upgrade()
@@ -179,13 +182,11 @@ impl Service {
             .insert(self.handle);
         let reply = self
             .peer
-            .call(
+            .call_lifecycle(
                 service::START,
                 Packet::new(b::ExportRef {
                     handle: self.handle,
                 }),
-                None,
-                None,
             )
             .await;
         if let Err(error) = reply {
@@ -215,14 +216,12 @@ impl Service {
         };
         let reply = self
             .peer
-            .call(
+            .call_lifecycle(
                 service::STOP,
                 Packet::new(b::StopRequest {
                     handle: self.handle,
                     cause: Some(cause as i32),
                 }),
-                None,
-                None,
             )
             .await;
         if let Some(leases) = self.leases.upgrade() {

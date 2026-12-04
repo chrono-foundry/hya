@@ -42,6 +42,7 @@ pub(crate) struct LazyLoaded {
     oauth: Arc<model_provider::Flows>,
     runtime: Arc<std::sync::OnceLock<hya_tool_loader::HostRpc>>,
     loaded: std::sync::OnceLock<Result<Arc<LoadedV3>, String>>,
+    services_ready: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl LazyLoaded {
@@ -64,6 +65,7 @@ impl LazyLoaded {
             oauth,
             runtime,
             loaded: cell,
+            services_ready: std::sync::OnceLock::new(),
         }
     }
 
@@ -82,6 +84,26 @@ impl LazyLoaded {
             oauth,
             runtime,
             loaded: std::sync::OnceLock::new(),
+            services_ready: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn set_services_ready_rx(&self, rx: tokio::sync::watch::Receiver<bool>) {
+        let _ = self.services_ready.set(rx);
+    }
+
+    pub(crate) async fn wait_services_ready(&self) {
+        let Some(rx) = self.services_ready.get() else {
+            return;
+        };
+        if *rx.borrow() {
+            return;
+        }
+        let mut rx = rx.clone();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
         }
     }
 
@@ -324,6 +346,7 @@ pub(crate) async fn load_generation_async(
     host: &Arc<AppHostRuntime>,
     official: bool,
     preload: Option<Arc<Negotiated>>,
+    defer_cached_services: bool,
 ) -> anyhow::Result<(Arc<Negotiated>, Registrations, Vec<Arc<Service>>)> {
     let generation = match preload {
         Some(generation) => generation,
@@ -340,7 +363,8 @@ pub(crate) async fn load_generation_async(
     };
     let (generation, registrations, services) =
         attach_generation(bundle, host, official, generation)?;
-    if !generation.loaded.can_stay_lazy() {
+    let defer_now = defer_cached_services && generation.loaded.get_if_loaded().is_none();
+    if !generation.loaded.can_stay_lazy() && !defer_now {
         generation
             .loaded
             .get_or_load_async()
@@ -503,6 +527,7 @@ impl Peer {
         match &self.target {
             PeerTarget::Eager { client, encoding } => Ok((client.clone(), *encoding)),
             PeerTarget::Lazy(lazy) => {
+                lazy.wait_services_ready().await;
                 let loaded = lazy
                     .get_or_load_async()
                     .await
@@ -510,6 +535,29 @@ impl Peer {
                 Ok((loaded.client(), loaded.encoding as u32))
             }
         }
+    }
+
+    async fn resolve_for_service_lifecycle(&self) -> Result<(V3Client, u32), HostError> {
+        match &self.target {
+            PeerTarget::Eager { client, encoding } => Ok((client.clone(), *encoding)),
+            PeerTarget::Lazy(lazy) => {
+                let loaded = lazy
+                    .get_or_load_async()
+                    .await
+                    .map_err(HostError::Unavailable)?;
+                Ok((loaded.client(), loaded.encoding as u32))
+            }
+        }
+    }
+
+    async fn call_lifecycle<I: WireMessage, O: WireMessage>(
+        &self,
+        method: Method<I, O>,
+        request: Packet<I, Attachment>,
+    ) -> Result<Packet<O, Attachment>, HostError> {
+        let (client, encoding) = self.resolve_for_service_lifecycle().await?;
+        let running = Self::start_with(&client, encoding, method, request, None, 0)?;
+        self.finish_with(&client, encoding, running, None).await
     }
 
     fn try_resolved(&self) -> Option<(V3Client, u32)> {

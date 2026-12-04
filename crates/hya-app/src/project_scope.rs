@@ -644,7 +644,14 @@ impl ProjectScopeRefresh {
                 Err(CoreError::BundleRefresh(errors))
             };
         }
-        let (catalog, bundle_sources, project_bundle_dirs, sources) = if roots.is_empty() {
+        let has_project_bundles = !roots.is_empty()
+            && dirs.iter().any(|dir| {
+                state.bundles[dir]
+                    .published
+                    .as_ref()
+                    .is_some_and(|bundle| bundle.enabled)
+            });
+        let (catalog, bundle_sources, project_bundle_dirs, sources) = if !has_project_bundles {
             state.unsatisfied.clear();
             (
                 runtime.base_catalog(),
@@ -723,7 +730,7 @@ impl ProjectScopeRefresh {
             trusted_skill_roots: Some(skill_roots.clone()),
             permission: state.policy.as_ref().map(|policy| policy.plane.clone()),
         };
-        if roots.is_empty() {
+        if !has_project_bundles {
             runtime.publish_scope_inheriting_base(key.clone(), overlay)
         } else {
             runtime.publish_scope(key.clone(), overlay)
@@ -1140,19 +1147,32 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             .watched_scopes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_empty = watched.is_empty();
+        let before_scopes = watched.len();
         watched.retain(|known, _| live.contains(known) || *known == key);
-        let existing = watched.entry(key).or_default();
+        let mut changed = was_empty || watched.len() != before_scopes;
+        let existing = watched.entry(key).or_insert_with(|| {
+            changed = true;
+            Vec::new()
+        });
+        let before_paths = existing.len();
         existing.retain(|(path, _)| trusted.iter().any(|root| path.starts_with(root)));
+        if existing.len() != before_paths {
+            changed = true;
+        }
         for path in paths {
             if !existing.contains(&path) {
                 existing.push(path);
+                changed = true;
             }
         }
-        self.changes.set_paths(
-            global
-                .into_iter()
-                .chain(watched.values().flatten().cloned()),
-        );
+        if changed {
+            self.changes.set_paths(
+                global
+                    .into_iter()
+                    .chain(watched.values().flatten().cloned()),
+            );
+        }
     }
 
     fn enforces_project_trust(&self) -> bool {

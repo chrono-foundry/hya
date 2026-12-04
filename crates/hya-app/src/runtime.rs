@@ -667,6 +667,8 @@ pub struct BuiltSessionEngine {
     lifecycle: RuntimeTaskOwner,
     #[cfg(all(unix, test))]
     installed_refresh: Arc<InstalledBundleRefresh>,
+    #[cfg(unix)]
+    deferred_services_ready: Option<tokio::sync::watch::Receiver<bool>>,
     runtime_owner: Option<OwnerRunId>,
 }
 
@@ -745,6 +747,28 @@ impl BuiltSessionEngine {
         state: &hya_server::AppState,
     ) -> Result<Vec<SessionId>, CoreError> {
         let restored = state.resume_interrupted_turns().await;
+        #[cfg(unix)]
+        if let Some(mut ready_rx) = self.deferred_services_ready.clone() {
+            let engine = Arc::clone(&self.engine);
+            let stop = self.lifecycle.stop.clone();
+            spawn_service(
+                "runtime_restored",
+                self.lifecycle.tasks.track_future(async move {
+                    while !*ready_rx.borrow_and_update() {
+                        if stop.is_cancelled() || ready_rx.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                    if stop.is_cancelled() {
+                        return;
+                    }
+                    if let Err(error) = engine.notify_runtime_restored().await {
+                        tracing::warn!(%error, "deferred runtime.restored hook failed");
+                    }
+                }),
+            );
+            return Ok(restored);
+        }
         self.engine.notify_runtime_restored().await?;
         Ok(restored)
     }
@@ -835,6 +859,10 @@ fn defer_sideplanes() -> bool {
 #[derive(Clone, Copy)]
 struct EngineBuildOptions {
     defer_mcp: bool,
+    /// Defer `dlopen` + `Service::start` of descriptor-cache-hit native v3
+    /// service bundles into a tracked startup background task so HTTP listen
+    /// and initial hydration do not block on service shared libraries.
+    defer_cached_services: bool,
     /// `--pure`: the runtime registry serves builtin skills only and never
     /// reads external skill directories.
     pure: bool,
@@ -864,6 +892,7 @@ pub async fn build_session_engine(
         tool_config,
         EngineBuildOptions {
             defer_mcp: defer_sideplanes(),
+            defer_cached_services: false,
             pure: false,
             project_plugins: true,
         },
@@ -891,6 +920,7 @@ pub async fn build_session_engine_pure(
         tool_config,
         EngineBuildOptions {
             defer_mcp: defer_sideplanes(),
+            defer_cached_services: false,
             pure: true,
             project_plugins: true,
         },
@@ -917,6 +947,7 @@ pub async fn build_session_engine_without_project_plugins(
         tool_config,
         EngineBuildOptions {
             defer_mcp: defer_sideplanes(),
+            defer_cached_services: false,
             pure: false,
             project_plugins: false,
         },
@@ -1143,7 +1174,8 @@ async fn build_session_engine_inner(
         .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
         .with_host_runtime(app_host_runtime.clone())
         .with_startup_provider_kinds(startup_provider_kinds.clone())
-        .with_preloaded_registry(preloaded_bundles);
+        .with_preloaded_registry(preloaded_bundles)
+        .with_defer_cached_services(options.defer_cached_services);
     let installed_refresh = Arc::new(installed_refresh);
     let catalog_refresh = Arc::new(RuntimeExtensionsRefresh::new(
         crate::ProjectScopeRefresh::new(Arc::clone(&installed_refresh))
@@ -1210,6 +1242,39 @@ async fn build_session_engine_inner(
         }
         Err(error) => return Err(error.into()),
     }
+    #[cfg(unix)]
+    let deferred_services_ready = {
+        let deferred_services = installed_refresh.take_deferred_services();
+        if !deferred_services.is_empty() {
+            let (all_tx, all_rx) = tokio::sync::watch::channel(false);
+            let stop = lifecycle.stop.clone();
+            spawn_service(
+                "native_v3_services",
+                lifecycle.tasks.track_future(async move {
+                    futures::future::join_all(deferred_services.into_iter().map(|(native, tx)| {
+                        let stop = stop.clone();
+                        async move {
+                            if !stop.is_cancelled()
+                                && let Err(error) = native.start_services().await
+                            {
+                                tracing::warn!(
+                                    bundle = native.loaded.description.bundle_id,
+                                    %error,
+                                    "deferred native v3 service start failed"
+                                );
+                            }
+                            let _ = tx.send(true);
+                        }
+                    }))
+                    .await;
+                    let _ = all_tx.send(true);
+                }),
+            );
+            Some(all_rx)
+        } else {
+            None
+        }
+    };
     let agent_model_control = PersistentAgentModelControl::load(
         engine.store().clone(),
         owner_run_id,
@@ -1299,6 +1364,8 @@ async fn build_session_engine_inner(
         provider_manager,
         #[cfg(all(unix, test))]
         installed_refresh,
+        #[cfg(unix)]
+        deferred_services_ready,
         runtime_owner: owner_guard.disarm(),
     })
 }
@@ -1387,6 +1454,7 @@ impl ServerEngine {
             tool_config,
             EngineBuildOptions {
                 defer_mcp: defer_sideplanes(),
+                defer_cached_services: defer_sideplanes(),
                 pure: runtime.pure,
                 project_plugins: true,
             },

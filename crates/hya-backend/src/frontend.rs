@@ -611,6 +611,35 @@ impl Drop for TempFile {
     }
 }
 
+/// RAII private temporary directory (`0o700`) for launch status files.
+///
+/// Keeping watched readiness files in a tiny dedicated directory avoids
+/// `fs.watch` scanning a large shared `/tmp` directory table.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn unique(prefix: &str) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            hya_proto::SessionId::new()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn temp_staging_path(path: &Path) -> PathBuf {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -868,7 +897,8 @@ async fn run_frontends_ready(
 ) -> anyhow::Result<i32> {
     let Resolved { bun, tui, web, cwd } = resolved;
     hya_app::startup_trace::mark("frontend_backend_ready", None);
-    let web_status_file = TempFile::unique("hya-web-status");
+    let launch_dir = TempDir::unique("hya-launch").context("create launch status directory")?;
+    let web_status_path = launch_dir.file("web-status.json");
     let web_slot: Arc<tokio::sync::Mutex<Option<Child>>> = Arc::new(tokio::sync::Mutex::new(None));
     let host_argv = web_host_argv(bun, web, tui, port, cwd, backend);
     let bg_task = spawn_web_host_background(
@@ -876,10 +906,10 @@ async fn run_frontends_ready(
         web.clone(),
         port,
         backend.clone(),
-        web_status_file.0.clone(),
+        web_status_path.clone(),
         Arc::clone(&web_slot),
     );
-    let web_status = WebStatus::Pending(web_status_file.0.clone());
+    let web_status = WebStatus::Pending(web_status_path);
     let argv = tui_argv(bun, tui, backend, cwd, &web_status, resume);
     let code = run_tui(&argv, tui, terminal, backend, signals).await;
     bg_task.abort();
@@ -900,8 +930,9 @@ async fn run_frontends_cold(
     signals: &mut StopSignals,
 ) -> anyhow::Result<i32> {
     let Resolved { bun, tui, web, cwd } = resolved;
-    let server_ready_file = TempFile::unique("hya-server-ready");
-    let web_status_file = TempFile::unique("hya-web-status");
+    let launch_dir = TempDir::unique("hya-launch").context("create launch status directory")?;
+    let server_ready_path = launch_dir.file("server-ready.json");
+    let web_status_path = launch_dir.file("web-status.json");
     let web_slot: Arc<tokio::sync::Mutex<Option<Child>>> = Arc::new(tokio::sync::Mutex::new(None));
 
     let bg_bun = bun.clone();
@@ -910,8 +941,8 @@ async fn run_frontends_cold(
     let bg_cwd = cwd.clone();
     let bg_db = db.clone();
     let bg_exe = exe.clone();
-    let bg_ready_path = server_ready_file.0.clone();
-    let bg_web_status_path = web_status_file.0.clone();
+    let bg_ready_path = server_ready_path.clone();
+    let bg_web_status_path = web_status_path.clone();
     let bg_web_slot = Arc::clone(&web_slot);
     let bg_task = tokio::spawn(async move {
         match daemon::start(&spec, daemon::START_WAIT).await {
@@ -973,7 +1004,7 @@ async fn run_frontends_cold(
         pid: None,
         started_at: None,
     };
-    let web_status = WebStatus::Pending(web_status_file.0.clone());
+    let web_status = WebStatus::Pending(web_status_path);
     let argv = tui_argv_with_ready_file(
         bun,
         tui,
@@ -981,7 +1012,7 @@ async fn run_frontends_cold(
         cwd,
         &web_status,
         resume,
-        Some(&server_ready_file.0),
+        Some(&server_ready_path),
     );
     let code = run_tui(&argv, tui, terminal, &cold_backend, signals).await;
     bg_task.abort();

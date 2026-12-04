@@ -39,8 +39,7 @@
  * draft (src/reload.ts) and exits with status 75, leaving the session as a
  * signal does. A supervisor that disappears ends the TUI (SIGHUP's status).
  */
-import { existsSync, watch as watchFs, type FSWatcher } from "node:fs"
-import { readFile } from "node:fs/promises"
+import { existsSync, readFileSync, watch as watchFs, type FSWatcher } from "node:fs"
 import { basename, dirname } from "node:path"
 import { startupMark } from "../startup"
 import { extensionManager } from "../extensions/manager"
@@ -81,22 +80,27 @@ interface ServerReadyPayload {
   error?: string
 }
 
+function tryReadJsonSync<T>(filePath: string): T | undefined {
+  try {
+    const text = readFileSync(filePath, "utf8")
+    if (!text.trim()) return undefined
+    return JSON.parse(text) as T
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Wait until an atomically written JSON readiness file appears and parses,
  * using `fs.watch` on its parent directory plus a lightweight fallback poll.
+ *
+ * Checks synchronously and attaches the watcher synchronously before returning
+ * so callers can overlap file waiting with `createCliRenderer()` without
+ * missing an atomic rename or incurring a microtask delay.
  */
-async function waitForJsonFile<T>(filePath: string, timeoutMs: number, signal: AbortSignal): Promise<T | undefined> {
-  const tryRead = async (): Promise<T | undefined> => {
-    try {
-      const text = await readFile(filePath, "utf8")
-      if (!text.trim()) return undefined
-      return JSON.parse(text) as T
-    } catch {
-      return undefined
-    }
-  }
-  const immediate = await tryRead()
-  if (immediate !== undefined || signal.aborted) return immediate
+function waitForJsonFile<T>(filePath: string, timeoutMs: number, signal: AbortSignal): Promise<T | undefined> {
+  const immediate = tryReadJsonSync<T>(filePath)
+  if (immediate !== undefined || signal.aborted) return Promise.resolve(immediate)
   const dir = dirname(filePath)
   const target = basename(filePath)
   return new Promise<T | undefined>((resolve) => {
@@ -112,19 +116,24 @@ async function waitForJsonFile<T>(filePath: string, timeoutMs: number, signal: A
       resolve(value)
     }
     const onAbort = () => finish(undefined)
-    const check = () => { void tryRead().then((value) => { if (value !== undefined) finish(value) }) }
+    const check = () => {
+      const value = tryReadJsonSync<T>(filePath)
+      if (value !== undefined) finish(value)
+    }
     signal.addEventListener("abort", onAbort, { once: true })
     const deadline = setTimeout(() => finish(undefined), timeoutMs)
     deadline.unref?.()
-    const poll = setInterval(check, 15)
-    poll.unref?.()
+    let watching = false
     try {
       watcher = watchFs(dir, (_event, name) => {
         if (!name || name === target) check()
       })
       watcher.on("error", () => { /* fallback poll continues */ })
+      watching = true
     } catch { /* parent may not be watchable; fallback poll continues */ }
-    // Re-check once after attaching the watcher to close the check-then-watch race.
+    const poll = setInterval(check, watching ? 25 : 5)
+    poll.unref?.()
+    // Re-check once synchronously after attaching the watcher to close the check-then-watch race.
     check()
   })
 }
@@ -205,12 +214,28 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
 
   let server = options.grpc ? `grpc://${options.grpc}` : options.server
   let backend: BackendInfo | undefined
-  const concurrentColdStart = !server && !options.grpc && Boolean(options.serverReadyFile)
-  const serverReadyPromise = concurrentColdStart
-    ? waitForJsonFile<ServerReadyPayload>(options.serverReadyFile!, 60_000, watchAbort.signal)
-    : undefined
+  let concurrentColdStart = !server && !options.grpc && Boolean(options.serverReadyFile)
+  let serverReadyPromise: Promise<ServerReadyPayload | undefined> | undefined
+  if (concurrentColdStart) {
+    const readyNow = tryReadJsonSync<ServerReadyPayload>(options.serverReadyFile!)
+    if (readyNow?.url) {
+      server = readyNow.url
+      backend = {
+        ...(db ? { db } : readyNow.db ? { db: readyNow.db } : {}),
+        ...(typeof readyNow.pid === "number" ? { pid: readyNow.pid } : {}),
+        ...(typeof readyNow.startedAt === "number" ? { startedAt: readyNow.startedAt } : {}),
+      }
+      concurrentColdStart = false
+      startupMark("tui_backend_connected")
+    } else if (readyNow?.error) {
+      process.stderr.write(`hya-tui: could not start the hya server: ${readyNow.error}\n`)
+      process.exit(1)
+    } else {
+      serverReadyPromise = waitForJsonFile<ServerReadyPayload>(options.serverReadyFile!, 60_000, watchAbort.signal)
+    }
+  }
 
-  if (!concurrentColdStart) {
+  if (!concurrentColdStart && !backend) {
     try {
       if (server && verifiedMeta.verified) {
         // Bare `hya` already verified this server URL via /v2/health just before exec:

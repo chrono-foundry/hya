@@ -7,6 +7,7 @@ use std::path::Path;
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::routing::{get, post};
+use futures::stream::StreamExt as _;
 
 use super::Json;
 use serde_json::Value;
@@ -278,6 +279,50 @@ async fn hydrate_tui(
     };
     let location = location_info(place.workdir());
 
+    struct ScannedSession {
+        id: hya_proto::SessionId,
+        started: i64,
+        updated: i64,
+        projection: std::sync::Arc<hya_proto::Projection>,
+        parent: Option<hya_proto::SessionId>,
+        project: Option<hya_proto::ProjectId>,
+        archived: bool,
+        ephemeral: bool,
+    }
+
+    let scan_sessions_fut = async {
+        let mut store_rows = st.engine.store().list_sessions_in(None).await?;
+        // Read all sessions once (newest-first, matching `Session.List`),
+        // replaying cold projections concurrently across the store read pool.
+        store_rows.reverse();
+        let engine = st.engine.clone();
+        let results: Vec<Result<ScannedSession, V2Error>> =
+            futures::stream::iter(store_rows.into_iter().map(|row| {
+                let engine = engine.clone();
+                async move {
+                    let projection = engine.read_projection_shared(row.session).await?;
+                    let parent = projection.session.parent;
+                    let project = projection.session.project;
+                    let archived = projection.session.is_archived();
+                    let ephemeral = projection.session.ephemeral;
+                    Ok(ScannedSession {
+                        id: row.session,
+                        started: row.started_millis,
+                        updated: row.updated_millis,
+                        projection,
+                        parent,
+                        project,
+                        archived,
+                        ephemeral,
+                    })
+                }
+            }))
+            .buffered(12)
+            .collect()
+            .await;
+        results.into_iter().collect::<Result<Vec<_>, _>>()
+    };
+
     let (
         agents,
         providers,
@@ -285,9 +330,10 @@ async fn hydrate_tui(
         interactions,
         saved_rules,
         config_value,
-        store_rows_res,
+        scanned_res,
         tui_extensions_res,
         bundles_res,
+        info_ctx_res,
     ) = tokio::join!(
         super::catalog::agent_rows(&st, &place),
         super::catalog::provider_rows(&st, &snapshot),
@@ -295,16 +341,24 @@ async fn hydrate_tui(
         super::interaction::all_interactions(&st),
         super::catalog::saved_rule_rows(&st),
         st.global.config(),
-        st.engine.store().list_sessions_in(None),
+        scan_sessions_fut,
         super::catalog::tui_extension_rows(&st, &place, &known),
         super::catalog::bundle_summaries(&st, place.workdir()),
+        super::session::SessionInfoContext::load(&st),
     );
     let agents = agents?;
     let (commands, command_diagnostics) = commands_res?;
     let saved_rules = saved_rules?;
-    let mut store_rows = store_rows_res?;
+    let scanned = scanned_res?;
     let tui_extensions = tui_extensions_res?;
     let bundles = bundles_res.unwrap_or_default();
+    let mut info_ctx = info_ctx_res?;
+    if let (Some(project), Some(workdir)) =
+        (active_project_model.as_ref(), canonical_dir.as_deref())
+        && let Ok(bound) = place.bind(&st).await
+    {
+        info_ctx.insert_binding(Some(project.id), workdir.to_owned(), bound);
+    }
 
     let bootstrap_snapshot = pb::Bootstrap {
         location: Some(location.clone()),
@@ -321,42 +375,21 @@ async fn hydrate_tui(
         context_files,
     };
 
-    // Read all sessions once (newest-first, matching `Session.List`).
-    store_rows.reverse();
-
-    struct ScannedSession {
-        id: hya_proto::SessionId,
-        started: i64,
-        updated: i64,
-        projection: std::sync::Arc<hya_proto::Projection>,
-        parent: Option<hya_proto::SessionId>,
-        project: Option<hya_proto::ProjectId>,
-        archived: bool,
-        ephemeral: bool,
-    }
-
-    let mut scanned = Vec::with_capacity(store_rows.len());
-    for row in &store_rows {
-        let projection = st.engine.read_projection_shared(row.session).await?;
-        let parent = projection.session.parent;
-        let project = projection.session.project;
-        let archived = projection.session.is_archived();
-        let ephemeral = projection.session.ephemeral;
-        scanned.push(ScannedSession {
-            id: row.session,
-            started: row.started_millis,
-            updated: row.updated_millis,
-            projection,
-            parent,
-            project,
-            archived,
-            ephemeral,
-        });
-    }
-
-    let mut info_ctx = super::session::SessionInfoContext::default();
-    let mut sessions = Vec::new();
-    for entry in scanned.iter().filter(|entry| !entry.archived).take(500) {
+    let active_listed: Vec<&ScannedSession> = scanned
+        .iter()
+        .filter(|entry| !entry.archived)
+        .take(500)
+        .collect();
+    info_ctx
+        .prewarm_bindings(
+            &st,
+            active_listed
+                .iter()
+                .map(|entry| (entry.id, entry.projection.as_ref())),
+        )
+        .await?;
+    let mut sessions = Vec::with_capacity(active_listed.len());
+    for entry in active_listed {
         sessions.push(
             super::session::projection_info_from_projection(
                 &st,

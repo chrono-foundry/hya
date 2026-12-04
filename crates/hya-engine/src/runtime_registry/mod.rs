@@ -541,6 +541,16 @@ impl RuntimeRegistry {
         )
     }
 
+    pub(crate) fn bind_for_engine_without_skills(
+        &self,
+        scope: &CatalogScope,
+        workdir: &Path,
+        managed: bool,
+        pin: Option<ScopePin>,
+    ) -> Result<TurnBinding, RuntimeRefreshError> {
+        self.bind_scoped_inner(scope, workdir, managed, Some(Vec::new), pin)
+    }
+
     fn bind_scoped_inner(
         &self,
         scope: &CatalogScope,

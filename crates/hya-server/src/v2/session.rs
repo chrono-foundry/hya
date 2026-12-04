@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use axum::Router;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::routing::{get, post};
+use futures::stream::StreamExt as _;
 
 use super::Json;
 
@@ -299,10 +300,110 @@ pub(crate) async fn projection_info(
     projection_info_at(st, session, started, updated).await
 }
 
-/// Per-request cache of reusable runtime bindings for session summary listings.
+type ScopeCacheKey = (Option<hya_proto::ProjectId>, String);
+
+struct EffortPreferences {
+    agents: BTreeMap<String, hya_provider::ReasoningEffort>,
+    models: BTreeMap<(String, String), hya_provider::ReasoningEffort>,
+}
+
+/// Per-request cache of reusable runtime bindings and effort preferences for
+/// session summary listings.
 #[derive(Default)]
 pub(crate) struct SessionInfoContext {
-    bindings: HashMap<(Option<hya_proto::ProjectId>, String), hya_engine::TurnBinding>,
+    bindings: HashMap<ScopeCacheKey, hya_engine::TurnBinding>,
+    effort_prefs: Option<EffortPreferences>,
+}
+
+impl SessionInfoContext {
+    /// Batch-load effort preferences once for a session listing request.
+    pub(crate) async fn load(st: &ServerState) -> Result<Self, V2Error> {
+        let (agent_rows, model_rows) = tokio::join!(
+            st.engine.store().list_agent_effort_preferences(),
+            st.engine.store().list_model_effort_preferences(),
+        );
+        let agents = agent_rows?
+            .into_iter()
+            .filter_map(|row| {
+                Some((
+                    row.agent_id,
+                    hya_provider::ReasoningEffort::parse(&row.effort)?,
+                ))
+            })
+            .collect();
+        let models = model_rows?
+            .into_iter()
+            .filter_map(|row| {
+                Some((
+                    (row.provider_id, row.model_id),
+                    hya_provider::ReasoningEffort::parse(&row.effort)?,
+                ))
+            })
+            .collect();
+        Ok(Self {
+            bindings: HashMap::new(),
+            effort_prefs: Some(EffortPreferences { agents, models }),
+        })
+    }
+
+    /// Seed an already-bound scope for `(project, workdir)`.
+    pub(crate) fn insert_binding(
+        &mut self,
+        project: Option<hya_proto::ProjectId>,
+        workdir: String,
+        binding: hya_engine::TurnBinding,
+    ) {
+        self.bindings.insert((project, workdir), binding);
+    }
+
+    /// Concurrently bind all distinct uncached `(project, workdir)` scopes
+    /// needed for `sessions` so multi-project listings do not serialize scope
+    /// refreshes.
+    pub(crate) async fn prewarm_bindings<'a>(
+        &mut self,
+        st: &ServerState,
+        sessions: impl IntoIterator<Item = (SessionId, &'a hya_proto::Projection)>,
+    ) -> Result<(), V2Error> {
+        let mut pending: Vec<(ScopeCacheKey, SessionId, &'a hya_proto::Projection)> = Vec::new();
+        let mut seen: std::collections::HashSet<ScopeCacheKey> =
+            self.bindings.keys().cloned().collect();
+        for (session, projection) in sessions {
+            if projection.session.model.is_none() || st.is_busy(session) {
+                continue;
+            }
+            let workdir = projection.session.workdir.as_deref().unwrap_or(".");
+            let key = (projection.session.project, workdir.to_owned());
+            if seen.insert(key.clone()) {
+                pending.push((key, session, projection));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let results = futures::future::join_all(pending.into_iter().map(
+            |(key, session, projection)| async move {
+                let outdated = st
+                    .engine
+                    .session_bundles_outdated(session, projection)
+                    .await?;
+                if outdated {
+                    return Ok::<_, V2Error>(None);
+                }
+                let bound = st
+                    .engine
+                    .bind_session_metadata(session, projection, std::path::Path::new(&key.1))
+                    .await?;
+                Ok(Some((key, bound)))
+            },
+        ))
+        .await;
+        for result in results {
+            if let Some((key, bound)) = result? {
+                self.bindings.insert(key, bound);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `SessionInfo` from the cached projection and already-known log bounds.
@@ -324,7 +425,7 @@ pub(crate) async fn projection_info_from_projection(
     projection: &hya_proto::Projection,
     started: i64,
     updated: i64,
-    ctx: Option<&mut SessionInfoContext>,
+    mut ctx: Option<&mut SessionInfoContext>,
 ) -> Result<pb::SessionInfo, V2Error> {
     let mut info = session_info(projection, started, updated);
     let busy = st.is_busy(session);
@@ -343,10 +444,7 @@ pub(crate) async fn projection_info_from_projection(
             .as_ref()
             .map(|agent| agent.as_str());
         let workdir_str = projection.session.workdir.as_deref().unwrap_or(".");
-        let cacheable = projection.session.parent.is_none()
-            && projection.session.agent_model_overrides.is_empty()
-            && !bundles_outdated
-            && !busy;
+        let cacheable = !bundles_outdated && !busy;
         let cache_key = cacheable.then(|| (projection.session.project, workdir_str.to_owned()));
         let binding = if let (Some(key), Some(ctx)) = (cache_key.as_ref(), ctx.as_deref())
             && let Some(cached) = ctx.bindings.get(key)
@@ -354,16 +452,30 @@ pub(crate) async fn projection_info_from_projection(
             cached.clone()
         } else {
             let workdir = std::path::Path::new(workdir_str);
-            let bound = st.engine.bind_session_runtime(session, workdir).await?;
-            if let (Some(key), Some(ctx)) = (cache_key, ctx) {
+            let bound = st
+                .engine
+                .bind_session_metadata(session, projection, workdir)
+                .await?;
+            if let (Some(key), Some(ctx)) = (cache_key, ctx.as_deref_mut()) {
                 ctx.bindings.insert(key, bound.clone());
             }
             bound
         };
-        let resolved = st
-            .engine
-            .effective_effort(model, agent, None, Some(&binding))
-            .await?;
+        let resolved = match ctx.as_deref().and_then(|ctx| ctx.effort_prefs.as_ref()) {
+            Some(prefs) => st.engine.effective_effort_with_preferences(
+                model,
+                agent,
+                None,
+                Some(&binding),
+                &prefs.agents,
+                &prefs.models,
+            ),
+            None => {
+                st.engine
+                    .effective_effort(model, agent, None, Some(&binding))
+                    .await?
+            }
+        };
         permission_binding = Some(binding);
         let (effort, source) = (resolved.effort, resolved.source);
         info.effective_effort = effort
@@ -380,10 +492,15 @@ pub(crate) async fn projection_info_from_projection(
     }
     info.busy = busy;
     info.bundles_outdated = bundles_outdated;
-    info.permission_mode = st
-        .engine
-        .permission_mode_for_binding(session, permission_binding.as_ref())
-        .await?;
+    info.permission_mode = if projection.session.parent.is_none()
+        && let Some(mode) = projection.session.permission_mode.clone()
+    {
+        mode
+    } else {
+        st.engine
+            .permission_mode_for_binding(session, permission_binding.as_ref())
+            .await?
+    };
     Ok(info)
 }
 
@@ -406,9 +523,21 @@ async fn list_sessions(
         id => Some(super::project::parse_project(id)?),
     };
     let rows = st.engine.store().list_sessions_in(project).await?;
-    let mut listed_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        let projection = st.engine.read_projection_shared(row.session).await?;
+    let engine = st.engine.clone();
+    let projections: Vec<_> = futures::stream::iter(rows.into_iter().map(|row| {
+        let engine = engine.clone();
+        async move {
+            let projection = engine.read_projection_shared(row.session).await?;
+            Ok::<_, V2Error>((row, projection))
+        }
+    }))
+    .buffered(12)
+    .collect::<Vec<_>>()
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
+    let mut listed_rows = Vec::with_capacity(projections.len());
+    for (row, projection) in projections {
         if !request.parent.is_empty()
             && let Ok(parent) = parse_session(&request.parent)
             && projection.session.parent != Some(parent)
@@ -427,7 +556,14 @@ async fn list_sessions(
     }
     listed_rows.reverse();
     let (rows, page) = super::catalog::paginate(listed_rows, &request.page)?;
-    let mut info_ctx = SessionInfoContext::default();
+    let mut info_ctx = SessionInfoContext::load(&st).await?;
+    info_ctx
+        .prewarm_bindings(
+            &st,
+            rows.iter()
+                .map(|(row, projection)| (row.session, projection.as_ref())),
+        )
+        .await?;
     let mut sessions = Vec::with_capacity(rows.len());
     for (row, projection) in rows {
         sessions.push(
