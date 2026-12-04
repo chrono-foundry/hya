@@ -23,7 +23,7 @@ use crate::migration::backup::{
     sha256_hex, sqlite_sidecar_paths, unique_temp_path,
 };
 use crate::migration::bundle_ids::{BundleIdRemap, remap_bundle_id};
-use crate::migration::error::{MigrationError, Result};
+use crate::migration::error::{IoResultExt as _, MigrationError, Result, ResultExt as _};
 
 /// Target `hyabundle` manifest schema version.
 pub(crate) const BUNDLE_SCHEMA_VERSION_V2: u64 = 2;
@@ -249,10 +249,9 @@ fn collect_manifests_in_dir(
             out.push(candidate);
         }
     }
-    let entries =
-        fs::read_dir(dir).map_err(|err| MigrationError::io(dir, "read bundle directory", err))?;
+    let entries = fs::read_dir(dir).io_context(dir, "read bundle directory")?;
     for entry in entries {
-        let entry = entry.map_err(|err| MigrationError::io(dir, "read bundle dir entry", err))?;
+        let entry = entry.io_context(dir, "read bundle dir entry")?;
         let path = entry.path();
         if path.is_dir() {
             let skip = path
@@ -359,8 +358,7 @@ pub(crate) async fn apply_bundles_plan(
 
     for path in &plan.files_to_remove {
         if path.is_file() {
-            fs::remove_file(path)
-                .map_err(|err| MigrationError::io(path, "remove legacy exposure.yaml", err))?;
+            fs::remove_file(path).io_context(path, "remove legacy exposure.yaml")?;
             diagnostics.push(BundleDiagnostic {
                 severity: DiagnosticSeverity::Warning,
                 target: path.display().to_string(),
@@ -428,8 +426,8 @@ pub(crate) async fn apply_bundles_plan(
 fn analyze_manifest(
     manifest_path: &Path,
 ) -> Result<(Option<PlannedManifestWrite>, BundleManifestCheck)> {
-    let raw = fs::read_to_string(manifest_path)
-        .map_err(|err| MigrationError::io(manifest_path, "read bundle manifest", err))?;
+    let raw =
+        fs::read_to_string(manifest_path).io_context(manifest_path, "read bundle manifest")?;
     let is_markdown = manifest_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -447,10 +445,8 @@ fn analyze_manifest(
         (raw.as_str(), None)
     };
 
-    let val: Value = serde_norway::from_str(yaml_text).map_err(|source| MigrationError::Yaml {
-        context: format!("parse {}", manifest_path.display()),
-        source,
-    })?;
+    let val: Value =
+        serde_norway::from_str(yaml_text).context(format!("parse {}", manifest_path.display()))?;
     let Some(mut map) = val.as_mapping().cloned() else {
         return Err(MigrationError::InvalidArtifact {
             path: manifest_path.to_path_buf(),
@@ -578,12 +574,8 @@ fn analyze_manifest(
         ordered.insert(k, v);
     }
 
-    let rendered_yaml = serde_norway::to_string(&Value::Mapping(ordered)).map_err(|source| {
-        MigrationError::Yaml {
-            context: format!("serialize upgraded {}", manifest_path.display()),
-            source,
-        }
-    })?;
+    let rendered_yaml = serde_norway::to_string(&Value::Mapping(ordered))
+        .context(format!("serialize upgraded {}", manifest_path.display()))?;
     let new_content = if let Some(body) = markdown_body {
         format!("---\n{rendered_yaml}---\n{body}")
     } else {
@@ -908,20 +900,16 @@ impl RegistryStagingCopy {
             .and_then(|n| n.to_str())
             .unwrap_or("hya-reg-stage");
         let dir = std::env::temp_dir().join(format!("hya-migration-{leaf}"));
-        fs::create_dir_all(&dir)
-            .map_err(|err| MigrationError::io(&dir, "create staging registry dir", err))?;
+        fs::create_dir_all(&dir).io_context(&dir, "create staging registry dir")?;
         let dst = dir.join("registry.sqlite3");
-        fs::copy(source, &dst)
-            .map_err(|err| MigrationError::io(source, "copy registry.sqlite3 to staging", err))?;
+        fs::copy(source, &dst).io_context(source, "copy registry.sqlite3 to staging")?;
         let [src_wal, src_shm] = sqlite_sidecar_paths(source);
         let [dst_wal, dst_shm] = sqlite_sidecar_paths(&dst);
         if src_wal.exists() {
-            fs::copy(&src_wal, &dst_wal)
-                .map_err(|err| MigrationError::io(&src_wal, "copy registry wal", err))?;
+            fs::copy(&src_wal, &dst_wal).io_context(&src_wal, "copy registry wal")?;
         }
         if src_shm.exists() {
-            fs::copy(&src_shm, &dst_shm)
-                .map_err(|err| MigrationError::io(&src_shm, "copy registry shm", err))?;
+            fs::copy(&src_shm, &dst_shm).io_context(&src_shm, "copy registry shm")?;
         }
         Ok(Self { dir, db_path: dst })
     }
@@ -950,23 +938,16 @@ async fn check_registry(path: &Path) -> Result<RegistryCheckReport> {
         .filename(&staging.db_path)
         .create_if_missing(false)
         .busy_timeout(Duration::from_secs(5));
-    let mut conn =
-        SqliteConnection::connect_with(&opts)
-            .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: format!("open staging copy of {}", path.display()),
-                source: err,
-            })?;
+    let mut conn = SqliteConnection::connect_with(&opts)
+        .await
+        .context(format!("open staging copy of {}", path.display()))?;
 
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )
     .fetch_all(&mut conn)
     .await
-    .map_err(|err| MigrationError::Sqlx {
-        context: "list registry tables".to_owned(),
-        source: err,
-    })?;
+    .context("list registry tables")?;
     let has_table = |name: &str| tables.iter().any(|t| t == name);
 
     let mut diagnostics = Vec::new();
@@ -979,34 +960,21 @@ async fn check_registry(path: &Path) -> Result<RegistryCheckReport> {
         )
         .fetch_all(&mut conn)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "read installed_bundle".to_owned(),
-            source: err,
-        })?;
+        .context("read installed_bundle")?;
         installed_count = rows.len();
         for row in rows {
-            let bundle_id: String =
-                row.try_get("bundle_id")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read installed_bundle.bundle_id".to_owned(),
-                        source: err,
-                    })?;
-            let version: String = row.try_get("version").map_err(|err| MigrationError::Sqlx {
-                context: "read installed_bundle.version".to_owned(),
-                source: err,
-            })?;
-            let prepared_digest: String =
-                row.try_get("prepared_digest")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read installed_bundle.prepared_digest".to_owned(),
-                        source: err,
-                    })?;
-            let prepared_bytes: Vec<u8> =
-                row.try_get("prepared_bytes")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read installed_bundle.prepared_bytes".to_owned(),
-                        source: err,
-                    })?;
+            let bundle_id: String = row
+                .try_get("bundle_id")
+                .context("read installed_bundle.bundle_id")?;
+            let version: String = row
+                .try_get("version")
+                .context("read installed_bundle.version")?;
+            let prepared_digest: String = row
+                .try_get("prepared_digest")
+                .context("read installed_bundle.prepared_digest")?;
+            let prepared_bytes: Vec<u8> = row
+                .try_get("prepared_bytes")
+                .context("read installed_bundle.prepared_bytes")?;
 
             match PreparedCatalog::decode(&prepared_bytes, &prepared_digest) {
                 Ok(_) => {}
@@ -1038,10 +1006,7 @@ async fn check_registry(path: &Path) -> Result<RegistryCheckReport> {
             sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
                 .fetch_all(&mut conn)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: "read bundle_disabled".to_owned(),
-                    source: err,
-                })?;
+                .context("read bundle_disabled")?;
         for id in disabled {
             match remap_bundle_id(&id) {
                 BundleIdRemap::Remapped { from, to } => {
@@ -1123,46 +1088,33 @@ async fn run_registry_migration(
     temp_target: &Path,
 ) -> Result<RegistryMigrationOutcome> {
     // Copy source registry (and WAL/SHM) to `temp_target` so mutation is atomic.
-    fs::copy(source_path, temp_target)
-        .map_err(|err| MigrationError::io(source_path, "copy registry to temp file", err))?;
+    fs::copy(source_path, temp_target).io_context(source_path, "copy registry to temp file")?;
     let [src_wal, src_shm] = sqlite_sidecar_paths(source_path);
     let [dst_wal, dst_shm] = sqlite_sidecar_paths(temp_target);
     if src_wal.exists() {
-        fs::copy(&src_wal, &dst_wal)
-            .map_err(|err| MigrationError::io(&src_wal, "copy registry wal to temp", err))?;
+        fs::copy(&src_wal, &dst_wal).io_context(&src_wal, "copy registry wal to temp")?;
     }
     if src_shm.exists() {
-        fs::copy(&src_shm, &dst_shm)
-            .map_err(|err| MigrationError::io(&src_shm, "copy registry shm to temp", err))?;
+        fs::copy(&src_shm, &dst_shm).io_context(&src_shm, "copy registry shm to temp")?;
     }
 
     let opts = SqliteConnectOptions::new()
         .filename(temp_target)
         .create_if_missing(false)
         .busy_timeout(Duration::from_secs(5));
-    let mut conn =
-        SqliteConnection::connect_with(&opts)
-            .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: format!("open temp registry {}", temp_target.display()),
-                source: err,
-            })?;
+    let mut conn = SqliteConnection::connect_with(&opts)
+        .await
+        .context(format!("open temp registry {}", temp_target.display()))?;
 
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )
     .fetch_all(&mut conn)
     .await
-    .map_err(|err| MigrationError::Sqlx {
-        context: "list temp registry tables".to_owned(),
-        source: err,
-    })?;
+    .context("list temp registry tables")?;
     let has_table = |name: &str| tables.iter().any(|t| t == name);
 
-    let mut tx = conn.begin().await.map_err(|err| MigrationError::Sqlx {
-        context: "begin registry migration tx".to_owned(),
-        source: err,
-    })?;
+    let mut tx = conn.begin().await.context("begin registry migration tx")?;
 
     let mut disabled_remapped = 0usize;
     let mut rows_upgraded = 0usize;
@@ -1174,10 +1126,7 @@ async fn run_registry_migration(
             sqlx::query_scalar("SELECT bundle_id FROM bundle_disabled ORDER BY bundle_id")
                 .fetch_all(&mut *tx)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: "read bundle_disabled".to_owned(),
-                    source: err,
-                })?;
+                .context("read bundle_disabled")?;
         for id in disabled {
             match remap_bundle_id(&id) {
                 BundleIdRemap::Remapped { from, to } => {
@@ -1185,19 +1134,13 @@ async fn run_registry_migration(
                         .bind(&from)
                         .execute(&mut *tx)
                         .await
-                        .map_err(|err| MigrationError::Sqlx {
-                            context: format!("delete legacy disabled `{from}`"),
-                            source: err,
-                        })?;
+                        .context(format!("delete legacy disabled `{from}`"))?;
                     for target in to {
                         sqlx::query("INSERT OR IGNORE INTO bundle_disabled (bundle_id) VALUES (?)")
                             .bind(target)
                             .execute(&mut *tx)
                             .await
-                            .map_err(|err| MigrationError::Sqlx {
-                                context: format!("insert remapped disabled `{target}`"),
-                                source: err,
-                            })?;
+                            .context(format!("insert remapped disabled `{target}`"))?;
                     }
                     disabled_remapped += 1;
                 }
@@ -1206,10 +1149,7 @@ async fn run_registry_migration(
                         .bind(&from)
                         .execute(&mut *tx)
                         .await
-                        .map_err(|err| MigrationError::Sqlx {
-                            context: format!("delete promoted disabled `{from}`"),
-                            source: err,
-                        })?;
+                        .context(format!("delete promoted disabled `{from}`"))?;
                     disabled_remapped += 1;
                 }
                 BundleIdRemap::Unchanged(_) => {}
@@ -1223,33 +1163,16 @@ async fn run_registry_migration(
         )
         .fetch_all(&mut *tx)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "read installed_bundle for upgrade".to_owned(),
-            source: err,
-        })?;
+        .context("read installed_bundle for upgrade")?;
         for row in rows {
-            let bundle_id: String =
-                row.try_get("bundle_id")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read bundle_id".to_owned(),
-                        source: err,
-                    })?;
-            let version: String = row.try_get("version").map_err(|err| MigrationError::Sqlx {
-                context: "read version".to_owned(),
-                source: err,
-            })?;
-            let prepared_digest: String =
-                row.try_get("prepared_digest")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read prepared_digest".to_owned(),
-                        source: err,
-                    })?;
-            let prepared_bytes: Vec<u8> =
-                row.try_get("prepared_bytes")
-                    .map_err(|err| MigrationError::Sqlx {
-                        context: "read prepared_bytes".to_owned(),
-                        source: err,
-                    })?;
+            let bundle_id: String = row.try_get("bundle_id").context("read bundle_id")?;
+            let version: String = row.try_get("version").context("read version")?;
+            let prepared_digest: String = row
+                .try_get("prepared_digest")
+                .context("read prepared_digest")?;
+            let prepared_bytes: Vec<u8> = row
+                .try_get("prepared_bytes")
+                .context("read prepared_bytes")?;
 
             if PreparedCatalog::decode(&prepared_bytes, &prepared_digest).is_ok() {
                 continue;
@@ -1266,10 +1189,7 @@ async fn run_registry_migration(
                 .bind(&bundle_id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: format!("update upgraded installed_bundle `{bundle_id}`"),
-                    source: err,
-                })?;
+                .context(format!("update upgraded installed_bundle `{bundle_id}`"))?;
                 rows_upgraded += 1;
                 diagnostics.push(BundleDiagnostic {
                     severity: DiagnosticSeverity::Info,
@@ -1298,24 +1218,15 @@ async fn run_registry_migration(
         )
         .execute(&mut *tx)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "bump bundle_registry_generation".to_owned(),
-            source: err,
-        })?;
+        .context("bump bundle_registry_generation")?;
     }
 
-    tx.commit().await.map_err(|err| MigrationError::Sqlx {
-        context: "commit registry migration tx".to_owned(),
-        source: err,
-    })?;
+    tx.commit().await.context("commit registry migration tx")?;
 
     let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_all(&mut conn)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "registry PRAGMA integrity_check".to_owned(),
-            source: err,
-        })?;
+        .context("registry PRAGMA integrity_check")?;
     if integrity != ["ok"] {
         return Err(MigrationError::DatabaseIntegrity {
             path: source_path.to_path_buf(),

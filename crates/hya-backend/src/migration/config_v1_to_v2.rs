@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
 use crate::migration::bundle_ids::{remap_bundle_id_list, user_bundle_config_path};
-use crate::migration::error::{MigrationError, Result};
+use crate::migration::error::{IoResultExt as _, MigrationError, Result, ResultExt as _};
 
 /// Target `config.yaml` schema version.
 pub(crate) const CONFIG_SCHEMA_VERSION_V2: u64 = 2;
@@ -111,8 +111,7 @@ pub fn check_config(config_path: &Path) -> Result<ConfigCheckReport> {
         });
     }
 
-    let raw = fs::read_to_string(config_path)
-        .map_err(|err| MigrationError::io(config_path, "read config.yaml", err))?;
+    let raw = fs::read_to_string(config_path).io_context(config_path, "read config.yaml")?;
     let mut root = parse_yaml_mapping(config_path, &raw)?;
     let schema_version = root
         .get(Value::String("schema_version".to_owned()))
@@ -242,8 +241,7 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
         });
     }
 
-    let raw = fs::read_to_string(config_path)
-        .map_err(|err| MigrationError::io(config_path, "read config.yaml", err))?;
+    let raw = fs::read_to_string(config_path).io_context(config_path, "read config.yaml")?;
     let mut root = parse_yaml_mapping(config_path, &raw)?;
     let mut notes = Vec::new();
 
@@ -315,20 +313,16 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
         ordered.insert(k, v);
     }
 
-    let new_config_yaml =
-        serde_norway::to_string(&Value::Mapping(ordered)).map_err(|err| MigrationError::Yaml {
-            context: format!("serialize migrated {}", config_path.display()),
-            source: err,
-        })?;
+    let new_config_yaml = serde_norway::to_string(&Value::Mapping(ordered))
+        .context(format!("serialize migrated {}", config_path.display()))?;
 
     // Merge extracted domain blocks into each target `<config-dir>/bundles/<encoded>/config.yml`.
     let mut bundle_config_writes = BTreeMap::new();
     for (bundle_id, sections) in extracted_by_bundle {
         let target_path = user_bundle_config_path(config_path, bundle_id);
         let mut merged = if target_path.is_file() {
-            let existing = fs::read_to_string(&target_path).map_err(|err| {
-                MigrationError::io(&target_path, "read existing bundle config.yml", err)
-            })?;
+            let existing = fs::read_to_string(&target_path)
+                .io_context(&target_path, "read existing bundle config.yml")?;
             if existing.trim().is_empty() {
                 Mapping::new()
             } else {
@@ -340,12 +334,8 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
         for (k, v) in sections {
             merged.insert(k, v);
         }
-        let serialized = serde_norway::to_string(&Value::Mapping(merged)).map_err(|err| {
-            MigrationError::Yaml {
-                context: format!("serialize bundle config {}", target_path.display()),
-                source: err,
-            }
-        })?;
+        let serialized = serde_norway::to_string(&Value::Mapping(merged))
+            .context(format!("serialize bundle config {}", target_path.display()))?;
         bundle_config_writes.insert(target_path, serialized);
     }
 

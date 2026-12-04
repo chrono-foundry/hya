@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlx::Connection as _;
 
-use crate::migration::error::{MigrationError, Result};
+use crate::migration::error::{IoResultExt as _, MigrationError, Result, ResultExt as _};
 
 /// Schema version of the backup manifest file (`manifest.json`).
 pub(crate) const BACKUP_MANIFEST_VERSION: u32 = 1;
@@ -124,8 +124,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Compute lowercase hex SHA-256 and byte length of a file on disk.
 pub fn file_sha256(path: &Path) -> Result<(String, u64)> {
-    let bytes =
-        fs::read(path).map_err(|err| MigrationError::io(path, "read file for sha256", err))?;
+    let bytes = fs::read(path).io_context(path, "read file for sha256")?;
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     Ok((sha256_hex(&bytes), len))
 }
@@ -183,8 +182,7 @@ pub(crate) fn atomic_write_bytes_with_mode(
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
-            .map_err(|err| MigrationError::io(parent, "create parent directory", err))?;
+        fs::create_dir_all(parent).io_context(parent, "create parent directory")?;
     }
     let temp = unique_temp_path(target, "hya-mig")?;
     let write_res = (|| -> Result<()> {
@@ -196,16 +194,15 @@ pub(crate) fn atomic_write_bytes_with_mode(
         }
         let mut file = options
             .open(&temp)
-            .map_err(|err| MigrationError::io(&temp, "create atomic temp file", err))?;
+            .io_context(&temp, "create atomic temp file")?;
         #[cfg(unix)]
         if let Some(m) = mode {
             file.set_permissions(fs::Permissions::from_mode(m))
-                .map_err(|err| MigrationError::io(&temp, "set atomic temp permissions", err))?;
+                .io_context(&temp, "set atomic temp permissions")?;
         }
         file.write_all(bytes)
-            .map_err(|err| MigrationError::io(&temp, "write atomic temp file", err))?;
-        file.sync_all()
-            .map_err(|err| MigrationError::io(&temp, "sync atomic temp file", err))?;
+            .io_context(&temp, "write atomic temp file")?;
+        file.sync_all().io_context(&temp, "sync atomic temp file")?;
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -259,8 +256,7 @@ pub(crate) fn sqlite_sidecar_paths(db_path: &Path) -> [PathBuf; 2] {
 pub(crate) fn remove_sqlite_sidecars(db_path: &Path) -> Result<()> {
     for sidecar in sqlite_sidecar_paths(db_path) {
         if sidecar.exists() {
-            fs::remove_file(&sidecar)
-                .map_err(|err| MigrationError::io(&sidecar, "remove sqlite sidecar", err))?;
+            fs::remove_file(&sidecar).io_context(&sidecar, "remove sqlite sidecar")?;
         }
     }
     Ok(())
@@ -286,8 +282,7 @@ fn snapshot_sqlite_safe(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
-            .map_err(|err| MigrationError::io(parent, "create sqlite backup parent", err))?;
+        fs::create_dir_all(parent).io_context(parent, "create sqlite backup parent")?;
     }
     let temp = unique_temp_path(dst, "sqlite-snap")?;
     let src_owned = src.to_path_buf();
@@ -298,9 +293,7 @@ fn snapshot_sqlite_safe(src: &Path, dst: &Path) -> Result<()> {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|err| {
-                        MigrationError::io(&src_owned, "build sqlite snapshot runtime", err)
-                    })?;
+                    .io_context(&src_owned, "build sqlite snapshot runtime")?;
                 rt.block_on(async {
                     let opts = sqlx::sqlite::SqliteConnectOptions::new()
                         .filename(&src_owned)
@@ -363,22 +356,19 @@ fn snapshot_sqlite_safe(src: &Path, dst: &Path) -> Result<()> {
                                     ))
                                 })?;
                         } else {
-                            let bytes = fs::read(&src_owned).map_err(|err| {
-                                MigrationError::io(&src_owned, "read locked sqlite database", err)
-                            })?;
+                            let bytes = fs::read(&src_owned)
+                                .io_context(&src_owned, "read locked sqlite database")?;
                             let mut options = OpenOptions::new();
                             options.create_new(true).write(true);
                             #[cfg(unix)]
                             options.mode(0o600);
-                            let mut out = options.open(&temp_owned).map_err(|err| {
-                                MigrationError::io(&temp_owned, "create sqlite backup temp", err)
-                            })?;
-                            out.write_all(&bytes).map_err(|err| {
-                                MigrationError::io(&temp_owned, "write sqlite backup temp", err)
-                            })?;
-                            out.sync_all().map_err(|err| {
-                                MigrationError::io(&temp_owned, "sync sqlite backup temp", err)
-                            })?;
+                            let mut out = options
+                                .open(&temp_owned)
+                                .io_context(&temp_owned, "create sqlite backup temp")?;
+                            out.write_all(&bytes)
+                                .io_context(&temp_owned, "write sqlite backup temp")?;
+                            out.sync_all()
+                                .io_context(&temp_owned, "sync sqlite backup temp")?;
                             let _ = sqlx::query("COMMIT;").execute(&mut conn).await;
                         }
                     }
@@ -435,16 +425,15 @@ pub fn create_backup_snapshot(
         )));
     }
     let files_dir = backup_dir.join("files");
-    fs::create_dir_all(&files_dir)
-        .map_err(|err| MigrationError::io(&files_dir, "create backup files directory", err))?;
+    fs::create_dir_all(&files_dir).io_context(&files_dir, "create backup files directory")?;
     set_file_mode(backup_dir, 0o700, "set backup directory permissions")?;
     set_file_mode(&files_dir, 0o700, "set backup files directory permissions")?;
 
     let mut expanded: Vec<BackupTarget> = Vec::with_capacity(targets.len() + 4);
     let mut seen = BTreeSet::new();
     for target in targets {
-        let abs = std::path::absolute(&target.path)
-            .map_err(|err| MigrationError::io(&target.path, "resolve absolute path", err))?;
+        let abs =
+            std::path::absolute(&target.path).io_context(&target.path, "resolve absolute path")?;
         let sqlite_vacuum = matches!(
             target.kind,
             ArtifactKind::SqliteDb | ArtifactKind::BundleRegistry
@@ -503,9 +492,8 @@ pub fn create_backup_snapshot(
                 snapshot_sqlite_safe(&item.path, &dst)?;
                 file_sha256(&dst)?
             } else {
-                let bytes = fs::read(&item.path).map_err(|err| {
-                    MigrationError::io(&item.path, "read original file for backup", err)
-                })?;
+                let bytes =
+                    fs::read(&item.path).io_context(&item.path, "read original file for backup")?;
                 let digest = sha256_hex(&bytes);
                 let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 atomic_write_bytes_with_mode(&dst, &bytes, Some(0o600))?;
@@ -544,10 +532,7 @@ pub fn create_backup_snapshot(
         entries,
     };
     let manifest_bytes =
-        serde_json::to_vec_pretty(&manifest).map_err(|err| MigrationError::Json {
-            context: "serialize backup manifest".to_owned(),
-            source: err,
-        })?;
+        serde_json::to_vec_pretty(&manifest).context("serialize backup manifest")?;
     atomic_write_bytes_with_mode(
         &backup_dir.join(BACKUP_MANIFEST_FILE),
         &manifest_bytes,
@@ -567,13 +552,9 @@ pub fn verify_backup_manifest(backup_dir: &Path) -> Result<BackupManifest> {
             manifest_path.display()
         )));
     }
-    let raw = fs::read(&manifest_path)
-        .map_err(|err| MigrationError::io(&manifest_path, "read backup manifest", err))?;
-    let manifest: BackupManifest =
-        serde_json::from_slice(&raw).map_err(|err| MigrationError::Json {
-            context: format!("parse backup manifest {}", manifest_path.display()),
-            source: err,
-        })?;
+    let raw = fs::read(&manifest_path).io_context(&manifest_path, "read backup manifest")?;
+    let manifest: BackupManifest = serde_json::from_slice(&raw)
+        .context(format!("parse backup manifest {}", manifest_path.display()))?;
     if manifest.schema_version != BACKUP_MANIFEST_VERSION {
         return Err(MigrationError::BackupVerification(format!(
             "unsupported backup manifest schema_version `{}` (expected `{BACKUP_MANIFEST_VERSION}`)",
@@ -657,9 +638,8 @@ pub fn rollback_from_backup(backup_dir: &Path) -> Result<RollbackReport> {
                 )
             })?;
             let backup_file = backup_dir.join(rel);
-            let bytes = fs::read(&backup_file).map_err(|err| {
-                MigrationError::io(&backup_file, "read verified backup file", err)
-            })?;
+            let bytes =
+                fs::read(&backup_file).io_context(&backup_file, "read verified backup file")?;
 
             if matches!(
                 entry.kind,
@@ -667,13 +647,8 @@ pub fn rollback_from_backup(backup_dir: &Path) -> Result<RollbackReport> {
             ) {
                 for sidecar in sqlite_sidecar_paths(&entry.original_path) {
                     if !backed_up_paths.contains(&sidecar) && sidecar.exists() {
-                        fs::remove_file(&sidecar).map_err(|err| {
-                            MigrationError::io(
-                                &sidecar,
-                                "remove post-migration sqlite sidecar",
-                                err,
-                            )
-                        })?;
+                        fs::remove_file(&sidecar)
+                            .io_context(&sidecar, "remove post-migration sqlite sidecar")?;
                     }
                 }
             }
@@ -681,13 +656,8 @@ pub fn rollback_from_backup(backup_dir: &Path) -> Result<RollbackReport> {
             atomic_write_bytes_with_mode(&entry.original_path, &bytes, entry.mode)?;
             restored_files.push(entry.original_path.clone());
         } else if entry.original_path.exists() {
-            fs::remove_file(&entry.original_path).map_err(|err| {
-                MigrationError::io(
-                    &entry.original_path,
-                    "remove file created during migration",
-                    err,
-                )
-            })?;
+            fs::remove_file(&entry.original_path)
+                .io_context(&entry.original_path, "remove file created during migration")?;
             removed_created_files.push(entry.original_path.clone());
             // Clean up empty bundle config directories created during migration.
             if entry.kind == ArtifactKind::BundleConfig

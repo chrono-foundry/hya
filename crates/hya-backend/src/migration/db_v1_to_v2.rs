@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::migration::backup::{
     atomic_swap_file, remove_sqlite_sidecars, sqlite_sidecar_paths, unique_temp_path,
 };
-use crate::migration::error::{MigrationError, Result};
+use crate::migration::error::{IoResultExt as _, MigrationError, Result, ResultExt as _};
 
 /// Bundle owning the v2 mail and channel events.
 const BUNDLE_CHANNELS: &str = "hya/agent-channels";
@@ -138,10 +138,7 @@ pub fn rewrite_event_payload(
     row_session_id: &[u8],
 ) -> Result<Option<(String, String)>> {
     let mut parsed: Value =
-        serde_json::from_str(raw_payload).map_err(|err| MigrationError::Json {
-            context: "decode event_log payload JSON".to_owned(),
-            source: err,
-        })?;
+        serde_json::from_str(raw_payload).context("decode event_log payload JSON")?;
     let Some(obj) = parsed.as_object_mut() else {
         return Ok(None);
     };
@@ -168,17 +165,12 @@ pub fn rewrite_event_payload(
     extension.insert("kind".to_owned(), Value::String(tag.clone()));
     extension.insert("payload".to_owned(), Value::Object(std::mem::take(obj)));
 
-    let encoded =
-        serde_json::to_string(&Value::Object(extension)).map_err(|err| MigrationError::Json {
-            context: format!("encode v2 extension event `{tag}`"),
-            source: err,
-        })?;
+    let encoded = serde_json::to_string(&Value::Object(extension))
+        .context(format!("encode v2 extension event `{tag}`"))?;
 
     // Sanity-check that v2 `hya_native_v3_wire::domain::Event` deserializes the rewritten payload cleanly.
-    let decoded: Event = serde_json::from_str(&encoded).map_err(|err| MigrationError::Json {
-        context: format!("validate rewritten v2 Event::Extension `{tag}`"),
-        source: err,
-    })?;
+    let decoded: Event = serde_json::from_str(&encoded)
+        .context(format!("validate rewritten v2 Event::Extension `{tag}`"))?;
     if !matches!(decoded, Event::Extension { .. }) {
         return Err(MigrationError::InvalidArtifact {
             path: PathBuf::from("event_log"),
@@ -237,22 +229,16 @@ impl StagingDbCopy {
             .and_then(|n| n.to_str())
             .unwrap_or("hya-mig-stage");
         let dir = std::env::temp_dir().join(format!("hya-migration-{leaf}"));
-        fs::create_dir_all(&dir)
-            .map_err(|err| MigrationError::io(&dir, "create staging db dir", err))?;
+        fs::create_dir_all(&dir).io_context(&dir, "create staging db dir")?;
         let dst = dir.join("source.db");
-        fs::copy(source, &dst)
-            .map_err(|err| MigrationError::io(source, "copy source db to staging", err))?;
+        fs::copy(source, &dst).io_context(source, "copy source db to staging")?;
         let [src_wal, src_shm] = sqlite_sidecar_paths(source);
         let [dst_wal, dst_shm] = sqlite_sidecar_paths(&dst);
         if src_wal.exists() {
-            fs::copy(&src_wal, &dst_wal).map_err(|err| {
-                MigrationError::io(&src_wal, "copy source db wal to staging", err)
-            })?;
+            fs::copy(&src_wal, &dst_wal).io_context(&src_wal, "copy source db wal to staging")?;
         }
         if src_shm.exists() {
-            fs::copy(&src_shm, &dst_shm).map_err(|err| {
-                MigrationError::io(&src_shm, "copy source db shm to staging", err)
-            })?;
+            fs::copy(&src_shm, &dst_shm).io_context(&src_shm, "copy source db shm to staging")?;
         }
         Ok(Self { dir, db_path: dst })
     }
@@ -286,23 +272,16 @@ pub(crate) async fn check_db(path: &Path) -> Result<DbCheckReport> {
         .filename(&staging.db_path)
         .create_if_missing(false)
         .busy_timeout(Duration::from_secs(5));
-    let mut conn =
-        SqliteConnection::connect_with(&opts)
-            .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: format!("open staging copy of {}", path.display()),
-                source: err,
-            })?;
+    let mut conn = SqliteConnection::connect_with(&opts)
+        .await
+        .context(format!("open staging copy of {}", path.display()))?;
 
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )
     .fetch_all(&mut conn)
     .await
-    .map_err(|err| MigrationError::Sqlx {
-        context: "list sqlite tables".to_owned(),
-        source: err,
-    })?;
+    .context("list sqlite tables")?;
 
     let has_table = |name: &str| tables.iter().any(|t| t == name);
     let has_resident_actor_claim = has_table("resident_actor_claim");
@@ -314,10 +293,7 @@ pub(crate) async fn check_db(path: &Path) -> Result<DbCheckReport> {
         sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'format_version'")
             .fetch_optional(&mut conn)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "read schema_meta.format_version".to_owned(),
-                source: err,
-            })?
+            .context("read schema_meta.format_version")?
     } else {
         None
     };
@@ -326,10 +302,7 @@ pub(crate) async fn check_db(path: &Path) -> Result<DbCheckReport> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM resident_actor_claim")
             .fetch_one(&mut conn)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "count resident_actor_claim".to_owned(),
-                source: err,
-            })?;
+            .context("count resident_actor_claim")?;
         u64::try_from(count).unwrap_or(0)
     } else {
         0
@@ -339,10 +312,7 @@ pub(crate) async fn check_db(path: &Path) -> Result<DbCheckReport> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session")
             .fetch_one(&mut conn)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "count session".to_owned(),
-                source: err,
-            })?;
+            .context("count session")?;
         u64::try_from(count).unwrap_or(0)
     } else {
         0
@@ -356,10 +326,7 @@ pub(crate) async fn check_db(path: &Path) -> Result<DbCheckReport> {
             sqlx::query_scalar("SELECT payload FROM event_log ORDER BY seq ASC")
                 .fetch_all(&mut conn)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: "scan event_log payloads".to_owned(),
-                    source: err,
-                })?;
+                .context("scan event_log payloads")?;
         total_events = u64::try_from(payloads.len()).unwrap_or(u64::MAX);
         for payload in payloads {
             if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&payload)
@@ -500,13 +467,10 @@ async fn run_db_migration(
     //    migrations so `_sqlx_migrations` carries the exact v2 checksum.
     let temp_str = temp_target.to_string_lossy().into_owned();
     {
-        let store =
-            SessionStore::connect(&temp_str)
-                .await
-                .map_err(|err| MigrationError::Store {
-                    context: format!("initialize v2 temp database {}", temp_target.display()),
-                    source: err,
-                })?;
+        let store = SessionStore::connect(&temp_str).await.context(format!(
+            "initialize v2 temp database {}",
+            temp_target.display()
+        ))?;
         let _ = store.drain_for_exit(Duration::from_secs(5)).await;
     }
 
@@ -517,10 +481,7 @@ async fn run_db_migration(
         .busy_timeout(Duration::from_secs(5));
     let mut src = SqliteConnection::connect_with(&src_opts)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: format!("open v1 staging db {}", source_db.display()),
-            source: err,
-        })?;
+        .context(format!("open v1 staging db {}", source_db.display()))?;
 
     let dst_opts = SqliteConnectOptions::new()
         .filename(temp_target)
@@ -529,44 +490,32 @@ async fn run_db_migration(
         .busy_timeout(Duration::from_secs(10));
     let mut dst = SqliteConnection::connect_with(&dst_opts)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: format!("open v2 temp db {}", temp_target.display()),
-            source: err,
-        })?;
+        .context(format!("open v2 temp db {}", temp_target.display()))?;
 
     let src_tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )
     .fetch_all(&mut src)
     .await
-    .map_err(|err| MigrationError::Sqlx {
-        context: "list source sqlite tables".to_owned(),
-        source: err,
-    })?;
+    .context("list source sqlite tables")?;
     let src_has = |name: &str| src_tables.iter().any(|t| t == name);
 
     sqlx::query("PRAGMA foreign_keys = OFF")
         .execute(&mut dst)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "disable foreign_keys for bulk migration".to_owned(),
-            source: err,
-        })?;
+        .context("disable foreign_keys for bulk migration")?;
 
-    let mut tx = dst.begin().await.map_err(|err| MigrationError::Sqlx {
-        context: "begin v2 migration transaction".to_owned(),
-        source: err,
-    })?;
+    let mut tx = dst
+        .begin()
+        .await
+        .context("begin v2 migration transaction")?;
 
     // Copy `project` and `project_root`.
     if src_has("project") {
         let rows = sqlx::query("SELECT id, name, created_at, updated_at, archived FROM project")
             .fetch_all(&mut src)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "read project table".to_owned(),
-                source: err,
-            })?;
+            .context("read project table")?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO project (id, name, created_at, updated_at, archived) VALUES (?, ?, ?, ?, ?)",
@@ -578,10 +527,7 @@ async fn run_db_migration(
             .bind(row.try_get::<i64, _>("archived").map_err(sqlx_col("project.archived"))?)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert project row".to_owned(),
-                source: err,
-            })?;
+            .context("insert project row")?;
         }
     }
 
@@ -589,10 +535,7 @@ async fn run_db_migration(
         let rows = sqlx::query("SELECT project_id, path, ord FROM project_root")
             .fetch_all(&mut src)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "read project_root table".to_owned(),
-                source: err,
-            })?;
+            .context("read project_root table")?;
         for row in rows {
             sqlx::query("INSERT INTO project_root (project_id, path, ord) VALUES (?, ?, ?)")
                 .bind(
@@ -609,10 +552,7 @@ async fn run_db_migration(
                 )
                 .execute(&mut *tx)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: "insert project_root row".to_owned(),
-                    source: err,
-                })?;
+                .context("insert project_root row")?;
         }
     }
 
@@ -624,10 +564,7 @@ async fn run_db_migration(
         )
         .fetch_all(&mut src)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "read session table".to_owned(),
-            source: err,
-        })?;
+        .context("read session table")?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO session (id, parent_id, agent, model, workdir, title, permission, created_at, updated_at, project_id, kind)
@@ -646,10 +583,7 @@ async fn run_db_migration(
             .bind(row.try_get::<String, _>("kind").map_err(sqlx_col("session.kind"))?)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert session row".to_owned(),
-                source: err,
-            })?;
+            .context("insert session row")?;
             sessions_copied += 1;
         }
     }
@@ -662,10 +596,7 @@ async fn run_db_migration(
             sqlx::query("SELECT seq, session_id, payload, ts FROM event_log ORDER BY seq ASC")
                 .fetch_all(&mut src)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: "read event_log table".to_owned(),
-                    source: err,
-                })?;
+                .context("read event_log table")?;
         for row in rows {
             let seq: i64 = row.try_get("seq").map_err(sqlx_col("event_log.seq"))?;
             let session_id: Vec<u8> = row
@@ -691,10 +622,7 @@ async fn run_db_migration(
                 .bind(ts)
                 .execute(&mut *tx)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: format!("insert event_log seq={seq}"),
-                    source: err,
-                })?;
+                .context(format!("insert event_log seq={seq}"))?;
             events_copied += 1;
         }
     }
@@ -706,10 +634,7 @@ async fn run_db_migration(
         )
         .fetch_all(&mut src)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "read saved_permission table".to_owned(),
-            source: err,
-        })?;
+        .context("read saved_permission table")?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO saved_permission (id, project_id, action, resource, time_created) VALUES (?, ?, ?, ?, ?)",
@@ -721,10 +646,7 @@ async fn run_db_migration(
             .bind(row.try_get::<Option<i64>, _>("time_created").map_err(sqlx_col("saved_permission.time_created"))?)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert saved_permission row".to_owned(),
-                source: err,
-            })?;
+            .context("insert saved_permission row")?;
         }
     }
 
@@ -733,10 +655,7 @@ async fn run_db_migration(
         let rows = sqlx::query("SELECT bundle, key, value, updated_at FROM bundle_state")
             .fetch_all(&mut src)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "read bundle_state table".to_owned(),
-                source: err,
-            })?;
+            .context("read bundle_state table")?;
         for row in rows {
             sqlx::query(
                 "INSERT OR REPLACE INTO bundle_state (bundle, key, value, updated_at) VALUES (?, ?, ?, ?)",
@@ -747,10 +666,7 @@ async fn run_db_migration(
             .bind(row.try_get::<i64, _>("updated_at").map_err(sqlx_col("bundle_state.updated_at"))?)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert bundle_state row".to_owned(),
-                source: err,
-            })?;
+            .context("insert bundle_state row")?;
         }
     }
 
@@ -760,10 +676,7 @@ async fn run_db_migration(
         )
         .fetch_all(&mut src)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "read bundle_claim table".to_owned(),
-            source: err,
-        })?;
+        .context("read bundle_claim table")?;
         for row in rows {
             sqlx::query(
                 "INSERT OR REPLACE INTO bundle_claim (bundle, claim_key, owner, epoch, expires_at, metadata, acquired_at, updated_at, state)
@@ -780,10 +693,7 @@ async fn run_db_migration(
             .bind(row.try_get::<String, _>("state").map_err(sqlx_col("bundle_claim.state"))?)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert bundle_claim row".to_owned(),
-                source: err,
-            })?;
+            .context("insert bundle_claim row")?;
         }
     }
 
@@ -796,10 +706,7 @@ async fn run_db_migration(
         )
         .fetch_all(&mut src)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "read resident_actor_claim table".to_owned(),
-            source: err,
-        })?;
+        .context("read resident_actor_claim table")?;
         for row in rows {
             let actor_blob: Vec<u8> = row
                 .try_get("actor_id")
@@ -837,10 +744,7 @@ async fn run_db_migration(
             .bind(&state)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: format!("migrate resident_actor_claim `{claim_key}` to bundle_claim"),
-                source: err,
-            })?;
+            .context(format!("migrate resident_actor_claim `{claim_key}` to bundle_claim"))?;
             claims_migrated += 1;
         }
         if claims_migrated > 0 {
@@ -849,10 +753,7 @@ async fn run_db_migration(
                 "migrated_claims": claims_migrated,
                 "migrated_at_ms": now,
             }))
-            .map_err(|err| MigrationError::Json {
-                context: "serialize bundle_state migration provenance".to_owned(),
-                source: err,
-            })?;
+            .context("serialize bundle_state migration provenance")?;
             sqlx::query(
                 "INSERT OR REPLACE INTO bundle_state (bundle, key, value, updated_at) VALUES (?, ?, ?, ?)",
             )
@@ -862,10 +763,7 @@ async fn run_db_migration(
             .bind(now)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "record migrated claims provenance in bundle_state".to_owned(),
-                source: err,
-            })?;
+            .context("record migrated claims provenance in bundle_state")?;
         }
     }
 
@@ -875,10 +773,7 @@ async fn run_db_migration(
             sqlx::query("SELECT agent_id, provider_id, model_id FROM agent_model_preference")
                 .fetch_all(&mut src)
                 .await
-                .map_err(|err| MigrationError::Sqlx {
-                    context: "read agent_model_preference".to_owned(),
-                    source: err,
-                })?;
+                .context("read agent_model_preference")?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO agent_model_preference (agent_id, provider_id, model_id) VALUES (?, ?, ?)",
@@ -888,10 +783,7 @@ async fn run_db_migration(
             .bind(row.try_get::<String, _>("model_id").map_err(sqlx_col("agent_model_preference.model_id"))?)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert agent_model_preference".to_owned(),
-                source: err,
-            })?;
+            .context("insert agent_model_preference")?;
         }
     }
 
@@ -899,10 +791,7 @@ async fn run_db_migration(
         let rows = sqlx::query("SELECT session_id, message_id FROM open_assistant_message")
             .fetch_all(&mut src)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "read open_assistant_message".to_owned(),
-                source: err,
-            })?;
+            .context("read open_assistant_message")?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO open_assistant_message (session_id, message_id) VALUES (?, ?)",
@@ -917,10 +806,7 @@ async fn run_db_migration(
             )
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert open_assistant_message".to_owned(),
-                source: err,
-            })?;
+            .context("insert open_assistant_message")?;
         }
     }
 
@@ -928,10 +814,7 @@ async fn run_db_migration(
         let rows = sqlx::query("SELECT session_id, hash, size, content FROM file_blob")
             .fetch_all(&mut src)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "read file_blob".to_owned(),
-                source: err,
-            })?;
+            .context("read file_blob")?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO file_blob (session_id, hash, size, content) VALUES (?, ?, ?, ?)",
@@ -954,10 +837,7 @@ async fn run_db_migration(
             )
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert file_blob".to_owned(),
-                source: err,
-            })?;
+            .context("insert file_blob")?;
         }
     }
 
@@ -967,10 +847,7 @@ async fn run_db_migration(
         )
         .fetch_all(&mut src)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "read model_effort_preference".to_owned(),
-            source: err,
-        })?;
+        .context("read model_effort_preference")?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO model_effort_preference (provider_id, model_id, effort, updated_at) VALUES (?, ?, ?, ?)",
@@ -981,10 +858,7 @@ async fn run_db_migration(
             .bind(row.try_get::<i64, _>("updated_at").map_err(sqlx_col("model_effort_preference.updated_at"))?)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert model_effort_preference".to_owned(),
-                source: err,
-            })?;
+            .context("insert model_effort_preference")?;
         }
     }
 
@@ -994,10 +868,7 @@ async fn run_db_migration(
         )
         .fetch_all(&mut src)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "read pending_resume".to_owned(),
-            source: err,
-        })?;
+        .context("read pending_resume")?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO pending_resume (session_id, message_id, prompt_message_id, created_at) VALUES (?, ?, ?, ?)",
@@ -1008,10 +879,7 @@ async fn run_db_migration(
             .bind(row.try_get::<i64, _>("created_at").map_err(sqlx_col("pending_resume.created_at"))?)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert pending_resume".to_owned(),
-                source: err,
-            })?;
+            .context("insert pending_resume")?;
         }
     }
 
@@ -1019,10 +887,7 @@ async fn run_db_migration(
         let rows = sqlx::query("SELECT agent_id, effort, updated_at FROM agent_effort_preference")
             .fetch_all(&mut src)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "read agent_effort_preference".to_owned(),
-                source: err,
-            })?;
+            .context("read agent_effort_preference")?;
         for row in rows {
             sqlx::query(
                 "INSERT INTO agent_effort_preference (agent_id, effort, updated_at) VALUES (?, ?, ?)",
@@ -1032,10 +897,7 @@ async fn run_db_migration(
             .bind(row.try_get::<i64, _>("updated_at").map_err(sqlx_col("agent_effort_preference.updated_at"))?)
             .execute(&mut *tx)
             .await
-            .map_err(|err| MigrationError::Sqlx {
-                context: "insert agent_effort_preference".to_owned(),
-                source: err,
-            })?;
+            .context("insert agent_effort_preference")?;
         }
     }
 
@@ -1043,15 +905,9 @@ async fn run_db_migration(
     sqlx::query("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('format_version', '2')")
         .execute(&mut *tx)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "set schema_meta.format_version = 2".to_owned(),
-            source: err,
-        })?;
+        .context("set schema_meta.format_version = 2")?;
 
-    tx.commit().await.map_err(|err| MigrationError::Sqlx {
-        context: "commit v2 database migration".to_owned(),
-        source: err,
-    })?;
+    tx.commit().await.context("commit v2 database migration")?;
 
     // Note: `projection_snapshot` is intentionally left empty so v2 `hya-store`
     // folds fresh projections with v2 reducers from the migrated `event_log`.
@@ -1060,18 +916,12 @@ async fn run_db_migration(
     sqlx::query("PRAGMA foreign_keys = ON")
         .execute(&mut dst)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "re-enable foreign_keys".to_owned(),
-            source: err,
-        })?;
+        .context("re-enable foreign_keys")?;
 
     let fk_violations = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(&mut dst)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "run PRAGMA foreign_key_check".to_owned(),
-            source: err,
-        })?;
+        .context("run PRAGMA foreign_key_check")?;
     if !fk_violations.is_empty() {
         return Err(MigrationError::DatabaseIntegrity {
             path: display_path.to_path_buf(),
@@ -1085,10 +935,7 @@ async fn run_db_migration(
     let integrity_rows: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_all(&mut dst)
         .await
-        .map_err(|err| MigrationError::Sqlx {
-            context: "run PRAGMA integrity_check".to_owned(),
-            source: err,
-        })?;
+        .context("run PRAGMA integrity_check")?;
     if integrity_rows != ["ok"] {
         return Err(MigrationError::DatabaseIntegrity {
             path: display_path.to_path_buf(),
@@ -1113,31 +960,19 @@ async fn run_db_migration(
     // 4. Verify v2 `hya-store` opens and replays every migrated session cleanly.
     let ro_store = SessionStore::connect_read_only(&temp_str)
         .await
-        .map_err(|err| MigrationError::Store {
-            context: format!(
-                "verify migrated v2 database `{}` with hya-store",
-                display_path.display()
-            ),
-            source: err,
-        })?;
+        .context(format!(
+            "verify migrated v2 database `{}` with hya-store",
+            display_path.display()
+        ))?;
     let sessions = ro_store
         .list_sessions()
         .await
-        .map_err(|err| MigrationError::Store {
-            context: "list sessions during v2 verification".to_owned(),
-            source: err,
-        })?;
+        .context("list sessions during v2 verification")?;
     for summary in &sessions {
-        let _ = ro_store
-            .replay(summary.session)
-            .await
-            .map_err(|err| MigrationError::Store {
-                context: format!(
-                    "replay session `{}` during v2 verification",
-                    summary.session
-                ),
-                source: err,
-            })?;
+        let _ = ro_store.replay(summary.session).await.context(format!(
+            "replay session `{}` during v2 verification",
+            summary.session
+        ))?;
     }
     drop(ro_store);
     let _ = remove_sqlite_sidecars(temp_target);
