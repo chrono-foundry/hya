@@ -63,16 +63,15 @@ async fn fixture() -> Fixture {
 }
 
 async fn fence(host: &dyn HostRuntime, session: SessionId, root: SessionId) -> BundleClaimLease {
-    host.bundle_storage()
-        .acquire_claim(BundleClaimRequest {
-            bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
-            resource_key: session.to_string(),
-            owner_id: OwnerRunId::new().as_uuid().to_string(),
-            ttl_millis: 60_000,
-            metadata: serde_json::json!({ "root_session_id": root.to_string() }),
-        })
-        .await
-        .unwrap()
+    host.acquire_claim(BundleClaimRequest {
+        bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
+        resource_key: session.to_string(),
+        owner_id: OwnerRunId::new().as_uuid().to_string(),
+        ttl_millis: 60_000,
+        metadata: serde_json::json!({ "root_session_id": root.to_string() }),
+    })
+    .await
+    .unwrap()
 }
 
 fn as_claim(lease: &BundleClaimLease) -> ActorClaim {
@@ -100,7 +99,6 @@ fn prompted(session: SessionId, claim: Option<ActorClaim>, start: TurnStart) -> 
 
 async fn log_len(fx: &Fixture, session: SessionId) -> usize {
     fx.host
-        .session_store()
         .read_events(session, None, None)
         .await
         .unwrap()
@@ -111,17 +109,12 @@ async fn log_len(fx: &Fixture, session: SessionId) -> usize {
 async fn a_superseded_fence_refuses_the_turn_without_admitting_its_prompt() {
     let mut fx = fixture().await;
     let first = fence(fx.host.as_ref(), fx.child, fx.root).await;
-    fx.host
-        .bundle_storage()
-        .release_claim(&first)
-        .await
-        .unwrap();
+    fx.host.release_claim(&first).await.unwrap();
     let _current = fence(fx.host.as_ref(), fx.child, fx.root).await;
     let before = log_len(&fx, fx.child).await;
 
     let refused = fx
         .host
-        .turn_runner()
         .run_turn(
             prompted(fx.child, Some(as_claim(&first)), TurnStart::Always),
             CancellationToken::new(),
@@ -144,7 +137,6 @@ async fn a_fenced_turn_needs_a_parent_session() {
 
     let refused = fx
         .host
-        .turn_runner()
         .run_turn(
             prompted(fx.root, Some(as_claim(&lease)), TurnStart::Always),
             CancellationToken::new(),
@@ -168,7 +160,6 @@ async fn if_idle_on_a_busy_session_is_a_conflict_that_admits_nothing() {
 
     let refused = fx
         .host
-        .turn_runner()
         .run_turn(
             prompted(fx.child, Some(as_claim(&lease)), TurnStart::IfIdle),
             CancellationToken::new(),
@@ -186,7 +177,7 @@ async fn if_idle_on_a_busy_session_is_a_conflict_that_admits_nothing() {
 #[tokio::test]
 async fn model_catalog_reports_default_model_and_servable_entries() {
     let mut fx = fixture().await;
-    let catalog = fx.host.model_caller().model_catalog().await.unwrap();
+    let catalog = fx.host.model_catalog().await.unwrap();
     assert_eq!(catalog.default_model, ModelRef::new("hya/offline"));
     assert!(
         catalog
@@ -209,7 +200,7 @@ async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
         .runtime_registry()
         .publish_catalog(Arc::new(fixture))
         .unwrap();
-    let catalog = fx.host.catalog_reader();
+    let catalog = &fx.host;
     assert!(
         catalog
             .get_agent(&AgentName::new("hya-scout"), Some(fx.child))
@@ -299,7 +290,7 @@ async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
         kind: "fact".to_owned(),
         payload: serde_json::json!({ "n": n }),
     };
-    let store = fx.host.session_store();
+    let store = &fx.host;
 
     let mut appended = store
         .append_events(fx.root, None, vec![fact(fx.root, 1), fact(fx.root, 2)])
@@ -392,35 +383,32 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
         .await
         .unwrap();
     let host = built.host_runtime();
-    host.session_store()
-        .append_events(
-            root,
-            None,
-            vec![hya_native_v3_wire::domain::Event::SessionTitled {
-                session: root,
-                title: "already-titled".into(),
-            }],
-        )
-        .await
-        .unwrap();
+    host.append_events(
+        root,
+        None,
+        vec![hya_native_v3_wire::domain::Event::SessionTitled {
+            session: root,
+            title: "already-titled".into(),
+        }],
+    )
+    .await
+    .unwrap();
     let mut asks = built.take_asks().expect("asks receiver");
 
     assert!(matches!(
-        host.extension_registry()
-            .invoke_tool(
-                Some(root),
-                "bash",
-                serde_json::json!({ "command": "printf direct" }),
-                CancellationToken::new(),
-            )
-            .await,
+        host.invoke_tool(
+            Some(root),
+            "bash",
+            serde_json::json!({ "command": "printf direct" }),
+            CancellationToken::new(),
+        )
+        .await,
         Err(HostError::Unavailable(_))
     ));
 
     let turn_host = Arc::clone(&host);
     let mut turn_task = tokio::spawn(async move {
         turn_host
-            .turn_runner()
             .run_turn(
                 TurnStartRequest {
                     session: root,
@@ -534,7 +522,7 @@ async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
             let finished = self.finished.lock().unwrap().take().unwrap();
             let session = envelope.event.session().unwrap();
             let result = tokio::runtime::Handle::current().block_on(async {
-                let turn = self.host.turn_runner().run_turn(
+                let turn = self.host.run_turn(
                     prompted(session, None, TurnStart::Always),
                     CancellationToken::new(),
                 );
@@ -576,7 +564,6 @@ async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
         title: title.into(),
     };
     fx.host
-        .session_store()
         .append_events(fx.root, None, vec![titled("callback")])
         .await
         .unwrap();
@@ -585,7 +572,6 @@ async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
         .unwrap()
         .unwrap();
     fx.host
-        .session_store()
         .append_events(fx.root, None, vec![titled("fill"); 256])
         .await
         .unwrap();

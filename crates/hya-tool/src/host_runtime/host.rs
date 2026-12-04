@@ -1,10 +1,4 @@
-//! Host runtime capability traits used by native RPC dispatch.
-//!
-//! Native bundle dynamic libraries must never depend on `hya-store`, `sqlx`,
-//! `hya_backend::engine`, `hya_backend::server`, `axum`, or `tonic`. Instead, the host injects an
-//! `Arc<dyn HostRuntime>` providing typed access to session logs, generic bundle
-//! KV/claim storage, turn execution, model calls, the event bus, catalogs, and
-//! registered extensions.
+//! The host services behind the native ABI v3 reverse RPCs.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,10 +18,6 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::error::HostError;
-
-// ---------------------------------------------------------------------------
-// HostSessionStore
-// ---------------------------------------------------------------------------
 
 /// Lightweight metadata summary for a persisted session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,142 +82,6 @@ pub struct AppendedBatch {
     pub acquired: Vec<BundleClaimLease>,
 }
 
-/// Session event log and projection access provided by the host.
-#[async_trait]
-pub trait HostSessionStore: Send + Sync {
-    /// Check whether a session exists in the store.
-    async fn session_exists(&self, session: SessionId) -> Result<bool, HostError>;
-
-    /// Read durable envelopes for `session` after `after_seq`, optionally capped at `limit`.
-    async fn read_events(
-        &self,
-        session: SessionId,
-        after_seq: Option<EventSeq>,
-        limit: Option<usize>,
-    ) -> Result<Vec<Envelope>, HostError>;
-
-    /// Append one atomic batch of domain events to `session`.
-    async fn append_events(
-        &self,
-        session: SessionId,
-        claim: Option<ActorClaim>,
-        events: Vec<Event>,
-    ) -> Result<Vec<Envelope>, HostError>;
-
-    /// Append a bundle-owned extension event (`Event::Extension`) to `session`.
-    async fn append_extension_event(
-        &self,
-        session: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-        claim: Option<ActorClaim>,
-    ) -> Result<Envelope, HostError>;
-
-    /// Read the folded projection for `session`.
-    async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError>;
-
-    /// Read folded extension state for `(session, bundle)`, if any exists.
-    async fn read_extension_state(
-        &self,
-        session: SessionId,
-        bundle: &str,
-    ) -> Result<Option<Value>, HostError>;
-
-    /// Read summary metadata for `session`.
-    async fn session_metadata(
-        &self,
-        session: SessionId,
-    ) -> Result<Option<SessionSummaryMeta>, HostError>;
-
-    /// List sessions matching `filter`.
-    async fn list_sessions(
-        &self,
-        filter: SessionListFilter,
-    ) -> Result<Vec<SessionSummaryMeta>, HostError>;
-
-    /// Stable process-instance owner id used to detect stale runs across restarts.
-    fn runtime_owner_id(&self) -> Option<OwnerRunId> {
-        None
-    }
-
-    /// Find all sessions whose durable event log contains an `Event::Extension`
-    /// matching `(bundle, kind)`.
-    async fn find_sessions_with_extension(
-        &self,
-        _bundle: &str,
-        _kind: &str,
-    ) -> Result<Vec<SessionId>, HostError> {
-        Ok(Vec::new())
-    }
-
-    /// Stage an `Event::Extension` for `target`'s log that commits in the same
-    /// store transaction as the tool result `during` is producing.
-    ///
-    /// Call it from a `tool.execute.after` hook. When the result commits, the
-    /// host runs `on_commit` after the commit, in staging order; otherwise it
-    /// drops the event and `on_commit`. Returns `InvalidInput` when `during`
-    /// has no tool result in its after-hooks.
-    fn stage_extension_event(
-        &self,
-        _during: SessionId,
-        _target: SessionId,
-        _bundle: &str,
-        _kind: &str,
-        _payload: Value,
-        _on_commit: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<(), HostError> {
-        Err(HostError::Unavailable(
-            "staged extension events are unavailable".into(),
-        ))
-    }
-
-    /// Commit `batch` in one transaction: its events (each to its own
-    /// session log), the leases it acquires, and the leases it releases.
-    ///
-    /// The batch commits only when `fence` (if any) is the current holder of
-    /// its session fence and each `(session, seq)` in `expect` is still that
-    /// session's last sequence; otherwise nothing is written and the call
-    /// returns [`HostError::StaleClaim`] or [`HostError::Conflict`]. A lease
-    /// `acquire` cannot take, or one `release` no longer holds, fails the
-    /// whole batch with the error `acquire_claim` or `release_claim` returns.
-    /// A released session fence ends its kept sidecar, as `release_claim` does.
-    async fn append_batch(&self, _batch: AppendBatch) -> Result<AppendedBatch, HostError> {
-        Err(HostError::Unavailable("batch append is unavailable".into()))
-    }
-
-    /// The sessions of `project` whose latest event is at or after
-    /// `since_ms`, and the last `FilesChanged` entry per path since then,
-    /// each newest first and at most `limit` long (clamped to 1..=200).
-    /// `exclude` leaves one session out of both, before the last writer of a
-    /// path is picked.
-    async fn project_changes(
-        &self,
-        _project: ProjectId,
-        _since_ms: i64,
-        _limit: usize,
-        _exclude: Option<SessionId>,
-    ) -> Result<ProjectChanges, HostError> {
-        Err(HostError::Unavailable(
-            "project changes are unavailable".into(),
-        ))
-    }
-
-    /// Registered project roots and active (non-archived) session working
-    /// directories known to the host.
-    ///
-    /// Bundles serving filesystem or language-server endpoints use this list
-    /// with [`crate::ProjectScope`] to enforce workspace containment before
-    /// reading or mutating host paths.
-    async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
-        Ok(Vec::new())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HostBundleStorage
-// ---------------------------------------------------------------------------
-
 /// One key-value entry stored in the host's `bundle_state` table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleStateEntry {
@@ -276,108 +130,6 @@ pub struct BundleClaimLease {
     /// Metadata attached to the lease.
     pub metadata: Value,
 }
-
-/// Generic bundle KV (`bundle_state`) and fenced lease (`bundle_claim`) storage.
-#[async_trait]
-pub trait HostBundleStorage: Send + Sync {
-    /// Read a process-local JSON value in a bundle's session scope.
-    fn get_transient_state(
-        &self,
-        _bundle: &str,
-        _session: SessionId,
-        _key: &str,
-    ) -> Result<Option<Value>, HostError> {
-        Err(HostError::Unavailable(
-            "transient state is unavailable".into(),
-        ))
-    }
-
-    /// Set a process-local value, or remove it with `None`.
-    fn set_transient_state(
-        &self,
-        _bundle: &str,
-        _session: SessionId,
-        _key: &str,
-        _value: Option<Value>,
-    ) -> Result<(), HostError> {
-        Err(HostError::Unavailable(
-            "transient state is unavailable".into(),
-        ))
-    }
-
-    /// Watch one key's current value and subsequent changes, including removal.
-    fn subscribe_transient_state(
-        &self,
-        _bundle: &str,
-        _session: SessionId,
-        _key: &str,
-    ) -> Result<tokio::sync::watch::Receiver<Option<Value>>, HostError> {
-        Err(HostError::Unavailable(
-            "transient state is unavailable".into(),
-        ))
-    }
-
-    /// Read one `bundle_state` entry.
-    async fn get_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        key: &str,
-    ) -> Result<Option<BundleStateEntry>, HostError>;
-
-    /// Write one `bundle_state` entry, optionally enforcing `expected_version` CAS.
-    async fn put_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        key: &str,
-        value: Value,
-        expected_version: Option<u64>,
-    ) -> Result<BundleStateEntry, HostError>;
-
-    /// Delete one `bundle_state` entry, returning `true` if a row was removed.
-    async fn delete_state(&self, bundle: &str, scope: &str, key: &str) -> Result<bool, HostError>;
-
-    /// List all `bundle_state` entries under `(bundle, scope)` matching an optional key prefix.
-    async fn list_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        prefix: Option<&str>,
-    ) -> Result<Vec<BundleStateEntry>, HostError>;
-
-    /// Acquire a fenced lease on `(bundle, resource_key)`.
-    async fn acquire_claim(
-        &self,
-        request: BundleClaimRequest,
-    ) -> Result<BundleClaimLease, HostError>;
-
-    /// Extend an existing lease; returns [`HostError::StaleClaim`] if superseded.
-    async fn renew_claim(
-        &self,
-        lease: &BundleClaimLease,
-        ttl_millis: u64,
-    ) -> Result<BundleClaimLease, HostError>;
-
-    /// Release an active lease; returns [`HostError::StaleClaim`] if superseded.
-    async fn release_claim(&self, lease: &BundleClaimLease) -> Result<(), HostError>;
-
-    /// Inspect the current claim on `(bundle, resource_key)`, if any.
-    async fn read_claim(
-        &self,
-        bundle: &str,
-        resource_key: &str,
-    ) -> Result<Option<BundleClaimLease>, HostError>;
-
-    /// List all active (non-expired) claims owned by `bundle`.
-    async fn list_claims(&self, _bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
-        Ok(Vec::new())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HostTurnRunner
-// ---------------------------------------------------------------------------
 
 /// Request to execute a single turn on an existing session.
 ///
@@ -577,107 +329,6 @@ pub trait TurnAdmission: Send + Sync {
     async fn admit(&self) -> Result<Option<MessageId>, HostError>;
 }
 
-/// Session creation and turn-driving capability without linking `hya_backend::engine`.
-#[async_trait]
-pub trait HostTurnRunner: Send + Sync {
-    /// Create a session according to `request` without starting a turn.
-    async fn spawn_session(&self, request: TurnSpawnRequest) -> Result<SessionId, HostError>;
-
-    /// Return direct child IDs in creation order, including archived children.
-    async fn list_child_sessions(&self, _parent: SessionId) -> Result<Vec<SessionId>, HostError> {
-        Err(HostError::Unavailable("session tree is unavailable".into()))
-    }
-
-    /// Run a turn on an existing session and await its [`TurnOutcome`].
-    async fn run_turn(
-        &self,
-        request: TurnStartRequest,
-        cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError>;
-
-    /// Run a turn whose durable admission step executes *under* the session's
-    /// turn lease and *after* any fenced sidecar reaches readiness.
-    ///
-    /// For [`TurnStart::IfIdle`], an already-active session returns
-    /// [`HostError::Conflict`] without invoking `admission`. If `admission`
-    /// returns `Ok(None)`, the turn ends immediately without running a model
-    /// round (`TurnOutcome` with `finish_reason: None`).
-    async fn run_turn_with_admission(
-        &self,
-        request: TurnStartRequest,
-        admission: Arc<dyn TurnAdmission>,
-        cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        if request.start == TurnStart::IfIdle
-            && matches!(
-                self.turn_status(request.session).await?,
-                TurnStatus::Running
-            )
-        {
-            return Err(HostError::Conflict(format!(
-                "session `{}` has an active turn",
-                request.session
-            )));
-        }
-        let Some(_prompt) = admission.admit().await? else {
-            return Ok(TurnOutcome {
-                session: request.session,
-                message_id: None,
-                finish_reason: None,
-                output_text: String::new(),
-                error: None,
-                route_outcomes: Vec::new(),
-            });
-        };
-        self.run_turn(request, cancel).await
-    }
-
-    /// Stop any persistent fenced sidecar retained for `claim`, returning its
-    /// shutdown error diagnostic when termination fails so callers can record
-    /// the failure durably before releasing the claim.
-    async fn stop_fenced_sidecar(&self, _claim: ActorClaim) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    /// Spawn a new session and execute its initial turn.
-    async fn spawn_session_and_run(
-        &self,
-        request: TurnSpawnRequest,
-        cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError>;
-
-    /// Deliver an in-flight steer message to a running session.
-    async fn steer_turn(&self, session: SessionId, message: String) -> Result<(), HostError>;
-
-    /// Request cancellation of an active turn; returns `true` if a live turn was signalled.
-    async fn cancel_turn(
-        &self,
-        session: SessionId,
-        reason: Option<String>,
-    ) -> Result<bool, HostError>;
-
-    /// Query the current turn status of `session`.
-    async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError>;
-
-    /// `text` after `session`'s `message.user.before` hooks (plugins, then
-    /// its agent's bundle hooks), as a prompt admitted on `session` would
-    /// read; nothing is appended. A host without such hooks returns `text`.
-    async fn user_text(&self, _session: SessionId, text: String) -> Result<String, HostError> {
-        Ok(text)
-    }
-
-    /// The cause the host drains with once it began stopping (a failed
-    /// headless lead, a user interrupt, a shutdown); `None` while it runs.
-    /// Services read it in [`super::NativeService::stop`].
-    fn drain_cause(&self) -> Option<hya_native_v3_wire::domain::FinishCause> {
-        None
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HostModelCaller
-// ---------------------------------------------------------------------------
-
 /// Model completion request routed through the host's configured providers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelCallRequest {
@@ -783,80 +434,6 @@ pub struct ModelCatalogSnapshot {
     pub categories: BTreeMap<String, Vec<ModelRef>>,
 }
 
-/// Direct and streaming model invocation routed through the host.
-#[async_trait]
-pub trait HostModelCaller: Send + Sync {
-    /// Execute a single non-streaming completion request.
-    async fn complete(
-        &self,
-        request: ModelCallRequest,
-        cancel: CancellationToken,
-    ) -> Result<ModelCallResponse, HostError>;
-
-    /// Start a streaming completion request and return a receiver of chunks.
-    async fn stream(
-        &self,
-        request: ModelCallRequest,
-        cancel: CancellationToken,
-    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError>;
-
-    /// Invoke route-native compaction (`/responses/compact`) when available.
-    async fn compact_window(
-        &self,
-        model: &ModelRef,
-        messages: &[Message],
-    ) -> Result<Option<String>, HostError>;
-
-    /// Inspect window capabilities for `model`, if known.
-    async fn model_window(&self, model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError>;
-
-    /// Validate an ordered explicit model route against configured providers and
-    /// reasoning capabilities, returning the resolved candidates and start index.
-    async fn resolve_model_route(
-        &self,
-        _entries: &[ModelRouteEntry],
-    ) -> Result<ResolvedModelRoute, HostError> {
-        Err(HostError::Unavailable(
-            "explicit model route resolution is unavailable in this runtime".into(),
-        ))
-    }
-
-    /// Snapshot the live provider model catalog, default model, and configured
-    /// model-category failover chains.
-    async fn model_catalog(&self) -> Result<ModelCatalogSnapshot, HostError> {
-        Err(HostError::Unavailable(
-            "model catalog snapshot is unavailable in this runtime".into(),
-        ))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HostEventBus
-// ---------------------------------------------------------------------------
-
-/// Live event publication and subscription bus.
-#[async_trait]
-pub trait HostEventBus: Send + Sync {
-    /// Publish an [`Envelope`] onto the live event bus.
-    fn publish(&self, envelope: Envelope) -> Result<(), HostError>;
-
-    /// Subscribe to live [`Envelope`] broadcasts.
-    fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError>;
-
-    /// Convenience helper to emit a live extension event for `(session, bundle, kind)`.
-    async fn publish_extension(
-        &self,
-        session: SessionId,
-        bundle: &str,
-        kind: &str,
-        payload: Value,
-    ) -> Result<(), HostError>;
-}
-
-// ---------------------------------------------------------------------------
-// HostCatalogReader
-// ---------------------------------------------------------------------------
-
 /// Summary metadata for a bundle known to the host catalog.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleCatalogSummary {
@@ -897,97 +474,6 @@ pub struct AgentCallOptions {
     /// The agent's reasoning effort label.
     pub reasoning: Option<String>,
 }
-
-/// Read-only access to agents, skills, bundles, and effective configuration.
-#[async_trait]
-pub trait HostCatalogReader: Send + Sync {
-    /// List agents visible to `session` (or global catalog when `session` is `None`).
-    async fn list_agents(&self, session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError>;
-
-    /// Fetch a prepared agent definition by name.
-    async fn get_agent(
-        &self,
-        name: &AgentName,
-        session: Option<SessionId>,
-    ) -> Result<Option<PreparedAgent>, HostError>;
-
-    /// List skills visible to `session` (or global catalog when `session` is `None`).
-    async fn list_skills(
-        &self,
-        session: Option<SessionId>,
-    ) -> Result<Vec<SkillCatalogEntry>, HostError>;
-
-    /// List bundles known to the host catalog.
-    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError>;
-
-    /// Load a prepared [`Bundle`] by id.
-    async fn get_bundle(&self, id: &str) -> Result<Option<Bundle>, HostError>;
-
-    /// Read effective per-bundle configuration JSON (`~/.config/hya/bundles/<id>/config.yml`).
-    async fn bundle_config(&self, bundle_id: &str) -> Result<Value, HostError>;
-
-    /// Read effective global configuration JSON (`config.yaml`).
-    async fn global_config(&self) -> Result<Value, HostError>;
-
-    /// Resolve the active scope catalog snapshot for a session or directory.
-    async fn resolve_scope_catalog(
-        &self,
-        _session: Option<SessionId>,
-        _directory: Option<&Path>,
-    ) -> Result<ScopeCatalogSnapshot, HostError> {
-        Err(HostError::Unavailable(
-            "scope catalog resolution is unavailable in this runtime".into(),
-        ))
-    }
-
-    /// Resolve the prompt, effective model, and reasoning of `agent` for a
-    /// one-off model call billed to `session`. Answers for any agent the
-    /// session's binding resolves, private agents included; it neither spawns
-    /// nor lists agents. `Ok(None)` when the binding resolves no `agent`.
-    async fn agent_call_options(
-        &self,
-        _session: SessionId,
-        _agent: &AgentName,
-    ) -> Result<Option<AgentCallOptions>, HostError> {
-        Err(HostError::Unavailable(
-            "agent call options are unavailable in this runtime".into(),
-        ))
-    }
-
-    /// Authorize spawning `agent` from `caller` within `session`'s active scope.
-    async fn authorize_agent_run(
-        &self,
-        _session: SessionId,
-        _caller: &AgentName,
-        _agent: &AgentName,
-    ) -> Result<(), HostError> {
-        Ok(())
-    }
-
-    /// Authorize a non-interactive resource action against the host's active
-    /// permission policy (for example `Action::custom("lsp")` in a `BundleApi`
-    /// handler).
-    ///
-    /// Fails closed by default (`HostError::PermissionDenied`) when a host
-    /// runtime does not provide permission evaluation, and returns
-    /// [`HostError::PermissionDenied`] when denied or requiring interactive
-    /// approval without a matching grant.
-    async fn authorize_permission(
-        &self,
-        _action: crate::Action,
-        _resource: crate::Resource,
-        _tool: Option<&str>,
-        _read_only: bool,
-    ) -> Result<(), HostError> {
-        Err(HostError::PermissionDenied(
-            "permission authorization unavailable".into(),
-        ))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HostExtensionRegistry
-// ---------------------------------------------------------------------------
 
 /// Category of a registered native or JS extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1050,86 +536,532 @@ pub struct BundleApiResult {
     pub body: Value,
 }
 
-/// Query and cross-invoke registered tools, bundle APIs, and extensions.
+fn unavailable<T>(what: &str) -> Result<T, HostError> {
+    Err(HostError::Unavailable(what.into()))
+}
+
+/// Host services a native bundle reaches through its scoped ABI v3 reverse
+/// RPCs. Every method defaults to the behavior of a host without a session
+/// runtime: reads see nothing and writes are unavailable.
 #[async_trait]
-pub trait HostExtensionRegistry: Send + Sync {
-    /// List registered extensions, optionally filtered by [`ExtensionKind`].
-    async fn list_extensions(
-        &self,
-        kind: Option<ExtensionKind>,
-    ) -> Result<Vec<ExtensionEntry>, HostError>;
-
-    /// Return `true` if `bundle_id` is currently loaded and active.
-    async fn has_bundle(&self, bundle_id: &str) -> Result<bool, HostError>;
-
-    /// Invoke an endpoint on a loaded bundle's API surface.
-    async fn invoke_bundle_api(
-        &self,
-        call: BundleApiInvocation,
-    ) -> Result<BundleApiResult, HostError>;
-
-    /// Invoke a registered tool by canonical name.
-    async fn invoke_tool(
-        &self,
-        session: Option<SessionId>,
-        tool_name: &str,
-        input: Value,
-        cancel: CancellationToken,
-    ) -> Result<Value, HostError>;
-
-    /// Whether any hook bound to `session` implements the bundle-declared
-    /// hook point `point` (`<bundle-id>:<name>`).
-    async fn has_hook(&self, session: Option<SessionId>, point: &str) -> Result<bool, HostError> {
-        let _ = (session, point);
+pub trait HostRuntime: Send + Sync {
+    /// Whether `session` exists.
+    async fn session_exists(&self, _session: SessionId) -> Result<bool, HostError> {
         Ok(false)
     }
 
-    /// Dispatch the bundle-declared hook point `point` for `session`: the
-    /// first implementer that answers wins, a failing implementer is skipped
-    /// with a warning, and `Ok(None)` means no implementer answered.
-    ///
-    /// # Errors
-    /// [`HostError::InvalidInput`] when no loaded bundle declares `point`.
+    /// Events after `after_seq`, at most `limit`.
+    async fn read_events(
+        &self,
+        _session: SessionId,
+        _after_seq: Option<EventSeq>,
+        _limit: Option<usize>,
+    ) -> Result<Vec<Envelope>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Append events, fenced by `claim` when set.
+    async fn append_events(
+        &self,
+        _session: SessionId,
+        _claim: Option<ActorClaim>,
+        _events: Vec<Event>,
+    ) -> Result<Vec<Envelope>, HostError> {
+        unavailable("session store unavailable")
+    }
+
+    /// Append one extension event.
+    async fn append_extension_event(
+        &self,
+        _session: SessionId,
+        _bundle: &str,
+        _kind: &str,
+        _payload: Value,
+        _claim: Option<ActorClaim>,
+    ) -> Result<Envelope, HostError> {
+        unavailable("session store unavailable")
+    }
+
+    /// The session projection.
+    async fn read_projection(&self, _session: SessionId) -> Result<Arc<Projection>, HostError> {
+        unavailable("session store unavailable")
+    }
+
+    /// `bundle`'s projected extension state in `session`.
+    async fn read_extension_state(
+        &self,
+        _session: SessionId,
+        _bundle: &str,
+    ) -> Result<Option<Value>, HostError> {
+        Ok(None)
+    }
+
+    /// Summary metadata of `session`.
+    async fn session_metadata(
+        &self,
+        _session: SessionId,
+    ) -> Result<Option<SessionSummaryMeta>, HostError> {
+        Ok(None)
+    }
+
+    /// Sessions matching `filter`.
+    async fn list_sessions(
+        &self,
+        _filter: SessionListFilter,
+    ) -> Result<Vec<SessionSummaryMeta>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Owner id of this runtime, used for session fences.
+    fn runtime_owner_id(&self) -> Option<OwnerRunId> {
+        None
+    }
+
+    /// Sessions holding a `bundle` extension event of `kind`.
+    async fn find_sessions_with_extension(
+        &self,
+        _bundle: &str,
+        _kind: &str,
+    ) -> Result<Vec<SessionId>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Stage an extension event into the running tool call of `during`; it
+    /// commits with that call's result and then runs `on_commit`.
+    fn stage_extension_event(
+        &self,
+        _during: SessionId,
+        _target: SessionId,
+        _bundle: &str,
+        _kind: &str,
+        _payload: Value,
+        _on_commit: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), HostError> {
+        unavailable("staged extension events are unavailable")
+    }
+
+    /// Atomically check `expect`, append events and mutate claims.
+    async fn append_batch(&self, _batch: AppendBatch) -> Result<AppendedBatch, HostError> {
+        unavailable("batch append is unavailable")
+    }
+
+    /// File changes recorded in `project` since `since_ms`.
+    async fn project_changes(
+        &self,
+        _project: ProjectId,
+        _since_ms: i64,
+        _limit: usize,
+        _exclude: Option<SessionId>,
+    ) -> Result<ProjectChanges, HostError> {
+        unavailable("project changes are unavailable")
+    }
+
+    /// Roots a bundle may name as a workspace.
+    async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Read in-memory per-session bundle state.
+    fn get_transient_state(
+        &self,
+        _bundle: &str,
+        _session: SessionId,
+        _key: &str,
+    ) -> Result<Option<Value>, HostError> {
+        unavailable("transient state is unavailable")
+    }
+
+    /// Write (or clear) in-memory per-session bundle state.
+    fn set_transient_state(
+        &self,
+        _bundle: &str,
+        _session: SessionId,
+        _key: &str,
+        _value: Option<Value>,
+    ) -> Result<(), HostError> {
+        unavailable("transient state is unavailable")
+    }
+
+    /// Watch in-memory per-session bundle state.
+    fn subscribe_transient_state(
+        &self,
+        _bundle: &str,
+        _session: SessionId,
+        _key: &str,
+    ) -> Result<tokio::sync::watch::Receiver<Option<Value>>, HostError> {
+        unavailable("transient state is unavailable")
+    }
+
+    /// Read a durable bundle state entry.
+    async fn get_state(
+        &self,
+        _bundle: &str,
+        _scope: &str,
+        _key: &str,
+    ) -> Result<Option<BundleStateEntry>, HostError> {
+        Ok(None)
+    }
+
+    /// Compare-and-set write; `expected_version` `Some(0)` means "absent".
+    async fn put_state(
+        &self,
+        _bundle: &str,
+        _scope: &str,
+        _key: &str,
+        _value: Value,
+        _expected_version: Option<u64>,
+    ) -> Result<BundleStateEntry, HostError> {
+        unavailable("bundle storage unavailable")
+    }
+
+    /// Delete a durable bundle state entry.
+    async fn delete_state(
+        &self,
+        _bundle: &str,
+        _scope: &str,
+        _key: &str,
+    ) -> Result<bool, HostError> {
+        unavailable("bundle storage unavailable")
+    }
+
+    /// List durable bundle state entries under `prefix`.
+    async fn list_state(
+        &self,
+        _bundle: &str,
+        _scope: &str,
+        _prefix: Option<&str>,
+    ) -> Result<Vec<BundleStateEntry>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Acquire a leased claim.
+    async fn acquire_claim(
+        &self,
+        _request: BundleClaimRequest,
+    ) -> Result<BundleClaimLease, HostError> {
+        unavailable("bundle storage unavailable")
+    }
+
+    /// Extend a held claim.
+    async fn renew_claim(
+        &self,
+        _lease: &BundleClaimLease,
+        _ttl_millis: u64,
+    ) -> Result<BundleClaimLease, HostError> {
+        unavailable("bundle storage unavailable")
+    }
+
+    /// Release a held claim.
+    async fn release_claim(&self, _lease: &BundleClaimLease) -> Result<(), HostError> {
+        unavailable("bundle storage unavailable")
+    }
+
+    /// The live claim on `resource_key`.
+    async fn read_claim(
+        &self,
+        _bundle: &str,
+        _resource_key: &str,
+    ) -> Result<Option<BundleClaimLease>, HostError> {
+        Ok(None)
+    }
+
+    /// The live claims in `bundle`.
+    async fn list_claims(&self, _bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Create a child session.
+    async fn spawn_session(&self, _request: TurnSpawnRequest) -> Result<SessionId, HostError> {
+        unavailable("turn runner unavailable")
+    }
+
+    /// Direct children of `parent`.
+    async fn list_child_sessions(&self, _parent: SessionId) -> Result<Vec<SessionId>, HostError> {
+        unavailable("session tree is unavailable")
+    }
+
+    /// Run one turn to completion.
+    async fn run_turn(
+        &self,
+        _request: TurnStartRequest,
+        _cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        unavailable("turn runner unavailable")
+    }
+
+    /// Run a turn after `admission` publishes its prompt; `TurnStart::IfIdle`
+    /// refuses a session with an active turn.
+    async fn run_turn_with_admission(
+        &self,
+        request: TurnStartRequest,
+        admission: Arc<dyn TurnAdmission>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        if request.start == TurnStart::IfIdle
+            && matches!(
+                self.turn_status(request.session).await?,
+                TurnStatus::Running
+            )
+        {
+            return Err(HostError::Conflict(format!(
+                "session `{}` has an active turn",
+                request.session
+            )));
+        }
+        let Some(_prompt) = admission.admit().await? else {
+            return Ok(TurnOutcome {
+                session: request.session,
+                message_id: None,
+                finish_reason: None,
+                output_text: String::new(),
+                error: None,
+                route_outcomes: Vec::new(),
+            });
+        };
+        self.run_turn(request, cancel).await
+    }
+
+    /// Stop the sidecar fenced by `claim`.
+    async fn stop_fenced_sidecar(&self, _claim: ActorClaim) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    /// Create a child session and run its first turn.
+    async fn spawn_session_and_run(
+        &self,
+        _request: TurnSpawnRequest,
+        _cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        unavailable("turn runner unavailable")
+    }
+
+    /// Queue guidance for the active turn of `session`.
+    async fn steer_turn(&self, _session: SessionId, _message: String) -> Result<(), HostError> {
+        unavailable("turn runner unavailable")
+    }
+
+    /// Cancel the active turn of `session`.
+    async fn cancel_turn(
+        &self,
+        _session: SessionId,
+        _reason: Option<String>,
+    ) -> Result<bool, HostError> {
+        unavailable("turn runner unavailable")
+    }
+
+    /// Turn status of `session`.
+    async fn turn_status(&self, _session: SessionId) -> Result<TurnStatus, HostError> {
+        Ok(TurnStatus::Idle)
+    }
+
+    /// Expand a user prompt the way the session's turn would.
+    async fn user_text(&self, _session: SessionId, text: String) -> Result<String, HostError> {
+        Ok(text)
+    }
+
+    /// The finish cause of a host drain in progress.
+    fn drain_cause(&self) -> Option<hya_native_v3_wire::domain::FinishCause> {
+        None
+    }
+
+    /// One non-streaming model call.
+    async fn complete(
+        &self,
+        _request: ModelCallRequest,
+        _cancel: CancellationToken,
+    ) -> Result<ModelCallResponse, HostError> {
+        unavailable("model caller unavailable")
+    }
+
+    /// One streaming model call.
+    async fn stream(
+        &self,
+        _request: ModelCallRequest,
+        _cancel: CancellationToken,
+    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
+        unavailable("model caller unavailable")
+    }
+
+    /// Summarize `messages` to fit the window of `model`.
+    async fn compact_window(
+        &self,
+        _model: &ModelRef,
+        _messages: &[Message],
+    ) -> Result<Option<String>, HostError> {
+        Ok(None)
+    }
+
+    /// Window facts of `model`.
+    async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
+        Ok(None)
+    }
+
+    /// Resolve an explicit model route.
+    async fn resolve_model_route(
+        &self,
+        _entries: &[ModelRouteEntry],
+    ) -> Result<ResolvedModelRoute, HostError> {
+        unavailable("explicit model route resolution is unavailable in this runtime")
+    }
+
+    /// Snapshot of configured providers and models.
+    async fn model_catalog(&self) -> Result<ModelCatalogSnapshot, HostError> {
+        unavailable("model catalog snapshot is unavailable in this runtime")
+    }
+
+    /// Publish a live envelope.
+    fn publish(&self, _envelope: Envelope) -> Result<(), HostError> {
+        unavailable("event bus unavailable")
+    }
+
+    /// Subscribe to live envelopes.
+    fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
+        unavailable("event bus unavailable")
+    }
+
+    /// Publish a live (not persisted) extension event.
+    async fn publish_extension(
+        &self,
+        _session: SessionId,
+        _bundle: &str,
+        _kind: &str,
+        _payload: Value,
+    ) -> Result<(), HostError> {
+        unavailable("event bus unavailable")
+    }
+
+    /// Agents visible to `session`.
+    async fn list_agents(&self, _session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// The prepared agent `name`.
+    async fn get_agent(
+        &self,
+        _name: &AgentName,
+        _session: Option<SessionId>,
+    ) -> Result<Option<PreparedAgent>, HostError> {
+        Ok(None)
+    }
+
+    /// Skills visible to `session`.
+    async fn list_skills(
+        &self,
+        _session: Option<SessionId>,
+    ) -> Result<Vec<SkillCatalogEntry>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Loaded bundles.
+    async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// The loaded bundle `id`.
+    async fn get_bundle(&self, _id: &str) -> Result<Option<Bundle>, HostError> {
+        Ok(None)
+    }
+
+    /// Configuration of `bundle_id`.
+    async fn bundle_config(&self, _bundle_id: &str) -> Result<Value, HostError> {
+        Ok(Value::Null)
+    }
+
+    /// The global configuration.
+    async fn global_config(&self) -> Result<Value, HostError> {
+        Ok(Value::Null)
+    }
+
+    /// The catalog in scope for `session` or `directory`.
+    async fn resolve_scope_catalog(
+        &self,
+        _session: Option<SessionId>,
+        _directory: Option<&Path>,
+    ) -> Result<ScopeCatalogSnapshot, HostError> {
+        unavailable("scope catalog resolution is unavailable in this runtime")
+    }
+
+    /// Prompt, model and reasoning `agent` runs with in `session`.
+    async fn agent_call_options(
+        &self,
+        _session: SessionId,
+        _agent: &AgentName,
+    ) -> Result<Option<AgentCallOptions>, HostError> {
+        unavailable("agent call options are unavailable in this runtime")
+    }
+
+    /// Whether `caller` in `session` may run `agent`.
+    async fn authorize_agent_run(
+        &self,
+        _session: SessionId,
+        _caller: &AgentName,
+        _agent: &AgentName,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    /// Check a permission without asking; fails closed.
+    async fn authorize_permission(
+        &self,
+        _action: crate::Action,
+        _resource: crate::Resource,
+        _tool: Option<&str>,
+        _read_only: bool,
+    ) -> Result<(), HostError> {
+        Err(HostError::PermissionDenied(
+            "permission authorization unavailable".into(),
+        ))
+    }
+
+    /// Registered extensions of `kind`.
+    async fn list_extensions(
+        &self,
+        _kind: Option<ExtensionKind>,
+    ) -> Result<Vec<ExtensionEntry>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Whether `bundle_id` is loaded.
+    async fn has_bundle(&self, _bundle_id: &str) -> Result<bool, HostError> {
+        Ok(false)
+    }
+
+    /// Call a bundle API endpoint.
+    async fn invoke_bundle_api(
+        &self,
+        _call: BundleApiInvocation,
+    ) -> Result<BundleApiResult, HostError> {
+        unavailable("extension registry unavailable")
+    }
+
+    /// Call a registered tool.
+    async fn invoke_tool(
+        &self,
+        _session: Option<SessionId>,
+        _tool_name: &str,
+        _input: Value,
+        _cancel: CancellationToken,
+    ) -> Result<Value, HostError> {
+        unavailable("extension registry unavailable")
+    }
+
+    /// Whether a bundle declares hook `point`.
+    async fn has_hook(&self, _session: Option<SessionId>, _point: &str) -> Result<bool, HostError> {
+        Ok(false)
+    }
+
+    /// Invoke the bundle-declared hook `point`.
     async fn invoke_hook(
         &self,
-        session: Option<SessionId>,
-        point: &str,
-        input: Value,
+        _session: Option<SessionId>,
+        _point: &str,
+        _input: Value,
     ) -> Result<Option<Value>, HostError> {
-        let _ = (session, point, input);
         Ok(None)
     }
 }
 
-// ---------------------------------------------------------------------------
-// HostRuntime
-// ---------------------------------------------------------------------------
+/// A host without a session runtime.
+pub struct NoHost;
 
-/// Unified host runtime interface used by native RPC dispatch.
-///
-/// Each method returns a reference to one of the seven host capability planes,
-/// allowing native bundles to interact with sessions, KV/claim storage, turn
-/// execution, models, the event bus, catalogs, and sibling extensions without
-/// linking internal host crates.
-pub trait HostRuntime: Send + Sync {
-    /// Access the session event log and projection store.
-    fn session_store(&self) -> &dyn HostSessionStore;
-
-    /// Access generic bundle KV (`bundle_state`) and lease (`bundle_claim`) storage.
-    fn bundle_storage(&self) -> &dyn HostBundleStorage;
-
-    /// Access session creation and turn execution.
-    fn turn_runner(&self) -> &dyn HostTurnRunner;
-
-    /// Access model completion and streaming routes.
-    fn model_caller(&self) -> &dyn HostModelCaller;
-
-    /// Access the live event publication and subscription bus.
-    fn event_bus(&self) -> &dyn HostEventBus;
-
-    /// Access read-only agent, skill, bundle, and config catalogs.
-    fn catalog_reader(&self) -> &dyn HostCatalogReader;
-
-    /// Query and invoke registered extensions and bundle APIs.
-    fn extension_registry(&self) -> &dyn HostExtensionRegistry;
-}
+impl HostRuntime for NoHost {}

@@ -230,7 +230,7 @@ reducer with unrestricted access to the projection requires a fresh estimate.
 | `event_log` | Append-only `(seq INTEGER PRIMARY KEY, session_id, ts_millis, payload JSON)` truth (kernel events + `Event::Extension`). |
 | `projection_snapshot` | Versioned cached `Projection` blobs + `last_seq` for fast cold reads on long sessions. |
 | `project` / `project_root` | Client-managed Projects (`prj_...`) and their ordered canonical root paths. |
-| `bundle_state` | Generic `(bundle, scope, key)` JSON key-value store with optimistic-concurrency `version` CAS, exposed to native bundles via `HostBundleStorage`. |
+| `bundle_state` | Generic `(bundle, scope, key)` JSON key-value store with optimistic-concurrency `version` CAS, exposed to native bundles via the `host.BundleStorage` RPCs. |
 | `bundle_claim` | Generic `(bundle, resource_key)` fenced leases (`owner_id`, monotonic `epoch`, `expires_at_millis`, `metadata`) replacing v1's domain-specific `resident_actor_claim` table. |
 | `pending_resume` | Root sessions interrupted by a graceful daemon `stop`/`restart` awaiting a restore prompt on next start. |
 | `saved_permission` | Always grants for a standalone server and legacy grant rows. The configured runtime writes new grants to user-local `permissions.toml`. |
@@ -507,5 +507,5 @@ let (envelopes, _) = store.append_guarded(GuardedAppend {
 }).await?;
 ```
 
-Native bundles continue to use the existing `HostSessionStore::append_batch`
+Native bundles continue to use the existing `host.SessionStore.AppendBatch`
 contract. The host publishes the returned envelopes after the store commits.

@@ -1152,7 +1152,7 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
             std::fs::remove_file(artifact).unwrap();
             std::fs::create_dir(artifact).unwrap();
             let callback_ran = self.callback_ran.clone();
-            self.host.session_store().stage_extension_event(
+            self.host.stage_extension_event(
                 input.session,
                 input.session,
                 "test/bash",

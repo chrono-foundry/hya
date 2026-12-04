@@ -226,8 +226,6 @@ pub(crate) enum V3Failure {
     },
 }
 
-impl V3Failure {}
-
 /// Whether a prepared bundle selects the v3 loader.
 pub(crate) fn is_v3_bundle(bundle: &Bundle) -> bool {
     bundle.runtime().is_some_and(|runtime| {
@@ -249,7 +247,7 @@ pub(crate) fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
         bundle,
         runtime_host_rpc(
             &bundle.identity().id,
-            crate::tool_loader::noop_host_runtime(),
+            std::sync::Arc::new(hya_tool::host_runtime::NoHost),
             None,
         ),
     );

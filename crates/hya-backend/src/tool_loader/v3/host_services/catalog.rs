@@ -154,7 +154,6 @@ impl catalog_reader::Handler<Incoming, Attachment> for Services {
         let selected = mask(field_mask.as_ref(), &fields, &fields)?;
         let result = self
             .host
-            .catalog_reader()
             .get_agent(&name.into(), session.as_deref().map(parse).transpose()?)
             .await
             .map_err(host_error)?;
@@ -175,7 +174,6 @@ impl catalog_reader::Handler<Incoming, Attachment> for Services {
         )?;
         let result = self
             .host
-            .catalog_reader()
             .get_bundle(&req.message.id)
             .await
             .map_err(host_error)?;
@@ -203,12 +201,7 @@ impl catalog_reader::Handler<Incoming, Attachment> for Services {
                 "bundle configuration is private to its owner",
             ));
         }
-        let value = self
-            .host
-            .catalog_reader()
-            .bundle_config(target)
-            .await
-            .map_err(host_error)?;
+        let value = self.host.bundle_config(target).await.map_err(host_error)?;
         let mut reply = Packet::<h::BundleConfigResponse, _>::default();
         reply.message.config = Some(json(
             &mut reply,
@@ -222,12 +215,7 @@ impl catalog_reader::Handler<Incoming, Attachment> for Services {
         _: &Incoming,
         req: Request<h::GlobalConfigRequest>,
     ) -> Response<h::GlobalConfigResponse> {
-        let value = self
-            .host
-            .catalog_reader()
-            .global_config()
-            .await
-            .map_err(host_error)?;
+        let value = self.host.global_config().await.map_err(host_error)?;
         let mut reply = Packet::<h::GlobalConfigResponse, _>::default();
         reply.message.config = Some(json(
             &mut reply,
@@ -257,7 +245,6 @@ impl catalog_reader::Handler<Incoming, Attachment> for Services {
         let selected = mask(field_mask.as_ref(), &fields, &fields)?;
         let snapshot = self
             .host
-            .catalog_reader()
             .resolve_scope_catalog(
                 session.as_deref().map(parse).transpose()?,
                 directory.clone().map(path).as_deref(),
@@ -325,7 +312,6 @@ impl catalog_reader::Handler<Incoming, Attachment> for Services {
         let h::AgentCallOptionsRequest { session, agent } = req.message;
         let result = self
             .host
-            .catalog_reader()
             .agent_call_options(parse(&session)?, &agent.into())
             .await
             .map_err(host_error)?;
@@ -350,7 +336,6 @@ impl catalog_reader::Handler<Incoming, Attachment> for Services {
             agent,
         } = req.message;
         self.host
-            .catalog_reader()
             .authorize_agent_run(parse(&session)?, &caller.into(), &agent.into())
             .await
             .map_err(host_error)?;
@@ -374,7 +359,6 @@ impl catalog_reader::Handler<Incoming, Attachment> for Services {
         }
         let resource = decode_permission_resource(resource)?;
         self.host
-            .catalog_reader()
             .authorize_permission(
                 hya_tool::Action::custom(action.name),
                 resource,
@@ -428,7 +412,6 @@ impl extension_registry::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::HasBundleResponse> {
         let present = self
             .host
-            .extension_registry()
             .has_bundle(&req.message.bundle)
             .await
             .map_err(host_error)?;
@@ -446,7 +429,6 @@ impl extension_registry::Handler<Incoming, Attachment> for Services {
             Some(api) => api.invoke(call).await.map_err(host_error)?,
             None => (
                 self.host
-                    .extension_registry()
                     .invoke_bundle_api(call)
                     .await
                     .map_err(host_error)?,
@@ -501,7 +483,6 @@ impl extension_registry::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::HasHookResponse> {
         let present = self
             .host
-            .extension_registry()
             .has_hook(
                 req.message.session.as_deref().map(parse).transpose()?,
                 &req.message.point,
@@ -518,7 +499,6 @@ impl extension_registry::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::InvokeHookResponse> {
         let output = self
             .host
-            .extension_registry()
             .invoke_hook(
                 req.message.session.as_deref().map(parse).transpose()?,
                 &req.message.point,

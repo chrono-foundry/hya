@@ -1,4 +1,4 @@
-//! Turns a bundle drives through `HostTurnRunner::run_turn`.
+//! Turns a bundle drives through `HostRuntime::run_turn`.
 //!
 //! A fenced turn runs a resolved child runtime and keeps one sidecar for its
 //! session across turns, until the fence that started it is released or

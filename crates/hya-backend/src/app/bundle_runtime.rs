@@ -843,27 +843,11 @@ pub(crate) async fn prepare_source(
     #[cfg(unix)]
     {
         publishes_modes |= !native_hooks.is_empty();
-        let uri_handlers = registrations
-            .uri_schema_handlers
-            .into_iter()
-            .map(|handler| {
-                let description = handler.description().to_owned();
-                (
-                    description,
-                    hya_tool::host_runtime::adapt_uri_schema_handler(
-                        handler,
-                        host_runtime.map(|host| {
-                            host.clone() as Arc<dyn hya_tool::host_runtime::HostRuntime>
-                        }),
-                    ),
-                )
-            })
-            .collect();
         source = source.with_native_integrations(
             native_hooks,
             registrations.rewriters,
             registrations.post_write_normalizers,
-            uri_handlers,
+            registrations.uri_handlers,
         );
     }
     if publishes_modes {

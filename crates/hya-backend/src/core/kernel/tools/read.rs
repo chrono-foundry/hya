@@ -112,7 +112,7 @@ impl Tool for Read {
         }
 
         // Route internal (`artifact://`, `skill://`, `local://`) and dynamic
-        // `UriSchemaHandler` URIs generically through `HandleRouter`.
+        // `DynamicUriHandler` URIs generically through `HandleRouter`.
         match ctx.handles().resolve_uri(ctx.session, &path).await {
             Ok(resolved) => {
                 check_cancel(ctx)?;

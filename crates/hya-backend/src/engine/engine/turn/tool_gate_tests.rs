@@ -65,7 +65,7 @@ impl NativeHook for StagingHook {
     ) -> Result<NativeToolAfterOutcome, HostError> {
         let mut published = self.bus.subscribe();
         let callbacks = Arc::clone(&self.callbacks);
-        self.host.session_store().stage_extension_event(
+        self.host.stage_extension_event(
             input.session,
             input.session,
             BUNDLE,

@@ -5,7 +5,7 @@
 //! context, limits, `grep_budget` output capping, zero hashline), permission
 //! checks, `ProjectScope` boundaries, coding output caps, generic
 //! `HandleRouter` (`artifact://`, `skill://`, `local://`, plus custom ABI v2
-//! `UriSchemaHandler` delegation), and permanent kernel-exclusivity of `todo`
+//! `DynamicUriHandler` delegation), and permanent kernel-exclusivity of `todo`
 //! and `rewrite`.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use hya_backend::core::kernel;
 use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
 use hya_tool::handle::SchemeRegistryError;
-use hya_tool::host_runtime::{HostError, UriContent, UriResolveCtx, UriSchemaHandler};
+use hya_tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
 use hya_tool::{
     Action, Decision, Mode, PermissionError, PermissionPlane, PermissionPolicy, PermissionRuleSpec,
     PermissionRules, Rule, SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx,
@@ -1131,7 +1131,7 @@ async fn bash_spill_preserves_all_bytes_and_reports_the_head_and_tail() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Generic HandleRouter: artifact://, skill://, local://, & custom UriSchemaHandler
+// 4. Generic HandleRouter: artifact://, skill://, local://, & custom DynamicUriHandler
 // ---------------------------------------------------------------------------
 
 struct MemorySchemeHandler {
@@ -1158,26 +1158,26 @@ impl MemorySchemeHandler {
 }
 
 #[async_trait]
-impl UriSchemaHandler for MemorySchemeHandler {
+impl DynamicUriHandler for MemorySchemeHandler {
     fn scheme(&self) -> &str {
         &self.scheme
-    }
-
-    fn description(&self) -> &str {
-        "in-memory test resources"
     }
 
     fn writable(&self) -> bool {
         self.writable
     }
 
-    async fn read(&self, _ctx: UriResolveCtx<'_>, uri: &str) -> Result<UriContent, HostError> {
+    async fn read(
+        &self,
+        _ctx: DynamicUriCtx<'_>,
+        uri: &str,
+    ) -> Result<DynamicUriContent, HandleError> {
         let guard = self.entries.lock().unwrap();
         let body = guard
             .get(uri)
             .cloned()
-            .ok_or_else(|| HostError::NotFound(uri.to_string()))?;
-        Ok(UriContent {
+            .ok_or_else(|| HandleError::NotFound(uri.to_string()))?;
+        Ok(DynamicUriContent {
             body,
             media_type: "text/plain".to_string(),
             metadata: Some(json!({"source": self.scheme})),
@@ -1186,12 +1186,12 @@ impl UriSchemaHandler for MemorySchemeHandler {
 
     async fn write(
         &self,
-        _ctx: UriResolveCtx<'_>,
+        _ctx: DynamicUriCtx<'_>,
         uri: &str,
         content: &str,
-    ) -> Result<Value, HostError> {
+    ) -> Result<Value, HandleError> {
         if !self.writable {
-            return Err(HostError::PermissionDenied(format!(
+            return Err(HandleError::PermissionDenied(format!(
                 "{}:// is read-only ({uri})",
                 self.scheme
             )));
@@ -1241,32 +1241,22 @@ async fn handle_router_supports_internal_handles_and_custom_uri_schema_handlers(
         )
         .unwrap();
 
-    // Attach custom ABI v2 `UriSchemaHandler`s (one read-write, one read-only).
+    // Attach custom `DynamicUriHandler`s (one read-write, one read-only).
     let kv_handler = Arc::new(MemorySchemeHandler::new("kv", true));
     kv_handler.insert("kv://greeting", "hello from kv\nsecond line\n");
     let ro_handler = Arc::new(MemorySchemeHandler::new("ro", false));
     ro_handler.insert("ro://doc", "immutable custom doc");
 
     ctx = ctx
-        .with_uri_handler(hya_tool::host_runtime::adapt_uri_schema_handler(
-            kv_handler.clone(),
-            None,
-        ))
+        .with_uri_handler(kv_handler.clone())
         .unwrap()
-        .with_uri_handler(hya_tool::host_runtime::adapt_uri_schema_handler(
-            ro_handler.clone(),
-            None,
-        ))
+        .with_uri_handler(ro_handler.clone())
         .unwrap();
 
     // Attempting to claim a protected internal scheme fails.
     let protected = Arc::new(MemorySchemeHandler::new("artifact", false));
     assert_eq!(
-        ctx.clone()
-            .with_uri_handler(hya_tool::host_runtime::adapt_uri_schema_handler(
-                protected, None
-            ))
-            .err(),
+        ctx.clone().with_uri_handler(protected).err(),
         Some(SchemeRegistryError::ProtectedScheme("artifact".to_string()))
     );
 
@@ -1330,7 +1320,7 @@ async fn handle_router_supports_internal_handles_and_custom_uri_schema_handlers(
         .unwrap();
     assert_eq!(local_res["output"], "LINE TWO\n");
 
-    // 4. Custom `UriSchemaHandler` read and write delegation via `HandleRouter`.
+    // 4. Custom `DynamicUriHandler` read and write delegation via `HandleRouter`.
     let kv_read = read
         .execute(&ctx, json!({"path": "kv://greeting"}))
         .await
@@ -1357,7 +1347,7 @@ async fn handle_router_supports_internal_handles_and_custom_uri_schema_handlers(
         .unwrap();
     assert_eq!(kv_read_back["output"], "written value");
 
-    // 5. Read-only custom `UriSchemaHandler` allows read and rejects write.
+    // 5. Read-only custom `DynamicUriHandler` allows read and rejects write.
     let ro_read = read
         .execute(&ctx, json!({"path": "ro://doc"}))
         .await

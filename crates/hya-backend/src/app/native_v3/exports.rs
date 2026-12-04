@@ -16,10 +16,8 @@ use hya_native_v3_wire::{
     rpc::{CallError, Packet},
     wire::{self as w, bundle as b, host as h},
 };
-use hya_tool::host_runtime::{
-    DriverReport, DriverRequest, HostError, HostRuntime, NativeDriver, UriContent, UriResolveCtx,
-    UriSchemaHandler,
-};
+use hya_tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
+use hya_tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -306,7 +304,6 @@ impl NativeDriver for Driver {
 
     async fn run(
         &self,
-        _: Arc<dyn HostRuntime>,
         request: DriverRequest,
         cancel: CancellationToken,
     ) -> Result<DriverReport, HostError> {
@@ -358,7 +355,7 @@ struct Uri {
     descriptor: b::UriRegistration,
 }
 
-fn uri_context(ctx: &UriResolveCtx<'_>, bundle: &str) -> b::UriContext {
+fn uri_context(ctx: &DynamicUriCtx<'_>, bundle: &str) -> b::UriContext {
     b::UriContext {
         session: ctx.session.map(|id| id.to_string()),
         fence: ctx
@@ -368,19 +365,21 @@ fn uri_context(ctx: &UriResolveCtx<'_>, bundle: &str) -> b::UriContext {
     }
 }
 
-#[async_trait]
-impl UriSchemaHandler for Uri {
-    fn scheme(&self) -> &str {
-        &self.descriptor.scheme
+fn handle_error(error: HostError) -> HandleError {
+    match error {
+        HostError::NotFound(msg) => HandleError::NotFound(msg),
+        HostError::InvalidInput(msg) => HandleError::MalformedPath(msg),
+        HostError::PermissionDenied(msg) => HandleError::PermissionDenied(msg),
+        other => HandleError::Handler(other.to_string()),
     }
-    fn description(&self) -> &str {
-        &self.descriptor.description
-    }
-    fn writable(&self) -> bool {
-        self.descriptor.writable
-    }
+}
 
-    async fn read(&self, ctx: UriResolveCtx<'_>, uri: &str) -> Result<UriContent, HostError> {
+impl Uri {
+    async fn read(
+        &self,
+        ctx: DynamicUriCtx<'_>,
+        uri: &str,
+    ) -> Result<DynamicUriContent, HostError> {
         let reply = self
             .peer
             .call(
@@ -400,7 +399,7 @@ impl UriSchemaHandler for Uri {
             .as_ref()
             .ok_or_else(|| HostError::InvalidInput("missing URI body".into()))?;
         let (_, data) = super::attachment(&reply, reference)?;
-        Ok(UriContent {
+        Ok(DynamicUriContent {
             body: std::str::from_utf8(data)
                 .map_err(|e| HostError::InvalidInput(e.to_string()))?
                 .into(),
@@ -411,11 +410,11 @@ impl UriSchemaHandler for Uri {
 
     async fn write(
         &self,
-        ctx: UriResolveCtx<'_>,
+        ctx: DynamicUriCtx<'_>,
         uri: &str,
         content: &str,
     ) -> Result<Value, HostError> {
-        if !self.writable() {
+        if !self.descriptor.writable {
             return Err(HostError::PermissionDenied(format!("{uri} is read-only")));
         }
         let mut packet = Packet::new(b::WriteRequest {
@@ -437,6 +436,36 @@ impl UriSchemaHandler for Uri {
             .call(uri_handler::WRITE, packet, ctx.session, None)
             .await?;
         Ok(decode_json(&reply, reply.message.result.as_ref())?.unwrap_or(Value::Null))
+    }
+}
+
+#[async_trait]
+impl DynamicUriHandler for Uri {
+    fn scheme(&self) -> &str {
+        &self.descriptor.scheme
+    }
+
+    fn writable(&self) -> bool {
+        self.descriptor.writable
+    }
+
+    async fn read(
+        &self,
+        ctx: DynamicUriCtx<'_>,
+        uri: &str,
+    ) -> Result<DynamicUriContent, HandleError> {
+        Uri::read(self, ctx, uri).await.map_err(handle_error)
+    }
+
+    async fn write(
+        &self,
+        ctx: DynamicUriCtx<'_>,
+        uri: &str,
+        content: &str,
+    ) -> Result<Value, HandleError> {
+        Uri::write(self, ctx, uri, content)
+            .await
+            .map_err(handle_error)
     }
 }
 
@@ -501,11 +530,14 @@ pub(super) fn exports(
             &registration.descriptor
         {
             super::require(bundle, Capability::Schemas)?;
-            registrations.uri_schema_handlers.push(Arc::new(Uri {
-                peer: peer.clone(),
-                handle: registration.handle,
-                descriptor: descriptor.clone(),
-            }));
+            registrations.uri_handlers.push((
+                descriptor.description.clone(),
+                Arc::new(Uri {
+                    peer: peer.clone(),
+                    handle: registration.handle,
+                    descriptor: descriptor.clone(),
+                }),
+            ));
         }
     }
     Ok((registrations, services))

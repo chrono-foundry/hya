@@ -133,7 +133,6 @@ async fn fixture(turns: usize, lose: bool) -> Fixture {
     let owner = OwnerRunId::new();
     let lease = engine
         .host_runtime()
-        .bundle_storage()
         .acquire_claim(BundleClaimRequest {
             bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
             resource_key: child.to_string(),

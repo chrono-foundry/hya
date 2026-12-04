@@ -73,7 +73,7 @@ impl Tool for Write {
         }
 
         // Route URI handles (`local://`, read-only `artifact://`/`skill://`, and
-        // dynamic `UriSchemaHandler` schemes) generically through `HandleRouter`.
+        // dynamic `DynamicUriHandler` schemes) generically through `HandleRouter`.
         if let Some((scheme, _)) = path.split_once("://") {
             let router = ctx.handles();
             if SchemeRegistry::is_internal_scheme(scheme) {

@@ -423,7 +423,7 @@ impl SessionEngine {
     }
 
     /// Stage an extension event with the tool result `during` is committing
-    /// ([`hya_tool::host_runtime::HostSessionStore::stage_extension_event`]).
+    /// ([`hya_tool::host_runtime::HostRuntime::stage_extension_event`]).
     ///
     /// # Errors
     /// Returns `InvalidInput` when the current future has no active call in `during`.

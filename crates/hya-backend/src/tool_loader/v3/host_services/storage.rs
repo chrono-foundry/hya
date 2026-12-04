@@ -1,5 +1,4 @@
 use super::*;
-use abi::HostBundleStorage as _;
 use hya_native_v3_wire::domain::{ActorClaim, ActorEpoch, SESSION_FENCE_CLAIMS};
 use hya_native_v3_wire::wire::stream;
 
@@ -49,7 +48,6 @@ impl Services {
     async fn check_stored_holder(&self, key: &str) -> Result<abi::BundleClaimLease> {
         let lease = self
             .host
-            .bundle_storage()
             .read_claim(SESSION_FENCE_CLAIMS, key)
             .await
             .map_err(host_error)?
@@ -174,7 +172,7 @@ impl bundle_storage::Handler<Incoming, Attachment> for Services {
             key,
         } = req.message;
         let value = self
-            .scoped
+            .host
             .get_transient_state(&bundle, parse(&session)?, &key)
             .map_err(host_error)?;
         let mut reply = Packet::<h::GetTransientStateResponse, _>::default();
@@ -191,13 +189,10 @@ impl bundle_storage::Handler<Incoming, Attachment> for Services {
         req: Request<h::SetTransientStateRequest>,
     ) -> Response<w::Empty> {
         let key = required(req.message.key.as_ref(), "transient state key")?;
-        self.scoped
-            .set_transient_state(
-                &key.bundle,
-                parse(&key.session)?,
-                &key.key,
-                decode_body(&req, &req.message.value)?,
-            )
+        let (session, value) = (parse(&key.session)?, decode_body(&req, &req.message.value)?);
+        self.own(&key.bundle, "set_transient_state")?;
+        self.host
+            .set_transient_state(&key.bundle, session, &key.key, value)
             .map_err(host_error)?;
         Ok(Packet::default())
     }
@@ -214,7 +209,7 @@ impl bundle_storage::Handler<Incoming, Attachment> for Services {
             key,
         } = req.message;
         let mut receiver = self
-            .scoped
+            .host
             .subscribe_transient_state(&bundle, parse(&session)?, &key)
             .map_err(host_error)?;
         let mut revision = 0;
@@ -248,7 +243,7 @@ impl bundle_storage::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::GetStateResponse> {
         let h::StateKey { bundle, scope, key } = req.message;
         let entry = self
-            .scoped
+            .host
             .get_state(&bundle, &scope, &key)
             .await
             .map_err(host_error)?;
@@ -265,13 +260,15 @@ impl bundle_storage::Handler<Incoming, Attachment> for Services {
         req: Request<h::PutStateRequest>,
     ) -> Response<h::PutStateResponse> {
         let key = required(req.message.key.as_ref(), "state key")?;
+        let value = body(&req, &req.message.value)?;
+        self.own(&key.bundle, "put_state")?;
         let entry = self
-            .scoped
+            .host
             .put_state(
                 &key.bundle,
                 &key.scope,
                 &key.key,
-                body(&req, &req.message.value)?,
+                value,
                 req.message.expected_version,
             )
             .await
@@ -288,12 +285,7 @@ impl bundle_storage::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::ClaimLease> {
         let claim = decode_claim(&req, &req.message)?;
         self.check_claim_request(&claim)?;
-        let lease = self
-            .host
-            .bundle_storage()
-            .acquire_claim(claim)
-            .await
-            .map_err(host_error)?;
+        let lease = self.host.acquire_claim(claim).await.map_err(host_error)?;
         let mut reply = Packet::default();
         reply.message = encode_lease(&mut reply, lease)?;
         Ok(reply)
@@ -308,7 +300,6 @@ impl bundle_storage::Handler<Incoming, Attachment> for Services {
         self.check_claim_lease(&lease).await?;
         let result = self
             .host
-            .bundle_storage()
             .renew_claim(&lease, req.message.ttl_millis)
             .await
             .map_err(host_error)?;
@@ -320,11 +311,7 @@ impl bundle_storage::Handler<Incoming, Attachment> for Services {
     async fn release_claim(&self, _: &Incoming, req: Request<h::ClaimLease>) -> Response<w::Empty> {
         let lease = decode_lease(&req, &req.message)?;
         self.check_claim_lease(&lease).await?;
-        self.host
-            .bundle_storage()
-            .release_claim(&lease)
-            .await
-            .map_err(host_error)?;
+        self.host.release_claim(&lease).await.map_err(host_error)?;
         Ok(Packet::default())
     }
 
@@ -335,7 +322,6 @@ impl bundle_storage::Handler<Incoming, Attachment> for Services {
     ) -> Response<h::ReadClaimResponse> {
         let lease = self
             .host
-            .bundle_storage()
             .read_claim(
                 claim_namespace(&req.message.bundle),
                 &req.message.resource_key,
@@ -355,12 +341,7 @@ impl bundle_storage::Handler<Incoming, Attachment> for Services {
         req: Request<h::ListClaimsRequest>,
     ) -> Response<h::ListClaimsResponse> {
         let bundle = claim_namespace(&req.message.bundle);
-        let mut leases = self
-            .host
-            .bundle_storage()
-            .list_claims(bundle)
-            .await
-            .map_err(host_error)?;
+        let mut leases = self.host.list_claims(bundle).await.map_err(host_error)?;
         leases.sort_unstable_by(|a, b| a.resource_key.cmp(&b.resource_key));
         let (offset, max, key) = cursor(req.message.page.as_ref(), &(&self.bundle, bundle))?;
         let mut reply = Packet::new(h::ListClaimsResponse {

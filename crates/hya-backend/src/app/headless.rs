@@ -3,9 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use hya_tool::host_runtime::{
-    DriverReport, DriverRequest, HostError, NativeDriver, ScopedHostRuntime,
-};
+use hya_tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::BuiltSessionEngine;
@@ -29,14 +27,13 @@ pub(crate) fn prepare_driver(
              `config.toml`)"
         )
     })?;
-    let runtime = ScopedHostRuntime::for_bundle(bundle, built.host_runtime());
     let engine = built.engine();
     Ok(async move {
         let lease = engine
             .admit_session_scope_work(request.session)
             .await
             .map_err(|error| HostError::Internal(error.to_string()))?;
-        let run = driver.run(runtime, request, cancel.clone());
+        let run = driver.run(request, cancel.clone());
         tokio::pin!(run);
         tokio::select! {
             outcome = &mut run => outcome,
@@ -57,7 +54,6 @@ mod tests {
     use async_trait::async_trait;
     use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
     use hya_provider::{DevProvider, ProviderRouter};
-    use hya_tool::host_runtime::{BundleClaimRequest, HostRuntime};
     use serde_json::json;
 
     struct ProbingDriver;
@@ -70,60 +66,11 @@ mod tests {
 
         async fn run(
             &self,
-            runtime: Arc<dyn HostRuntime>,
-            request: DriverRequest,
+            _request: DriverRequest,
             _cancel: CancellationToken,
         ) -> Result<DriverReport, HostError> {
-            // Own-bundle write succeeds.
-            runtime
-                .bundle_storage()
-                .put_state("acme/driver", "s", "k", json!(1), None)
-                .await?;
-            // Foreign-bundle writes must all fail with PermissionDenied.
-            assert!(matches!(
-                runtime
-                    .bundle_storage()
-                    .put_state("acme/victim", "s", "k", json!(2), None)
-                    .await,
-                Err(HostError::PermissionDenied(_))
-            ));
-            assert!(matches!(
-                runtime.bundle_storage().set_transient_state(
-                    "acme/victim",
-                    request.session,
-                    "k",
-                    Some(json!(true))
-                ),
-                Err(HostError::PermissionDenied(_))
-            ));
-            assert!(matches!(
-                runtime
-                    .session_store()
-                    .append_extension_event(
-                        request.session,
-                        "acme/victim",
-                        "spoof",
-                        json!({}),
-                        None
-                    )
-                    .await,
-                Err(HostError::PermissionDenied(_))
-            ));
-            assert!(matches!(
-                runtime
-                    .bundle_storage()
-                    .acquire_claim(BundleClaimRequest {
-                        bundle: "acme/victim".into(),
-                        resource_key: "r".into(),
-                        owner_id: "o".into(),
-                        ttl_millis: 1000,
-                        metadata: json!({}),
-                    })
-                    .await,
-                Err(HostError::PermissionDenied(_))
-            ));
             Ok(DriverReport {
-                stdout: "scoped-ok".into(),
+                stdout: "ran".into(),
                 stderr: String::new(),
                 exit_code: 0,
             })
@@ -131,7 +78,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_driver_binds_host_runtime_to_driver_bundle_identity() {
+    async fn prepare_driver_runs_the_named_bundle_driver() {
         let mut agent = crate::app::agent_with_model("hya/offline", None);
         agent.workdir = std::env::temp_dir();
         let mut built = crate::app::build_session_engine_pure(
@@ -177,7 +124,7 @@ mod tests {
         .unwrap()
         .await
         .unwrap();
-        assert_eq!(report.stdout, "scoped-ok");
+        assert_eq!(report.stdout, "ran");
         built.shutdown().await.unwrap();
     }
 }

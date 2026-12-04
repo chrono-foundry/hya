@@ -25,12 +25,11 @@ use hya_store::SessionStore;
 use hya_tool::host_runtime::{
     AgentCallOptions, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
     BundleCatalogSummary, BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry,
-    ExtensionKind, HostBundleStorage, HostCatalogReader, HostError, HostEventBus,
-    HostExtensionRegistry, HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner,
-    ModelCallRequest, ModelCallResponse, ModelCatalogEntry, ModelCatalogSnapshot, ModelRouteEntry,
-    ModelStreamChunk, ModelToolCall, ModelWindowInfo, NativeDriver, ResolvedModelRoute,
-    ResolvedModelRouteCandidate, ScopeCatalogSnapshot, SessionListFilter, SessionSummaryMeta,
-    TurnAdmission, TurnOutcome, TurnSpawnRequest, TurnStart, TurnStartRequest, TurnStatus,
+    ExtensionKind, HostError, HostRuntime, ModelCallRequest, ModelCallResponse, ModelCatalogEntry,
+    ModelCatalogSnapshot, ModelRouteEntry, ModelStreamChunk, ModelToolCall, ModelWindowInfo,
+    NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate, ScopeCatalogSnapshot,
+    SessionListFilter, SessionSummaryMeta, TurnAdmission, TurnOutcome, TurnSpawnRequest, TurnStart,
+    TurnStartRequest, TurnStatus,
 };
 use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
@@ -931,7 +930,7 @@ async fn stream_with_router(
 }
 
 #[async_trait]
-impl HostSessionStore for AppHostRuntime {
+impl HostRuntime for AppHostRuntime {
     async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
         self.on_host(async move { self.storage.session_exists(session).await })
             .await
@@ -1091,23 +1090,7 @@ impl HostSessionStore for AppHostRuntime {
         self.on_host(async move { self.storage.allowed_workspace_roots().await })
             .await
     }
-}
 
-/// The session fence `lease` holds, when it is a claim on a session id in
-/// [`hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS`].
-fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
-    if lease.bundle != hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS {
-        return None;
-    }
-    Some(ActorClaim {
-        actor_id: lease.resource_key.parse().ok()?,
-        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
-        owner_run_id: serde_json::from_value(Value::String(lease.owner_id.clone())).ok()?,
-    })
-}
-
-#[async_trait]
-impl HostBundleStorage for AppHostRuntime {
     fn get_transient_state(
         &self,
         bundle: &str,
@@ -1244,10 +1227,7 @@ impl HostBundleStorage for AppHostRuntime {
         self.on_host(async move { self.storage.list_claims(&bundle).await })
             .await
     }
-}
 
-#[async_trait]
-impl HostTurnRunner for AppHostRuntime {
     async fn spawn_session(&self, request: TurnSpawnRequest) -> Result<SessionId, HostError> {
         self.on_host(async move {
             let engine = self.engine()?;
@@ -1405,7 +1385,6 @@ impl HostTurnRunner for AppHostRuntime {
         self.on_host(async move {
             self.engine()?
                 .host_runtime()
-                .turn_runner()
                 .cancel_turn(session, reason)
                 .await
         })
@@ -1413,14 +1392,8 @@ impl HostTurnRunner for AppHostRuntime {
     }
 
     async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError> {
-        self.on_host(async move {
-            self.engine()?
-                .host_runtime()
-                .turn_runner()
-                .turn_status(session)
-                .await
-        })
-        .await
+        self.on_host(async move { self.engine()?.host_runtime().turn_status(session).await })
+            .await
     }
 
     async fn user_text(&self, session: SessionId, text: String) -> Result<String, HostError> {
@@ -1436,10 +1409,7 @@ impl HostTurnRunner for AppHostRuntime {
     fn drain_cause(&self) -> Option<hya_native_v3_wire::domain::FinishCause> {
         self.engine().ok()?.drain_cause()
     }
-}
 
-#[async_trait]
-impl HostModelCaller for AppHostRuntime {
     async fn complete(
         &self,
         request: ModelCallRequest,
@@ -1584,10 +1554,7 @@ impl HostModelCaller for AppHostRuntime {
         })
         .await
     }
-}
 
-#[async_trait]
-impl HostEventBus for AppHostRuntime {
     fn publish(&self, envelope: Envelope) -> Result<(), HostError> {
         self.engine()?.bus().publish(envelope);
         Ok(())
@@ -1609,10 +1576,7 @@ impl HostEventBus for AppHostRuntime {
             .await?;
         Ok(())
     }
-}
 
-#[async_trait]
-impl HostCatalogReader for AppHostRuntime {
     async fn list_agents(&self, _session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
         Ok(Vec::new())
     }
@@ -1918,62 +1882,7 @@ impl HostCatalogReader for AppHostRuntime {
         })
         .await
     }
-}
 
-impl AppHostRuntime {
-    async fn invoke_api_with_offers(
-        &self,
-        call: BundleApiInvocation,
-    ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            let outcome = engine
-                .invoke_bundle_api(BundleApiCall {
-                    bundle: call.bundle,
-                    method: call.method,
-                    session: call.session,
-                    path: call.path,
-                    query: call.query,
-                    body: call.body,
-                })
-                .await
-                .map_err(|error| match error {
-                    BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
-                        HostError::NotFound(error.to_string())
-                    }
-                    BundleApiError::BadRequest(msg) => HostError::InvalidInput(msg),
-                    BundleApiError::MethodNotAllowed { .. } => {
-                        HostError::InvalidInput(error.to_string())
-                    }
-                    BundleApiError::Failed { .. } | BundleApiError::Core(_) => {
-                        HostError::Internal(error.to_string())
-                    }
-                })?;
-            Ok((
-                BundleApiResult {
-                    status: outcome.status,
-                    body: outcome.body,
-                },
-                outcome.prepared_events,
-            ))
-        })
-        .await
-    }
-}
-
-#[cfg(unix)]
-#[async_trait]
-impl crate::tool_loader::PreparedApi for AppHostRuntime {
-    async fn invoke(
-        &self,
-        call: BundleApiInvocation,
-    ) -> Result<crate::tool_loader::PreparedApiReply, HostError> {
-        self.invoke_api_with_offers(call).await
-    }
-}
-
-#[async_trait]
-impl HostExtensionRegistry for AppHostRuntime {
     async fn list_extensions(
         &self,
         kind: Option<ExtensionKind>,
@@ -2041,33 +1950,68 @@ impl HostExtensionRegistry for AppHostRuntime {
     }
 }
 
-impl HostRuntime for AppHostRuntime {
-    fn session_store(&self) -> &dyn HostSessionStore {
-        self
+/// The session fence `lease` holds, when it is a claim on a session id in
+/// [`hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS`].
+fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
+    if lease.bundle != hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS {
+        return None;
     }
+    Some(ActorClaim {
+        actor_id: lease.resource_key.parse().ok()?,
+        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+        owner_run_id: serde_json::from_value(Value::String(lease.owner_id.clone())).ok()?,
+    })
+}
 
-    fn bundle_storage(&self) -> &dyn HostBundleStorage {
-        self
+impl AppHostRuntime {
+    async fn invoke_api_with_offers(
+        &self,
+        call: BundleApiInvocation,
+    ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
+        self.on_host(async move {
+            let engine = self.engine()?;
+            let outcome = engine
+                .invoke_bundle_api(BundleApiCall {
+                    bundle: call.bundle,
+                    method: call.method,
+                    session: call.session,
+                    path: call.path,
+                    query: call.query,
+                    body: call.body,
+                })
+                .await
+                .map_err(|error| match error {
+                    BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
+                        HostError::NotFound(error.to_string())
+                    }
+                    BundleApiError::BadRequest(msg) => HostError::InvalidInput(msg),
+                    BundleApiError::MethodNotAllowed { .. } => {
+                        HostError::InvalidInput(error.to_string())
+                    }
+                    BundleApiError::Failed { .. } | BundleApiError::Core(_) => {
+                        HostError::Internal(error.to_string())
+                    }
+                })?;
+            Ok((
+                BundleApiResult {
+                    status: outcome.status,
+                    body: outcome.body,
+                },
+                outcome.prepared_events,
+            ))
+        })
+        .await
     }
+}
 
-    fn turn_runner(&self) -> &dyn HostTurnRunner {
-        self
-    }
-
-    fn model_caller(&self) -> &dyn HostModelCaller {
-        self
-    }
-
-    fn event_bus(&self) -> &dyn HostEventBus {
-        self
-    }
-
-    fn catalog_reader(&self) -> &dyn HostCatalogReader {
-        self
-    }
-
-    fn extension_registry(&self) -> &dyn HostExtensionRegistry {
-        self
+#[cfg(unix)]
+#[async_trait]
+impl crate::tool_loader::PreparedApi for AppHostRuntime {
+    async fn invoke(
+        &self,
+        call: BundleApiInvocation,
+    ) -> Result<crate::tool_loader::PreparedApiReply, HostError> {
+        self.invoke_api_with_offers(call).await
     }
 }
 
@@ -2134,11 +2078,11 @@ mod tests {
         };
 
         let (normal_host, _normal_engine) = build_host(false);
-        let loaded = normal_host.catalog_reader().global_config().await.unwrap();
+        let loaded = normal_host.global_config().await.unwrap();
         assert_eq!(loaded["references"]["docs"]["path"], "./docs");
 
         let (pure_host, _pure_engine) = build_host(true);
-        let suppressed = pure_host.catalog_reader().global_config().await.unwrap();
+        let suppressed = pure_host.global_config().await.unwrap();
         assert_eq!(suppressed, Value::Null);
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -2192,7 +2136,7 @@ mod tests {
         ));
         host.attach_engine(&engine);
 
-        let reader = host.catalog_reader();
+        let reader = &host;
         assert_eq!(
             reader.get_bundle("test/native").await.unwrap(),
             Some(expected.clone())
@@ -2253,13 +2197,11 @@ mod tests {
             purpose: None,
         };
         let response = host
-            .model_caller()
             .complete(request.clone(), CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(response.text, "handoff");
         let mut stream = host
-            .model_caller()
             .stream(request, CancellationToken::new())
             .await
             .unwrap();

@@ -553,6 +553,7 @@ pub(crate) struct Registrations {
     pub governor: Option<Arc<governor::Instance>>,
     pub rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>,
     pub post_write_normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
-    pub uri_schema_handlers: Vec<Arc<dyn hya_tool::host_runtime::UriSchemaHandler>>,
+    /// URI handlers with the model-facing description of their scheme.
+    pub uri_handlers: Vec<(String, Arc<dyn hya_tool::handle::DynamicUriHandler>)>,
     pub drivers: Vec<Arc<dyn hya_tool::host_runtime::NativeDriver>>,
 }

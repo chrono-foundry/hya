@@ -808,7 +808,7 @@ async fn live_delta_flood_does_not_lag_host_observers() {
     )
     .await;
     let host = engine.host_runtime();
-    let mut durable = host.event_bus().subscribe().unwrap();
+    let mut durable = host.subscribe().unwrap();
     let mut client = engine.bus().subscribe_stream();
     let session = SessionId::new();
     let message = MessageId::new();
@@ -1535,13 +1535,7 @@ async fn slow_event_observer_does_not_block_append_events() {
     let store = engine.host_runtime();
     tokio::time::timeout(
         Duration::from_secs(2),
-        store.session_store().append_extension_event(
-            session,
-            "acme/slow",
-            "first",
-            json!({}),
-            None,
-        ),
+        store.append_extension_event(session, "acme/slow", "first", json!({}), None),
     )
     .await
     .expect("first append must not wait on slow observer")
@@ -1556,13 +1550,7 @@ async fn slow_event_observer_does_not_block_append_events() {
     // Second append while observer is blocked MUST still complete immediately.
     tokio::time::timeout(
         Duration::from_secs(2),
-        store.session_store().append_extension_event(
-            session,
-            "acme/slow",
-            "second",
-            json!({}),
-            None,
-        ),
+        store.append_extension_event(session, "acme/slow", "second", json!({}), None),
     )
     .await
     .expect("second append must not block behind stuck observer")

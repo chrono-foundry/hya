@@ -207,7 +207,7 @@ turn-ending tool, it names the tool the model can call to deliver its result.
 | Tool | Purpose & Boundaries | Permission Action | Result Policy | Overridable? |
 | --- | --- | --- | --- | --- |
 | `read` | Read UTF-8 text files (with optional `offset`/`limit` paging), directories, images (`PNG`/`JPEG`/`GIF`/`WebP`), internal handles (`artifact://`, `skill://`, `local://`), and registered custom `UriSchemaHandler` URIs. Enforces `ProjectScope` on filesystem paths. | `Action::Read` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` (50 KiB cap) | Yes (e.g. `hya/hashline`) |
-| `write` | Create or overwrite workspace files (creating parent directories), `local://` scratch handles, or writable custom `UriSchemaHandler` URIs. `artifact://` and `skill://` are read-only. Enforces `ProjectScope` on filesystem paths. | `Action::Edit` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` | Yes |
+| `write` | Create or overwrite workspace files (creating parent directories), `local://` scratch handles, or writable custom `DynamicUriHandler` URIs. `artifact://` and `skill://` are read-only. Enforces `ProjectScope` on filesystem paths. | `Action::Edit` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` | Yes |
 | `edit` | Replace one exact, unique literal occurrence of `old` with `new` in a workspace file or `local://` handle. Returns bounded diff metadata (`diff`, `filediff`). Contains zero hashline, LSP, or formatter logic. | `Action::Edit` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::CodingWithDiff` | Yes |
 | `bash` | Run shell commands in isolated process groups with timeout/run-budget yielding (`still_running`) and 30 KiB head+tail output capping with spill file. Exempt from `ProjectScope`. | `Action::Bash` | `ToolResultPolicy::Coding` | Yes |
 | `grep` | Pure-Rust regex or literal file search respecting `.gitignore` and `.ignore`, glob filters (`glob`, `!` exclusion), context lines (`0–5`), lexical match limits (`1–200`, default `50`), binary/dotfile/symlink skipping, and `grep_budget` display capping. Standard `{line}:{text}` / `{line}-{text}` output with zero hashline anchors. | `Action::Grep` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` (`grep_budget`) | Yes |
@@ -239,13 +239,13 @@ turn-ending tool, it names the tool the model can call to deliver its result.
   than 30,000 bytes, it normally publishes the complete scratch file to
   `.hya/tool-output/` by atomic rename. The result names it in
   `metadata.outputPath`. Scratch output has no crash-durability guarantee.
-- **Dynamic URI scheme dispatch (`HandleRouter` + `UriSchemaHandler`):**
+- **Dynamic URI scheme dispatch (`HandleRouter` + `DynamicUriHandler`):**
   - `ToolCtx::handles()` returns a `hya_tool::handle::HandleRouter` resolving internal `artifact://`, `skill://`, and `local://` handles (with projections `?lines=N[-M]`, `?head=N`, `?tail=N`, `?grep=<pattern>`, `?q=<.path>`) plus any dynamic URI scheme handlers carried on `ToolCtx::schemas` (`hya_tool::handle::UriSchemaPlane`).
 
   - Example:
     ```rust
     let ctx = ctx.with_uri_handler(
-        hya_backend::core::kernel::tools::adapt_uri_schema_handler(custom_handler, None),
+        custom_handler,
     )?;
     // `read` and `write` now delegate `custom://...` URIs through `HandleRouter`.
     ```
@@ -360,7 +360,7 @@ flowchart LR
 ```
 
 - **`shake` (`context_evicted`):** Provided by the official native ABI v3 bundle `hya/compaction`. Evicts completed tool outputs outside the last `keep_recent` (default `6`) messages/steps, spilling bodies ≥ 512 bytes to `artifact://...` so the model can still `read` them back if needed. Eviction notices are persisted as `Event::Extension { bundle: "hya/compaction", kind: "context_evicted", payload }` and folded by the bundle's [ABI v3 reducer](../extend/native-v3-reducers.md) into `projection.extensions["hya/compaction"]`; its `tool_output_overrides` set `PartProjection::Tool.eviction_notice`, so prompt prefixes stay byte-stable for provider KV caching. With `hya/compaction` disabled no reducer folds these records, and old evicted outputs are sent in full again (the kernel's 80% `Rewrite` still bounds the window).
-- **`remote` (`ContextCompacted { strategy: native }`):** Calls upstream `/responses/compact` on routes that support native window folding (falling back to `HostModelCaller::compact_window` on `Arc<dyn HostRuntime>`), persisting `HYA_COMPACTED_CONTEXT` plus the active `todo` list.
+- **`remote` (`ContextCompacted { strategy: native }`):** Calls upstream `/responses/compact` on routes that support native window folding (falling back to `host.ModelCaller.CompactWindow`), persisting `HYA_COMPACTED_CONTEXT` plus the active `todo` list.
 - **Manual `/compact` & `/summarize`:** Acquires the session turn lease, tries `remote` first, and falls back to Kernel `Rewrite` (`threshold: 0`, marked `manual: true`).
 - **Configuration (`hya/compaction`):**
   - Set `keep_recent` in `~/.config/hya/bundles/hya/compaction.toml`. The rewriter reads it on first use, with `HYA_COMPACTION_KEEP_RECENT` taking precedence.

@@ -20,10 +20,9 @@ use hya_store::{BundleClaim, ClaimRequest, GuardedAppend, SessionStore, StoreErr
 use hya_tool::host_runtime::{
     AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult, BundleCatalogSummary,
     BundleClaimLease, BundleClaimRequest, BundleStateEntry, ExtensionEntry, ExtensionKind,
-    HostBundleStorage, HostCatalogReader, HostError, HostEventBus, HostExtensionRegistry,
-    HostModelCaller, HostRuntime, HostSessionStore, HostTurnRunner, ModelCallRequest,
-    ModelCallResponse, ModelStreamChunk, ModelWindowInfo, SessionListFilter, SessionSummaryMeta,
-    TurnOutcome, TurnSpawnRequest, TurnStartRequest, TurnStatus,
+    HostError, HostRuntime, ModelCallRequest, ModelCallResponse, ModelStreamChunk, ModelWindowInfo,
+    SessionListFilter, SessionSummaryMeta, TurnOutcome, TurnSpawnRequest, TurnStartRequest,
+    TurnStatus,
 };
 use hya_tool::{AgentDef, SkillCatalogEntry};
 use serde_json::Value;
@@ -635,7 +634,7 @@ pub(crate) struct EngineHostRuntime {
 }
 
 #[async_trait]
-impl HostSessionStore for EngineHostRuntime {
+impl HostRuntime for EngineHostRuntime {
     async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
         self.adapter.session_exists(session).await
     }
@@ -759,10 +758,7 @@ impl HostSessionStore for EngineHostRuntime {
     async fn allowed_workspace_roots(&self) -> Result<Vec<std::path::PathBuf>, HostError> {
         self.adapter.allowed_workspace_roots().await
     }
-}
 
-#[async_trait]
-impl HostBundleStorage for EngineHostRuntime {
     fn get_transient_state(
         &self,
         bundle: &str,
@@ -862,10 +858,7 @@ impl HostBundleStorage for EngineHostRuntime {
     async fn list_claims(&self, bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
         self.adapter.list_claims(bundle).await
     }
-}
 
-#[async_trait]
-impl HostTurnRunner for EngineHostRuntime {
     async fn spawn_session(&self, _request: TurnSpawnRequest) -> Result<SessionId, HostError> {
         Err(HostError::Unavailable("engine host runtime".into()))
     }
@@ -911,10 +904,7 @@ impl HostTurnRunner for EngineHostRuntime {
             Ok(TurnStatus::Idle)
         }
     }
-}
 
-#[async_trait]
-impl HostModelCaller for EngineHostRuntime {
     async fn complete(
         &self,
         _request: ModelCallRequest,
@@ -942,10 +932,7 @@ impl HostModelCaller for EngineHostRuntime {
     async fn model_window(&self, _model: &ModelRef) -> Result<Option<ModelWindowInfo>, HostError> {
         Ok(None)
     }
-}
 
-#[async_trait]
-impl HostEventBus for EngineHostRuntime {
     fn publish(&self, envelope: Envelope) -> Result<(), HostError> {
         self.bus.publish(envelope);
         Ok(())
@@ -974,10 +961,7 @@ impl HostEventBus for EngineHostRuntime {
         });
         Ok(())
     }
-}
 
-#[async_trait]
-impl HostCatalogReader for EngineHostRuntime {
     async fn list_agents(&self, _session: Option<SessionId>) -> Result<Vec<AgentDef>, HostError> {
         Ok(Vec::new())
     }
@@ -1031,10 +1015,7 @@ impl HostCatalogReader for EngineHostRuntime {
             .await
             .map_err(|error| HostError::PermissionDenied(error.to_string()))
     }
-}
 
-#[async_trait]
-impl HostExtensionRegistry for EngineHostRuntime {
     async fn list_extensions(
         &self,
         _kind: Option<ExtensionKind>,
@@ -1061,30 +1042,6 @@ impl HostExtensionRegistry for EngineHostRuntime {
         _cancel: CancellationToken,
     ) -> Result<Value, HostError> {
         Err(HostError::Unavailable("engine host runtime".into()))
-    }
-}
-
-impl HostRuntime for EngineHostRuntime {
-    fn session_store(&self) -> &dyn HostSessionStore {
-        self
-    }
-    fn bundle_storage(&self) -> &dyn HostBundleStorage {
-        self
-    }
-    fn turn_runner(&self) -> &dyn HostTurnRunner {
-        self
-    }
-    fn model_caller(&self) -> &dyn HostModelCaller {
-        self
-    }
-    fn event_bus(&self) -> &dyn HostEventBus {
-        self
-    }
-    fn catalog_reader(&self) -> &dyn HostCatalogReader {
-        self
-    }
-    fn extension_registry(&self) -> &dyn HostExtensionRegistry {
-        self
     }
 }
 
@@ -1184,7 +1141,7 @@ mod tests {
         let leaf = create(Some(child)).await.unwrap();
         let sibling = create(Some(root)).await.unwrap();
         let host = engine.host_runtime();
-        let turns = host.turn_runner();
+        let turns = &host;
 
         assert_eq!(
             turns.list_child_sessions(root).await.unwrap(),
@@ -1252,8 +1209,8 @@ mod tests {
     async fn append_batch_is_atomic_across_sessions_claims_expect_and_fence() {
         let engine = test_engine(SessionStore::connect_memory().await.unwrap());
         let host = engine.host_runtime();
-        let store = host.session_store();
-        let claims = host.bundle_storage();
+        let store = &host;
+        let claims = &host;
         let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
         let first = store
             .append_events(a, None, vec![ping(a, "t/x")])
@@ -1345,7 +1302,7 @@ mod tests {
         let engine = test_engine(SessionStore::connect_memory().await.unwrap());
         let host = engine.host_runtime();
         let session = SessionId::new();
-        let runner = host.turn_runner();
+        let runner = &host;
         assert_eq!(runner.turn_status(session).await.unwrap(), TurnStatus::Idle);
         assert!(!runner.cancel_turn(session, None).await.unwrap());
 
@@ -1392,7 +1349,6 @@ mod tests {
         );
         let deny_err = deny_engine
             .host_runtime()
-            .catalog_reader()
             .authorize_permission(
                 hya_tool::Action::custom("lsp"),
                 resource.clone(),
@@ -1422,7 +1378,6 @@ mod tests {
         );
         let ask_err = ask_engine
             .host_runtime()
-            .catalog_reader()
             .authorize_permission(
                 hya_tool::Action::custom("lsp"),
                 resource.clone(),
@@ -1452,7 +1407,6 @@ mod tests {
         );
         allow_engine
             .host_runtime()
-            .catalog_reader()
             .authorize_permission(hya_tool::Action::custom("lsp"), resource, Some("lsp"), true)
             .await
             .unwrap();
@@ -1460,44 +1414,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_catalog_reader_authorize_permission_fails_closed() {
-        struct MinimalCatalog;
-
-        #[async_trait]
-        impl HostCatalogReader for MinimalCatalog {
-            async fn list_agents(
-                &self,
-                _session: Option<SessionId>,
-            ) -> Result<Vec<AgentDef>, HostError> {
-                Ok(Vec::new())
-            }
-            async fn get_agent(
-                &self,
-                _name: &AgentName,
-                _session: Option<SessionId>,
-            ) -> Result<Option<PreparedAgent>, HostError> {
-                Ok(None)
-            }
-            async fn list_skills(
-                &self,
-                _session: Option<SessionId>,
-            ) -> Result<Vec<SkillCatalogEntry>, HostError> {
-                Ok(Vec::new())
-            }
-            async fn list_bundles(&self) -> Result<Vec<BundleCatalogSummary>, HostError> {
-                Ok(Vec::new())
-            }
-            async fn get_bundle(&self, _id: &str) -> Result<Option<Bundle>, HostError> {
-                Ok(None)
-            }
-            async fn bundle_config(&self, _bundle_id: &str) -> Result<Value, HostError> {
-                Ok(Value::Null)
-            }
-            async fn global_config(&self) -> Result<Value, HostError> {
-                Ok(Value::Null)
-            }
-        }
-
-        let err = MinimalCatalog
+        let err = hya_tool::host_runtime::NoHost
             .authorize_permission(
                 hya_tool::Action::custom("lsp"),
                 hya_tool::Resource::Path("/tmp/workspace".into()),
@@ -1517,7 +1434,7 @@ mod tests {
         let engine = test_engine(SessionStore::connect_memory().await.unwrap());
         let host = engine.host_runtime();
 
-        // 1. Concurrent put_state CAS through HostBundleStorage.
+        // 1. Concurrent put_state CAS.
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut tasks = Vec::new();
         for idx in [1, 2] {
@@ -1525,8 +1442,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                host.bundle_storage()
-                    .put_state("acme/b", "s", "k", serde_json::json!(idx), Some(0))
+                host.put_state("acme/b", "s", "k", serde_json::json!(idx), Some(0))
                     .await
             }));
         }
@@ -1557,51 +1473,40 @@ mod tests {
         let child_a = engine.create(create(Some(root))).await.unwrap();
         let child_b = engine.create(create(Some(root))).await.unwrap();
         let grandchild = engine.create(create(Some(child_a))).await.unwrap();
-        host.session_store()
-            .append_events(
-                child_b,
-                None,
-                vec![Event::SessionArchived {
-                    session: child_b,
-                    archived: serde_json::Number::from(1u64),
-                }],
-            )
-            .await
-            .unwrap();
+        host.append_events(
+            child_b,
+            None,
+            vec![Event::SessionArchived {
+                session: child_b,
+                archived: serde_json::Number::from(1u64),
+            }],
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            host.turn_runner().list_child_sessions(root).await.unwrap(),
+            host.list_child_sessions(root).await.unwrap(),
             vec![child_a, child_b]
         );
         assert_eq!(
-            host.turn_runner()
-                .list_child_sessions(child_a)
-                .await
-                .unwrap(),
+            host.list_child_sessions(child_a).await.unwrap(),
             vec![grandchild]
         );
 
         // 3. Paged read_events uses replay_page semantics.
         for i in 0..4 {
-            host.session_store()
-                .append_extension_event(root, "acme/b", "tick", serde_json::json!({"i": i}), None)
+            host.append_extension_event(root, "acme/b", "tick", serde_json::json!({"i": i}), None)
                 .await
                 .unwrap();
         }
         assert!(
-            host.session_store()
-                .read_events(root, None, Some(0))
+            host.read_events(root, None, Some(0))
                 .await
                 .unwrap()
                 .is_empty()
         );
-        let page1 = host
-            .session_store()
-            .read_events(root, None, Some(2))
-            .await
-            .unwrap();
+        let page1 = host.read_events(root, None, Some(2)).await.unwrap();
         assert_eq!(page1.len(), 2);
         let page2 = host
-            .session_store()
             .read_events(root, Some(page1[1].seq), Some(2))
             .await
             .unwrap();
@@ -1611,7 +1516,6 @@ mod tests {
         // 4. commit_fenced rejects claim.actor_id != session.
         let owner = hya_native_v3_wire::domain::OwnerRunId::new();
         let lease = host
-            .bundle_storage()
             .acquire_claim(BundleClaimRequest {
                 bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
                 resource_key: child_a.to_string(),
@@ -1627,7 +1531,6 @@ mod tests {
             owner_run_id: owner,
         };
         let mismatched = host
-            .session_store()
             .append_extension_event(
                 child_b,
                 "acme/b",
@@ -1643,7 +1546,6 @@ mod tests {
 
         // 5. append_batch rejects any (session, event) tuple where event.session() != Some(session).
         let bad_batch = host
-            .session_store()
             .append_batch(AppendBatch {
                 events: vec![(
                     child_a,
@@ -1668,21 +1570,20 @@ mod tests {
                 engine.open_staged_events(root, hya_native_v3_wire::domain::ToolCallId::new());
             guard
                 .scope(async {
-                    host.session_store()
-                        .stage_extension_event(
-                            root,
-                            root,
-                            "acme/b",
-                            "staged",
-                            serde_json::json!({}),
-                            None,
-                        )
-                        .unwrap();
+                    host.stage_extension_event(
+                        root,
+                        root,
+                        "acme/b",
+                        "staged",
+                        serde_json::json!({}),
+                        None,
+                    )
+                    .unwrap();
                 })
                 .await;
         }
         assert!(matches!(
-            host.session_store().stage_extension_event(
+            host.stage_extension_event(
                 root,
                 root,
                 "acme/b",
@@ -1696,23 +1597,14 @@ mod tests {
         assert!(engine.staged_events.lock().unwrap().is_empty());
 
         // 7. delete_session sweeps transient_state for root and descendants.
-        host.bundle_storage()
-            .set_transient_state("acme/b", root, "k", Some(serde_json::json!("r")))
+        host.set_transient_state("acme/b", root, "k", Some(serde_json::json!("r")))
             .unwrap();
-        host.bundle_storage()
-            .set_transient_state("acme/b", child_a, "k", Some(serde_json::json!("c")))
+        host.set_transient_state("acme/b", child_a, "k", Some(serde_json::json!("c")))
             .unwrap();
         assert!(engine.delete_session(root).await.unwrap());
+        assert_eq!(host.get_transient_state("acme/b", root, "k").unwrap(), None);
         assert_eq!(
-            host.bundle_storage()
-                .get_transient_state("acme/b", root, "k")
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            host.bundle_storage()
-                .get_transient_state("acme/b", child_a, "k")
-                .unwrap(),
+            host.get_transient_state("acme/b", child_a, "k").unwrap(),
             None
         );
     }

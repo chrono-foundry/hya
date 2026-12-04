@@ -5,7 +5,7 @@
 //! primitives wired with [`hya_tool::PermissionPlane`],
 //! [`hya_tool::ProjectScope`], coding output caps, and generic
 //! [`hya_tool::handle::HandleRouter`] dispatch (`artifact://`, `skill://`,
-//! `local://`, plus dynamic [`hya_tool::host_runtime::UriSchemaHandler`] extensions).
+//! `local://`, plus dynamic [`hya_tool::handle::DynamicUriHandler`] extensions).
 //! They contain zero hashline, `channel://`, LSP, or formatter logic.
 //!
 //! `todo` and `rewrite` are permanently kernel-exclusive and cannot be

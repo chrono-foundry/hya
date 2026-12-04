@@ -49,7 +49,7 @@ impl ParallelProbe {
         ordinal: u8,
     ) -> Result<(), HostError> {
         let callbacks = Arc::clone(&self.callbacks);
-        host.session_store().stage_extension_event(
+        host.stage_extension_event(
             session,
             target,
             BUNDLE,
@@ -645,7 +645,7 @@ impl NativeHook for WatermarkHook {
         input: NativeToolAfterInput,
     ) -> Result<NativeToolAfterOutcome, HostError> {
         let mut result = input.result;
-        let store = self.host.session_store();
+        let store = &self.host;
         let projection = store.read_projection(input.session).await?;
         let acknowledged = projection.extensions.get(BUNDLE).is_some_and(|events| {
             events

@@ -678,17 +678,15 @@ mod tests {
                         .unwrap();
                     engine.flush_event_observers().await;
                     let host = engine.host_runtime();
-                    host.session_store()
-                        .append_events(session, None, vec![title(session, "callback")])
+                    host.append_events(session, None, vec![title(session, "callback")])
                         .await
                         .unwrap();
-                    host.event_bus()
-                        .publish(Envelope {
-                            seq: EventSeq(0),
-                            ts_millis: 0,
-                            event: title(session, "callback broadcast"),
-                        })
-                        .unwrap();
+                    host.publish(Envelope {
+                        seq: EventSeq(0),
+                        ts_millis: 0,
+                        event: title(session, "callback broadcast"),
+                    })
+                    .unwrap();
                 });
                 Handle::current().block_on(callback).unwrap();
             }
