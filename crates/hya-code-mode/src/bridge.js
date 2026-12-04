@@ -1,4 +1,4 @@
-(enqueue, emit, search, args, schemas, names, agentRun) => {
+(enqueue, emit, [search, describe], args, schemas, names, agentRun) => {
   const { parse, stringify } = JSON;
   const ScriptError = Error;
   const HostPromise = Promise;
@@ -39,12 +39,20 @@
     }
     return parse(search(query, limit, namespace));
   };
+  const describeNamespace = (name) => {
+    if (typeof name !== "string") {
+      throw new TypeError("describeNamespace needs a namespace name string");
+    }
+    const described = describe(name);
+    return described === undefined ? undefined : parse(described);
+  };
   Object.assign(globalThis, {
     args,
     tools,
     ALL_TOOLS: schemas.map(({ name, description }) => ({ name, description })),
     describeTool,
     searchTools,
+    describeNamespace,
     models: { classify: invoke("classify", "models.classify") },
     text: (value) => emit(false, display(value)),
     console: { log: (...values) => emit(true, values.map(display).join(" ")) },

@@ -6,6 +6,7 @@ mod p02_permissions_and_questions;
 mod p03_mcp_and_custom_resources;
 mod p06_bundle_lifecycle_and_runtime;
 mod p07_bundle_policies_and_extras;
+mod p08_code_mode_mcp_exposure;
 mod p09_exec_headless;
 mod p10_model_catalog_discovery;
 mod p38_relay;

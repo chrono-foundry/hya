@@ -61,7 +61,9 @@ pub use interaction::{
     InteractionError, InteractionPlane, QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption,
     QuestionPrompt, QuestionReply, QuestionRequest,
 };
-pub use namespace::{InvalidNamespacedName, NAMESPACE_SEPARATOR, namespace_of, namespaced_name};
+pub use namespace::{
+    InvalidNamespacedName, NAMESPACE_SEPARATOR, ToolNamespace, namespace_of, namespaced_name,
+};
 pub use nested::{NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools};
 pub use permission::{
     Action, AskRequest, Decision, ExactSubject, GrantScope, Invocation, InvocationDecision,

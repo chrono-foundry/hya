@@ -1603,14 +1603,15 @@ impl TurnToolGate<'_> {
             .ok_or_else(|| ToolError::Other(format!("unknown tool: {}", call.name)))?;
         // The model's offer does not bind the user's own call.
         if !self.own_call
-            && let Some(exclusive) = hidden_behind(
+            && let Some(code) = hidden_behind(
                 self.offered,
-                self.engine.exclusive_tool.as_deref(),
+                self.engine.code_tool.as_ref(),
                 &call.name,
+                resolved.is_code_only(),
             )
         {
             return Err(ToolError::Other(format!(
-                "`{}` is not offered here: call it from a `{exclusive}` program",
+                "`{}` is not offered here: call it from a `{code}` program",
                 call.name,
             )));
         }

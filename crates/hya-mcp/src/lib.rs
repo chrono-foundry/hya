@@ -25,5 +25,6 @@ mod resource;
 
 pub use client::{McpClient, McpError};
 pub use manager::{
-    McpServerConfig, McpStatus, McpToolExport, PreparedMcpServer, prepare, prepare_bundle,
+    McpExposure, McpServerConfig, McpStatus, McpToolExport, PreparedMcpServer, prepare,
+    prepare_bundle,
 };

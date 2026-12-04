@@ -57,6 +57,7 @@ type ToolCall = dyn Fn(String, Value) -> BoxFuture<'static, Result<Value, ToolEr
 struct Host {
     methods: Mutex<Vec<String>>,
     schemas: Vec<ToolSchema>,
+    namespaces: Vec<hya_tool::ToolNamespace>,
     agent: Box<AgentCall>,
     call: Box<ToolCall>,
 }
@@ -75,6 +76,7 @@ impl Default for Host {
         Self {
             methods: Mutex::default(),
             schemas: echo_schemas(),
+            namespaces: Vec::new(),
             call: Box::new(|_, input| async move { Ok(json!({"echoed":input})) }.boxed()),
             agent: Box::new(|params| {
                 async move {
@@ -101,6 +103,10 @@ impl NestedTools for Host {
     fn list(&self) -> Vec<ToolSchema> {
         self.methods.lock().unwrap().push("tools.list".into());
         self.schemas.clone()
+    }
+
+    fn namespaces(&self) -> Vec<hya_tool::ToolNamespace> {
+        self.namespaces.clone()
     }
 
     async fn call(&self, name: &str, input: Value) -> Result<Value, ToolError> {
@@ -1907,6 +1913,11 @@ async fn scripts_search_and_describe_tools() {
         false,
         Host {
             schemas: search_schemas(),
+            namespaces: vec![hya_tool::ToolNamespace {
+                name: "mcp__github".into(),
+                description: Some("GitHub repositories".into()),
+                instructions: Some("Prefer search_code.".into()),
+            }],
             ..Host::default()
         },
     );
@@ -1917,7 +1928,9 @@ async fn scripts_search_and_describe_tools() {
 const tool = describeTool(hits[0].name);
 let invalid: string;
 try { searchTools("x", { limit: 0 }); } catch (error) { invalid = (error as Error).message; }
-return { hits, declaration: tool?.declaration, invalid };"#,
+const github = describeNamespace("github");
+const radius = describeNamespace("dev-radius");
+return { hits, declaration: tool?.declaration, invalid, github, radius, none: describeNamespace("nope") ?? null };"#,
             )
             .await,
     );
@@ -1930,4 +1943,13 @@ return { hits, declaration: tool?.declaration, invalid };"#,
         r#""declaration":"mcp__github__search_code(args: {\n  q?: string;\n}): Promise<any>;""#,
     );
     contains(&report, "searchTools limit must be a positive integer");
+    contains(
+        &report,
+        r#""github":{"name":"mcp__github","description":"GitHub repositories","instructions":"Prefer search_code.","tools":[{"name":"mcp__github__search_code","description":"Search code across GitHub repositories."},{"name":"mcp__github__get_issue","description":"Get one issue."}]}"#,
+    );
+    contains(
+        &report,
+        r#""radius":{"name":"mcp__dev-radius","tools":[{"name":"mcp__dev-radius__search","description":"Search radius records."}]}"#,
+    );
+    contains(&report, r#""none":null"#);
 }

@@ -57,6 +57,10 @@ pub struct NestedAgentRunOutcome {
 pub trait NestedTools: Send + Sync {
     /// Schemas of the tools the calling tool may invoke.
     fn list(&self) -> Vec<ToolSchema>;
+    /// What the sources of the listed tools say about their namespaces.
+    fn namespaces(&self) -> Vec<crate::ToolNamespace> {
+        Vec::new()
+    }
     /// Run one tool as part of the calling tool call.
     async fn call(&self, name: &str, input: Value) -> Result<Value, ToolError>;
     /// Reconcile the calling session's workspace record and return its
@@ -105,6 +109,15 @@ impl NestedToolPlane {
         self.tools
             .as_ref()
             .map(|tools| tools.list())
+            .unwrap_or_default()
+    }
+
+    /// What the sources of the callable tools say about their namespaces.
+    #[must_use]
+    pub fn namespaces(&self) -> Vec<crate::ToolNamespace> {
+        self.tools
+            .as_ref()
+            .map(|tools| tools.namespaces())
             .unwrap_or_default()
     }
 

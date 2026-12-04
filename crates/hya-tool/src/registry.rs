@@ -138,6 +138,11 @@ pub struct ResolvedTool {
     pub bundle_slots: Option<Arc<tokio::sync::Semaphore>>,
     /// Temporary snapshot limit for ABI v2 hashline readers.
     hashline_reader: bool,
+    /// Offered to the model only where no Code Mode tool is; else called
+    /// from its scripts.
+    code_only: bool,
+    /// The namespace the tool's source describes.
+    namespace: Option<Arc<crate::ToolNamespace>>,
 }
 
 impl ResolvedTool {
@@ -151,6 +156,8 @@ impl ResolvedTool {
             effect_query: None,
             bundle_slots: None,
             hashline_reader: false,
+            code_only: false,
+            namespace: None,
         }
     }
 
@@ -184,6 +191,32 @@ impl ResolvedTool {
     pub fn with_hashline_reader(mut self) -> Self {
         self.hashline_reader = true;
         self
+    }
+
+    /// Keep the tool from the model's offer while a Code Mode tool is offered.
+    #[must_use]
+    pub fn with_code_only(mut self, code_only: bool) -> Self {
+        self.code_only = code_only;
+        self
+    }
+
+    /// Whether the tool is called from Code Mode scripts only, when there are any.
+    #[must_use]
+    pub fn is_code_only(&self) -> bool {
+        self.code_only
+    }
+
+    /// Attach what the tool's source says about its namespace.
+    #[must_use]
+    pub fn with_namespace(mut self, namespace: Option<Arc<crate::ToolNamespace>>) -> Self {
+        self.namespace = namespace;
+        self
+    }
+
+    /// What the tool's source says about its namespace.
+    #[must_use]
+    pub fn namespace(&self) -> Option<&Arc<crate::ToolNamespace>> {
+        self.namespace.as_ref()
     }
 
     /// Whether this tool counts toward the ABI v2 hashline reader limit.

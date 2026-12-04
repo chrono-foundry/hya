@@ -7,7 +7,22 @@
 //! name may repeat across namespaces (`alpha__read` vs `pluginx__read`) while
 //! the full name stays globally unique inside a registry.
 
+use serde::Serialize;
 use thiserror::Error;
+
+/// What a tool source says about its namespace (an MCP server, say), for
+/// the scripts that find its tools by searching.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ToolNamespace {
+    /// The name its tools share before the last separator (`mcp__github`).
+    pub name: String,
+    /// The user's one-line summary of the namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// What the source itself says about using its tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
 
 /// Separator between namespace and local tool name.
 pub const NAMESPACE_SEPARATOR: &str = "__";

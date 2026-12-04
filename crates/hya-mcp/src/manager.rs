@@ -39,6 +39,70 @@ pub struct McpServerConfig {
     /// Per-call timeout in milliseconds; defaults to [`crate::client::DEFAULT_CALL_TIMEOUT`].
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// One-line summary of the server's tools, shown with its namespace.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// How the server's tools reach the model; [`McpExposure::Code`] when unset.
+    #[serde(default)]
+    pub exposure: Option<McpExposure>,
+    /// Exposure of single tools, keyed by the name the server lists or by a
+    /// pattern in which `*` matches any characters.
+    #[serde(default)]
+    pub tool_exposure: Option<BTreeMap<String, McpExposure>>,
+}
+
+/// How an MCP tool reaches the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpExposure {
+    /// Offered to the model.
+    Direct,
+    /// Called from Code Mode scripts, and offered to the model only where
+    /// no Code Mode tool is.
+    #[default]
+    Code,
+    /// Not registered.
+    Hidden,
+}
+
+impl McpServerConfig {
+    /// The exposure of the tool the server lists as `tool`: its own entry in
+    /// `tool_exposure`, else the longest matching pattern, else `exposure`.
+    #[must_use]
+    pub fn exposure_of(&self, tool: &str) -> McpExposure {
+        let entries = self.tool_exposure.iter().flatten();
+        let exact = self.tool_exposure.as_ref().and_then(|map| map.get(tool));
+        exact
+            .or_else(|| {
+                entries
+                    .filter(|(pattern, _)| pattern.contains('*') && matches(pattern, tool))
+                    .max_by_key(|(pattern, _)| pattern.len())
+                    .map(|(_, exposure)| exposure)
+            })
+            .copied()
+            .or(self.exposure)
+            .unwrap_or_default()
+    }
+}
+
+/// Whether `name` matches `pattern`, where `*` matches any characters.
+fn matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let parts = parts.collect::<Vec<_>>();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
 }
 
 /// Connection state for one configured server name (HTTP/TUI status surface).
@@ -79,6 +143,7 @@ pub struct PreparedMcpServer {
     _guard: Option<ChildGuard>,
     tools: Vec<McpToolExport>,
     resources: ResourceMap,
+    instructions: Option<String>,
 }
 
 impl Drop for PreparedMcpServer {
@@ -113,6 +178,12 @@ impl PreparedMcpServer {
     #[must_use]
     pub fn tools_with_effects(&self) -> &[McpToolExport] {
         &self.tools
+    }
+
+    /// What the server's `initialize` result says about using its tools.
+    #[must_use]
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
     }
 
     /// Best-effort `resources/list` map keyed `sanitized_server:sanitized_name`.
@@ -196,7 +267,13 @@ async fn prepare_connected(
     guard: Option<ChildGuard>,
     timeout: Duration,
 ) -> Result<PreparedMcpServer, McpError> {
-    client.initialize().await?;
+    let initialized = client.initialize().await?;
+    let instructions = initialized
+        .get("instructions")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|instructions| !instructions.is_empty())
+        .map(str::to_owned);
     // Spec-required post-initialize handshake before issuing further requests.
     client
         .notify("notifications/initialized", serde_json::json!({}))
@@ -221,6 +298,7 @@ async fn prepare_connected(
         _guard: guard,
         tools,
         resources,
+        instructions,
     })
 }
 
@@ -252,6 +330,34 @@ for line in sys.stdin:
             .to_string(),
         ]
     }
+    #[test]
+    fn tool_exposure_prefers_exact_names_then_longer_patterns() {
+        let config: McpServerConfig = serde_json::from_value(json!({
+            "exposure": "direct",
+            "tool_exposure": {
+                "get_*": "hidden",
+                "get_issue*": "code",
+                "get_issue": "direct",
+                "*_pr": "hidden",
+            },
+        }))
+        .unwrap();
+        for (tool, exposure) in [
+            ("get_issue", McpExposure::Direct),
+            ("get_issues", McpExposure::Code),
+            ("get_user", McpExposure::Hidden),
+            ("merge_pr", McpExposure::Hidden),
+            ("search", McpExposure::Direct),
+        ] {
+            assert_eq!(config.exposure_of(tool), exposure, "{tool}");
+        }
+        assert_eq!(
+            McpServerConfig::default().exposure_of("search"),
+            McpExposure::Code
+        );
+        assert!(matches("a*b*c", "a-b-b-c") && !matches("a*b*c", "a-c") && matches("*", ""));
+    }
+
     fn server_config(command: Vec<String>) -> McpServerConfig {
         McpServerConfig {
             command,

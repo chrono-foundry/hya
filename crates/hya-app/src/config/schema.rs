@@ -128,6 +128,17 @@ pub(super) struct Mcp {
     transport: Option<String>,
     enabled: Option<bool>,
     timeout_ms: Option<u64>,
+    description: Option<String>,
+    exposure: Option<McpExposure>,
+    tool_exposure: Option<BTreeMap<String, McpExposure>>,
+}
+
+#[derive(JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum McpExposure {
+    Direct,
+    Code,
+    Hidden,
 }
 
 #[derive(JsonSchema)]

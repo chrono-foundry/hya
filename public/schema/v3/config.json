@@ -268,8 +268,41 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exposure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpExposure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool_exposure": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/McpExposure"
+          }
         }
       }
+    },
+    "McpExposure": {
+      "type": "string",
+      "enum": [
+        "direct",
+        "code",
+        "hidden"
+      ]
     },
     "Plugin": {
       "type": "object",

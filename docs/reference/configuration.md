@@ -348,8 +348,23 @@ Without either override, the host uses its default stream policy.
 
 Each MCP entry accepts `command` (string array for stdio), `url` (string for a
 remote endpoint), `transport` (string), `env` (string map), `timeout_ms`
-(nonnegative integer), and `enabled` (boolean). `timeout_ms` is `Option<u64>` and defaults to
-`30000`. Ordinary in-flight requests are capped at 64 per connection.
+(nonnegative integer), `enabled` (boolean), `description` (string),
+`exposure` (string), and `tool_exposure` (table of strings). `timeout_ms` is
+`Option<u64>` and defaults to `30000`. Ordinary in-flight requests are capped
+at 64 per connection.
+
+`exposure` decides how the server's tools reach the model:
+
+| Value | Behavior |
+| --- | --- |
+| `code` *(default)* | Where an agent is offered `code-mode__run`, the tools are not offered; scripts call them, and the Code Mode description lists the server's namespace with its `description`. A direct model call is refused. Where Code Mode is off (`tools.code.mode = "normal"`, `--pure`, or an agent without it), the tools are offered as usual. |
+| `direct` | The tools are offered to the model, and scripts can call them too. |
+| `hidden` | The tools are not registered. |
+
+`tool_exposure` sets one tool's exposure by the name the server lists, or by a
+pattern in which `*` matches any characters. An exact name wins over
+patterns, and a longer pattern over a shorter one. Bundles cannot set these
+three fields; a bundle chooses its agents' tools with `advertise`.
 
 ```toml
 [mcp.local-stdio]
@@ -361,6 +376,11 @@ enabled = true
 [mcp.remote-http]
 url = "https://mcp.example.com/mcp"
 transport = "sse"
+
+[mcp.github]
+url = "https://api.githubcopilot.com/mcp/"
+description = "GitHub repositories, issues, and pull requests"
+tool_exposure = { search_code = "direct", "delete_*" = "hidden" }
 ```
 
 ### `tools.code` and `tools.code.judge`
@@ -372,7 +392,7 @@ includes a worked tool call.
 
 | Field | Type | Default | Behavior |
 | --- | --- | --- | --- |
-| `mode` | String enum | `"normal"` | `normal` leaves Code Mode disabled. `with_tools` offers `code-mode__run` alongside the agent's other tools. `only` offers `code-mode__run` as the sole tool and routes other tool calls through scripts. |
+| `mode` | String enum | `"normal"` | `normal` leaves Code Mode disabled. `with_tools` offers `code-mode__run` alongside the agent's other tools, except MCP tools of [`exposure = "code"`](#mcpserver). `only` offers `code-mode__run` as the sole tool and routes other tool calls through scripts. |
 | `judge` | Optional table | Omitted | Configures the Jev judge used by `models.classify`. |
 
 The `[tools.code.judge]` table accepts these fields.

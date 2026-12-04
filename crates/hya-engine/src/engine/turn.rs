@@ -1266,12 +1266,8 @@ impl SessionEngine {
         let visibility = self
             .tool_visibility_outcome(session, agent, resources, depth)
             .await;
-        let mut tools = filtered_tool_schemas(
-            resources,
-            &visibility,
-            self.exclusive_tool.as_deref(),
-            model,
-        );
+        let mut tools =
+            filtered_tool_schemas(resources, &visibility, self.code_tool.as_ref(), model);
         tools.extend([
             crate::kernel::tools::rewrite_schema(),
             crate::kernel::tools::todo_schema(),

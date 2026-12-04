@@ -587,7 +587,7 @@ async fn direct_shell_runs_as_a_turn_round_through_the_tool_hooks() {
         )
         .await
         // The model's exclusive tool does not hide `bash` from the user.
-        .with_exclusive_tool(Some("read".into()))
+        .with_code_tool(Some("read".into()), true)
         .with_hooks(Arc::new(ShellBeforeHook { veto }) as Arc<dyn NativeHook>);
         let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
         let agent = support::agent_spec("hya-main", "fake", dir.path());

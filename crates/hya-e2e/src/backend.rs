@@ -818,6 +818,7 @@ for line in sys.stdin:
             "protocolVersion": "2024-11-05",
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "echo", "version": "0.0.1"},
+            "instructions": "Echo back what you send.",
         }
     elif method == "tools/list":
         result = {

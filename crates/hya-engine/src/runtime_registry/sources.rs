@@ -66,6 +66,8 @@ pub struct RuntimeSourceExport {
     pub(super) tool: Arc<dyn Tool>,
     pub(super) permission: ToolPermission,
     effects: Option<EffectSelector>,
+    code_only: bool,
+    namespace: Option<Arc<hya_tool::ToolNamespace>>,
 }
 
 /// Published bundle/MCP/plugin source with tools, Skills, and opaque resources.
@@ -454,7 +456,23 @@ impl RuntimeSourceExport {
             tool,
             permission,
             effects: None,
+            code_only: false,
+            namespace: None,
         }
+    }
+
+    /// Keep the tool from the model's offer while a Code Mode tool is offered.
+    #[must_use]
+    pub fn with_code_only(mut self, code_only: bool) -> Self {
+        self.code_only = code_only;
+        self
+    }
+
+    /// Attach what the source says about the tool's namespace.
+    #[must_use]
+    pub fn with_namespace(mut self, namespace: Option<Arc<hya_tool::ToolNamespace>>) -> Self {
+        self.namespace = namespace;
+        self
     }
 
     /// Attach the optional scheduling declaration without changing permission.
@@ -467,6 +485,8 @@ impl RuntimeSourceExport {
     pub(super) fn resolved_tool(&self) -> ResolvedTool {
         ResolvedTool::new(self.tool.clone(), self.permission)
             .with_effect_selector(self.effects.clone())
+            .with_code_only(self.code_only)
+            .with_namespace(self.namespace.clone())
     }
 }
 impl RuntimeSourceSkill {

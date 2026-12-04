@@ -110,6 +110,23 @@ impl NestedTools for TurnNestedTools {
             .collect()
     }
 
+    fn namespaces(&self) -> Vec<hya_tool::ToolNamespace> {
+        let mut namespaces = BTreeMap::new();
+        for schema in self.list() {
+            if let Some(namespace) = self
+                .resources
+                .resolve_tool(schema.name.as_str())
+                .and_then(|resolved| resolved.namespace().cloned())
+            {
+                namespaces.insert(namespace.name.clone(), namespace);
+            }
+        }
+        namespaces
+            .into_values()
+            .map(|namespace| (*namespace).clone())
+            .collect()
+    }
+
     async fn call(&self, name: &str, input: Value) -> Result<Value, ToolError> {
         let resolved = self
             .resources
