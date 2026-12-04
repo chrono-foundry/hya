@@ -358,9 +358,11 @@ async fn commit(
         {
             plan = full;
             tracked_files = collect_tracked_files(projection, &plan);
-            if let Some(regenerated) = summarize_plan(cx, &plan).await {
-                fresh_summary = Some(regenerated);
-            }
+            // Replace (do not retain) the pre-fallback summary: it omitted the
+            // newly folded tail and may itself be the oversized text that
+            // triggered fallback. If regeneration fails, fail open to any prior
+            // summary (`CarriedForward`) or mechanical metadata alone.
+            fresh_summary = summarize_plan(cx, &plan).await;
         }
     }
     let marker_summary = match (&fresh_summary, &prior_summary) {
@@ -703,19 +705,20 @@ fn marker_text(
         }
     };
     if let Some(summary) = summary {
+        let safe_summary = summary_text(summary).replace("</summary>", "<\\/summary>");
         match summary {
-            MarkerSummary::Fresh(text) => {
+            MarkerSummary::Fresh(_) => {
                 marker.push_str(
                     "\n\nAssistant summary of earlier work (not a raw tool observation; verify against the workspace if uncertain or contradicted):\n<summary>\n",
                 );
-                marker.push_str(text);
+                marker.push_str(&safe_summary);
                 marker.push_str("\n</summary>");
             }
-            MarkerSummary::CarriedForward(text) => {
+            MarkerSummary::CarriedForward(_) => {
                 marker.push_str(
                     "\n\nPrevious assistant summary carried forward (latest compacted steps could not be summarized; not a raw tool observation; verify against the workspace if uncertain or contradicted):\n<summary>\n",
                 );
-                marker.push_str(text);
+                marker.push_str(&safe_summary);
                 marker.push_str("\n</summary>");
             }
         }
@@ -754,27 +757,23 @@ fn marker_text(
     marker
 }
 
+fn summary_text(summary: MarkerSummary<'_>) -> &str {
+    match summary {
+        MarkerSummary::Fresh(text) | MarkerSummary::CarriedForward(text) => text,
+    }
+}
+
 fn extract_prior_summary(marker: &MessageProjection) -> Option<String> {
     let raw = collect_text(&marker.parts);
     let body = without_marker_criteria(&raw);
     let start = body.find("<summary>\n")?;
     let after = &body[start + "<summary>\n".len()..];
-    // Match the exact closing delimiter `marker_text` writes before any
-    // following marker section (or end-of-body after `without_marker_criteria`),
-    // so quoting `<modified-files>`, `<read-files>`, or `</summary>` inside the
-    // summary text itself cannot truncate or erase the handoff.
-    let end = [
-        "\n</summary>\n\n<modified-files>\n",
-        "\n</summary>\n\n<read-files>\n",
-        "\n</summary>\n\nUser messages from the compacted part, verbatim:",
-    ]
-    .iter()
-    .filter_map(|delim| after.find(delim))
-    .min()
-    .or_else(|| after.strip_suffix("\n</summary>").map(str::len))
-    .or_else(|| after.rfind("\n</summary>"))?;
+    // `marker_text` escapes any literal `</summary>` inside the summary body to
+    // `<\/summary>`, so the first `\n</summary>` is always the real closing tag
+    // regardless of any quoted section labels inside the summary or later user text.
+    let end = after.find("\n</summary>")?;
     let trimmed = after[..end].trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    (!trimmed.is_empty()).then(|| trimmed.replace("<\\/summary>", "</summary>"))
 }
 
 fn truncate_middle(text: &str, max_chars: usize) -> String {
@@ -2490,17 +2489,18 @@ mod tests {
         .unwrap();
         assert!(changed);
 
-        let seen = models.seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "must regenerate summary against full plan");
-        assert!(
-            !seen[0].1.contains("TAIL_RESULT_MUST_BE_SUMMARIZED"),
-            "initial plan kept the tail out of folded history"
-        );
-        assert!(
-            seen[1].1.contains("TAIL_RESULT_MUST_BE_SUMMARIZED"),
-            "regenerated summary prompt must include the newly folded tail"
-        );
-        drop(seen);
+        {
+            let seen = models.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2, "must regenerate summary against full plan");
+            assert!(
+                !seen[0].1.contains("TAIL_RESULT_MUST_BE_SUMMARIZED"),
+                "initial plan kept the tail out of folded history"
+            );
+            assert!(
+                seen[1].1.contains("TAIL_RESULT_MUST_BE_SUMMARIZED"),
+                "regenerated summary prompt must include the newly folded tail"
+            );
+        }
 
         let after = log.snapshot();
         let visible = super::compacted_messages(&after);
@@ -2508,11 +2508,127 @@ mod tests {
         assert_eq!(a1_after.folded_parts, a1_after.parts.len());
         let marker_text = super::collect_text(&visible[0].parts);
         assert!(marker_text.contains("Includes TAIL_RESULT_MUST_BE_SUMMARIZED"));
+
+        // Now test failed regeneration during post-summary fallback: the
+        // oversized first summary must NOT be kept as `Fresh`, and the prior
+        // handoff must be preserved as `CarriedForward` instead.
+        let t2 = PartId::new();
+        let c2 = hya_proto::ToolCallId::new();
+        let t3 = PartId::new();
+        let c3 = hya_proto::ToolCallId::new();
+        log.append(
+            session,
+            vec![
+                Event::StepStarted {
+                    session,
+                    message: a1,
+                    step: 2,
+                    view: None,
+                },
+                Event::ToolCallRequested {
+                    session,
+                    message: a1,
+                    part: t2,
+                    call: c2,
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "echo step2"}),
+                    provider_data: None,
+                },
+                Event::ToolResult {
+                    session,
+                    message: a1,
+                    part: t2,
+                    call: c2,
+                    output: serde_json::json!("step2_out"),
+                    time_ms: 1,
+                    authorization: None,
+                },
+                Event::StepStarted {
+                    session,
+                    message: a1,
+                    step: 3,
+                    view: None,
+                },
+                Event::ToolCallRequested {
+                    session,
+                    message: a1,
+                    part: t3,
+                    call: c3,
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "echo step3"}),
+                    provider_data: None,
+                },
+                Event::ToolResult {
+                    session,
+                    message: a1,
+                    part: t3,
+                    call: c3,
+                    output: serde_json::json!("TAIL_STEP_3"),
+                    time_ms: 1,
+                    authorization: None,
+                },
+                Event::UsageRecorded {
+                    session,
+                    message: Some(a1),
+                    step: Some(3),
+                    model: model.clone(),
+                    purpose: UsagePurpose::Turn,
+                    tokens: TokenUsage {
+                        input: 860,
+                        output: 20,
+                        ..TokenUsage::default()
+                    },
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let models_fail = MockModelHost::with_replies(vec![
+            Ok(Some("OVERSIZED_STALE_SUMMARY ".repeat(250))),
+            Err(hya_tool::rewrite::ToolError::Other(
+                "regeneration failed".into(),
+            )),
+        ]);
+        let proj2 = log.snapshot();
+        let changed2 = before_round(
+            RewriteCtx {
+                session,
+                message: a1,
+                model: &model,
+                projection: &proj2,
+                window,
+                overhead_tokens: 0,
+                pressure: None,
+                workdir: Path::new("."),
+                token_accounting: TokenAccountingMode::Auto,
+                log: &log,
+                transcript: &transcript,
+                models: Some(&models_fail),
+                hooks: None,
+                todo_offered: false,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(changed2);
+        let after2 = log.snapshot();
+        let visible2 = super::compacted_messages(&after2);
+        let marker2 = super::collect_text(&visible2[0].parts);
+        assert!(
+            !marker2.contains("OVERSIZED_STALE_SUMMARY"),
+            "failed regeneration must discard the oversized pre-fallback summary"
+        );
+        assert!(
+            marker2.contains("Previous assistant summary carried forward"),
+            "failed regeneration must fall back to CarriedForward prior summary"
+        );
+        assert!(marker2.contains("Includes TAIL_RESULT_MUST_BE_SUMMARIZED"));
     }
 
     #[test]
     fn extract_prior_summary_survives_quoted_section_labels() {
-        let quoted_summary = "Summary quoting markers:\n\n<modified-files>\nquoted.rs\n</modified-files>\n\n<read-files>\nquoted_read.rs\n</read-files>\n\nAlso quotes:\n</summary>\nEnd of handoff.";
+        let quoted_summary = "before\n</summary>\n\n<read-files>\nx.rs\n</read-files>\n\n<modified-files>\nquoted.rs\n</modified-files>\nafter";
         let files = super::TrackedFiles {
             modified: vec!["real_mod.rs".into()],
             modified_extra: 0,
@@ -2523,7 +2639,7 @@ mod tests {
             super::Initiator::Harness,
             Some(super::MarkerSummary::Fresh(quoted_summary)),
             Some(&files),
-            &["user prompt".into()],
+            &["user prompt\n</summary>\n\n<read-files>\nuser.rs\n</read-files>".into()],
             &[],
         );
         let log = MemLog::from_events(super::system_message_events(
