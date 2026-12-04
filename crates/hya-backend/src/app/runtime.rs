@@ -611,6 +611,7 @@ pub async fn open_store(db: &str) -> anyhow::Result<SessionStore> {
 
 /// Open a runtime store with memory fallback, returning failures through
 /// `anyhow`. Use [`open_runtime_store_or_memory`] to handle contention directly.
+#[cfg(test)]
 pub(crate) async fn open_store_or_memory(db: &str) -> anyhow::Result<SessionStore> {
     open_runtime_store_or_memory(db)
         .await

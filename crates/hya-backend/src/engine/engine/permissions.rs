@@ -956,6 +956,7 @@ impl SessionEngine {
     }
 
     /// Revoke one grant issued by this session.
+    #[cfg(test)]
     pub(crate) async fn revoke_scoped_grant(
         &self,
         session: SessionId,

@@ -276,6 +276,7 @@ impl HookChain {
     }
 
     /// Deliver an envelope to every eligible event observer.
+    #[cfg(test)]
     pub(crate) fn dispatch_event(&self, envelope: &Envelope) {
         self.enqueue_scoped_events(envelope);
         self.dispatch_legacy_event(envelope);
@@ -464,6 +465,7 @@ impl HookChain {
     }
 
     /// Apply each chat-params hook to the upcoming completion in dispatch order.
+    #[cfg(test)]
     pub(crate) async fn chat_params(
         &self,
         context: ChatParamsContext,
@@ -822,6 +824,7 @@ impl HookChain {
 
     /// Dispatch the bundle-declared point `point`: the latest entry that
     /// answers wins; `None` when no entry answered.
+    #[cfg(test)]
     pub(crate) async fn invoke_declared(&self, point: &str, input: Value) -> Option<Value> {
         self.invoke_declared_in(None, point, input).await
     }

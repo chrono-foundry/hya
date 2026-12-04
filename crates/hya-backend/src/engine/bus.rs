@@ -179,6 +179,7 @@ impl EventBus {
     }
 
     /// Number of active host observers.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn receiver_count(&self) -> usize {
         self.inner

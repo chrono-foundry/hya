@@ -514,24 +514,28 @@ impl RuntimeSourceSkill {
     }
 
     /// Stable resource id used in bundle resource views.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn stable_id(&self) -> &str {
         &self.stable_id
     }
 
     /// Bundle or plugin-local Skill id.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn local_id(&self) -> &str {
         &self.local_id
     }
 
     /// Declared SHA-256 digest of the complete Skill content.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn digest(&self) -> &str {
         &self.digest
     }
 
     /// Complete Skill Markdown declaration bytes.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn content(&self) -> &str {
         &self.content
@@ -630,6 +634,7 @@ impl RuntimeSource {
     }
 
     /// The session permission modes this source declares.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn permission_modes(
         &self,

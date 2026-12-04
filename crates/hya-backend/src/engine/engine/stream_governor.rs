@@ -98,6 +98,7 @@ pub(crate) struct AdmissionMetrics {
     /// Permits held now.
     pub active: u32,
     /// Requests queued now.
+    #[cfg(test)]
     pub queue_depth: usize,
     /// Cumulative time in queue, including cancelled and timed-out waits.
     pub wait_micros: u64,
@@ -106,6 +107,7 @@ pub(crate) struct AdmissionMetrics {
 }
 
 /// Stream, step and tool metrics at one depth.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DepthAdmissionMetrics {
     /// Stream pool.
@@ -670,6 +672,7 @@ impl SessionEngine {
     }
 
     /// Snapshot admission counters and occupancy for each depth, starting at root.
+    #[cfg(test)]
     pub(crate) fn stream_governor_metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
         self.stream_governor.state().pools.each_ref().map(|pools| {
             let read = |resource: Resource| {

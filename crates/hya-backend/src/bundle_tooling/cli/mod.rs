@@ -333,6 +333,7 @@ pub(crate) type FindBackend =
 ///
 /// # Errors
 /// The subcommand fails; the message says why.
+#[cfg(test)]
 pub(crate) async fn run(
     command: BundleCommand,
     db: String,

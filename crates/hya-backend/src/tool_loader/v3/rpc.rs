@@ -1,15 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+#[cfg(test)]
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::{future::Future, pin::Pin, ptr};
 
 use hya_native_v3_wire::domain::SessionId;
+#[cfg(test)]
+use hya_native_v3_wire::rpc::FrameBatch;
 use hya_native_v3_wire::{
     handles::{HandleIdentity, HandleTable},
     panic::{contain, contain_future},
-    rpc::{CallError, FrameBatch, Method, Packet, WireMessage},
+    rpc::{CallError, Method, Packet, WireMessage},
 };
 
 pub(super) type HostObject = Arc<dyn std::any::Any + Send + Sync>;
@@ -123,15 +126,19 @@ impl From<Reply> for Result<Payload, CallError> {
 #[derive(Debug)]
 pub(crate) struct Frame {
     /// ID of the originating call.
+    #[cfg(test)]
     pub call_id: u64,
     /// Number of credits consumed.
+    #[cfg(test)]
     pub item_count: u64,
     /// Encoded batch and attachments.
+    #[cfg(test)]
     pub payload: Payload,
 }
 
 impl Frame {
     /// Decode a received counted stream batch using the call encoding.
+    #[cfg(test)]
     pub(crate) fn decode<M: WireMessage>(
         self,
         encoding: u32,
@@ -383,6 +390,7 @@ impl Incoming {
     }
 
     /// Encode and send a batch after the caller grants its item credits.
+    #[cfg(test)]
     pub(crate) async fn send_typed_frame<M: WireMessage>(
         &self,
         batch: FrameBatch<M, super::Attachment>,
@@ -1123,6 +1131,7 @@ impl Outbound {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn grant(&self, id: u64, credits: u64) -> ffi::StatusCode {
         let state = lock(&self.state);
         if state
@@ -1138,6 +1147,7 @@ impl Outbound {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn release(&self, handles: &[ffi::Handle]) -> ffi::StatusCode {
         self.release_inner(handles, false)
     }
@@ -1193,15 +1203,18 @@ unsafe extern "C" fn outbound_frame(
     // still owns the raw Arc. Received slices are valid through this callback.
     let call = unsafe { &*user.cast::<OutboundCall>() };
     let result = contain(&call.owner.bundle_id, || {
-        if let Some(payload) = unsafe { receive(message, attachments, &call.owner.slabs) }
+        if let Some(_payload) = unsafe { receive(message, attachments, &call.owner.slabs) }
             && let CompletionSink::Stream(send) = &call.result
             && id == call.id
             && item_count != 0
         {
             let _ = send.send(Delivery::Frame(Frame {
+                #[cfg(test)]
                 call_id: id,
+                #[cfg(test)]
                 item_count,
-                payload,
+                #[cfg(test)]
+                payload: _payload,
             }));
         }
     });

@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use hya_provider::{OAuthHttpClient, ProviderAuthFlow, ReqwestOAuthHttpClient, SecretString};
 
-use crate::app::auth::{AuthCredential, CachedAuth, OAuthCredential, cached_auth};
+#[cfg(test)]
+use crate::app::auth::cached_auth;
+use crate::app::auth::{AuthCredential, CachedAuth, OAuthCredential};
 
 use super::{OAuthError, is_expired};
 
@@ -47,6 +49,7 @@ pub(crate) struct OAuthStatus {
 }
 
 /// Ensure a valid access token under an explicit data directory.
+#[cfg(test)]
 pub(crate) async fn ensure_access_token_in(
     dir: &Path,
     provider: &str,
@@ -88,7 +91,8 @@ pub(crate) async fn ensure_access_token_cached(
     }
 }
 
-/// [`force_refresh_access_token`] under an explicit data directory.
+/// Force-refresh an access token under an explicit data directory.
+#[cfg(test)]
 pub(crate) async fn force_refresh_access_token_in(
     dir: &Path,
     provider: &str,

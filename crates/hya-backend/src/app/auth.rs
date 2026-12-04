@@ -966,6 +966,7 @@ impl JsonFileCredentialStore {
 
     /// Remove one account. When it was active, the lowest signed-in id becomes
     /// active. Returns the removed credential, or `None` for an unknown account.
+    #[cfg(test)]
     pub(crate) fn remove_account(
         &self,
         provider: &str,
@@ -1183,11 +1184,13 @@ pub(crate) fn default_store() -> io::Result<JsonFileCredentialStore> {
 }
 
 /// Save a plain API token for `provider` in the given data directory.
+#[cfg(test)]
 pub(crate) fn save_token_in(dir: &Path, provider: &str, token: &str) -> io::Result<u32> {
     save_credential_in(dir, provider, &api_credential(token))
 }
 
 /// Save a full credential for `provider` in the given data directory.
+#[cfg(test)]
 pub(crate) fn save_credential_in(
     dir: &Path,
     provider: &str,
@@ -1202,6 +1205,7 @@ pub(crate) fn list_tokens_in(dir: &Path) -> io::Result<Vec<String>> {
 }
 
 /// Remove the credential for `provider` from the given data directory.
+#[cfg(test)]
 pub(crate) fn remove_token_in(dir: &Path, provider: &str) -> io::Result<bool> {
     JsonFileCredentialStore::new(auth_file_in(dir)).remove(provider)
 }

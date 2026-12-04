@@ -22,6 +22,7 @@ use super::control::{self, Scope};
 use super::host_services::{HOST_MESSAGE_BYTES, body};
 use super::rpc::next_call_id;
 pub(super) mod batch;
+#[cfg(test)]
 pub(crate) use batch::ToolBatchMetrics;
 
 use super::{Attachment, CallOptions, EventStager, LoadedV3, V3Client};

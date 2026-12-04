@@ -86,7 +86,7 @@ struct AdmittedScopeWork {
 /// Acquire it before publishing work as runnable and retain it until completion.
 #[must_use = "dropping the lease ends the work's scope and busy admission"]
 pub(crate) struct SessionScopeWorkLease {
-    binding: TurnBinding,
+    _binding: TurnBinding,
     session: SessionId,
     work: Arc<Mutex<HashMap<SessionId, AdmittedScopeWork>>>,
     bus: crate::engine::EventBus,
@@ -95,9 +95,10 @@ pub(crate) struct SessionScopeWorkLease {
 
 impl SessionScopeWorkLease {
     /// The active catalog binding for the duration of the work.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn binding(&self) -> &TurnBinding {
-        &self.binding
+        &self._binding
     }
 
     /// Cancellation of admitted background work on this session.
@@ -259,7 +260,7 @@ impl SessionEngine {
                 .publish_activity(crate::engine::SessionActivity::ServiceProbe(session));
         }
         Ok(SessionScopeWorkLease {
-            binding,
+            _binding: binding,
             session,
             work: Arc::clone(work),
             bus: self.bus.clone(),

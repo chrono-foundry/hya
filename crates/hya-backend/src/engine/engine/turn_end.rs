@@ -256,6 +256,7 @@ impl SessionEngine {
     /// `deadline`) for it to close its own message; a turn still running at
     /// the deadline has its open messages closed here, as a drain would.
     /// `false` when the session had no active turn.
+    #[cfg(test)]
     pub(crate) async fn stop_turn(
         &self,
         session: SessionId,

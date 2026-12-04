@@ -197,6 +197,7 @@ impl AppState {
     }
 
     /// Number of resync frames emitted to SSE and gRPC clients after lag.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn gap_fill_requests(&self) -> u64 {
         self.server

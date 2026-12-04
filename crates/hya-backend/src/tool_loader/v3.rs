@@ -47,7 +47,7 @@ pub(crate) use payload::Payload;
 pub use payload::{Attachment, Slab};
 #[cfg(unix)]
 pub(crate) use rpc::{
-    Call, CallOptions, EventStager, HostDispatch, HostRpc, Incoming, Reply, reserve_v3_scope_token,
+    Call, CallOptions, EventStager, HostRpc, Incoming, Reply, reserve_v3_scope_token,
 };
 
 /// The native ABI major used by the C loader.
@@ -109,7 +109,7 @@ pub(crate) struct LoadedV3 {
     pub registrations: Vec<(u32, u64)>,
     /// Host-to-bundle conduits granted during negotiation.
     pub conduits: Vec<hya_native_v3_wire::wire::handshake::ConduitGrant>,
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     grants: Vec<hya_native_v3_wire::wire::handshake::InterfaceGrant>,
     #[cfg(unix)]
     lifecycle: std::sync::Arc<generation::Lifecycle>,
@@ -118,6 +118,7 @@ pub(crate) struct LoadedV3 {
 #[cfg(unix)]
 impl LoadedV3 {
     /// Whether the bundle negotiated a reverse interface.
+    #[cfg(test)]
     pub(crate) fn granted(&self, id: u32) -> bool {
         self.grants.iter().any(|grant| grant.interface_id == id)
     }

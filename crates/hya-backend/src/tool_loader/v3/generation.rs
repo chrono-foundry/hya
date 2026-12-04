@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hya_native_v3_wire::domain::SessionId;
+#[cfg(test)]
+use hya_native_v3_wire::rpc::FrameBatch;
 use hya_native_v3_wire::{
     dispatch,
     handles::{HandleIdentity, HandleTable},
     panic::contain,
-    rpc::{CallError, FrameBatch, Method, Packet, WireMessage},
+    rpc::{CallError, Method, Packet, WireMessage},
     wire,
 };
 use prost::Message as _;
@@ -344,6 +346,7 @@ unsafe extern "C" fn release_handles(ctx: *mut c_void, ids: *const ffi::Handle, 
 }
 
 /// Started typed call using the counted C invocation slots.
+#[cfg(test)]
 pub(crate) struct CountedCall<O> {
     call: Call,
     encoding: u32,
@@ -351,6 +354,7 @@ pub(crate) struct CountedCall<O> {
     output: std::marker::PhantomData<fn() -> O>,
 }
 
+#[cfg(test)]
 impl<O: WireMessage> CountedCall<O> {
     /// Grant additional item credits to this call.
     pub(crate) fn grant(&self, credits: u64) -> Result<(), CallError> {
@@ -378,6 +382,7 @@ pub(crate) struct V3Client {
 
 impl V3Client {
     /// Snapshot counters for the tool conduit transport in this generation.
+    #[cfg(test)]
     pub(crate) fn tool_batch_metrics(&self) -> super::tool::ToolBatchMetrics {
         self.outbound.tool_metrics.snapshot()
     }
@@ -418,6 +423,7 @@ impl V3Client {
 
     /// Start a typed invocation with zero item credits. Frame callbacks run in
     /// order on the blocking pool before the typed terminal reply is ready.
+    #[cfg(test)]
     pub(crate) fn invoke_counted<I: WireMessage, O: WireMessage, F: WireMessage>(
         &self,
         method: Method<I, O>,
@@ -475,6 +481,7 @@ impl V3Client {
 
     /// Start a tool after-hook with authority to stage extension events in its
     /// pending result transaction. The C token expires with this call.
+    #[cfg(test)]
     pub(crate) fn invoke_for_staged_session(
         &self,
         session: SessionId,
@@ -523,6 +530,7 @@ impl V3Client {
     }
 
     /// Add available item credits to one live stream.
+    #[cfg(test)]
     pub(crate) fn grant(&self, call_id: u64, credits: u64) -> ffi::StatusCode {
         self.outbound.grant(call_id, credits)
     }
@@ -537,6 +545,7 @@ impl V3Client {
 
     /// Release one handle (`&[handle]`) or a batch in its owning generation.
     /// Registered service handles are held until lifecycle teardown.
+    #[cfg(test)]
     pub(crate) fn release_handles(&self, handles: &[HandleIdentity]) -> ffi::StatusCode {
         if handles
             .iter()

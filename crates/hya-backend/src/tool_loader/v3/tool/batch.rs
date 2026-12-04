@@ -303,6 +303,7 @@ pub(super) fn options(encoding: u32) -> CallOptions {
 }
 
 /// Counters for the native tool transport in one generation.
+#[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ToolBatchMetrics {
     /// Effects requests sent.
@@ -327,6 +328,7 @@ pub(in crate::tool_loader::v3) struct Metrics {
 }
 
 impl Metrics {
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> ToolBatchMetrics {
         ToolBatchMetrics {
             effects: self.effects.load(Relaxed),

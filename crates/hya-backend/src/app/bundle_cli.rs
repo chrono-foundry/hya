@@ -107,6 +107,7 @@ fn contributions_of(active: &ActiveBundles) -> Vec<CliContribution> {
 /// # Errors
 /// Active bundle resolution, native library loading, endpoint lookup, or the
 /// handler invocation fails.
+#[cfg(test)]
 pub(crate) async fn invoke_read_only_bundle_api(
     bundle_id: &str,
     api_id: &str,

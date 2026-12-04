@@ -112,7 +112,9 @@ pub use revert::RevertOutcome;
 pub use revert::RevertTarget;
 pub use scope_binding::BundleRefresh;
 pub use scope_binding::CatalogScopeCacheConfig;
-pub(crate) use stream_governor::{DepthAdmissionMetrics, StreamGovernorPolicy};
+#[cfg(test)]
+pub(crate) use stream_governor::DepthAdmissionMetrics;
+pub(crate) use stream_governor::StreamGovernorPolicy;
 pub use turn_end::{DRAIN_DEADLINE, TurnDrainReport};
 pub use turn_gate::{AdmittedTurn, TurnLease, TurnOutcome, TurnOutcomeWatch};
 

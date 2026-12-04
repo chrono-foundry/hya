@@ -180,6 +180,7 @@ pub(crate) struct FileCapture(Capture);
 
 impl FileCapture {
     /// Capture a tool's reads or potential writes before execution.
+    #[cfg(test)]
     pub(crate) async fn full(tool: &str, input: &Value, workdir: &Path) -> Self {
         Self::full_watched(tool, input, workdir, &super::WorkspaceWatches::default()).await
     }

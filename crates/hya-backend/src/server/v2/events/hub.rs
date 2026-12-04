@@ -53,6 +53,7 @@ impl FrameHub {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn gap_fill_requests(&self) -> u64 {
         self.gap_fill_requests.load(Ordering::Relaxed)
     }
