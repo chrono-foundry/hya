@@ -407,6 +407,7 @@ async fn agent_models_crud_config_body_scope_and_error_codes() {
         .find(|row| row["agentId"] == "general")
         .unwrap();
     assert_eq!(general["source"], json!("AGENT_MODEL_SOURCE_DEFAULT"));
+    assert_eq!(general["effortSource"], json!("AGENT_EFFORT_SOURCE_NONE"));
     let set = ok_put(
         &app,
         "/v2/agent-models/general",

@@ -545,6 +545,14 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         "/v2/agent-models",
         sd.clone()
     );
+    let rows = AgentModelsClient::new(ch.clone())
+        .list_agent_models(pb::ListAgentModelsRequest::default())
+        .await
+        .unwrap()
+        .into_inner()
+        .agents;
+    let general = rows.iter().find(|row| row.agent_id == "general").unwrap();
+    assert_eq!(general.effort_source, pb::AgentEffortSource::None as i32);
     check!(
         CatalogClient::list_agents,
         ListAgentsRequest,

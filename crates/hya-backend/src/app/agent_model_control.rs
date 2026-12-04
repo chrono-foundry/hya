@@ -570,6 +570,7 @@ impl PersistentAgentModelControl {
             source: source as i32,
             configuration,
             session_override,
+            effort_source: pb::AgentEffortSource::None as i32,
             ..Default::default()
         }
     }
