@@ -83,8 +83,7 @@ expect_failure "SessionStore revision 2 unavailable (host revision Some(1)" \
 run "$host" --host-profile additive "$matrix/requires-revision-2.$lib"
 
 if [[ $mode == --cross-compiler ]]; then
-  # The workspace pins nightly with -Zthreads; stable rejects -Z flags.
-  run env RUSTFLAGS="${RUSTFLAGS//-Zthreads=8/}" cargo "+$msrv" build --locked -p hya-backend --bin hya-abi-v3-conformance --example conformance_v3
+  run cargo "+$msrv" build --locked -p hya-backend --bin hya-abi-v3-conformance --example conformance_v3
   cp "$CARGO_TARGET_DIR/debug/hya-abi-v3-conformance" "$matrix/host-msrv"
   cp "$CARGO_TARGET_DIR/debug/examples/libconformance_v3.$lib" "$matrix/rust-msrv.$lib"
   run "$host" "$matrix/rust-msrv.$lib"

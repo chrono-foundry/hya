@@ -6,7 +6,7 @@ Welcome! This guide covers what you need installed to build Hya locally and the 
 
 ## 1. Prerequisites & first build
 
-- **Rust nightly `2026-11-25`** (pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) with `rustfmt` and `clippy`; `.cargo/config.toml` adds `-Zthreads=8` for a parallel compiler frontend). The code uses no nightly features: workspace MSRV is `1.91`, Rust edition `2024`, Cargo resolver `3`. Building with a stable toolchain needs `RUSTFLAGS=` set to drop `-Zthreads`.
+- **Rust `1.100.1`** (pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) with `rustfmt` and `clippy`; workspace MSRV is `1.91`, Rust edition `2024`, Cargo resolver `3`)
 - **Bun `1.4.2`+** (runs `packages/hya-tui`, `packages/hya-tui-web`, `packages/hya-tui-sdk`, and the Bun/Claude plugin adapters)
 - **Git** (plus standard C/OpenSSL build headers on Linux: `build-essential pkg-config libssl-dev`)
 

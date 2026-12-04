@@ -241,7 +241,7 @@ Full documentation is published at **[chrono-foundry.github.io/hya/docs](https:/
 
 ## Development
 
-Prerequisites: **Rust nightly `2026-11-25`** (pinned in `rust-toolchain.toml` for its faster compiler and parallel frontend; the code stays stable Rust with MSRV `1.91`, edition 2024), **Bun `1.4.2`+**, and standard C/OpenSSL build headers on Linux (`build-essential pkg-config libssl-dev`).
+Prerequisites: **Rust `1.100.1`** (pinned in `rust-toolchain.toml`; MSRV `1.91`, edition 2024), **Bun `1.4.2`+**, and standard C/OpenSSL build headers on Linux (`build-essential pkg-config libssl-dev`).
 
 ```sh
 git clone https://github.com/chrono-foundry/hya.git
