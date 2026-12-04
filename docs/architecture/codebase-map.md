@@ -32,7 +32,7 @@ publishes independent bundle releases.
 
 ## Rust workspace crates (`crates/`)
 
-Lower-level crates never depend on `hya-backend` or frontend packages. `hya-proto` stays dependency-light, `hya-relay` does not depend on runtime crates.
+Lower-level crates never depend on `hya-backend` or frontend packages. `hya-native-v3-wire`, the domain model behind `hya-proto`, stays dependency-light (no async runtime without its `bundle-runtime` feature); `hya-relay` does not depend on runtime crates.
 
 | Crate | Role |
 | --- | --- |
@@ -98,7 +98,7 @@ flowchart BT
 
 | If you are changing... | Edit here |
 | --- | --- |
-| A wire `Event` / `Event::Extension`, ID type, or `Projection` folding rule | `crates/hya-native-v3-wire/src/domain` (and the v3 codec in `src/conversion.rs`) |
+| A wire `Event` / `Event::Extension`, ID type, or `Projection` folding rule | `crates/hya-native-v3-wire/src/domain` (and the v3 codec in `crates/hya-native-v3-wire/src/codec.rs`) |
 | A `/v2` HTTP route, gRPC method, or error code | `proto/hya/v2/*.proto` → run `cargo run -p xtask -- gen-api` → `crates/hya-server` |
 | An LLM provider encoder/decoder or capability check | `crates/hya-provider` (contract, transport, OpenAI-compatible) or its `provider-*` in the official bundle repository bundle |
 | One of the 8 bare-mode core tools (`read`/`write`/`edit`/`bash`/`grep`/`todo`/`rewrite`/`skill`) or `Rewrite` rules | `crates/hya-core/src/kernel` |
