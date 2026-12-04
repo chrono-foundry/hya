@@ -474,17 +474,8 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
     );
 }
 
-/// Records the depth `tool.visibility` and `model.stream.permit` see, and
-/// when the stream permit is dropped.
+/// Records the depth `tool.visibility` sees.
 struct DepthProbe(Arc<std::sync::Mutex<Vec<String>>>);
-
-struct PermitDrop(Arc<std::sync::Mutex<Vec<String>>>);
-
-impl Drop for PermitDrop {
-    fn drop(&mut self) {
-        self.0.lock().unwrap().push("permit released".into());
-    }
-}
 
 #[async_trait]
 impl hya_tool::host_runtime::NativeHook for DepthProbe {
@@ -493,10 +484,7 @@ impl hya_tool::host_runtime::NativeHook for DepthProbe {
     }
 
     fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-        &[
-            hya_tool::host_runtime::HookPoint::ToolVisibility,
-            hya_tool::host_runtime::HookPoint::ModelStreamPermit,
-        ]
+        &[hya_tool::host_runtime::HookPoint::ToolVisibility]
     }
 
     async fn tool_visibility(
@@ -510,25 +498,10 @@ impl hya_tool::host_runtime::NativeHook for DepthProbe {
             .push(format!("visibility depth {}", input.depth));
         Ok(hya_tool::host_runtime::ToolVisibilityOutcome::Preserve)
     }
-
-    async fn model_stream_permit(
-        &self,
-        input: hya_tool::host_runtime::NativeStreamPermitInput,
-    ) -> Result<Option<hya_tool::host_runtime::NativeStreamPermit>, hya_tool::host_runtime::HostError>
-    {
-        self.0.lock().unwrap().push(format!(
-            "permit depth {} root {}",
-            input.depth,
-            input.root == input.session
-        ));
-        Ok(Some(hya_tool::host_runtime::NativeStreamPermit(Box::new(
-            PermitDrop(Arc::clone(&self.0)),
-        ))))
-    }
 }
 
 #[tokio::test]
-async fn child_turns_report_their_depth_and_release_stream_permits_per_round() {
+async fn child_turns_report_their_depth() {
     let mut fx = fixture(1, false).await;
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     fx.engine = fx
@@ -537,11 +510,6 @@ async fn child_turns_report_their_depth_and_release_stream_permits_per_round() {
         .with_hooks(Arc::new(DepthProbe(Arc::clone(&seen))));
     driven(&fx, &FencedSidecars::default()).await.unwrap();
     let seen = seen.lock().unwrap();
-    let (visibility, permits): (Vec<_>, Vec<_>) = seen
-        .iter()
-        .map(String::as_str)
-        .partition(|line| line.starts_with("visibility"));
-    assert!(!visibility.is_empty());
-    assert!(visibility.iter().all(|line| *line == "visibility depth 1"));
-    assert_eq!(permits, ["permit depth 1 root false", "permit released"]);
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|line| *line == "visibility depth 1"));
 }

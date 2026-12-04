@@ -245,26 +245,12 @@ impl NativeHook for LifecycleHook {
 
     fn hook_points(&self) -> &[HookPoint] {
         &[
-            HookPoint::ModelStreamPermit,
             HookPoint::TurnStop,
             HookPoint::SessionClose,
             HookPoint::HeadlessRun,
             HookPoint::SessionRestore,
             HookPoint::RuntimeRestored,
         ]
-    }
-
-    async fn model_stream_permit(
-        &self,
-        input: NativeStreamPermitInput,
-    ) -> Result<Option<NativeStreamPermit>, HostError> {
-        self.record("permit");
-        let calls = Arc::clone(&self.calls);
-        let name = self.name;
-        Ok(Some(NativeStreamPermit(Box::new(DropRecorder {
-            calls,
-            line: format!("{name}:released:{}", input.depth),
-        }))))
     }
 
     async fn turn_stop(&self, _input: NativeTurnStopInput) -> Result<bool, HostError> {
@@ -306,20 +292,6 @@ impl NativeHook for LifecycleHook {
     }
 }
 
-struct DropRecorder {
-    calls: Arc<std::sync::Mutex<Vec<String>>>,
-    line: String,
-}
-
-impl Drop for DropRecorder {
-    fn drop(&mut self) {
-        self.calls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(std::mem::take(&mut self.line));
-    }
-}
-
 #[tokio::test]
 async fn lifecycle_points_fan_out_and_close_refusals_run_latest_first() {
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -333,26 +305,6 @@ async fn lifecycle_points_fan_out_and_close_refusals_run_latest_first() {
     let chain = HookChain::of_hooks([hook("first", true), hook("second", false)]);
     let session = SessionId::new();
     let taken = || std::mem::take(&mut *calls.lock().unwrap_or_else(|e| e.into_inner()));
-
-    let permits = chain
-        .model_stream_permit(NativeStreamPermitInput {
-            session,
-            root: session,
-            depth: 1,
-        })
-        .await
-        .unwrap();
-    assert_eq!(permits.len(), 2);
-    drop(permits);
-    assert_eq!(
-        taken(),
-        [
-            "first:permit",
-            "second:permit",
-            "first:released:1",
-            "second:released:1"
-        ]
-    );
 
     let refused = chain
         .session_close(NativeSessionCloseInput { session })

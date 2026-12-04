@@ -133,6 +133,7 @@ pub(crate) struct CodeTool {
 /// events to the store and publish on the bus; observers never write the log.
 ///
 /// Clones share execution handles and live provider publications.
+#[derive(Clone)]
 pub struct SessionEngine {
     workspace_watches: crate::core::kernel::WorkspaceWatches,
     store: SessionStore,
@@ -181,46 +182,6 @@ pub struct SessionEngine {
     round_retry_waits: &'static [Duration],
     /// Off-thread FIFO dispatcher for `HookPoint::EventObserve` hooks.
     event_observers: Arc<events::EventObserverDispatcher>,
-}
-
-impl Clone for SessionEngine {
-    fn clone(&self) -> Self {
-        Self {
-            workspace_watches: self.workspace_watches.clone(),
-            store: self.store.clone(),
-            pure_context: self.pure_context,
-            providers: self.providers.clone(),
-            global_reasoning: self.global_reasoning,
-            code_tool: self.code_tool.clone(),
-            model_fallbacks: self.model_fallbacks.clone(),
-            model_categories: self.model_categories.clone(),
-            runtime: self.runtime.clone(),
-            catalog_refresh: self.catalog_refresh.clone(),
-            scope_invalidations: Arc::clone(&self.scope_invalidations),
-            permission: self.permission.clone(),
-            session_permissions: Arc::clone(&self.session_permissions),
-            interaction: self.interaction.clone(),
-            service_leases: self.service_leases.clone(),
-            native_services: Arc::clone(&self.native_services),
-            artifacts: self.artifacts,
-            bus: self.bus.clone(),
-            token_accounting: self.token_accounting.clone(),
-            hooks: Arc::clone(&self.hooks),
-            session_bundle_hooks: Arc::clone(&self.session_bundle_hooks),
-            transient_state: Arc::clone(&self.transient_state),
-            staged_events: Arc::clone(&self.staged_events),
-            tool_completion: Arc::clone(&self.tool_completion),
-            sidecar_environment: self.sidecar_environment.clone(),
-            fenced_sidecars: self.fenced_sidecars.clone(),
-            runtime_owner: self.runtime_owner,
-            turn_gate: Arc::clone(&self.turn_gate),
-            bundle_session_idle: self.bundle_session_idle,
-            stream_governor: Arc::clone(&self.stream_governor),
-            permission_mode_revisions: self.permission_mode_revisions.clone(),
-            round_retry_waits: self.round_retry_waits,
-            event_observers: Arc::clone(&self.event_observers),
-        }
-    }
 }
 
 impl SessionEngine {
