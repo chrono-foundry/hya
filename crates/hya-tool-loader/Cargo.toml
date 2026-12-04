@@ -43,6 +43,11 @@ hya-provider-test-support = { workspace = true }
 path = "../hya-native-v3-wire"
 features = ["bundle-runtime"]
 
+[[bin]]
+name = "hya-abi-v3-conformance"
+path = "src/bin/hya-abi-v3-conformance.rs"
+test = false
+
 [[example]]
 name = "conformance_v3"
 path = "tests/fixtures/conformance.rs"

@@ -112,7 +112,6 @@ fn integration_tests_are_consolidated() {
     let isolated: BTreeSet<&str> = [
         "crates/hya-app/tests/bundle_registry_fault_injection.rs",
         "crates/hya-app/tests/counters/main.rs",
-        "crates/hya-backend/tests/update_abi.rs",
         "crates/hya-bundle-sdk/tests/contract.rs",
         "crates/hya-bundle-trust/tests/verification.rs",
         "crates/hya-bundle/tests/prepared_only_runtime.rs",

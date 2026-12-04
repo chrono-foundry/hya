@@ -23,6 +23,8 @@ mod serve_grpc;
 mod serve_lock;
 mod serve_relay;
 mod sessions_cli;
+#[cfg(unix)]
+mod update_abi;
 mod workflow_cli;
 
 #[test]

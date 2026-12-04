@@ -1,7 +1,7 @@
 //! Exercise the update CLI against local release and bundle mirrors.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
+use super::common::hya_bin;
 use std::{
     fs,
     io::Cursor,
@@ -202,13 +202,6 @@ fn publish(registry: &Path, name: &str, bytes: &[u8]) {
         &registry.join(format!("v2/bundles/test/{name}.json")),
         manifest.to_string(),
     );
-}
-
-/// Archived nextest runs move the binary; prefer the runtime path.
-fn hya_bin() -> String {
-    std::env::var("NEXTEST_BIN_EXE_hya")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_hya"))
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hya").to_owned())
 }
 
 #[tokio::test]
