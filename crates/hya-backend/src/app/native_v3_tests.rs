@@ -1311,6 +1311,30 @@ async fn catalogs_hooks_and_event_observation_round_trip() {
     assert!(
         matches!(frame.message.envelope.unwrap().event.unwrap().payload, Some(w::event::Payload::Extension(event)) if event.kind == "observe")
     );
+    // Another bundle cannot publish live events under this bundle's namespace.
+    let foreign = f.foreign_peer();
+    assert_eq!(
+        unary(
+            &foreign.client(),
+            event_bus::PUBLISH_EXTENSION,
+            json_body(
+                h::PublishExtensionRequest {
+                    session: f.session(),
+                    bundle: ID.into(),
+                    kind: "forged".into(),
+                    payload: None,
+                },
+                |req, r| req.payload = Some(r),
+                json!("event"),
+            ),
+            ENCODING_PROTOBUF,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        STATUS_PERMISSION_DENIED
+    );
+    foreign.shutdown().await;
     f.loaded.shutdown().await;
 }
 
