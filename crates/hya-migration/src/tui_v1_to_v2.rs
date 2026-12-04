@@ -20,7 +20,6 @@ use serde_json::{Map as JsonMap, Value as JsonValue, json};
 use toml::Table as TomlTable;
 use toml::Value as TomlValue;
 
-use crate::backup::{ArtifactKind, BackupTarget, atomic_write_bytes};
 use crate::bundle_ids::{BundleIdRemap, remap_bundle_id};
 use crate::error::{MigrationError, Result};
 
@@ -84,12 +83,9 @@ pub struct TuiMigrationReport {
     pub tui_toml_migrated: bool,
     /// Whether `tui.json` was written.
     pub tui_json_migrated: bool,
-    /// Diagnostics and conversion notes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
 }
 
-/// Planned TUI file mutations so backups can be captured before writing.
+/// The v1-to-v2 `tui.toml`/`tui.json` rewrites the config v3 plan builds on.
 #[derive(Clone, Debug)]
 pub struct TuiMigrationPlan {
     /// Path to `tui.toml`.
@@ -102,33 +98,6 @@ pub struct TuiMigrationPlan {
     pub new_tui_json: Option<String>,
     /// Diagnostics and conversion notes.
     pub notes: Vec<String>,
-}
-
-impl TuiMigrationPlan {
-    /// Whether either file will be updated.
-    #[must_use]
-    pub fn needs_migration(&self) -> bool {
-        self.new_tui_toml.is_some() || self.new_tui_json.is_some()
-    }
-
-    /// Files that will be modified by this plan.
-    #[must_use]
-    pub fn backup_targets(&self) -> Vec<BackupTarget> {
-        let mut out = Vec::new();
-        if self.new_tui_toml.is_some() {
-            out.push(BackupTarget {
-                path: self.tui_toml_path.clone(),
-                kind: ArtifactKind::TuiToml,
-            });
-        }
-        if self.new_tui_json.is_some() {
-            out.push(BackupTarget {
-                path: self.tui_json_path.clone(),
-                kind: ArtifactKind::TuiJson,
-            });
-        }
-        out
-    }
 }
 
 /// Map a legacy hardcoded domain pane kind to its v2 dynamic bundle panel key.
@@ -167,53 +136,6 @@ pub fn plan_tui_migration(tui_toml_path: &Path, tui_json_path: &Path) -> Result<
         tui_json_path: tui_json_path.to_path_buf(),
         new_tui_json,
         notes,
-    })
-}
-
-/// Apply a precomputed [`TuiMigrationPlan`] atomically.
-pub fn apply_tui_plan(plan: &TuiMigrationPlan, dry_run: bool) -> Result<TuiMigrationReport> {
-    if !plan.needs_migration() {
-        return Ok(TuiMigrationReport {
-            tui_toml_migrated: false,
-            tui_json_migrated: false,
-            notes: plan.notes.clone(),
-        });
-    }
-    if dry_run {
-        let mut notes = plan.notes.clone();
-        if plan.new_tui_toml.is_some() {
-            notes.push(format!(
-                "dry-run: would update `{}`",
-                plan.tui_toml_path.display()
-            ));
-        }
-        if plan.new_tui_json.is_some() {
-            notes.push(format!(
-                "dry-run: would update `{}`",
-                plan.tui_json_path.display()
-            ));
-        }
-        return Ok(TuiMigrationReport {
-            tui_toml_migrated: false,
-            tui_json_migrated: false,
-            notes,
-        });
-    }
-
-    let mut tui_toml_migrated = false;
-    let mut tui_json_migrated = false;
-    if let Some(content) = &plan.new_tui_toml {
-        atomic_write_bytes(&plan.tui_toml_path, content.as_bytes())?;
-        tui_toml_migrated = true;
-    }
-    if let Some(content) = &plan.new_tui_json {
-        atomic_write_bytes(&plan.tui_json_path, content.as_bytes())?;
-        tui_json_migrated = true;
-    }
-    Ok(TuiMigrationReport {
-        tui_toml_migrated,
-        tui_json_migrated,
-        notes: plan.notes.clone(),
     })
 }
 

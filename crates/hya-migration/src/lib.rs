@@ -292,13 +292,11 @@ pub async fn run_migration(targets: &MigrationTargets, options: &RunOptions) -> 
     let config = ConfigMigrationReport {
         path: targets.config.with_file_name("config.toml"),
         migrated: applied(ArtifactKind::ConfigToml),
-        bundle_configs_written: Vec::new(),
         notes: plan.notes,
     };
     let tui = TuiMigrationReport {
         tui_toml_migrated: applied(ArtifactKind::TuiToml),
         tui_json_migrated: applied(ArtifactKind::TuiStateJson),
-        notes: Vec::new(),
     };
 
     Ok(RunReport {

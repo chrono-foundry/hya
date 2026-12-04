@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
-use crate::backup::{ArtifactKind, BackupTarget, atomic_write_bytes};
 use crate::bundle_ids::{remap_bundle_id_list, user_bundle_config_path};
 use crate::error::{MigrationError, Result};
 
@@ -66,16 +65,13 @@ pub struct ConfigMigrationReport {
     pub path: PathBuf,
     /// Whether files were written (`false` on dry-run or already-v2).
     pub migrated: bool,
-    /// Per-bundle `config.yml` files created or updated.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bundle_configs_written: Vec<PathBuf>,
     /// Diagnostics and remapping notes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
 
-/// Planned config file mutations so the orchestrator can create a complete
-/// SHA-256 backup snapshot BEFORE writing any file.
+/// The v1-to-v2 `config.yaml` rewrite and per-bundle `config.yml` files, which
+/// the config v3 plan turns into `config.toml`.
 #[derive(Clone, Debug)]
 pub struct ConfigMigrationPlan {
     /// Whether any change is needed.
@@ -88,27 +84,6 @@ pub struct ConfigMigrationPlan {
     pub bundle_config_writes: BTreeMap<PathBuf, String>,
     /// Diagnostics and remapping notes.
     pub notes: Vec<String>,
-}
-
-impl ConfigMigrationPlan {
-    /// Return every file that will be modified or created by this plan.
-    #[must_use]
-    pub fn backup_targets(&self) -> Vec<BackupTarget> {
-        if !self.needs_migration {
-            return Vec::new();
-        }
-        let mut out = vec![BackupTarget {
-            path: self.config_path.clone(),
-            kind: ArtifactKind::ConfigYaml,
-        }];
-        for path in self.bundle_config_writes.keys() {
-            out.push(BackupTarget {
-                path: path.clone(),
-                kind: ArtifactKind::BundleConfig,
-            });
-        }
-        out
-    }
 }
 
 /// Top-level v1 sections mapped to `(target_bundle_id, section_key_in_bundle_config)`.
@@ -380,51 +355,6 @@ pub fn plan_config_migration(config_path: &Path) -> Result<ConfigMigrationPlan> 
         new_config_yaml: Some(new_config_yaml),
         bundle_config_writes,
         notes,
-    })
-}
-
-/// Apply a precomputed [`ConfigMigrationPlan`] using atomic temp-file writes.
-pub fn apply_config_plan(
-    plan: &ConfigMigrationPlan,
-    dry_run: bool,
-) -> Result<ConfigMigrationReport> {
-    if !plan.needs_migration {
-        return Ok(ConfigMigrationReport {
-            path: plan.config_path.clone(),
-            migrated: false,
-            bundle_configs_written: Vec::new(),
-            notes: plan.notes.clone(),
-        });
-    }
-    if dry_run {
-        let mut notes = plan.notes.clone();
-        notes.push(format!(
-            "dry-run: would write `{}` and {} bundle config file(s)",
-            plan.config_path.display(),
-            plan.bundle_config_writes.len()
-        ));
-        return Ok(ConfigMigrationReport {
-            path: plan.config_path.clone(),
-            migrated: false,
-            bundle_configs_written: plan.bundle_config_writes.keys().cloned().collect(),
-            notes,
-        });
-    }
-
-    let mut written = Vec::with_capacity(plan.bundle_config_writes.len());
-    for (path, yaml) in &plan.bundle_config_writes {
-        atomic_write_bytes(path, yaml.as_bytes())?;
-        written.push(path.clone());
-    }
-    if let Some(yaml) = &plan.new_config_yaml {
-        atomic_write_bytes(&plan.config_path, yaml.as_bytes())?;
-    }
-
-    Ok(ConfigMigrationReport {
-        path: plan.config_path.clone(),
-        migrated: true,
-        bundle_configs_written: written,
-        notes: plan.notes.clone(),
     })
 }
 

@@ -308,9 +308,6 @@ fn print_run_report(report: &RunReport) {
     for file in &report.v3_files {
         println!("  {:?} ({})", file.kind, file.path.display());
     }
-    for note in &report.tui.notes {
-        println!("    - {note}");
-    }
     println!(
         "  bundles:     manifests_migrated={}, registry_migrated={}, disabled_remapped={}, rows_upgraded={}, needs_reinstall={}",
         report.bundles.manifests_migrated.len(),
