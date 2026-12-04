@@ -29,7 +29,7 @@ import { KeyedFor, MessageItem } from "./MessageView"
 import { StartupBlock } from "./StartupBlock"
 
 export function Transcript(props: { secondary?: boolean; scroller?: (scroller: TranscriptScroller, mounted: boolean) => void } = {}) {
-  const { store, ui } = useApp()
+  const { store, controller, ui } = useApp()
   const renderer = useRenderer()
   const views = createMemo(() => transcriptViews(store.state))
   const empty = createMemo(() => mainContent(store.state))
@@ -39,10 +39,15 @@ export function Transcript(props: { secondary?: boolean; scroller?: (scroller: T
 
   const scroller: TranscriptScroller = {
     page(direction) {
-      if (scroll) scroll.scrollBy(direction * pageStep(scroll.viewport.height))
+      if (!scroll) return
+      scroll.scrollBy(direction * pageStep(scroll.viewport.height))
+      if (!props.secondary && direction < 0 && scroll.scrollTop <= 2 && store.state.hasOlderMessages) {
+        void controller.loadOlderMessages()
+      }
     },
     top() {
       if (scroll) scroll.scrollTop = 0
+      if (!props.secondary && store.state.hasOlderMessages) void controller.loadOlderMessages()
     },
     bottom() {
       // At the maximum offset the scrollbox re-arms its sticky bottom.
@@ -52,11 +57,14 @@ export function Transcript(props: { secondary?: boolean; scroller?: (scroller: T
   if (!props.secondary) ui.transcript = scroller
   props.scroller?.(scroller, true)
 
-  // Once per rendered frame: raise or clear the "new messages below" hint.
+  // Once per rendered frame: raise or clear the "new messages below" hint and paginate older history on scroll-up.
   const onFrame = async (): Promise<void> => {
     if (!scroll || scroll.isDestroyed) return
     const state = follow.observe({ scrollTop: scroll.scrollTop, scrollHeight: scroll.scrollHeight, viewportHeight: scroll.viewport.height })
     if (state.unseen !== unseen()) setUnseen(state.unseen)
+    if (!props.secondary && store.state.hasOlderMessages && scroll.scrollHeight > scroll.viewport.height && scroll.scrollTop <= 2) {
+      void controller.loadOlderMessages()
+    }
   }
   renderer.setFrameCallback(onFrame)
   onCleanup(() => {
@@ -101,6 +109,9 @@ export function Transcript(props: { secondary?: boolean; scroller?: (scroller: T
         </Show>
         <Show when={empty()}>
           <text width="100%" fg={colors.muted}>{empty()}</text>
+        </Show>
+        <Show when={!props.secondary && store.state.hasOlderMessages}>
+          <text width="100%" fg={colors.muted}>↑ Scroll up for earlier messages</text>
         </Show>
         <KeyedFor each={views()}>
           {(view, index) => <MessageItem view={view()} first={index() === 0} />}

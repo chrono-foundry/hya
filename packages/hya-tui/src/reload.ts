@@ -15,6 +15,8 @@
  */
 import { writeFileSync } from "node:fs"
 
+/** Set by an external supervisor (Rust `hya` frontend.rs) to skip the Bun supervisor hop. */
+export const supervisedEnv = "HYA_TUI_SUPERVISED"
 /** The app asks its supervisor to start it again (with a request in the reload file). */
 export const reloadExitCode = 75
 /** Where the app writes its reload request; set by the supervisor, so its presence marks the app process. */
@@ -65,6 +67,11 @@ export function reloadArguments(argv: readonly string[], next: { session?: strin
       if (value !== undefined && !value.startsWith("-")) index++
       continue
     }
+    if (arg === "--server-ready-file" && value !== undefined) {
+      if (next.server) out.push("--server", next.server)
+      index++
+      continue
+    }
     if (arg === "--server" && value !== undefined) {
       out.push(arg, next.server ?? value)
       index++
@@ -98,6 +105,7 @@ export function takeSupervision(env: Record<string, string | undefined>): Superv
   const parent = Number(env[supervisorEnv])
   delete env[reloadFileEnv]
   delete env[supervisorEnv]
+  delete env[supervisedEnv]
   if (!file || !Number.isInteger(parent) || parent <= 0) return undefined
   return { file, parent }
 }

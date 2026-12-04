@@ -20,7 +20,7 @@
  * The environment passed to `program` is empty.
  */
 import { dlopen, FFIType, ptr, toArrayBuffer, CString } from "bun:ffi"
-import { openSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs"
 import { dirname } from "node:path"
 
 const separator = process.argv.indexOf("--")
@@ -115,16 +115,26 @@ function confineLinux(): (path: Buffer, argv: Buffer, envp: Buffer) => number {
 
 /** PT_INTERP of a 64-bit little-endian ELF: the loader the kernel opens with exec rights. */
 function elfInterpreter(path: string): string | undefined {
-  const elf = readFileSync(path)
-  if (elf.readUInt32BE(0) !== 0x7f454c46) return undefined
-  const phoff = Number(elf.readBigUInt64LE(0x20)), size = elf.readUInt16LE(0x36), count = elf.readUInt16LE(0x38)
-  for (let index = 0; index < count; index++) {
-    const at = phoff + index * size
-    if (elf.readUInt32LE(at) !== 3) continue
-    const offset = Number(elf.readBigUInt64LE(at + 8)), length = Number(elf.readBigUInt64LE(at + 32))
-    return elf.subarray(offset, offset + length - 1).toString()
+  const fd = openSync(path, "r")
+  try {
+    const header = Buffer.alloc(64)
+    if (readSync(fd, header, 0, 64, 0) < 64 || header.readUInt32BE(0) !== 0x7f454c46) return undefined
+    const phoff = Number(header.readBigUInt64LE(0x20)), size = header.readUInt16LE(0x36), count = header.readUInt16LE(0x38)
+    const phdrs = Buffer.alloc(size * count)
+    if (readSync(fd, phdrs, 0, phdrs.length, phoff) < phdrs.length) return undefined
+    for (let index = 0; index < count; index++) {
+      const at = index * size
+      if (phdrs.readUInt32LE(at) !== 3) continue
+      const offset = Number(phdrs.readBigUInt64LE(at + 8)), length = Number(phdrs.readBigUInt64LE(at + 32))
+      if (length <= 1 || length > 4096) return undefined
+      const interp = Buffer.alloc(length - 1)
+      if (readSync(fd, interp, 0, interp.length, offset) < interp.length) return undefined
+      return interp.toString()
+    }
+    return undefined
+  } finally {
+    closeSync(fd)
   }
-  return undefined
 }
 
 function confineDarwin(): (path: Buffer, argv: Buffer, envp: Buffer) => number {

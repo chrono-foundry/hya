@@ -157,9 +157,9 @@ describe("OS sandbox plans", () => {
       const bun = `/bun-${platform}`
       const probe = async (argv: string[]) => { probes.push(argv); return undefined }
       const plan = await planSandbox({ argv: [bun, "main.ts", "entry.ts"], policy: "required", readable: ["/opt/sdk", "/opt/ext"], platform, probe })
-      expect(plan).toEqual({ argv: [bun, confineScript, "/opt/sdk", "/opt/ext", "--", bun, "main.ts", "entry.ts"], isolated: true })
+      expect(plan).toEqual({ argv: [bun, "--config=/dev/null", confineScript, "/opt/sdk", "/opt/ext", "--", bun, "main.ts", "entry.ts"], isolated: true })
       await planSandbox({ argv: [bun, "main.ts", "other.ts"], policy: "required", readable: ["/opt/sdk", "/opt/ext"], platform, probe })
-      expect(probes).toEqual([[bun, confineScript, "/opt/sdk", "/opt/ext", "--", bun, "--version"]])
+      expect(probes).toEqual([[bun, "--config=/dev/null", confineScript, "/opt/sdk", "/opt/ext", "--", bun, "--version"]])
     }
   })
 
