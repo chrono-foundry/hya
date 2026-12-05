@@ -193,7 +193,8 @@ these from the server:
 - the latest answer to every bundle API `GET` the TUI made.
 
 It writes `<name>.json`, and a `<name>.scenario.ts` that loads it, to
-`packages/hya-tui/dev/scenarios/recorded/`. Replay it offline:
+a `recorded/` folder in `packages/hya-tui/dev/scenarios/`, which the tool
+creates. Replay it offline:
 
 ```sh
 bun run dev --scenario <name> --dir /path/to/that/project
