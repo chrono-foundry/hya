@@ -25,8 +25,27 @@ export interface ToolCardPresentation { readonly summary: string; readonly body?
 export interface FormatInput { readonly value: JsonValue; readonly text: string }
 export type InterceptDecision = { readonly decision: "continue" } | { readonly decision: "replace"; readonly text: string } | { readonly decision: "block"; readonly message: string }; export interface ExtensionAction { readonly name: string; readonly data: JsonValue; readonly button: "left" | "right" } export interface KeyEvent { readonly name: string; readonly sequence: string; readonly ctrl: boolean; readonly shift: boolean; readonly meta: boolean }
 export interface BundleApiCommand { readonly command: "bundle.api"; readonly method: BundleApiMethod; readonly path: string; readonly body?: JsonValue; readonly query?: Readonly<Record<string, string>>; readonly sessionId?: string; readonly bundleId?: string; readonly token?: string }
-export type PaneHostCommand = { readonly command: "pane.open"; readonly pane: string; readonly instance?: string; readonly title?: string; readonly slot?: PaneSlot; readonly size?: PaneSize; readonly params?: JsonValue; readonly focus?: boolean; readonly token?: string } | { readonly command: "pane.pin"; readonly pane: string; readonly instance?: string; readonly pinned?: boolean; readonly token?: string } | { readonly command: "pane.close" | "pane.focus"; readonly pane: string; readonly instance?: string; readonly token?: string };
-export type HostCommand = { readonly command: "session.open"; readonly id: string; readonly exact?: boolean; readonly token?: string } | { readonly command: "session.menu" | "project.menu"; readonly id: string } | { readonly command: "session.new_temporary"; readonly token?: string } | { readonly command: "project.switch" | "project.delete"; readonly id: string; readonly token?: string } | { readonly command: "project.create"; readonly name: string; readonly roots: readonly string[]; readonly token?: string } | { readonly command: "project.rename"; readonly id: string; readonly name: string; readonly token?: string } | { readonly command: "project.set_roots"; readonly id: string; readonly roots: readonly string[]; readonly token?: string } | { readonly command: "fs.complete"; readonly input: string; readonly token: string } | BundleApiCommand | PaneHostCommand | { readonly command: "ui.release" | "ui.close" | "ui.open" };
+export type PaneHostCommand =
+  | { readonly command: "pane.open"; readonly pane: string; readonly instance?: string; readonly title?: string; readonly slot?: PaneSlot; readonly size?: PaneSize; readonly params?: JsonValue; readonly focus?: boolean; readonly token?: string }
+  | { readonly command: "pane.pin"; readonly pane: string; readonly instance?: string; readonly pinned?: boolean; readonly token?: string }
+  | { readonly command: "pane.close"; readonly pane: string; readonly instance?: string; readonly token?: string }
+  | { readonly command: "pane.focus"; readonly pane: string; readonly instance?: string; readonly token?: string };
+export type HostCommand =
+  | { readonly command: "session.open"; readonly id: string; readonly exact?: boolean; readonly token?: string }
+  | { readonly command: "session.menu"; readonly id: string }
+  | { readonly command: "session.new_temporary"; readonly token?: string }
+  | { readonly command: "project.switch"; readonly id: string; readonly token?: string }
+  | { readonly command: "project.menu"; readonly id: string }
+  | { readonly command: "project.delete"; readonly id: string; readonly token?: string }
+  | { readonly command: "project.create"; readonly name: string; readonly roots: readonly string[]; readonly token?: string }
+  | { readonly command: "project.rename"; readonly id: string; readonly name: string; readonly token?: string }
+  | { readonly command: "project.set_roots"; readonly id: string; readonly roots: readonly string[]; readonly token?: string }
+  | { readonly command: "fs.complete"; readonly input: string; readonly token: string }
+  | BundleApiCommand
+  | PaneHostCommand
+  | { readonly command: "ui.release" }
+  | { readonly command: "ui.close" }
+  | { readonly command: "ui.open" };
 export interface CommandResult { readonly token: string; readonly ok: boolean; readonly error?: string; readonly value?: JsonValue } export interface FsEvent { readonly path: string; readonly kind: "change" | "rename" | "closed" } export type HandlerResult = string | void | { readonly notice?: string; readonly commands?: readonly HostCommand[]; readonly invalidate?: boolean };
 export interface TuiMethodMap {
   "tui/initialize": { params: { readonly api_version: typeof TUI_EXTENSION_API_VERSION; readonly sdk_version: string; readonly extension_id: string; readonly permissions: readonly TuiExtensionPermission[]; readonly authorized_bundles?: readonly string[] }; result: { readonly api_version: typeof TUI_EXTENSION_API_VERSION; readonly sdk_version: string } }; "tui/activate": { params: { readonly context: ExtensionContext }; result: { readonly contributions: Contributions } };
@@ -48,7 +67,21 @@ type Defined<T> = { [K in keyof T as undefined extends T[K] ? never : K]: T[K] }
 export const defined = <T extends Record<string, unknown>>(o: T): Defined<T> => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Defined<T>;
 export const isValidSessionId = (v: unknown): v is string => typeof v === "string" && sessionIdRe.test(v), isTranscriptNode = (n: RenderNode): n is TranscriptRenderNode => ("type" in n && n.type === "transcript") || n.kind === "transcript", safeText = (v: unknown): string | undefined => typeof v === "string" && utf8Len(v) <= RENDER_LIMITS.maxStringBytes ? v.replace(escRe, "") : undefined;
 export const transcriptNode = (sessionId: string, o?: Omit<TranscriptNodeProps, "sessionId">): TranscriptRenderNode => defined({ type: "transcript", sessionId, follow: o?.follow, scrollOffset: o?.scrollOffset, maxMessages: o?.maxMessages, compact: o?.compact }) as TranscriptRenderNode;
-export const isJson = (v: unknown, d = 0): v is JsonValue => d <= RENDER_LIMITS.maxDepth && (v === null || typeof v === "string" || typeof v === "boolean" || (typeof v === "number" ? Number.isFinite(v) && (!Number.isInteger(v) || Number.isSafeInteger(v)) : Array.isArray(v) ? v.every((x) => isJson(x, d + 1)) : isRec(v) && Object.values(v).every((x) => isJson(x, d + 1))));
+export function isJson(value: unknown): value is JsonValue {
+  const seen = new Set<object>(), stack: { v: unknown; leave?: object }[] = [{ v: value }];
+  while (stack.length) {
+    const item = stack.pop()!;
+    if (item.leave) { seen.delete(item.leave); continue; }
+    const v = item.v;
+    if (v === null || typeof v === "string" || typeof v === "boolean") continue;
+    if (typeof v === "number") { if (!Number.isFinite(v) || (Number.isInteger(v) && !Number.isSafeInteger(v))) return false; continue; }
+    if (typeof v !== "object" || seen.has(v)) return false;
+    seen.add(v); stack.push({ v: null, leave: v });
+    if (Array.isArray(v)) { for (const x of v) stack.push({ v: x }); }
+    else { for (const x of Object.values(v)) stack.push({ v: x }); }
+  }
+  return true;
+}
 export function parseFrame(line: string): ParseFrameResult {
   if (utf8Len(line) > MAX_FRAME_BYTES) return { ok: false, message: `frame exceeds ${MAX_FRAME_BYTES} bytes` };
   try { const f: unknown = JSON.parse(line); if (!isRec(f) || f.jsonrpc !== JSONRPC_VERSION || !isJson(f)) return { ok: false, message: "expected a JSON-safe JSON-RPC 2.0 object" }; return (typeof f.method === "string" && f.method && isId(f.id) && "params" in f && only(f, ["jsonrpc", "id", "method", "params"])) || (isId(f.id) && "result" in f && only(f, ["jsonrpc", "id", "result"])) || ((f.id === null || isId(f.id)) && isRec(f.error) && Number.isSafeInteger(f.error.code) && typeof f.error.message === "string" && only(f.error, ["code", "message", "data"]) && only(f, ["jsonrpc", "id", "error"])) ? { ok: true, frame: f as RpcEnvelope } : { ok: false, message: "invalid request or response envelope" }; } catch { return { ok: false, message: "invalid JSON frame" }; }
@@ -125,11 +158,11 @@ export function scopeContext(ctx: ExtensionContext, perms: readonly ExtensionPer
   if (ctx.extension_state && perms.includes("tui.extension_state.read")) { const allow = new Set(o?.authorizedBundles ?? []); if (o?.bundleId) allow.add(o.bundleId); out.extension_state = Object.fromEntries(Object.entries(ctx.extension_state).filter(([id]) => allow.has(id))); }
   return out as unknown as ExtensionContext;
 }
-const CMD_SPEC: Readonly<Record<string, { perm?: ExtensionPermission; id?: 1; name?: 1; roots?: 1 }>> = { "session.open": { perm: "tui.session.control", id: 1 }, "session.menu": { perm: "tui.session.control", id: 1 }, "session.new_temporary": { perm: "tui.session.control" }, "project.switch": { perm: "tui.project.control", id: 1 }, "project.menu": { perm: "tui.project.control", id: 1 }, "project.delete": { perm: "tui.project.control", id: 1 }, "project.create": { perm: "tui.project.control", name: 1, roots: 1 }, "project.rename": { perm: "tui.project.control", id: 1, name: 1 }, "project.set_roots": { perm: "tui.project.control", id: 1, roots: 1 }, "fs.complete": { perm: "tui.project.control" }, "bundle.api": { perm: "tui.bundle_api" }, "pane.open": { perm: "tui.panel" }, "pane.pin": { perm: "tui.panel" }, "pane.close": { perm: "tui.panel" }, "pane.focus": { perm: "tui.panel" }, "ui.release": {}, "ui.close": {}, "ui.open": {} };
-export const commandPermission = (cmd: HostCommand): ExtensionPermission | undefined => CMD_SPEC[cmd.command]?.perm;
+const CMD_SPEC: Readonly<Record<string, { perm?: ExtensionPermission; id?: 1; name?: 1; roots?: 1 }>> = Object.assign(Object.create(null), { "session.open": { perm: "tui.session.control", id: 1 }, "session.menu": { perm: "tui.session.control", id: 1 }, "session.new_temporary": { perm: "tui.session.control" }, "project.switch": { perm: "tui.project.control", id: 1 }, "project.menu": { perm: "tui.project.control", id: 1 }, "project.delete": { perm: "tui.project.control", id: 1 }, "project.create": { perm: "tui.project.control", name: 1, roots: 1 }, "project.rename": { perm: "tui.project.control", id: 1, name: 1 }, "project.set_roots": { perm: "tui.project.control", id: 1, roots: 1 }, "fs.complete": { perm: "tui.project.control" }, "bundle.api": { perm: "tui.bundle_api" }, "pane.open": { perm: "tui.panel" }, "pane.pin": { perm: "tui.panel" }, "pane.close": { perm: "tui.panel" }, "pane.focus": { perm: "tui.panel" }, "ui.release": {}, "ui.close": {}, "ui.open": {} });
+export const commandPermission = (cmd: HostCommand): ExtensionPermission | undefined => Object.hasOwn(CMD_SPEC, cmd.command) ? CMD_SPEC[cmd.command]?.perm : undefined;
 export function validateHostCommand(v: unknown): HostCommand | string {
   if (!isRec(v) || typeof v.command !== "string") return "malformed command";
-  const c = v.command, s = CMD_SPEC[c]; if (!s) return `unknown command ${c}`;
+  const c = v.command, s = Object.hasOwn(CMD_SPEC, c) ? CMD_SPEC[c] : undefined; if (!s) return `unknown command ${c}`;
   const openSz = c === "pane.open" && v.size !== undefined ? validatePaneSize(v.size) : undefined, openTitle = c === "pane.open" && v.title !== undefined ? safeText(v.title) : undefined;
   return firstErr([
     [s.id && typeof v.id !== "string", `${c} requires id`], [c === "session.open" && v.exact !== undefined && typeof v.exact !== "boolean", "session.open exact must be a boolean"], [s.name && typeof v.name !== "string", `${c} requires name`], [s.roots && (!Array.isArray(v.roots) || v.roots.some((r) => typeof r !== "string")), `${c} requires roots`], [c === "fs.complete" && (typeof v.input !== "string" || typeof v.token !== "string"), "fs.complete requires input and token"],

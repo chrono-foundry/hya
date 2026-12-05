@@ -28,8 +28,36 @@ const home = mkdtempSync(join(tmpdir(), "hya-tui-dev-")), env = { ...process.env
 const tuiCmd = [process.execPath, join(root, "src/main.ts"), "--server", server.url.toString().replace(/\/$/, ""), "--dir", dir]
 process.stdout.write(`hya TUI dev: mock backend ${server.url}${terminal ? "" : ` · open http://127.0.0.1:${tuiPort}/`}\n`)
 const spawnHost = () => terminal ? Bun.spawn(tuiCmd, { env, stdin: "inherit", stdout: "inherit", stderr: "inherit" }) : Bun.spawn([process.execPath, resolve(root, "../hya-tui-web/src/main.ts"), "--port", String(tuiPort), "--cwd", dir, "--", ...tuiCmd], { env, stdout: "inherit", stderr: "inherit" })
-let host = spawnHost(), stopping = false, timer: Timer | undefined
-const watcher = watch(join(root, "src"), { recursive: true }, () => { if (stopping) return; if (timer) clearTimeout(timer); timer = setTimeout(async () => { if (stopping) return; host.kill("SIGTERM"); await host.exited; host = spawnHost() }, 150) })
-const stop = async (code: number) => { if (stopping) return; stopping = true; watcher.close(); if (timer) clearTimeout(timer); host.kill("SIGTERM"); await host.exited; server.stop(true); rmSync(home, { recursive: true, force: true }); process.exit(code) }
+let host: Bun.Subprocess | undefined, stopping = false, restarting = false, timer: Timer | undefined, restartChain: Promise<void> = Promise.resolve()
+const stop = async (code: number) => {
+  if (stopping) return
+  stopping = true
+  watcher.close()
+  if (timer) clearTimeout(timer)
+  const proc = host
+  if (proc) { proc.kill("SIGTERM"); await proc.exited }
+  server.stop(true)
+  rmSync(home, { recursive: true, force: true })
+  process.exit(code)
+}
+const startHost = () => {
+  const proc = spawnHost()
+  host = proc
+  void proc.exited.then((code) => {
+    if (!stopping && !restarting && host === proc) void stop(terminal ? code : 1)
+  })
+  return proc
+}
+const restartHost = () => {
+  restartChain = restartChain.then(async () => {
+    if (stopping) return
+    restarting = true
+    const prev = host
+    if (prev) { prev.kill("SIGTERM"); await prev.exited }
+    if (!stopping) startHost()
+    restarting = false
+  })
+}
+const watcher = watch(join(root, "src"), { recursive: true }, () => { if (stopping) return; if (timer) clearTimeout(timer); timer = setTimeout(restartHost, 150) })
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, () => void stop(0))
-void host.exited.then((code) => { if (!stopping) void stop(terminal ? code : 1) })
+startHost()

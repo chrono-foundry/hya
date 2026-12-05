@@ -4,7 +4,7 @@ import {
   TUI_EXTENSION_SDK_MAJOR, TUI_EXTENSION_SDK_VERSION, TuiExtensionRunner,
   asRecord, buildBundleApiUrlPath, checkBundleConfinement, defineTuiExtension, encodeFrame,
   isTranscriptNode, parseFrame, transcriptNode, unwrapToolOutput, validateBundleApiPath,
-  validateTranscriptNode, type RpcEnvelope,
+  validateHostCommand, validateTranscriptNode, type HostCommand, type JsonValue, type RpcEnvelope,
 } from "../src/index";
 
 let nextId = 0;
@@ -35,6 +35,61 @@ describe("protocol & wire contract", () => {
     expect(parseFrame('{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad"}}').ok).toBe(true);
     expect(parseFrame('{"jsonrpc":"1.0","id":1,"result":null}').ok).toBe(false);
     expect(parseFrame('{"jsonrpc":"2.0","id":1,"method":"tui/render"}').ok).toBe(false);
+
+    // Deep (>32-level) JSON-RPC payloads pass encodeFrame/parseFrame (render-tree maxDepth applies only to render trees).
+    let deepPayload: JsonValue = { leaf: "ok" };
+    for (let i = 0; i < 40; i++) deepPayload = { nested: deepPayload };
+    const deepFrame: RpcEnvelope = { jsonrpc: "2.0", id: 99, method: "tui/context", params: { context: { extension_state: { b: deepPayload } } } };
+    expect(parseFrame(encodeFrame(deepFrame).trim())).toEqual({ ok: true, frame: deepFrame });
+
+    // Inherited Object.prototype property names must be rejected as host commands.
+    for (const protoName of ["toString", "constructor", "__proto__", "valueOf"]) {
+      expect(typeof validateHostCommand({ command: protoName, name: "n" })).toBe("string");
+      expect(validateHostCommand({ command: protoName, name: "n" })).toBe(`unknown command ${protoName}`);
+    }
+
+    // Compile-time check: every public HostCommand is an individually extractable union member.
+    type AssertNotNever<T> = [T] extends [never] ? never : T;
+    const _hostCommandExtractChecks: [
+      AssertNotNever<Extract<HostCommand, { command: "session.open" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "session.menu" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "session.new_temporary" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "project.switch" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "project.menu" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "project.delete" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "project.create" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "project.rename" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "project.set_roots" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "fs.complete" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "bundle.api" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "pane.open" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "pane.pin" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "pane.close" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "pane.focus" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "ui.release" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "ui.close" }>>,
+      AssertNotNever<Extract<HostCommand, { command: "ui.open" }>>,
+    ] = [
+      { command: "session.open", id: "s1" },
+      { command: "session.menu", id: "s1" },
+      { command: "session.new_temporary" },
+      { command: "project.switch", id: "p1" },
+      { command: "project.menu", id: "p1" },
+      { command: "project.delete", id: "p1" },
+      { command: "project.create", name: "p", roots: ["/w"] },
+      { command: "project.rename", id: "p1", name: "q" },
+      { command: "project.set_roots", id: "p1", roots: ["/w"] },
+      { command: "fs.complete", input: "/", token: "t1" },
+      { command: "bundle.api", method: "GET", path: "/x" },
+      { command: "pane.open", pane: "p1" },
+      { command: "pane.pin", pane: "p1" },
+      { command: "pane.close", pane: "p1" },
+      { command: "pane.focus", pane: "p1" },
+      { command: "ui.release" },
+      { command: "ui.close" },
+      { command: "ui.open" },
+    ];
+    expect(_hostCommandExtractChecks).toHaveLength(18);
   });
 
   test("bundle-ID confinement, bundle.api path/URL builder, and transcript node validation", () => {

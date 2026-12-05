@@ -65,8 +65,11 @@ describe("Keybindings catalog and custom overrides", () => {
     expect(findBindingSetting("/undo")?.id).toBe("undo")
     const inherited = inheritedBindingRows()
     expect(inherited.length).toBeGreaterThan(20)
-    setCustomKeybindings({ "Ctrl+K": null })
-    expect(activeInheritedBindingRows().length).toBeLessThanOrEqual(inherited.length)
+    setCustomKeybindings({ "Ctrl+U": null, F2: null, Enter: null })
+    const active = activeInheritedBindingRows()
+    expect(active.some((row) => row.shortcut === "Ctrl+U" || row.shortcut === "F2")).toBe(false)
+    expect(active.filter((row) => row.shortcut === "Enter").every((row) => row.id.startsWith("context:Command:"))).toBe(true)
+    expect(active.some((row) => row.shortcut === "Enter")).toBe(true)
   })
 })
 

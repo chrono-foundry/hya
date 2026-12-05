@@ -8,7 +8,7 @@ import type { ChildProcess, Spawn } from "../src/extensions/hostChannel"
 import { locateSdk, materialize, parseCatalogEntry, sdkCompatible, type CatalogExtension } from "../src/extensions/install"
 import { ExtensionManager, type ManagerOptions } from "../src/extensions/manager"
 import { confineScript, planSandbox, SandboxUnavailableError } from "../src/extensions/sandbox"
-import { scopeContext, validateContributions, validateRenderNode } from "../src/extensions/wire"
+import { encodeFrame, parseFrame, scopeContext, validateContributions, validateHostCommand, validateRenderNode, type JsonValue, type RpcEnvelope } from "../src/extensions/wire"
 import { defaultPaneLayout, parsePaneLayout, setPaneKind, splitPane } from "../src/state/panes"
 
 const temp = mkdtempSync(join(tmpdir(), "hya-tui-ext-"))
@@ -67,6 +67,13 @@ describe("wire validation, catalog, sandbox plans, and bare/layout state", () =>
     let deep: unknown = { kind: "text", text: "x" }
     for (let d = 0; d < 40; d++) deep = { kind: "column", children: [deep] }
     expect(validateRenderNode(deep, { slot: "forbid", actions: false })).toContain("deeper than")
+    let deepJson: JsonValue = { ok: true }
+    for (let d = 0; d < 40; d++) deepJson = { level: deepJson }
+    const deepFrame: RpcEnvelope = { jsonrpc: "2.0", id: 1, result: { value: deepJson } }
+    expect(parseFrame(encodeFrame(deepFrame).trim())).toEqual({ ok: true, frame: deepFrame })
+    for (const protoName of ["toString", "constructor", "__proto__", "valueOf"]) {
+      expect(validateHostCommand({ command: protoName, name: "n" })).toBe(`unknown command ${protoName}`)
+    }
     expect(validateRenderNode({ type: "transcript", sessionId: "hysec_sub_1" }, { slot: "forbid", actions: false })).toContain("tui.transcript.embed")
     expect(validateRenderNode({ type: "transcript", sessionId: "hysec_sub_1", follow: false, scrollOffset: 5, maxMessages: 80, compact: true }, { slot: "forbid", actions: false, transcriptEmbed: true })).toEqual({ type: "transcript", sessionId: "hysec_sub_1", follow: false, scrollOffset: 5, maxMessages: 80, compact: true })
     expect(validateRenderNode({ type: "transcript", sessionId: "../escape" }, { slot: "forbid", actions: false, transcriptEmbed: true })).toContain("valid session id")
