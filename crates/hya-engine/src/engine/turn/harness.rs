@@ -804,9 +804,9 @@ impl Harness for EngineHarness<'_> {
                 .await?;
             self.prepare_prompt(projection).await?;
             let route = self.routes.resolve(&self.model);
-        let window = route
-            .as_deref()
-            .map(|r| resolved_window(r, engine.compact_max_context));
+            let window = route
+                .as_deref()
+                .map(|r| resolved_window(r, engine.compact_max_context));
             self.refresh_transcript(projection);
             let errors = HostErrors::default();
             let log = TurnLog {
@@ -820,14 +820,14 @@ impl Harness for EngineHarness<'_> {
                 attachments: &self.attachments,
             };
             let models = TurnModels {
-            engine,
-            depth: self.depth,
+                engine,
+                depth: self.depth,
                 router: &self.routes.router,
                 resolved: Some((&self.model, route.as_deref())),
-            cancel: Some(self.cancel),
+                cancel: Some(self.cancel),
                 errors: &errors,
             };
-        let todo_offered = todo_is_offered(self.prompt.tools.as_deref(), &self.offered);
+            let todo_offered = todo_is_offered(self.prompt.tools.as_deref(), &self.offered);
             let cx = RewriteCtx {
                 session: self.session,
                 message: self.message,
@@ -842,7 +842,7 @@ impl Harness for EngineHarness<'_> {
                 transcript: &transcript,
                 models: Some(&models),
                 hooks: Some(engine),
-            todo_offered,
+                todo_offered,
             };
             kernel::before_round_cached(cx, self.binding.rewriters(), &self.transcript)
                 .await

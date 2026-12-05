@@ -222,7 +222,11 @@ impl ModelHost for TurnModels<'_> {
             let fallback_cancel = CancellationToken::new();
             let cancel = self.cancel.unwrap_or(&fallback_cancel);
             let run = async {
-                let _stream_permit = self.engine.admit_model_stream(self.depth, cancel).await.ok()?;
+                let _stream_permit = self
+                    .engine
+                    .admit_model_stream(self.depth, cancel)
+                    .await
+                    .ok()?;
                 let sid = SessionId::new();
                 let mid = MessageId::new();
                 let mut stream = match self.resolved {

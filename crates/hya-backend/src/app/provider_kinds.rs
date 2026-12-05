@@ -245,7 +245,8 @@ pub(crate) async fn load(
     selection: &BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<Arc<ProviderKinds>> {
-    let active = crate::app::installed_bundle_refresh::resolve_active_bundles(selection, pure).await?;
+    let active =
+        crate::app::installed_bundle_refresh::resolve_active_bundles(selection, pure).await?;
     load_from_active(&active).await
 }
 

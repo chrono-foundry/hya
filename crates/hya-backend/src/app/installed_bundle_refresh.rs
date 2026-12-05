@@ -69,7 +69,9 @@ pub(crate) async fn resolve_active_bundles_at(
                 let registry = BundleRegistry::connect(&registry_path.to_string_lossy()).await?;
                 let disabled = registry.disabled_bundle_ids().await?;
                 let loaded = installed_catalogs(&registry, registry_path, identity.clone()).await?;
-                Ok::<_, crate::app::bundle_registry::BundleRegistryError>((registry, disabled, loaded))
+                Ok::<_, crate::app::bundle_registry::BundleRegistryError>((
+                    registry, disabled, loaded,
+                ))
             };
             let (registry, disabled, loaded) = read
                 .await
@@ -1091,8 +1093,10 @@ impl InstalledBundleRefresh {
                         {
                             let mut updated = provider_candidates.clone();
                             updated.insert(id.clone(), Arc::clone(next));
-                            crate::app::provider_kinds::ProviderKinds::from_bundles(updated.clone())
-                                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                            crate::app::provider_kinds::ProviderKinds::from_bundles(
+                                updated.clone(),
+                            )
+                            .map_err(|error| CoreError::Invalid(error.to_string()))?;
                             Some(updated)
                         } else {
                             None

@@ -1090,7 +1090,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             exec_entry(run, &db, flags).await
         }
         Some(Command::Acp(args)) => {
-                    validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
+            validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
             startup::preflight_project_trust(&cli)?;
             let flags = run_flags(&cli)?;
             acp::run(db(), flags, args.temp).await

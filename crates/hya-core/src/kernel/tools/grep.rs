@@ -132,8 +132,8 @@ impl Tool for Grep {
             reject_null_fields(&input)?;
             let input: GrepArgs = super::args(input)?;
             let (context, context_note) = clamp_context(input.context);
-        let (limit, limit_note) = clamp_limit(input.limit)?;
-        let clamp_note = join_clamp_notes(context_note.as_deref(), limit_note.as_deref());
+            let (limit, limit_note) = clamp_limit(input.limit)?;
+            let clamp_note = join_clamp_notes(context_note.as_deref(), limit_note.as_deref());
             validate_glob_pattern(input.glob.as_deref())?;
             let ignore_case = input.ignore_case.unwrap_or(false);
             let literal = input.literal.unwrap_or(false);
@@ -259,15 +259,15 @@ impl Tool for Grep {
                 .into_iter()
                 .map(|warning| warning.text)
                 .collect();
-        if let Some(note) = &limit_note {
-            warnings.insert(0, note.clone());
-        }
+            if let Some(note) = &limit_note {
+                warnings.insert(0, note.clone());
+            }
             if let Some(note) = &context_note {
                 warnings.insert(0, note.clone());
             }
             if search.total == 0 {
                 return Ok(cap_tool_output_with_policy(
-                no_matches(&input.pattern, warnings, clamp_note.as_deref()),
+                    no_matches(&input.pattern, warnings, clamp_note.as_deref()),
                     ToolResultPolicy::Coding,
                 ));
             }
@@ -308,7 +308,7 @@ impl Tool for Grep {
                     limit,
                 );
                 summary_with_file.push_str(DISPLAY_TRUNCATION_NOTICE);
-            if let Some(note) = &clamp_note {
+                if let Some(note) = &clamp_note {
                     summary_with_file.push_str(&format!(" ({note})"));
                 }
                 let summary_serialized =
@@ -368,7 +368,7 @@ impl Tool for Grep {
             if display_truncated {
                 summary.push_str(DISPLAY_TRUNCATION_NOTICE);
             }
-        if let Some(note) = &clamp_note {
+            if let Some(note) = &clamp_note {
                 summary.push_str(&format!(" ({note})"));
             }
             let output = if output_parts.is_empty() {

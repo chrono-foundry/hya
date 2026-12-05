@@ -160,12 +160,13 @@ impl Tool for Bash {
             let deadline = deadline::current();
             let (limit, capped) = match deadline {
                 Some(deadline) => {
-                let budget_cap = if timeout.is_some() {
-                    (deadline.budget() / BUDGET_WAIT_DENOMINATOR) * BUDGET_EXPLICIT_WAIT_NUMERATOR
-                } else {
-                    deadline.budget() / BUDGET_WAIT_DENOMINATOR
-                };
-                let wait = requested.min(budget_cap);
+                    let budget_cap = if timeout.is_some() {
+                        (deadline.budget() / BUDGET_WAIT_DENOMINATOR)
+                            * BUDGET_EXPLICIT_WAIT_NUMERATOR
+                    } else {
+                        deadline.budget() / BUDGET_WAIT_DENOMINATOR
+                    };
+                    let wait = requested.min(budget_cap);
                     let (cap, capped) = deadline.cap(Some(wait));
                     let left = deadline.remaining();
                     (cap.min(left), capped || left < cap)
@@ -278,11 +279,11 @@ impl Tool for Bash {
             abandoned.disarm();
             job.dir = None;
             let reason = if limit < requested {
-            if timeout.is_some() {
-                "the run's time budget lets one call with an explicit `timeout` wait at most two fifths of it"
-            } else {
-                "the run's time budget lets a default call wait at most a fifth of it; pass `timeout` in seconds to wait up to two fifths of the budget"
-            }
+                if timeout.is_some() {
+                    "the run's time budget lets one call with an explicit `timeout` wait at most two fifths of it"
+                } else {
+                    "the run's time budget lets a default call wait at most a fifth of it; pass `timeout` in seconds to wait up to two fifths of the budget"
+                }
             } else if timeout.is_some() {
                 "the `timeout` this call passed"
             } else {

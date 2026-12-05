@@ -335,7 +335,7 @@ impl hya_tool::effects::EffectQuery for NativeTool {
     ) -> BoxFuture<'a, Result<Vec<hya_tool::effects::ReportedEffects>, ToolError>> {
         Box::pin(async move {
             use hya_tool::effects::{EffectClass, Exclusivity, ReportedEffects};
-        let (client, encoding) = self.target.resolve().await?;
+            let (client, encoding) = self.target.resolve().await?;
             let mut effects = Vec::with_capacity(candidates.len());
             for candidates in candidates.chunks(batch::MAX_CALLS) {
                 let mut packet = Packet::new(b::EffectsRequest {
@@ -346,20 +346,20 @@ impl hya_tool::effects::EffectQuery for NativeTool {
                 for candidate in candidates {
                     let reference = packet
                         .attach(raw_arguments(
-                        &client.outbound.tool_metrics,
+                            &client.outbound.tool_metrics,
                             candidate.raw,
                             candidate.input,
                         )?)
                         .map_err(call_error)?;
                     packet.message.arguments.push(reference);
                 }
-            client
+                client
                     .outbound
                     .tool_metrics
                     .effects
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let response = client
-                .call(tool::EFFECTS, batch::options(encoding), packet)
+                let response = client
+                    .call(tool::EFFECTS, batch::options(encoding), packet)
                     .await
                     .map_err(call_error)?;
                 if response.message.footprints.len() != candidates.len() {
@@ -486,7 +486,7 @@ impl Tool for NativeTool {
             let mut options = CallOptions {
                 interface_id: tool::ID,
                 method_id: tool::SUBMIT_BATCH.id.method,
-            encoding,
+                encoding,
                 deadline_mono_ns: 0,
                 budget_ns: 0,
                 context_token: token,
@@ -532,8 +532,7 @@ impl Tool for NativeTool {
                 stage,
                 tool: Some(scope.clone()),
             };
-            let attachment =
-                raw_arguments(&client.outbound.tool_metrics, raw.as_deref(), &input)?;
+            let attachment = raw_arguments(&client.outbound.tool_metrics, raw.as_deref(), &input)?;
             if self.conduit {
                 let (send, receive) = tokio::sync::oneshot::channel();
                 let pending = batch::Pending {
@@ -568,11 +567,11 @@ impl Tool for NativeTool {
             };
             invocation.arguments = Some(packet.attach(attachment).map_err(call_error)?);
             packet.message.calls.push(item);
-        let payload = packet.encode(encoding).map_err(call_error)?;
+            let payload = packet.encode(encoding).map_err(call_error)?;
             if payload.message.len() > HOST_MESSAGE_BYTES {
                 return Err(call_error(STATUS_RESOURCE_EXHAUSTED.into()));
             }
-        let call = client
+            let call = client
                 .outbound
                 .invoke_scoped(token, options, payload, None, Some(context), false)
                 .map_err(|code| call_error(code.into()))?;
@@ -598,7 +597,7 @@ impl Tool for NativeTool {
                 return Err(call_error(STATUS_RESOURCE_EXHAUSTED.into()));
             }
             let mut reply = reply
-            .decode::<b::SubmitBatchResponse>(encoding)
+                .decode::<b::SubmitBatchResponse>(encoding)
                 .map_err(call_error)?;
             let [completion] = reply.message.completions.as_mut_slice() else {
                 return Err(ToolError::Other("expected one v3 tool completion".into()));

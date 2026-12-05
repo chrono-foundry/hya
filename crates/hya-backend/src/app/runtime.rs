@@ -453,7 +453,8 @@ pub async fn resolve_runtime(
             .map_or_else(Default::default, |parsed| parsed.builtin_bundles().clone())
     });
     let active_bundles =
-        crate::app::installed_bundle_refresh::resolve_active_bundles(&selection, flags.pure).await?;
+        crate::app::installed_bundle_refresh::resolve_active_bundles(&selection, flags.pure)
+            .await?;
     let kinds = crate::app::provider_kinds::load_from_active(&active_bundles).await?;
     let permission_settings = parsed
         .as_ref()
