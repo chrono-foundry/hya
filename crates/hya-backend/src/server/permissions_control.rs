@@ -28,9 +28,6 @@ pub struct StoredRuleView {
 }
 
 /// User-local permissions storage supplied by the application.
-///
-/// Async methods return boxed futures with only late-bound lifetimes: the empty
-/// parameter environment lets rustc cache the `Send` proofs of their bodies.
 pub trait PermissionsControl: Send + Sync {
     /// Read the recorded decision and detect repository artifacts.
     fn get_project_trust(&self, path: &Path) -> Result<ProjectTrustView, String>;

@@ -1165,9 +1165,6 @@ impl SessionEngine {
 /// published, `Ok(false)` when nothing changed. Errors abort a turn bind
 /// (catalog reads only log them). Implementors own MCP/plugin discovery
 /// I/O; the engine only rebinds after a successful refresh.
-///
-/// Async methods return [`BoxFuture`]s with late-bound lifetimes rather than
-/// `#[async_trait]`, whose where-clauses make rustc re-prove `Send` per method.
 pub trait RuntimeCatalogRefresh: Send + Sync {
     /// Generation of external catalog inputs, or `None` when they must be
     /// checked directly on each bind.
