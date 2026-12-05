@@ -21,7 +21,6 @@ pub(crate) use workspace::{ToolFileCheckpoint, WorkspaceWatches};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use hya_native_v3_wire::domain::context::{
     ReasoningReplayPolicy, ToolImageReplay, current_turn_start,
 };
@@ -342,20 +341,56 @@ pub(crate) struct Scope<'a> {
     pub message: MessageId,
 }
 
-#[async_trait]
+// `SessionLog` is hya-tool's `#[async_trait]` trait. Each method spells out the
+// expanded early-bound signature and returns a future boxed by an inherent fn,
+// so rustc proves its `Send` once instead of under async_trait's where-clauses.
 impl SessionLog for Scope<'_> {
-    async fn projection(&self, session: SessionId) -> Result<Arc<Projection>, ToolError> {
-        self.store
-            .read_projection_shared(session)
-            .await
-            .map_err(|error| ToolError::Other(error.to_string()))
+    fn projection<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+    ) -> BoxFuture<'async_trait, Result<Arc<Projection>, ToolError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.log_projection(session)
     }
 
-    async fn append(&self, session: SessionId, events: Vec<Event>) -> Result<(), ToolError> {
-        self.emit
-            .emit(session, events)
-            .await
-            .map_err(|error| ToolError::Other(error.to_string()))
+    fn append<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'async_trait, Result<(), ToolError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.log_append(session, events)
+    }
+}
+
+impl Scope<'_> {
+    fn log_projection<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
+        Box::pin(async move {
+            self.store
+                .read_projection_shared(session)
+                .await
+                .map_err(|error| ToolError::Other(error.to_string()))
+        })
+    }
+
+    fn log_append<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), ToolError>> {
+        Box::pin(async move {
+            self.emit
+                .emit(session, events)
+                .await
+                .map_err(|error| ToolError::Other(error.to_string()))
+        })
     }
 }
 

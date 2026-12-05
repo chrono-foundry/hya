@@ -24,6 +24,7 @@ use crate::core::kernel::request::projection_to_messages;
 use crate::engine::hooks::{
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionTrigger,
 };
+use futures::future::BoxFuture;
 
 /// The window of `model`'s route, when it advertises one.
 pub(in crate::engine::engine) fn model_window(
@@ -72,50 +73,124 @@ pub(in crate::engine::engine) struct TurnLog<'a> {
     pub(in crate::engine::engine) errors: &'a HostErrors,
 }
 
-#[async_trait]
+// `SessionLog` is hya-tool's `#[async_trait]` trait. Each method spells out the
+// expanded early-bound signature and returns a future boxed by an inherent fn,
+// so rustc proves its `Send` once instead of under async_trait's where-clauses.
 impl SessionLog for TurnLog<'_> {
-    async fn projection(&self, session: SessionId) -> Result<Arc<Projection>, ToolError> {
-        self.engine
-            .store
-            .read_projection_shared(session)
-            .await
-            .map_err(|error| self.errors.record(error.into()))
+    fn projection<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+    ) -> BoxFuture<'async_trait, Result<Arc<Projection>, ToolError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.log_projection(session)
     }
 
-    async fn append(&self, session: SessionId, events: Vec<Event>) -> Result<(), ToolError> {
-        self.engine
-            .emit_batch_for_actor(self.actor_claim, session, events)
-            .await
-            .map_err(|error| self.errors.record(error))
+    fn append<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'async_trait, Result<(), ToolError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.log_append(session, events)
+    }
+}
+
+impl TurnLog<'_> {
+    fn log_projection<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
+        Box::pin(async move {
+            self.engine
+                .store
+                .read_projection_shared(session)
+                .await
+                .map_err(|error| self.errors.record(error.into()))
+        })
+    }
+
+    fn log_append<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), ToolError>> {
+        Box::pin(async move {
+            self.engine
+                .emit_batch_for_actor(self.actor_claim, session, events)
+                .await
+                .map_err(|error| self.errors.record(error))
+        })
     }
 }
 
 /// The two compaction hook points of the session's active hook chain. The
 /// reduction runs only on overflow and has no summarizer prompt to replace,
 /// so a hook's reply is ignored.
-#[async_trait]
+// `CompactionHooks` is hya-tool's `#[async_trait]` trait. Each method spells out the
+// expanded early-bound signature and returns a future boxed by an inherent fn,
+// so rustc proves its `Send` once instead of under async_trait's where-clauses.
 impl CompactionHooks for SessionEngine {
-    async fn before(&self, session: SessionId, tokens: usize) {
-        if let Some(hooks) = self.active_hook_dispatcher(session) {
-            hooks
-                .compaction_before(NativeCompactionBeforeInput {
-                    session,
-                    trigger: NativeCompactionTrigger::Overflow,
-                    messages_token_estimate: tokens,
-                })
-                .await;
-        }
+    fn before<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+        tokens: usize,
+    ) -> BoxFuture<'async_trait, ()>
+    where
+        'life0: 'async_trait,
+    {
+        self.compaction_hooks_before(session, tokens)
     }
 
-    async fn after(&self, session: SessionId, summary_tokens: usize) {
-        if let Some(hooks) = self.active_hook_dispatcher(session) {
-            hooks
-                .compaction_after(NativeCompactionAfterInput {
-                    session,
-                    summary_tokens,
-                })
-                .await;
-        }
+    fn after<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+        summary_tokens: usize,
+    ) -> BoxFuture<'async_trait, ()>
+    where
+        'life0: 'async_trait,
+    {
+        self.compaction_hooks_after(session, summary_tokens)
+    }
+}
+
+impl SessionEngine {
+    fn compaction_hooks_before<'a>(
+        &'a self,
+        session: SessionId,
+        tokens: usize,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(hooks) = self.active_hook_dispatcher(session) {
+                hooks
+                    .compaction_before(NativeCompactionBeforeInput {
+                        session,
+                        trigger: NativeCompactionTrigger::Overflow,
+                        messages_token_estimate: tokens,
+                    })
+                    .await;
+            }
+        })
+    }
+
+    fn compaction_hooks_after<'a>(
+        &'a self,
+        session: SessionId,
+        summary_tokens: usize,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(hooks) = self.active_hook_dispatcher(session) {
+                hooks
+                    .compaction_after(NativeCompactionAfterInput {
+                        session,
+                        summary_tokens,
+                    })
+                    .await;
+            }
+        })
     }
 }
 
