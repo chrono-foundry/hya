@@ -58,3 +58,38 @@ pub mod wire {
 
 /// Compiled file descriptors including the dispatch options.
 pub const DESCRIPTOR_SET: &[u8] = include_bytes!("gen/descriptor.bin");
+
+#[cfg(test)]
+mod protojson_compat_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::wire;
+
+    #[test]
+    fn model_cost_preserves_pbjson_float_serialization_and_decoding() {
+        let cost = wire::provider::ModelCost {
+            input: f64::INFINITY,
+            output: f64::NAN,
+            cache_read: Some(f64::INFINITY),
+            cache_write: Some(2.5),
+        };
+        let encoded = serde_json::to_value(cost).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "input": null,
+                "output": null,
+                "cacheRead": null,
+                "cacheWrite": 2.5,
+            })
+        );
+
+        let parsed: wire::provider::ModelCost =
+            serde_json::from_str(r#"{"input": "Infinity", "cacheRead": null, "cacheRead": 1.25}"#)
+                .unwrap();
+        assert!(parsed.input.is_infinite() && parsed.input.is_sign_positive());
+        assert_eq!(parsed.cache_read, Some(1.25));
+
+        assert!(serde_json::from_str::<wire::provider::ModelCost>(r#"{"input": null}"#).is_err());
+        assert!(serde_json::from_str::<wire::provider::ModelCost>("[]").is_err());
+    }
+}

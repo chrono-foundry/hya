@@ -2,6 +2,96 @@
 crate::protojson::impl_enum!(RequestPurpose);
 crate::protojson::impl_enum!(SegmentKind);
 crate::protojson::impl_enum!(OAuthOperation);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProtocolRegistration,
+    fields: [
+        (kind, "kind", "kind", plain),
+        (aliases, "aliases", "aliases", plain),
+        (description, "description", "description", plain),
+        (min_output_tokens, "minOutputTokens", "min_output_tokens", num),
+        (prompt_cache, "promptCache", "prompt_cache", plain),
+        (tool_images, "toolImages", "tool_images", plain),
+        (reasoning_replay, "reasoningReplay", "reasoning_replay", enum(crate::wire::ReasoningReplay)),
+        (reasoning_variant_labels, "reasoningVariantLabels", "reasoning_variant_labels", plain),
+        (compact, "compact", "compact", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    Header,
+    fields: [
+        (name, "name", "name", plain),
+        (value, "value", "value", bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    HeaderBinding,
+    fields: [
+        (name, "name", "name", plain),
+        (auth_token, "authToken", "auth_token", num),
+        (prefix, "prefix", "prefix", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RequestAuthority,
+    fields: [
+        (token, "token", "token", num),
+        (purpose, "purpose", "purpose", enum(crate::wire::provider::RequestPurpose)),
+        (bearer_token, "bearerToken", "bearer_token", opt_num),
+        (account_id, "accountId", "account_id", opt_plain),
+        (gateway_partition, "gatewayPartition", "gateway_partition", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    EncodeInput,
+    fields: [
+        (handle, "handle", "handle", num),
+        (model, "model", "model", plain),
+        (base_url, "baseUrl", "base_url", plain),
+        (authority, "authority", "authority", opt_plain),
+        (response_schema, "responseSchema", "response_schema", opt_plain),
+        (output_limit, "outputLimit", "output_limit", opt_num),
+        (max_output_tokens, "maxOutputTokens", "max_output_tokens", opt_num),
+        (temperature, "temperature", "temperature", opt_num),
+        (reasoning_effort, "reasoningEffort", "reasoning_effort", opt_plain),
+        (images, "images", "images", plain),
+        (prompt_cache, "promptCache", "prompt_cache", plain),
+        (compatibility, "compatibility", "compatibility", opt_plain),
+        (stop_sequences, "stopSequences", "stop_sequences", plain),
+        (session, "session", "session", opt_plain),
+        (actor, "actor", "actor", opt_plain),
+        (attempt, "attempt", "attempt", opt_num),
+        (cache_key, "cacheKey", "cache_key", opt_plain),
+        (headers, "headers", "headers", plain),
+        (header_bindings, "headerBindings", "header_bindings", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SystemSegment,
+    fields: [
+        (instructions, "instructions", "instructions", opt_plain),
+        (body, "body", "body", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ToolsSegment,
+    fields: [
+        (tools, "tools", "tools", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    MessageSegment,
+    fields: [
+        (messages, "messages", "messages", plain),
+    ]
+);
 crate::protojson::impl_oneof_msg!(
     deny_unknown: false,
     EncodeSegment,
@@ -15,6 +105,25 @@ crate::protojson::impl_oneof_msg!(
         ("messages", "messages") => Messages(plain),
     }
 );
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SegmentInvalidation,
+    fields: [
+        (kind, "kind", "kind", enum(crate::wire::provider::SegmentKind)),
+        (from_revision, "fromRevision", "from_revision", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    EncodedRequest,
+    fields: [
+        (url, "url", "url", plain),
+        (headers, "headers", "headers", plain),
+        (auth_headers, "authHeaders", "auth_headers", plain),
+        (json_body, "jsonBody", "json_body", opt_plain),
+        (body_slices, "bodySlices", "body_slices", plain),
+    ]
+);
 crate::protojson::impl_oneof_msg!(
     deny_unknown: false,
     BodySlice,
@@ -24,6 +133,240 @@ crate::protojson::impl_oneof_msg!(
         ("bytes", "bytes") => Bytes(plain),
         ("previousIndex", "previous_index") => PreviousIndex(u64),
     }
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SseFrame,
+    fields: [
+        (event, "event", "event", opt_plain),
+        (data, "data", "data", opt_plain),
+        (id, "id", "id", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ModelCost,
+    fields: [
+        (input, "input", "input", num),
+        (output, "output", "output", num),
+        (cache_read, "cacheRead", "cache_read", opt_num),
+        (cache_write, "cacheWrite", "cache_write", opt_num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ModelCapabilities,
+    fields: [
+        (streaming_tool_calls, "streamingToolCalls", "streaming_tool_calls", plain),
+        (usage_reporting, "usageReporting", "usage_reporting", plain),
+        (reasoning_request, "reasoningRequest", "reasoning_request", plain),
+        (max_context, "maxContext", "max_context", num),
+        (max_output, "maxOutput", "max_output", num),
+        (image_input, "imageInput", "image_input", opt_plain),
+        (prompt_caching, "promptCaching", "prompt_caching", plain),
+        (cost, "cost", "cost", opt_plain),
+        (modalities_input, "modalitiesInput", "modalities_input", plain),
+        (modalities_output, "modalitiesOutput", "modalities_output", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ModelDescriptor,
+    fields: [
+        (model, "model", "model", plain),
+        (display_name, "displayName", "display_name", opt_plain),
+        (capabilities, "capabilities", "capabilities", opt_plain),
+        (reasoning_variants, "reasoningVariants", "reasoning_variants", plain),
+        (metadata, "metadata", "metadata", opt_plain),
+        (reasoning_default, "reasoningDefault", "reasoning_default", opt_plain),
+        (tools, "tools", "tools", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    EncodeRequest,
+    fields: [
+        (input, "input", "input", opt_plain),
+        (encoder, "encoder", "encoder", opt_num),
+        (segments, "segments", "segments", plain),
+        (invalidate, "invalidate", "invalidate", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    EncodeResponse,
+    fields: [
+        (request, "request", "request", opt_plain),
+        (encoder, "encoder", "encoder", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    OpenDecoderRequest,
+    fields: [
+        (handle, "handle", "handle", num),
+        (session, "session", "session", plain),
+        (message_id, "messageId", "message_id", plain),
+        (reasoning_effort, "reasoningEffort", "reasoning_effort", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    OpenDecoderResponse,
+    fields: [
+        (decoder, "decoder", "decoder", num),
+        (durable_conduit, "durableConduit", "durable_conduit", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    DecodeReadRequest,
+    fields: [
+        (decoder, "decoder", "decoder", num),
+        (frames, "frames", "frames", plain),
+        (eof, "eof", "eof", plain),
+        (durable_conduit, "durableConduit", "durable_conduit", num),
+        (live_conduit, "liveConduit", "live_conduit", opt_num),
+        (data, "data", "data", opt_plain),
+        (frame_offsets, "frameOffsets", "frame_offsets", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    DecodeRecord,
+    fields: [
+        (event, "event", "event", opt_plain),
+        (attachments, "attachments", "attachments", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    DecodeAttachment,
+    fields: [
+        (media, "media", "media", num),
+        (data, "data", "data", bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    DecodeReadResponse,
+    fields: [
+        (records_emitted, "recordsEmitted", "records_emitted", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReleaseDecoderRequest,
+    fields: [
+        (decoder, "decoder", "decoder", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReleaseEncoderRequest,
+    fields: [
+        (encoder, "encoder", "encoder", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CatalogPageRequest,
+    fields: [
+        (handle, "handle", "handle", num),
+        (base_url, "baseUrl", "base_url", plain),
+        (endpoint, "endpoint", "endpoint", opt_plain),
+        (cursor, "cursor", "cursor", opt_plain),
+        (authority, "authority", "authority", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CatalogPageResponse,
+    fields: [
+        (request, "request", "request", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CatalogParseRequest,
+    fields: [
+        (handle, "handle", "handle", num),
+        (payload, "payload", "payload", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CatalogParseResponse,
+    fields: [
+        (models, "models", "models", plain),
+        (next_cursor, "nextCursor", "next_cursor", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CompactEncodeRequest,
+    fields: [
+        (input, "input", "input", opt_plain),
+        (system, "system", "system", opt_plain),
+        (messages, "messages", "messages", plain),
+        (system_body, "systemBody", "system_body", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CompactEncodeResponse,
+    fields: [
+        (request, "request", "request", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CompactReplyRequest,
+    fields: [
+        (handle, "handle", "handle", num),
+        (payload, "payload", "payload", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CompactReplyResponse,
+    fields: [
+        (marker, "marker", "marker", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    OAuthRegistration,
+    fields: [
+        (oauth_type, "oauthType", "oauth_type", plain),
+        (default_base_url, "defaultBaseUrl", "default_base_url", plain),
+        (default_model, "defaultModel", "default_model", plain),
+        (supports_loopback, "supportsLoopback", "supports_loopback", plain),
+        (protocol_handle, "protocolHandle", "protocol_handle", num),
+        (http_origins, "httpOrigins", "http_origins", plain),
+        (loopback_only, "loopbackOnly", "loopback_only", plain),
+        (supports_revoke, "supportsRevoke", "supports_revoke", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    OAuthPrompt,
+    fields: [
+        (url, "url", "url", plain),
+        (verification_code, "verificationCode", "verification_code", opt_plain),
+        (loopback, "loopback", "loopback", plain),
+        (callback_state, "callbackState", "callback_state", opt_plain),
+        (secret_query, "secretQuery", "secret_query", map_num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    OAuthCredentialReceipt,
+    fields: [
+        (credential_handle, "credentialHandle", "credential_handle", num),
+        (expires_at_millis, "expiresAtMillis", "expires_at_millis", opt_num),
+        (account_id, "accountId", "account_id", opt_plain),
+    ]
 );
 crate::protojson::impl_oneof_msg!(
     deny_unknown: false,
@@ -38,6 +381,46 @@ crate::protojson::impl_oneof_msg!(
         ("revoked", "revoked") => Revoked(plain),
     }
 );
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RevokeRequest,
+    fields: [
+        (handle, "handle", "handle", num),
+        (credential_token, "credentialToken", "credential_token", num),
+        (client_id, "clientId", "client_id", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    StartRequest,
+    fields: [
+        (handle, "handle", "handle", num),
+        (operation, "operation", "operation", enum(crate::wire::provider::OAuthOperation)),
+        (loopback, "loopback", "loopback", plain),
+        (credential_token, "credentialToken", "credential_token", opt_num),
+        (redirect_uri, "redirectUri", "redirect_uri", opt_plain),
+        (client_id, "clientId", "client_id", opt_plain),
+        (host_id, "hostId", "host_id", opt_plain),
+        (login_hint, "loginHint", "login_hint", opt_plain),
+        (id_token_hint, "idTokenHint", "id_token_hint", opt_num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AdvanceRequest,
+    fields: [
+        (flow, "flow", "flow", num),
+        (redirect_token, "redirectToken", "redirect_token", opt_num),
+        (redirect_params, "redirectParams", "redirect_params", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReleaseRequest,
+    fields: [
+        (flow, "flow", "flow", num),
+    ]
+);
 crate::protojson::impl_oneof_msg!(
     deny_unknown: false,
     FormField,
@@ -48,4 +431,37 @@ crate::protojson::impl_oneof_msg!(
         ("text", "text") => Text(plain),
         ("secretToken", "secret_token") => SecretToken(u64),
     }
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    PostRequest,
+    fields: [
+        (flow, "flow", "flow", num),
+        (url, "url", "url", plain),
+        (form, "form", "form", plain),
+        (json, "json", "json", opt_plain),
+        (secret_response_fields, "secretResponseFields", "secret_response_fields", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    PostResponse,
+    fields: [
+        (status, "status", "status", num),
+        (public_body, "publicBody", "public_body", opt_plain),
+        (secret_tokens, "secretTokens", "secret_tokens", map_num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SaveCredentialRequest,
+    fields: [
+        (flow, "flow", "flow", num),
+        (access_token, "accessToken", "access_token", num),
+        (refresh_token, "refreshToken", "refresh_token", opt_num),
+        (id_token, "idToken", "id_token", opt_num),
+        (expires_at_millis, "expiresAtMillis", "expires_at_millis", opt_num),
+        (account_id, "accountId", "account_id", opt_plain),
+        (client_id, "clientId", "client_id", opt_plain),
+    ]
 );

@@ -85,18 +85,29 @@ fn visit(
         .filter(is_oneof)
         .filter_map(|f| f.oneof_index)
         .collect();
+    let path = join(mods, &camel(msg.name()));
 
     if oneofs.is_empty() {
-        ta.push((
-            fqn.clone(),
-            "#[derive(serde::Serialize, serde::Deserialize)]".into(),
-        ));
-        if ctx.deny {
-            ta.push((fqn.clone(), "#[serde(deny_unknown_fields)]".into()));
-        }
+        ta.push((fqn.clone(), "#[derive(serde::Serialize)]".into()));
         for f in &msg.field {
-            fa.push((format!("{fqn}.{}", f.name()), field_attr(ctx, msg, f)?));
+            fa.push((format!("{fqn}.{}", f.name()), field_ser_attr(ctx, msg, f)?));
         }
+        writeln!(
+            buf,
+            "crate::protojson::impl_de_msg!(\n    deny_unknown: {},\n    {path},\n    fields: [",
+            ctx.deny
+        )?;
+        for f in &msg.field {
+            let k = de_kind(ctx, msg, f)?;
+            writeln!(
+                buf,
+                "        ({}, {:?}, {:?}, {k}),",
+                snake(f.name()),
+                f.json_name(),
+                f.name()
+            )?;
+        }
+        writeln!(buf, "    ]\n);")?;
     } else {
         let idx = oneofs[0];
         if oneofs.iter().any(|&i| i != idx) {
@@ -108,7 +119,6 @@ fn visit(
             .ok_or_else(|| anyhow::anyhow!("oneof"))?;
         let mut omods = mods.to_vec();
         omods.push(snake(msg.name()));
-        let path = join(mods, &camel(msg.name()));
         writeln!(
             buf,
             "crate::protojson::impl_oneof_msg!(\n    deny_unknown: {},\n    {path},\n    fields: [",
@@ -158,66 +168,104 @@ fn visit(
     Ok(())
 }
 
-fn field_attr(ctx: &Ctx<'_>, msg: &DescriptorProto, f: &FieldDescriptorProto) -> Result<String> {
-    let (jn, pn, t) = (f.json_name(), f.name(), f.r#type());
-    let mut s = format!("rename = {jn:?}, default");
-    if jn != pn {
-        write!(s, ", alias = {pn:?}")?;
-    }
+fn field_ser_attr(
+    ctx: &Ctx<'_>,
+    msg: &DescriptorProto,
+    f: &FieldDescriptorProto,
+) -> Result<String> {
+    let (jn, t) = (f.json_name(), f.r#type());
+    let mut s = format!("rename = {jn:?}");
     let is_opt = f.proto3_optional.unwrap_or(false);
     let is_rep = f.label() == Label::Repeated;
     let map_val = is_rep.then(|| map_value(msg, f)).flatten();
 
-    let (skip, ser, de): (&str, &str, &str) = if let Some(vf) = map_val {
+    let (skip, ser): (&str, &str) = if let Some(vf) = map_val {
         let sk = if ctx.btree {
             "::std::collections::BTreeMap::is_empty"
         } else {
             "::std::collections::HashMap::is_empty"
         };
         if is_64(vf.r#type()) {
-            (sk, "ser_map_str", "de_map_num")
+            (sk, "ser_map_str")
         } else {
-            (sk, "", "de_default")
+            (sk, "")
         }
     } else if is_rep {
         match t {
-            _ if is_64(t) => ("Vec::is_empty", "ser_vec_str", "de_vec_num"),
-            _ if is_32(t) => ("Vec::is_empty", "", "de_vec_num"),
-            Type::Bytes => ("Vec::is_empty", "ser_vec_bytes", "de_vec_bytes"),
-            Type::Enum => ("Vec::is_empty", "E:ser_vec", "E:de_vec"),
-            _ => ("Vec::is_empty", "", "de_default"),
+            _ if is_64(t) => ("Vec::is_empty", "ser_vec_str"),
+            Type::Bytes => ("Vec::is_empty", "ser_vec_bytes"),
+            Type::Enum => ("Vec::is_empty", "E:ser_vec"),
+            _ => ("Vec::is_empty", ""),
         }
     } else if is_opt || t == Type::Message {
         match t {
-            _ if is_64(t) => ("Option::is_none", "ser_opt_str", "de_opt_num"),
-            _ if is_32(t) => ("Option::is_none", "", "de_opt_num"),
-            Type::Float | Type::Double => ("Option::is_none", "ser_opt_float", "de_opt_num"),
-            Type::Bytes => ("Option::is_none", "ser_opt_bytes", "de_opt_bytes"),
-            Type::Enum => ("Option::is_none", "E:ser_opt", "E:de_opt"),
-            _ => ("Option::is_none", "", ""),
+            _ if is_64(t) => ("Option::is_none", "ser_opt_str"),
+            Type::Bytes => ("Option::is_none", "ser_opt_bytes"),
+            Type::Enum => ("Option::is_none", "E:ser_opt"),
+            _ => ("Option::is_none", ""),
         }
     } else {
         match t {
-            Type::String => ("String::is_empty", "", "de_default"),
-            Type::Bool => ("crate::protojson::is_default", "", "de_default"),
-            _ if is_64(t) => ("crate::protojson::is_default", "ser_str", "de_num"),
-            _ if is_32(t) => ("crate::protojson::is_default", "", "de_num"),
-            Type::Float | Type::Double => ("crate::protojson::is_default", "ser_float", "de_num"),
-            Type::Bytes => ("Vec::is_empty", "ser_bytes", "de_bytes"),
-            Type::Enum => ("crate::protojson::is_default", "E:ser", "E:de"),
+            Type::String => ("String::is_empty", ""),
+            Type::Bool => ("crate::protojson::is_default", ""),
+            _ if is_64(t) => ("crate::protojson::is_default", "ser_str"),
+            _ if is_32(t) => ("crate::protojson::is_default", ""),
+            Type::Float | Type::Double => ("crate::protojson::is_default", ""),
+            Type::Bytes => ("Vec::is_empty", "ser_bytes"),
+            Type::Enum => ("crate::protojson::is_default", "E:ser"),
             other => bail!("unsupported scalar {other:?}"),
         }
     };
     write!(s, ", skip_serializing_if = {skip:?}")?;
-    for (attr, spec) in [("serialize_with", ser), ("deserialize_with", de)] {
-        if let Some(m) = spec.strip_prefix("E:") {
-            let e = enum_ty(ctx, f)?;
-            write!(s, ", {attr} = \"crate::protojson::EnumField::<{e}>::{m}\"")?;
-        } else if !spec.is_empty() {
-            write!(s, ", {attr} = \"crate::protojson::{spec}\"")?;
-        }
+    if let Some(m) = ser.strip_prefix("E:") {
+        let e = enum_ty(ctx, f)?;
+        write!(
+            s,
+            ", serialize_with = \"crate::protojson::EnumField::<{e}>::{m}\""
+        )?;
+    } else if !ser.is_empty() {
+        write!(s, ", serialize_with = \"crate::protojson::{ser}\"")?;
     }
     Ok(format!("#[serde({s})]"))
+}
+
+fn de_kind(ctx: &Ctx<'_>, msg: &DescriptorProto, f: &FieldDescriptorProto) -> Result<String> {
+    let t = f.r#type();
+    let is_opt = f.proto3_optional.unwrap_or(false);
+    let is_rep = f.label() == Label::Repeated;
+    if let Some(vf) = is_rep.then(|| map_value(msg, f)).flatten() {
+        let vt = vf.r#type();
+        return Ok(if is_64(vt) || is_32(vt) || is_float(vt) {
+            "map_num".into()
+        } else if matches!(vt, Type::String | Type::Bool | Type::Message) {
+            "plain".into()
+        } else {
+            bail!("unsupported map value type {vt:?}");
+        });
+    }
+    if is_rep {
+        return Ok(match t {
+            _ if is_64(t) || is_32(t) || is_float(t) => "vec_num".into(),
+            Type::Bytes => "vec_bytes".into(),
+            Type::Enum => format!("vec_enum({})", enum_ty(ctx, f)?),
+            _ => "plain".into(),
+        });
+    }
+    if is_opt || t == Type::Message {
+        return Ok(match t {
+            _ if is_64(t) || is_32(t) || is_float(t) => "opt_num".into(),
+            Type::Bytes => "opt_bytes".into(),
+            Type::Enum => format!("opt_enum({})", enum_ty(ctx, f)?),
+            _ => "opt_plain".into(),
+        });
+    }
+    Ok(match t {
+        Type::String | Type::Bool => "plain".into(),
+        _ if is_64(t) || is_32(t) || is_float(t) => "num".into(),
+        Type::Bytes => "bytes".into(),
+        Type::Enum => format!("enum({})", enum_ty(ctx, f)?),
+        other => bail!("unsupported scalar {other:?}"),
+    })
 }
 
 fn oneof_kind(ctx: &Ctx<'_>, f: &FieldDescriptorProto, variant: bool) -> Result<String> {
@@ -226,7 +274,7 @@ fn oneof_kind(ctx: &Ctx<'_>, f: &FieldDescriptorProto, variant: bool) -> Result<
         (true, _, Type::Message | Type::String | Type::Bool) => "plain".into(),
         (_, true, Type::Uint64 | Type::Fixed64) => "opt_u64".into(),
         (_, true, Type::Int64 | Type::Sint64 | Type::Sfixed64) => "opt_i64".into(),
-        (_, true, t) if is_32(t) => "opt_num".into(),
+        (_, true, t) if is_32(t) || is_float(t) => "opt_num".into(),
         (_, true, Type::Bytes) => "opt_bytes".into(),
         (_, true, Type::Enum) => format!("opt_enum({})", enum_ty(ctx, f)?),
         (_, true, _) => "opt_plain".into(),
@@ -269,6 +317,9 @@ fn is_32(t: Type) -> bool {
         t,
         Type::Int32 | Type::Uint32 | Type::Sint32 | Type::Fixed32 | Type::Sfixed32
     )
+}
+fn is_float(t: Type) -> bool {
+    matches!(t, Type::Float | Type::Double)
 }
 
 fn enum_ty(ctx: &Ctx<'_>, f: &FieldDescriptorProto) -> Result<String> {

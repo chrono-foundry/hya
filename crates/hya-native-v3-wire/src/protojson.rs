@@ -8,9 +8,20 @@ use std::marker::PhantomData;
 use std::str::FromStr;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::alphabet::{STANDARD as STANDARD_ALPHABET, URL_SAFE as URL_SAFE_ALPHABET};
+use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+const B64_STANDARD_DECODE: GeneralPurpose = GeneralPurpose::new(
+    &STANDARD_ALPHABET,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+const B64_URL_SAFE_DECODE: GeneralPurpose = GeneralPurpose::new(
+    &URL_SAFE_ALPHABET,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 pub fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
@@ -34,10 +45,6 @@ macro_rules! impl_int_num {
                     fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result { fmt.write_str(stringify!($ty)) }
                     fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { <$ty>::try_from(v).map(Num).map_err(E::custom) }
                     fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { <$ty>::try_from(v).map(Num).map_err(E::custom) }
-                    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                        if v.is_finite() && v.fract() == 0.0 { format!("{v:.0}").parse::<$ty>().map(Num).map_err(E::custom) }
-                        else { Err(E::custom(format!("invalid integer: {v}"))) }
-                    }
                     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> { v.parse::<$ty>().map(Num).map_err(E::custom) }
                 }
                 d.deserialize_any(V)
@@ -81,20 +88,6 @@ impl<T: Display> Serialize for StrInt<T> {
     }
 }
 
-pub struct FloatSer<T>(pub T);
-macro_rules! impl_float_ser {
-    ($($ty:ty => $m:ident),+) => {$(
-        impl Serialize for FloatSer<$ty> {
-            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                if self.0.is_nan() { s.serialize_str("NaN") }
-                else if self.0.is_infinite() { s.serialize_str(if self.0.is_sign_negative() { "-Infinity" } else { "Infinity" }) }
-                else { s.$m(self.0) }
-            }
-        }
-    )+};
-}
-impl_float_ser!(f32 => serialize_f32, f64 => serialize_f64);
-
 pub struct B64(pub Vec<u8>);
 impl Serialize for B64 {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -104,11 +97,9 @@ impl Serialize for B64 {
 impl<'de> Deserialize<'de> for B64 {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        STANDARD
+        B64_STANDARD_DECODE
             .decode(&s)
-            .or_else(|_| STANDARD_NO_PAD.decode(&s))
-            .or_else(|_| URL_SAFE.decode(&s))
-            .or_else(|_| URL_SAFE_NO_PAD.decode(&s))
+            .or_else(|_| B64_URL_SAFE_DECODE.decode(&s))
             .map(B64)
             .map_err(de::Error::custom)
     }
@@ -159,11 +150,6 @@ impl<'de, E: ProtoEnum> Deserialize<'de> for EnumVal<E> {
     }
 }
 
-pub fn de_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
-    d: D,
-) -> Result<T, D::Error> {
-    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
-}
 pub fn ser_str<T: Display, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
     s.collect_str(v)
 }
@@ -182,55 +168,6 @@ pub fn ser_map_str<K: Serialize, T: Display + Copy, S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     s.collect_map(v.iter().map(|(k, val)| (k, StrInt(*val))))
 }
-pub fn ser_float<T: Copy, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error>
-where
-    FloatSer<T>: Serialize,
-{
-    FloatSer(*v).serialize(s)
-}
-pub fn ser_opt_float<T: Copy, S: Serializer>(v: &Option<T>, s: S) -> Result<S::Ok, S::Error>
-where
-    FloatSer<T>: Serialize,
-{
-    match v {
-        Some(v) => FloatSer(*v).serialize(s),
-        None => s.serialize_none(),
-    }
-}
-pub fn de_num<'de, D: Deserializer<'de>, T: Default>(d: D) -> Result<T, D::Error>
-where
-    Num<T>: Deserialize<'de>,
-{
-    Ok(Option::<Num<T>>::deserialize(d)?.map_or_else(T::default, |n| n.0))
-}
-pub fn de_opt_num<'de, D: Deserializer<'de>, T>(d: D) -> Result<Option<T>, D::Error>
-where
-    Num<T>: Deserialize<'de>,
-{
-    Ok(Option::<Num<T>>::deserialize(d)?.map(|n| n.0))
-}
-pub fn de_vec_num<'de, D: Deserializer<'de>, T>(d: D) -> Result<Vec<T>, D::Error>
-where
-    Num<T>: Deserialize<'de>,
-{
-    Ok(Option::<Vec<Num<T>>>::deserialize(d)?
-        .unwrap_or_default()
-        .into_iter()
-        .map(|n| n.0)
-        .collect())
-}
-pub fn de_map_num<'de, D: Deserializer<'de>, K: Ord + Deserialize<'de>, T>(
-    d: D,
-) -> Result<BTreeMap<K, T>, D::Error>
-where
-    Num<T>: Deserialize<'de>,
-{
-    Ok(Option::<BTreeMap<K, Num<T>>>::deserialize(d)?
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(k, n)| (k, n.0))
-        .collect())
-}
 pub fn ser_bytes<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&STANDARD.encode(v))
 }
@@ -242,22 +179,6 @@ pub fn ser_opt_bytes<S: Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, 
 }
 pub fn ser_vec_bytes<S: Serializer>(v: &[Vec<u8>], s: S) -> Result<S::Ok, S::Error> {
     s.collect_seq(v.iter().map(|b| STANDARD.encode(b)))
-}
-pub fn de_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-    Ok(match Option::<B64>::deserialize(d)? {
-        Some(b) => b.0,
-        None => Vec::new(),
-    })
-}
-pub fn de_opt_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
-    Ok(Option::<B64>::deserialize(d)?.map(|b| b.0))
-}
-pub fn de_vec_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
-    Ok(Option::<Vec<B64>>::deserialize(d)?
-        .unwrap_or_default()
-        .into_iter()
-        .map(|b| b.0)
-        .collect())
 }
 
 pub struct EnumField<E>(PhantomData<E>);
@@ -273,19 +194,6 @@ impl<E: ProtoEnum> EnumField<E> {
     }
     pub fn ser_vec<S: Serializer>(v: &[i32], s: S) -> Result<S::Ok, S::Error> {
         s.collect_seq(v.iter().copied().map(EnumVal::<E>::new))
-    }
-    pub fn de<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
-        Ok(Option::<EnumVal<E>>::deserialize(d)?.map_or(0, |e| e.0))
-    }
-    pub fn de_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i32>, D::Error> {
-        Ok(Option::<EnumVal<E>>::deserialize(d)?.map(|e| e.0))
-    }
-    pub fn de_vec<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<i32>, D::Error> {
-        Ok(Option::<Vec<EnumVal<E>>>::deserialize(d)?
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| e.0)
-            .collect())
     }
 }
 
@@ -392,35 +300,67 @@ macro_rules! __ser_field {
 pub(crate) use __ser_field;
 
 macro_rules! __de_field {
+    ($map:ident, plain) => {
+        Some($map.next_value()?)
+    };
     ($map:ident, string) => {
-        $map.next_value::<Option<String>>()?
+        Some($map.next_value::<String>()?)
     };
     ($map:ident, bool) => {
-        $map.next_value::<Option<bool>>()?
+        Some($map.next_value::<bool>()?)
+    };
+    ($map:ident, num) => {
+        Some($map.next_value::<$crate::protojson::Num<_>>()?.0)
     };
     ($map:ident, u32) => {
-        $map.next_value::<Option<$crate::protojson::Num<u32>>>()?
-            .map(|n| n.0)
+        Some($map.next_value::<$crate::protojson::Num<u32>>()?.0)
     };
     ($map:ident, i32) => {
-        $map.next_value::<Option<$crate::protojson::Num<i32>>>()?
-            .map(|n| n.0)
+        Some($map.next_value::<$crate::protojson::Num<i32>>()?.0)
     };
     ($map:ident, u64) => {
-        $map.next_value::<Option<$crate::protojson::Num<u64>>>()?
-            .map(|n| n.0)
+        Some($map.next_value::<$crate::protojson::Num<u64>>()?.0)
     };
     ($map:ident, i64) => {
-        $map.next_value::<Option<$crate::protojson::Num<i64>>>()?
-            .map(|n| n.0)
+        Some($map.next_value::<$crate::protojson::Num<i64>>()?.0)
     };
     ($map:ident, bytes) => {
-        $map.next_value::<Option<$crate::protojson::B64>>()?
-            .map(|b| b.0)
+        Some($map.next_value::<$crate::protojson::B64>()?.0)
     };
     ($map:ident, enum($ety:path)) => {
-        $map.next_value::<Option<$crate::protojson::EnumVal<$ety>>>()?
-            .map(|e| e.0)
+        Some($map.next_value::<$crate::protojson::EnumVal<$ety>>()?.0)
+    };
+    ($map:ident, vec_num) => {
+        Some(
+            $map.next_value::<Vec<$crate::protojson::Num<_>>>()?
+                .into_iter()
+                .map(|n| n.0)
+                .collect(),
+        )
+    };
+    ($map:ident, vec_bytes) => {
+        Some(
+            $map.next_value::<Vec<$crate::protojson::B64>>()?
+                .into_iter()
+                .map(|b| b.0)
+                .collect(),
+        )
+    };
+    ($map:ident, vec_enum($ety:path)) => {
+        Some(
+            $map.next_value::<Vec<$crate::protojson::EnumVal<$ety>>>()?
+                .into_iter()
+                .map(|e| e.0)
+                .collect(),
+        )
+    };
+    ($map:ident, map_num) => {
+        Some(
+            $map.next_value::<std::collections::BTreeMap<_, $crate::protojson::Num<_>>>()?
+                .into_iter()
+                .map(|(k, n)| (k, n.0))
+                .collect(),
+        )
     };
     ($map:ident, opt_plain) => {
         $map.next_value::<Option<_>>()?
@@ -539,6 +479,43 @@ macro_rules! __handle_unknown {
 }
 pub(crate) use __handle_unknown;
 
+macro_rules! impl_de_msg {
+    (
+        deny_unknown: $deny:tt,
+        $($msg:ident)::+,
+        fields: [ $( ($field:ident, $jname:literal, $pname:literal, $fkind:ident $( ( $fenum:path ) )? ) ),* $(,)? ]
+    ) => {
+        impl<'de> serde::Deserialize<'de> for $($msg)::+ {
+            #[allow(deprecated)]
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct __Visitor;
+                impl<'de> serde::de::Visitor<'de> for __Visitor {
+                    type Value = $($msg)::+;
+                    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        fmt.write_str(concat!("struct ", stringify!($($msg)::+)))
+                    }
+                    #[allow(unused_mut, unused_variables, unreachable_patterns)]
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut __map: A) -> Result<Self::Value, A::Error> {
+                        $( let mut $field = None; )*
+                        while let Some(__key) = __map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            match __key.as_ref() {
+                                $( $jname | $pname => {
+                                    if $field.is_some() { return Err(serde::de::Error::duplicate_field($jname)); }
+                                    $field = $crate::protojson::__de_field!(__map, $fkind $( ( $fenum ) )?);
+                                } )*
+                                _other => { $crate::protojson::__handle_unknown!($deny, _other, __map); }
+                            }
+                        }
+                        Ok($($msg)::+ { $( $field: $crate::protojson::__finish_field!($field, $fkind), )* })
+                    }
+                }
+                deserializer.deserialize_map(__Visitor)
+            }
+        }
+    };
+}
+pub(crate) use impl_de_msg;
+
 macro_rules! impl_oneof_msg {
     (
         deny_unknown: $deny:tt,
@@ -549,51 +526,51 @@ macro_rules! impl_oneof_msg {
         }
     ) => {
         impl serde::Serialize for $($msg)::+ {
+            #[allow(deprecated)]
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 use serde::ser::SerializeMap as _;
                 use $oneof_ty as __Oneof;
-                let mut map = serializer.serialize_map(None)?;
-                $( $crate::protojson::__ser_field!(&self.$field, $jname, $fkind $( ( $fenum ) )?, map); )*
+                let mut __map = serializer.serialize_map(None)?;
+                $( $crate::protojson::__ser_field!(&self.$field, $jname, $fkind $( ( $fenum ) )?, __map); )*
                 if let Some(ref oneof) = self.$oneof_field {
                     match oneof {
-                        $( __Oneof::$var(v) => { $crate::protojson::__ser_variant!(v, $vjname, $vkind $( ( $venum ) )?, map); } )*
+                        $( __Oneof::$var(v) => { $crate::protojson::__ser_variant!(v, $vjname, $vkind $( ( $venum ) )?, __map); } )*
                     }
                 }
-                map.end()
+                __map.end()
             }
         }
         impl<'de> serde::Deserialize<'de> for $($msg)::+ {
+            #[allow(deprecated)]
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                struct V;
-                impl<'de> serde::de::Visitor<'de> for V {
+                struct __Visitor;
+                impl<'de> serde::de::Visitor<'de> for __Visitor {
                     type Value = $($msg)::+;
                     fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                         fmt.write_str(concat!("struct ", stringify!($($msg)::+)))
                     }
-                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    #[allow(unused_mut, unused_variables, unreachable_patterns)]
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut __map: A) -> Result<Self::Value, A::Error> {
                         use $oneof_ty as __Oneof;
                         $( let mut $field = None; )*
                         let mut $oneof_field: Option<__Oneof> = None;
-                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                            #[allow(unreachable_patterns)]
-                            match key.as_ref() {
+                        while let Some(__key) = __map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            match __key.as_ref() {
                                 $( $jname | $pname => {
                                     if $field.is_some() { return Err(serde::de::Error::duplicate_field($jname)); }
-                                    $field = $crate::protojson::__de_field!(map, $fkind $( ( $fenum ) )?);
+                                    $field = $crate::protojson::__de_field!(__map, $fkind $( ( $fenum ) )?);
                                 } )*
                                 $( $vjname | $vpname => {
-                                    if let Some(v) = $crate::protojson::__de_variant!(map, $vkind $( ( $venum ) )?) {
-                                        if $oneof_field.is_some() { return Err(serde::de::Error::duplicate_field($vjname)); }
-                                        $oneof_field = Some(__Oneof::$var(v));
-                                    }
+                                    if $oneof_field.is_some() { return Err(serde::de::Error::duplicate_field($vjname)); }
+                                    $oneof_field = $crate::protojson::__de_variant!(__map, $vkind $( ( $venum ) )?).map(__Oneof::$var);
                                 } )*
-                                _other => { $crate::protojson::__handle_unknown!($deny, _other, map); }
+                                _other => { $crate::protojson::__handle_unknown!($deny, _other, __map); }
                             }
                         }
                         Ok($($msg)::+ { $( $field: $crate::protojson::__finish_field!($field, $fkind), )* $oneof_field })
                     }
                 }
-                deserializer.deserialize_map(V)
+                deserializer.deserialize_map(__Visitor)
             }
         }
     };

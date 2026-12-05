@@ -313,11 +313,6 @@ struct SnapshotOwned {
     reducer_signature: String,
 }
 
-macro_rules! fold_events {
-    ($self:ident, $e:ident, $seq:ident, $ts:ident, $reducers:ident; { $($pat:pat => $body:expr),* $(,)? }) => {
-        match $e { $($pat => $body,)* }
-    };
-}
 macro_rules! msg_timestamp_of {
     ($e:expr; $($v:ident),+ $(,)?) => {
         match $e {
@@ -465,70 +460,220 @@ impl Projection {
         ts: i64,
         reducers: &ProjectionReducerRegistry,
     ) {
-        fold_events!(self, e, seq, ts, reducers; {
-            Event::SessionCreated { session, parent, agent, model, workdir, project, kind } => {
+        match e {
+            Event::SessionCreated {
+                session,
+                parent,
+                agent,
+                model,
+                workdir,
+                project,
+                kind,
+            } => {
                 let s = &mut self.session;
-                s.id = Some(*session); s.parent = *parent; s.agent = Some(agent.clone()); s.model = Some(model.clone());
-                s.workdir = Some(workdir.clone()); s.project = *project; s.kind = *kind;
-            },
-            Event::InitialContextRecorded { text, .. } => { if self.session.initial_context.is_none() { self.session.initial_context = Some(text.clone()); } },
-            Event::InitialContextInvalidated { .. } => { self.session.initial_context = None; },
-            Event::SessionAgentModelOverrideSet { agent, model: Some(m), .. } => { self.session.agent_model_overrides.insert(agent.as_str().into(), m.clone()); },
-            Event::SessionAgentModelOverrideSet { agent, model: None, .. } => { self.session.agent_model_overrides.remove(agent.as_str()); },
-            Event::SessionPermissionModeSet { mode, .. } => { self.session.permission_mode = Some(mode.clone()); },
-            Event::SessionTitled { title, .. } => { self.session.title = Some(title.clone()); self.session.ephemeral = false; },
-            Event::SessionMetadataSet { metadata, .. } => { self.session.metadata = Some(metadata.clone()); },
-            Event::SessionArchived { archived, .. } => { self.session.archived = Some(archived.clone()); self.session.ephemeral = false; },
-            Event::SessionUnarchived { .. } => { self.session.archived = None; },
-            Event::SessionEphemeralSet { ephemeral, .. } => { self.session.ephemeral = *ephemeral; },
-            Event::AgentSwitched { agent, .. } => { self.session.agent = Some(agent.clone()); },
-            Event::ModelSwitched { model, .. } => { self.session.model = Some(model.clone()); },
-            Event::SessionForked { source, before_message, .. } => { self.session.forked_from = Some(*source); self.session.forked_before = *before_message; },
+                s.id = Some(*session);
+                s.parent = *parent;
+                s.agent = Some(agent.clone());
+                s.model = Some(model.clone());
+                s.workdir = Some(workdir.clone());
+                s.project = *project;
+                s.kind = *kind;
+            }
+            Event::InitialContextRecorded { text, .. } => {
+                if self.session.initial_context.is_none() {
+                    self.session.initial_context = Some(text.clone());
+                }
+            }
+            Event::InitialContextInvalidated { .. } => {
+                self.session.initial_context = None;
+            }
+            Event::SessionAgentModelOverrideSet {
+                agent,
+                model: Some(m),
+                ..
+            } => {
+                self.session
+                    .agent_model_overrides
+                    .insert(agent.as_str().into(), m.clone());
+            }
+            Event::SessionAgentModelOverrideSet {
+                agent, model: None, ..
+            } => {
+                self.session.agent_model_overrides.remove(agent.as_str());
+            }
+            Event::SessionPermissionModeSet { mode, .. } => {
+                self.session.permission_mode = Some(mode.clone());
+            }
+            Event::SessionTitled { title, .. } => {
+                self.session.title = Some(title.clone());
+                self.session.ephemeral = false;
+            }
+            Event::SessionMetadataSet { metadata, .. } => {
+                self.session.metadata = Some(metadata.clone());
+            }
+            Event::SessionArchived { archived, .. } => {
+                self.session.archived = Some(archived.clone());
+                self.session.ephemeral = false;
+            }
+            Event::SessionUnarchived { .. } => {
+                self.session.archived = None;
+            }
+            Event::SessionEphemeralSet { ephemeral, .. } => {
+                self.session.ephemeral = *ephemeral;
+            }
+            Event::AgentSwitched { agent, .. } => {
+                self.session.agent = Some(agent.clone());
+            }
+            Event::ModelSwitched { model, .. } => {
+                self.session.model = Some(model.clone());
+            }
+            Event::SessionForked {
+                source,
+                before_message,
+                ..
+            } => {
+                self.session.forked_from = Some(*source);
+                self.session.forked_before = *before_message;
+            }
             Event::TodosUpdated { todos, .. } => {
-                for id in todos.iter().filter_map(|i| i.id.parse::<u64>().ok()) { self.session.todo_last_id = self.session.todo_last_id.max(id); }
+                for id in todos.iter().filter_map(|i| i.id.parse::<u64>().ok()) {
+                    self.session.todo_last_id = self.session.todo_last_id.max(id);
+                }
                 self.session.todos = Some(todos.clone());
-            },
+            }
             Event::FilesObserved { files, .. } => {
                 self.session.file_revision += 1;
-                self.session.files.extend(files.iter().map(|f| (f.path.clone(), f.clone())));
-            },
+                self.session
+                    .files
+                    .extend(files.iter().map(|f| (f.path.clone(), f.clone())));
+            }
             Event::PermissionBatchDecided { batch, .. } => {
-                if batch.closes_step { self.expire_step_permissions(); }
-                for g in &batch.groups { self.session.pending_groups.insert(g.key.clone(), g.pattern.clone()); }
-                for k in &batch.closed_groups { self.session.pending_groups.remove(k); }
-            },
-            Event::PermissionGrantIssued { grant, .. } => { if grant.scope != PermissionGrantScope::Always { self.session.active_grants.insert(grant.id.clone(), grant.clone()); } },
-            Event::PermissionGrantBudgetChanged { id, budget, .. } => { if let Some(g) = self.session.active_grants.get_mut(id) { g.budget = Some(*budget); } },
-            Event::PermissionGrantRevoked { grant, .. } => { self.session.active_grants.remove(&grant.id); },
-            Event::MessageStarted { message, role, agent, model, .. } => {
+                if batch.closes_step {
+                    self.expire_step_permissions();
+                }
+                for g in &batch.groups {
+                    self.session
+                        .pending_groups
+                        .insert(g.key.clone(), g.pattern.clone());
+                }
+                for k in &batch.closed_groups {
+                    self.session.pending_groups.remove(k);
+                }
+            }
+            Event::PermissionGrantIssued { grant, .. } => {
+                if grant.scope != PermissionGrantScope::Always {
+                    self.session
+                        .active_grants
+                        .insert(grant.id.clone(), grant.clone());
+                }
+            }
+            Event::PermissionGrantBudgetChanged { id, budget, .. } => {
+                if let Some(g) = self.session.active_grants.get_mut(id) {
+                    g.budget = Some(*budget);
+                }
+            }
+            Event::PermissionGrantRevoked { grant, .. } => {
+                self.session.active_grants.remove(&grant.id);
+            }
+            Event::MessageStarted {
+                message,
+                role,
+                agent,
+                model,
+                ..
+            } => {
                 self.session.ephemeral = false;
                 if self.message_mut(*message).is_none() {
                     self.session.revert = None;
                     self.session.messages.push(MessageProjection {
-                        id: *message, role: *role, agent: agent.clone(), model: model.clone(),
-                        time_created: None, time_updated: None, config_generation: None, finish: None,
-                        cause: None, tokens: None, usage: None, files: Vec::new(), agents: Vec::new(),
-                        parts: Vec::new(), last_step_start: None, folded_parts: 0, file_changes: Vec::new(), error: None,
+                        id: *message,
+                        role: *role,
+                        agent: agent.clone(),
+                        model: model.clone(),
+                        time_created: None,
+                        time_updated: None,
+                        config_generation: None,
+                        finish: None,
+                        cause: None,
+                        tokens: None,
+                        usage: None,
+                        files: Vec::new(),
+                        agents: Vec::new(),
+                        parts: Vec::new(),
+                        last_step_start: None,
+                        folded_parts: 0,
+                        file_changes: Vec::new(),
+                        error: None,
                     });
                 }
-            },
-            Event::StepStarted { message, .. } => { self.expire_step_permissions(); if let Some(m) = self.message_mut(*message) { m.last_step_start = Some(m.parts.len()); } },
+            }
+            Event::StepStarted { message, .. } => {
+                self.expire_step_permissions();
+                if let Some(m) = self.message_mut(*message) {
+                    m.last_step_start = Some(m.parts.len());
+                }
+            }
             Event::StepFinished { .. } => self.expire_step_permissions(),
-            Event::TurnBindingRecorded { message, generation, .. } => { if let Some(m) = self.message_mut(*message) { m.config_generation = Some(*generation); } },
-            Event::UserPromptContextRecorded { message, files, agents, .. } => { if let Some(m) = self.message_mut(*message) { m.files = files.clone(); m.agents = agents.clone(); } },
-            Event::MessageFinished { message, role, finish, tokens, cause, .. } => {
+            Event::TurnBindingRecorded {
+                message,
+                generation,
+                ..
+            } => {
+                if let Some(m) = self.message_mut(*message) {
+                    m.config_generation = Some(*generation);
+                }
+            }
+            Event::UserPromptContextRecorded {
+                message,
+                files,
+                agents,
+                ..
+            } => {
+                if let Some(m) = self.message_mut(*message) {
+                    m.files = files.clone();
+                    m.agents = agents.clone();
+                }
+            }
+            Event::MessageFinished {
+                message,
+                role,
+                finish,
+                tokens,
+                cause,
+                ..
+            } => {
                 if *role == Role::Assistant {
                     self.session.pending_groups.clear();
-                    self.session.active_grants.retain(|_, g| matches!(g.scope, PermissionGrantScope::Session | PermissionGrantScope::Always));
+                    self.session.active_grants.retain(|_, g| {
+                        matches!(
+                            g.scope,
+                            PermissionGrantScope::Session | PermissionGrantScope::Always
+                        )
+                    });
                 }
-                if let Some(m) = self.message_mut(*message) { m.finish = Some(*finish); m.cause = *cause; m.tokens = *tokens; }
-            },
-            Event::FilesChanged { message, call, files, .. } => {
+                if let Some(m) = self.message_mut(*message) {
+                    m.finish = Some(*finish);
+                    m.cause = *cause;
+                    m.tokens = *tokens;
+                }
+            }
+            Event::FilesChanged {
+                message,
+                call,
+                files,
+                ..
+            } => {
                 self.session.file_revision += 1;
                 if let Some(m) = self.message_mut(*message) {
-                    m.file_changes.extend(files.iter().map(|f| FileChangeRecord { call: *call, path: f.path.clone(), before: f.before.clone(), observed: f.observed }));
+                    m.file_changes
+                        .extend(files.iter().map(|f| FileChangeRecord {
+                            call: *call,
+                            path: f.path.clone(),
+                            before: f.before.clone(),
+                            observed: f.observed,
+                        }));
                 }
-            },
+            }
             Event::SessionReverted { message, files, .. } => {
                 if let Some(idx) = self.session.messages.iter().position(|m| m.id == *message) {
                     let mut hidden = self.session.messages.split_off(idx);
@@ -542,87 +687,316 @@ impl Projection {
                             }
                         }
                     }
-                    self.session.revert = Some(RevertProjection { message: *message, hidden, files: merged });
+                    self.session.revert = Some(RevertProjection {
+                        message: *message,
+                        hidden,
+                        files: merged,
+                    });
                 }
-            },
-            Event::SessionUnreverted { .. } => { if let Some(r) = self.session.revert.take() { self.session.messages.extend(r.hidden); } },
+            }
+            Event::SessionUnreverted { .. } => {
+                if let Some(r) = self.session.revert.take() {
+                    self.session.messages.extend(r.hidden);
+                }
+            }
             Event::PartDeleted { message, part, .. } => {
-                if let Some(m) = self.message_mut(*message) && let Some(at) = m.parts.iter().position(|p| p.id() == *part) {
+                if let Some(m) = self.message_mut(*message)
+                    && let Some(at) = m.parts.iter().position(|p| p.id() == *part)
+                {
                     m.parts.remove(at);
-                    if let Some(start) = &mut m.last_step_start && at < *start { *start -= 1; }
-                    if at < m.folded_parts { m.folded_parts -= 1; }
+                    if let Some(start) = &mut m.last_step_start
+                        && at < *start
+                    {
+                        *start -= 1;
+                    }
+                    if at < m.folded_parts {
+                        m.folded_parts -= 1;
+                    }
                 }
-            },
-            Event::TextStart { message, part, .. } => self.push_part(*message, PartProjection::Text { id: *part, text: String::new() }),
-            Event::TextDelta { message, part, delta, .. } => { if let Some(PartProjection::Text { text, .. }) = self.find_part(*message, *part) { text.push_str(delta); } },
-            Event::TextReplace { message, part, text: r, .. } => { if let Some(PartProjection::Text { text, .. }) = self.find_part(*message, *part) { *text = r.clone(); } },
-            Event::ReasoningStart { message, part, reason, .. } => self.push_part(*message, PartProjection::Reasoning { id: *part, text: String::new(), reason: reason.clone(), provider_data: None }),
-            Event::ReasoningDelta { message, part, delta, .. } => { if let Some(PartProjection::Reasoning { text, .. }) = self.find_part(*message, *part) { text.push_str(delta); } },
-            Event::ReasoningReplace { message, part, text: r, .. } => { if let Some(PartProjection::Reasoning { text, .. }) = self.find_part(*message, *part) { *text = r.clone(); } },
-            Event::ReasoningEnd { message, part, provider_data, .. } => { if let Some(PartProjection::Reasoning { provider_data: dst, .. }) = self.find_part(*message, *part) { *dst = provider_data.clone(); } },
-            Event::ToolInputStart { message, part, call, name, .. } => self.push_part(*message, PartProjection::Tool { id: *part, call: *call, name: name.clone(), state: ToolPartState::Pending { input: serde_json::Value::Null }, eviction_notice: None, provider_data: None }),
-            Event::ToolCallRequested { message, part, call, name, input, provider_data, .. } => {
-                let state = ToolPartState::Running { input: input.clone() };
-                if let Some(PartProjection::Tool { state: cur, provider_data: cur_pd, .. }) = self.find_part(*message, *part) {
+            }
+            Event::TextStart { message, part, .. } => self.push_part(
+                *message,
+                PartProjection::Text {
+                    id: *part,
+                    text: String::new(),
+                },
+            ),
+            Event::TextDelta {
+                message,
+                part,
+                delta,
+                ..
+            } => {
+                if let Some(PartProjection::Text { text, .. }) = self.find_part(*message, *part) {
+                    text.push_str(delta);
+                }
+            }
+            Event::TextReplace {
+                message,
+                part,
+                text: r,
+                ..
+            } => {
+                if let Some(PartProjection::Text { text, .. }) = self.find_part(*message, *part) {
+                    *text = r.clone();
+                }
+            }
+            Event::ReasoningStart {
+                message,
+                part,
+                reason,
+                ..
+            } => self.push_part(
+                *message,
+                PartProjection::Reasoning {
+                    id: *part,
+                    text: String::new(),
+                    reason: reason.clone(),
+                    provider_data: None,
+                },
+            ),
+            Event::ReasoningDelta {
+                message,
+                part,
+                delta,
+                ..
+            } => {
+                if let Some(PartProjection::Reasoning { text, .. }) =
+                    self.find_part(*message, *part)
+                {
+                    text.push_str(delta);
+                }
+            }
+            Event::ReasoningReplace {
+                message,
+                part,
+                text: r,
+                ..
+            } => {
+                if let Some(PartProjection::Reasoning { text, .. }) =
+                    self.find_part(*message, *part)
+                {
+                    *text = r.clone();
+                }
+            }
+            Event::ReasoningEnd {
+                message,
+                part,
+                provider_data,
+                ..
+            } => {
+                if let Some(PartProjection::Reasoning {
+                    provider_data: dst, ..
+                }) = self.find_part(*message, *part)
+                {
+                    *dst = provider_data.clone();
+                }
+            }
+            Event::ToolInputStart {
+                message,
+                part,
+                call,
+                name,
+                ..
+            } => self.push_part(
+                *message,
+                PartProjection::Tool {
+                    id: *part,
+                    call: *call,
+                    name: name.clone(),
+                    state: ToolPartState::Pending {
+                        input: serde_json::Value::Null,
+                    },
+                    eviction_notice: None,
+                    provider_data: None,
+                },
+            ),
+            Event::ToolCallRequested {
+                message,
+                part,
+                call,
+                name,
+                input,
+                provider_data,
+                ..
+            } => {
+                let state = ToolPartState::Running {
+                    input: input.clone(),
+                };
+                if let Some(PartProjection::Tool {
+                    state: cur,
+                    provider_data: cur_pd,
+                    ..
+                }) = self.find_part(*message, *part)
+                {
                     *cur = state;
-                    if provider_data.is_some() { *cur_pd = provider_data.clone(); }
+                    if provider_data.is_some() {
+                        *cur_pd = provider_data.clone();
+                    }
                 } else {
-                    self.push_part(*message, PartProjection::Tool { id: *part, call: *call, name: name.clone(), state, eviction_notice: None, provider_data: provider_data.clone() });
+                    self.push_part(
+                        *message,
+                        PartProjection::Tool {
+                            id: *part,
+                            call: *call,
+                            name: name.clone(),
+                            state,
+                            eviction_notice: None,
+                            provider_data: provider_data.clone(),
+                        },
+                    );
                 }
-            },
-            Event::ToolResult { message, part, output, time_ms, .. } => {
-                if let Some(PartProjection::Tool { name, state, .. }) = self.find_part(*message, *part) {
+            }
+            Event::ToolResult {
+                message,
+                part,
+                output,
+                time_ms,
+                ..
+            } => {
+                if let Some(PartProjection::Tool { name, state, .. }) =
+                    self.find_part(*message, *part)
+                {
                     let input = tool_input(state);
-                    let added = if name.as_str() == crate::domain::context::TODO_TOOL && output.is_string() {
-                        input["ops"].as_array().into_iter().flatten().filter(|op| op["op"] == "add").count() as u64
-                    } else { 0 };
-                    *state = ToolPartState::Completed { input, output: output.clone(), time_ms: *time_ms };
+                    let added = if name.as_str() == crate::domain::context::TODO_TOOL
+                        && output.is_string()
+                    {
+                        input["ops"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|op| op["op"] == "add")
+                            .count() as u64
+                    } else {
+                        0
+                    };
+                    *state = ToolPartState::Completed {
+                        input,
+                        output: output.clone(),
+                        time_ms: *time_ms,
+                    };
                     self.session.todo_last_id += added;
                 }
-            },
-            Event::ToolError { message, part, message_text, value, .. } => { if let Some(PartProjection::Tool { state, .. }) = self.find_part(*message, *part) { *state = ToolPartState::Error { input: tool_input(state), message: message_text.clone(), value: value.clone() }; } },
-            Event::ToolPartUpdated { message, part, state: next, .. } => { if let Some(PartProjection::Tool { state, .. }) = self.find_part(*message, *part) { *state = next.clone(); } },
-            Event::ContextCompacted { message: marker, to_message, step_cut, .. } => {
+            }
+            Event::ToolError {
+                message,
+                part,
+                message_text,
+                value,
+                ..
+            } => {
+                if let Some(PartProjection::Tool { state, .. }) = self.find_part(*message, *part) {
+                    *state = ToolPartState::Error {
+                        input: tool_input(state),
+                        message: message_text.clone(),
+                        value: value.clone(),
+                    };
+                }
+            }
+            Event::ToolPartUpdated {
+                message,
+                part,
+                state: next,
+                ..
+            } => {
+                if let Some(PartProjection::Tool { state, .. }) = self.find_part(*message, *part) {
+                    *state = next.clone();
+                }
+            }
+            Event::ContextCompacted {
+                message: marker,
+                to_message,
+                step_cut,
+                ..
+            } => {
                 if let Some(idx) = self.session.messages.iter().position(|r| r.id == *marker) {
                     let row = self.session.messages.remove(idx);
                     let boundary = match step_cut {
                         Some(cut) => {
-                            if let Some(m) = self.message_mut(*to_message) && let Some(at) = m.parts.iter().position(|p| p.id() == cut.through_part) { m.folded_parts = at + 1; }
-                            self.session.messages.iter().position(|r| r.id == cut.kept_head)
+                            if let Some(m) = self.message_mut(*to_message)
+                                && let Some(at) =
+                                    m.parts.iter().position(|p| p.id() == cut.through_part)
+                            {
+                                m.folded_parts = at + 1;
+                            }
+                            self.session
+                                .messages
+                                .iter()
+                                .position(|r| r.id == cut.kept_head)
                         }
-                        None => self.session.messages.iter().position(|r| r.id == *to_message).map(|i| i + 1),
+                        None => self
+                            .session
+                            .messages
+                            .iter()
+                            .position(|r| r.id == *to_message)
+                            .map(|i| i + 1),
                     };
                     let at = boundary.unwrap_or_else(|| idx.min(self.session.messages.len()));
                     self.session.messages.insert(at, row);
                 }
-            },
-            Event::UsageRecorded { message, model, purpose, tokens, .. } => {
+            }
+            Event::UsageRecorded {
+                message,
+                model,
+                purpose,
+                tokens,
+                ..
+            } => {
                 self.session.usage.record(model, *purpose, tokens);
                 if let Some(m) = message.and_then(|id| self.message_mut(id)) {
-                    match &mut m.usage { Some(u) => u.add(model, tokens), None => m.usage = Some(MessageUsage::first(model, tokens)) }
+                    match &mut m.usage {
+                        Some(u) => u.add(model, tokens),
+                        None => m.usage = Some(MessageUsage::first(model, tokens)),
+                    }
                 }
-            },
-            Event::Error { failed_message, code, message: text, .. } => {
+            }
+            Event::Error {
+                failed_message,
+                code,
+                message: text,
+                ..
+            } => {
                 self.session.pending_groups.clear();
-                if let Some(id) = failed_message && let Some(m) = self.message_mut(*id) { m.error = Some(MessageError { code: code.clone(), message: text.clone() }); }
-            },
-            Event::Extension { session, bundle, kind, payload } => {
+                if let Some(id) = failed_message
+                    && let Some(m) = self.message_mut(*id)
+                {
+                    m.error = Some(MessageError {
+                        code: code.clone(),
+                        message: text.clone(),
+                    });
+                }
+            }
+            Event::Extension {
+                session,
+                bundle,
+                kind,
+                payload,
+            } => {
                 if let Some(r) = reducers.get(bundle) {
                     r.fold_extension_with_meta(self, *session, seq, ts, kind, payload);
                 } else {
-                    let entry = self.extensions.entry(bundle.to_owned()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                    let entry = self
+                        .extensions
+                        .entry(bundle.to_owned())
+                        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
                     let item = serde_json::json!({ "kind": kind, "payload": payload });
                     match entry {
                         serde_json::Value::Array(items) => items.push(item),
                         other => {
-                            let prev = std::mem::replace(other, serde_json::Value::Array(Vec::new()));
-                            if let serde_json::Value::Array(items) = other { items.push(prev); items.push(item); }
+                            let prev =
+                                std::mem::replace(other, serde_json::Value::Array(Vec::new()));
+                            if let serde_json::Value::Array(items) = other {
+                                items.push(prev);
+                                items.push(item);
+                            }
                         }
                     }
                 }
-            },
-            Event::TextEnd { .. } | Event::ToolInputDelta { .. } | Event::CommandExecuted { .. } => {},
-        });
+            }
+            Event::TextEnd { .. }
+            | Event::ToolInputDelta { .. }
+            | Event::CommandExecuted { .. } => {}
+        }
     }
 }
 

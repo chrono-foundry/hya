@@ -7,6 +7,1247 @@ crate::protojson::impl_enum!(AgentRole);
 crate::protojson::impl_enum!(HandoffPolicy);
 crate::protojson::impl_enum!(DeadlineStage);
 crate::protojson::impl_enum!(SkillOrigin);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SessionSummary,
+    fields: [
+        (session, "session", "session", plain),
+        (parent, "parent", "parent", opt_plain),
+        (agent, "agent", "agent", opt_plain),
+        (model, "model", "model", opt_plain),
+        (workdir, "workdir", "workdir", opt_bytes),
+        (title, "title", "title", opt_plain),
+        (project, "project", "project", opt_plain),
+        (archived, "archived", "archived", plain),
+        (metadata, "metadata", "metadata", opt_plain),
+        (event_count, "eventCount", "event_count", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ExpectedSequence,
+    fields: [
+        (session, "session", "session", plain),
+        (seq, "seq", "seq", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    EventWrite,
+    fields: [
+        (session, "session", "session", plain),
+        (event, "event", "event", opt_plain),
+        (capability, "capability", "capability", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ClaimRequest,
+    fields: [
+        (bundle, "bundle", "bundle", plain),
+        (resource_key, "resourceKey", "resource_key", plain),
+        (owner_id, "ownerId", "owner_id", plain),
+        (ttl_millis, "ttlMillis", "ttl_millis", num),
+        (metadata, "metadata", "metadata", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ClaimLease,
+    fields: [
+        (bundle, "bundle", "bundle", plain),
+        (resource_key, "resourceKey", "resource_key", plain),
+        (owner_id, "ownerId", "owner_id", plain),
+        (epoch, "epoch", "epoch", num),
+        (expires_at_millis, "expiresAtMillis", "expires_at_millis", num),
+        (metadata, "metadata", "metadata", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProjectFileChange,
+    fields: [
+        (path, "path", "path", bytes),
+        (session, "session", "session", plain),
+        (changed_millis, "changedMillis", "changed_millis", num),
+        (created, "created", "created", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProjectSessionChange,
+    fields: [
+        (session, "session", "session", plain),
+        (updated_millis, "updatedMillis", "updated_millis", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProjectionView,
+    fields: [
+        (revision, "revision", "revision", num),
+        (through_seq, "throughSeq", "through_seq", num),
+        (session, "session", "session", opt_plain),
+        (messages, "messages", "messages", plain),
+        (extensions, "extensions", "extensions", plain),
+        (next_cursor, "nextCursor", "next_cursor", bytes),
+        (todos, "todos", "todos", opt_plain),
+        (file_revision, "fileRevision", "file_revision", num),
+        (files, "files", "files", plain),
+        (session_kind, "sessionKind", "session_kind", enum(crate::wire::SessionKind)),
+        (permission_mode, "permissionMode", "permission_mode", opt_plain),
+        (ephemeral, "ephemeral", "ephemeral", plain),
+        (usage, "usage", "usage", plain),
+        (initial_context, "initialContext", "initial_context", opt_plain),
+        (forked_from, "forkedFrom", "forked_from", opt_plain),
+        (forked_before, "forkedBefore", "forked_before", opt_plain),
+        (agent_model_overrides, "agentModelOverrides", "agent_model_overrides", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    TodoView,
+    fields: [
+        (items, "items", "items", plain),
+        (last_id, "lastId", "last_id", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    UsageTotals,
+    fields: [
+        (input, "input", "input", num),
+        (output, "output", "output", num),
+        (cache_read, "cacheRead", "cache_read", num),
+        (cache_write, "cacheWrite", "cache_write", num),
+        (reasoning, "reasoning", "reasoning", num),
+        (reasoning_unknown_output, "reasoningUnknownOutput", "reasoning_unknown_output", num),
+        (calls, "calls", "calls", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AttributedUsage,
+    fields: [
+        (model, "model", "model", opt_plain),
+        (purpose, "purpose", "purpose", enum(crate::wire::UsagePurpose)),
+        (usage, "usage", "usage", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    FileChangeRecord,
+    fields: [
+        (call_id, "callId", "call_id", opt_plain),
+        (file, "file", "file", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProjectedMessage,
+    fields: [
+        (message, "message", "message", opt_plain),
+        (created_millis, "createdMillis", "created_millis", opt_num),
+        (updated_millis, "updatedMillis", "updated_millis", opt_num),
+        (config_generation, "configGeneration", "config_generation", opt_num),
+        (finish_cause, "finishCause", "finish_cause", enum(crate::wire::FinishCause)),
+        (usage, "usage", "usage", plain),
+        (files, "files", "files", plain),
+        (agents, "agents", "agents", plain),
+        (folded_parts, "foldedParts", "folded_parts", num),
+        (file_changes, "fileChanges", "file_changes", plain),
+        (error, "error", "error", opt_plain),
+        (message_body, "messageBody", "message_body", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ExtensionState,
+    fields: [
+        (bundle, "bundle", "bundle", plain),
+        (value, "value", "value", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SessionExistsResponse,
+    fields: [
+        (exists, "exists", "exists", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadEventsRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (range, "range", "range", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadEventsResponse,
+    fields: [
+        (envelopes, "envelopes", "envelopes", plain),
+        (next_after, "nextAfter", "next_after", opt_num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AppendEventsRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (fence, "fence", "fence", opt_plain),
+        (events, "events", "events", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AppendEventsResponse,
+    fields: [
+        (envelopes, "envelopes", "envelopes", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AppendExtensionEventRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (bundle, "bundle", "bundle", plain),
+        (kind, "kind", "kind", plain),
+        (payload, "payload", "payload", opt_plain),
+        (fence, "fence", "fence", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AppendExtensionEventResponse,
+    fields: [
+        (envelope, "envelope", "envelope", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadProjectionRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (field_mask, "fieldMask", "field_mask", opt_plain),
+        (range, "range", "range", opt_plain),
+        (page, "page", "page", opt_plain),
+        (observe_bundles, "observeBundles", "observe_bundles", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadProjectionResponse,
+    fields: [
+        (projection, "projection", "projection", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadExtensionStateRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (bundle, "bundle", "bundle", plain),
+        (field_mask, "fieldMask", "field_mask", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadExtensionStateResponse,
+    fields: [
+        (value, "value", "value", opt_plain),
+        (revision, "revision", "revision", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SessionMetadataResponse,
+    fields: [
+        (metadata, "metadata", "metadata", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RuntimeOwnerIdResponse,
+    fields: [
+        (owner_run_id, "ownerRunId", "owner_run_id", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    FindSessionsWithExtensionRequest,
+    fields: [
+        (bundle, "bundle", "bundle", plain),
+        (kind, "kind", "kind", plain),
+        (page, "page", "page", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    FindSessionsWithExtensionResponse,
+    fields: [
+        (sessions, "sessions", "sessions", plain),
+        (next_cursor, "nextCursor", "next_cursor", bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    StageExtensionEventRequest,
+    fields: [
+        (staging_token, "stagingToken", "staging_token", num),
+        (target_session, "targetSession", "target_session", plain),
+        (bundle, "bundle", "bundle", plain),
+        (kind, "kind", "kind", plain),
+        (payload, "payload", "payload", opt_plain),
+        (receipt_id, "receiptId", "receipt_id", opt_num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AppendBatchRequest,
+    fields: [
+        (fence, "fence", "fence", opt_plain),
+        (expect, "expect", "expect", plain),
+        (events, "events", "events", plain),
+        (acquire, "acquire", "acquire", plain),
+        (release, "release", "release", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AppendBatchResponse,
+    fields: [
+        (envelopes, "envelopes", "envelopes", plain),
+        (acquired, "acquired", "acquired", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProjectChangesRequest,
+    fields: [
+        (project, "project", "project", plain),
+        (since_millis, "sinceMillis", "since_millis", num),
+        (limit, "limit", "limit", num),
+        (exclude_session, "excludeSession", "exclude_session", opt_plain),
+        (page, "page", "page", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ProjectChangesResponse,
+    fields: [
+        (sessions, "sessions", "sessions", plain),
+        (files, "files", "files", plain),
+        (next_cursor, "nextCursor", "next_cursor", bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AllowedWorkspaceRootsResponse,
+    fields: [
+        (roots, "roots", "roots", vec_bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    TransientStateKey,
+    fields: [
+        (bundle, "bundle", "bundle", plain),
+        (session, "session", "session", plain),
+        (key, "key", "key", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    StateKey,
+    fields: [
+        (bundle, "bundle", "bundle", plain),
+        (scope, "scope", "scope", plain),
+        (key, "key", "key", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    StateEntry,
+    fields: [
+        (key, "key", "key", opt_plain),
+        (value, "value", "value", opt_plain),
+        (version, "version", "version", num),
+        (updated_at_millis, "updatedAtMillis", "updated_at_millis", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    GetTransientStateResponse,
+    fields: [
+        (value, "value", "value", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SetTransientStateRequest,
+    fields: [
+        (key, "key", "key", opt_plain),
+        (value, "value", "value", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SubscribeTransientStateResponse,
+    fields: [
+        (conduit, "conduit", "conduit", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    GetStateResponse,
+    fields: [
+        (entry, "entry", "entry", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    PutStateRequest,
+    fields: [
+        (key, "key", "key", opt_plain),
+        (value, "value", "value", opt_plain),
+        (expected_version, "expectedVersion", "expected_version", opt_num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    PutStateResponse,
+    fields: [
+        (entry, "entry", "entry", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RenewClaimRequest,
+    fields: [
+        (lease, "lease", "lease", opt_plain),
+        (ttl_millis, "ttlMillis", "ttl_millis", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadClaimRequest,
+    fields: [
+        (bundle, "bundle", "bundle", plain),
+        (resource_key, "resourceKey", "resource_key", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadClaimResponse,
+    fields: [
+        (lease, "lease", "lease", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ListClaimsRequest,
+    fields: [
+        (bundle, "bundle", "bundle", plain),
+        (page, "page", "page", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ListClaimsResponse,
+    fields: [
+        (leases, "leases", "leases", plain),
+        (next_cursor, "nextCursor", "next_cursor", bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ModelRouteEntry,
+    fields: [
+        (model, "model", "model", opt_plain),
+        (reasoning, "reasoning", "reasoning", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ResolvedModelRoute,
+    fields: [
+        (candidates, "candidates", "candidates", plain),
+        (selected_index, "selectedIndex", "selected_index", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RouteOutcome,
+    fields: [
+        (step, "step", "step", num),
+        (candidate_index, "candidateIndex", "candidate_index", num),
+        (model, "model", "model", opt_plain),
+        (reasoning, "reasoning", "reasoning", plain),
+        (failure_class, "failureClass", "failure_class", enum(crate::wire::host::RouteFailureClass)),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    TurnStartInput,
+    fields: [
+        (session, "session", "session", plain),
+        (prompt, "prompt", "prompt", opt_plain),
+        (agent, "agent", "agent", opt_plain),
+        (model, "model", "model", opt_plain),
+        (system_override, "systemOverride", "system_override", opt_plain),
+        (metadata, "metadata", "metadata", opt_plain),
+        (actor_claim, "actorClaim", "actor_claim", opt_plain),
+        (guidance, "guidance", "guidance", opt_plain),
+        (route, "route", "route", opt_plain),
+        (start, "start", "start", enum(crate::wire::host::TurnStart)),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    TurnOutcome,
+    fields: [
+        (session, "session", "session", plain),
+        (message_id, "messageId", "message_id", opt_plain),
+        (finish_reason, "finishReason", "finish_reason", enum(crate::wire::FinishReason)),
+        (output_text, "outputText", "output_text", plain),
+        (error, "error", "error", opt_plain),
+        (route_outcomes, "routeOutcomes", "route_outcomes", plain),
+        (output_body, "outputBody", "output_body", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RunTurnWithAdmissionRequest,
+    fields: [
+        (turn, "turn", "turn", opt_plain),
+        (admission_handle, "admissionHandle", "admission_handle", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SpawnSessionAndRunRequest,
+    fields: [
+        (parent, "parent", "parent", opt_plain),
+        (agent, "agent", "agent", plain),
+        (model, "model", "model", opt_plain),
+        (workdir, "workdir", "workdir", opt_bytes),
+        (title, "title", "title", opt_plain),
+        (prompt, "prompt", "prompt", plain),
+        (metadata, "metadata", "metadata", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CancelTurnRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (reason, "reason", "reason", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CancelTurnResponse,
+    fields: [
+        (signalled, "signalled", "signalled", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    TurnStatusResponse,
+    fields: [
+        (state, "state", "state", enum(crate::wire::host::TurnState)),
+        (diagnostic, "diagnostic", "diagnostic", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    UserTextRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (text, "text", "text", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    UserTextResponse,
+    fields: [
+        (text, "text", "text", plain),
+        (text_body, "textBody", "text_body", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    DrainCauseResponse,
+    fields: [
+        (cause, "cause", "cause", opt_enum(crate::wire::FinishCause)),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ModelCall,
+    fields: [
+        (model, "model", "model", opt_plain),
+        (system, "system", "system", opt_plain),
+        (messages, "messages", "messages", plain),
+        (tools, "tools", "tools", plain),
+        (temperature, "temperature", "temperature", opt_num),
+        (max_tokens, "maxTokens", "max_tokens", opt_num),
+        (reasoning_effort, "reasoningEffort", "reasoning_effort", opt_plain),
+        (json_schema, "jsonSchema", "json_schema", opt_plain),
+        (purpose, "purpose", "purpose", enum(crate::wire::UsagePurpose)),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ModelCatalogEntry,
+    fields: [
+        (model, "model", "model", opt_plain),
+        (servable, "servable", "servable", plain),
+        (reasoning_variants, "reasoningVariants", "reasoning_variants", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CategoryRoute,
+    fields: [
+        (category, "category", "category", plain),
+        (candidates, "candidates", "candidates", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CompleteResponse,
+    fields: [
+        (model, "model", "model", opt_plain),
+        (text, "text", "text", plain),
+        (reasoning, "reasoning", "reasoning", opt_plain),
+        (tool_calls, "toolCalls", "tool_calls", plain),
+        (finish_reason, "finishReason", "finish_reason", enum(crate::wire::FinishReason)),
+        (usage, "usage", "usage", opt_plain),
+        (text_body, "textBody", "text_body", opt_plain),
+        (reasoning_body, "reasoningBody", "reasoning_body", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    StreamResponse,
+    fields: [
+        (conduit, "conduit", "conduit", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CompactWindowRequest,
+    fields: [
+        (model, "model", "model", opt_plain),
+        (messages, "messages", "messages", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CompactWindowResponse,
+    fields: [
+        (marker, "marker", "marker", opt_plain),
+        (marker_body, "markerBody", "marker_body", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ResolveModelRouteRequest,
+    fields: [
+        (candidates, "candidates", "candidates", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ModelCatalogRequest,
+    fields: [
+        (page, "page", "page", opt_plain),
+        (field_mask, "fieldMask", "field_mask", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ModelCatalogResponse,
+    fields: [
+        (default_model, "defaultModel", "default_model", opt_plain),
+        (providers, "providers", "providers", plain),
+        (models, "models", "models", plain),
+        (categories, "categories", "categories", plain),
+        (next_cursor, "nextCursor", "next_cursor", bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SubscribeRequest,
+    fields: [
+        (filter, "filter", "filter", opt_plain),
+        (after_seq, "afterSeq", "after_seq", opt_num),
+        (delivery_class, "deliveryClass", "delivery_class", enum(crate::wire::DeliveryClass)),
+        (session_byte_cap, "sessionByteCap", "session_byte_cap", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SubscribeResponse,
+    fields: [
+        (conduit, "conduit", "conduit", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    PublishExtensionRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (bundle, "bundle", "bundle", plain),
+        (kind, "kind", "kind", plain),
+        (payload, "payload", "payload", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AgentModelPolicy,
+    fields: [
+        (model, "model", "model", opt_plain),
+        (category, "category", "category", opt_plain),
+        (reasoning, "reasoning", "reasoning", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ResourceView,
+    fields: [
+        (allow, "allow", "allow", plain),
+        (deny, "deny", "deny", plain),
+        (aliases, "aliases", "aliases", plain),
+        (namespace, "namespace", "namespace", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AgentDescriptor,
+    fields: [
+        (name, "name", "name", plain),
+        (description, "description", "description", opt_plain),
+        (model_policy, "modelPolicy", "model_policy", opt_plain),
+        (system, "system", "system", opt_plain),
+        (resources, "resources", "resources", opt_plain),
+        (role, "role", "role", enum(crate::wire::host::AgentRole)),
+        (color, "color", "color", opt_plain),
+        (prompt_source, "promptSource", "prompt_source", opt_bytes),
+        (prompt_digest, "promptDigest", "prompt_digest", opt_plain),
+        (workdir, "workdir", "workdir", opt_bytes),
+        (can_spawn, "canSpawn", "can_spawn", plain),
+        (private, "private", "private", plain),
+        (advertise, "advertise", "advertise", plain),
+        (handoff, "handoff", "handoff", enum(crate::wire::host::HandoffPolicy)),
+        (hook_refs, "hookRefs", "hook_refs", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    BundleDescriptor,
+    fields: [
+        (id, "id", "id", plain),
+        (version, "version", "version", plain),
+        (enabled, "enabled", "enabled", plain),
+        (description, "description", "description", opt_plain),
+        (root, "root", "root", opt_bytes),
+        (manifest, "manifest", "manifest", opt_plain),
+        (publisher, "publisher", "publisher", plain),
+        (digest, "digest", "digest", plain),
+        (agents, "agents", "agents", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    GetAgentRequest,
+    fields: [
+        (name, "name", "name", plain),
+        (session, "session", "session", opt_plain),
+        (field_mask, "fieldMask", "field_mask", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    GetAgentResponse,
+    fields: [
+        (agent, "agent", "agent", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    GetBundleRequest,
+    fields: [
+        (id, "id", "id", plain),
+        (field_mask, "fieldMask", "field_mask", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    GetBundleResponse,
+    fields: [
+        (bundle, "bundle", "bundle", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    BundleConfigRequest,
+    fields: [
+        (bundle, "bundle", "bundle", plain),
+        (field_mask, "fieldMask", "field_mask", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    BundleConfigResponse,
+    fields: [
+        (config, "config", "config", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    GlobalConfigRequest,
+    fields: [
+        (field_mask, "fieldMask", "field_mask", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    GlobalConfigResponse,
+    fields: [
+        (config, "config", "config", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ResolveScopeCatalogRequest,
+    fields: [
+        (session, "session", "session", opt_plain),
+        (directory, "directory", "directory", opt_bytes),
+        (page, "page", "page", opt_plain),
+        (field_mask, "fieldMask", "field_mask", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ResolveScopeCatalogResponse,
+    fields: [
+        (workdir, "workdir", "workdir", bytes),
+        (project_roots, "projectRoots", "project_roots", vec_bytes),
+        (bundles, "bundles", "bundles", plain),
+        (runtime_fingerprint, "runtimeFingerprint", "runtime_fingerprint", plain),
+        (diagnostics, "diagnostics", "diagnostics", plain),
+        (next_cursor, "nextCursor", "next_cursor", bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AgentCallOptionsRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (agent, "agent", "agent", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AgentCallOptionsResponse,
+    fields: [
+        (system, "system", "system", opt_plain),
+        (model, "model", "model", opt_plain),
+        (reasoning, "reasoning", "reasoning", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AuthorizeAgentRunRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (caller, "caller", "caller", plain),
+        (agent, "agent", "agent", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AuthorizePermissionRequest,
+    fields: [
+        (action, "action", "action", opt_plain),
+        (resource, "resource", "resource", opt_plain),
+        (tool, "tool", "tool", opt_plain),
+        (read_only, "readOnly", "read_only", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    PreparedEvent,
+    fields: [
+        (event, "event", "event", opt_plain),
+        (capability, "capability", "capability", opt_plain),
+        (session, "session", "session", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    HasBundleRequest,
+    fields: [
+        (bundle, "bundle", "bundle", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    HasBundleResponse,
+    fields: [
+        (present, "present", "present", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    InvokeBundleApiResponse,
+    fields: [
+        (result, "result", "result", opt_plain),
+        (prepared_events, "preparedEvents", "prepared_events", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    HasHookRequest,
+    fields: [
+        (session, "session", "session", opt_plain),
+        (point, "point", "point", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    HasHookResponse,
+    fields: [
+        (present, "present", "present", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    InvokeHookRequest,
+    fields: [
+        (session, "session", "session", opt_plain),
+        (point, "point", "point", plain),
+        (input, "input", "input", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    InvokeHookResponse,
+    fields: [
+        (output, "output", "output", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    TakeNoticeResponse,
+    fields: [
+        (stage, "stage", "stage", enum(crate::wire::host::DeadlineStage)),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    MarkNotifiedRequest,
+    fields: [
+        (stage, "stage", "stage", enum(crate::wire::host::DeadlineStage)),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    GetWatermarksResponse,
+    fields: [
+        (stage, "stage", "stage", enum(crate::wire::host::DeadlineStage)),
+        (wrap_up_mono_ns, "wrapUpMonoNs", "wrap_up_mono_ns", num),
+        (final_mono_ns, "finalMonoNs", "final_mono_ns", num),
+        (over_mono_ns, "overMonoNs", "over_mono_ns", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RegisterJobRequest,
+    fields: [
+        (program, "program", "program", plain),
+        (args, "args", "args", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RegisterJobResponse,
+    fields: [
+        (job, "job", "job", num),
+        (pid, "pid", "pid", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    JobRef,
+    fields: [
+        (job, "job", "job", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AdmitRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (tool, "tool", "tool", plain),
+        (arguments, "arguments", "arguments", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AdmitResponse,
+    fields: [
+        (job, "job", "job", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CancelRequest,
+    fields: [
+        (job, "job", "job", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CancelResponse,
+    fields: [
+        (signalled, "signalled", "signalled", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    DrainResponse,
+    fields: [
+        (jobs_drained, "jobsDrained", "jobs_drained", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AcquireRequest,
+    fields: [
+        (service_handle, "serviceHandle", "service_handle", num),
+        (session, "session", "session", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AcquireResponse,
+    fields: [
+        (lease, "lease", "lease", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReleaseRequest,
+    fields: [
+        (lease, "lease", "lease", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    StreamTier,
+    fields: [
+        (min_depth, "minDepth", "min_depth", num),
+        (max_depth, "maxDepth", "max_depth", opt_num),
+        (capacity, "capacity", "capacity", num),
+        (reserved, "reserved", "reserved", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ConfigureRequest,
+    fields: [
+        (tiers, "tiers", "tiers", plain),
+        (total_capacity, "totalCapacity", "total_capacity", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CompactRewriteRequest,
+    fields: [
+        (rewrite_token, "rewriteToken", "rewrite_token", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    MeasureRequest,
+    fields: [
+        (rewrite_token, "rewriteToken", "rewrite_token", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    MeasureResponse,
+    fields: [
+        (messages, "messages", "messages", plain),
+        (projection_revision, "projectionRevision", "projection_revision", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RewriteMessageSize,
+    fields: [
+        (message_id, "messageId", "message_id", plain),
+        (role, "role", "role", enum(crate::wire::MessageRole)),
+        (tokens, "tokens", "tokens", num),
+        (parts, "parts", "parts", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RewritePartSize,
+    fields: [
+        (part_id, "partId", "part_id", plain),
+        (bytes, "bytes", "bytes", num),
+        (kind, "kind", "kind", plain),
+        (tool, "tool", "tool", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SpillRequest,
+    fields: [
+        (rewrite_token, "rewriteToken", "rewrite_token", num),
+        (message_id, "messageId", "message_id", plain),
+        (part_id, "partId", "part_id", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SpillResponse,
+    fields: [
+        (uri, "uri", "uri", plain),
+        (bytes, "bytes", "bytes", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AppendRewriteRequest,
+    fields: [
+        (rewrite_token, "rewriteToken", "rewrite_token", num),
+        (events, "events", "events", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CompleteRewriteRequest,
+    fields: [
+        (rewrite_token, "rewriteToken", "rewrite_token", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadTranscriptRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (range, "range", "range", opt_plain),
+        (page, "page", "page", opt_plain),
+        (field_mask, "fieldMask", "field_mask", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadTranscriptResponse,
+    fields: [
+        (messages, "messages", "messages", plain),
+        (projection_revision, "projectionRevision", "projection_revision", num),
+        (next_cursor, "nextCursor", "next_cursor", bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    BeforeCompactionRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (tokens, "tokens", "tokens", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AfterCompactionRequest,
+    fields: [
+        (session, "session", "session", plain),
+        (summary_tokens, "summaryTokens", "summary_tokens", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    CheckPermission,
+    fields: [
+        (action, "action", "action", opt_plain),
+        (resource, "resource", "resource", opt_plain),
+        (interactive, "interactive", "interactive", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReserveFiles,
+    fields: [
+        (paths, "paths", "paths", vec_bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    FileReservation,
+    fields: [
+        (token, "token", "token", num),
+        (paths, "paths", "paths", vec_bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    PostWriteEffect,
+    fields: [
+        (reservation_token, "reservationToken", "reservation_token", num),
+        (path, "path", "path", bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    UriWriteEffect,
+    fields: [
+        (uri, "uri", "uri", plain),
+        (content, "content", "content", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    QuestionOption,
+    fields: [
+        (label, "label", "label", plain),
+        (description, "description", "description", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    Question,
+    fields: [
+        (question, "question", "question", plain),
+        (header, "header", "header", plain),
+        (options, "options", "options", plain),
+        (multiple, "multiple", "multiple", plain),
+        (allow_custom, "allowCustom", "allow_custom", opt_plain),
+        (default_text, "defaultText", "default_text", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    AskQuestions,
+    fields: [
+        (questions, "questions", "questions", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    SelectedOptions,
+    fields: [
+        (indices, "indices", "indices", vec_num),
+    ]
+);
 crate::protojson::impl_oneof_msg!(
     deny_unknown: false,
     QuestionAnswer,
@@ -17,6 +1258,21 @@ crate::protojson::impl_oneof_msg!(
         ("freeText", "free_text") => FreeText(plain),
         ("cancelled", "cancelled") => Cancelled(plain),
     }
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    Answers,
+    fields: [
+        (answers, "answers", "answers", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReserveTargets,
+    fields: [
+        (targets, "targets", "targets", plain),
+        (write, "write", "write", plain),
+    ]
 );
 crate::protojson::impl_oneof_msg!(
     deny_unknown: false,
@@ -36,6 +1292,30 @@ crate::protojson::impl_oneof_msg!(
         ("reserveTargets", "reserve_targets") => ReserveTargets(plain),
     }
 );
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    PostWriteOutcome,
+    fields: [
+        (modified, "modified", "modified", plain),
+        (warnings, "warnings", "warnings", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    UriContent,
+    fields: [
+        (body, "body", "body", opt_plain),
+        (media_type, "mediaType", "media_type", plain),
+        (metadata, "metadata", "metadata", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReservedTargets,
+    fields: [
+        (targets, "targets", "targets", plain),
+    ]
+);
 crate::protojson::impl_oneof_msg!(
     deny_unknown: false,
     EffectCompletion,
@@ -54,4 +1334,105 @@ crate::protojson::impl_oneof_msg!(
         ("released", "released") => Released(plain),
         ("targetsReserved", "targets_reserved") => TargetsReserved(plain),
     }
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    Skill,
+    fields: [
+        (name, "name", "name", plain),
+        (description, "description", "description", plain),
+        (markdown, "markdown", "markdown", opt_plain),
+        (allowed_tools, "allowedTools", "allowed_tools", plain),
+        (model, "model", "model", opt_plain),
+        (path, "path", "path", bytes),
+        (directory, "directory", "directory", opt_bytes),
+        (origin, "origin", "origin", enum(crate::wire::host::SkillOrigin)),
+        (disable_model_invocation, "disableModelInvocation", "disable_model_invocation", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ApplyEffectsRequest,
+    fields: [
+        (effects, "effects", "effects", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ApplyEffectsResponse,
+    fields: [
+        (completions, "completions", "completions", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ListNestedRequest,
+    fields: [
+        (page, "page", "page", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ListNestedResponse,
+    fields: [
+        (tools, "tools", "tools", plain),
+        (next_cursor, "nextCursor", "next_cursor", bytes),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    WorkspaceStateResponse,
+    fields: [
+        (revision, "revision", "revision", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RunAgentRequest,
+    fields: [
+        (agent, "agent", "agent", plain),
+        (prompt, "prompt", "prompt", plain),
+        (description, "description", "description", opt_plain),
+        (model, "model", "model", opt_plain),
+        (timeout_secs, "timeoutSecs", "timeout_secs", opt_num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    RunAgentResponse,
+    fields: [
+        (handle, "handle", "handle", plain),
+        (session, "session", "session", plain),
+        (status, "status", "status", enum(crate::wire::host::AgentRunState)),
+        (report, "report", "report", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadSkillRequest,
+    fields: [
+        (name, "name", "name", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    ReadSkillResponse,
+    fields: [
+        (skill, "skill", "skill", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    StoreArtifactRequest,
+    fields: [
+        (media_type, "mediaType", "media_type", plain),
+        (body, "body", "body", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: false,
+    StoreArtifactResponse,
+    fields: [
+        (uri, "uri", "uri", plain),
+    ]
 );

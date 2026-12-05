@@ -80,4 +80,84 @@ mod tests {
             req
         );
     }
+
+    #[test]
+    fn v2_protojson_matches_pbjson_edge_cases() {
+        // 1. Reject floating-point tokens for integer fields; accept exact int and string forms.
+        assert!(
+            serde_json::from_str::<v2::StreamEvent>(r#"{"seq": 9007199254740993.0}"#).is_err(),
+            "float token must not round into u64"
+        );
+        assert!(
+            serde_json::from_str::<v2::StreamEvent>(r#"{"seq": 1.0}"#).is_err(),
+            "float token must be rejected for integer fields"
+        );
+        assert_eq!(
+            serde_json::from_str::<v2::StreamEvent>(r#"{"seq": 9007199254740993}"#)
+                .unwrap()
+                .seq,
+            9_007_199_254_740_993
+        );
+        assert_eq!(
+            serde_json::from_str::<v2::StreamEvent>(r#"{"seq": "9007199254740993"}"#)
+                .unwrap()
+                .seq,
+            9_007_199_254_740_993
+        );
+
+        // 2. Reject positional JSON arrays for protobuf messages.
+        assert!(serde_json::from_str::<v2::CreateSessionRequest>("[]").is_err());
+        assert!(serde_json::from_str::<v2::CreateSessionRequest>(r#"["agent-name"]"#).is_err());
+        assert!(serde_json::from_str::<v2::SessionDeleted>("[]").is_err());
+        assert!(serde_json::from_str::<v2::PtyServerFrame>("[]").is_err());
+
+        // 3. Exact pbjson null & duplicate-field semantics.
+        assert!(serde_json::from_str::<v2::CreateSessionRequest>(r#"{"agent": null}"#).is_err());
+        assert!(serde_json::from_str::<v2::ListSessionsResponse>(r#"{"sessions": null}"#).is_err());
+        assert!(
+            serde_json::from_str::<v2::SetProviderAuthRequest>(r#"{"directory": null}"#).is_err()
+        );
+        let req = serde_json::from_str::<v2::CreateSessionRequest>(
+            r#"{"workdir": null, "workdir": "/tmp"}"#,
+        )
+        .unwrap();
+        assert_eq!(req.workdir.as_deref(), Some("/tmp"));
+        assert!(
+            serde_json::from_str::<v2::CreateSessionRequest>(
+                r#"{"workdir": "/tmp", "workdir": null}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<v2::PtyServerFrame>(r#"{"exit": 0, "output": null}"#).is_err()
+        );
+        assert_eq!(
+            serde_json::from_str::<v2::PtyServerFrame>(r#"{"output": null, "exit": 0}"#).unwrap(),
+            v2::PtyServerFrame {
+                frame: Some(v2::pty_server_frame::Frame::Exit(0)),
+            }
+        );
+
+        // 4. Indifferent base64 padding on decode; canonical padded standard base64 on encode.
+        let decoded = serde_json::from_str::<v2::PtyServerFrame>(r#"{"output": "Zg="}"#).unwrap();
+        assert_eq!(
+            decoded,
+            v2::PtyServerFrame {
+                frame: Some(v2::pty_server_frame::Frame::Output(vec![0x66])),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            serde_json::json!({"output": "Zg=="})
+        );
+        // URL-safe base64 with indifferent padding also decodes.
+        let url_decoded =
+            serde_json::from_str::<v2::PtyServerFrame>(r#"{"output": "_wA"}"#).unwrap();
+        assert_eq!(
+            url_decoded,
+            v2::PtyServerFrame {
+                frame: Some(v2::pty_server_frame::Frame::Output(vec![0xff, 0x00])),
+            }
+        );
+    }
 }
