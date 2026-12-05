@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 
-use hya_native_v3_wire::domain::ToolSchema;
+use hya_domain::ToolSchema;
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
 use oxc_ast_visit::{Visit, walk};

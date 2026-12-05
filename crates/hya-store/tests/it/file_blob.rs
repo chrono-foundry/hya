@@ -4,7 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionId};
+use hya_domain::{AgentName, Event, ModelRef, SessionId};
 use hya_store::SessionStore;
 
 async fn session(store: &SessionStore) -> SessionId {
@@ -19,7 +19,7 @@ async fn session(store: &SessionStore) -> SessionId {
                 model: ModelRef::new("fake"),
                 workdir: "/tmp".to_string(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             },
         )
         .await

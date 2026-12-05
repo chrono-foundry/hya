@@ -14,7 +14,7 @@ use hya_bundle::{
     Bundle, BundleError, BundleSource, PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES,
     PreparedCatalog, SourceFile, read_public_package,
 };
-use hya_native_v3_wire::domain::bundle::PreparedNativeArtifact;
+use hya_domain::bundle::PreparedNativeArtifact;
 use hya_version::{RUSTC, TARGET};
 use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
 use sha2::{Digest, Sha256};

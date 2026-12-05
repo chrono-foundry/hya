@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId};
+use hya_domain::{MessageId, ModelRef, SessionId};
 use hya_tool::host_runtime::HostError;
 use serde_json::{Value, json};
 
@@ -330,7 +330,7 @@ async fn lifecycle_points_fan_out_and_close_refusals_run_latest_first() {
         chain
             .turn_stop(NativeTurnStopInput {
                 session,
-                cause: hya_native_v3_wire::domain::FinishCause::UserCancel,
+                cause: hya_domain::FinishCause::UserCancel,
             })
             .await
     );
@@ -395,7 +395,7 @@ fn read_input() -> NativeToolBeforeInput {
     NativeToolBeforeInput {
         session: SessionId::new(),
         message: MessageId::new(),
-        call: hya_native_v3_wire::domain::ToolCallId::new(),
+        call: hya_domain::ToolCallId::new(),
         tool: "read".into(),
         input: json!({"path": "note.txt"}),
     }

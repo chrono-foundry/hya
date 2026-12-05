@@ -100,7 +100,7 @@ fn resolve_toml_judge(judge: &CodeJudgeConfig) -> anyhow::Result<JudgeConfig> {
 mod tests {
     use super::*;
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
+    use hya_domain::{SessionId, ToolName, ToolSchema};
     use hya_tool::{
         NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools,
         PermissionModel, PermissionPlane, PermissionRules, ToolCtx, ToolError,

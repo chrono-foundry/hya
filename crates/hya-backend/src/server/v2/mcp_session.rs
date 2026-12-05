@@ -46,13 +46,13 @@ async fn http_open(
 /// The newest lease of each session holding client peers. A stream that
 /// attaches to a session replaces its peers, and the replaced stream's later
 /// close must not remove them.
-static LEASES: LazyLock<Mutex<HashMap<hya_native_v3_wire::domain::SessionId, u64>>> =
+static LEASES: LazyLock<Mutex<HashMap<hya_domain::SessionId, u64>>> =
     LazyLock::new(Default::default);
 static NEXT_LEASE: AtomicU64 = AtomicU64::new(0);
 
 struct Lease {
     engine: Arc<hya_engine::SessionEngine>,
-    id: hya_native_v3_wire::domain::SessionId,
+    id: hya_domain::SessionId,
     generation: u64,
     // Dropping the prepared peers closes even the clients held by in-flight tools.
     _peers: Vec<hya_plugin::mcp::PreparedMcpServer>,
@@ -60,7 +60,7 @@ struct Lease {
 impl Lease {
     fn install(
         engine: Arc<hya_engine::SessionEngine>,
-        id: hya_native_v3_wire::domain::SessionId,
+        id: hya_domain::SessionId,
         sources: Vec<RuntimeSource>,
         peers: Vec<hya_plugin::mcp::PreparedMcpServer>,
     ) -> Self {

@@ -1,15 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::AddAssign;
 
-use hya_native_v3_wire::domain::bench::phase::{self, TOKEN_ESTIMATE, Timer};
-use hya_native_v3_wire::domain::context::{
+use hya_domain::bench::phase::{self, TOKEN_ESTIMATE, Timer};
+use hya_domain::context::{
     ReasoningReplayPolicy, ToolImageReplay, current_turn_start, tool_attachment_limit_notice,
     tool_result_text,
 };
-use hya_native_v3_wire::domain::context_tokens::{
+use hya_domain::context_tokens::{
     CalibratedTokenizer, TokenAccounting, TokenAccountingMode, Tokenizer,
 };
-use hya_native_v3_wire::domain::{Message, MessageId, Part, PartId, ToolPartState};
+use hya_domain::{Message, MessageId, Part, PartId, ToolPartState};
 use hya_provider::CompletionRequest;
 use hya_tool::rewrite::ModelWindow;
 
@@ -476,9 +476,7 @@ pub(super) fn uncached_tokens(
     window: ModelWindow,
     stale: bool,
 ) -> usize {
-    let _timer = hya_native_v3_wire::domain::bench::phase::Timer::new(
-        hya_native_v3_wire::domain::bench::phase::TOKEN_ESTIMATE,
-    );
+    let _timer = hya_domain::bench::phase::Timer::new(hya_domain::bench::phase::TOKEN_ESTIMATE);
     if stale {
         return accounting.estimate_with_reasoning_policy(messages, window.reasoning_replay);
     }
@@ -673,7 +671,7 @@ mod tests {
 
     #[test]
     fn last_message_tool_patch_reuses_prefix_except_for_image_aliases_on_vision_routes() {
-        use hya_native_v3_wire::domain::{ModelRef, ToolCallId};
+        use hya_domain::{ModelRef, ToolCallId};
         use serde_json::json;
 
         fn assistant(id: MessageId, parts: Vec<Part>) -> Message {

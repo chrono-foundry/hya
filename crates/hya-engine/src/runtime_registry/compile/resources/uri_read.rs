@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_domain::{ToolName, ToolSchema};
 use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
 use serde_json::{Value, json};
 

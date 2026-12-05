@@ -1,13 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
-use hya_native_v3_wire::domain::context_tokens::TokenAccountingMode;
-use hya_native_v3_wire::domain::event::{CompactionStrategy, StepCut};
-use hya_native_v3_wire::domain::{
-    AgentName, Envelope, Event, EventSeq, SessionId, ToolCallId, ToolName,
-};
-use hya_native_v3_wire::domain::{TokenUsage, ToolSchema, UsagePurpose};
+use hya_domain::context::ReasoningReplayPolicy;
+use hya_domain::context_tokens::TokenAccountingMode;
+use hya_domain::event::{CompactionStrategy, StepCut};
+use hya_domain::{AgentName, Envelope, Event, EventSeq, SessionId, ToolCallId, ToolName};
+use hya_domain::{TokenUsage, ToolSchema, UsagePurpose};
 use hya_tool::rewrite::ModelWindow;
 use serde_json::json;
 

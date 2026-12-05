@@ -15,11 +15,11 @@ use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, PreparedResource,
     PreparedTuiExtension, ResourceView,
 };
+use hya_domain::AgentName;
 use hya_engine::runtime_registry::RuntimeSourceSkill;
 use hya_engine::{
     AgentCatalog, RuntimeRegistry, RuntimeSource, RuntimeSourceId, RuntimeSourceKind,
 };
-use hya_native_v3_wire::domain::AgentName;
 use hya_tool::{SkillCatalogEntry, ToolRegistry};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);

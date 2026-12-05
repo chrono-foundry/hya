@@ -348,7 +348,7 @@ pub(crate) fn install_candidate(public: &PublicPackageInspection) -> BundleInsta
         source_digest: public.source_digest,
         prepared_digest: public.prepared.digest().to_owned(),
         prepared_bytes: public.prepared.bytes().to_vec(),
-        installed_at: hya_native_v3_wire::domain::now_millis(),
+        installed_at: hya_domain::now_millis(),
     }
 }
 

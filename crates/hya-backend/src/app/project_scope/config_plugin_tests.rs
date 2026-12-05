@@ -5,8 +5,8 @@ use std::time::Duration;
 use crate::server::McpControl as _;
 use async_trait::async_trait;
 use hya_bundle::BundleCatalog;
+use hya_domain::AgentName;
 use hya_engine::{AgentCatalog, RuntimeRegistry};
-use hya_native_v3_wire::domain::AgentName;
 use hya_plugin::mcp::McpServerConfig;
 use serde_json::{Value, json};
 
@@ -23,10 +23,8 @@ struct RefreshHarness {
 
 impl RefreshHarness {
     async fn new() -> anyhow::Result<Self> {
-        let root = std::env::temp_dir().join(format!(
-            "hya-refresh-{}",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("hya-refresh-{}", hya_domain::SessionId::new()));
         std::fs::create_dir_all(&root)?;
         std::fs::write(
             root.join("config.toml"),
@@ -334,10 +332,8 @@ impl hya_engine::SidecarHandle for HookedSidecar {
 #[tokio::test]
 async fn global_events_survive_eviction_and_include_fenced_sidecar_preturn() -> anyhow::Result<()> {
     let _env = StableEnvGuard::new();
+    use hya_domain::{ActorClaim, ActorEpoch, Event, ModelRef, OwnerRunId, Role, SessionKind};
     use hya_engine::{AgentSpec, CreateSession, DrivenTurn, FencedSidecars, SessionEngine};
-    use hya_native_v3_wire::domain::{
-        ActorClaim, ActorEpoch, Event, ModelRef, OwnerRunId, Role, SessionKind,
-    };
     use tokio_util::sync::CancellationToken;
 
     let h = RefreshHarness::new().await?;
@@ -450,7 +446,7 @@ for line in sys.stdin:
     let fence = engine
         .store()
         .acquire_bundle_claim(
-            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+            hya_domain::SESSION_FENCE_CLAIMS,
             &child.to_string(),
             &owner.as_uuid().to_string(),
             None,
@@ -546,10 +542,10 @@ async fn removed_global_plugin_stops_despite_idle_sessions() -> anyhow::Result<(
         .create(hya_engine::CreateSession {
             parent: None,
             agent: AgentName::new("hya-main"),
-            model: hya_native_v3_wire::domain::ModelRef::new("hya/offline"),
+            model: hya_domain::ModelRef::new("hya/offline"),
             workdir: h.root.display().to_string(),
             project: Some(project.id),
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await?;
     let retained = h.engine.bind_session_runtime(session, &h.root).await?;
@@ -747,7 +743,7 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
             model: "hya/offline".into(),
             workdir,
             project: Some(project.id),
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await?;
     let projection = store.read_projection_shared(session).await?;

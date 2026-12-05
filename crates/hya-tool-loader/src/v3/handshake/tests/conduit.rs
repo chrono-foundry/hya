@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 
 use super::*;
 use crate::v3::{CallOptions, ConduitItem, Payload, Reply, Slab, V3Client};

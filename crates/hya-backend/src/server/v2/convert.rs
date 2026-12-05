@@ -1,10 +1,10 @@
-//! Conversions between the event-sourced domain types (`hya_native_v3_wire::domain`) and
+//! Conversions between the event-sourced domain types (`hya_domain`) and
 //! the generated `hya.v2` wire types, plus the curated envelope →
 //! `StreamEvent` projection used by replay and both live streams.
 
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::projection::{MessageProjection, PartProjection, Projection};
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, FinishReason, Role, ToolPartState};
+use hya_domain::projection::{MessageProjection, PartProjection, Projection};
+use hya_domain::{Envelope, Event, FinishCause, FinishReason, Role, ToolPartState};
 
 /// Map a domain finish reason to the wire enum.
 pub(crate) fn finish_reason(finish: FinishReason) -> i32 {
@@ -189,34 +189,32 @@ pub(crate) fn session_info(
 }
 
 /// The wire form of a session kind.
-pub(crate) fn session_kind(kind: hya_native_v3_wire::domain::SessionKind) -> pb::SessionKind {
+pub(crate) fn session_kind(kind: hya_domain::SessionKind) -> pb::SessionKind {
     match kind {
-        hya_native_v3_wire::domain::SessionKind::Project => pb::SessionKind::Project,
-        hya_native_v3_wire::domain::SessionKind::Temporary => pb::SessionKind::Temporary,
+        hya_domain::SessionKind::Project => pb::SessionKind::Project,
+        hya_domain::SessionKind::Temporary => pb::SessionKind::Temporary,
     }
 }
 
 /// Concatenated text parts of a message (a user prompt's text).
-pub(crate) fn message_text(parts: &[hya_native_v3_wire::domain::PartProjection]) -> String {
+pub(crate) fn message_text(parts: &[hya_domain::PartProjection]) -> String {
     parts
         .iter()
         .filter_map(|part| match part {
-            hya_native_v3_wire::domain::PartProjection::Text { text, .. } => Some(text.as_str()),
+            hya_domain::PartProjection::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect()
 }
 
 /// One file a revert or unrevert wrote, as the wire reports it.
-pub(crate) fn reverted_file(file: &hya_native_v3_wire::domain::FileRestore) -> pb::RevertedFile {
+pub(crate) fn reverted_file(file: &hya_domain::FileRestore) -> pb::RevertedFile {
     let (action, reason) = match (&file.error, &file.restored) {
         (Some(error), _) => ("failed", error.clone()),
-        (None, hya_native_v3_wire::domain::FileState::Omitted { reason, .. }) => {
-            ("skipped", reason.clone())
-        }
+        (None, hya_domain::FileState::Omitted { reason, .. }) => ("skipped", reason.clone()),
         (None, restored) if *restored == file.saved => ("unchanged", String::new()),
-        (None, hya_native_v3_wire::domain::FileState::Absent) => ("deleted", String::new()),
-        (None, hya_native_v3_wire::domain::FileState::Stored { .. }) => ("restored", String::new()),
+        (None, hya_domain::FileState::Absent) => ("deleted", String::new()),
+        (None, hya_domain::FileState::Stored { .. }) => ("restored", String::new()),
     };
     pb::RevertedFile {
         path: file.path.clone(),
@@ -334,7 +332,7 @@ pub(crate) fn message(message: &MessageProjection) -> pb::MessageInfo {
 }
 
 /// Map one domain usage (a call, or a sum of calls) to the wire.
-pub(crate) fn token_usage(tokens: &hya_native_v3_wire::domain::TokenUsage) -> pb::TokenUsage {
+pub(crate) fn token_usage(tokens: &hya_domain::TokenUsage) -> pb::TokenUsage {
     pb::TokenUsage {
         input: tokens.input,
         output: tokens.output,
@@ -346,7 +344,7 @@ pub(crate) fn token_usage(tokens: &hya_native_v3_wire::domain::TokenUsage) -> pb
 }
 
 /// Map folded session totals to the wire usage shape.
-fn usage_totals(totals: &hya_native_v3_wire::domain::UsageTotals) -> pb::TokenUsage {
+fn usage_totals(totals: &hya_domain::UsageTotals) -> pb::TokenUsage {
     pb::TokenUsage {
         input: totals.input,
         output: totals.output,
@@ -705,8 +703,8 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
 }
 
 fn part_started(
-    message: &hya_native_v3_wire::domain::MessageId,
-    part: &hya_native_v3_wire::domain::PartId,
+    message: &hya_domain::MessageId,
+    part: &hya_domain::PartId,
     kind: &str,
 ) -> pb::PartStarted {
     pb::PartStarted {
@@ -722,7 +720,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use hya_native_v3_wire::domain::{EventSeq, MessageId, SessionId};
+    use hya_domain::{EventSeq, MessageId, SessionId};
 
     fn finished(cause: Option<FinishCause>) -> Envelope {
         Envelope {
@@ -741,7 +739,7 @@ mod tests {
 
     #[test]
     fn part_deleted_reaches_the_wire() {
-        let (message, part) = (MessageId::new(), hya_native_v3_wire::domain::PartId::new());
+        let (message, part) = (MessageId::new(), hya_domain::PartId::new());
         let event = stream_event(&Envelope {
             seq: EventSeq(7),
             ts_millis: 1,

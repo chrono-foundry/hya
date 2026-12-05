@@ -1,5 +1,5 @@
 //! `hya-store` — SQLite event log + replay; projection folded on read via the
-//! shared `hya_native_v3_wire::domain::Projection` reducer (one reducer, no SQL/reducer
+//! shared `hya_domain::Projection` reducer (one reducer, no SQL/reducer
 //! divergence). Folds are cached in-process and as durable snapshots
 //! (`projection_cache`), a pure cache of that reducer: a read folds only the
 //! events after the cached projection and always equals a full replay.
@@ -34,9 +34,7 @@ mod write_queue;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{
-    Envelope, Event, EventSeq, ProjectId, Projection, SessionId, now_millis,
-};
+use hya_domain::{Envelope, Event, EventSeq, ProjectId, Projection, SessionId, now_millis};
 use projection_cache::ProjectionCache;
 mod stateful_reducer;
 use sqlx::{Connection as _, Row, SqliteConnection};
@@ -55,7 +53,7 @@ pub use durable_write::{ClaimRequest, GuardedAppend};
 pub use error::StoreError;
 pub use file_blob::FileBlob;
 pub use handoff::PendingResume;
-pub use hya_native_v3_wire::domain::OwnerRunId;
+pub use hya_domain::OwnerRunId;
 pub use paths::user_cache_dir;
 pub use permission::SavedPermission;
 pub use preferences::{AgentEffortPreference, AgentModelPreference, ModelEffortPreference};
@@ -74,7 +72,7 @@ pub use write_queue::{
 /// SQLite-backed session event log, bundle storage/claims, and related tables.
 ///
 /// Construct with [`SessionStore::connect`] (file) or [`SessionStore::connect_memory`].
-/// Projection is folded on read via `hya_native_v3_wire::domain::Projection` — there is no separate
+/// Projection is folded on read via `hya_domain::Projection` — there is no separate
 /// materialized read model; folds are cached (in-process and as durable
 /// snapshots) as a pure cache of that reducer, shared by every clone.
 #[derive(Clone)]
@@ -722,10 +720,7 @@ impl SessionStore {
             _ => match self.projections.get(session) {
                 Some(base) => Some(base),
                 None => {
-                    hya_native_v3_wire::domain::bench::phase::count(
-                        hya_native_v3_wire::domain::bench::phase::CACHE_MISS,
-                        1,
-                    );
+                    hya_domain::bench::phase::count(hya_domain::bench::phase::CACHE_MISS, 1);
                     projection_cache::load_base(conn, session, &signature, &registry).await?
                 }
             },
@@ -863,12 +858,9 @@ impl SessionStore {
 
     async fn cached_base(&self, session: SessionId) -> Result<projection_cache::Base, StoreError> {
         let _ = PROJECTION_READS.try_with(|reads| reads.set(reads.get() + 1));
-        let read_t = hya_native_v3_wire::domain::bench::phase::start();
+        let read_t = hya_domain::bench::phase::start();
         let projection = self.cached_projection_inner(session).await;
-        hya_native_v3_wire::domain::bench::phase::end(
-            hya_native_v3_wire::domain::bench::phase::READ_PROJECTION,
-            read_t,
-        );
+        hya_domain::bench::phase::end(hya_domain::bench::phase::READ_PROJECTION, read_t);
         projection
     }
 
@@ -1127,13 +1119,13 @@ impl SessionStore {
         since_millis: i64,
         limit: usize,
         exclude: Option<SessionId>,
-    ) -> Result<Vec<hya_native_v3_wire::domain::ProjectSessionChange>, StoreError> {
+    ) -> Result<Vec<hya_domain::ProjectSessionChange>, StoreError> {
         if !self.project_changes_indexed {
             return Ok(self
                 .list_sessions_in_since(project, since_millis, limit, exclude)
                 .await?
                 .into_iter()
-                .map(|row| hya_native_v3_wire::domain::ProjectSessionChange {
+                .map(|row| hya_domain::ProjectSessionChange {
                     session: row.session,
                     updated_ms: row.updated_millis,
                 })
@@ -1154,7 +1146,7 @@ impl SessionStore {
             .await?;
             rows.into_iter()
                 .map(|(key, updated_ms)| {
-                    Ok(hya_native_v3_wire::domain::ProjectSessionChange {
+                    Ok(hya_domain::ProjectSessionChange {
                         session: decode_session_key(&key)?,
                         updated_ms,
                     })
@@ -1179,7 +1171,7 @@ impl SessionStore {
         since_millis: i64,
         limit: usize,
         exclude: Option<SessionId>,
-    ) -> Result<Vec<hya_native_v3_wire::domain::ProjectFileChange>, StoreError> {
+    ) -> Result<Vec<hya_domain::ProjectFileChange>, StoreError> {
         let query = if self.project_changes_indexed {
             "SELECT session_id, ts, path, created FROM ( \
                SELECT f.session_id, f.ts, f.path, f.created, \
@@ -1212,7 +1204,7 @@ impl SessionStore {
                 .await?;
             rows.into_iter()
                 .map(|(key, changed_ms, path, created)| {
-                    Ok(hya_native_v3_wire::domain::ProjectFileChange {
+                    Ok(hya_domain::ProjectFileChange {
                         path,
                         session: decode_session_key(&key)?,
                         changed_ms,
@@ -1310,7 +1302,7 @@ pub(crate) async fn insert_event_in_tx(
     materialize::materialize_event_side_tables(tx, session, event, ts_millis).await?;
     match event {
         Event::MessageStarted {
-            role: hya_native_v3_wire::domain::Role::Assistant,
+            role: hya_domain::Role::Assistant,
             ..
         } => {
             sqlx::query("DELETE FROM pending_resume WHERE session_id = ?")
@@ -1320,9 +1312,9 @@ pub(crate) async fn insert_event_in_tx(
         }
         Event::MessageFinished {
             message,
-            role: hya_native_v3_wire::domain::Role::Assistant,
-            finish: hya_native_v3_wire::domain::FinishReason::Cancelled,
-            cause: Some(hya_native_v3_wire::domain::FinishCause::Shutdown),
+            role: hya_domain::Role::Assistant,
+            finish: hya_domain::FinishReason::Cancelled,
+            cause: Some(hya_domain::FinishCause::Shutdown),
             ..
         } => {
             let base = projection_cache::load_snapshot(tx, session, "")

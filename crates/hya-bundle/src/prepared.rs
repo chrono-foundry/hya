@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use hya_native_v3_wire::domain::{AgentName, bundle::PreparedNativeArtifact};
+use hya_domain::{AgentName, bundle::PreparedNativeArtifact};
 use sha2::{Digest, Sha256};
 
 use crate::error::BundleError;

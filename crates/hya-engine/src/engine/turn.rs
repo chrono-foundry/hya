@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     ActorClaim, AgentName, Event, FinishReason, MessageId, ModelRef, Role, SessionId,
 };
 use hya_provider::router::{BatchEventStream, ResolvedRoute};
@@ -401,7 +401,7 @@ impl SessionEngine {
         let request = view.request();
         let capabilities = route.capabilities();
         let tokens = estimate.estimate(request, rewrite_host::resolved_window(route));
-        use hya_native_v3_wire::domain::bench::phase;
+        use hya_domain::bench::phase;
         phase::count(phase::ADMITTED_INPUT_TOKENS, tokens as u64);
         let required = tokens.saturating_add(request.max_output_tokens.unwrap_or(0) as usize);
         if capabilities.max_context > 0 && required > capabilities.max_context as usize {
@@ -423,9 +423,7 @@ impl SessionEngine {
         input: &mut hooks::OpenRequest<'_>,
         model: &ModelRef,
     ) -> Result<BatchEventStream, ProviderError> {
-        let _t = hya_native_v3_wire::domain::bench::phase::Timer::new(
-            hya_native_v3_wire::domain::bench::phase::MODEL_ATTEMPT,
-        );
+        let _t = hya_domain::bench::phase::Timer::new(hya_domain::bench::phase::MODEL_ATTEMPT);
         let reasoning = messages::reasoning_for_model(model, input.request.reasoning);
         let attempt = CompletionRequestView::new(input.request, model, reasoning)
             .with_body_cache(input.body_cache);
@@ -636,7 +634,7 @@ impl SessionEngine {
     ) -> Result<FinishReason, CoreError> {
         if answers_prompt {
             let cause = if cancel.is_cancelled() {
-                Some(hya_native_v3_wire::domain::FinishCause::UserCancel)
+                Some(hya_domain::FinishCause::UserCancel)
             } else {
                 self.draining()
             };
@@ -709,10 +707,10 @@ impl SessionEngine {
         let cause = self.turn_gate.cancel_cause(session).or_else(|| {
             caller_cancel
                 .is_cancelled()
-                .then_some(hya_native_v3_wire::domain::FinishCause::UserCancel)
+                .then_some(hya_domain::FinishCause::UserCancel)
         });
         if matches!(outcome, Err(CoreError::Cancelled))
-            && cause == Some(hya_native_v3_wire::domain::FinishCause::Shutdown)
+            && cause == Some(hya_domain::FinishCause::Shutdown)
         {
             outcome = Ok(FinishReason::Cancelled);
         }
@@ -1102,7 +1100,7 @@ impl SessionEngine {
     async fn attachment_data(
         &self,
         session: SessionId,
-        projection: &hya_native_v3_wire::domain::Projection,
+        projection: &hya_domain::Projection,
         data: &mut AttachmentData,
     ) -> Result<(), CoreError> {
         for (blob, mime) in attachment_blobs(projection) {
@@ -1173,7 +1171,7 @@ impl SessionEngine {
         overlays: Option<&TurnBinding>,
         stable_id: &str,
         explicit_model: Option<&ModelRef>,
-        projection: &hya_native_v3_wire::domain::Projection,
+        projection: &hya_domain::Projection,
         agent: &AgentSpec,
     ) -> ModelRef {
         explicit_model
@@ -1237,7 +1235,7 @@ impl SessionEngine {
         resources: &CompiledResourceView,
         depth: u32,
         model: &ModelRef,
-    ) -> Vec<hya_native_v3_wire::domain::ToolSchema> {
+    ) -> Vec<hya_domain::ToolSchema> {
         let visibility = self
             .tool_visibility_outcome(session, agent, resources, depth)
             .await;

@@ -4,7 +4,7 @@
 //! This crate owns:
 //! - **[`SessionEngine`]** — create/delete sessions, admit prompts, run turns,
 //!   compact/summarize, and emit canonical events through the store and bus.
-//! - **[`EventBus`]** — in-process broadcast of [`hya_native_v3_wire::domain::Envelope`] for SSE/TUI.
+//! - **[`EventBus`]** — in-process broadcast of [`hya_domain::Envelope`] for SSE/TUI.
 //! - **Extension traits** implemented by the app/plugin layers:
 //!   [`HookChain`], [`RuntimeCatalogRefresh`], and [`RuntimeSourceOwner`].
 //!
@@ -46,7 +46,7 @@ pub mod skill_catalog;
 /// Fenced session appends over `hya-store` v2 claims.
 pub(crate) mod store_bridge;
 /// Token accounting: local estimation and provider-usage reliability.
-pub use hya_native_v3_wire::domain::context_tokens as tokens;
+pub use hya_domain::context_tokens as tokens;
 
 #[cfg(test)]
 mod test_support;
@@ -159,19 +159,17 @@ pub use tokens::{
 
 /// Render a simple role-tagged transcript string from a session projection.
 #[must_use]
-pub fn render_transcript(projection: &hya_native_v3_wire::domain::Projection) -> String {
+pub fn render_transcript(projection: &hya_domain::Projection) -> String {
     let mut s = String::new();
     for m in &projection.session.messages {
         let mut text = String::new();
         for p in &m.parts {
             match p {
-                hya_native_v3_wire::domain::PartProjection::Text { text: t, .. } => {
-                    text.push_str(t)
-                }
-                hya_native_v3_wire::domain::PartProjection::Tool { name, state, .. } => {
+                hya_domain::PartProjection::Text { text: t, .. } => text.push_str(t),
+                hya_domain::PartProjection::Tool { name, state, .. } => {
                     text.push_str(&format!("[tool:{name}:{state:?}]"));
                 }
-                hya_native_v3_wire::domain::PartProjection::Reasoning { .. } => {}
+                hya_domain::PartProjection::Reasoning { .. } => {}
             }
         }
         s.push_str(&format!("[{:?}] {}\n", m.role, text));

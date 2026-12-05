@@ -29,10 +29,8 @@ fn listing(
 
 #[test]
 fn info_file_formats_declarations_and_rejects_bad_suffix_and_private_format() {
-    let dir = std::env::temp_dir().join(format!(
-        "hya-bundle-info-{}",
-        hya_native_v3_wire::domain::SessionId::new()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("hya-bundle-info-{}", hya_domain::SessionId::new()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = hya_bundle::BundleSource::new(
         "decl-demo",

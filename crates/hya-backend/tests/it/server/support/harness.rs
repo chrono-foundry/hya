@@ -16,10 +16,8 @@ use base64::Engine as _;
 use futures::StreamExt;
 use http_body_util::BodyExt;
 use hya_backend::server::{AppState, AppStateBuilder, Server, build};
+use hya_domain::{AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId};
 use hya_engine::{AgentSpec, EventBus, SessionEngine};
-use hya_native_v3_wire::domain::{
-    AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId,
-};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };

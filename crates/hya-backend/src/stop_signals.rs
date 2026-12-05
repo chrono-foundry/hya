@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::app::BuiltSessionEngine;
 use anyhow::Context as _;
-use hya_native_v3_wire::domain::{FinishCause, SessionId};
+use hya_domain::{FinishCause, SessionId};
 use hya_store::SessionStore;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio_util::sync::CancellationToken;

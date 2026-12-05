@@ -21,11 +21,9 @@ pub use workspace::{ToolFileCheckpoint, WorkspaceWatches};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hya_native_v3_wire::domain::context::{
-    ReasoningReplayPolicy, ToolImageReplay, current_turn_start,
-};
-use hya_native_v3_wire::domain::event::ViewRef;
-use hya_native_v3_wire::domain::{
+use hya_domain::context::{ReasoningReplayPolicy, ToolImageReplay, current_turn_start};
+use hya_domain::event::ViewRef;
+use hya_domain::{
     Event, FinishReason, Message, MessageId, ModelRef, PartProjection, Projection, SessionId,
     TokenUsage, ToolCallId,
 };
@@ -146,7 +144,7 @@ fn deadline_cut_notice(cut: &DeadlineCut, stage_notice: Option<String>) -> Strin
          act on what you have worked out, with the next tool call or your final answer.";
     let mut notice = format!(
         "{} {explanation}",
-        hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX
+        hya_domain::context::REASONING_DEADLINE_NOTICE_PREFIX
     );
     if let Some(line) = stage_notice {
         notice.push_str("\n\n");
@@ -753,18 +751,17 @@ async fn model_todo(scope: &Scope<'_>, mut call: ToolCall) -> Result<(), CoreErr
     let projection = scope.store.read_projection_shared(session).await?;
     let current = projection.session.todos.as_deref().unwrap_or_default();
     let mut events = Vec::with_capacity(2);
-    let result = match args
-        .and_then(|args| args.apply(current.to_vec(), projection.session.todo_last_id))
-    {
-        Ok(todos) => {
-            let output = Value::String(hya_native_v3_wire::domain::context::render_todos(&todos));
-            if todos != current {
-                events.push(Event::TodosUpdated { session, todos });
+    let result =
+        match args.and_then(|args| args.apply(current.to_vec(), projection.session.todo_last_id)) {
+            Ok(todos) => {
+                let output = Value::String(hya_domain::context::render_todos(&todos));
+                if todos != current {
+                    events.push(Event::TodosUpdated { session, todos });
+                }
+                Ok(output)
             }
-            Ok(output)
-        }
-        Err(error) => Err(error.to_string()),
-    };
+            Err(error) => Err(error.to_string()),
+        };
     let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     events.insert(
         0,

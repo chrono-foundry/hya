@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use hya_native_v3_wire::domain::tool_error::ToolError;
+use hya_domain::tool_error::ToolError;
 use serde::{Deserialize, Serialize};
 
 /// Typed errors returned by [`super::HostRuntime`] services and native

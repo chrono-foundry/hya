@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{
-    ActorClaim, AgentName, Event, FinishReason, MessageId, PartId, Role, SessionId,
-};
+use hya_domain::{ActorClaim, AgentName, Event, FinishReason, MessageId, PartId, Role, SessionId};
 use hya_tool::host_runtime::{HookPoint, HostError, NativeTurnAdmitInput, SHELL_COMMAND};
 use tokio_util::sync::CancellationToken;
 
@@ -87,7 +85,7 @@ impl SessionEngine {
             .as_ref()
             .map_or(
                 binding.agent_catalog().default_agent_id(),
-                hya_native_v3_wire::domain::AgentName::as_str,
+                hya_domain::AgentName::as_str,
             )
             .to_string();
         Ok((binding, stable_id))
@@ -300,7 +298,7 @@ impl SessionEngine {
             .as_ref()
             .map_or(
                 binding.agent_catalog().default_agent_id(),
-                hya_native_v3_wire::domain::AgentName::as_str,
+                hya_domain::AgentName::as_str,
             )
             .to_string();
         Ok(self
@@ -558,7 +556,7 @@ mod tests {
     use futures::future::BoxFuture;
     use std::sync::Arc;
 
-    use hya_native_v3_wire::domain::{AgentName, ModelRef};
+    use hya_domain::{AgentName, ModelRef};
     use hya_provider::ProviderRouter;
     use hya_tool::{PermissionPlane, PermissionRules};
 
@@ -619,7 +617,7 @@ mod tests {
                 model: ModelRef::new("fake"),
                 workdir: "/tmp".into(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -693,7 +691,7 @@ mod tests {
                 model: ModelRef::new("fake"),
                 workdir: "/tmp".into(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
             .await
             .unwrap();

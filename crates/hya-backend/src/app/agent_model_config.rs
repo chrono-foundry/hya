@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context as _, anyhow, bail};
 use hya_engine::{AgentModelConfiguration, AgentOrigin};
 
-use hya_native_v3_wire::domain::ModelRef;
+use hya_domain::ModelRef;
 use hya_provider::ReasoningEffort;
 use toml_edit::Item;
 

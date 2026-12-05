@@ -98,7 +98,7 @@ impl AppState {
         self.begin_shutdown();
         let report = self
             .engine
-            .drain_turns(hya_native_v3_wire::domain::FinishCause::Shutdown, deadline)
+            .drain_turns(hya_domain::FinishCause::Shutdown, deadline)
             .await;
         if !self.runs.wait_idle(until).await {
             tracing::warn!("server runs did not settle before the drain deadline");
@@ -217,7 +217,7 @@ impl AppStateBuilder {
     #[cfg(test)]
     pub(crate) fn with_turn_spawn_barrier(
         mut self,
-        session: hya_native_v3_wire::domain::SessionId,
+        session: hya_domain::SessionId,
         barrier: Arc<tokio::sync::Barrier>,
     ) -> Self {
         self.state.turn_spawn_barrier = Some((session, barrier));
@@ -352,10 +352,7 @@ pub struct ServerState {
     pub(crate) runs: runs::RunRegistry,
     interactive: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
-    pub(crate) turn_spawn_barrier: Option<(
-        hya_native_v3_wire::domain::SessionId,
-        Arc<tokio::sync::Barrier>,
-    )>,
+    pub(crate) turn_spawn_barrier: Option<(hya_domain::SessionId, Arc<tokio::sync::Barrier>)>,
     pub(crate) permission_requests: pending::PermissionRequests,
     pub(crate) question_requests: pending::QuestionRequests,
     pub(crate) global: support::global_state::GlobalState,
@@ -412,29 +409,20 @@ impl ServerState {
 
     /// Start a parent-model run only when no bundle service run owns the
     /// Session.
-    pub(crate) fn start_run(
-        &self,
-        session: hya_native_v3_wire::domain::SessionId,
-    ) -> Option<runs::RunGuard> {
+    pub(crate) fn start_run(&self, session: hya_domain::SessionId) -> Option<runs::RunGuard> {
         self.reserve_run(session)
     }
 
     /// Reserve the Session's admission slot without a busy notice (the
     /// drop of an unused ephemeral session, `crate::server::ephemeral`).
-    pub(crate) fn reserve_quiet(
-        &self,
-        session: hya_native_v3_wire::domain::SessionId,
-    ) -> Option<runs::RunGuard> {
+    pub(crate) fn reserve_quiet(&self, session: hya_domain::SessionId) -> Option<runs::RunGuard> {
         if self.engine.has_active_service_work(session) {
             return None;
         }
         self.runs.start_quiet(session)
     }
 
-    fn reserve_run(
-        &self,
-        session: hya_native_v3_wire::domain::SessionId,
-    ) -> Option<runs::RunGuard> {
+    fn reserve_run(&self, session: hya_domain::SessionId) -> Option<runs::RunGuard> {
         if self.engine.has_active_service_work(session) {
             return None;
         }
@@ -444,7 +432,7 @@ impl ServerState {
     /// Return whether the Session has any active turn: a server run, an active
     /// native service run (such as a Workflow), or an engine turn the server
     /// did not start (a resident wake, a deferred quiescence-synthesis turn).
-    pub(crate) fn is_busy(&self, session: hya_native_v3_wire::domain::SessionId) -> bool {
+    pub(crate) fn is_busy(&self, session: hya_domain::SessionId) -> bool {
         self.runs.is_busy(session)
             || self.engine.has_active_service_work(session)
             || self.engine.turn_active(session)
@@ -454,7 +442,7 @@ impl ServerState {
     /// transports. Admission remains fenced until the rows have gone.
     pub(crate) async fn delete_session(
         &self,
-        session: hya_native_v3_wire::domain::SessionId,
+        session: hya_domain::SessionId,
     ) -> Result<bool, crate::server::ApiError> {
         self.engine.ensure_session_delete_allowed(session).await?;
         let mut sessions = vec![session];
@@ -518,7 +506,7 @@ impl ServerState {
     /// (recording `cause: user_cancel` on its closing `MessageFinished`) along
     /// with every subagent's below it, which stay stopped until the user acts
     /// on them again, then the parent-model run and the bundle service run.
-    pub(crate) async fn cancel_run(&self, session: hya_native_v3_wire::domain::SessionId) -> bool {
+    pub(crate) async fn cancel_run(&self, session: hya_domain::SessionId) -> bool {
         let turn = self.engine.stop_user_turn(session).await;
         let model = self.runs.cancel(session);
         let service = self.engine.cancel_service_work(session).await;
@@ -530,7 +518,7 @@ impl ServerState {
 /// tier changed (`properties.projectId`), `None` a global change.
 pub(crate) fn publish_catalog_updated(
     sender: &broadcast::Sender<Value>,
-    project: Option<hya_native_v3_wire::domain::ProjectId>,
+    project: Option<hya_domain::ProjectId>,
 ) {
     let properties = match project {
         Some(project) => serde_json::json!({ "projectId": project.to_string() }),

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, ModelRef, OutputSplit, SessionId, SessionUsage, UsagePurpose, UsageTotals,
 };
 use hya_store::SessionStore;
@@ -191,7 +191,7 @@ pub async fn session_usage_report(
     let mut children: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
     if scope != UsageScope::Session {
         for envelope in store.replay_tree(root).await? {
-            if let hya_native_v3_wire::domain::Event::SessionCreated {
+            if let hya_domain::Event::SessionCreated {
                 session,
                 parent: Some(parent),
                 ..
@@ -346,7 +346,7 @@ pub struct BundleApiOutcome {
     /// JSON body (`Value::Null` for no body).
     pub body: Value,
     /// Events explicitly offered by a native v3 provider, outside the JSON body.
-    pub prepared_events: Vec<hya_native_v3_wire::domain::Event>,
+    pub prepared_events: Vec<hya_domain::Event>,
 }
 
 /// Why a bundle API call failed before or while reaching the process.
@@ -421,7 +421,7 @@ pub trait BundleApiProvider: Send + Sync {
     async fn request_with_offers(
         &self,
         request: BundleApiRequest,
-    ) -> Result<(BundleApiReply, Vec<hya_native_v3_wire::domain::Event>), String> {
+    ) -> Result<(BundleApiReply, Vec<hya_domain::Event>), String> {
         Ok((self.request(request).await?, Vec::new()))
     }
 }

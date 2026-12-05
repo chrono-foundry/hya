@@ -236,7 +236,7 @@ mod tests {
 
         let temp = std::env::temp_dir().join(format!(
             "hya-command-links-{}",
-            hya_native_v3_wire::domain::SessionId::new()
+            hya_domain::SessionId::new()
         ));
         let root = temp.join("project");
         let outside = temp.join("outside");

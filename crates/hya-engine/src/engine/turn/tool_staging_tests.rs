@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use hya_code_mode::{CodeModeConfig, CodeModeTool};
-use hya_native_v3_wire::domain::{
-    Envelope, Event, MessageId, PartId, SessionId, ToolCallId, ToolName, ToolSchema,
-};
+use hya_domain::{Envelope, Event, MessageId, PartId, SessionId, ToolCallId, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::effects::ToolCallEffects;
@@ -648,7 +646,7 @@ async fn cancelled_and_aborted_after_hooks_drop_staging_and_callbacks() {
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert_eq!(finish, hya_native_v3_wire::domain::FinishReason::Cancelled);
+            assert_eq!(finish, hya_domain::FinishReason::Cancelled);
         }
         assert!(callbacks.lock().unwrap().is_empty());
         assert!(engine.staged_events.lock().unwrap().is_empty());

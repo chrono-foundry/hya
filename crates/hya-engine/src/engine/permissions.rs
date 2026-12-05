@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use hya_native_v3_wire::domain::{ActorClaim, AgentName, Event, SessionId, ToolCallId};
+use hya_domain::{ActorClaim, AgentName, Event, SessionId, ToolCallId};
 use hya_tool::{Action, GrantScope, Mode, PermissionModel, PermissionPlane, Rule};
 
 use hya_tool::permission_batch::{
@@ -104,7 +104,7 @@ struct SessionPolicy {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct LiveParentRoots {
-    pub(super) project: hya_native_v3_wire::domain::ProjectId,
+    pub(super) project: hya_domain::ProjectId,
     pub(super) roots: Vec<PathBuf>,
 }
 
@@ -262,7 +262,7 @@ impl ToolPermission {
     pub(super) fn grant_audit_refs(
         &self,
         ids: impl Iterator<Item = GrantId>,
-    ) -> Vec<hya_native_v3_wire::domain::permission::PermissionGrantRef> {
+    ) -> Vec<hya_domain::permission::PermissionGrantRef> {
         self.approver
             .modes
             .grants
@@ -894,7 +894,7 @@ impl SessionEngine {
                 .with_projection(session, |projection| {
                     projection.session.messages.iter().any(|row| {
                         row.id == message
-                            && row.role == hya_native_v3_wire::domain::Role::Assistant
+                            && row.role == hya_domain::Role::Assistant
                             && row.finish.is_none()
                     })
                 })
@@ -991,7 +991,7 @@ impl SessionEngine {
         let event = Event::PermissionGrantRevoked {
             session,
             grant,
-            reason: hya_native_v3_wire::domain::permission::PermissionRevocation::Revoked,
+            reason: hya_domain::permission::PermissionRevocation::Revoked,
         };
         commit_permission_change(&self.store, None, session, vec![event], move |envelopes| {
             let revoked = publish
@@ -1253,7 +1253,7 @@ impl SessionEngine {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use hya_native_v3_wire::domain::{ModelRef, SessionKind};
+    use hya_domain::{ModelRef, SessionKind};
     use hya_provider::ProviderRouter;
     use hya_tool::PermissionPolicy;
     use hya_tool::{Invocation, PermissionRuleSpec, PermissionRules, ToolRegistry};
@@ -1811,8 +1811,7 @@ mod tests {
                 .any(|entry| matches!(
                     entry.event,
                     Event::PermissionGrantRevoked {
-                        reason:
-                            hya_native_v3_wire::domain::permission::PermissionRevocation::Exhausted,
+                        reason: hya_domain::permission::PermissionRevocation::Exhausted,
                         ..
                     }
                 ))
@@ -1821,7 +1820,7 @@ mod tests {
 
     #[tokio::test]
     async fn turn_grant_waiting_on_terminalization_cannot_be_issued_after_finish() {
-        use hya_native_v3_wire::domain::{FinishReason, MessageId, Role};
+        use hya_domain::{FinishReason, MessageId, Role};
         use hya_tool::permission_batch::ApprovalScope;
         let base = PermissionPlane::new(PermissionRules::default())
             .0

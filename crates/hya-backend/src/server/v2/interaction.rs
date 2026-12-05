@@ -13,7 +13,7 @@ use crate::server::ServerState;
 use crate::server::pending::{PermissionRequestView, QuestionRequestView};
 use hya_api::v2 as pb;
 use hya_api::v2::respond_interaction_request::Response;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 use hya_tool::permission_batch::{GrantId, ScopedGrant};
 
 use super::V2Error;

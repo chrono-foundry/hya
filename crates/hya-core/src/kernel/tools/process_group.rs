@@ -590,10 +590,8 @@ mod tests {
 
     #[test]
     fn empty_proc_stat_from_a_vanished_task_is_skipped() -> io::Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "group-scan-{}",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("group-scan-{}", hya_domain::SessionId::new()));
         fs::create_dir_all(root.join("42"))?;
         fs::write(root.join("42/stat"), "")?;
         let result = group_zombies(&root, 10);
@@ -606,10 +604,8 @@ mod tests {
     fn restricted_sibling_does_not_hide_target_zombies() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = std::env::temp_dir().join(format!(
-            "group-scan-{}",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("group-scan-{}", hya_domain::SessionId::new()));
         fs::create_dir_all(root.join("42/task"))?;
         let stat = |group| format!("42 (shell) Z 1 {group} {} 999 0", "0 ".repeat(16));
         fs::write(root.join("42/stat"), stat(10))?;
@@ -626,10 +622,8 @@ mod tests {
 
     #[test]
     fn zombie_process_is_quiet_only_after_its_last_thread_exits() -> io::Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "group-scan-{}",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("group-scan-{}", hya_domain::SessionId::new()));
         let member = root.join("42");
         let worker = member.join("task/43");
         fs::create_dir_all(&worker)?;

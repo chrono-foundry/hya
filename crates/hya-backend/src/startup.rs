@@ -2,8 +2,8 @@
 
 use crate::app::BuiltSessionEngine;
 use anyhow::Context as _;
+use hya_domain::SessionId;
 use hya_engine::{AgentSpec, CreateSession};
-use hya_native_v3_wire::domain::SessionId;
 use hya_store::SessionStore;
 
 /// The model and runtime flags a command composes its engine (or daemon) with.
@@ -219,7 +219,7 @@ impl HeadlessRuntime {
                     model,
                     workdir: agent.workdir.to_string_lossy().into_owned(),
                     project: Some(project.id),
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 })
                 .await
                 .context("create session")?

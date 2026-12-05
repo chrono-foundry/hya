@@ -13,7 +13,7 @@ use hya_bundle::{
     ApiScope, BuiltinBundleSelection, Bundle, BundleCatalog, CliCommand, PreparedCatalog,
     PreparedRuntimeKind,
 };
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 use hya_tool::host_runtime::{HostError, HostRuntime, ScopeCatalogSnapshot};
 
 use hya_engine::BundleApiReply;

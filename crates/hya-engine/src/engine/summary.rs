@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Message, MessageId, ModelRef, PartProjection, Projection, Role, SessionId,
 };
 use hya_tool::rewrite::RewriteCtx;
@@ -72,7 +72,7 @@ impl SessionEngine {
         };
         let agent = projection.session.agent.as_ref().map_or(
             binding.agent_catalog().default_agent_id(),
-            hya_native_v3_wire::domain::AgentName::as_str,
+            hya_domain::AgentName::as_str,
         );
         let hooks =
             std::sync::Arc::new(crate::HookChain::new(binding.bundle_hooks_for_agent(agent)));
@@ -103,9 +103,7 @@ impl SessionEngine {
 /// The messages of the current context window: everything after the last
 /// prior-handoff marker (a revived session starts a new window there),
 /// including the window's local compactions.
-pub(crate) fn window_messages(
-    projection: &Projection,
-) -> &[hya_native_v3_wire::domain::MessageProjection] {
+pub(crate) fn window_messages(projection: &Projection) -> &[hya_domain::MessageProjection] {
     let prefix = format!("{COMPACT_CONTEXT_MARKER}\nPRIOR HANDOFF (generation ");
     let start = projection
         .session

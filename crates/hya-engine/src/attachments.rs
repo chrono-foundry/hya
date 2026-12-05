@@ -13,7 +13,7 @@
 //! a `data:` URL image part.
 
 use base64::Engine as _;
-use hya_native_v3_wire::domain::PartId;
+use hya_domain::PartId;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 

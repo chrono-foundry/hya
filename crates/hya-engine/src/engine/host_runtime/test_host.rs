@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 pub(crate) use std::sync::Arc;
 
 pub(crate) use hya_bundle::{Bundle, PreparedAgent};
-pub(crate) use hya_native_v3_wire::domain::{
+pub(crate) use hya_domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, Message, ModelRef, OwnerRunId,
     ProjectChanges, ProjectId, Projection, SessionId, now_millis,
 };
@@ -380,17 +380,14 @@ impl HostRuntime for EngineHostRuntime {
     }
 }
 
-/// The [`FinishCause`](hya_native_v3_wire::domain::FinishCause) a `cancel_turn` reason names
+/// The [`FinishCause`](hya_domain::FinishCause) a `cancel_turn` reason names
 /// on the wire (`archived`, `leader_failed`, …); other text records `other`
 /// and no reason records `user_cancel`.
-pub(crate) fn finish_cause(reason: Option<&str>) -> hya_native_v3_wire::domain::FinishCause {
-    reason.map_or(
-        hya_native_v3_wire::domain::FinishCause::UserCancel,
-        |reason| {
-            serde_json::from_value(Value::String(reason.to_string()))
-                .unwrap_or(hya_native_v3_wire::domain::FinishCause::Other)
-        },
-    )
+pub(crate) fn finish_cause(reason: Option<&str>) -> hya_domain::FinishCause {
+    reason.map_or(hya_domain::FinishCause::UserCancel, |reason| {
+        serde_json::from_value(Value::String(reason.to_string()))
+            .unwrap_or(hya_domain::FinishCause::Other)
+    })
 }
 
 impl StoreHostAdapter {

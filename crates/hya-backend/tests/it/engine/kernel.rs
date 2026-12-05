@@ -13,13 +13,13 @@ use std::time::Duration;
 
 use hya_core::CoreError;
 use hya_core::kernel::{self, View, request::AttachmentData};
-use hya_engine::{AgentSpec, SessionEngine};
-use hya_native_v3_wire::domain::context::tool_result_text;
-use hya_native_v3_wire::domain::{
+use hya_domain::context::tool_result_text;
+use hya_domain::{
     AgentName, CompactionStrategy, Envelope, Event, FileState, FinishReason, Message, MessageId,
     ModelRef, Part, PartId, Projection, Role, SessionId, SessionKind, TokenUsage, ToolName,
     ToolPartState, ToolSchema,
 };
+use hya_engine::{AgentSpec, SessionEngine};
 use hya_provider::{
     COMPACT_CONTEXT_MARKER, Capabilities, CompletionRequest, EventStream, OpenAiChatProtocol,
     Protocol, Provider, ProviderError, ProviderRouter, ReasoningEffort, ReasoningReplayPolicy,
@@ -370,7 +370,7 @@ async fn last_answer(fx: &Fixture) -> Option<String> {
         .rfind(|message| message.role == Role::Assistant)
         .unwrap();
     reply.parts.iter().rev().find_map(|part| match part {
-        hya_native_v3_wire::domain::PartProjection::Text { text, .. } => Some(text.clone()),
+        hya_domain::PartProjection::Text { text, .. } => Some(text.clone()),
         _ => None,
     })
 }
@@ -554,7 +554,7 @@ async fn engine_deadline_clock() {
     assert!(assistant_parts(&requests[3]).any(|part| matches!(
         part,
         Part::Tool { name, state: ToolPartState::Completed { output, .. }, .. }
-            if name.as_str() == "todo" && output == &json!(hya_native_v3_wire::domain::context::render_todos(&[]))
+            if name.as_str() == "todo" && output == &json!(hya_domain::context::render_todos(&[]))
     )));
     assert!(requests.iter().all(|req| req.system == requests[0].system));
     let log = fx.log().await;
@@ -721,9 +721,9 @@ impl Tool for Optional {
         "optional"
     }
 
-    fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
-        hya_native_v3_wire::domain::ToolSchema {
-            name: hya_native_v3_wire::domain::ToolName::new("optional"),
+    fn schema(&self) -> hya_domain::ToolSchema {
+        hya_domain::ToolSchema {
+            name: hya_domain::ToolName::new("optional"),
             description: "Takes only optional arguments.".to_string(),
             input_schema: json!({"type": "object", "properties": {"note": {"type": "string"}}}),
             output_schema: None,
@@ -1718,7 +1718,7 @@ async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhau
     let proj = fx2.store.read_projection(fx2.session).await.unwrap();
     assert!(matches!(
         proj.session.messages.last().unwrap().parts.as_slice(),
-        [hya_native_v3_wire::domain::PartProjection::Reasoning { text, .. }] if text == "thought 9"
+        [hya_domain::PartProjection::Reasoning { text, .. }] if text == "thought 9"
     ));
 }
 
@@ -3142,15 +3142,13 @@ async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrit
                 window: Some(ModelWindow {
                     max_context: 10_000,
                     usage_reporting: false,
-                    reasoning_replay:
-                        hya_native_v3_wire::domain::context::ReasoningReplayPolicy::None,
+                    reasoning_replay: hya_domain::context::ReasoningReplayPolicy::None,
                     sends_tool_images: false,
                 }),
                 overhead_tokens: 0,
                 pressure: None,
                 workdir: &fx.dir,
-                token_accounting:
-                    hya_native_v3_wire::domain::context_tokens::TokenAccountingMode::Auto,
+                token_accounting: hya_domain::context_tokens::TokenAccountingMode::Auto,
                 log: &log,
                 transcript: &transcript,
                 models: None,
@@ -3658,7 +3656,7 @@ impl Tool for ShellWithConcurrentEdit {
         self.0.name()
     }
 
-    fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
+    fn schema(&self) -> hya_domain::ToolSchema {
         self.0.schema()
     }
 
@@ -4135,7 +4133,7 @@ async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice
         },
     );
     let google_thought = Some(json!({
-        "type": hya_native_v3_wire::domain::context::GOOGLE_THOUGHT_TYPE,
+        "type": hya_domain::context::GOOGLE_THOUGHT_TYPE,
         "thought_signature": "sig_g1"
     }));
     let replayed = Some(summary_item());
@@ -4624,7 +4622,7 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
 
     // Verify tool result for `todo` came from kernel (not `{"hijacked": true}`).
     assert!(requests[1].messages.iter().any(|msg| match msg {
-        hya_native_v3_wire::domain::Message::Assistant { parts, .. } => parts.iter().any(|p| matches!(
+        hya_domain::Message::Assistant { parts, .. } => parts.iter().any(|p| matches!(
             p,
             Part::Tool {
                 name,
@@ -4641,12 +4639,12 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
     for (label, mode, expect_rewrite) in [
         (
             "auto",
-            hya_native_v3_wire::domain::context_tokens::TokenAccountingMode::Auto,
+            hya_domain::context_tokens::TokenAccountingMode::Auto,
             true,
         ),
         (
             "estimate",
-            hya_native_v3_wire::domain::context_tokens::TokenAccountingMode::Estimate,
+            hya_domain::context_tokens::TokenAccountingMode::Estimate,
             false,
         ),
     ] {
@@ -4700,9 +4698,7 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
             perm,
             hya_core::kernel::tools::standard_registry(),
         )
-        .with_token_accounting(
-            hya_native_v3_wire::domain::context_tokens::TokenAccounting::new(mode),
-        );
+        .with_token_accounting(hya_domain::context_tokens::TokenAccounting::new(mode));
         let agent = AgentSpec {
             name: AgentName::new(hya_engine::BARE_AGENT_ID),
             model,

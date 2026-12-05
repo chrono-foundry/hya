@@ -224,7 +224,7 @@ pub(crate) fn parse_action(name: &str) -> Option<Action> {
 mod tests {
     use std::time::Duration;
 
-    use hya_native_v3_wire::domain::SessionId;
+    use hya_domain::SessionId;
     use hya_store::{SavedPermission, SessionStore};
     use hya_tool::{
         Action, AskRequest, GrantScope, PermissionPlane, PermissionRules, RememberScope, Resource,

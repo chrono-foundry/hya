@@ -17,12 +17,10 @@ use hya_bundle::{
     AgentRole, Bundle, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent, PreparedResource,
     ResourceView, SourceFile,
 };
+use hya_domain::{Event, FinishReason, MessageId, OwnerRunId, ToolName, ToolSchema};
 use hya_engine::CategoryEntry;
 use hya_engine::CreateSession;
 use hya_engine::{SidecarEnvironment, SidecarLifecycle, SidecarStart};
-use hya_native_v3_wire::domain::{
-    Event, FinishReason, MessageId, OwnerRunId, ToolName, ToolSchema,
-};
 use hya_plugin::PluginContributionSet;
 use hya_plugin::config::ProcessLaunch;
 use hya_plugin::messages::{
@@ -769,7 +767,7 @@ async fn runtime_store_ownership_contention_and_startup_recovery() {
             &Event::MessageStarted {
                 session: open_session,
                 message: MessageId::new(),
-                role: hya_native_v3_wire::domain::Role::Assistant,
+                role: hya_domain::Role::Assistant,
                 agent: None,
                 model: None,
             },
@@ -1368,7 +1366,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
     let manifest = engine.runtime_registry().effective_manifest();
     assert_eq!(
         manifest.generation.get(),
-        hya_native_v3_wire::domain::ConfigGeneration::INITIAL.get() + 3
+        hya_domain::ConfigGeneration::INITIAL.get() + 3
     );
     assert!(
         manifest
@@ -1454,7 +1452,7 @@ async fn initial_context_backfills_and_survives_runtime_restart() {
                     model: agent.model.clone(),
                     workdir: workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 },
             )
             .await
@@ -2095,7 +2093,7 @@ async fn bundle_sidecar_lifecycle_staging_cleanup_and_tool_cancellation() {
 
     // 4. Tool cancellation returns ToolError::Cancelled without waiting for RPC reply.
     let session = SessionId::new();
-    let call = hya_native_v3_wire::domain::ToolCallId::new();
+    let call = hya_domain::ToolCallId::new();
     let canonical = "bundle:hya/materialized/tool/echo".to_string();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2323,7 +2321,7 @@ for line in sys.stdin:
                 model: ModelRef::new("fake"),
                 workdir: root.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -2488,7 +2486,7 @@ export default {
             model: ModelRef::new("fake"),
             workdir: workdir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -2602,7 +2600,7 @@ export default {
         model: ModelRef::new("fake"),
         workdir: workdir.to_string_lossy().into_owned(),
         project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
+        kind: hya_domain::SessionKind::Project,
     };
     let lead = engine.create(create(None)).await.unwrap();
     let child = engine.create(create(Some(lead))).await.unwrap();
@@ -2610,7 +2608,7 @@ export default {
     let fence = engine
         .store()
         .acquire_bundle_claim(
-            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+            hya_domain::SESSION_FENCE_CLAIMS,
             &child.to_string(),
             &owner.as_uuid().to_string(),
             None,
@@ -2618,9 +2616,9 @@ export default {
         )
         .await
         .unwrap();
-    let claim = hya_native_v3_wire::domain::ActorClaim {
+    let claim = hya_domain::ActorClaim {
         actor_id: child,
-        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(fence.epoch),
+        epoch: hya_domain::ActorEpoch::from_storage(fence.epoch),
         owner_run_id: owner,
     };
     let base = AgentSpec {
@@ -2708,7 +2706,7 @@ async fn catalog_scope_sweeper_evicts_idle_scopes_until_stopped() {
     );
     let root = std::env::temp_dir();
     let scope = hya_engine::CatalogScope::Project {
-        id: hya_native_v3_wire::domain::ProjectId::new(),
+        id: hya_domain::ProjectId::new(),
         roots: vec![root.clone()],
     };
     let binding = engine.bind_scope_runtime(&scope, &root).await.unwrap();
@@ -2838,7 +2836,7 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
             model: agent.model.clone(),
             workdir: workdir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -2884,7 +2882,7 @@ async fn bare_profile_builds_unified_session_engine_with_eight_bare_tools_and_hy
             model: agent.model.clone(),
             workdir: workdir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -3385,7 +3383,7 @@ mod native_v3 {
                 model: agent.model.clone(),
                 workdir: workdir.to_string_lossy().into_owned(),
                 project: Some(project.id),
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
             .await?;
         let state = crate::server::AppState::builder(engine.clone(), Arc::new(agent)).build();
@@ -3506,9 +3504,7 @@ mod native_v3 {
 
         assert_eq!(http("POST", session_api("busy"), vec![]).await.0, 204);
         let service = service.clone();
-        service
-            .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)
-            .await?;
+        service.stop(hya_domain::FinishCause::Shutdown).await?;
         assert_eq!(service.health().await?.status, "stopped");
         assert!(!busy().await, "stop must retire unreleased leases");
         let old_binding = engine.bind_root_runtime(&workdir).await?;
@@ -3792,7 +3788,7 @@ async fn grouped_approvals_only_write_permissions_toml_for_always() -> anyhow::R
         model: agent.model.clone(),
         workdir: agent.workdir.display().to_string(),
         project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
+        kind: hya_domain::SessionKind::Project,
     };
     let session = engine.create(create()).await?;
     engine

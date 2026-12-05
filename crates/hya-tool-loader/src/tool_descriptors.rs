@@ -382,7 +382,7 @@ mod tests {
 
     use super::*;
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+    use hya_domain::{ToolName, ToolSchema};
     use hya_tool::{ToolCtx, ToolError};
 
     struct Named(&'static str);

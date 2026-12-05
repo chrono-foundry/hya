@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem::size_of;
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{
-    Envelope, Event, MessageId, MessageProjection, Projection, SessionProjection,
-};
+use hya_domain::{Envelope, Event, MessageId, MessageProjection, Projection, SessionProjection};
 
 use crate::projection_size::{self, btree_storage, message_bytes, vec_storage};
 
@@ -195,12 +193,11 @@ impl Overlay {
                         }
                     }
                     self.revert_files_in_base = false;
-                    self.scratch.session.revert =
-                        Some(hya_native_v3_wire::domain::RevertProjection {
-                            message: *message,
-                            files: merged,
-                            hidden: Vec::new(),
-                        });
+                    self.scratch.session.revert = Some(hya_domain::RevertProjection {
+                        message: *message,
+                        files: merged,
+                        hidden: Vec::new(),
+                    });
                     self.park_message();
                     self.scratch_bytes = projection_size::projection_bytes(&self.scratch);
                 }
@@ -476,13 +473,11 @@ pub(super) fn metadata(base: &Projection) -> Projection {
             forked_from: *forked_from,
             forked_before: *forked_before,
             files: files.clone(),
-            revert: revert
-                .as_ref()
-                .map(|revert| hya_native_v3_wire::domain::RevertProjection {
-                    message: revert.message,
-                    hidden: Vec::new(),
-                    files: Vec::new(),
-                }),
+            revert: revert.as_ref().map(|revert| hya_domain::RevertProjection {
+                message: revert.message,
+                hidden: Vec::new(),
+                files: Vec::new(),
+            }),
             usage: usage.clone(),
             todos: todos.clone(),
             todo_last_id: *todo_last_id,
@@ -497,9 +492,7 @@ pub(super) fn metadata(base: &Projection) -> Projection {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{
-        CompactionStrategy, EventSeq, PartId, Role, SessionId, StepCut,
-    };
+    use hya_domain::{CompactionStrategy, EventSeq, PartId, Role, SessionId, StepCut};
 
     fn envelope(seq: u64, event: Event) -> Envelope {
         Envelope {
@@ -541,10 +534,10 @@ mod tests {
         let revert = |message, origin: &str| Event::SessionReverted {
             session,
             message,
-            files: vec![hya_native_v3_wire::domain::FileRestore {
+            files: vec![hya_domain::FileRestore {
                 path: "file".into(),
-                restored: hya_native_v3_wire::domain::FileState::Absent,
-                saved: hya_native_v3_wire::domain::FileState::Omitted {
+                restored: hya_domain::FileState::Absent,
+                saved: hya_domain::FileState::Omitted {
                     size: 0,
                     reason: origin.into(),
                 },

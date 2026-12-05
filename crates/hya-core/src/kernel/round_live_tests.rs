@@ -3,7 +3,7 @@
 use super::*;
 use futures::future::BoxFuture;
 use futures::stream;
-use hya_native_v3_wire::domain::ToolName;
+use hya_domain::ToolName;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -609,18 +609,18 @@ async fn cancel_and_provider_error_flush_the_batch_and_open_parts() {
             let envelopes: Vec<_> = std::iter::once(started.clone())
                 .chain(events)
                 .enumerate()
-                .map(|(idx, event)| hya_native_v3_wire::domain::Envelope {
-                    seq: hya_native_v3_wire::domain::EventSeq(idx as u64 + 1),
+                .map(|(idx, event)| hya_domain::Envelope {
+                    seq: hya_domain::EventSeq(idx as u64 + 1),
                     ts_millis: 0,
                     event,
                 })
                 .collect();
-            hya_native_v3_wire::domain::Projection::from_events(&envelopes)
+            hya_domain::Projection::from_events(&envelopes)
                 .session
                 .messages[0]
                 .parts
                 .iter()
-                .map(hya_native_v3_wire::domain::PartProjection::id)
+                .map(hya_domain::PartProjection::id)
                 .collect::<Vec<_>>()
         };
         let live_order = fold_order(live.into_iter().map(|(_, _, event)| event).collect());

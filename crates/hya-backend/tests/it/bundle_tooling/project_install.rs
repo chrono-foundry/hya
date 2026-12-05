@@ -221,7 +221,7 @@ async fn installed_project_bundle_reaches_only_its_project_scope() {
             .with_config_file(config),
     ));
     let scope = hya_engine::CatalogScope::Project {
-        id: hya_native_v3_wire::domain::ProjectId::new(),
+        id: hya_domain::ProjectId::new(),
         roots: vec![other.clone(), root.clone()],
     };
     refresh.refresh_if_changed(&runtime).await.unwrap();

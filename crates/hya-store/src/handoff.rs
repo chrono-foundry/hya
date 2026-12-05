@@ -1,6 +1,6 @@
 //! Durable restore prompts for sessions interrupted by a process stop.
 
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     Envelope, Event, FinishReason, MessageId, OwnerRunId, PartId, PartProjection, Role, SessionId,
     ToolPartState,
 };
@@ -176,7 +176,7 @@ impl SessionStore {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use hya_native_v3_wire::domain::FinishCause;
+    use hya_domain::FinishCause;
 
     use super::*;
 
@@ -189,9 +189,9 @@ mod tests {
                     session,
                     parent: None,
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
-                    agent: hya_native_v3_wire::domain::AgentName::new("test"),
-                    model: hya_native_v3_wire::domain::ModelRef::new("test/model"),
+                    kind: hya_domain::SessionKind::Project,
+                    agent: hya_domain::AgentName::new("test"),
+                    model: hya_domain::ModelRef::new("test/model"),
                     workdir: "/tmp".into(),
                 },
             )

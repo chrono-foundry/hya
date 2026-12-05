@@ -1,5 +1,5 @@
 use super::*;
-use hya_native_v3_wire::domain as p;
+use hya_domain as p;
 use hya_native_v3_wire::wire::stream;
 use std::collections::{HashMap, VecDeque};
 use tokio::sync::broadcast::{Receiver, error::RecvError};

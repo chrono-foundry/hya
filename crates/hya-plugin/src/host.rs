@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use hya_native_v3_wire::domain::{Envelope, SessionId, ToolCallId};
+use hya_domain::{Envelope, SessionId, ToolCallId};
 use hya_tool::{Tool, ToolCtx};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -820,7 +820,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
 
-    use hya_native_v3_wire::domain::WorkspaceAdapterInfo;
+    use hya_domain::WorkspaceAdapterInfo;
     use serde_json::json;
 
     use super::canonical_initialize;
@@ -924,11 +924,11 @@ for line in sys.stdin:
         )
         .await
         .unwrap();
-        let envelope = hya_native_v3_wire::domain::Envelope {
-            seq: hya_native_v3_wire::domain::EventSeq(0),
+        let envelope = hya_domain::Envelope {
+            seq: hya_domain::EventSeq(0),
             ts_millis: 0,
-            event: hya_native_v3_wire::domain::Event::SessionTitled {
-                session: hya_native_v3_wire::domain::SessionId::new(),
+            event: hya_domain::Event::SessionTitled {
+                session: hya_domain::SessionId::new(),
                 title: "queued".into(),
             },
         };

@@ -8,16 +8,16 @@ use std::sync::{Arc, OnceLock, Weak};
 use futures::StreamExt as _;
 use hya_bundle::{Bundle, PreparedAgent};
 use hya_core::CoreError;
+use hya_domain::{
+    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
+    MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
+    SessionId, SessionKind, TokenUsage,
+};
 use hya_engine::{
     AgentSpec, BundleApiCall, BundleApiError, CategoryRegistry, CreateSession, DrivenTurn,
     DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate,
     ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SidecarEnvironment as _,
     StoreHostAdapter, TurnBinding, apply_agent_model_preference, resolve_configured_agent_model,
-};
-use hya_native_v3_wire::domain::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
-    MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
-    SessionId, SessionKind, TokenUsage,
 };
 use hya_provider::{CompletionRequest, EventStream, ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
@@ -369,7 +369,7 @@ impl AppHostRuntime {
                     .session
                     .messages
                     .last()
-                    .filter(|message| message.role == hya_native_v3_wire::domain::Role::User)
+                    .filter(|message| message.role == hya_domain::Role::User)
                     .map(|message| message.id)
             };
             let admission_error: Arc<std::sync::Mutex<Option<HostError>>> = Arc::default();
@@ -1351,7 +1351,7 @@ impl HostRuntime for AppHostRuntime {
         })
     }
 
-    fn drain_cause(&self) -> Option<hya_native_v3_wire::domain::FinishCause> {
+    fn drain_cause(&self) -> Option<hya_domain::FinishCause> {
         self.engine().ok()?.drain_cause()
     }
 
@@ -1872,14 +1872,14 @@ impl HostRuntime for AppHostRuntime {
 }
 
 /// The session fence `lease` holds, when it is a claim on a session id in
-/// [`hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS`].
+/// [`hya_domain::SESSION_FENCE_CLAIMS`].
 fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
-    if lease.bundle != hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS {
+    if lease.bundle != hya_domain::SESSION_FENCE_CLAIMS {
         return None;
     }
     Some(ActorClaim {
         actor_id: lease.resource_key.parse().ok()?,
-        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+        epoch: hya_domain::ActorEpoch::from_storage(lease.epoch),
         owner_run_id: serde_json::from_value(Value::String(lease.owner_id.clone())).ok()?,
     })
 }

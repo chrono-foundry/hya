@@ -20,7 +20,7 @@ use hya_engine::{
 };
 
 // Single discovery/date implementation lives in crate::engine; re-export for callers.
-use hya_native_v3_wire::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
+use hya_domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
 use hya_plugin::HostInfo;
 use hya_plugin::config::PluginSpec;
 use hya_plugin::mcp::McpServerConfig;
@@ -1350,19 +1350,19 @@ mod open_store_tests {
     #[tokio::test]
     async fn runtime_owner_guard_releases_on_drop_unless_disarmed() {
         let store = hya_store::SessionStore::connect_memory().await.unwrap();
-        let first = hya_native_v3_wire::domain::OwnerRunId::new();
+        let first = hya_domain::OwnerRunId::new();
         store.claim_runtime_owner(first).unwrap();
         {
             let _guard = super::RuntimeOwnerGuard::new(store.clone(), first);
             // While held, another owner cannot claim the store.
             assert!(
                 store
-                    .claim_runtime_owner(hya_native_v3_wire::domain::OwnerRunId::new())
+                    .claim_runtime_owner(hya_domain::OwnerRunId::new())
                     .is_err()
             );
         }
         // Dropping the guard released `first`, so `second` can now claim cleanly.
-        let second = hya_native_v3_wire::domain::OwnerRunId::new();
+        let second = hya_domain::OwnerRunId::new();
         store.claim_runtime_owner(second).unwrap();
         let disarmed = {
             let mut guard = super::RuntimeOwnerGuard::new(store.clone(), second);
@@ -1372,7 +1372,7 @@ mod open_store_tests {
         // Still owned because the guard was disarmed before drop.
         assert!(
             store
-                .claim_runtime_owner(hya_native_v3_wire::domain::OwnerRunId::new())
+                .claim_runtime_owner(hya_domain::OwnerRunId::new())
                 .is_err()
         );
         store.release_runtime_owner(second).unwrap();

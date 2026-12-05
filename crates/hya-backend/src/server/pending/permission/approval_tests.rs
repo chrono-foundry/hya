@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use axum::{body::Body, http::Request};
 use futures::future::BoxFuture;
+use hya_domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
@@ -540,7 +540,7 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
     let (successes, errors) = outcomes(&engine, session).await;
     assert_eq!((successes, errors.len()), (3, 2));
 
-    use hya_native_v3_wire::domain::permission::{
+    use hya_domain::permission::{
         PermissionGrantRef, PermissionOutcome, PermissionRevocation, PermissionSource,
     };
     let log = engine.store().replay(session).await.unwrap();
@@ -609,7 +609,7 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
     assert_eq!(denied.rule_ids, ["deny:Bash(blocked *)"]);
     assert_eq!(denied.outcome, PermissionOutcome::Denied);
     assert!(batch.denied_calls.contains(&call));
-    let projection = hya_native_v3_wire::domain::Projection::from_events(&log);
+    let projection = hya_domain::Projection::from_events(&log);
     assert!(projection.session.active_grants.is_empty());
     assert!(projection.session.pending_groups.is_empty());
 }
@@ -1053,7 +1053,7 @@ async fn unsavable_exact_bash_prompt_omits_always_and_rejects_persistent_reply()
 
 #[tokio::test]
 async fn durable_permission_batch_is_compact_for_2560_calls() {
-    use hya_native_v3_wire::domain::permission::PermissionOutcome;
+    use hya_domain::permission::PermissionOutcome;
 
     let (app, engine, agent, session) = fixture(
         (0..2560).map(|i| format!("park sample {i}")).collect(),
@@ -1133,7 +1133,7 @@ async fn durable_permission_batch_is_compact_for_2560_calls() {
     println!("PermissionBatchDecided settlement: {bytes} bytes for 2560 denied calls");
     assert!(bytes <= 2048);
     assert!(
-        hya_native_v3_wire::domain::Projection::from_events(&log)
+        hya_domain::Projection::from_events(&log)
             .session
             .pending_groups
             .is_empty()
@@ -1332,7 +1332,7 @@ async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart(
             .is_empty()
     );
     assert!(engine.store().replay(session).await.unwrap().iter().any(|entry| matches!(
-        &entry.event, Event::PermissionGrantRevoked { grant, reason: hya_native_v3_wire::domain::permission::PermissionRevocation::Exhausted, .. }
+        &entry.event, Event::PermissionGrantRevoked { grant, reason: hya_domain::permission::PermissionRevocation::Exhausted, .. }
         if grant.pattern == "park sample *" && grant.budget == Some(0)
     )));
     let replies = async {
@@ -1358,7 +1358,7 @@ async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart(
 #[tokio::test]
 async fn sqlite_result_carries_final_grant_while_sibling_is_parked() {
     use hya_api::v2::ApprovalScope;
-    use hya_native_v3_wire::domain::permission::PermissionOutcome;
+    use hya_domain::permission::PermissionOutcome;
     let dir = AuditDbDir::new();
     let path = dir.path().join("partial.db");
     let path = path.to_str().unwrap();
@@ -1580,7 +1580,7 @@ async fn irregular_interleaving_packs_2560_call_audit_under_two_kib() {
 #[tokio::test]
 async fn finite_grant_budgets_checkpoint_once_per_wave_and_reopen_exactly() {
     use hya_api::v2::ApprovalScope;
-    use hya_native_v3_wire::domain::permission::PermissionRevocation;
+    use hya_domain::permission::PermissionRevocation;
 
     for (budget, uses) in [(2560u32, 2560u32), (100, 50)] {
         let dir = AuditDbDir::new();

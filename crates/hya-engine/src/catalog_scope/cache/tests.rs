@@ -110,11 +110,11 @@ async fn live_bindings_and_background_work_survive_eviction_across_1000_sessions
         let session = engine
             .create(crate::engine::CreateSession {
                 parent: None,
-                agent: hya_native_v3_wire::domain::AgentName::new("resident"),
-                model: hya_native_v3_wire::domain::ModelRef::new("offline"),
+                agent: hya_domain::AgentName::new("resident"),
+                model: hya_domain::ModelRef::new("offline"),
                 workdir: workdir.clone(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Temporary,
+                kind: hya_domain::SessionKind::Temporary,
             })
             .await
             .unwrap();
@@ -189,7 +189,7 @@ async fn live_bindings_and_background_work_survive_eviction_across_1000_sessions
 #[tokio::test]
 async fn silent_service_protects_idle_scope_before_watcher_discovery() {
     use crate::engine::CreateSession;
-    use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionId, SessionKind};
+    use hya_domain::{AgentName, ModelRef, SessionId, SessionKind};
     use hya_tool::host_runtime::{HostError, HostRuntime, NativeService, ServiceHealth};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio_util::sync::CancellationToken;
@@ -282,7 +282,7 @@ async fn service_admission_waits_for_false_probe_and_rebuilds_scope_before_work(
     use crate::RuntimeRegistry;
     use crate::engine::{CreateSession, RuntimeCatalogRefresh};
     use hya_core::CoreError;
-    use hya_native_v3_wire::domain::{SessionId, SessionKind};
+    use hya_domain::{SessionId, SessionKind};
     use hya_tool::host_runtime::{HostError, HostRuntime, NativeService, ServiceHealth};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;

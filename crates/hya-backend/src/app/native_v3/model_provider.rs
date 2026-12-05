@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use hya_bundle::Bundle;
-use hya_native_v3_wire::domain::{Event, MessageId, SessionId};
+use hya_domain::{Event, MessageId, SessionId};
 use hya_native_v3_wire::{
     dispatch::provider::protocol,
     ffi::{

@@ -3,8 +3,8 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::sync::{Arc, Mutex};
 
+use hya_domain::{Envelope, Event, FinishCause, FinishReason, ModelRef, SessionId};
 use hya_engine::hooks::*;
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, FinishReason, ModelRef, SessionId};
 use hya_native_v3_wire::{
     dispatch::bundle::hook,
     ffi::{self, MEDIA_JSON},
@@ -1189,7 +1189,7 @@ impl ScopedHook for Hook {
                 session: Some(_), ..
             } => Some("session.error"),
             Event::MessageFinished {
-                role: hya_native_v3_wire::domain::Role::Assistant,
+                role: hya_domain::Role::Assistant,
                 ..
             } => Some("session.idle"),
             _ => None,
@@ -1487,7 +1487,7 @@ fn set_staging_token(request: &mut b::InterceptRequest, token: u64) {
 
 fn tool_call<M>(
     packet: &mut Packet<M, Attachment>,
-    call: hya_native_v3_wire::domain::ToolCallId,
+    call: hya_domain::ToolCallId,
     tool: &str,
     arguments: &Value,
 ) -> Result<w::ToolInvocation> {

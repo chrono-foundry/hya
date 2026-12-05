@@ -6,7 +6,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt as _};
-use hya_native_v3_wire::domain::Event;
+use hya_domain::Event;
 use serde_json::Value;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
@@ -416,7 +416,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::{poll, stream};
-    use hya_native_v3_wire::domain::{MessageId, PartId, SessionId, ToolCallId};
+    use hya_domain::{MessageId, PartId, SessionId, ToolCallId};
 
     use super::*;
     use crate::{Decoder, OpenAiChatDecoder};

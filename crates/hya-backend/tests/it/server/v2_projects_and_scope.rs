@@ -15,12 +15,12 @@ use futures::future::BoxFuture;
 use hya_api::v2 as pb;
 use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
 use hya_core::CoreError;
+use hya_domain::FinishReason;
 use hya_engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimePermissionMode, RuntimeRegistry,
     RuntimeSource, RuntimeSourceId, ScopeOverlay, SessionEngine, SourceApi,
 };
-use hya_native_v3_wire::domain::FinishReason;
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
@@ -153,7 +153,7 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
             "invalid_argument",
         );
     }
-    let missing = hya_native_v3_wire::domain::ProjectId::new().to_string();
+    let missing = hya_domain::ProjectId::new().to_string();
     for (method, uri, body) in [
         (Method::GET, format!("/v2/projects/{missing}"), Value::Null),
         (
@@ -224,7 +224,7 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
         grpc_code(
             projects
                 .get_project(pb::GetProjectRequest {
-                    project: hya_native_v3_wire::domain::ProjectId::new().to_string()
+                    project: hya_domain::ProjectId::new().to_string()
                 })
                 .await
         ),
@@ -535,7 +535,7 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
     assert_err(
         create_session_with(
             &app,
-            json!({"projectId": hya_native_v3_wire::domain::ProjectId::new().to_string()}),
+            json!({"projectId": hya_domain::ProjectId::new().to_string()}),
         )
         .await,
         StatusCode::NOT_FOUND,
@@ -614,10 +614,7 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
     assert!(
         listed_session_ids(
             &app,
-            &format!(
-                "?projectId={}",
-                hya_native_v3_wire::domain::ProjectId::new()
-            )
+            &format!("?projectId={}", hya_domain::ProjectId::new())
         )
         .await
         .is_empty()

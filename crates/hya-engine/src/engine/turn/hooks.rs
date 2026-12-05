@@ -3,9 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{
-    ActorClaim, AgentName, MessageId, ModelRef, SessionId, ToolCallId, ToolName,
-};
+use hya_domain::{ActorClaim, AgentName, MessageId, ModelRef, SessionId, ToolCallId, ToolName};
 use hya_provider::{CompletionRequest, router::BatchEventStream};
 use tokio_util::sync::CancellationToken;
 
@@ -81,7 +79,7 @@ pub(super) fn entries<'a>(
 /// The first offered tool that ends the turn (the deadline notice names it).
 pub(super) fn delivery_tool<'a>(
     resources: &crate::runtime_registry::CompiledResourceView,
-    offered: &'a [hya_native_v3_wire::domain::ToolSchema],
+    offered: &'a [hya_domain::ToolSchema],
 ) -> Option<&'a str> {
     offered
         .iter()

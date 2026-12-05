@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_native_v3_wire::domain::ModelRef;
+use hya_domain::ModelRef;
 use hya_provider::{
     Capabilities, CatalogFailure, CatalogNotice, DiscoveredModel, ModelCatalogSource,
     OpenAiChatProtocol, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,

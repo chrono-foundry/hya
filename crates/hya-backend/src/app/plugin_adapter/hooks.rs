@@ -3,8 +3,8 @@
 //! load order, and applies fixed failure behavior (guards fail safe,
 //! enrichment fails open).
 
+use hya_domain::{Envelope, ModelRef, SessionId};
 use hya_engine::{HookPoint, NativeHook};
-use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId};
 use hya_tool::host_runtime::{
     HostError, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeCompactionAfterInput,
     NativeCompactionBeforeInput, NativeCompactionDecision, NativeCompactionTrigger,
@@ -134,8 +134,8 @@ struct MatchedParams<'a, T> {
 #[derive(Serialize)]
 struct ToolAfterParams<'a> {
     session: SessionId,
-    message: hya_native_v3_wire::domain::MessageId,
-    call: hya_native_v3_wire::domain::ToolCallId,
+    message: hya_domain::MessageId,
+    call: hya_domain::ToolCallId,
     tool: &'a str,
     input: &'a Value,
     result: ToolResultRef<'a>,

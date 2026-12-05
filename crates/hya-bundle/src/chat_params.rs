@@ -1,6 +1,6 @@
 //! History scope of a chat-params hook.
 
-use hya_native_v3_wire::domain::{Message, ToolSchema};
+use hya_domain::{Message, ToolSchema};
 
 /// History exposed to a chat-params hook.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]

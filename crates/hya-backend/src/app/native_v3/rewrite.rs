@@ -7,7 +7,7 @@ use std::{
 };
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     Event, Message, MessageId, Part, PartId, Role, ToolPartState,
     context::ReasoningReplayPolicy,
     context_tokens::{TokenAccounting, TokenAccountingMode},
@@ -277,7 +277,7 @@ impl RewriteState<'_> {
 
     fn check_session(&self, session: &str) -> Result<(), CallError> {
         if !session
-            .parse::<hya_native_v3_wire::domain::SessionId>()
+            .parse::<hya_domain::SessionId>()
             .is_ok_and(|id| id == self.cx.session)
         {
             return Err(STATUS_PERMISSION_DENIED.into());
@@ -555,7 +555,7 @@ impl rewrite_host::Handler<Incoming, Attachment> for RewriteState<'_> {
 
 ",
                     );
-                    marker.push_str(&hya_native_v3_wire::domain::context::render_todos(todos));
+                    marker.push_str(&hya_domain::context::render_todos(todos));
                 }
                 packet.message.marker_body = Some(packet.attach(Attachment::Bytes {
                     media: MEDIA_TEXT,

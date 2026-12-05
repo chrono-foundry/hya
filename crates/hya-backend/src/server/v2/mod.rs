@@ -323,13 +323,13 @@ pub(crate) async fn catalog_scope(
 pub(crate) async fn scope_session(
     st: &crate::server::ServerState,
     session: &str,
-) -> Result<Option<hya_native_v3_wire::domain::SessionId>, V2Error> {
+) -> Result<Option<hya_domain::SessionId>, V2Error> {
     let session = session.trim();
     if session.is_empty() {
         return Ok(None);
     }
     let id = session
-        .parse::<hya_native_v3_wire::domain::SessionId>()
+        .parse::<hya_domain::SessionId>()
         .map_err(|_| V2Error::invalid_argument(format!("invalid session id: {session}")))?;
     if !st.engine.session_exists(id).await? {
         return Err(V2Error::session_not_found(session));

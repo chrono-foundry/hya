@@ -11,7 +11,7 @@ version-reference = "hya"
 [dependencies]
 async-trait.workspace = true
 futures.workspace = true
-hya-native-v3-wire.workspace = true
+hya-domain.workspace = true
 hya-tool.workspace = true
 oxc_allocator.workspace = true
 oxc_ast.workspace = true

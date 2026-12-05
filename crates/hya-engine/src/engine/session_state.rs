@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Event, MessageId, ModelRef, PartId, ProjectId, Projection, SessionId, SessionKind,
 };
 
@@ -164,7 +164,7 @@ impl SessionEngine {
             .map_or(0, |elapsed| {
                 i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
             });
-        let event = hya_native_v3_wire::domain::session_archive_event(&projection, archived, now)
+        let event = hya_domain::session_archive_event(&projection, archived, now)
             .map_err(|error| CoreError::Invalid(error.to_string()))?;
         match event {
             Some(event) => {

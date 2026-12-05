@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_domain::{ToolName, ToolSchema};
 use hya_tool::{Tool, ToolCtx, ToolError};
 use input::{Input, Options};
 use serde_json::{Value, json};

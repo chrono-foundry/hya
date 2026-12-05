@@ -13,11 +13,11 @@ use axum::http::StatusCode;
 use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_backend::server::router;
-use hya_engine::{EventBus, SessionEngine};
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     Envelope, Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part,
     PermissionRequestId, QuestionRequestId, Role, SessionId, ToolCallId,
 };
+use hya_engine::{EventBus, SessionEngine};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
@@ -1467,8 +1467,8 @@ impl hya_tool::Tool for NestedRead {
         "nested_read"
     }
 
-    fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
-        hya_native_v3_wire::domain::ToolSchema {
+    fn schema(&self) -> hya_domain::ToolSchema {
+        hya_domain::ToolSchema {
             name: self.name().into(),
             description: "Read a file through the nested tool plane".into(),
             input_schema: json!({"type": "object"}),

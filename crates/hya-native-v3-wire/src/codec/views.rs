@@ -1,10 +1,6 @@
 use super::*;
-use hya_native_v3_wire::domain::bundle::{
-    AgentRole, HandoffPolicy, ModelPolicy, PreparedAgent, ResourceView,
-};
-use hya_native_v3_wire::domain::{
-    MessageError, MessageProjection, PartProjection, Projection, SessionProjection,
-};
+use p::bundle::{AgentRole, HandoffPolicy, ModelPolicy, PreparedAgent, ResourceView};
+use p::{MessageError, MessageProjection, PartProjection, Projection, SessionProjection};
 use w::host as h;
 
 /// Decode a complete agent descriptor. Omit the field mask on GetAgent.

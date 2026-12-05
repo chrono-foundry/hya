@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use hya_core::kernel::file_snapshot::{BatchBlobBudget, CapturedFiles, FileCapture, observation};
-use hya_native_v3_wire::domain::{ActorClaim, MessageId, SessionId, ToolCallId};
+use hya_domain::{ActorClaim, MessageId, SessionId, ToolCallId};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::super::{SessionEngine, tool_reservation::ToolReservation, turn_gate::TurnHold};

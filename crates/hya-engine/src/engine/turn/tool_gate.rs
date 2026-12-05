@@ -10,13 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use base64::Engine as _;
 use futures::FutureExt as _;
 use futures::stream::{FuturesUnordered, StreamExt};
-use hya_native_v3_wire::domain::permission::{
+use hya_domain::permission::{
     PermissionAttribution, PermissionBatch, PermissionGroup, PermissionOutcome as AuditOutcome,
     PermissionSource,
 };
-use hya_native_v3_wire::domain::{
-    ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolSchema,
-};
+use hya_domain::{ActorClaim, Event, MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
 use hya_tool::effects::{
     Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ToolCallEffects,
 };
@@ -113,12 +111,12 @@ struct AuditDecision {
     source: PermissionSource,
     rules: Vec<String>,
     groups: Vec<String>,
-    grants: Vec<hya_native_v3_wire::domain::permission::PermissionGrantRef>,
+    grants: Vec<hya_domain::permission::PermissionGrantRef>,
 }
 
 impl AuditDecision {
-    fn authorization(&self) -> hya_native_v3_wire::domain::permission::ToolAuthorization {
-        hya_native_v3_wire::domain::permission::ToolAuthorization {
+    fn authorization(&self) -> hya_domain::permission::ToolAuthorization {
+        hya_domain::permission::ToolAuthorization {
             snapshot_generation: self.generation,
             outcome: self.outcome,
             source: self.source,
@@ -283,7 +281,7 @@ impl BatchAudit {
                     *count += 1;
                 } else {
                     attribution.additional_runs.push(
-                        hya_native_v3_wire::domain::permission::PermissionOrdinalRun {
+                        hya_domain::permission::PermissionOrdinalRun {
                             start: ordinal,
                             count: 1,
                             stride: 1,
@@ -471,7 +469,7 @@ struct RanCall<'a> {
     shared_shell: bool,
     artifact_guard: BashArtifactGuard,
     staged_guard: StagedEventsGuard<'a>,
-    stamps_by_path: BTreeMap<String, hya_native_v3_wire::domain::event::FileStamp>,
+    stamps_by_path: BTreeMap<String, hya_domain::event::FileStamp>,
     time_ms: u64,
     reservation: Option<Arc<ToolReservation>>,
     actual: Option<AuditDecision>,
@@ -537,7 +535,7 @@ impl CompletionBatch {
         completion: tokio::sync::OwnedMutexGuard<()>,
         cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
-        let emit_t = hya_native_v3_wire::domain::bench::phase::start();
+        let emit_t = hya_domain::bench::phase::start();
         engine
             .publish_tool_results(
                 actor_claim,
@@ -550,10 +548,7 @@ impl CompletionBatch {
                 cancel,
             )
             .await?;
-        hya_native_v3_wire::domain::bench::phase::end(
-            hya_native_v3_wire::domain::bench::phase::EMIT_RESULT,
-            emit_t,
-        );
+        hya_domain::bench::phase::end(hya_domain::bench::phase::EMIT_RESULT, emit_t);
         Ok(())
     }
 }
@@ -903,7 +898,7 @@ impl TurnToolGate<'_> {
                     session: self.ctx.session,
                     message: self.ctx.message,
                     part: call.part,
-                    state: hya_native_v3_wire::domain::ToolPartState::Running {
+                    state: hya_domain::ToolPartState::Running {
                         input: input.clone(),
                     },
                 })
@@ -1011,7 +1006,7 @@ impl TurnToolGate<'_> {
             })
             .collect();
         if !batch.is_empty() {
-            let perm_t = hya_native_v3_wire::domain::bench::phase::start();
+            let perm_t = hya_domain::bench::phase::start();
             let permission = self
                 .ctx
                 .engine
@@ -1059,10 +1054,7 @@ impl TurnToolGate<'_> {
             }
             step.permission = Some(permission);
             step.generation = generation;
-            hya_native_v3_wire::domain::bench::phase::end(
-                hya_native_v3_wire::domain::bench::phase::PERMISSION,
-                perm_t,
-            );
+            hya_domain::bench::phase::end(hya_domain::bench::phase::PERMISSION, perm_t);
         }
         step.activation_hooks = activation_hooks;
         step.tool_hooks = tool_hooks;
@@ -1841,7 +1833,7 @@ impl TurnToolGate<'_> {
                             Err(error)
                         }
                         None => {
-                            let perm_t = hya_native_v3_wire::domain::bench::phase::start();
+                            let perm_t = hya_domain::bench::phase::start();
                             let authorized = tokio::select! {
                                 biased;
                                 () = cancel.cancelled() => Err(ToolError::Cancelled),
@@ -1851,8 +1843,8 @@ impl TurnToolGate<'_> {
                                     &mut approval, &mut consent, &mut deferred, &mut actual,
                                 ) => result,
                             };
-                            hya_native_v3_wire::domain::bench::phase::end(
-                                hya_native_v3_wire::domain::bench::phase::PERMISSION,
+                            hya_domain::bench::phase::end(
+                                hya_domain::bench::phase::PERMISSION,
                                 perm_t,
                             );
                             authorized
@@ -2014,7 +2006,7 @@ impl TurnToolGate<'_> {
                                         Err(error) => break Err(error),
                                     }
                                 }
-                                let cap_t = hya_native_v3_wire::domain::bench::phase::start();
+                                let cap_t = hya_domain::bench::phase::start();
                                 let name = resolved.tool.name();
                                 let shell = matches!(name, "bash" | "shell");
                                 let exclusive_shell = shell
@@ -2055,8 +2047,8 @@ impl TurnToolGate<'_> {
                                     capture_reported_writes(&mut capture, &ctx, &reported.writes)
                                         .await;
                                 }
-                                hya_native_v3_wire::domain::bench::phase::end(
-                                    hya_native_v3_wire::domain::bench::phase::FILE_CAPTURE,
+                                hya_domain::bench::phase::end(
+                                    hya_domain::bench::phase::FILE_CAPTURE,
                                     cap_t,
                                 );
                                 engine.validate_actor_claim(actor_claim).await?;
@@ -2109,7 +2101,7 @@ impl TurnToolGate<'_> {
                                                     std::sync::PoisonError::into_inner,
                                                 ) = Arc::downgrade(held);
                                             }
-                                            let exec_t = hya_native_v3_wire::domain::bench::phase::start();
+                                            let exec_t = hya_domain::bench::phase::start();
                                             let body = staged_guard.scope(execute_body(
                                                 permission,
                                                 resolved,
@@ -2135,8 +2127,8 @@ impl TurnToolGate<'_> {
                                             leaf.lock()
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                 .take();
-                                            hya_native_v3_wire::domain::bench::phase::end(
-                                                hya_native_v3_wire::domain::bench::phase::EXECUTE,
+                                            hya_domain::bench::phase::end(
+                                                hya_domain::bench::phase::EXECUTE,
                                                 exec_t,
                                             );
                                             result
@@ -2479,18 +2471,15 @@ impl TurnToolGate<'_> {
         let mut bash_capture = None;
         let (blobs, changed, stamps) = match file_capture {
             CompletionCapture::Bash(capture, call) => {
-                let cap_t = hya_native_v3_wire::domain::bench::phase::start();
+                let cap_t = hya_domain::bench::phase::start();
                 capture_wave.checkpoint = None;
                 let captured = capture.snapshot(call, &mut capture_wave.budget).await?;
-                hya_native_v3_wire::domain::bench::phase::end(
-                    hya_native_v3_wire::domain::bench::phase::FILE_CAPTURE,
-                    cap_t,
-                );
+                hya_domain::bench::phase::end(hya_domain::bench::phase::FILE_CAPTURE, cap_t);
                 bash_capture = Some(capture);
                 captured
             }
             CompletionCapture::Before(before, call) => {
-                let cap_t = hya_native_v3_wire::domain::bench::phase::start();
+                let cap_t = hya_domain::bench::phase::start();
                 // Ordered after-hooks run between receipts and can touch the workspace.
                 if after_hooks.is_some() {
                     capture_wave.checkpoint = None;
@@ -2506,10 +2495,7 @@ impl TurnToolGate<'_> {
                     &mut capture_wave.checkpoint,
                 ))
                 .await?;
-                hya_native_v3_wire::domain::bench::phase::end(
-                    hya_native_v3_wire::domain::bench::phase::FILE_CAPTURE,
-                    cap_t,
-                );
+                hya_domain::bench::phase::end(hya_domain::bench::phase::FILE_CAPTURE, cap_t);
                 captured
             }
         };

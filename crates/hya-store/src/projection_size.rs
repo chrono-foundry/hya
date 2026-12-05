@@ -2,8 +2,8 @@
 
 use std::mem::{size_of, size_of_val};
 
-use hya_native_v3_wire::domain::permission::PermissionGrant;
-use hya_native_v3_wire::domain::{
+use hya_domain::permission::PermissionGrant;
+use hya_domain::{
     Envelope, Event, FileState, MessageId, MessageProjection, PartProjection, Projection,
     RevertProjection, SessionProjection, TodoItem, ToolPartState,
 };
@@ -228,29 +228,25 @@ pub(crate) fn projection_bytes(projection: &Projection) -> usize {
         + session.revert.as_ref().map_or(0, |revert| {
             revert_storage(revert) + revert.hidden.iter().map(message_bytes).sum::<usize>()
         })
-        + btree_storage::<
-            hya_native_v3_wire::domain::ModelRef,
-            hya_native_v3_wire::domain::usage::UsageTotals,
-        >(session.usage.by_model.len())
-        + btree_storage::<
-            hya_native_v3_wire::domain::UsagePurpose,
-            hya_native_v3_wire::domain::usage::UsageTotals,
-        >(session.usage.by_purpose.len())
+        + btree_storage::<hya_domain::ModelRef, hya_domain::usage::UsageTotals>(
+            session.usage.by_model.len(),
+        )
+        + btree_storage::<hya_domain::UsagePurpose, hya_domain::usage::UsageTotals>(
+            session.usage.by_purpose.len(),
+        )
         + session
             .usage
             .by_model
             .keys()
             .map(|model| model.0.capacity())
             .sum::<usize>()
-        + btree_storage::<String, hya_native_v3_wire::domain::ModelRef>(
-            session.agent_model_overrides.len(),
-        )
+        + btree_storage::<String, hya_domain::ModelRef>(session.agent_model_overrides.len())
         + session
             .agent_model_overrides
             .iter()
             .map(|(agent, model)| agent.capacity() + model.0.capacity())
             .sum::<usize>()
-        + btree_storage::<String, hya_native_v3_wire::domain::event::FileStamp>(session.files.len())
+        + btree_storage::<String, hya_domain::event::FileStamp>(session.files.len())
         + session
             .files
             .iter()
@@ -328,39 +324,33 @@ fn affected_bytes(projection: &Projection, event: &Event, message: Option<Messag
             | Event::SessionReverted { .. }
             | Event::SessionUnreverted { .. } => session.revert.as_ref().map_or(0, revert_storage),
             Event::SessionAgentModelOverrideSet { agent, .. } => {
-                btree_storage::<String, hya_native_v3_wire::domain::ModelRef>(
-                    session.agent_model_overrides.len(),
-                ) + session
-                    .agent_model_overrides
-                    .get_key_value(agent.as_str())
-                    .map_or(0, |(key, model)| key.capacity() + model.0.capacity())
+                btree_storage::<String, hya_domain::ModelRef>(session.agent_model_overrides.len())
+                    + session
+                        .agent_model_overrides
+                        .get_key_value(agent.as_str())
+                        .map_or(0, |(key, model)| key.capacity() + model.0.capacity())
             }
             Event::FilesObserved { files, .. } => {
                 let mut paths = std::collections::HashSet::with_capacity(files.len());
-                btree_storage::<String, hya_native_v3_wire::domain::event::FileStamp>(
-                    session.files.len(),
-                ) + files
-                    .iter()
-                    .filter(|file| paths.insert(file.path.as_str()))
-                    .filter_map(|file| session.files.get_key_value(&file.path))
-                    .map(|(path, file)| path.capacity() + file.path.capacity())
-                    .sum::<usize>()
+                btree_storage::<String, hya_domain::event::FileStamp>(session.files.len())
+                    + files
+                        .iter()
+                        .filter(|file| paths.insert(file.path.as_str()))
+                        .filter_map(|file| session.files.get_key_value(&file.path))
+                        .map(|(path, file)| path.capacity() + file.path.capacity())
+                        .sum::<usize>()
             }
             Event::UsageRecorded { .. } | Event::MessageFinished { .. } => {
-                btree_storage::<
-                    hya_native_v3_wire::domain::ModelRef,
-                    hya_native_v3_wire::domain::usage::UsageTotals,
-                >(session.usage.by_model.len())
-                    + btree_storage::<
-                        hya_native_v3_wire::domain::UsagePurpose,
-                        hya_native_v3_wire::domain::usage::UsageTotals,
-                    >(session.usage.by_purpose.len())
-                    + session
-                        .usage
-                        .by_model
-                        .keys()
-                        .map(|model| model.0.capacity())
-                        .sum::<usize>()
+                btree_storage::<hya_domain::ModelRef, hya_domain::usage::UsageTotals>(
+                    session.usage.by_model.len(),
+                ) + btree_storage::<hya_domain::UsagePurpose, hya_domain::usage::UsageTotals>(
+                    session.usage.by_purpose.len(),
+                ) + session
+                    .usage
+                    .by_model
+                    .keys()
+                    .map(|model| model.0.capacity())
+                    .sum::<usize>()
             }
             _ => 0,
         }
@@ -476,7 +466,7 @@ pub(crate) fn apply(projection: &mut Projection, bytes: &mut usize, env: &Envelo
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{EventSeq, PartId, Role, SessionId, ToolCallId};
+    use hya_domain::{EventSeq, PartId, Role, SessionId, ToolCallId};
 
     #[test]
     fn single_part_updates_measure_only_the_target_in_a_wide_message() {

@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream;
+use hya_domain::{
+    AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role,
+    SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
+};
 use hya_engine::bundle_apis::session_usage_report;
 use hya_engine::{
     AgentSpec, CalibratedTokenizer, EventBus, HostSessionReads, RevertError, RevertTarget,
     SessionEngine, StoreSessionReads, TokenAccounting, TokenAccountingMode, TokenSource, Tokenizer,
     UsageScope,
-};
-use hya_native_v3_wire::domain::{
-    AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role,
-    SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
@@ -1326,7 +1326,7 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
                     model: ModelRef::new("fake/model"),
                     workdir: "/tmp".into(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 },
             )
             .await

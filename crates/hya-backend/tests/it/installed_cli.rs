@@ -190,7 +190,7 @@ fn database_commands_in_process_ignore_refusals_and_reject_bad_targets() -> Test
     std::fs::create_dir_all(scratch.0.join("state"))?;
     session_on_db(&scratch, &["--slow"])?;
 
-    let missing = hya_native_v3_wire::domain::SessionId::new().to_string();
+    let missing = hya_domain::SessionId::new().to_string();
     let out = with_bare(&scratch, false)
         .arg("--db")
         .arg(scratch.db())

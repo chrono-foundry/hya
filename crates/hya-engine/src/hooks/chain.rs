@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId};
+use hya_domain::{Envelope, ModelRef, SessionId};
 use hya_tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
 use hya_tool::{Action, Decision, Resource, effects::EffectClass};
 use serde_json::Value;

@@ -26,7 +26,7 @@ pub use cli_validation::{
     RESERVED_LONG_FLAGS, RESERVED_SHORT_FLAGS, is_reserved_long_flag, is_reserved_short_flag,
 };
 pub use error::BundleError;
-pub use hya_native_v3_wire::domain::bundle::*;
+pub use hya_domain::bundle::*;
 pub use native_v3::{
     MissingNativeV3Interface, NativeV3Encoding, NativeV3Interface, NativeV3Metadata,
     native_v3_metadata, prepare_native_v3_metadata,

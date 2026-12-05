@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
+use hya_domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_tool::host_runtime::{
@@ -133,7 +133,7 @@ pub(super) async fn engine(
 pub(super) async fn root_session(
     engine: &SessionEngine,
     agent: &str,
-) -> (hya_native_v3_wire::domain::SessionId, AgentSpec) {
+) -> (hya_domain::SessionId, AgentSpec) {
     let agent = AgentSpec {
         name: AgentName::new(agent),
         model: ModelRef::new("fake"),
@@ -294,7 +294,7 @@ async fn shell_tool_after_hooks_see_no_notices() {
     engine
         .run_claimed_shell(
             session,
-            hya_native_v3_wire::domain::MessageId::new(),
+            hya_domain::MessageId::new(),
             &agent,
             None,
             crate::ClaimedUserTool {
@@ -607,7 +607,7 @@ async fn unchanged_project_rounds_skip_scope_discovery_and_binding() {
             .run_turn(session, &agent, CancellationToken::new())
             .await
             .unwrap(),
-        hya_native_v3_wire::domain::FinishReason::Stop,
+        hya_domain::FinishReason::Stop,
     );
     assert_eq!(provider.requests().len(), 4);
     assert_eq!(
@@ -655,10 +655,8 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
         }
     }
 
-    let outside = std::env::temp_dir().join(format!(
-        "hya-hook-step-{}",
-        hya_native_v3_wire::domain::SessionId::new()
-    ));
+    let outside =
+        std::env::temp_dir().join(format!("hya-hook-step-{}", hya_domain::SessionId::new()));
     std::fs::create_dir(&outside).unwrap();
     let path = outside.join("rewritten.txt").to_string_lossy().into_owned();
     let before = json!({"path":"original.txt"});
@@ -748,8 +746,8 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
                 .any(|part| {
                     matches!(
                         part,
-                        hya_native_v3_wire::domain::PartProjection::Tool {
-                            call, state: hya_native_v3_wire::domain::ToolPartState::Running { input }, ..
+                        hya_domain::PartProjection::Tool {
+                            call, state: hya_domain::ToolPartState::Running { input }, ..
                         } if Some(*call) == id && input["path"] == path
                     )
                 })
@@ -797,10 +795,8 @@ struct TestDir(std::path::PathBuf);
 
 impl TestDir {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "hya-step-recheck-{}",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hya-step-recheck-{}", hya_domain::SessionId::new()));
         std::fs::create_dir(&path).unwrap();
         Self(path.canonicalize().unwrap())
     }
@@ -823,7 +819,7 @@ async fn permission_fixture(
     spec: hya_tool::PermissionRuleSpec,
 ) -> (
     SessionEngine,
-    hya_native_v3_wire::domain::SessionId,
+    hya_domain::SessionId,
     AgentSpec,
     tokio::sync::mpsc::UnboundedReceiver<hya_tool::AskRequest>,
 ) {
@@ -845,7 +841,7 @@ async fn permission_fixture_on(
     spec: hya_tool::PermissionRuleSpec,
 ) -> (
     SessionEngine,
-    hya_native_v3_wire::domain::SessionId,
+    hya_domain::SessionId,
     AgentSpec,
     tokio::sync::mpsc::UnboundedReceiver<hya_tool::AskRequest>,
 ) {
@@ -1634,9 +1630,9 @@ async fn parallel_step_dispatches_2560_real_reads_at_its_cap_in_provider_part_or
         .iter()
         .flat_map(|message| &message.parts)
         .filter_map(|part| match part {
-            hya_native_v3_wire::domain::PartProjection::Tool {
+            hya_domain::PartProjection::Tool {
                 call,
-                state: hya_native_v3_wire::domain::ToolPartState::Completed { .. },
+                state: hya_domain::ToolPartState::Completed { .. },
                 ..
             } => Some(*call),
             _ => None,
@@ -1829,7 +1825,7 @@ async fn post_write_normalizers_overlap_disjoint_files_and_serialize_same_file()
 #[tokio::test]
 async fn parallel_writes_enforce_the_session_blob_cap_across_completion_batches() {
     use hya_core::kernel::file_snapshot::{MAX_FILE_BYTES, MAX_SESSION_BLOB_BYTES};
-    use hya_native_v3_wire::domain::FileState;
+    use hya_domain::FileState;
     let temp = TestDir::new();
     let names = ["a", "b", "c", "d"];
     for (index, name) in names.iter().enumerate() {
@@ -1941,7 +1937,7 @@ async fn parallel_writes_enforce_the_session_blob_cap_across_completion_batches(
 
 #[tokio::test]
 async fn parallel_step_matches_serial_results_and_revert_for_seeded_paths() {
-    use hya_native_v3_wire::domain::ToolPartState;
+    use hya_domain::ToolPartState;
     use std::collections::BTreeMap;
     use std::os::unix::fs::symlink;
 
@@ -2006,15 +2002,13 @@ async fn parallel_step_matches_serial_results_and_revert_for_seeded_paths() {
                 .iter()
                 .flat_map(|message| &message.parts)
                 .filter_map(|part| match part {
-                    hya_native_v3_wire::domain::PartProjection::Tool { state, .. } => {
-                        Some(match state {
-                            ToolPartState::Completed { output, .. } => {
-                                output.to_string().replace(root.to_str().unwrap(), "<root>")
-                            }
-                            ToolPartState::Error { message, .. } => message.clone(),
-                            _ => panic!("tool did not reach a terminal state: {state:?}"),
-                        })
-                    }
+                    hya_domain::PartProjection::Tool { state, .. } => Some(match state {
+                        ToolPartState::Completed { output, .. } => {
+                            output.to_string().replace(root.to_str().unwrap(), "<root>")
+                        }
+                        ToolPartState::Error { message, .. } => message.clone(),
+                        _ => panic!("tool did not reach a terminal state: {state:?}"),
+                    }),
                     _ => None,
                 })
                 .collect();
@@ -2192,10 +2186,7 @@ async fn parallel_step_cancellation_reaps_bash_and_terminalizes_all_requested_ca
         tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(turn, pid) })
             .await
             .unwrap();
-    assert_eq!(
-        outcome.unwrap(),
-        hya_native_v3_wire::domain::FinishReason::Cancelled
-    );
+    assert_eq!(outcome.unwrap(), hya_domain::FinishReason::Cancelled);
     let (shell, child) = pid;
     assert!(!std::path::Path::new(&format!("/proc/{shell}")).exists());
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{child}/stat")) {
@@ -2231,9 +2222,9 @@ async fn parallel_step_2560_noop_latency_and_commits() {
     use super::super::super::roots::SessionWorkspace;
     use super::{GateCtx, ToolState, TurnToolGate};
     use hya_core::kernel::ToolCall;
-    use hya_native_v3_wire::domain::{MessageId, PartId, ToolCallId};
+    use hya_domain::{MessageId, PartId, ToolCallId};
 
-    use hya_native_v3_wire::domain::bench::phase;
+    use hya_domain::bench::phase;
     const CALLS: usize = 2560;
     phase::set_enabled(true);
     for run in 0..3 {
@@ -2410,7 +2401,7 @@ async fn yielded_bash_allows_followup_tail_and_kill_in_its_workspace() {
 
 #[tokio::test]
 async fn parallel_step_runs_independent_read_before_approval_and_updates_parts_in_place() {
-    use hya_native_v3_wire::domain::PartProjection;
+    use hya_domain::PartProjection;
 
     let temp = TestDir::new();
     std::fs::write(temp.path().join("target"), "old").unwrap();
@@ -2595,7 +2586,7 @@ async fn cancelled_blocking_write_finishes_before_conflicting_read() {
         assert!(tokio::time::timeout(std::time::Duration::from_millis(100), &mut reading).await.is_err());
         release.send(()).unwrap();
         let (written, read) = tokio::join!(writing, reading);
-        assert_eq!(written.unwrap(), hya_native_v3_wire::domain::FinishReason::Cancelled);
+        assert_eq!(written.unwrap(), hya_domain::FinishReason::Cancelled);
         read.unwrap();
     }).await.unwrap();
     let replay = reader.replay(reader_session).await.unwrap();

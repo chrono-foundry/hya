@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 use hya_plugin::PluginHost;
 use hya_plugin::config::PluginSpec;
 use hya_plugin::messages::{HostInfo, PluginKindWire};
@@ -91,7 +91,7 @@ async fn plugin_respawn_declaration_drift_closes_new_process_and_calls_fail_clos
     let root = std::env::temp_dir().join(format!(
         "hya-plugin-drift-{}-{}",
         std::process::id(),
-        hya_native_v3_wire::domain::SessionId::new()
+        hya_domain::SessionId::new()
     ));
     std::fs::create_dir_all(&root).unwrap();
     let count = root.join("count");

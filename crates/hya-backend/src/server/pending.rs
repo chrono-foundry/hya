@@ -11,7 +11,7 @@ pub(crate) enum PendingEvent {
     QuestionRequested(QuestionRequestView),
     SessionGrantChanged(hya_engine::SessionGrantChange),
     Resolved {
-        session: Option<hya_native_v3_wire::domain::SessionId>,
+        session: Option<hya_domain::SessionId>,
         id: String,
     },
 }

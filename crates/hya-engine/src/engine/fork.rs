@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     Envelope, Event, MessageId, MessageProjection, PartId, PartProjection, Projection, Role,
     SessionId,
 };

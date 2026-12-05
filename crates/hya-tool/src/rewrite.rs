@@ -8,12 +8,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
-use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, Projection, SessionId};
+use hya_domain::context::ReasoningReplayPolicy;
+use hya_domain::{Event, Message, MessageId, ModelRef, Projection, SessionId};
 
-use hya_native_v3_wire::domain::context_tokens::TokenAccountingMode;
+use hya_domain::context_tokens::TokenAccountingMode;
 
-pub use hya_native_v3_wire::domain::tool_error::ToolError;
+pub use hya_domain::tool_error::ToolError;
 
 /// A session's event log: the projection and batch appends.
 pub trait SessionLog: Send + Sync {

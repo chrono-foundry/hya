@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use hya_bundle::{Bundle, PreparedNativeCapability as Capability};
+use hya_domain::SessionId;
 use hya_engine::{PushService, ServiceLease};
-use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::{
     dispatch::{
         bundle::{driver, post_write, rewriter, service, uri_handler},
@@ -196,22 +196,19 @@ impl Service {
         Ok(())
     }
 
-    pub(crate) async fn stop(
-        &self,
-        cause: hya_native_v3_wire::domain::FinishCause,
-    ) -> Result<(), HostError> {
+    pub(crate) async fn stop(&self, cause: hya_domain::FinishCause) -> Result<(), HostError> {
         let mut started = self.lifecycle.lock().await;
         if !*started {
             return Ok(());
         }
         let cause = match cause {
-            hya_native_v3_wire::domain::FinishCause::UserCancel => w::FinishCause::UserCancel,
-            hya_native_v3_wire::domain::FinishCause::Shutdown => w::FinishCause::Shutdown,
-            hya_native_v3_wire::domain::FinishCause::LeaderFailed => w::FinishCause::LeaderFailed,
-            hya_native_v3_wire::domain::FinishCause::Interrupted => w::FinishCause::Interrupted,
-            hya_native_v3_wire::domain::FinishCause::ProviderError => w::FinishCause::ProviderError,
-            hya_native_v3_wire::domain::FinishCause::Archived => w::FinishCause::Archived,
-            hya_native_v3_wire::domain::FinishCause::Other => w::FinishCause::Other,
+            hya_domain::FinishCause::UserCancel => w::FinishCause::UserCancel,
+            hya_domain::FinishCause::Shutdown => w::FinishCause::Shutdown,
+            hya_domain::FinishCause::LeaderFailed => w::FinishCause::LeaderFailed,
+            hya_domain::FinishCause::Interrupted => w::FinishCause::Interrupted,
+            hya_domain::FinishCause::ProviderError => w::FinishCause::ProviderError,
+            hya_domain::FinishCause::Archived => w::FinishCause::Archived,
+            hya_domain::FinishCause::Other => w::FinishCause::Other,
         };
         let reply = self
             .peer

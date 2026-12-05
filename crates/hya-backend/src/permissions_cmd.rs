@@ -5,7 +5,7 @@ use crate::app::config::{self, PermissionRuleScope, PermissionsStore, ProjectTru
 use anyhow::Context as _;
 use clap::{Subcommand, ValueEnum};
 use hya_api::v2::{ApprovalScope, PageRequest};
-use hya_native_v3_wire::domain::{SessionId, permission::PermissionGrantScope};
+use hya_domain::{SessionId, permission::PermissionGrantScope};
 use hya_sdk::{Sdk, SdkError};
 use serde_json::{Value, json};
 

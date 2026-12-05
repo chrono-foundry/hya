@@ -11,11 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hya_backend::app::bundle_registry::{
     BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy,
 };
+use hya_domain::{ModelRef, ProjectId};
 use hya_engine::{
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
     TurnBinding,
 };
-use hya_native_v3_wire::domain::{ModelRef, ProjectId};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
@@ -765,8 +765,8 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
         async fn stream(
             &self,
             request: CompletionRequest,
-            session: hya_native_v3_wire::domain::SessionId,
-            message: hya_native_v3_wire::domain::MessageId,
+            session: hya_domain::SessionId,
+            message: hya_domain::MessageId,
         ) -> Result<EventStream, ProviderError> {
             self.0.lock().unwrap().push(request);
             Provider::stream(
@@ -807,7 +807,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
 
     let provider = Arc::new(Recording(Default::default()));
     let store = SessionStore::connect_memory().await.unwrap();
-    let owner = hya_native_v3_wire::domain::OwnerRunId::new();
+    let owner = hya_domain::OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
     let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
     let engine = Arc::new(
@@ -853,11 +853,11 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
     let session = engine
         .create(hya_engine::CreateSession {
             parent: None,
-            agent: hya_native_v3_wire::domain::AgentName::new("tools-agent"),
+            agent: hya_domain::AgentName::new("tools-agent"),
             model: ModelRef::new("p/fallback"),
             workdir: root_a.display().to_string(),
             project: Some(registered.id),
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();

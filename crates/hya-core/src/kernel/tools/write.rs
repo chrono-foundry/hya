@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use crate::output_cap::cap_tool_output_with_policy;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::ToolSchema;
+use hya_domain::ToolSchema;
 use hya_tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
 use hya_tool::path::display_path;
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy};

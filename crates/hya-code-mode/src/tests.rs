@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{FutureExt, future::BoxFuture};
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 use hya_tool::{
     NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools, PermissionPlane,
     PermissionRules, ToolOperation,
@@ -197,8 +197,7 @@ impl Fixture {
     }
 
     fn new_call(&mut self) {
-        self.ctx.operation =
-            ToolOperation::from_tool_call(hya_native_v3_wire::domain::ToolCallId::new());
+        self.ctx.operation = ToolOperation::from_tool_call(hya_domain::ToolCallId::new());
     }
 }
 

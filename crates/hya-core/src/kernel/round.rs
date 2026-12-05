@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use futures::{FutureExt, StreamExt};
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
     UsagePurpose,
 };

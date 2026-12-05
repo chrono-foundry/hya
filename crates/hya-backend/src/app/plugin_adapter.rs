@@ -6,11 +6,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use hya_domain::{ToolCallId, ToolSchema};
 use hya_engine::{
     BundleApiProvider, BundleApiReply, BundleApiRequest, HostSessionReads, RuntimeSourceOwner,
     UsageScope,
 };
-use hya_native_v3_wire::domain::{ToolCallId, ToolSchema};
 use hya_plugin::messages::ApiRequestParams;
 use hya_plugin::{PluginHost, PreparedPlugin, SessionUsageReader, SessionUsageScope};
 use hya_tool::{NamedTool, Tool, ToolCtx, ToolError, ToolResultPolicy};

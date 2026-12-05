@@ -31,6 +31,10 @@ use hya_bundle::{
     SourceFile,
 };
 use hya_core::CoreError;
+use hya_domain::{
+    AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
+    PartProjection, ProjectId, Role, SessionId, SessionKind, ToolName, ToolPartState, ToolSchema,
+};
 use hya_engine::hooks::{
     NativeChatParamsInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
     NativeToolBeforeOutcome,
@@ -47,10 +51,6 @@ use hya_engine::{
     ScopeOverlay, SessionEngine, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
     SourceApi, SourceApis, SourceSchema, TurnBinding, apply_agent_model_preference,
     resolve_configured_agent_model,
-};
-use hya_native_v3_wire::domain::{
-    AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
-    PartProjection, ProjectId, Role, SessionId, SessionKind, ToolName, ToolPartState, ToolSchema,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,

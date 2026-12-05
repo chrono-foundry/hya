@@ -12,12 +12,12 @@ use futures::future::BoxFuture;
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
 };
+use hya_domain::{
+    AgentName, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName, ToolSchema,
+};
 use hya_engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
 use hya_engine::{
     AgentCatalog, AgentSpec, CreateSession, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
-};
-use hya_native_v3_wire::domain::{
-    AgentName, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName, ToolSchema,
 };
 use hya_provider::{Provider, ProviderRouter};
 use hya_store::SessionStore;
@@ -296,17 +296,11 @@ pub async fn user_bash(
     agent: &AgentSpec,
     command: String,
     cancel: tokio_util::sync::CancellationToken,
-) -> Result<
-    (
-        hya_native_v3_wire::domain::MessageId,
-        hya_native_v3_wire::domain::FinishReason,
-    ),
-    hya_core::CoreError,
-> {
+) -> Result<(hya_domain::MessageId, hya_domain::FinishReason), hya_core::CoreError> {
     engine
         .run_claimed_shell(
             session,
-            hya_native_v3_wire::domain::MessageId::new(),
+            hya_domain::MessageId::new(),
             agent,
             None,
             hya_engine::ClaimedUserTool {
@@ -340,11 +334,11 @@ pub async fn run_fenced_child(
         })
         .await
         .expect("create child session");
-    let owner = hya_native_v3_wire::domain::OwnerRunId::new();
+    let owner = hya_domain::OwnerRunId::new();
     let fence = engine
         .store()
         .acquire_bundle_claim(
-            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+            hya_domain::SESSION_FENCE_CLAIMS,
             &child.to_string(),
             &owner.as_uuid().to_string(),
             None,
@@ -352,9 +346,9 @@ pub async fn run_fenced_child(
         )
         .await
         .expect("fence child");
-    let claim = hya_native_v3_wire::domain::ActorClaim {
+    let claim = hya_domain::ActorClaim {
         actor_id: child,
-        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(fence.epoch),
+        epoch: hya_domain::ActorEpoch::from_storage(fence.epoch),
         owner_run_id: owner,
     };
     let stable = agent.name.as_str();

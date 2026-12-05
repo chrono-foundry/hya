@@ -5,7 +5,7 @@ use std::io::Write as _;
 
 use anyhow::Context as _;
 use clap::Subcommand;
-use hya_native_v3_wire::domain::{SessionId, session_archive_event};
+use hya_domain::{SessionId, session_archive_event};
 
 use crate::db_writer::{self, Writer};
 
@@ -253,7 +253,7 @@ async fn update_through_server(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
+    use hya_domain::{AgentName, Event, ModelRef};
     use hya_store::SessionStore;
 
     use super::*;
@@ -278,7 +278,7 @@ mod tests {
                     model: ModelRef::new("fake"),
                     workdir: "/tmp".into(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 },
             )
             .await

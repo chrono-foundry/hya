@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use hya_native_v3_wire::domain::{Envelope, Event, SessionId};
+use hya_domain::{Envelope, Event, SessionId};
 use tokio::sync::broadcast;
 
 /// Default live-broadcast capacity. Raised well above the original 1024 so bursts
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn cloned_bus_delivers_only_events_published_after_subscribe() {
-        use hya_native_v3_wire::domain::{Event, EventSeq};
+        use hya_domain::{Event, EventSeq};
 
         let bus = EventBus::new(2);
         let publisher = bus.clone();

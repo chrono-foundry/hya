@@ -41,7 +41,7 @@ fn process_tool_ctx(workdir: &std::path::Path) -> ToolCtx {
         PermissionPlane::new(PermissionRules::default()).0,
         tokio_util::sync::CancellationToken::new(),
     );
-    ctx.session = Some(hya_native_v3_wire::domain::SessionId::new());
+    ctx.session = Some(hya_domain::SessionId::new());
     ctx
 }
 
@@ -275,9 +275,9 @@ for line in sys.stdin:
 
     match hya_engine::HookChain::new(retained_hooks)
         .tool_execute_before(hya_engine::hooks::NativeToolBeforeInput {
-            session: hya_native_v3_wire::domain::SessionId::new(),
-            message: hya_native_v3_wire::domain::MessageId::new(),
-            call: hya_native_v3_wire::domain::ToolCallId::new(),
+            session: hya_domain::SessionId::new(),
+            message: hya_domain::MessageId::new(),
+            call: hya_domain::ToolCallId::new(),
             tool: "read".into(),
             input: serde_json::json!({}),
         })

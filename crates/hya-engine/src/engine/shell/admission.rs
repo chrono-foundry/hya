@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::{Event, FinishReason, MessageId, PartId, Role, SessionId};
+use hya_domain::{Event, FinishReason, MessageId, PartId, Role, SessionId};
 
 use crate::engine::SessionEngine;
 use hya_core::CoreError;

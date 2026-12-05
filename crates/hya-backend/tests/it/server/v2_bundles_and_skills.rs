@@ -14,11 +14,11 @@ use http_body_util::BodyExt;
 use hya_api::v2 as pb;
 use hya_api::v2::bundle_api_client::BundleApiClient;
 use hya_backend::server::{AppState, V2Grpc, router};
+use hya_domain::SessionId;
 use hya_engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     EventBus, RuntimeSource, RuntimeSourceId, SessionEngine, SourceApi,
 };
-use hya_native_v3_wire::domain::SessionId;
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::FakeProvider;
 use hya_store::SessionStore;

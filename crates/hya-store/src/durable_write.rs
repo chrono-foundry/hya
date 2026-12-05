@@ -3,7 +3,7 @@
 use std::any::Any;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, SessionId, now_millis};
+use hya_domain::{Envelope, Event, EventSeq, SessionId, now_millis};
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 
 use crate::{BundleClaim, SessionStore, StoreError};
@@ -220,7 +220,7 @@ impl SessionStore {
 
     pub(super) async fn mutate_owned<P, F, T>(
         &self,
-        owner: hya_native_v3_wire::domain::OwnerRunId,
+        owner: hya_domain::OwnerRunId,
         kind: MutationKind,
         bytes: usize,
         input: P,

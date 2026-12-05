@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 use hya_tool::host_runtime::HostError;
 use tokio_util::sync::CancellationToken;
 

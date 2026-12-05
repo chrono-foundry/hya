@@ -131,7 +131,7 @@ fn native_parts(id: &str, major: u32) -> (Vec<u8>, String) {
     );
     let (catalog, files) = hya_bundle::prepare::package_closure_with_prepared(&source).unwrap();
     let catalog = catalog
-        .with_native_artifact(hya_native_v3_wire::domain::bundle::PreparedNativeArtifact {
+        .with_native_artifact(hya_domain::bundle::PreparedNativeArtifact {
             target: hya_version::TARGET.into(),
             abi_version: 3,
             abi_digest: String::new(),

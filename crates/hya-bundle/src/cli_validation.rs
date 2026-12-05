@@ -2,7 +2,7 @@
 //! commands (`cli:` in `bundle.yaml`, ADR-0040).
 //!
 //! The wire/model types (`CliCommand`, `CliArg`, `CliDatabase`, `CliValue`,
-//! `CliRoutedRefusal`, `CliGlobalFlag`) live in `hya_native_v3_wire::domain::bundle` and are
+//! `CliRoutedRefusal`, `CliGlobalFlag`) live in `hya_domain::bundle` and are
 //! re-exported from the crate root.
 
 use std::collections::BTreeSet;

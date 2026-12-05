@@ -14,11 +14,11 @@ use std::process::Output;
 use std::time::Duration;
 
 use hya_api::v2 as pb;
+use hya_domain::{Envelope, Event, FinishCause, Role};
 use hya_e2e::{
     E2eEnvBuilder, HeadlessEnv, default_backend_bin, fake_requests_from, load_raw_events,
     text_step, tool_step, unique_temp_dir, wait_until,
 };
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, Role};
 use serde_json::{Value, json};
 
 const AGENTS_MARKER: &str = "E2E_AGENTS_CONTEXT_MARKER_use_spaces";

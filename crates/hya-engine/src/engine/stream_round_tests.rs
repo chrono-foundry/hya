@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::{StreamExt, stream};
-use hya_native_v3_wire::domain::{Envelope, MessageId, ModelRef, PartId};
+use hya_domain::{Envelope, MessageId, ModelRef, PartId};
 use hya_tool::host_runtime::NativeHook;
 #[cfg(target_os = "linux")]
 use tokio::time::Instant;

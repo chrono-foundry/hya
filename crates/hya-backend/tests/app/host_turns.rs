@@ -12,10 +12,8 @@ use hya_backend::app::{
     BuiltSessionEngine, InvocationPolicy, agent_with_model, build_session_engine,
     config::EngineSettings, open_store,
 };
+use hya_domain::{ActorClaim, ActorEpoch, AgentName, ModelRef, OwnerRunId, SessionId, SessionKind};
 use hya_engine::CreateSession;
-use hya_native_v3_wire::domain::{
-    ActorClaim, ActorEpoch, AgentName, ModelRef, OwnerRunId, SessionId, SessionKind,
-};
 use hya_provider::{DevProvider, ProviderRouter};
 use hya_tool::host_runtime::{
     BundleClaimLease, BundleClaimRequest, HostError, HostRuntime, TurnStart, TurnStartRequest,
@@ -68,7 +66,7 @@ async fn fixture() -> Fixture {
 
 async fn fence(host: &dyn HostRuntime, session: SessionId, root: SessionId) -> BundleClaimLease {
     host.acquire_claim(BundleClaimRequest {
-        bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
+        bundle: hya_domain::SESSION_FENCE_CLAIMS.into(),
         resource_key: session.to_string(),
         owner_id: OwnerRunId::new().as_uuid().to_string(),
         ttl_millis: 60_000,
@@ -233,9 +231,8 @@ async fn get_agent_returns_the_prepared_agent_of_the_session_catalog() {
     fx.built.shutdown().await.unwrap();
 }
 
-type ProbeLog = Arc<std::sync::Mutex<Vec<(&'static str, hya_native_v3_wire::domain::Envelope)>>>;
-type ProbeBus =
-    Arc<std::sync::Mutex<tokio::sync::broadcast::Receiver<hya_native_v3_wire::domain::Envelope>>>;
+type ProbeLog = Arc<std::sync::Mutex<Vec<(&'static str, hya_domain::Envelope)>>>;
+type ProbeBus = Arc<std::sync::Mutex<tokio::sync::broadcast::Receiver<hya_domain::Envelope>>>;
 
 /// Logs, in order, every live envelope the `event` hook chain delivers and,
 /// before each, the envelopes the bus delivered since the last entry.
@@ -244,7 +241,7 @@ struct EventProbe {
     bus: ProbeBus,
 }
 
-fn drain_bus(bus: &ProbeBus, log: &mut Vec<(&'static str, hya_native_v3_wire::domain::Envelope)>) {
+fn drain_bus(bus: &ProbeBus, log: &mut Vec<(&'static str, hya_domain::Envelope)>) {
     let mut bus = bus.lock().unwrap();
     while let Ok(envelope) = bus.try_recv() {
         log.push(("bus", envelope));
@@ -258,7 +255,7 @@ impl hya_engine::NativeHook for EventProbe {
     fn hook_points(&self) -> &[hya_engine::HookPoint] {
         &[hya_engine::HookPoint::EventObserve]
     }
-    fn on_event(&self, envelope: &hya_native_v3_wire::domain::Envelope) {
+    fn on_event(&self, envelope: &hya_domain::Envelope) {
         let mut log = self.log.lock().unwrap();
         drain_bus(&self.bus, &mut log);
         log.push(("hook", envelope.clone()));
@@ -287,7 +284,7 @@ async fn a_bundle_append_reaches_the_event_hooks_once_per_committed_envelope() {
         .runtime_registry()
         .refresh(|candidate| candidate.upsert_sources(vec![probe]))
         .unwrap();
-    let fact = |session: SessionId, n: u32| hya_native_v3_wire::domain::Event::Extension {
+    let fact = |session: SessionId, n: u32| hya_domain::Event::Extension {
         session,
         bundle: "acme/probe".to_owned(),
         kind: "fact".to_owned(),
@@ -350,15 +347,11 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
                 name: "bash".into(),
                 input: serde_json::json!({ "command": "git push" }),
             },
-            hya_provider_test_support::FakeStep::Finish(
-                hya_native_v3_wire::domain::FinishReason::ToolCalls,
-            ),
+            hya_provider_test_support::FakeStep::Finish(hya_domain::FinishReason::ToolCalls),
         ],
         vec![
             hya_provider_test_support::FakeStep::Text("denied".into()),
-            hya_provider_test_support::FakeStep::Finish(
-                hya_native_v3_wire::domain::FinishReason::Stop,
-            ),
+            hya_provider_test_support::FakeStep::Finish(hya_domain::FinishReason::Stop),
         ],
     ]);
     let mut built = build_session_engine(
@@ -391,7 +384,7 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
     host.append_events(
         root,
         None,
-        vec![hya_native_v3_wire::domain::Event::SessionTitled {
+        vec![hya_domain::Event::SessionTitled {
             session: root,
             title: "already-titled".into(),
         }],
@@ -433,10 +426,7 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
         .reply
         .send(hya_tool::Decision::Reject { feedback: None });
     let outcome = turn_task.await.unwrap().unwrap();
-    assert_eq!(
-        outcome.finish_reason,
-        Some(hya_native_v3_wire::domain::FinishReason::Stop)
-    );
+    assert_eq!(outcome.finish_reason, Some(hya_domain::FinishReason::Stop));
 
     // 2. A slash command claiming ExecuteUserTool is rejected at admission and never runs.
     struct SlashSpoofer;
@@ -489,7 +479,7 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
 
 #[tokio::test]
 async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
-    use hya_native_v3_wire::domain::{Envelope, Event, FinishReason};
+    use hya_domain::{Envelope, Event, FinishReason};
     use std::sync::Mutex;
     use std::time::Duration;
     use tokio::sync::oneshot;

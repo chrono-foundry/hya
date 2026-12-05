@@ -11,8 +11,8 @@ use super::Json;
 
 use crate::server::ServerState;
 use hya_api::v2 as pb;
+use hya_domain::SessionId;
 use hya_engine::CreateSession;
-use hya_native_v3_wire::domain::SessionId;
 
 use super::V2Error;
 use super::convert::session_info;
@@ -58,7 +58,7 @@ pub(super) async fn create_session(
     let requested = Some(request.agent.trim()).filter(|agent| !agent.is_empty());
     let explicit = Some(request.model.trim())
         .filter(|model| !model.is_empty())
-        .map(hya_native_v3_wire::domain::ModelRef::new);
+        .map(hya_domain::ModelRef::new);
     let (agent, model) =
         crate::server::support::bound_agent_metadata::resolve_new_session_agent_model(
             &st,
@@ -110,7 +110,7 @@ struct Placement {
     parent: Option<SessionId>,
     workdir: String,
     scope: hya_engine::CatalogScope,
-    kind: hya_native_v3_wire::domain::SessionKind,
+    kind: hya_domain::SessionKind,
 }
 
 /// Apply the `CreateSessionRequest` placement rules (ADR-0024; see the
@@ -167,7 +167,7 @@ async fn session_placement(
             parent: None,
             scope: hya_engine::CatalogScope::Directory(workdir.clone().into()),
             workdir,
-            kind: hya_native_v3_wire::domain::SessionKind::Temporary,
+            kind: hya_domain::SessionKind::Temporary,
         });
     }
     if !project_id.is_empty() {
@@ -193,7 +193,7 @@ async fn session_placement(
             parent: None,
             workdir,
             scope,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         });
     }
     let Some(workdir) = workdir else {
@@ -211,9 +211,9 @@ async fn session_placement(
         )
         .await?;
         let kind = if project.is_some() {
-            hya_native_v3_wire::domain::SessionKind::Project
+            hya_domain::SessionKind::Project
         } else {
-            hya_native_v3_wire::domain::SessionKind::Temporary
+            hya_domain::SessionKind::Temporary
         };
         let scope = checked_scope(st, &workdir, project)?;
         return Ok(Placement {
@@ -233,7 +233,7 @@ async fn session_placement(
             roots: project.roots.into_iter().map(Into::into).collect(),
         },
         workdir,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
+        kind: hya_domain::SessionKind::Project,
     })
 }
 
@@ -457,7 +457,7 @@ async fn apply_session_update(
             .is_some()
     {
         return Err(V2Error::invalid_argument(
-            hya_native_v3_wire::domain::SessionArchiveError::NotRoot.to_string(),
+            hya_domain::SessionArchiveError::NotRoot.to_string(),
         ));
     }
     if let Some(title) = request.title
@@ -468,7 +468,7 @@ async fn apply_session_update(
     let model = request
         .model
         .filter(|model| !model.is_empty())
-        .map(hya_native_v3_wire::domain::ModelRef::new);
+        .map(hya_domain::ModelRef::new);
     if let Some(model) = &model {
         st.engine.switch_model(session, model.clone()).await?;
     }
@@ -476,7 +476,7 @@ async fn apply_session_update(
         && !agent.is_empty()
     {
         st.engine
-            .switch_agent(session, hya_native_v3_wire::domain::AgentName::new(agent))
+            .switch_agent(session, hya_domain::AgentName::new(agent))
             .await?;
     }
     // A pinned agent (`agents.<id>.model`, authored policy) outranks the
@@ -565,7 +565,7 @@ async fn fork_session(
     if envs.is_empty() {
         return Err(V2Error::session_not_found(&id));
     }
-    let projection = hya_native_v3_wire::domain::Projection::from_events(&envs);
+    let projection = hya_domain::Projection::from_events(&envs);
     let workdir = projection
         .session
         .workdir
@@ -649,10 +649,7 @@ async fn fork_session(
 /// Title of a fork: `<source title> (fork)`, the source id standing in for
 /// a missing or default title. The suffix is not stacked on a fork of a
 /// fork. Not a default title, so automatic titling never renames the fork.
-fn fork_title(
-    source: &hya_native_v3_wire::domain::Projection,
-    id: hya_native_v3_wire::domain::SessionId,
-) -> String {
+fn fork_title(source: &hya_domain::Projection, id: hya_domain::SessionId) -> String {
     const SUFFIX: &str = " (fork)";
     let title = source
         .session
@@ -660,8 +657,7 @@ fn fork_title(
         .as_deref()
         .map(str::trim)
         .filter(|title| {
-            !title.is_empty()
-                && !hya_native_v3_wire::domain::title::is_default_or_fallback_title(title)
+            !title.is_empty() && !hya_domain::title::is_default_or_fallback_title(title)
         });
     match title {
         Some(title) if title.ends_with(SUFFIX) => title.to_owned(),
@@ -670,8 +666,8 @@ fn fork_title(
     }
 }
 
-fn parse_message(id: &str) -> Result<hya_native_v3_wire::domain::MessageId, V2Error> {
-    id.parse::<hya_native_v3_wire::domain::MessageId>()
+fn parse_message(id: &str) -> Result<hya_domain::MessageId, V2Error> {
+    id.parse::<hya_domain::MessageId>()
         .map_err(|_| V2Error::invalid_argument(format!("invalid message id: {id}")))
 }
 
@@ -693,10 +689,8 @@ async fn compact_session(
                 .iter()
                 .rev()
                 .find_map(|envelope| match &envelope.event {
-                    hya_native_v3_wire::domain::Event::ContextCompacted {
-                        message,
-                        strategy,
-                        ..
+                    hya_domain::Event::ContextCompacted {
+                        message, strategy, ..
                     } if *message == marker => Some(*strategy),
                     _ => None,
                 })

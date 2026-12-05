@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use hya_native_v3_wire::domain::ModelRef;
+use hya_domain::ModelRef;
 use hya_provider::{ProviderError, ReasoningEffort};
 use hya_tool::host_runtime::{TurnRouteFailureClass, TurnRouteOutcome};
 

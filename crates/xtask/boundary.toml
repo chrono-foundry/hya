@@ -44,7 +44,7 @@ exempt = [
 # on a client or on tooling. Every directory under `crates/` and `packages/`
 # is in exactly one group, and every mapped directory must exist on disk.
 [rings]
-r0 = ["crates/hya-version", "crates/hya-store", "crates/hya-provider", "crates/hya-tool", "crates/hya-core", "crates/hya-native-v3-wire"]
+r0 = ["crates/hya-version", "crates/hya-store", "crates/hya-provider", "crates/hya-tool", "crates/hya-core", "crates/hya-domain", "crates/hya-native-v3-wire"]
 r1 = ["crates/hya-tool-loader", "crates/hya-bundle-trust", "crates/hya-bundle", "crates/hya-engine", "crates/hya-plugin", "crates/hya-plugin-bun", "crates/hya-plugin-claude", "crates/hya-code-mode"]
 r2 = ["crates/hya-api", "crates/hya-relay", "proto"]
 entry = ["crates/hya-backend"]

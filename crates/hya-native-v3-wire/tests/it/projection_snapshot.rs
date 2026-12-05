@@ -9,6 +9,7 @@ mod event_script;
 
 use std::sync::Arc;
 
+use hya_native_v3_wire::domain;
 use hya_native_v3_wire::domain::{
     Envelope, Event, EventSeq, PROJECTION_REDUCER_VERSION, Projection, ProjectionReducer,
     ProjectionReducerRegistry, SessionId,

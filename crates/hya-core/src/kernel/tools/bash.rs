@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::process_group::{BudgetGroup, GroupOutcome};
 use crate::output_cap::cap_tool_output_with_policy;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::ToolSchema;
+use hya_domain::ToolSchema;
 use hya_tool::path::display_path;
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy, deadline};
 use serde::Deserialize;

@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use hya_api::v2 as pb;
+use hya_domain::{Envelope, Projection, SessionId};
 use hya_engine::render_transcript;
-use hya_native_v3_wire::domain::{Envelope, Projection, SessionId};
 use hya_sdk::{Sdk, SdkError};
 
 use crate::exec_stream::{JsonStreamPrinter, StreamScope};

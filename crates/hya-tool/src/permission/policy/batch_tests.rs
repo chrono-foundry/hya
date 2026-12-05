@@ -1,6 +1,6 @@
 use futures::future::BoxFuture;
 use super::*;
-use hya_native_v3_wire::domain::ToolCallId;
+use hya_domain::ToolCallId;
 
 fn file(tool: &str, action: Action, path: &str) -> Invocation {
     let fallback = if action == Action::Read {

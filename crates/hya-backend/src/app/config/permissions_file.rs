@@ -1006,7 +1006,7 @@ mod tests {
 
     #[test]
     fn schema_one_permission_snapshots_match_legacy_decisions() -> anyhow::Result<()> {
-        use hya_native_v3_wire::domain::SessionId;
+        use hya_domain::SessionId;
         use hya_tool::{Invocation, Mode, PermissionPlane, PermissionRules};
 
         let root = tempfile::tempdir()?;

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::Envelope;
+use hya_domain::Envelope;
 use tokio::sync::mpsc;
 
 use crate::client::{DEFAULT_CALL_TIMEOUT, PluginClient};

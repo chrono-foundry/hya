@@ -568,11 +568,11 @@ mod tests {
         let store = prepared.runtime.app_state().engine.store().clone();
         // Force degradation before post-prepare teardown (e.g. relay failure) runs.
         std::fs::remove_file(&db).unwrap();
-        let session = hya_native_v3_wire::domain::SessionId::new();
+        let session = hya_domain::SessionId::new();
         store
             .append_event(
                 session,
-                &hya_native_v3_wire::domain::Event::SessionTitled {
+                &hya_domain::Event::SessionTitled {
                     session,
                     title: "unpersisted-on-relay-fail".into(),
                 },

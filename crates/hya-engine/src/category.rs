@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use hya_bundle::ModelPolicy;
-use hya_native_v3_wire::domain::ModelRef;
+use hya_domain::ModelRef;
 
 use crate::agent_catalog::AgentDefinition;
 use crate::engine::AgentSpec;

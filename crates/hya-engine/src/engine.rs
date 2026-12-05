@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId, ToolCallId};
+use hya_domain::{MessageId, ModelRef, SessionId, ToolCallId};
 use hya_provider::{ProviderRouter, ReasoningEffort};
 use hya_store::SessionStore;
 use hya_tool::handle::ArtifactPlane;
@@ -171,7 +171,7 @@ pub struct SessionEngine {
     sidecar_environment: Option<Arc<dyn SidecarEnvironment>>,
     fenced_sidecars: Arc<crate::FencedSidecars>,
     /// Runtime-owner claim used for durable stop/start records.
-    runtime_owner: hya_native_v3_wire::domain::OwnerRunId,
+    runtime_owner: hya_domain::OwnerRunId,
     /// Single-active-turn registry shared by every clone of this engine.
     turn_gate: Arc<turn_gate::TurnGate>,
     bundle_session_idle: Duration,
@@ -202,7 +202,7 @@ impl SessionEngine {
         bus: EventBus,
     ) -> Self {
         let (interaction, _rx) = InteractionPlane::new();
-        let runtime_owner = hya_native_v3_wire::domain::OwnerRunId::new();
+        let runtime_owner = hya_domain::OwnerRunId::new();
         let session_permissions = Arc::<permissions::SessionPermissions>::default();
         let turn_gate = Arc::new(turn_gate::TurnGate::new(
             store.clone(),
@@ -251,13 +251,13 @@ impl SessionEngine {
 
     /// Record the id claimed with `SessionStore::claim_runtime_owner`.
     #[must_use]
-    pub fn with_runtime_owner(mut self, owner: hya_native_v3_wire::domain::OwnerRunId) -> Self {
+    pub fn with_runtime_owner(mut self, owner: hya_domain::OwnerRunId) -> Self {
         self.runtime_owner = owner;
         self
     }
     /// The owner identity associated with this engine's store claim.
     #[must_use]
-    pub fn runtime_owner(&self) -> hya_native_v3_wire::domain::OwnerRunId {
+    pub fn runtime_owner(&self) -> hya_domain::OwnerRunId {
         self.runtime_owner
     }
 
@@ -409,7 +409,7 @@ impl SessionEngine {
         session: SessionId,
     ) -> Option<
         impl Fn(
-            hya_native_v3_wire::domain::Event,
+            hya_domain::Event,
             hya_tool::tool_host::OnCommit,
         ) -> Result<(), hya_tool::host_runtime::HostError>
         + Send

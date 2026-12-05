@@ -533,8 +533,8 @@ async fn tool_hook_and_driver_receive_clock_and_share_session_notices() {
         deadline::install_scoped_with_elapsed(Duration::from_secs(1000), Duration::from_secs(660));
     let loaded = load_isolated(HostRpc::default());
     let client = loaded.client();
-    let session = hya_native_v3_wire::domain::SessionId::new();
-    let other = hya_native_v3_wire::domain::SessionId::new();
+    let session = hya_domain::SessionId::new();
+    let other = hya_domain::SessionId::new();
     let tool = options(dispatch::INTERFACE_TOOL, dispatch::TOOL_SUBMIT_BATCH);
     let hook = options(dispatch::INTERFACE_HOOK, dispatch::HOOK_INTERCEPT);
     let driver = options(dispatch::INTERFACE_DRIVER, dispatch::DRIVER_RUN);

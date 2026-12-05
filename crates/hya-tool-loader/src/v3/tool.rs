@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
 use hya_bundle::{Bundle, PreparedNativeCapability};
-use hya_native_v3_wire::domain::{ActorClaim, ToolSchema};
+use hya_domain::{ActorClaim, ToolSchema};
 use hya_native_v3_wire::{
     dispatch::bundle::tool,
     ffi::*,

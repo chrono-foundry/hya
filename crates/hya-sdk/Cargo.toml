@@ -20,7 +20,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-hya-native-v3-wire = { workspace = true }
+hya-domain = { workspace = true }
 hya-backend = { workspace = true }
 hya-engine = { workspace = true }
 axum = { workspace = true }

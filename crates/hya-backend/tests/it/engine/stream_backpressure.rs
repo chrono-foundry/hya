@@ -8,8 +8,8 @@ use hya_core::{
     CoreError,
     kernel::{Emit, round},
 };
+use hya_domain::{Event, FinishReason, MessageId, ModelRef, SessionId};
 use hya_engine::SessionStoreExt as _;
-use hya_native_v3_wire::domain::{Event, FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{CompletionRequest, HttpProvider, OpenAiChatProtocol};
 use hya_store::SessionStore;
 use serde_json::{Value, json};

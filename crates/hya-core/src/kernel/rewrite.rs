@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::context::{COMPACT_CONTEXT_MARKER, marker_criteria};
-use hya_native_v3_wire::domain::context_tokens::{TokenAccounting, TokenAccountingMode};
-use hya_native_v3_wire::domain::{
+use hya_domain::context::{COMPACT_CONTEXT_MARKER, marker_criteria};
+use hya_domain::context_tokens::{TokenAccounting, TokenAccountingMode};
+use hya_domain::{
     CompactionStrategy, Event, MessageId, Projection, Role, SessionId, StepCut, TodoItem,
 };
 use hya_tool::rewrite::{Pressure, RewriteCtx, Rewriter, ToolError};
@@ -26,9 +26,7 @@ const CRITERIA_CHECKPOINT_PERCENT: u64 = 60;
 /// Prefix of the goal-checkpoint notice; marks it in the transcript.
 pub(super) const CRITERIA_CHECKPOINT: &str = "[hya] Goal checkpoint:";
 
-pub(super) fn is_criteria_checkpoint(
-    message: &hya_native_v3_wire::domain::MessageProjection,
-) -> bool {
+pub(super) fn is_criteria_checkpoint(message: &hya_domain::MessageProjection) -> bool {
     message.role == Role::System && collect_text(&message.parts).starts_with(CRITERIA_CHECKPOINT)
 }
 
@@ -444,9 +442,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::context::{COMPACT_CONTEXT_MARKER, ReasoningReplayPolicy};
-    use hya_native_v3_wire::domain::context_tokens::TokenAccountingMode;
-    use hya_native_v3_wire::domain::{
+    use hya_domain::context::{COMPACT_CONTEXT_MARKER, ReasoningReplayPolicy};
+    use hya_domain::context_tokens::TokenAccountingMode;
+    use hya_domain::{
         AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef, PartId,
         Projection, Role, SessionId, TokenUsage, UsagePurpose,
     };
@@ -769,7 +767,7 @@ mod tests {
                     events.push(Event::ContextCompacted {
                         session: cx.session,
                         message: marker,
-                        strategy: hya_native_v3_wire::domain::CompactionStrategy::Native,
+                        strategy: hya_domain::CompactionStrategy::Native,
                         from_message: cx.projection.session.messages[0].id,
                         to_message: cx.projection.session.messages[1].id,
                         folded_count: 2,
@@ -814,7 +812,7 @@ mod tests {
                 events.push(Event::ContextCompacted {
                     session: cx.session,
                     message: marker,
-                    strategy: hya_native_v3_wire::domain::CompactionStrategy::Native,
+                    strategy: hya_domain::CompactionStrategy::Native,
                     from_message: cx.projection.session.messages[0].id,
                     to_message: cx.projection.session.messages[1].id,
                     folded_count: 2,

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionId};
+use hya_domain::{AgentName, ModelRef, SessionId};
 use hya_provider::ReasoningEffort;
 use hya_tool::{AgentDef, ResolvedTool};
 

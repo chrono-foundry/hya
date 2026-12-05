@@ -6,9 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{collections::BTreeMap, time::SystemTime};
 
-use hya_native_v3_wire::domain::{
-    Envelope, Event, EventSeq, MessageId, Role, SessionId, ToolCallId,
-};
+use hya_domain::{Envelope, Event, EventSeq, MessageId, Role, SessionId, ToolCallId};
 use hya_plugin::PluginError;
 use hya_plugin::client::{DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient};
 use hya_plugin::messages::{

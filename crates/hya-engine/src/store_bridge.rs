@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use hya_native_v3_wire::domain::{ActorClaim, Envelope, Event, OwnerRunId, SessionId, now_millis};
+use hya_domain::{ActorClaim, Envelope, Event, OwnerRunId, SessionId, now_millis};
 use hya_store::{
     BundleClaim, FileBlob, GuardedAppend, SessionStore, StoreError, StoreTransaction,
     append_event_in_transaction,
@@ -16,7 +16,7 @@ use hya_core::CoreError;
 
 pub(crate) fn claim_to_bundle(claim: &ActorClaim) -> BundleClaim {
     BundleClaim {
-        bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.to_owned(),
+        bundle: hya_domain::SESSION_FENCE_CLAIMS.to_owned(),
         claim_key: claim.actor_id.to_string(),
         owner: owner_to_string(claim.owner_run_id),
         epoch: claim.epoch.get(),
@@ -236,7 +236,7 @@ fn tool_result_events(
 
 fn flush_tool_observations(
     session: SessionId,
-    observations: &mut BTreeMap<String, hya_native_v3_wire::domain::event::FileStamp>,
+    observations: &mut BTreeMap<String, hya_domain::event::FileStamp>,
     events: &mut Vec<(SessionId, Event)>,
 ) {
     if let Some(event) = hya_core::kernel::file_snapshot::observation(
@@ -380,9 +380,7 @@ mod tests {
 
     #[test]
     fn tool_batch_folds_observations_and_preserves_staged_order_and_change_attribution() {
-        use hya_native_v3_wire::domain::{
-            FileChange, FileState, MessageId, ToolCallId, event::FileStamp,
-        };
+        use hya_domain::{FileChange, FileState, MessageId, ToolCallId, event::FileStamp};
 
         let session = SessionId::new();
         let message = MessageId::new();
@@ -546,7 +544,7 @@ mod tests {
         let owner = OwnerRunId::new();
         let lease = store
             .acquire_bundle_claim(
-                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+                hya_domain::SESSION_FENCE_CLAIMS,
                 &session.to_string(),
                 &owner_to_string(owner),
                 None,
@@ -557,7 +555,7 @@ mod tests {
         let claim = ActorClaim {
             actor_id: session,
             owner_run_id: owner,
-            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+            epoch: hya_domain::ActorEpoch::from_storage(lease.epoch),
         };
 
         const ROUNDS: usize = 12;

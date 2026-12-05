@@ -73,7 +73,7 @@ fn block_migration(db: &Path) -> Result<Process, Box<dyn std::error::Error>> {
 fn stale_live_pid_is_never_signalled_and_readonly_never_creates_missing_db() -> TestResult {
     let s = Scratch::new("hya-own-stale")?;
     let db = s.0.join("sessions.db");
-    let sid = hya_native_v3_wire::domain::SessionId::new().to_string();
+    let sid = hya_domain::SessionId::new().to_string();
     for args in [&["session", "list"][..], &["session", "events", &sid][..]] {
         let res = run(&s, &db, args)?;
         assert!(

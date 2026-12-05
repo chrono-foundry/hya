@@ -16,6 +16,10 @@ use futures::future::BoxFuture;
 use hya_bundle::prepare::prepare_package;
 use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
 use hya_core::CoreError;
+use hya_domain::{
+    AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
+    SessionKind, ToolName, ToolPartState, ToolSchema,
+};
 use hya_engine::hooks::{
     NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
     NativeMessageUserBeforeInput, NativeSessionLifecycleInput, NativeTextCompleteInput,
@@ -25,10 +29,6 @@ use hya_engine::{
     AgentCatalog, CatalogScope, CatalogScopeCacheConfig, CreateSession, EventBus, NativeHook,
     RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeKey, ScopeOverlay,
     SessionEngine,
-};
-use hya_native_v3_wire::domain::{
-    AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
-    SessionKind, ToolName, ToolPartState, ToolSchema,
 };
 use hya_provider::{DevProvider, ProviderRouter};
 use hya_provider_test_support::{FakeProvider, FakeStep};
@@ -733,7 +733,7 @@ async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
     let session = support::create_root_session(&engine, "hya-main", "fake", workdir.path()).await;
     assert_eq!(counts.starts.load(Ordering::SeqCst), 1);
 
-    let text_of = |proj: &hya_native_v3_wire::domain::Projection, id| -> String {
+    let text_of = |proj: &hya_domain::Projection, id| -> String {
         proj.session
             .messages
             .iter()

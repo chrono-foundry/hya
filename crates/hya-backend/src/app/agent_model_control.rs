@@ -9,12 +9,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use hya_domain::now_millis;
+use hya_domain::{AgentName, ModelRef, OwnerRunId};
 use hya_engine::{
     AgentModelConfiguration, AgentOrigin, CategoryRegistry, RuntimeRegistry, SessionEngine,
     TurnBinding, resolve_configured_agent_model,
 };
-use hya_native_v3_wire::domain::now_millis;
-use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId};
 use hya_provider::ProviderRouter;
 use hya_store::{AgentModelPreference, SessionStore, StoreError};
 use thiserror::Error;

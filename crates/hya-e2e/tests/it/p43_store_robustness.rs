@@ -17,10 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hya_e2e::{FakeLlm, ScriptStep, default_backend_bin, parse_listen_url, text_step, tool_step};
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Envelope, Event, ModelRef, PartProjection, Projection, Role, SessionId, SessionKind,
 };
+use hya_e2e::{FakeLlm, ScriptStep, default_backend_bin, parse_listen_url, text_step, tool_step};
 use hya_sdk::Sdk;
 use hya_store::SessionStore;
 use serde_json::json;

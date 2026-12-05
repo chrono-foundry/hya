@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use hya_native_v3_wire::domain::MemberId;
+use hya_domain::MemberId;
 use hya_tool::ResolvedTool;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;

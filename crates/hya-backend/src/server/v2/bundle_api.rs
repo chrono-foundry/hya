@@ -21,10 +21,10 @@ use super::Json;
 use super::convert::to_pb_value;
 use hya_api::error::Code;
 use hya_api::v2 as pb;
+use hya_domain::SessionId;
 use hya_engine::{
     ApiMethod, BundleApiCall, BundleApiError, BundleApiOutcome, MAX_BUNDLE_API_BODY_BYTES,
 };
-use hya_native_v3_wire::domain::SessionId;
 use serde_json::Value;
 
 use crate::server::ServerState;

@@ -52,8 +52,8 @@ use std::io::{Read as _, Write as _};
 
 use crate::app::{config, open_store, prepare_driver, resolve_runtime, run_headless_lead};
 use anyhow::Context as _;
+use hya_domain::SessionId;
 use hya_engine::render_transcript;
-use hya_native_v3_wire::domain::SessionId;
 use hya_store::SessionStore;
 use tokio_util::sync::CancellationToken;
 
@@ -231,7 +231,7 @@ async fn cmd_exec(
     let mut headless =
         start_headless_with_signals(&mut signals, store, flags, existing_session).await?;
     let body_result: anyhow::Result<(
-        anyhow::Result<hya_native_v3_wire::domain::FinishReason>,
+        anyhow::Result<hya_domain::FinishReason>,
         Option<stop_signals::StopSignal>,
     )> = async {
         let engine = headless.built.engine();
@@ -279,9 +279,9 @@ async fn cmd_exec(
                     &exit_store,
                     false,
                     built.drain(if turn.is_err() {
-                        hya_native_v3_wire::domain::FinishCause::LeaderFailed
+                        hya_domain::FinishCause::LeaderFailed
                     } else {
-                        hya_native_v3_wire::domain::FinishCause::Shutdown
+                        hya_domain::FinishCause::Shutdown
                     }),
                 )
                 .await;
@@ -1277,7 +1277,7 @@ mod tests {
     use super::*;
     use crate::app::{InvocationPolicy, agent_with_model};
     use crate::stop_signals::StopSignal;
-    use hya_native_v3_wire::domain::{FinishCause, ModelRef};
+    use hya_domain::{FinishCause, ModelRef};
     use std::sync::Arc;
 
     struct InterruptProvider(tokio::sync::mpsc::UnboundedSender<SessionId>);
@@ -1294,7 +1294,7 @@ mod tests {
             &self,
             _request: hya_provider::CompletionRequest,
             session: SessionId,
-            _message: hya_native_v3_wire::domain::MessageId,
+            _message: hya_domain::MessageId,
         ) -> Result<hya_provider::EventStream, hya_provider::ProviderError> {
             let _ = self.0.send(session);
             std::future::pending().await
@@ -1330,7 +1330,7 @@ mod tests {
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -1345,7 +1345,7 @@ mod tests {
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -1399,7 +1399,7 @@ mod tests {
                 .messages
                 .iter()
                 .rev()
-                .find(|message| message.role == hya_native_v3_wire::domain::Role::Assistant)
+                .find(|message| message.role == hya_domain::Role::Assistant)
                 .unwrap();
             assert_eq!(answer.cause, Some(FinishCause::UserCancel));
         }

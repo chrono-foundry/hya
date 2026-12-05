@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Event, ModelRef, ProjectId, Projection, SessionId, SessionKind, ToolSchema,
 };
 use hya_provider::ProviderRouter;
@@ -1066,7 +1066,7 @@ impl SessionEngine {
     pub fn refresh_runtime(
         &self,
         build: impl FnOnce(&mut RuntimeCandidate) -> Result<(), RuntimeRefreshError>,
-    ) -> Result<hya_native_v3_wire::domain::ConfigGeneration, RuntimeRefreshError> {
+    ) -> Result<hya_domain::ConfigGeneration, RuntimeRefreshError> {
         self.runtime.refresh(build)
     }
 

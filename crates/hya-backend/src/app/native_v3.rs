@@ -5,11 +5,11 @@ use std::sync::Arc;
 
 use hya_bundle::Bundle;
 use hya_core::CoreError;
+use hya_domain::Event;
 use hya_engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     SourceApi,
 };
-use hya_native_v3_wire::domain::Event;
 use hya_native_v3_wire::{
     dispatch::bundle::bundle_api,
     ffi::{MEDIA_JSON, STATUS_RESOURCE_EXHAUSTED},
@@ -190,7 +190,7 @@ fn require(
     )))
 }
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 use hya_native_v3_wire::rpc::{CallError, Encoded, Method, WireMessage};
 use hya_tool::host_runtime::HostError;
 use tokio_util::sync::CancellationToken;
@@ -529,7 +529,7 @@ impl BundleApiProvider for Provider {
                 events.push(Event::Extension {
                     session: event
                         .session
-                        .parse::<hya_native_v3_wire::domain::SessionId>()
+                        .parse::<hya_domain::SessionId>()
                         .map_err(|err| err.to_string())?,
                     bundle: self.bundle.clone(),
                     kind: event.kind.clone(),

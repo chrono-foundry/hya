@@ -10,7 +10,8 @@ mod event_script;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_native_v3_wire::domain::{Event, PROJECTION_REDUCER_VERSION, Projection, SessionId};
+use hya_domain as domain;
+use hya_domain::{Event, PROJECTION_REDUCER_VERSION, Projection, SessionId};
 use hya_store::SessionStore;
 
 struct TempDb(String);
@@ -331,7 +332,7 @@ async fn real_database_cached_reads_equal_full_replay() {
 
 #[tokio::test]
 async fn legacy_envelopes_decode_and_replay_from_sqlite() {
-    use hya_native_v3_wire::domain::{Envelope, MessageId};
+    use hya_domain::{Envelope, MessageId};
     use serde_json::json;
 
     let db = TempDb::new();

@@ -325,7 +325,7 @@ fn default_backup_dir(config_path: &Path) -> PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(default_config_dir);
-    let ts = hya_native_v3_wire::domain::now_millis();
+    let ts = hya_domain::now_millis();
     base.join("migration-backups").join(format!("offline-{ts}"))
 }
 

@@ -12,8 +12,8 @@ const BARE_PROVIDER: &str = "hya";
 
 use hya_bundle::BundleError;
 use hya_core::CoreError;
+use hya_domain::{AgentName, ModelRef};
 use hya_engine::TurnBinding;
-use hya_native_v3_wire::domain::{AgentName, ModelRef};
 
 use crate::server::{ApiError, ServerState};
 

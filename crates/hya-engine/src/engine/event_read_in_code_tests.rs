@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::read_in_code_tests::engine;
 use crate::hooks::{HookEntry, HookPoint};
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::{MessageId, PartId};
+use hya_domain::{MessageId, PartId};
 use hya_tool::host_runtime::NativeHook;
 use std::cell::Cell;
 use std::hint::black_box;

@@ -3,7 +3,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use futures::task::{ArcWake, waker};
-use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, MessageId, PartId, SessionKind};
+use hya_domain::{Envelope, Event, EventSeq, MessageId, PartId, SessionKind};
 
 use super::*;
 use crate::server::v2::events::fanout_tests::state;

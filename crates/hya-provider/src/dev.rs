@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 use futures::stream;
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
 };
 
@@ -117,7 +117,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use futures::StreamExt as _;
-    use hya_native_v3_wire::domain::{MessageId, ModelRef, Part, PartId, SessionId};
+    use hya_domain::{MessageId, ModelRef, Part, PartId, SessionId};
 
     use super::*;
 

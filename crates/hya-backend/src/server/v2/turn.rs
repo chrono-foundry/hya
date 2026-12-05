@@ -21,8 +21,8 @@ use crate::server::ServerState;
 use crate::server::runs::{CompletionResult, RunGuard, TurnCompletion};
 use hya_api::v2 as pb;
 use hya_api::v2::create_turn_request::Kind;
+use hya_domain::{FinishReason, MessageId, ModelRef, SessionId};
 use hya_engine::attachments::PromptAttachment;
-use hya_native_v3_wire::domain::{FinishReason, MessageId, ModelRef, SessionId};
 use hya_tool::host_runtime::TurnStart;
 
 use super::V2Error;
@@ -347,7 +347,7 @@ pub(crate) fn turn_info(
     st: &ServerState,
     session: SessionId,
     turn: &str,
-    projection: &hya_native_v3_wire::domain::Projection,
+    projection: &hya_domain::Projection,
 ) -> pb::TurnInfo {
     projected_turn_info(st, session, turn, projection, st.is_busy(session))
 }
@@ -356,10 +356,10 @@ fn projected_turn_info(
     st: &ServerState,
     session: SessionId,
     turn: &str,
-    projection: &hya_native_v3_wire::domain::Projection,
+    projection: &hya_domain::Projection,
     busy: bool,
 ) -> pb::TurnInfo {
-    use hya_native_v3_wire::domain::Role;
+    use hya_domain::Role;
     let turn_id = turn.parse::<MessageId>().ok();
     let messages = &projection.session.messages;
     let start = turn_id.and_then(|id| messages.iter().position(|message| message.id == id));
@@ -390,7 +390,7 @@ fn projected_turn_info(
     // A failed turn reports the error the engine recorded on the failed
     // assistant message (`Event::Error { failed_message }`).
     let (error_code, error_message) = assistant
-        .filter(|message| message.finish == Some(hya_native_v3_wire::domain::FinishReason::Error))
+        .filter(|message| message.finish == Some(hya_domain::FinishReason::Error))
         .and_then(|message| message.error.as_ref())
         .map(|error| (error.code.clone(), error.message.clone()))
         .unwrap_or_default();
@@ -480,7 +480,7 @@ async fn create_turn(
             let agent_override = if explicit_agent.is_empty() {
                 None
             } else {
-                let name = hya_native_v3_wire::domain::AgentName::new(explicit_agent);
+                let name = hya_domain::AgentName::new(explicit_agent);
                 agent.name = name.clone();
                 Some(name)
             };
@@ -735,10 +735,10 @@ mod admission_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use futures::future::BoxFuture;
+    use hya_domain::{AgentName, Event, ModelRef};
     use hya_engine::{
         AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
     };
-    use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
     use hya_provider::ProviderRouter;
     use hya_tool::{PermissionPlane, PermissionRules};
 
@@ -801,7 +801,7 @@ mod admission_tests {
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -913,7 +913,7 @@ mod admission_tests {
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
         };
         let engine_ref = &engine;
@@ -976,8 +976,8 @@ mod admission_tests {
                 .iter()
                 .any(|envelope| matches!(
                     envelope.event,
-                    hya_native_v3_wire::domain::Event::MessageStarted {
-                        role: hya_native_v3_wire::domain::Role::User,
+                    hya_domain::Event::MessageStarted {
+                        role: hya_domain::Role::User,
                         ..
                     }
                 )),
@@ -992,7 +992,7 @@ mod admission_tests {
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -1164,7 +1164,7 @@ mod admission_tests {
                     model: agent.model.clone(),
                     workdir: agent.workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 })
                 .await
                 .unwrap();
@@ -1214,11 +1214,7 @@ mod admission_tests {
         .unwrap();
     }
 
-    fn message(
-        session: SessionId,
-        message: MessageId,
-        role: hya_native_v3_wire::domain::Role,
-    ) -> [Event; 2] {
+    fn message(session: SessionId, message: MessageId, role: hya_domain::Role) -> [Event; 2] {
         [
             Event::MessageStarted {
                 session,
@@ -1231,7 +1227,7 @@ mod admission_tests {
                 session,
                 message,
                 role,
-                finish: hya_native_v3_wire::domain::FinishReason::Stop,
+                finish: hya_domain::FinishReason::Stop,
                 tokens: None,
                 cause: None,
             },
@@ -1243,7 +1239,7 @@ mod admission_tests {
 
     #[tokio::test]
     async fn resident_wake_keeps_the_turn_running_until_a_later_admission() {
-        use hya_native_v3_wire::domain::Role;
+        use hya_domain::Role;
         let (app, st, _, session) = fixture().await;
         let engine = st.engine.clone();
         let (turn, later) = (MessageId::new(), MessageId::new());
@@ -1259,7 +1255,7 @@ mod admission_tests {
         engine.store().append_events(session, events).await.unwrap();
         let run = st.start_run(session).unwrap();
         run.admitted(turn);
-        let state = |projection: &hya_native_v3_wire::domain::Projection| {
+        let state = |projection: &hya_domain::Projection| {
             turn_info(&st, session, &turn.to_string(), projection).state
         };
         let projection = engine.read_projection_shared(session).await.unwrap();

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{Projection, SessionId, event::FileStamp};
+use hya_domain::{Projection, SessionId, event::FileStamp};
 use hya_store::SessionStore;
 
 use super::{Emit, file_snapshot};

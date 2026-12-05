@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionId, SessionKind};
+use hya_domain::{AgentName, Event, ModelRef, SessionId, SessionKind};
 use hya_store::{OwnerRunId, SessionStore, database_paths, validate_database_arg};
 use sqlx::Connection as _;
 

@@ -127,7 +127,7 @@ pub(crate) struct CommandListing {
 pub(crate) async fn listing(
     st: &crate::server::ServerState,
     place: &CatalogPlace,
-    session: Option<hya_native_v3_wire::domain::SessionId>,
+    session: Option<hya_domain::SessionId>,
 ) -> Result<CommandListing, crate::server::v2::V2Error> {
     let skills = match session {
         Some(session) => {
@@ -251,7 +251,7 @@ enum Expansion {
 /// Expand a disk, skill or bundle template from the admitted session catalog.
 pub(crate) async fn expand_session_prompt(
     st: &crate::server::ServerState,
-    session: hya_native_v3_wire::domain::SessionId,
+    session: hya_domain::SessionId,
     place: &CatalogPlace,
     command: &str,
     arguments: &str,

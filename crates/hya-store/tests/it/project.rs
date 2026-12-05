@@ -7,7 +7,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Event, FileChange, FileState, MessageId, ModelRef, ProjectId, SessionId, SessionKind,
 };
 use hya_store::{SessionStore, StoreError};
@@ -450,7 +450,7 @@ async fn project_activity_is_scoped_deduplicated_and_honours_since_limit_and_exc
     let b = create_session(&store, None, Some(first.id), SessionKind::Project).await;
     let outsider = create_session(&store, None, Some(other.id), SessionKind::Project).await;
 
-    let since = hya_native_v3_wire::domain::now_millis();
+    let since = hya_domain::now_millis();
     for (session, event) in [
         (a, files_changed(a, "/first/new", FileState::Absent)),
         (a, files_changed(a, "/first/shared", FileState::Absent)),
@@ -462,7 +462,7 @@ async fn project_activity_is_scoped_deduplicated_and_honours_since_limit_and_exc
         store.append_event(session, &event).await.unwrap();
     }
     tick().await;
-    let cutoff = hya_native_v3_wire::domain::now_millis();
+    let cutoff = hya_domain::now_millis();
     tick().await;
     store
         .append_event(b, &files_changed(b, "/first/shared", stored()))

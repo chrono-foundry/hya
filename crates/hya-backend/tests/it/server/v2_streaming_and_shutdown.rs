@@ -13,10 +13,8 @@ use axum::http::StatusCode;
 use futures::StreamExt;
 use hya_api::v2 as pb;
 use hya_backend::server::{AppState, ShutdownReason, V2Grpc, build, router};
+use hya_domain::{Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage};
 use hya_engine::{EventBus, SessionEngine};
-use hya_native_v3_wire::domain::{
-    Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
-};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };

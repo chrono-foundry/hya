@@ -10,7 +10,7 @@ use std::sync::{
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
     TokenUsage, ToolCallId, ToolName, ToolPartState, ToolSchema,
 };

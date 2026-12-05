@@ -52,7 +52,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
+    use hya_domain::{AgentName, ModelRef, SessionKind};
     use hya_provider::{DevProvider, ProviderRouter};
     use serde_json::json;
 

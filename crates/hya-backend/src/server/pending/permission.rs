@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // allow: SIZE_OK - pending permission state, HTTP views, and SSE payloads share one owner.
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     Envelope, Event, MessageId, PartProjection, SessionId, ToolCallId, ToolPartState,
 };
 use hya_store::{SessionStore, StoreError};
@@ -128,7 +128,7 @@ impl PermissionRequests {
                     event = async { turn_events.as_mut().unwrap_or_else(|| unreachable!("enabled event receiver")).recv().await }, if turn_events.is_some() => {
                         match event {
                             Ok(event) => {
-                                if let Event::MessageFinished { session, message, role: hya_native_v3_wire::domain::Role::Assistant, .. } = event.event {
+                                if let Event::MessageFinished { session, message, role: hya_domain::Role::Assistant, .. } = event.event {
                                     bridge.finish_message(session, message).await;
                                 }
                             }
@@ -291,7 +291,7 @@ impl PermissionRequests {
                     None
                 } else {
                     let id = project
-                        .parse::<hya_native_v3_wire::domain::ProjectId>()
+                        .parse::<hya_domain::ProjectId>()
                         .map_err(|_| V2Error::internal("invalid permission grant project ID"))?;
                     let project = self.store.get_project(id).await?.ok_or_else(|| {
                         V2Error::not_found("permission grant project no longer exists")
@@ -386,10 +386,10 @@ impl PermissionRequests {
             }
             let event = Event::PermissionGrantIssued {
                 session,
-                grant: hya_native_v3_wire::domain::permission::PermissionGrant {
+                grant: hya_domain::permission::PermissionGrant {
                     id: id.to_owned(),
-                    source: hya_native_v3_wire::domain::permission::PermissionSource::User,
-                    scope: hya_native_v3_wire::domain::permission::PermissionGrantScope::Always,
+                    source: hya_domain::permission::PermissionSource::User,
+                    scope: hya_domain::permission::PermissionGrantScope::Always,
                     pattern: entry
                         .group
                         .key
@@ -830,14 +830,14 @@ fn decision(reply: PermissionReply, message: Option<String>) -> Decision {
 mod tests {
     use super::*;
     use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::PermissionRequestId;
+    use hya_domain::PermissionRequestId;
     use hya_tool::{ExactSubject, PermissionTarget, RememberScope};
 
     #[tokio::test]
     async fn switching_to_manual_discards_a_delayed_yolo_sweep()
     -> Result<(), Box<dyn std::error::Error>> {
+        use hya_domain::{AgentName, ModelRef, SessionKind};
         use hya_engine::{AgentCatalog, CreateSession, EventBus, RuntimeRegistry, SessionEngine};
-        use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
         use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
 
         let store = SessionStore::connect_memory().await?;
@@ -1109,8 +1109,8 @@ mod tests {
 mod shutdown_order_tests {
     use super::*;
     use axum::{body::Body, http::Request};
+    use hya_domain::{AgentName, FinishCause, FinishReason, ModelRef, Role};
     use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-    use hya_native_v3_wire::domain::{AgentName, FinishCause, FinishReason, ModelRef, Role};
     use hya_provider::ProviderRouter;
     use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
     use hya_provider_test_support::{FakeProvider, FakeStep};
@@ -1188,7 +1188,7 @@ mod shutdown_order_tests {
                 .create(CreateSession {
                     parent: None,
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                     agent: agent.name.clone(),
                     model: agent.model.clone(),
                     workdir: agent.workdir.to_string_lossy().into_owned(),

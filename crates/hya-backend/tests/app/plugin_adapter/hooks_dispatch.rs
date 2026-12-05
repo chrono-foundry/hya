@@ -8,14 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hya_backend::app::plugin_adapter::PluginHostAdapter;
+use hya_domain::{AgentName, Envelope, Event, EventSeq, MessageId, PartId, SessionId, ToolCallId};
 use hya_engine::hooks::{
     ChatParamsContext, ChatParamsHook, ChatParamsState, NativeCommandBeforeInput,
     NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
     NativeCompactionDecision, NativeCompactionTrigger, NativeHook, NativeSessionLifecycleInput,
     NativeTextCompleteInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
-};
-use hya_native_v3_wire::domain::{
-    AgentName, Envelope, Event, EventSeq, MessageId, PartId, SessionId, ToolCallId,
 };
 use hya_plugin::PluginHost;
 use hya_plugin::config::PluginSpec;
@@ -659,9 +657,9 @@ for line in sys.stdin:
 #[tokio::test]
 async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
     use futures::future::BoxFuture;
+    use hya_domain::{SessionKind, ToolSchema};
     use hya_engine::hooks::{HookChain, HookEntry};
     use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-    use hya_native_v3_wire::domain::{SessionKind, ToolSchema};
     use hya_provider::ProviderRouter;
     use hya_provider_test_support::{FakeProvider, FakeStep};
     use hya_tool::{

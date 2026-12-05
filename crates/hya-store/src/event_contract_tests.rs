@@ -63,7 +63,7 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
         model: "fake".into(),
         workdir: ".".into(),
         project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
+        kind: hya_domain::SessionKind::Project,
     };
     store.append_event(root, &created(root, None)).await?;
     store.append_event(other, &created(other, None)).await?;
@@ -124,7 +124,7 @@ async fn replay_page_decodes_only_the_sql_interval() {
         model: "fake".into(),
         workdir: "/tmp".into(),
         project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
+        kind: hya_domain::SessionKind::Project,
     };
     for _ in 0..5 {
         store.append_event(session, &event).await.unwrap();
@@ -190,7 +190,7 @@ async fn deletion_removes_every_session_owned_table() {
                     model: "fake".into(),
                     workdir: "/tmp".into(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 },
             )
             .await
@@ -200,8 +200,8 @@ async fn deletion_removes_every_session_owned_table() {
                 session,
                 &Event::MessageStarted {
                     session,
-                    message: hya_native_v3_wire::domain::MessageId::new(),
-                    role: hya_native_v3_wire::domain::Role::Assistant,
+                    message: hya_domain::MessageId::new(),
+                    role: hya_domain::Role::Assistant,
                     agent: None,
                     model: None,
                 },
@@ -400,11 +400,11 @@ async fn snapshot_persist_defers_without_waiting_when_writer_is_busy() {
             &Event::SessionCreated {
                 session,
                 parent: None,
-                agent: hya_native_v3_wire::domain::AgentName::new("build"),
-                model: hya_native_v3_wire::domain::ModelRef::new("fake"),
+                agent: hya_domain::AgentName::new("build"),
+                model: hya_domain::ModelRef::new("fake"),
                 workdir: "/tmp".into(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             },
         )
         .await
@@ -531,11 +531,11 @@ async fn writer_and_read_pools_are_strictly_separated() {
             &Event::SessionCreated {
                 session,
                 parent: None,
-                agent: hya_native_v3_wire::domain::AgentName::new("build"),
-                model: hya_native_v3_wire::domain::ModelRef::new("fake"),
+                agent: hya_domain::AgentName::new("build"),
+                model: hya_domain::ModelRef::new("fake"),
                 workdir: "/tmp".into(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             },
         )
         .await

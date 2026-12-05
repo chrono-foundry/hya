@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
-use hya_native_v3_wire::domain::{MessageId, SessionId, ToolCallId};
+use hya_domain::{MessageId, SessionId, ToolCallId};
 use hya_tool::{ToolError, effects::EffectClass};
 use serde_json::Value;
 use tokio::sync::OwnedMutexGuard;

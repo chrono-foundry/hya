@@ -1,5 +1,5 @@
 use super::*;
-use hya_native_v3_wire::domain as p;
+use hya_domain as p;
 use prost::Message as _;
 
 impl session_store::Handler<Incoming, Attachment> for Services {

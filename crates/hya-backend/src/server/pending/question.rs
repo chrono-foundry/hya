@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 use hya_tool::{
     QuestionAnswer, QuestionInfo as ToolQuestionInfo, QuestionKind, QuestionPrompt, QuestionReply,
     QuestionRequest,

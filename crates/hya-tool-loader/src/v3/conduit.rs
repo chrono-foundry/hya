@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use hashlink::LinkedHashMap;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 use tokio::sync::Notify;
 use tokio_util::task::TaskTracker;
 

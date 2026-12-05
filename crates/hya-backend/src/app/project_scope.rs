@@ -1326,7 +1326,7 @@ mod tests {
         );
         let refresh = ProjectScopeRefresh::new(installed);
         let runtime = runtime();
-        let key = ScopeKey::Project(hya_native_v3_wire::domain::ProjectId::new());
+        let key = ScopeKey::Project(hya_domain::ProjectId::new());
         let roots = [path];
         refresh
             .refresh_project(&runtime, key.clone(), &roots, false)
@@ -1350,12 +1350,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "serial release measurement"]
     async fn read_in_code_project_scope_detachment() {
+        use hya_domain::{AgentName, ModelRef, SessionKind};
         use hya_engine::{
             CatalogScopeCacheConfig, CreateSession, EventBus, RuntimeSource, RuntimeSourceId,
             SessionEngine,
             hooks::{HookPoint, NativeHook},
         };
-        use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
 
@@ -1584,7 +1584,7 @@ mod config_plugin_tests;
 #[cfg(test)]
 mod remembered_tests {
     use super::*;
-    use hya_native_v3_wire::domain::SessionId;
+    use hya_domain::SessionId;
     use hya_tool::{GrantScope, Invocation, Mode, PermissionRules};
 
     #[tokio::test]
@@ -1600,7 +1600,7 @@ mod remembered_tests {
         let snapshot = store.snapshot();
         let plane = plane.with_policy(compile_effective_policy(&snapshot, None, &[], None)?);
         let runtime = RuntimePermissions::new(store, None, None, plane, snapshot);
-        let project = hya_native_v3_wire::domain::ProjectId::new();
+        let project = hya_domain::ProjectId::new();
         let key = ScopeKey::Project(project);
         let mut slot = None;
         runtime

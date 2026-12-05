@@ -6,7 +6,7 @@
 use std::sync::OnceLock;
 
 use hya_bundle::{AgentRole, HandoffPolicy, ModelPolicy, PreparedAgent, ResourceView};
-use hya_native_v3_wire::domain::AgentName;
+use hya_domain::AgentName;
 use sha2::{Digest, Sha256};
 
 /// Compiled-in primary agent: the default when no enabled bundle declares

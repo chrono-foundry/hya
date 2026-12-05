@@ -1456,6 +1456,7 @@ dependencies = [
  "hya-cli-driver-example",
  "hya-code-mode",
  "hya-core",
+ "hya-domain",
  "hya-engine",
  "hya-native-v3-wire",
  "hya-plugin",
@@ -1517,7 +1518,7 @@ name = "hya-bundle"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-version",
  "serde",
  "serde_json",
@@ -1571,7 +1572,7 @@ dependencies = [
  "async-trait",
  "futures",
  "hya-core",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-tool",
  "oxc_allocator",
  "oxc_ast",
@@ -1602,7 +1603,7 @@ dependencies = [
  "futures",
  "gif",
  "hashlink",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-provider",
  "hya-store",
  "hya-tool",
@@ -1623,6 +1624,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-domain"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "uuid",
+]
+
+[[package]]
 name = "hya-e2e"
 version = "0.0.0"
 dependencies = [
@@ -1632,7 +1646,7 @@ dependencies = [
  "hya-api",
  "hya-backend",
  "hya-bundle",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-sdk",
  "hya-store",
  "libc",
@@ -1659,7 +1673,7 @@ dependencies = [
  "hya-bundle",
  "hya-code-mode",
  "hya-core",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-provider",
  "hya-provider-test-support",
  "hya-sdk",
@@ -1694,6 +1708,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "futures",
+ "hya-domain",
  "hya-provider",
  "hya-tool",
  "indexmap 2.14.2",
@@ -1719,7 +1734,7 @@ dependencies = [
  "async-trait",
  "eventsource-stream",
  "futures",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-tool",
  "hya-version",
  "reqwest",
@@ -1744,7 +1759,7 @@ dependencies = [
  "futures",
  "http-body-util",
  "httpdate",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-provider-test-support",
  "hyper",
  "hyper-util",
@@ -1769,7 +1784,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-provider",
  "serde_json",
  "tokio",
@@ -1821,8 +1836,8 @@ dependencies = [
  "hya-api",
  "hya-backend",
  "hya-bundle",
+ "hya-domain",
  "hya-engine",
- "hya-native-v3-wire",
  "hya-provider",
  "hya-provider-test-support",
  "hya-store",
@@ -1841,7 +1856,7 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "hashlink",
- "hya-native-v3-wire",
+ "hya-domain",
  "hya-version",
  "libc",
  "libsqlite3-sys",
@@ -1858,7 +1873,7 @@ name = "hya-tool"
 version = "0.0.0"
 dependencies = [
  "futures",
- "hya-native-v3-wire",
+ "hya-domain",
  "libc",
  "regex",
  "serde",
@@ -1878,6 +1893,7 @@ dependencies = [
  "futures",
  "hashlink",
  "hya-bundle",
+ "hya-domain",
  "hya-native-v3-wire",
  "hya-store",
  "hya-tool",

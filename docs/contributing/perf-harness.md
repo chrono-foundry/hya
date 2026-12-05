@@ -95,7 +95,7 @@ PERF_TOOL=bash strace -f -e trace=execve -o e7-execve.txt cargo test --release -
 
 ## Interfaces
 
-`hya_native_v3_wire::domain::bench::phase` is disabled at process startup. The harness enables it
+`hya_domain::bench::phase` is disabled at process startup. The harness enables it
 with `set_enabled(bool)`. Environment variables configure the tests. Runtime
 code uses `Timer::new(phase: usize)` to time a scope through drop, or pairs
 `start() -> Option<Instant>` with `end(phase: usize, started: Option<Instant>)`.

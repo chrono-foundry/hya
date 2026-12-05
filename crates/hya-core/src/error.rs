@@ -55,7 +55,7 @@ pub enum CoreError {
     #[error("TURN_ALREADY_ACTIVE: session `{session}` already has an active turn")]
     TurnAlreadyActive {
         /// The busy session.
-        session: hya_native_v3_wire::domain::SessionId,
+        session: hya_domain::SessionId,
     },
 }
 

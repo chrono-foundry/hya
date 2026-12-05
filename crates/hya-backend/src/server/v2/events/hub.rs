@@ -16,7 +16,7 @@ use super::{
 };
 use crate::server::{ServerState, pending::PendingEvent};
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 
 const NOTICE_CAPACITY: usize = 256;
 const ENGINE_BATCH: usize = 64;
@@ -495,7 +495,7 @@ impl<T: Clone> Source<T> {
 }
 
 struct Sources {
-    bus: Source<hya_native_v3_wire::domain::Envelope>,
+    bus: Source<hya_domain::Envelope>,
     permissions: Source<PendingEvent>,
     questions: Source<PendingEvent>,
     catalogs: Source<Value>,
@@ -533,7 +533,7 @@ struct EngineTargets {
 }
 
 struct EngineFrame {
-    envelope: hya_native_v3_wire::domain::Envelope,
+    envelope: hya_domain::Envelope,
     encoded: OnceLock<Option<Delivery>>,
 }
 
@@ -676,7 +676,7 @@ pub(crate) fn spawn_frame_hub(st: &ServerState) {
 async fn route_engine(
     hub: FrameHub,
     sources: Arc<Sources>,
-    mut wake: tokio::sync::broadcast::Receiver<hya_native_v3_wire::domain::Envelope>,
+    mut wake: tokio::sync::broadcast::Receiver<hya_domain::Envelope>,
     workers: [EngineLane; ENGINE_WORKERS],
 ) {
     use tokio::sync::broadcast::error::RecvError;
@@ -694,10 +694,8 @@ async fn route_engine(
             match result {
                 Ok(envelope) => {
                     let session = envelope.event.session();
-                    if let hya_native_v3_wire::domain::Event::SessionCreated {
-                        session,
-                        parent,
-                        ..
+                    if let hya_domain::Event::SessionCreated {
+                        session, parent, ..
                     } = &envelope.event
                     {
                         hub.parents
@@ -830,7 +828,7 @@ impl EngineWork {
         worker: usize,
         targets: EngineTargets,
         index: u64,
-        envelope: hya_native_v3_wire::domain::Envelope,
+        envelope: hya_domain::Envelope,
         list: ListEvent,
     ) {
         let EngineTargets {
@@ -969,9 +967,9 @@ fn deliver_notice(recipients: Recipients, route: Route, frame: impl FnOnce() -> 
     }
 }
 
-fn session_list_event(event: &hya_native_v3_wire::domain::Event) -> ListEvent {
+fn session_list_event(event: &hya_domain::Event) -> ListEvent {
     match event {
-        hya_native_v3_wire::domain::Event::SessionCreated { parent, .. } => {
+        hya_domain::Event::SessionCreated { parent, .. } => {
             if parent.is_none() {
                 ListEvent::Always
             } else {
@@ -980,15 +978,13 @@ fn session_list_event(event: &hya_native_v3_wire::domain::Event) -> ListEvent {
         }
         // A bundle's facts on a root session (a team's member archived or
         // revived) change what clients show for that session tree.
-        hya_native_v3_wire::domain::Event::Extension { session, .. }
-        | hya_native_v3_wire::domain::Event::SessionTitled { session, .. }
-        | hya_native_v3_wire::domain::Event::AgentSwitched { session, .. }
-        | hya_native_v3_wire::domain::Event::ModelSwitched { session, .. }
-        | hya_native_v3_wire::domain::Event::SessionPermissionModeSet { session, .. }
-        | hya_native_v3_wire::domain::Event::SessionArchived { session, .. }
-        | hya_native_v3_wire::domain::Event::SessionUnarchived { session, .. } => {
-            ListEvent::Root(*session)
-        }
+        hya_domain::Event::Extension { session, .. }
+        | hya_domain::Event::SessionTitled { session, .. }
+        | hya_domain::Event::AgentSwitched { session, .. }
+        | hya_domain::Event::ModelSwitched { session, .. }
+        | hya_domain::Event::SessionPermissionModeSet { session, .. }
+        | hya_domain::Event::SessionArchived { session, .. }
+        | hya_domain::Event::SessionUnarchived { session, .. } => ListEvent::Root(*session),
         _ => ListEvent::Never,
     }
 }

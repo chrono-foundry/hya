@@ -1,6 +1,6 @@
 use hya_api::v2 as pb;
+use hya_domain::PermissionRequestId;
 use hya_engine::SessionEngine;
-use hya_native_v3_wire::domain::PermissionRequestId;
 use hya_tool::permission_batch::{ApprovalScope, EffectClass, ScopedGrant};
 
 use super::{PendingPermission, PermissionReply, PermissionRequests, V2Error};

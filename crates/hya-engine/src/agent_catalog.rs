@@ -117,7 +117,7 @@ impl AgentCatalog {
             .bundles()
             .iter()
             .find_map(|bundle| bundle.default_agent())
-            .map(hya_native_v3_wire::domain::AgentName::as_str)
+            .map(hya_domain::AgentName::as_str)
     }
 
     /// Whether the compiled-in `hya-bare` is part of this roster.
@@ -298,7 +298,7 @@ fn append_section(bytes: &mut Vec<u8>, value: &[u8]) {
 enum CallerScope<'a> {
     /// `hya-bare` and `can_spawn: ["*"]`: every agent (spawns: non-private only).
     All,
-    Listed(&'a [hya_native_v3_wire::domain::AgentName]),
+    Listed(&'a [hya_domain::AgentName]),
 }
 
 fn definition<'a>(

@@ -245,7 +245,7 @@ impl EngineSettings {
     pub(crate) fn agents(
         &self,
         categories: &CategoryRegistry,
-        is_servable: impl Fn(&hya_native_v3_wire::domain::ModelRef) -> bool,
+        is_servable: impl Fn(&hya_domain::ModelRef) -> bool,
     ) -> anyhow::Result<(
         hya_engine::AgentModelConfiguration,
         BTreeMap<String, ReasoningEffort>,

@@ -9,9 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use hya_native_v3_wire::domain::{
-    AgentName, FinishReason, MessageId, SessionId, ToolCallId, ToolName,
-};
+use hya_domain::{AgentName, FinishReason, MessageId, SessionId, ToolCallId, ToolName};
 use hya_tool::host_runtime::SHELL_COMMAND;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;

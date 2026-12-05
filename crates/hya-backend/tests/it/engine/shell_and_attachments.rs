@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hya_domain::{
+    Event, FinishReason, Message, MessageId, ModelRef, Part, PartProjection, Role, SessionId,
+    ToolPartState,
+};
 use hya_engine::hooks::{
     HookPoint, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeToolAfterInput,
     NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
 };
 use hya_engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
-use hya_native_v3_wire::domain::{
-    Event, FinishReason, Message, MessageId, ModelRef, Part, PartProjection, Role, SessionId,
-    ToolPartState,
-};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, HttpProvider, Provider, ProviderError,
     ProviderRouter, RouteCredential,
@@ -1264,7 +1264,7 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
             .count(),
         1
     );
-    let hya_native_v3_wire::domain::FileState::Stored { hash, .. } = &files[0].before else {
+    let hya_domain::FileState::Stored { hash, .. } = &files[0].before else {
         panic!("missing revert blob");
     };
     assert_eq!(

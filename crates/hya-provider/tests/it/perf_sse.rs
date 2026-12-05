@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
-use hya_native_v3_wire::domain::{Event, MessageId, SessionId};
+use hya_domain::{Event, MessageId, SessionId};
 use hya_provider::{Decoder as _, HttpProvider, OpenAiChatDecoder};
 use hya_provider_test_support::{credential, request};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

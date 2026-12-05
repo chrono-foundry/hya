@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 
 /// Shortest timeout a capped tool call still gets.
 pub const MIN_TOOL_SECS: u64 = 5;

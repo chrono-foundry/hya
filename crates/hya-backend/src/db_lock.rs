@@ -364,7 +364,7 @@ mod tests {
         fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "hya-dblock-{name}-{}",
-                hya_native_v3_wire::domain::SessionId::new()
+                hya_domain::SessionId::new()
             ));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir.canonicalize().unwrap())

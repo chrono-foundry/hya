@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::{future::Future, pin::Pin, ptr};
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 #[cfg(test)]
 use hya_native_v3_wire::rpc::FrameBatch;
 use hya_native_v3_wire::{
@@ -25,7 +25,7 @@ use super::payload::{BorrowedPayload, EncodedPayload, Payload, Slabs, bytes, dis
 
 /// Host-owned authority for staging an extension event and its commit receipt.
 pub type EventStager = dyn Fn(
-        hya_native_v3_wire::domain::Event,
+        hya_domain::Event,
         Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<(), hya_tool::host_runtime::HostError>
     + Send

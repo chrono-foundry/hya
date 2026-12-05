@@ -2,11 +2,9 @@
 
 pub use crate::media::image_url;
 /// Which stored tool-result images a request may carry.
-pub use hya_native_v3_wire::domain::context::ToolImageReplay as ToolImages;
-use hya_native_v3_wire::domain::context::{tool_attachment_limit_notice, tool_result_text};
-use hya_native_v3_wire::domain::{
-    Event, MessageId, PartId, SessionId, ToolCallId, ToolName, ToolPartState,
-};
+pub use hya_domain::context::ToolImageReplay as ToolImages;
+use hya_domain::context::{tool_attachment_limit_notice, tool_result_text};
+use hya_domain::{Event, MessageId, PartId, SessionId, ToolCallId, ToolName, ToolPartState};
 use serde_json::Value;
 
 use crate::Decoder;
@@ -329,17 +327,17 @@ impl ToolAsm {
     /// Append argument text and return its `ToolInputDelta` event.
     pub fn delta(
         &mut self,
-        session: hya_native_v3_wire::domain::SessionId,
-        message: hya_native_v3_wire::domain::MessageId,
+        session: hya_domain::SessionId,
+        message: hya_domain::MessageId,
         delta: &str,
-    ) -> hya_native_v3_wire::domain::Event {
+    ) -> hya_domain::Event {
         self.args.push_str(delta);
-        hya_native_v3_wire::domain::Event::ToolInputDelta {
+        hya_domain::Event::ToolInputDelta {
             session,
             message,
             part: self.part,
             call: self.call,
-            name: hya_native_v3_wire::domain::ToolName::new(&self.name),
+            name: hya_domain::ToolName::new(&self.name),
             delta: delta.to_string(),
         }
     }
@@ -370,7 +368,7 @@ pub fn wire_tool_call_id<'a>(
 /// # Errors
 /// The first error of `media_block`.
 pub fn user_content(
-    parts: &[hya_native_v3_wire::domain::Part],
+    parts: &[hya_domain::Part],
     text_block: impl Fn(&str) -> Value,
     media_block: impl Fn(&str, &str) -> Result<Value, crate::ProviderError>,
 ) -> Result<(String, Vec<Value>, bool), crate::ProviderError> {
@@ -379,13 +377,13 @@ pub fn user_content(
     let mut has_media = false;
     for part in parts {
         match part {
-            hya_native_v3_wire::domain::Part::Text { text: value, .. } => {
+            hya_domain::Part::Text { text: value, .. } => {
                 text.push_str(value);
                 if !value.is_empty() {
                     blocks.push(text_block(value));
                 }
             }
-            hya_native_v3_wire::domain::Part::Media {
+            hya_domain::Part::Media {
                 media_type, data, ..
             } => {
                 has_media = true;
@@ -401,22 +399,21 @@ pub fn user_content(
 /// Protocol-specific reasoning admission determines whether it is a boundary.
 #[must_use]
 pub fn assistant_clusters(
-    parts: &[hya_native_v3_wire::domain::Part],
-    reasoning_boundary: impl Fn(&hya_native_v3_wire::domain::Part) -> bool,
-) -> Vec<&[hya_native_v3_wire::domain::Part]> {
+    parts: &[hya_domain::Part],
+    reasoning_boundary: impl Fn(&hya_domain::Part) -> bool,
+) -> Vec<&[hya_domain::Part]> {
     let mut clusters = Vec::new();
     let mut start = 0;
     let mut tools = false;
     for (index, part) in parts.iter().enumerate() {
-        let boundary = matches!(part, hya_native_v3_wire::domain::Part::Text { .. })
-            || (matches!(part, hya_native_v3_wire::domain::Part::Reasoning { .. })
-                && reasoning_boundary(part));
+        let boundary = matches!(part, hya_domain::Part::Text { .. })
+            || (matches!(part, hya_domain::Part::Reasoning { .. }) && reasoning_boundary(part));
         if tools && boundary {
             clusters.push(&parts[start..index]);
             start = index;
             tools = false;
         }
-        if matches!(part, hya_native_v3_wire::domain::Part::Tool { .. }) {
+        if matches!(part, hya_domain::Part::Tool { .. }) {
             tools = true;
         }
     }
@@ -451,11 +448,11 @@ mod tests {
     /// Render `state` as the newest round's only result.
     fn newest(state: &ToolPartState, send: bool) -> ToolResult<'_> {
         let id = PartId::new();
-        let messages = [hya_native_v3_wire::domain::Message::Assistant {
-            id: hya_native_v3_wire::domain::MessageId::new(),
+        let messages = [hya_domain::Message::Assistant {
+            id: hya_domain::MessageId::new(),
             agent: "agent".into(),
             model: "model".into(),
-            parts: vec![hya_native_v3_wire::domain::Part::Tool {
+            parts: vec![hya_domain::Part::Tool {
                 id,
                 call_id: ToolCallId::new(),
                 name: "read".into(),

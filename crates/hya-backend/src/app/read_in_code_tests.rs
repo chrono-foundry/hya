@@ -79,19 +79,19 @@ pub(super) fn context(bytes: usize) -> hya_provider::CompletionRequest {
     let source = "pub fn search(path: &str) {\n    println!(\"scan {path}\");\n}\n";
     let each = bytes / 200;
     let text = source.repeat(each.div_ceil(source.len()))[..each].to_owned();
-    let model = hya_native_v3_wire::domain::ModelRef::new("offline/echo");
-    let agent = hya_native_v3_wire::domain::AgentName::new("build");
+    let model = hya_domain::ModelRef::new("offline/echo");
+    let agent = hya_domain::AgentName::new("build");
     let messages = (0..200)
         .map(|index| {
-            let id = hya_native_v3_wire::domain::MessageId::new();
-            let parts = vec![hya_native_v3_wire::domain::Part::Text {
-                id: hya_native_v3_wire::domain::PartId::new(),
+            let id = hya_domain::MessageId::new();
+            let parts = vec![hya_domain::Part::Text {
+                id: hya_domain::PartId::new(),
                 text: text.clone(),
             }];
             if index % 2 == 0 {
-                hya_native_v3_wire::domain::Message::User { id, parts }
+                hya_domain::Message::User { id, parts }
             } else {
-                hya_native_v3_wire::domain::Message::Assistant {
+                hya_domain::Message::Assistant {
                     id,
                     parts,
                     agent: agent.clone(),
@@ -158,28 +158,26 @@ fn read_in_code_canonical_path() {
     }
 }
 
-fn hook_context(
-    session: hya_native_v3_wire::domain::SessionId,
-) -> hya_engine::hooks::ChatParamsContext {
+fn hook_context(session: hya_domain::SessionId) -> hya_engine::hooks::ChatParamsContext {
     hya_engine::hooks::ChatParamsContext {
         session,
         root_session: session,
-        agent: Some(hya_native_v3_wire::domain::AgentName::new("build")),
-        message: hya_native_v3_wire::domain::MessageId::new(),
+        agent: Some(hya_domain::AgentName::new("build")),
+        message: hya_domain::MessageId::new(),
     }
 }
 
 #[cfg(unix)]
 async fn workspace_chat_params() -> (
     hya_engine::HookChain,
-    hya_native_v3_wire::domain::SessionId,
+    hya_domain::SessionId,
     Arc<hya_engine::SessionEngine>,
     tempfile::TempDir,
     Arc<hya_tool_loader::LoadedV3>,
 ) {
     use crate::app::host_runtime::AppHostRuntime;
+    use hya_domain::{Event, OwnerRunId, SessionId, SessionKind};
     use hya_engine::{AgentSpec, CategoryRegistry, EventBus, HookChain, SessionEngine};
-    use hya_native_v3_wire::domain::{Event, OwnerRunId, SessionId, SessionKind};
     use hya_tool::{PermissionPlane, PermissionRules};
     use std::path::PathBuf;
 
@@ -307,7 +305,7 @@ async fn read_in_code_workspace_chat_params() {
 
 fn chat_context(bytes: usize) -> hya_provider::CompletionRequest {
     let mut request = context(bytes);
-    request.tools.push(hya_native_v3_wire::domain::ToolSchema {
+    request.tools.push(hya_domain::ToolSchema {
         name: "read".into(),
         description: "Read a file".into(),
         input_schema: serde_json::json!({"type":"object"}),
@@ -358,10 +356,7 @@ async fn native_params_only_keeps_large_context_in_place() {
         let tools = request.tools.as_ptr();
         print!("transcript_bytes={bytes} ");
         chain
-            .chat_params(
-                hook_context(hya_native_v3_wire::domain::SessionId::new()),
-                &mut request,
-            )
+            .chat_params(hook_context(hya_domain::SessionId::new()), &mut request)
             .await;
         assert_eq!(request.messages.as_ptr(), messages);
         assert_eq!(request.tools.as_ptr(), tools);
@@ -375,8 +370,8 @@ async fn native_params_only_keeps_large_context_in_place() {
 #[tokio::test]
 async fn plugin_chat_params_scopes_over_stdio() {
     use crate::app::plugin_adapter::PluginHostAdapter;
+    use hya_domain::{Message, Part, SessionId};
     use hya_engine::{HookChain, HookEntry};
-    use hya_native_v3_wire::domain::{Message, Part, SessionId};
     use hya_plugin::config::PluginSpec;
     use hya_plugin::messages::{HostInfo, PluginKindWire};
 

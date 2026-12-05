@@ -1,5 +1,5 @@
 use super::*;
-use hya_native_v3_wire::domain as p;
+use hya_domain as p;
 
 fn agent(value: &p::bundle::PreparedAgent, fields: &HashSet<&str>) -> h::AgentDescriptor {
     use p::bundle::{AgentRole, HandoffPolicy};

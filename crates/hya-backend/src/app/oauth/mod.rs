@@ -400,8 +400,8 @@ mod tests {
         }
         fn decoder(
             &self,
-            s: hya_native_v3_wire::domain::SessionId,
-            m: hya_native_v3_wire::domain::MessageId,
+            s: hya_domain::SessionId,
+            m: hya_domain::MessageId,
             r: Option<hya_provider::ReasoningEffort>,
         ) -> Box<dyn hya_provider::Decoder> {
             hya_provider::OpenAiChatProtocol.decoder(s, m, r)

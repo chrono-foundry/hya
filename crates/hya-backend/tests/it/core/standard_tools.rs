@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use hya_core::kernel;
-use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
+use hya_domain::{SessionId, ToolName, ToolSchema};
 use hya_tool::handle::SchemeRegistryError;
 use hya_tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
 use hya_tool::{

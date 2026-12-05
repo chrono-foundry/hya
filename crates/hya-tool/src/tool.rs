@@ -2,9 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
-    ActorClaim, OperationId, SessionId, ToolCallId, ToolName, ToolSchema,
-};
+use hya_domain::{ActorClaim, OperationId, SessionId, ToolCallId, ToolName, ToolSchema};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -17,14 +15,13 @@ pub use crate::registry::{
     AliasVisibility, DuplicateName, ResolvedTool, ToolPermission, ToolRegistry,
     ToolRegistrySnapshot, ToolViewFlags, ToolViewInject,
 };
-pub use hya_native_v3_wire::domain::tool_error::ToolError;
+pub use hya_domain::tool_error::ToolError;
 
 /// Canonical tool names permanently reserved for the `hya-core` kernel loop.
 ///
 /// No bundle, plugin, MCP server, or registry caller may register, override,
 /// shadow, or alias either name (ADR-0035, ADR-0039).
-pub const RESERVED_KERNEL_TOOLS: [&str; 2] =
-    ["rewrite", hya_native_v3_wire::domain::context::TODO_TOOL];
+pub const RESERVED_KERNEL_TOOLS: [&str; 2] = ["rewrite", hya_domain::context::TODO_TOOL];
 
 /// Whether `name` is permanently reserved for the kernel loop (`rewrite` or `todo`).
 #[must_use]

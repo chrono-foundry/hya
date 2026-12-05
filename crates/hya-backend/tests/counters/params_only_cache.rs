@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use hya_backend::app::{plugin_adapter::PluginHostAdapter, runtime};
+use hya_domain::context_tokens::TokenAccounting;
+use hya_domain::{Event, FinishReason, SessionKind, bench::phase};
 use hya_engine::{
     AgentCatalog, AgentSpec, CreateSession, EventBus, HookChain, HookEntry, RuntimeRegistry,
     SessionEngine,
 };
-use hya_native_v3_wire::domain::context_tokens::TokenAccounting;
-use hya_native_v3_wire::domain::{Event, FinishReason, SessionKind, bench::phase};
 use hya_plugin::{PluginHost, config::PluginSpec, messages::PluginKindWire};
 use hya_provider::{ProviderRouter, ReasoningReplayPolicy};
 use hya_provider_test_support::{FakeProvider, FakeStep};

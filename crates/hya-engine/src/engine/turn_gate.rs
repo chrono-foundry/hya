@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use hya_native_v3_wire::domain::{FinishCause, FinishReason, MessageId, SessionId};
+use hya_domain::{FinishCause, FinishReason, MessageId, SessionId};
 use hya_store::{ProjectionPinGuard, SessionStore};
 use hya_tool::host_runtime::TurnStart;
 use tokio::sync::{Notify, watch};
@@ -790,7 +790,7 @@ mod tests {
 
     #[tokio::test]
     async fn turn_admission_reopens_when_projection_pin_is_released() {
-        use hya_native_v3_wire::domain::Event;
+        use hya_domain::Event;
         use std::num::NonZeroUsize;
 
         let store = SessionStore::connect_memory()

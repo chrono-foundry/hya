@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use hya_domain::ConfigGeneration;
 use hya_engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
 use hya_engine::{
     RuntimeRefreshError, RuntimeRegistry, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
     RuntimeSourceKind, RuntimeSourceOwner,
 };
-use hya_native_v3_wire::domain::ConfigGeneration;
 use hya_plugin::config::PluginSpec;
 use hya_plugin::mcp::McpServerConfig;
 use serde_json::Value;
@@ -647,8 +647,8 @@ mod tests {
     use hya_bundle::{
         AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
     };
+    use hya_domain::{AgentName, ToolName, ToolSchema};
     use hya_engine::{AgentCatalog, RuntimeRegistry};
-    use hya_native_v3_wire::domain::{AgentName, ToolName, ToolSchema};
     use hya_plugin::config::PluginSpec;
     use hya_plugin::mcp::McpServerConfig;
     use hya_plugin::messages::PluginKindWire;

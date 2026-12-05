@@ -20,7 +20,7 @@ use crate::{
     PreparedPermissionMode, PreparedResource, PreparedRuntimeKind, PreparedSchema,
     PreparedTuiExtension, SourceFile, closure_paths,
 };
-use hya_native_v3_wire::domain::AgentName;
+use hya_domain::AgentName;
 
 use self::extensions::{ResolvedRuntime, resolve_runtime};
 use self::parse::{parse_source, resolve_namespace, split_markdown};

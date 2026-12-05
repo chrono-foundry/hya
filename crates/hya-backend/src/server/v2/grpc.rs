@@ -396,7 +396,7 @@ impl Binding {
         let inner = decode::<pb::StreamSessionEventsRequest>(request.get_ref())?;
         let session = inner
             .session
-            .parse::<hya_native_v3_wire::domain::SessionId>()
+            .parse::<hya_domain::SessionId>()
             .map_err(|_| Status::invalid_argument("invalid session id"))?;
         let watching = self
             .state

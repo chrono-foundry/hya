@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use hya_backend::server::{AppStateBuilder, router};
-use hya_native_v3_wire::domain::FinishReason;
+use hya_domain::FinishReason;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -228,7 +228,7 @@ async fn turn_lifecycle_busy_cancel_and_replay() {
     );
 
     // SessionInfo.busy reflects any engine turn lease and cancel stops it.
-    let id: hya_native_v3_wire::domain::SessionId = session.parse().unwrap();
+    let id: hya_domain::SessionId = session.parse().unwrap();
     let uri = format!("/v2/sessions/{session}");
     assert_ne!(ok_get(&app, &uri).await["busy"], json!(true));
     let lease = engine.try_begin_turn(id).unwrap();
@@ -266,7 +266,7 @@ async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
     };
     let session_req = || InvokeSessionBundleApiRequest {
         body_json: None,
-        session: hya_native_v3_wire::domain::SessionId::new().to_string(),
+        session: hya_domain::SessionId::new().to_string(),
         bundle: "hya/workspace-files".into(),
         method: "GET".into(),
         path: "/fs/list".into(),

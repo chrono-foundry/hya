@@ -9,7 +9,7 @@ use hya_bundle::{BundleCatalog, BundleError, ExportKind, ResourceView};
 use crate::agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin};
 use crate::catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay, ScopePin, cache::ScopeCache};
 use crate::hooks::HookChain;
-use hya_native_v3_wire::domain::{ConfigGeneration, ModelRef, ToolName, ToolSchema};
+use hya_domain::{ConfigGeneration, ModelRef, ToolName, ToolSchema};
 use hya_provider::ReasoningEffort;
 use hya_tool::{
     DuplicateName, NamedTool, PermissionPlane, ResolvedTool, SkillCatalogEntry, SkillDiscovery,
@@ -151,12 +151,12 @@ pub struct RuntimeRegistry {
 
 #[derive(Default)]
 struct SessionSourceCache {
-    entries: HashMap<hya_native_v3_wire::domain::SessionId, SessionSources>,
-    by_scope: HashMap<ScopeKey, BTreeSet<hya_native_v3_wire::domain::SessionId>>,
+    entries: HashMap<hya_domain::SessionId, SessionSources>,
+    by_scope: HashMap<ScopeKey, BTreeSet<hya_domain::SessionId>>,
 }
 
 impl SessionSourceCache {
-    fn remove_member(&mut self, scope: ScopeKey, session: hya_native_v3_wire::domain::SessionId) {
+    fn remove_member(&mut self, scope: ScopeKey, session: hya_domain::SessionId) {
         if let std::collections::hash_map::Entry::Occupied(mut entry) = self.by_scope.entry(scope) {
             entry.get_mut().remove(&session);
             if entry.get().is_empty() {
@@ -243,7 +243,7 @@ impl RuntimeRegistry {
     /// The caller removes them when the client disconnects.
     pub(crate) fn set_session_sources(
         &self,
-        session: hya_native_v3_wire::domain::SessionId,
+        session: hya_domain::SessionId,
         sources: Vec<RuntimeSource>,
     ) {
         let mut entries = self
@@ -270,7 +270,7 @@ impl RuntimeRegistry {
 
     pub(crate) fn bind_session_sources(
         &self,
-        session: hya_native_v3_wire::domain::SessionId,
+        session: hya_domain::SessionId,
         mut binding: TurnBinding,
     ) -> Result<TurnBinding, RuntimeRefreshError> {
         let mut entries = self

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{ModelRef, ProjectId};
+use hya_domain::{ModelRef, ProjectId};
 
 pub(crate) mod cache;
 

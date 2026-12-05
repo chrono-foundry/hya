@@ -6,9 +6,7 @@ use tokio::runtime::{Builder, Handle, Id};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use hya_native_v3_wire::domain::{
-    ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis,
-};
+use hya_domain::{ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis};
 use hya_store::StoreHealth;
 use hya_tool::host_runtime::NativeService;
 
@@ -114,7 +112,7 @@ impl EventObserverDispatcher {
                                 let probe = match envelope.event {
                                     Event::MessageStarted {
                                         session,
-                                        role: hya_native_v3_wire::domain::Role::Assistant,
+                                        role: hya_domain::Role::Assistant,
                                         ..
                                     } => Some(session),
                                     _ => None,
@@ -565,7 +563,7 @@ impl SessionEngine {
         let service_scope = match &envelope.event {
             Event::MessageStarted {
                 session,
-                role: hya_native_v3_wire::domain::Role::Assistant,
+                role: hya_domain::Role::Assistant,
                 ..
             } => chains
                 .scope_pin
@@ -809,7 +807,7 @@ mod tests {
 
     #[tokio::test]
     async fn observer_hands_off_scope_lease_to_native_service() {
-        use hya_native_v3_wire::domain::{MessageId, Role};
+        use hya_domain::{MessageId, Role};
         use hya_tool::host_runtime::{HostError, HostRuntime, ServiceHealth};
         use tokio_util::sync::CancellationToken;
 
@@ -919,7 +917,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_and_drain_close_messages_with_a_full_observer_fifo() {
-        use hya_native_v3_wire::domain::{FinishCause, FinishReason, MessageId, Role};
+        use hya_domain::{FinishCause, FinishReason, MessageId, Role};
 
         for drain in [false, true] {
             tokio::time::timeout(DEADLINE, async {

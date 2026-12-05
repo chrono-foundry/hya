@@ -17,7 +17,7 @@ base64 = { workspace = true }
 futures = { workspace = true }
 gif = { version = "0.14", default-features = false, features = ["std"] }
 hashlink = "0.10"
-hya-native-v3-wire = { workspace = true }
+hya-domain = { workspace = true }
 hya-provider = { workspace = true }
 hya-store = { workspace = true }
 hya-tool = { workspace = true }

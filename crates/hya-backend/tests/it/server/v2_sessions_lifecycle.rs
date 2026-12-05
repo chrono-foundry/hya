@@ -20,12 +20,12 @@ use futures::stream;
 use hya_api::v2 as pb;
 use hya_backend::server::{AppState, AppStateBuilder, EphemeralGrace, router};
 use hya_core::CoreError;
+use hya_domain::{
+    AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
+};
 use hya_engine::{
     BoundSidecarFactory, CreateSession, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
-};
-use hya_native_v3_wire::domain::{
-    AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
 };
 use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
 use hya_provider_test_support::{FakeProvider, FakeStep};
@@ -1116,7 +1116,7 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
                         model: ModelRef::new("fake"),
                         workdir: std::env::temp_dir().to_string_lossy().into_owned(),
                         project: None,
-                        kind: hya_native_v3_wire::domain::SessionKind::Project,
+                        kind: hya_domain::SessionKind::Project,
                     })
                     .await
                     .unwrap(),
@@ -1419,7 +1419,7 @@ async fn fork_copies_head_or_cut_preserves_metadata_and_maps_errors() {
             model: ModelRef::new("fake"),
             workdir: dir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Temporary,
+            kind: hya_domain::SessionKind::Temporary,
         })
         .await
         .unwrap();
@@ -1436,7 +1436,7 @@ async fn fork_copies_head_or_cut_preserves_metadata_and_maps_errors() {
             .unwrap()
             .session
             .kind,
-        hya_native_v3_wire::domain::SessionKind::Temporary
+        hya_domain::SessionKind::Temporary
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -4,10 +4,10 @@ use axum::{
     http::{Request, StatusCode},
 };
 use futures::stream;
-use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, OwnerRunId, Role, SessionId,
 };
+use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
@@ -88,7 +88,7 @@ pub(super) async fn fixture() -> (
         .create(CreateSession {
             parent: None,
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
             agent: agent.name.clone(),
             model: agent.model.clone(),
             workdir: agent.workdir.to_string_lossy().into_owned(),
@@ -165,7 +165,7 @@ pub(super) async fn restore_count(store: &SessionStore, session: SessionId) -> u
 }
 
 pub(super) fn messages(
-    projection: &hya_native_v3_wire::domain::Projection,
+    projection: &hya_domain::Projection,
 ) -> Vec<(Role, Option<FinishReason>, Option<FinishCause>)> {
     projection
         .session

@@ -285,10 +285,8 @@ mod tests {
 
     #[tokio::test]
     async fn registry_sync_respects_ttl_and_force() -> anyhow::Result<()> {
-        let root = std::env::temp_dir().join(format!(
-            "hya-registry-{}",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("hya-registry-{}", hya_domain::SessionId::new()));
         let path = root.join(REGISTRY_FILE);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);

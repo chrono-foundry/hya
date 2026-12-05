@@ -14,12 +14,12 @@ use async_trait::async_trait;
 use futures::stream;
 use hya_core::CoreError;
 use hya_core::kernel::{self, View, request::AttachmentData};
-use hya_engine::hooks::{NativeChatParamsInput, NativeModelFallbackInput};
-use hya_engine::{AgentSpec, EventBus, ModelFailureClass, NativeHook, SessionEngine};
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, PartProjection,
     Projection, Role, SessionId, ToolCallId, ToolName,
 };
+use hya_engine::hooks::{NativeChatParamsInput, NativeModelFallbackInput};
+use hya_engine::{AgentSpec, EventBus, ModelFailureClass, NativeHook, SessionEngine};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
@@ -99,7 +99,7 @@ impl Provider for ScriptedRetryProvider {
                 RetryItem::BilledReasoning => out.extend(
                     FakeProvider::materialize(
                         &[
-                            FakeStep::Usage(hya_native_v3_wire::domain::TokenUsage {
+                            FakeStep::Usage(hya_domain::TokenUsage {
                                 output: 2,
                                 reasoning: 2,
                                 ..Default::default()

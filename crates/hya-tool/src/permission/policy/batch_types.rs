@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hya_native_v3_wire::domain::ToolCallId;
+use hya_domain::ToolCallId;
 use smallvec::SmallVec;
 use tokio::sync::oneshot;
 

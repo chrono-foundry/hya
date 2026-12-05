@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use hya_native_v3_wire::domain::{Message, Part, context::current_turn_start};
+use hya_domain::{Message, Part, context::current_turn_start};
 use hya_native_v3_wire::{
     bundle_runtime::{self, AttachmentData, Config, Request, Response},
     dispatch::{
@@ -275,7 +275,7 @@ impl State {
                     Decoder {
                         session: packet.session,
                         message: packet.message_id,
-                        part: hya_native_v3_wire::domain::PartId::new().to_string(),
+                        part: hya_domain::PartId::new().to_string(),
                         reads: 0,
                         typed_text_started: false,
                         terminal: None,
@@ -737,7 +737,7 @@ impl State {
         let mut attachments = Vec::new();
         if request.eof {
             if let Some(reasoning) = state.terminal.take() {
-                let reasoning_part = hya_native_v3_wire::domain::PartId::new().to_string();
+                let reasoning_part = hya_domain::PartId::new().to_string();
                 if state.typed_text_started {
                     events.push(Payload::TextEnd(w::TextEnd {
                         message: state.message.clone(),
@@ -1119,8 +1119,8 @@ async fn rewrite(req: &Request<'_>, context: b::RewriteContext) -> bool {
         .as_ref()
         .map(|reference| String::from_utf8(bytes(&compact, reference)).unwrap())
         .expect("fixture route supports native compaction");
-    let summary = hya_native_v3_wire::domain::MessageId::new().to_string();
-    let text_part = hya_native_v3_wire::domain::PartId::new().to_string();
+    let summary = hya_domain::MessageId::new().to_string();
+    let text_part = hya_domain::PartId::new().to_string();
     let event = |payload| w::Event {
         payload: Some(payload),
     };

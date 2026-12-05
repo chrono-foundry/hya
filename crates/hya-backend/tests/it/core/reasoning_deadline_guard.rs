@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use futures::{StreamExt, stream};
 use hya_core::CoreError;
 use hya_core::kernel::{DeadlineCut, Emit, round};
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
     ToolName,
 };

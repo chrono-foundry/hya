@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use hya_domain::{ProjectId, SessionId};
 use hya_engine::{SessionActivity, SessionActivityObserver};
-use hya_native_v3_wire::domain::{ProjectId, SessionId};
 use hya_store::{SessionPlacementChange, SessionPlacementObserver};
 use tokio::sync::{broadcast, mpsc, oneshot};
 

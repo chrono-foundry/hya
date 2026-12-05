@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     ActorClaim, ActorEpoch, AgentName, FinishReason, ModelRef, OwnerRunId, SessionId,
 };
 use hya_provider::ProviderRouter;
@@ -125,7 +125,7 @@ async fn fixture(turns: usize, lose: bool) -> Fixture {
         model: agent.model.clone(),
         workdir: ".".into(),
         project: None,
-        kind: hya_native_v3_wire::domain::SessionKind::Project,
+        kind: hya_domain::SessionKind::Project,
     };
     let root = engine.create(create(None)).await.unwrap();
     let child = engine.create(create(Some(root))).await.unwrap();
@@ -133,7 +133,7 @@ async fn fixture(turns: usize, lose: bool) -> Fixture {
     let lease = engine
         .host_runtime()
         .acquire_claim(BundleClaimRequest {
-            bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
+            bundle: hya_domain::SESSION_FENCE_CLAIMS.into(),
             resource_key: child.to_string(),
             owner_id: owner.as_uuid().to_string(),
             ttl_millis: 60_000,
@@ -388,7 +388,7 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
             model: agent.model.clone(),
             workdir: ".".into(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -399,13 +399,13 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
             model: agent.model.clone(),
             workdir: ".".into(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
     let lease = store
         .acquire_bundle_claim(
-            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+            hya_domain::SESSION_FENCE_CLAIMS,
             &child.to_string(),
             &owner.as_uuid().to_string(),
             None,

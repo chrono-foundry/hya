@@ -7,7 +7,7 @@ use std::time::Instant;
 use hya_core::kernel::request::{
     AttachmentData, RenderedTranscriptCache, projection_to_messages, request_with_messages,
 };
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Envelope, Event, EventSeq, MessageId, ModelRef, PartId, Projection, Role, SessionId,
     ToolSchema,
 };

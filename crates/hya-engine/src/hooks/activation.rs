@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 
 use super::HookChain;
 

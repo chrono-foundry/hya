@@ -13,7 +13,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     ActorClaim, Event, FinishCause, FinishReason, MessageId, PartProjection, Role, SessionId,
     ToolPartState,
 };
@@ -381,7 +381,7 @@ impl SessionEngine {
         message: MessageId,
         finish: FinishReason,
         cause: Option<FinishCause>,
-        tokens: Option<hya_native_v3_wire::domain::TokenUsage>,
+        tokens: Option<hya_domain::TokenUsage>,
     ) -> Result<(), CoreError> {
         self.end_turn_message(actor_claim, session, message, finish, cause, tokens, None)
             .await
@@ -395,7 +395,7 @@ impl SessionEngine {
         message: MessageId,
         finish: FinishReason,
         cause: Option<FinishCause>,
-        tokens: Option<hya_native_v3_wire::domain::TokenUsage>,
+        tokens: Option<hya_domain::TokenUsage>,
         error: Option<&CoreError>,
     ) -> Result<(), CoreError> {
         let message_guard = self.turn_gate.message_guard(session).await;

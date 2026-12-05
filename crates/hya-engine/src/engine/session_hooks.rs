@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
-use hya_native_v3_wire::domain::{ConfigGeneration, SessionId};
+use hya_domain::{ConfigGeneration, SessionId};
 
 use super::SessionEngine;
 use crate::catalog_scope::{ScopeKey, ScopePin};
@@ -429,7 +429,7 @@ mod tests {
     use crate::engine::{read_in_code_tests::engine, stream_round::TurnEmit};
     use crate::hooks::publish_counts::CAPTURE_LOCKS;
     use hya_core::kernel::Emit;
-    use hya_native_v3_wire::domain::Event;
+    use hya_domain::Event;
     use std::time::Duration;
 
     #[tokio::test]

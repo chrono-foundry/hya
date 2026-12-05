@@ -6,12 +6,10 @@ use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
 use hya_bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
+use hya_domain::{AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind};
 use hya_engine::{
     AgentCatalog, AgentSpec, CategoryRegistry, CreateSession, EventBus, RuntimeRegistry,
     SessionEngine,
-};
-use hya_native_v3_wire::domain::{
-    AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind,
 };
 use hya_native_v3_wire::{
     dispatch::host::*,
@@ -433,11 +431,11 @@ async fn session_store_ranges_masks_observation_and_project_changes() {
             f.root,
             &Event::FilesChanged {
                 session: f.root,
-                message: hya_native_v3_wire::domain::MessageId::new(),
+                message: hya_domain::MessageId::new(),
                 call: None,
-                files: vec![hya_native_v3_wire::domain::revert::FileChange {
+                files: vec![hya_domain::revert::FileChange {
                     path: file.clone(),
-                    before: hya_native_v3_wire::domain::revert::FileState::Absent,
+                    before: hya_domain::revert::FileState::Absent,
                     observed: false,
                 }],
             },
@@ -979,7 +977,7 @@ async fn turn_and_model_clients_use_credit_and_admission_under_the_lease() {
         vec![
             vec![
                 FakeStep::Text("fixture".into()),
-                FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::Stop)
+                FakeStep::Finish(hya_domain::FinishReason::Stop)
             ];
             4
         ],
@@ -1426,7 +1424,7 @@ async fn extension_staging_commits_through_the_active_tool_result() {
                 name: "read".into(),
                 input: json!({"path":"hello.txt"}),
             },
-            FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
+            FakeStep::Finish(hya_domain::FinishReason::ToolCalls),
         ]],
         Some(stage),
     )
@@ -1626,8 +1624,8 @@ async fn fence_release_and_session_close_stop_kept_sidecars() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow::Result<()> {
+    use hya_domain::{ActorClaim, ActorEpoch, SESSION_FENCE_CLAIMS};
     use hya_engine::{ApiMethod, BundleApiCall};
-    use hya_native_v3_wire::domain::{ActorClaim, ActorEpoch, SESSION_FENCE_CLAIMS};
     use hya_tool::host_runtime::{HostRuntime, NativeToolResult, TurnStart, TurnStartRequest};
     use hya_tool::{
         Decision, InteractionPlane, PostWriteOutcome, QuestionAnswer, Tool, ToolCtx, ToolError,
@@ -1640,8 +1638,8 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
         fn name(&self) -> &str {
             "claim_probe"
         }
-        fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
-            hya_native_v3_wire::domain::ToolSchema {
+        fn schema(&self) -> hya_domain::ToolSchema {
+            hya_domain::ToolSchema {
                 name: self.name().into(),
                 description: "Assert nested actor claim".into(),
                 input_schema: json!({"type":"object"}),
@@ -1767,11 +1765,9 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
                     name: "v3_probe".into(),
                     input: json!({"path":"owned.txt"}),
                 },
-                FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
+                FakeStep::Finish(hya_domain::FinishReason::ToolCalls),
             ],
-            vec![FakeStep::Finish(
-                hya_native_v3_wire::domain::FinishReason::Stop,
-            )],
+            vec![FakeStep::Finish(hya_domain::FinishReason::Stop)],
         ]))),
     );
     let agent = AgentSpec {
@@ -2084,7 +2080,7 @@ async fn native_reducer_overrides_restore_and_v2_session_info_parity() {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use hya_native_v3_wire::domain::{MessageId, PartId, PartProjection, Role, ToolCallId};
+    use hya_domain::{MessageId, PartId, PartProjection, Role, ToolCallId};
     use tower::ServiceExt;
 
     let fixture = Fixture::new(vec![], None).await;
@@ -2279,7 +2275,7 @@ async fn unary_event_subscription_filters_replay_and_live_before_crossing_c_abi(
         },
         reducer_event(fixture.root, "live", json!("from live bus")),
     ] {
-        bus.publish(hya_native_v3_wire::domain::Envelope {
+        bus.publish(hya_domain::Envelope {
             seq: EventSeq(0),
             ts_millis: 0,
             event,
@@ -2371,7 +2367,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     assert_eq!(counts.handle, 0, "nonmatching agent crossed FFI");
 
     for seq in 1..=2560 {
-        chain.dispatch_event(&hya_native_v3_wire::domain::Envelope {
+        chain.dispatch_event(&hya_domain::Envelope {
             seq: EventSeq(seq),
             ts_millis: 0,
             event: Event::SessionTitled {
@@ -2387,7 +2383,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     );
 
     for seq in 2561..=2624 {
-        chain.dispatch_event(&hya_native_v3_wire::domain::Envelope {
+        chain.dispatch_event(&hya_domain::Envelope {
             seq: EventSeq(seq),
             ts_millis: 0,
             event: Event::TodosUpdated {
@@ -2510,12 +2506,12 @@ async fn v3_chat_params_projects_and_applies_compact_patch() {
     let chain = hya_engine::HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
     );
-    let message = hya_native_v3_wire::domain::MessageId::new();
+    let message = hya_domain::MessageId::new();
     let mut request = hya_core::kernel::request::request_with_messages(
         "original",
         vec![],
         &ModelRef::new("fake"),
-        vec![hya_native_v3_wire::domain::Message::System {
+        vec![hya_domain::Message::System {
             id: message,
             content: "x".repeat(2_000_000),
         }],
@@ -2546,7 +2542,7 @@ async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
                 name: "read".into(),
                 input: json!({"path": "hello.txt"}),
             },
-            FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
+            FakeStep::Finish(hya_domain::FinishReason::ToolCalls),
         ]],
         None,
         None,
@@ -2767,8 +2763,8 @@ async fn optional_calls_still_surface_other_failures() {
 
 #[tokio::test]
 async fn v3_remaining_interceptors_round_trip_over_ffi() {
+    use hya_domain::{FinishCause, MessageId, PartId, ToolCallId};
     use hya_engine::hooks::*;
-    use hya_native_v3_wire::domain::{FinishCause, MessageId, PartId, ToolCallId};
     let f = Fixture::new(vec![], None).await;
     let chain = HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
@@ -2897,7 +2893,7 @@ async fn v3_tool_before_directory_grant_is_reused_only_inside_its_directory() {
                 name: "read".into(),
                 input: json!({"path": "hello.txt"}),
             },
-            FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
+            FakeStep::Finish(hya_domain::FinishReason::ToolCalls),
         ]],
         None,
         None,
@@ -2934,8 +2930,8 @@ async fn v3_tool_before_directory_grant_is_reused_only_inside_its_directory() {
 
 #[tokio::test]
 async fn v3_observes_every_lifecycle_point_over_the_conduit() {
+    use hya_domain::{FinishReason, MessageId, Role};
     use hya_engine::hooks::*;
-    use hya_native_v3_wire::domain::{FinishReason, MessageId, Role};
     let f = Fixture::new(vec![], None).await;
     let chain = HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
@@ -2961,7 +2957,7 @@ async fn v3_observes_every_lifecycle_point_over_the_conduit() {
     .into_iter()
     .enumerate()
     {
-        chain.dispatch_event(&hya_native_v3_wire::domain::Envelope {
+        chain.dispatch_event(&hya_domain::Envelope {
             event,
             seq: EventSeq(seq as u64 + 1),
             ts_millis: 0,
@@ -3128,15 +3124,11 @@ async fn tool_batch_fixture(
             input,
         })
         .collect::<Vec<_>>();
-    step.push(FakeStep::Finish(
-        hya_native_v3_wire::domain::FinishReason::ToolCalls,
-    ));
+    step.push(FakeStep::Finish(hya_domain::FinishReason::ToolCalls));
     let providers = Arc::new(
         ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![
             step,
-            vec![FakeStep::Finish(
-                hya_native_v3_wire::domain::FinishReason::Stop,
-            )],
+            vec![FakeStep::Finish(hya_domain::FinishReason::Stop)],
         ]))),
     );
     let dir = tempfile::tempdir()?;
@@ -3217,23 +3209,18 @@ async fn v3_tool_step_batches_2560_calls() -> anyhow::Result<()> {
         )
         .await??;
         let wall = started.elapsed();
-        assert_eq!(finish, hya_native_v3_wire::domain::FinishReason::Stop);
+        assert_eq!(finish, hya_domain::FinishReason::Stop);
         let events = engine.replay(session).await?;
         let dispatch = events
             .iter()
             .rev()
-            .find(|row| {
-                matches!(
-                    row.event,
-                    hya_native_v3_wire::domain::Event::ToolCallRequested { .. }
-                )
-            })
+            .find(|row| matches!(row.event, hya_domain::Event::ToolCallRequested { .. }))
             .unwrap()
             .ts_millis;
         let mut seen = vec![false; CALLS];
         let mut last = dispatch;
         for row in &events {
-            if let hya_native_v3_wire::domain::Event::ToolResult { output, .. } = &row.event {
+            if let hya_domain::Event::ToolResult { output, .. } = &row.event {
                 let index = output["arg"]["n"].as_u64().unwrap() as usize;
                 assert!(!std::mem::replace(&mut seen[index], true));
                 last = row.ts_millis;
@@ -3275,8 +3262,7 @@ async fn v3_tool_cancel_batch_gets_terminal_records() -> anyhow::Result<()> {
         tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(run, stop) }).await?;
     assert!(matches!(
         result,
-        Ok(hya_native_v3_wire::domain::FinishReason::Cancelled)
-            | Err(hya_core::CoreError::Cancelled)
+        Ok(hya_domain::FinishReason::Cancelled) | Err(hya_core::CoreError::Cancelled)
     ));
     let metrics = client.tool_batch_metrics();
     assert!(metrics.submits > 0, "no batches submitted");
@@ -3287,10 +3273,10 @@ async fn v3_tool_cancel_batch_gets_terminal_records() -> anyhow::Result<()> {
     let mut errors = 0;
     for row in &events {
         match &row.event {
-            hya_native_v3_wire::domain::Event::ToolCallRequested { call, .. } => {
+            hya_domain::Event::ToolCallRequested { call, .. } => {
                 assert!(pending.insert(*call))
             }
-            hya_native_v3_wire::domain::Event::ToolError { call, .. } => {
+            hya_domain::Event::ToolError { call, .. } => {
                 assert!(pending.remove(call), "unexpected terminal error for {call}");
                 errors += 1;
             }
@@ -3322,14 +3308,12 @@ async fn v3_tool_effects_resolve_static_and_secondary_symlinks() -> anyhow::Resu
         engine.run_turn(session, &agent, CancellationToken::new()),
     )
     .await??;
-    assert_eq!(finish, hya_native_v3_wire::domain::FinishReason::Stop);
+    assert_eq!(finish, hya_domain::FinishReason::Stop);
     let events = engine.replay(session).await?;
     let conduits: Vec<_> = events
         .iter()
         .filter_map(|row| match &row.event {
-            hya_native_v3_wire::domain::Event::ToolResult { output, .. } => {
-                output["conduit"].as_u64()
-            }
+            hya_domain::Event::ToolResult { output, .. } => output["conduit"].as_u64(),
             _ => None,
         })
         .collect();
@@ -3346,19 +3330,17 @@ async fn v3_tool_effects_resolve_static_and_secondary_symlinks() -> anyhow::Resu
         engine.run_turn(session, &agent, CancellationToken::new()),
     )
     .await??;
-    assert_eq!(finish, hya_native_v3_wire::domain::FinishReason::Stop);
+    assert_eq!(finish, hya_domain::FinishReason::Stop);
     let events = engine.replay(session).await?;
     assert!(
-        events.iter().any(|row| matches!(
-            row.event,
-            hya_native_v3_wire::domain::Event::FilesChanged { .. }
-        )),
+        events
+            .iter()
+            .any(|row| matches!(row.event, hya_domain::Event::FilesChanged { .. })),
         "{:?}",
         events
             .iter()
             .filter_map(|row| match &row.event {
-                hya_native_v3_wire::domain::Event::ToolError { message_text, .. } =>
-                    Some(message_text),
+                hya_domain::Event::ToolError { message_text, .. } => Some(message_text),
                 _ => None,
             })
             .collect::<Vec<_>>()

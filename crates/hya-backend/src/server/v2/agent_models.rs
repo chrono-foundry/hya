@@ -9,7 +9,7 @@ use axum::routing::{get, put};
 
 use super::Json;
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 
 use crate::app::{AgentModelIdentity, PersistentAgentModelControl};
 use crate::server::ServerState;

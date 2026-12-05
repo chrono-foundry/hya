@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     ActorClaim, AgentName, ConfigGeneration, Event, FinishReason, MessageId, ModelRef, PartId,
     PartProjection, Projection, SessionId, TokenUsage, ToolSchema,
 };
@@ -476,14 +476,14 @@ impl RoundPrompt {
         initial_context: Option<String>,
         system: String,
         tools: Vec<ToolSchema>,
-        accounting: &hya_native_v3_wire::domain::context_tokens::TokenAccounting,
+        accounting: &hya_domain::context_tokens::TokenAccounting,
     ) -> Result<Self, CoreError> {
         let digests = prompt_digests(&system, &tools)?;
         let overhead_tokens = accounting.estimate_request(
             &[],
             Some(&system),
             &tools,
-            hya_native_v3_wire::domain::context::ReasoningReplayPolicy::None,
+            hya_domain::context::ReasoningReplayPolicy::None,
         );
         Ok(Self {
             generation,
@@ -669,11 +669,7 @@ impl EngineHarness<'_> {
 }
 
 impl ToolGate for EngineHarness<'_> {
-    fn begin_step(
-        &mut self,
-        step: u32,
-        mixed_order: Option<Vec<hya_native_v3_wire::domain::ToolCallId>>,
-    ) {
+    fn begin_step(&mut self, step: u32, mixed_order: Option<Vec<hya_domain::ToolCallId>>) {
         self.tool_gate().begin_step(step, mixed_order);
     }
 
@@ -952,7 +948,7 @@ impl Harness for EngineHarness<'_> {
                     &[],
                     Some(&self.prompt.system),
                     &request.tools,
-                    hya_native_v3_wire::domain::context::ReasoningReplayPolicy::None,
+                    hya_domain::context::ReasoningReplayPolicy::None,
                 );
             }
         } else {
@@ -1198,10 +1194,7 @@ impl Harness for EngineHarness<'_> {
     fn served_route(
         &self,
         model: &ModelRef,
-    ) -> Option<(
-        hya_native_v3_wire::domain::context::ReasoningReplayPolicy,
-        bool,
-    )> {
+    ) -> Option<(hya_domain::context::ReasoningReplayPolicy, bool)> {
         self.routes
             .resolved
             .get(model)?

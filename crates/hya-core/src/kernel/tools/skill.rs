@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::ToolSchema;
+use hya_domain::ToolSchema;
 use hya_tool::tool::obj_schema;
 use hya_tool::{Action, Resource, SkillCatalogOrigin, Tool, ToolCtx, ToolError};
 use serde::Deserialize;

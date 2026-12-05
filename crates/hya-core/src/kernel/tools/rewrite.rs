@@ -1,5 +1,5 @@
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::ToolSchema;
+use hya_domain::ToolSchema;
 use hya_tool::tool::obj_schema;
 use hya_tool::{Tool, ToolCtx, ToolError};
 use serde_json::{Value, json};

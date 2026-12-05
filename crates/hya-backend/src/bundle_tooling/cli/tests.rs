@@ -10,7 +10,7 @@ fn no_backend(_db: &str) -> BoxFuture<'_, Option<super::RunningBackend>> {
 async fn refresh_without_daemon_succeeds_without_starting_one() {
     let root = std::env::temp_dir().join(format!(
         "hya-cli-no-refresh-{}",
-        hya_native_v3_wire::domain::SessionId::new()
+        hya_domain::SessionId::new()
     ));
     std::fs::create_dir_all(&root).unwrap();
     let db = root.join("hya.db");
@@ -43,10 +43,8 @@ fn explicit_refresh_reports_all_sources_but_targeted_changes_only_the_target() {
 
 #[tokio::test]
 async fn hot_reload_cli_reports_refresh_response_errors() {
-    let root = std::env::temp_dir().join(format!(
-        "hya-cli-refresh-{}",
-        hya_native_v3_wire::domain::SessionId::new()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("hya-cli-refresh-{}", hya_domain::SessionId::new()));
     std::fs::create_dir_all(&root).unwrap();
     let db = root.join("hya.db");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

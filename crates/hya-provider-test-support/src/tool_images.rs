@@ -1,7 +1,7 @@
 //! Tool-result image attachment checks every image-capable protocol runs:
 //! images go only on the request right after their call, bounded to 2 MiB.
 
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Message, MessageId, ModelRef, Part, PartId, ToolCallId, ToolName, ToolPartState,
 };
 use hya_provider::{CompletionRequest, Protocol};

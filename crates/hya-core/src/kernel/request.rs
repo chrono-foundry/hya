@@ -1,6 +1,6 @@
-use hya_native_v3_wire::domain::bench::phase::Timer as PhaseTimer;
-use hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
-use hya_native_v3_wire::domain::{
+use hya_domain::bench::phase::Timer as PhaseTimer;
+use hya_domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
+use hya_domain::{
     Message, MessageProjection, ModelRef, Part, PartId, PartProjection, Projection, Role,
     ToolPartState,
 };
@@ -27,9 +27,9 @@ pub type AttachmentData = std::collections::HashMap<String, String>;
 pub fn request(
     view: &View<'_>,
     system: &str,
-    tools: Vec<hya_native_v3_wire::domain::ToolSchema>,
+    tools: Vec<hya_domain::ToolSchema>,
     model: &ModelRef,
-    agent: &hya_native_v3_wire::domain::AgentName,
+    agent: &hya_domain::AgentName,
     attachments: &AttachmentData,
     reasoning: Option<ReasoningEffort>,
 ) -> CompletionRequest {
@@ -45,7 +45,7 @@ pub fn request(
 /// Build a model request using the rendered messages from context preflight.
 pub fn request_with_messages(
     system: &str,
-    tools: Vec<hya_native_v3_wire::domain::ToolSchema>,
+    tools: Vec<hya_domain::ToolSchema>,
     model: &ModelRef,
     messages: Vec<Message>,
     reasoning: Option<ReasoningEffort>,
@@ -65,19 +65,19 @@ pub fn request_with_messages(
 /// Lowercase hex SHA-256 of the compact JSON array `[system, tools, messages]`
 /// with object keys sorted recursively and array order preserved.
 pub fn request_sha256(request: &CompletionRequest) -> Result<String, CoreError> {
-    let _t = PhaseTimer::new(hya_native_v3_wire::domain::bench::phase::REQUEST_HASH);
+    let _t = PhaseTimer::new(hya_domain::bench::phase::REQUEST_HASH);
     canonical::hash(request)
         .map_err(|error| CoreError::Invalid(format!("request content: {error}")))
 }
 
 /// Render visible messages with the resolved agent, model, and image data.
 pub fn projection_to_messages(
-    agent: &hya_native_v3_wire::domain::AgentName,
+    agent: &hya_domain::AgentName,
     projection: &Projection,
     model: &ModelRef,
     attachments: &AttachmentData,
 ) -> Vec<Message> {
-    let _t = PhaseTimer::new(hya_native_v3_wire::domain::bench::phase::MSGS_REBUILD);
+    let _t = PhaseTimer::new(hya_domain::bench::phase::MSGS_REBUILD);
     let messages = compacted_messages(projection);
     // The turn's message, also when a compaction folded it behind the marker.
     let latest_assistant = projection
@@ -130,7 +130,7 @@ pub fn projection_to_messages(
 
 fn render_message(
     row: &MessageProjection,
-    agent: &hya_native_v3_wire::domain::AgentName,
+    agent: &hya_domain::AgentName,
     model: &ModelRef,
     attachments: &AttachmentData,
     active: bool,
@@ -399,9 +399,7 @@ mod tests {
     #[test]
     fn streaming_request_digest_matches_legacy_canonical_json()
     -> Result<(), Box<dyn std::error::Error>> {
-        use hya_native_v3_wire::domain::{
-            FinishReason, MessageId, TokenUsage, ToolCallId, ToolSchema,
-        };
+        use hya_domain::{FinishReason, MessageId, TokenUsage, ToolCallId, ToolSchema};
         use serde_json::json;
         use sha2::{Digest, Sha256};
 
@@ -572,15 +570,13 @@ mod tests {
 
     #[test]
     fn request_keeps_in_flight_message_after_compaction_marker() {
-        use hya_native_v3_wire::domain::{
-            AgentName, CompactionStrategy, Envelope, Event, EventSeq, SessionKind,
-        };
-        let session = hya_native_v3_wire::domain::SessionId::new();
-        let user = hya_native_v3_wire::domain::MessageId::new();
-        let assistant = hya_native_v3_wire::domain::MessageId::new();
-        let marker = hya_native_v3_wire::domain::MessageId::new();
-        let marker_part = hya_native_v3_wire::domain::PartId::new();
-        let assistant_part = hya_native_v3_wire::domain::PartId::new();
+        use hya_domain::{AgentName, CompactionStrategy, Envelope, Event, EventSeq, SessionKind};
+        let session = hya_domain::SessionId::new();
+        let user = hya_domain::MessageId::new();
+        let assistant = hya_domain::MessageId::new();
+        let marker = hya_domain::MessageId::new();
+        let marker_part = hya_domain::PartId::new();
+        let assistant_part = hya_domain::PartId::new();
         let env = |seq, event| Envelope {
             seq: EventSeq(seq),
             ts_millis: 0,
@@ -703,11 +699,11 @@ mod tests {
     /// sent parts, and only on the message the request continues.
     #[test]
     fn request_skips_step_folded_parts_and_replays_kept_reasoning() {
-        use hya_native_v3_wire::domain::{
+        use hya_domain::{
             AgentName, CompactionStrategy, Envelope, Event, EventSeq, MessageId, PartId,
             SessionKind, StepCut,
         };
-        let session = hya_native_v3_wire::domain::SessionId::new();
+        let session = hya_domain::SessionId::new();
         let (user, assistant, marker) = (MessageId::new(), MessageId::new(), MessageId::new());
         let user_part = PartId::new();
         let marker_part = PartId::new();
@@ -852,7 +848,7 @@ mod tests {
     /// the request once the assistant records a newer part.
     #[test]
     fn kernel_notices_are_one_user_message_in_both_modes() {
-        use hya_native_v3_wire::domain::{
+        use hya_domain::{
             AgentName, ConfigGeneration, Envelope, Event, EventSeq, MessageId, PartId, SessionId,
             SessionKind,
         };
@@ -974,7 +970,7 @@ mod tests {
     /// marker, as `drive` does; minted before, the marker hides it.
     #[test]
     fn deadline_cut_notice_after_a_compaction_reaches_the_request() {
-        use hya_native_v3_wire::domain::{
+        use hya_domain::{
             AgentName, CompactionStrategy, ConfigGeneration, Envelope, Event, EventSeq, MessageId,
             PartId, SessionId, SessionKind, StepCut,
         };
@@ -1116,7 +1112,7 @@ mod tests {
     /// assistant records a newer part; a notice minted before it stays out.
     #[test]
     fn deadline_cut_notice_survives_a_native_compaction_of_the_turn() {
-        use hya_native_v3_wire::domain::{
+        use hya_domain::{
             AgentName, CompactionStrategy, ConfigGeneration, Envelope, Event, EventSeq, MessageId,
             PartId, SessionId, SessionKind,
         };
@@ -1283,7 +1279,7 @@ mod tests {
     /// continuation instead of the dropped-reasoning notice again.
     #[test]
     fn end_continuation_replaces_an_unanswered_reasoning_notice() {
-        use hya_native_v3_wire::domain::{
+        use hya_domain::{
             AgentName, Envelope, Event, EventSeq, MessageId, PartId, SessionId, SessionKind,
         };
         let session = SessionId::new();
@@ -1360,17 +1356,17 @@ mod tests {
 
     #[test]
     fn projection_to_messages_preserves_served_model_and_tool_provider_data() {
-        use hya_native_v3_wire::domain::{
+        use hya_domain::{
             AgentName, Envelope, Event, EventSeq, Role, SessionKind, TokenUsage, ToolCallId,
             ToolName, UsagePurpose,
         };
-        let session = hya_native_v3_wire::domain::SessionId::new();
-        let user = hya_native_v3_wire::domain::MessageId::new();
-        let assistant1 = hya_native_v3_wire::domain::MessageId::new();
-        let assistant2 = hya_native_v3_wire::domain::MessageId::new();
-        let part1 = hya_native_v3_wire::domain::PartId::new();
+        let session = hya_domain::SessionId::new();
+        let user = hya_domain::MessageId::new();
+        let assistant1 = hya_domain::MessageId::new();
+        let assistant2 = hya_domain::MessageId::new();
+        let part1 = hya_domain::PartId::new();
         let call1 = ToolCallId::new();
-        let part2 = hya_native_v3_wire::domain::PartId::new();
+        let part2 = hya_domain::PartId::new();
         let provider_meta = serde_json::json!({"call_id": "toolu_01ABC"});
         let env = |seq, event| Envelope {
             seq: EventSeq(seq),
@@ -1405,7 +1401,7 @@ mod tests {
                 Event::TextDelta {
                     session,
                     message: user,
-                    part: hya_native_v3_wire::domain::PartId::new(),
+                    part: hya_domain::PartId::new(),
                     delta: "hi".into(),
                 },
             ),

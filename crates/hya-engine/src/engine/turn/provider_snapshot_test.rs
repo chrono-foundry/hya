@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, Weak};
 
-use hya_native_v3_wire::domain::{FinishReason, MessageId, ModelRef, SessionId};
+use hya_domain::{FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderCatalogSnapshot, ProviderError,
     ProviderRouter,

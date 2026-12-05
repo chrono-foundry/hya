@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::{Action, Decision, Resource};
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     ActorClaim, AgentName, Envelope, FinishCause, FinishReason, MessageId, ModelRef, PartId,
     SessionId, ToolCallId,
 };

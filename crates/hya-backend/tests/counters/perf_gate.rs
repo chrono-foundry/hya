@@ -15,10 +15,10 @@ use eventsource_stream::Eventsource as _;
 use futures::TryStreamExt as _;
 use hya_backend::app::{InvocationPolicy, build_session_engine, config::EngineSettings};
 use hya_bundle::BuiltinBundleSelection;
-use hya_engine::{AgentSpec, BARE_AGENT_ID, CreateSession, SessionEngine};
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Envelope, Event, FinishReason, MessageId, ModelRef, SessionId, SessionKind,
 };
+use hya_engine::{AgentSpec, BARE_AGENT_ID, CreateSession, SessionEngine};
 use hya_provider::{Decoder as _, OpenAiChatDecoder, ProviderRouter};
 use hya_provider_test_support::{FakeProvider, FakeStep, oauth_round_retry_route};
 use hya_store::{ExitDrainReport, SessionStore, bench};
@@ -224,7 +224,7 @@ async fn measure(dir: &Path) -> anyhow::Result<BTreeMap<&'static str, u64>> {
 }
 
 async fn retry_body_serializations(dir: &Path) -> anyhow::Result<u64> {
-    use hya_native_v3_wire::domain::bench::phase;
+    use hya_domain::bench::phase;
 
     let (route, requests) = oauth_round_retry_route("fixture").await;
     let router = ProviderRouter::new().with_http(Arc::new(route));

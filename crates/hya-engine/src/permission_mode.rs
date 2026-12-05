@@ -3,7 +3,7 @@
 //! bundle-declared approver answer asks first (`<bundle-id>/<mode-id>`).
 //!
 //! The mode is event-sourced on the lineage root
-//! ([`hya_native_v3_wire::domain::Event::SessionPermissionModeSet`]) and folded into
+//! ([`hya_domain::Event::SessionPermissionModeSet`]) and folded into
 //! `SessionProjection.permission_mode`; descendants inherit the root's mode.
 //! The engine folds these events into the live mode of each session's policy.
 //! Subsequent checks see the switch through the session's [`PermissionPlane`].
@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{AgentName, SessionId};
+use hya_domain::{AgentName, SessionId};
 use hya_tool::{
     Action, Decision, PermissionInterceptor, PermissionModel, PermissionPlane, Resource,
 };

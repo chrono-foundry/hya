@@ -7,7 +7,7 @@ use hya_bundle::{
     AgentRole, Bundle, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent, PreparedResource,
     SourceFile,
 };
-use hya_native_v3_wire::domain::{AgentName, ToolName};
+use hya_domain::{AgentName, ToolName};
 use hya_tool::{
     Action, InvocationPolicy, Mode, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx,
     ToolError, ToolPermission, ToolRegistry,
@@ -2513,7 +2513,7 @@ fn project_binding_inherits_stateful_source_without_retaining_it_in_the_overlay(
 
     let workdir = PathBuf::from("/tmp/hya-stateful-project");
     let scope = CatalogScope::Project {
-        id: hya_native_v3_wire::domain::ProjectId::new(),
+        id: hya_domain::ProjectId::new(),
         roots: vec![workdir.clone()],
     };
     registry

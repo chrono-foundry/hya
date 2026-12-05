@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     ActorClaim, Envelope, Event, EventSeq, OwnerRunId, ProjectChanges, ProjectId, Projection,
     SessionId, now_millis,
 };
@@ -28,7 +28,7 @@ pub(crate) struct StagedEvent {
     pub(crate) on_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
-pub(super) type StagedCallKey = hya_native_v3_wire::domain::ToolCallId;
+pub(super) type StagedCallKey = hya_domain::ToolCallId;
 pub(super) type StagedEvents = Arc<Mutex<HashMap<(SessionId, StagedCallKey), Vec<StagedEvent>>>>;
 
 tokio::task_local! {
@@ -602,7 +602,7 @@ mod tests {
                 model: ModelRef::new("fake"),
                 project: None,
                 workdir: "/tmp".into(),
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
         };
         let root = create(None).await.unwrap();
@@ -687,7 +687,7 @@ mod tests {
         let a_last = first[0].seq;
         let owner = OwnerRunId::new();
         let request = |session: SessionId| hya_tool::host_runtime::BundleClaimRequest {
-            bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
+            bundle: hya_domain::SESSION_FENCE_CLAIMS.into(),
             resource_key: session.to_string(),
             owner_id: owner.as_uuid().to_string(),
             ttl_millis: 60_000,
@@ -706,10 +706,7 @@ mod tests {
         assert_eq!(store.read_events(b, None, None).await.unwrap().len(), 0);
         assert!(
             claims
-                .read_claim(
-                    hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
-                    &c.to_string()
-                )
+                .read_claim(hya_domain::SESSION_FENCE_CLAIMS, &c.to_string())
                 .await
                 .unwrap()
                 .is_none(),
@@ -719,11 +716,11 @@ mod tests {
         let lease = claims.acquire_claim(request(b)).await.unwrap();
         let fence = ActorClaim {
             actor_id: b,
-            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+            epoch: hya_domain::ActorEpoch::from_storage(lease.epoch),
             owner_run_id: owner,
         };
         let superseded = ActorClaim {
-            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch + 1),
+            epoch: hya_domain::ActorEpoch::from_storage(lease.epoch + 1),
             ..fence
         };
         let refused = store
@@ -755,10 +752,7 @@ mod tests {
         assert_eq!(store.read_events(b, None, None).await.unwrap().len(), 1);
         let held = |session: SessionId| async move {
             claims
-                .read_claim(
-                    hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
-                    &session.to_string(),
-                )
+                .read_claim(hya_domain::SESSION_FENCE_CLAIMS, &session.to_string())
                 .await
         };
         assert!(held(b).await.unwrap().is_none(), "the fence was released");
@@ -789,11 +783,11 @@ mod tests {
         assert!(cancel.is_cancelled());
         assert_eq!(
             engine.turn_gate.cancel_cause(session),
-            Some(hya_native_v3_wire::domain::FinishCause::Archived)
+            Some(hya_domain::FinishCause::Archived)
         );
         assert_eq!(
             finish_cause(Some("no such cause")),
-            hya_native_v3_wire::domain::FinishCause::Other
+            hya_domain::FinishCause::Other
         );
     }
 
@@ -931,11 +925,11 @@ mod tests {
         // 2. Session tree: list_child_sessions returns direct children (incl. archived, excl. grandchildren).
         let create = |parent| crate::CreateSession {
             parent,
-            agent: hya_native_v3_wire::domain::AgentName::new("hya-bare"),
-            model: hya_native_v3_wire::domain::ModelRef::new("fake"),
+            agent: hya_domain::AgentName::new("hya-bare"),
+            model: hya_domain::ModelRef::new("fake"),
             workdir: ".".into(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         };
         let root = engine.create(create(None)).await.unwrap();
         let child_a = engine.create(create(Some(root))).await.unwrap();
@@ -982,10 +976,10 @@ mod tests {
         assert!(page2[0].seq > page1[1].seq);
 
         // 4. commit_fenced rejects claim.actor_id != session.
-        let owner = hya_native_v3_wire::domain::OwnerRunId::new();
+        let owner = hya_domain::OwnerRunId::new();
         let lease = host
             .acquire_claim(BundleClaimRequest {
-                bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
+                bundle: hya_domain::SESSION_FENCE_CLAIMS.into(),
                 resource_key: child_a.to_string(),
                 owner_id: owner.as_uuid().to_string(),
                 ttl_millis: 60_000,
@@ -995,7 +989,7 @@ mod tests {
             .unwrap();
         let claim_for_a = ActorClaim {
             actor_id: child_a,
-            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+            epoch: hya_domain::ActorEpoch::from_storage(lease.epoch),
             owner_run_id: owner,
         };
         let mismatched = host
@@ -1034,8 +1028,7 @@ mod tests {
 
         // 6. StagedEventsGuard cleans up staged slots on drop without take().
         {
-            let guard =
-                engine.open_staged_events(root, hya_native_v3_wire::domain::ToolCallId::new());
+            let guard = engine.open_staged_events(root, hya_domain::ToolCallId::new());
             guard
                 .scope(async {
                     engine

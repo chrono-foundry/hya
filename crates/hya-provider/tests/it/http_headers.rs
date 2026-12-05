@@ -13,7 +13,7 @@ use std::{
 };
 
 use futures::StreamExt as _;
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     Event, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName, ToolSchema,
 };
 use hya_provider::{

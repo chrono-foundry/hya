@@ -25,9 +25,7 @@ use hya_backend::migration::tui_v1_to_v2::{
 use hya_backend::migration::{MigrationTargets, RunOptions, check_all, rollback, run_migration};
 use hya_bundle::prepare::prepare_package;
 use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
-use hya_native_v3_wire::domain::{
-    AgentName, MemberId, MessageId, OwnerRunId, PartId, Role, SessionId, ToolCallId,
-};
+use hya_domain::{AgentName, MemberId, MessageId, OwnerRunId, PartId, Role, SessionId, ToolCallId};
 use hya_store::SessionStore;
 
 /// Bundle owning the v2 team, member, and handoff events.
@@ -218,7 +216,7 @@ CREATE TABLE agent_effort_preference (
     let tool_call = ToolCallId::new();
     let member_id = MemberId::new();
     let wf_run = uuid::Uuid::now_v7();
-    let project_id = hya_native_v3_wire::domain::ProjectId::new().to_string();
+    let project_id = hya_domain::ProjectId::new().to_string();
 
     // Seed project + project_root + permission + preferences + file_blob.
     sqlx::query("INSERT INTO project (id, name, created_at, updated_at, archived) VALUES (?, 'Demo', 1000, 1000, 0)")
@@ -924,9 +922,7 @@ async fn imported_project_activity_uses_event_timestamps_and_excludes_empty_sess
     .fetch_one(&mut conn)
     .await
     .unwrap();
-    let project = project
-        .parse::<hya_native_v3_wire::domain::ProjectId>()
-        .unwrap();
+    let project = project.parse::<hya_domain::ProjectId>().unwrap();
     assert!(event_ts < metadata_ts);
     conn.close().await.unwrap();
 
@@ -952,7 +948,7 @@ async fn imported_project_activity_uses_event_timestamps_and_excludes_empty_sess
         .unwrap();
     assert_eq!(
         recent,
-        [hya_native_v3_wire::domain::ProjectSessionChange {
+        [hya_domain::ProjectSessionChange {
             session: root,
             updated_ms: event_ts
         }]
@@ -1156,21 +1152,20 @@ async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
 
         // Bundle events replay as their bundles' raw records; each bundle's
         // reducer folds them when that bundle is enabled.
-        let extension_in =
-            |envelopes: &[hya_native_v3_wire::domain::Envelope], owner: &str, kind: &str| {
-                envelopes
-                    .iter()
-                    .find_map(|envelope| match &envelope.event {
-                        hya_native_v3_wire::domain::Event::Extension {
-                            bundle,
-                            kind: k,
-                            payload,
-                            ..
-                        } if bundle == owner && k == kind => Some(payload.clone()),
-                        _ => None,
-                    })
-                    .unwrap()
-            };
+        let extension_in = |envelopes: &[hya_domain::Envelope], owner: &str, kind: &str| {
+            envelopes
+                .iter()
+                .find_map(|envelope| match &envelope.event {
+                    hya_domain::Event::Extension {
+                        bundle,
+                        kind: k,
+                        payload,
+                        ..
+                    } if bundle == owner && k == kind => Some(payload.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
         let extension = |owner: &str, kind: &str| extension_in(&root_envelopes, owner, kind);
         let compaction = |kind: &str| extension("hya/compaction", kind);
         let ctx_status = compaction("context_status");
@@ -1216,9 +1211,9 @@ async fn full_v1_migration_runtime_verification_and_sha256_rollback() {
         // `resident_actor_claim` -> `bundle_claim` + `bundle_state`
         let active_claim = store
             .get_bundle_claim_at(
-                hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+                hya_domain::SESSION_FENCE_CLAIMS,
                 &seeded.child_session.to_string(),
-                hya_native_v3_wire::domain::now_millis(),
+                hya_domain::now_millis(),
             )
             .await
             .unwrap()
@@ -1617,9 +1612,9 @@ fn all_26_v1_domain_event_tags_rewrite_into_valid_v2_extensions() {
             .unwrap()
             .expect("v1 domain event must rewrite");
         assert_eq!(matched, tag);
-        let decoded: hya_native_v3_wire::domain::Event = serde_json::from_str(&rewritten).unwrap();
+        let decoded: hya_domain::Event = serde_json::from_str(&rewritten).unwrap();
         match decoded {
-            hya_native_v3_wire::domain::Event::Extension {
+            hya_domain::Event::Extension {
                 session: got_session,
                 bundle,
                 kind,

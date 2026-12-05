@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
-use hya_native_v3_wire::domain::{ActorClaim, Event, SessionId};
+use hya_domain::{ActorClaim, Event, SessionId};
 
 use super::{SessionEngine, events::CachedObserverChains};
 use crate::hooks::activation_hook_generation;

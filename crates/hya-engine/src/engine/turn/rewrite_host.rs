@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hya_native_v3_wire::domain::{ActorClaim, Event, Message, ModelRef, Projection, SessionId};
+use hya_domain::{ActorClaim, Event, Message, ModelRef, Projection, SessionId};
 use hya_provider::{ProviderError, ProviderRouter, router::ResolvedRoute};
 use hya_tool::rewrite::{
     CompactionHooks, ModelHost, ModelWindow, SessionLog, ToolError, Transcript,

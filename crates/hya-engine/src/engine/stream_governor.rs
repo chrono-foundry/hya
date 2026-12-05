@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 use hya_tool::{ResolvedTool, ToolError, ToolPermission};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -814,9 +814,9 @@ mod tests {
             self.0
         }
 
-        fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
-            hya_native_v3_wire::domain::ToolSchema {
-                name: hya_native_v3_wire::domain::ToolName::new(self.0),
+        fn schema(&self) -> hya_domain::ToolSchema {
+            hya_domain::ToolSchema {
+                name: hya_domain::ToolName::new(self.0),
                 description: String::new(),
                 input_schema: serde_json::json!({"type": "object"}),
                 output_schema: None,
@@ -878,8 +878,8 @@ mod tests {
             .configure_stream_governor(governor(1, 1).state().policy)
             .unwrap();
         let agent = crate::AgentSpec {
-            name: hya_native_v3_wire::domain::AgentName::new("hya-main"),
-            model: hya_native_v3_wire::domain::ModelRef::new("fake"),
+            name: hya_domain::AgentName::new("hya-main"),
+            model: hya_domain::ModelRef::new("fake"),
             workdir: std::env::temp_dir(),
             system_prompt: String::new(),
             reasoning: None,
@@ -891,7 +891,7 @@ mod tests {
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
+                kind: hya_domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -964,7 +964,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(finish, hya_native_v3_wire::domain::FinishReason::Stop);
+        assert_eq!(finish, hya_domain::FinishReason::Stop);
         assert_eq!(provider.requests().len(), 6);
         let metrics = engine.stream_governor_metrics();
         assert_eq!(metrics.map(|tier| tier.steps.admitted), [2, 2, 2]);
@@ -999,7 +999,7 @@ mod tests {
         let events = engine.replay(session).await.unwrap();
         assert_eq!(events.iter().filter(|envelope| matches!(
             &envelope.event,
-            hya_native_v3_wire::domain::Event::ToolError { value, .. }
+            hya_domain::Event::ToolError { value, .. }
                 if value.as_ref().is_some_and(|value| value["error"]["type"] == "overloaded")
         )).count(), 2);
     }
@@ -1018,7 +1018,7 @@ mod tests {
                     model: agent.model.clone(),
                     workdir: agent.workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 })
                 .await
                 .unwrap();

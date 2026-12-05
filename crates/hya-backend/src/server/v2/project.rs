@@ -12,7 +12,7 @@ use super::Json;
 
 use crate::server::ServerState;
 use hya_api::v2 as pb;
-use hya_native_v3_wire::domain::ProjectId;
+use hya_domain::ProjectId;
 use hya_store::Project;
 
 use super::{V2Error, scope_directory};

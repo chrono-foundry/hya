@@ -41,7 +41,7 @@ type Result<T> = std::result::Result<T, CallError>;
 type Response<T> = Result<Request<T>>;
 
 /// A trusted peer reply containing explicit prepared extension events.
-pub type PreparedApiReply = (abi::BundleApiResult, Vec<hya_native_v3_wire::domain::Event>);
+pub type PreparedApiReply = (abi::BundleApiResult, Vec<hya_domain::Event>);
 
 /// Host adapter for scope-aware dispatch to a bundle API peer.
 pub trait PreparedApi: Send + Sync {
@@ -56,13 +56,13 @@ pub trait PreparedApi: Send + Sync {
 pub(super) type EventSource = dyn Fn(
         Arc<EventInterest>,
     ) -> std::result::Result<
-        tokio::sync::broadcast::Receiver<hya_native_v3_wire::domain::Envelope>,
+        tokio::sync::broadcast::Receiver<hya_domain::Envelope>,
         abi::HostError,
     > + Send
     + Sync;
 
 /// Predicate evaluated before the native subscriber buffers an event.
-pub(super) type EventInterest = dyn Fn(&hya_native_v3_wire::domain::Envelope) -> bool + Send + Sync;
+pub(super) type EventInterest = dyn Fn(&hya_domain::Envelope) -> bool + Send + Sync;
 
 struct Services {
     bundle: String,

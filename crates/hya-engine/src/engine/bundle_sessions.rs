@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use hya_native_v3_wire::domain::SessionId;
+use hya_domain::SessionId;
 
 use super::SessionEngine;
 use crate::runtime_registry::BundleSelection;
@@ -190,7 +190,7 @@ impl SessionEngine {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use hya_bundle::{Bundle, BundleCatalog};
-    use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
+    use hya_domain::{AgentName, ModelRef, SessionKind};
     use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
 
     use super::*;

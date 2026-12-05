@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_domain::{ToolName, ToolSchema};
 use hya_tool::{
     AliasVisibility, DuplicateName, ResolvedTool, Tool, ToolCtx, ToolError, ToolPermission,
     ToolRegistry, namespace_of, namespaced_name,

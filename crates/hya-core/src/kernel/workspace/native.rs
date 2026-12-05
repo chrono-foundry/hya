@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use hashlink::LinkedHashMap;
-use hya_native_v3_wire::domain::SessionId;
-use hya_native_v3_wire::domain::event::FileStamp;
+use hya_domain::SessionId;
+use hya_domain::event::FileStamp;
 use hya_store::DatabasePaths;
 
 const MAX_DIRTY: usize = 8192;

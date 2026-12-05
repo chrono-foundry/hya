@@ -5,10 +5,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use hya_domain::{AgentName, Event, FinishReason, ModelRef, SessionId, SessionKind};
 use hya_engine::AgentSpec;
-use hya_native_v3_wire::domain::{
-    AgentName, Event, FinishReason, ModelRef, SessionId, SessionKind,
-};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hya_store::SessionStore;
@@ -36,7 +34,7 @@ async fn perf_fanout() {
     // counts: SQLite trace + projection clone counting (slows the run); timing: phase timers only.
     let counts_mode = std::env::var("PERF_MODE").as_deref() == Ok("counts");
     let _bench = counts_mode.then(hya_store::bench::enable);
-    hya_native_v3_wire::domain::bench::phase::set_enabled(!counts_mode);
+    hya_domain::bench::phase::set_enabled(!counts_mode);
     let bash = std::env::var("PERF_TOOL").as_deref() == Ok("bash");
     let git_fixture = crate::engine::support::TestDir::new("perf-git");
     let gitdir = if bash {
@@ -149,7 +147,7 @@ async fn perf_fanout() {
                 reasoning: None,
             };
             let counts0 = hya_store::bench::snapshot();
-            let phases0 = hya_native_v3_wire::domain::bench::phase::snapshot();
+            let phases0 = hya_domain::bench::phase::snapshot();
             let started = Instant::now();
             let finish = engine
                 .run_turn(session, &agent, CancellationToken::new())
@@ -157,7 +155,7 @@ async fn perf_fanout() {
                 .unwrap();
             let wall = started.elapsed();
             let counts = hya_store::bench::snapshot();
-            let phases = hya_native_v3_wire::domain::bench::phase::snapshot();
+            let phases = hya_domain::bench::phase::snapshot();
             assert_eq!(finish, FinishReason::Stop);
             let log = store.replay(session).await.unwrap();
             let requested: Vec<i64> = log
@@ -174,7 +172,7 @@ async fn perf_fanout() {
             let dispatch = *requested.last().unwrap();
             // Completion time of results at quartiles, ms after dispatch: shape within one run.
             let q = |f: f64| results[((n as f64 * f) as usize).min(n - 1)] - dispatch;
-            let phase_txt = hya_native_v3_wire::domain::bench::phase::NAMES
+            let phase_txt = hya_domain::bench::phase::NAMES
                 .iter()
                 .enumerate()
                 .map(|(i, name)| {

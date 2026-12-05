@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::SessionId;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_domain::SessionId;
+use hya_domain::{ToolName, ToolSchema};
 use hya_tool::{
     Action, AskRequest, Decision, GrantScope, Invocation, InvocationPolicy, Mode, PermissionError,
     PermissionInterceptor, PermissionModel, PermissionPlane, PermissionRules, ProjectScope,

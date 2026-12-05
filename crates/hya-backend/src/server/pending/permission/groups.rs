@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use hya_native_v3_wire::domain::{MessageId, PermissionRequestId, SessionId, ToolCallId};
+use hya_domain::{MessageId, PermissionRequestId, SessionId, ToolCallId};
 use hya_tool::permission_batch::{ApprovalGroupKey, EffectClass};
 use hya_tool::{AskRequest, Decision};
 use tokio_util::sync::CancellationToken;

@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hya_native_v3_wire::domain::{Projection, SessionId, SessionKind};
+use hya_domain::{Projection, SessionId, SessionKind};
 use hya_tool::GrantScope;
 
 use super::SessionEngine;

@@ -127,7 +127,7 @@ async fn check_interrupted_route(
             model: agent.model.clone(),
             workdir: ".".into(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await?;
     engine.admit_user_prompt(session, "go".into()).await?;

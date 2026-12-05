@@ -37,6 +37,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-nati
 | Crate | Role |
 | --- | --- |
 | **`hya-native-v3-wire`** | ABI v3 wire codec and the domain model (`hya_native_v3_wire::domain`), which the ABI v3 bundle SDK also ships: newtyped IDs (`SessionId`, `MessageId`, …), canonical kernel `Event` + `Event::Extension` / `Envelope`, message parts, DTOs, and the deterministic `Projection` reducer (with `Projection::extensions`). |
+| **`hya-domain`** | The host's build of `crates/hya-native-v3-wire/src/domain`, compiled without the generated v3 contract so host crates need not wait for it. Host crates use `hya_domain`; values reach bundles only through the codec. |
 | **`hya-version`** | Host and ABI versions from `versions.toml` plus the build target and compiler; `paths` resolves config, data, state, and cache roots (`HYA_HOME` override, XDG directories, and `HOME` fallback). |
 | **`hya-api`** | Generated `proto/hya/v2` types (`prost` / `tonic` / `pbjson`), cursor helpers, and HTTP ↔ gRPC error-code table (`xtask -- gen-api`). |
 | **`hya-tool`** | `Tool` trait, `ToolRegistry` (enforcing permanently reserved `todo`/`rewrite`), `PermissionPlane`, symlink-safe multi-root `ProjectScope`, `HandleRouter` (`DynamicUriHandler`), slim single-agent `ToolCtx` (with optional parent session, agent roster, and post-write planes), and the `HostRuntime` trait behind the ABI v3 host services. No bundle domain plane (`project_activity` is a `hya/coding-extras` tool over the `project_changes` host RPC). |
@@ -73,7 +74,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-nati
 
 ```mermaid
 flowchart BT
-    Foundation["hya-native-v3-wire · hya-version · hya-api"]
+    Foundation["hya-native-v3-wire · hya-domain · hya-version · hya-api"]
     Planes["hya-tool · hya-provider · hya-store · hya-bundle"]
     Loader["hya-tool-loader · hya-bundle-trust"]
     Sidecars["hya-plugin (child_io · mcp) · hya-plugin-bun · hya-plugin-claude"]

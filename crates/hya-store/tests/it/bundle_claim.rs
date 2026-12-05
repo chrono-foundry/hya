@@ -298,7 +298,7 @@ async fn bundle_claim_takeover_requires_matching_runtime_owner_and_fences_prior_
             "hya/team",
             "resident:lead",
             "new-run",
-            hya_native_v3_wire::domain::OwnerRunId::new(),
+            hya_domain::OwnerRunId::new(),
             None,
             Some(&json!({"gen": 2})),
         )
@@ -306,7 +306,7 @@ async fn bundle_claim_takeover_requires_matching_runtime_owner_and_fences_prior_
         .expect_err("takeover requires matching runtime owner claim");
     assert!(matches!(unowned, StoreError::RuntimeOwnerClaimRequired));
 
-    let owner = hya_native_v3_wire::domain::OwnerRunId::new();
+    let owner = hya_domain::OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
     let (taken, prev_epoch) = store
         .takeover_bundle_claim(
@@ -325,20 +325,12 @@ async fn bundle_claim_takeover_requires_matching_runtime_owner_and_fences_prior_
 
     // Old owner can no longer pass fence inside a transaction.
     let mut tx = store.begin_transaction().await.unwrap();
-    let stale = SessionStore::fence_bundle_claim_in_tx_at(
-        &mut tx,
-        &old,
-        hya_native_v3_wire::domain::now_millis(),
-    )
-    .await
-    .expect_err("old epoch must be fenced");
+    let stale = SessionStore::fence_bundle_claim_in_tx_at(&mut tx, &old, hya_domain::now_millis())
+        .await
+        .expect_err("old epoch must be fenced");
     assert!(matches!(stale, StoreError::StaleBundleClaim { .. }));
-    SessionStore::fence_bundle_claim_in_tx_at(
-        &mut tx,
-        &taken,
-        hya_native_v3_wire::domain::now_millis(),
-    )
-    .await
-    .unwrap();
+    SessionStore::fence_bundle_claim_in_tx_at(&mut tx, &taken, hya_domain::now_millis())
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
 }

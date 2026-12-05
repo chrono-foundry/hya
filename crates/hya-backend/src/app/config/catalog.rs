@@ -775,7 +775,7 @@ pub async fn resolve(
         Some(value) if value.starts_with('@') => {
             let role = value.trim_start_matches('@');
             let categories = super::file::resolve_categories(&file)?;
-            let is_servable = |model: &hya_native_v3_wire::domain::ModelRef| {
+            let is_servable = |model: &hya_domain::ModelRef| {
                 let base = model
                     .as_str()
                     .split_once('#')
@@ -787,9 +787,9 @@ pub async fn resolve(
             categories
                 .resolve_servable(role, is_servable)
                 .map(|resolved| resolved.model)
-                .or_else(|| Some(hya_native_v3_wire::domain::ModelRef::new(value)))
+                .or_else(|| Some(hya_domain::ModelRef::new(value)))
         }
-        Some(value) => Some(hya_native_v3_wire::domain::ModelRef::new(value)),
+        Some(value) => Some(hya_domain::ModelRef::new(value)),
         None => None,
     };
     let catalog = Arc::new(ProviderCatalogSnapshot::build(

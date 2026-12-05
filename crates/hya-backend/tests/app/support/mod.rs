@@ -7,8 +7,8 @@ use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, OnceLock};
 
 use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
+use hya_domain::{MessageId, ModelRef, SessionId};
 use hya_engine::RuntimeRegistry;
-use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId};
 use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
 use hya_provider_test_support::FakeProvider;
 use hya_tool::ToolRegistry;

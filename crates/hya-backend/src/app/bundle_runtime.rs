@@ -198,10 +198,7 @@ impl hya_engine::RuntimeSourceOwner for BundleOwner {
             #[cfg(unix)]
             if let Some(native) = &self.native {
                 for service in &native.services {
-                    if let Err(error) = service
-                        .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)
-                        .await
-                    {
+                    if let Err(error) = service.stop(hya_domain::FinishCause::Shutdown).await {
                         tracing::warn!(service = service.name(), %error, "native v3 service stop failed");
                     }
                 }
@@ -227,7 +224,7 @@ impl hya_engine::RuntimeSourceOwner for BundleOwner {
 fn materialize(bundle: &Bundle) -> Result<MaterializedRoot, CoreError> {
     let root = std::env::temp_dir().join(format!(
         "hya-bundle-runtime-{}",
-        hya_native_v3_wire::domain::SessionId::new()
+        hya_domain::SessionId::new()
     ));
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -890,7 +887,7 @@ mod tests {
     fn test_config(bundle_id: &str) -> BundleConfigLocation {
         let root = std::env::temp_dir().join(format!(
             "hya-bundle-config-{}",
-            hya_native_v3_wire::domain::SessionId::new()
+            hya_domain::SessionId::new()
         ));
         crate::app::bundle_config::bundle_config_location(
             &root.join("hya/config.toml"),
@@ -905,7 +902,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let report = std::env::temp_dir().join(format!(
             "hya-bundle-mcp-env-{}.txt",
-            hya_native_v3_wire::domain::SessionId::new()
+            hya_domain::SessionId::new()
         ));
         let script = r#"import json,os,sys
 report = "|".join([

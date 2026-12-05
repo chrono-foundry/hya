@@ -15,15 +15,15 @@ use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::{StreamExt as _, stream};
 use hya_core::CoreError;
+use hya_domain::{
+    ActorClaim, ActorEpoch, AgentName, Envelope, Event, FinishCause, FinishReason, MessageId,
+    ModelRef, PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState,
+    ToolSchema,
+};
 use hya_engine::{
     AgentSpec, BoundSidecarFactory, CreateSession, DrivenTurn, EventBus, FencedSidecars,
     RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
-};
-use hya_native_v3_wire::domain::{
-    ActorClaim, ActorEpoch, AgentName, Envelope, Event, FinishCause, FinishReason, MessageId,
-    ModelRef, PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState,
-    ToolSchema,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, DevProvider, EventStream, Provider, ProviderError,
@@ -456,7 +456,7 @@ async fn make_session(engine: &SessionEngine, parent: Option<SessionId>, agent: 
             model: ModelRef::new("hya/offline"),
             workdir: "/tmp".into(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap()
@@ -1357,7 +1357,7 @@ async fn permission_pending_user_edit_snapshot_boundary() {
                     _ => None,
                 })
                 .unwrap();
-            let hya_native_v3_wire::domain::FileState::Stored { hash, .. } = before else {
+            let hya_domain::FileState::Stored { hash, .. } = before else {
                 panic!("{before:?}")
             };
             assert_eq!(
@@ -1410,7 +1410,7 @@ async fn acquire_fence(store: &SessionStore, session: SessionId) -> ActorClaim {
     let owner = OwnerRunId::new();
     let claim = store
         .acquire_bundle_claim(
-            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+            hya_domain::SESSION_FENCE_CLAIMS,
             &session.to_string(),
             &owner.as_uuid().to_string(),
             None,
@@ -1433,7 +1433,7 @@ async fn take_over_fence(
 ) -> ActorClaim {
     let (claim, _) = store
         .takeover_bundle_claim(
-            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
+            hya_domain::SESSION_FENCE_CLAIMS,
             &session.to_string(),
             &owner.as_uuid().to_string(),
             owner,
@@ -1741,7 +1741,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
                 role: Role::Assistant,
                 finish: FinishReason::Stop,
                 cause: None,
-                tokens: Some(hya_native_v3_wire::domain::TokenUsage {
+                tokens: Some(hya_domain::TokenUsage {
                     input: 11,
                     output: 7,
                     ..Default::default()

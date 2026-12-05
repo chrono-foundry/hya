@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use hya_domain::{Event, SessionKind};
 use hya_engine::TurnLease;
-use hya_native_v3_wire::domain::{Event, SessionKind};
 use tower::ServiceExt as _;
 
 use crate::server::AppState;
@@ -248,7 +248,7 @@ async fn busy_tracker_closes_an_engine_turn_that_errors_before_assistant_start()
             .any(|entry| matches!(
                 entry.event,
                 Event::MessageStarted {
-                    role: hya_native_v3_wire::domain::Role::Assistant,
+                    role: hya_domain::Role::Assistant,
                     ..
                 }
             ))

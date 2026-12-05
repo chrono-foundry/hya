@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use hya_native_v3_wire::domain::ToolSchema;
+use hya_domain::ToolSchema;
 use serde_json::{Map, Value};
 
 /// Nested `$ref`s resolved before a type collapses to `any`.
@@ -224,7 +224,7 @@ fn dedup_join(mut parts: Vec<String>, join: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hya_native_v3_wire::domain::ToolName;
+    use hya_domain::ToolName;
     use serde_json::json;
 
     use super::*;

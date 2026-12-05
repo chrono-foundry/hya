@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_domain::{ToolName, ToolSchema};
 use hya_tool::handle::{
     ArtifactId, HandleError, HandleRef, HandleRouter, HandleScheme, Projection, SchemeBinding,
     SchemeDispatch, SchemeHandler, SchemeReadTool, SchemeRegistry, SchemeRegistryError,

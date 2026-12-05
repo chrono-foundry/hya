@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::ToolSchema;
+use hya_domain::ToolSchema;
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -403,7 +403,7 @@ mod tests {
 
         fn schema(&self) -> ToolSchema {
             ToolSchema {
-                name: hya_native_v3_wire::domain::ToolName::new("stub__tool"),
+                name: hya_domain::ToolName::new("stub__tool"),
                 description: String::new(),
                 input_schema: json!({"type": "object"}),
                 output_schema: None,

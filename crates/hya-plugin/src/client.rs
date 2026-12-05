@@ -33,7 +33,7 @@ use crate::messages::{
 use crate::protocol::{
     Frame, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, codes,
 };
-use hya_native_v3_wire::domain::{SessionId, ToolCallId};
+use hya_domain::{SessionId, ToolCallId};
 
 /// Default timeout for ordinary host→plugin requests (30s).
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -964,8 +964,8 @@ mod tests {
             entered: tokio::sync::Notify::new(),
             dropped: std::sync::Mutex::new(Some(dropped)),
         });
-        let session = hya_native_v3_wire::domain::SessionId::new();
-        let call = hya_native_v3_wire::domain::ToolCallId::new();
+        let session = hya_domain::SessionId::new();
+        let call = hya_domain::ToolCallId::new();
         let _lease = client
             .register_capability(Some(session), call, capability.clone())
             .unwrap();
@@ -1049,8 +1049,8 @@ mod tests {
             let client = PluginClient::new(client_reader, client_writer);
             let mut lines = BufReader::new(server_reader).lines();
 
-            let session = hya_native_v3_wire::domain::SessionId::new();
-            let call = hya_native_v3_wire::domain::ToolCallId::new();
+            let session = hya_domain::SessionId::new();
+            let call = hya_domain::ToolCallId::new();
             let outer = tokio::spawn({
                 let client = client.clone();
                 async move {
@@ -1305,8 +1305,8 @@ for line in sys.stdin:
         });
         let slow = client.call_tool(
             "slow",
-            hya_native_v3_wire::domain::SessionId::new(),
-            hya_native_v3_wire::domain::ToolCallId::new(),
+            hya_domain::SessionId::new(),
+            hya_domain::ToolCallId::new(),
             json!({}),
             Some(capability.clone()),
             Duration::from_millis(500),
@@ -1369,8 +1369,8 @@ for line in sys.stdin:
                                 client
                                     .call_tool(
                                         "outer",
-                                        hya_native_v3_wire::domain::SessionId::new(),
-                                        hya_native_v3_wire::domain::ToolCallId::new(),
+                                        hya_domain::SessionId::new(),
+                                        hya_domain::ToolCallId::new(),
                                         json!({}),
                                         Some(handler),
                                         super::DEFAULT_CALL_TIMEOUT,

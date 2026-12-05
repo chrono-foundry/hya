@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::ModelRef;
+use hya_domain::ModelRef;
 use hya_provider::ReasoningEffort;
 
 /// Origin of an effective reasoning effort selection.

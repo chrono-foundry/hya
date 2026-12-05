@@ -991,7 +991,7 @@ fn validate_provenance(
 
 async fn write_candidate(
     transaction: &mut Transaction<'_, Sqlite>,
-    identity: &hya_native_v3_wire::domain::bundle::BundleIdentity,
+    identity: &hya_domain::bundle::BundleIdentity,
     candidate: BundleInstallCandidate,
     provenance: Option<BundleInstallProvenance>,
 ) -> Result<(), BundleRegistryError> {

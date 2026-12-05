@@ -33,8 +33,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hya_native_v3_wire::domain::event::FileStamp;
-use hya_native_v3_wire::domain::{Event, FileChange, FileState, MessageId, SessionId, ToolCallId};
+use hya_domain::event::FileStamp;
+use hya_domain::{Event, FileChange, FileState, MessageId, SessionId, ToolCallId};
 use hya_store::{FileBlob, SessionStore};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1368,11 +1368,11 @@ mod tests {
                 &Event::SessionCreated {
                     session,
                     parent: None,
-                    agent: hya_native_v3_wire::domain::AgentName::new("build"),
-                    model: hya_native_v3_wire::domain::ModelRef::new("fake"),
+                    agent: hya_domain::AgentName::new("build"),
+                    model: hya_domain::ModelRef::new("fake"),
                     workdir: workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 },
             )
             .await
@@ -1816,11 +1816,11 @@ mod tests {
                 &Event::SessionCreated {
                     session,
                     parent: None,
-                    agent: hya_native_v3_wire::domain::AgentName::new("build"),
-                    model: hya_native_v3_wire::domain::ModelRef::new("fake"),
+                    agent: hya_domain::AgentName::new("build"),
+                    model: hya_domain::ModelRef::new("fake"),
                     workdir: workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 },
             )
             .await
@@ -1944,11 +1944,11 @@ mod tests {
                 &Event::SessionCreated {
                     session,
                     parent: None,
-                    agent: hya_native_v3_wire::domain::AgentName::new("build"),
-                    model: hya_native_v3_wire::domain::ModelRef::new("fake"),
+                    agent: hya_domain::AgentName::new("build"),
+                    model: hya_domain::ModelRef::new("fake"),
                     workdir: workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 },
             )
             .await
@@ -2011,11 +2011,11 @@ mod tests {
                 &Event::SessionCreated {
                     session,
                     parent: None,
-                    agent: hya_native_v3_wire::domain::AgentName::new("build"),
-                    model: hya_native_v3_wire::domain::ModelRef::new("fake"),
+                    agent: hya_domain::AgentName::new("build"),
+                    model: hya_domain::ModelRef::new("fake"),
                     workdir: workdir.to_string_lossy().into_owned(),
                     project: None,
-                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                    kind: hya_domain::SessionKind::Project,
                 },
             )
             .await

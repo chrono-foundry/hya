@@ -314,7 +314,7 @@ mod tests {
         env.set("HYA_BUNDLE_TEST_VALUE", "from-env");
         let root = std::env::temp_dir().join(format!(
             "hya-bundle-config-{}",
-            hya_native_v3_wire::domain::SessionId::new()
+            hya_domain::SessionId::new()
         ));
         let base = root.join("config.toml");
         let resolver = BundleConfigResolver::new(base.clone(), BTreeMap::new());

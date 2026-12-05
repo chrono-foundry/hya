@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, ProjectId, SessionId};
+use hya_domain::{Envelope, Event, EventSeq, ProjectId, SessionId};
 use sqlx::Row;
 
 use crate::{SessionStore, StoreError, decode_session_key};

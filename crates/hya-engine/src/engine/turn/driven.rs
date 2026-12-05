@@ -9,7 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use hya_native_v3_wire::domain::{ActorClaim, AgentName, FinishReason, MessageId, SessionId};
+use hya_domain::{ActorClaim, AgentName, FinishReason, MessageId, SessionId};
 use hya_tool::{AgentDef, ResolvedTool};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;

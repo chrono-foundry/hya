@@ -1,8 +1,8 @@
 //! E6 measures event hub fan-out with one subscriber per session.
 
 use super::*;
+use hya_domain::{AgentName, Event, MessageId, ModelRef, PartId};
 use hya_engine::{AgentCatalog, AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
-use hya_native_v3_wire::domain::{AgentName, Event, MessageId, ModelRef, PartId};
 use hya_provider::ProviderRouter;
 use hya_tool::{PermissionPlane, PermissionRules};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,18 +90,16 @@ async fn hub_cost_per_event() {
                     }
                 }
                 let session = sessions[(i as usize) % subscribers];
-                st.engine
-                    .bus()
-                    .publish(hya_native_v3_wire::domain::Envelope {
-                        seq: hya_native_v3_wire::domain::EventSeq(0),
-                        ts_millis: 0,
-                        event: Event::TextDelta {
-                            session,
-                            message,
-                            part,
-                            delta: " tok".into(),
-                        },
-                    });
+                st.engine.bus().publish(hya_domain::Envelope {
+                    seq: hya_domain::EventSeq(0),
+                    ts_millis: 0,
+                    event: Event::TextDelta {
+                        session,
+                        message,
+                        part,
+                        delta: " tok".into(),
+                    },
+                });
             }
             while delivered.load(Ordering::Relaxed) < events && resyncs.load(Ordering::Relaxed) == 0
             {

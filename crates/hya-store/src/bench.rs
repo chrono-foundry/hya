@@ -14,7 +14,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// connections install the SQLite trace hook.
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
-    hya_native_v3_wire::domain::bench::set_enabled(enabled);
+    hya_domain::bench::set_enabled(enabled);
 }
 
 /// Return whether benchmark instrumentation is currently enabled.
@@ -40,7 +40,7 @@ impl Drop for BenchGuard {
 #[must_use]
 pub fn enable() -> BenchGuard {
     let prev = ENABLED.swap(true, Ordering::Relaxed);
-    hya_native_v3_wire::domain::bench::set_enabled(true);
+    hya_domain::bench::set_enabled(true);
     BenchGuard { prev }
 }
 
@@ -78,7 +78,7 @@ pub fn snapshot() -> Counts {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (projection_clones, projection_clone_bytes, mail_clone_bytes) =
-        hya_native_v3_wire::domain::bench::snapshot();
+        hya_domain::bench::snapshot();
     Counts {
         projection_clones,
         projection_clone_bytes,
@@ -351,10 +351,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let _guard = crate::file_store_test_lock().await;
         let _bench = super::enable();
-        let path = std::env::temp_dir().join(format!(
-            "hya-counter-{}.db",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hya-counter-{}.db", hya_domain::SessionId::new()));
         let store = crate::SessionStore::connect(path.to_str().ok_or("path")?).await?;
         super::warm(&store).await?;
         let before_sql = super::snapshot();
@@ -362,15 +360,15 @@ mod tests {
             .execute(&store.writer_pool)
             .await?;
         assert_eq!(super::snapshot().statements - before_sql.statements, 2);
-        let session = hya_native_v3_wire::domain::SessionId::new();
-        let event = hya_native_v3_wire::domain::Event::SessionCreated {
+        let session = hya_domain::SessionId::new();
+        let event = hya_domain::Event::SessionCreated {
             session,
             parent: None,
             agent: "bench".into(),
             model: "fake".into(),
             workdir: "é's workspace".into(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         };
         let before = super::snapshot();
         store
@@ -401,12 +399,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let _guard = crate::file_store_test_lock().await;
         assert!(!super::is_enabled());
-        assert!(!hya_native_v3_wire::domain::bench::is_enabled());
+        assert!(!hya_domain::bench::is_enabled());
         let before = super::snapshot();
-        let _cloned = hya_native_v3_wire::domain::Projection::default().clone();
+        let _cloned = hya_domain::Projection::default().clone();
         let path = std::env::temp_dir().join(format!(
             "hya-counter-disabled-{}.db",
-            hya_native_v3_wire::domain::SessionId::new()
+            hya_domain::SessionId::new()
         ));
         let store = crate::SessionStore::connect(path.to_str().ok_or("path")?).await?;
         super::warm(&store).await?;

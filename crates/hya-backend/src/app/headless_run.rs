@@ -9,10 +9,8 @@
 
 use anyhow::Context as _;
 use hya_core::CoreError;
+use hya_domain::{FinishReason, MessageId, PartProjection, Projection, Role, SessionId};
 use hya_engine::{AdmittedTurn, AgentSpec, SessionEngine};
-use hya_native_v3_wire::domain::{
-    FinishReason, MessageId, PartProjection, Projection, Role, SessionId,
-};
 use hya_tool::deadline::{RunDeadline, Stage};
 use hya_tool::host_runtime::{HeadlessRunPhase, TurnStart};
 use tokio_util::sync::CancellationToken;
@@ -533,7 +531,7 @@ fn called_any_tool(projection: &Projection, since: MessageId) -> bool {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::{
+    use hya_domain::{
         MessageProjection, PartId, TodoItem, TodoStatus, ToolCallId, ToolName, ToolPartState,
     };
 
@@ -863,10 +861,10 @@ mod tests {
     }
 
     fn apply_step(projection: &mut Projection, message: MessageId, step: u32) {
-        projection.apply(&hya_native_v3_wire::domain::Envelope {
-            seq: hya_native_v3_wire::domain::EventSeq(0),
+        projection.apply(&hya_domain::Envelope {
+            seq: hya_domain::EventSeq(0),
             ts_millis: 0,
-            event: hya_native_v3_wire::domain::Event::StepStarted {
+            event: hya_domain::Event::StepStarted {
                 session: SessionId::new(),
                 message,
                 step,

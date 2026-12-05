@@ -8,7 +8,7 @@ use super::*;
 )]
 #[path = "../../../../hya-native-v3-wire/src/codec.rs"]
 mod shared;
-use hya_native_v3_wire::domain as p;
+use hya_domain as domain;
 pub use shared::*;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -49,9 +49,9 @@ pub(super) fn path_bytes(path: &Path) -> Vec<u8> {
 /// Attached (JSON) events are host-encoded only and cannot be appended.
 pub fn decode_event<M>(
     packet: &Request<M>,
-    session: p::SessionId,
+    session: domain::SessionId,
     value: w::Event,
-) -> Result<p::Event> {
+) -> Result<domain::Event> {
     if matches!(value.payload, Some(w::event::Payload::AttachedEvent(_))) {
         return Err(invalid(
             "this event cannot be appended through the host interface",
@@ -60,8 +60,8 @@ pub fn decode_event<M>(
     shared::decode_event(packet, session, value)
 }
 
-pub(super) fn decode_http(value: i32) -> Result<p::bundle::ApiMethod> {
-    use p::bundle::ApiMethod as Domain;
+pub(super) fn decode_http(value: i32) -> Result<domain::bundle::ApiMethod> {
+    use domain::bundle::ApiMethod as Domain;
     use w::HttpMethod as Wire;
     Ok(match Wire::try_from(value) {
         Ok(Wire::Get) => Domain::Get,

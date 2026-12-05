@@ -1,6 +1,6 @@
 use super::*;
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{MessageId, SessionId};
+use hya_domain::{MessageId, SessionId};
 use hya_native_v3_wire::{
     dispatch::bundle::{admission, commit_observer},
     wire::bundle,

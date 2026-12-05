@@ -2,10 +2,11 @@
 //!
 //! One source compiled twice: as `hya_native_v3_wire::conversion` for bundles and
 //! inside the host's `hya_tool_loader`. Each includer names its concrete
-//! `Attachment` type in the parent module, so packet types infer as before.
+//! `Attachment` type and its `domain` model in the parent module, so packet
+//! types infer as before.
 
 use super::Attachment;
-use hya_native_v3_wire::domain as p;
+use super::domain as p;
 use hya_native_v3_wire::ffi::{MEDIA_JSON, MEDIA_TEXT, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT};
 use hya_native_v3_wire::rpc::{CallError, Packet};
 use hya_native_v3_wire::wire as w;

@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::event::FileStamp;
-use hya_native_v3_wire::domain::{
+use hya_domain::event::FileStamp;
+use hya_domain::{
     ActorClaim, AgentName, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId,
     SessionKind, ToolCallId, ToolSchema,
 };
@@ -671,7 +671,7 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use hya_native_v3_wire::domain::ToolName;
+    use hya_domain::ToolName;
     use hya_provider::ProviderRouter;
     use hya_provider_test_support::{FakeProvider, FakeStep};
     use hya_store::SessionStore;

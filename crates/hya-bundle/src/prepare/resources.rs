@@ -8,7 +8,7 @@ use crate::{
     AgentRole, Bundle, BundleError, PreparedAgent, PreparedJsRuntimeMode, PreparedNativeCapability,
     PreparedProcessExtension, PreparedResource, PreparedRuntime, PreparedRuntimeKind,
 };
-use hya_native_v3_wire::domain::AgentName;
+use hya_domain::AgentName;
 
 use crate::prepare::parse::{read_text_reference, split_markdown};
 use crate::prepare::source::{
@@ -727,7 +727,7 @@ fn prepare_hook_resources(
                 ));
             }
             if tool_point && matches!(entry.handler, SourceHookHandler::Native { .. }) {
-                hya_native_v3_wire::domain::hook_matcher::HookMatcher::parse(
+                hya_domain::hook_matcher::HookMatcher::parse(
                     entry.matcher.as_deref().unwrap_or("*"),
                     entry.event == "tool.execute.after",
                 )

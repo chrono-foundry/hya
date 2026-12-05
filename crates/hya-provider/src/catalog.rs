@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use hya_native_v3_wire::domain::ModelRef;
+use hya_domain::ModelRef;
 
 use crate::ProviderModel;
 

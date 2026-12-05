@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use hya_native_v3_wire::domain::{ModelRef, Projection, Role};
+use hya_domain::{ModelRef, Projection, Role};
 use hya_provider::ReasoningEffort;
 use hya_tool::{NAMESPACE_SEPARATOR, ToolRegistrySnapshot};
 
@@ -34,7 +34,7 @@ pub(super) fn system_prompt(
     agent: &AgentSpec,
     workdir: &Path,
     initial_context: Option<&str>,
-    tools: &[hya_native_v3_wire::domain::ToolSchema],
+    tools: &[hya_domain::ToolSchema],
     registry: &ToolRegistrySnapshot,
 ) -> String {
     let offered = |name: &str| tools.iter().any(|schema| schema.name.as_str() == name);
@@ -69,7 +69,7 @@ pub(super) fn system_prompt(
 /// JSON-serialized tool schema list.
 pub(super) fn prompt_digests(
     system: &str,
-    tools: &[hya_native_v3_wire::domain::ToolSchema],
+    tools: &[hya_domain::ToolSchema],
 ) -> Result<(String, String), hya_core::CoreError> {
     use sha2::{Digest, Sha256};
     let tools = serde_json::to_vec(tools)
@@ -121,7 +121,7 @@ pub(super) fn filtered_tool_schemas(
     visibility: &ToolVisibilityOutcome,
     code: Option<&CodeTool>,
     model: &ModelRef,
-) -> Vec<hya_native_v3_wire::domain::ToolSchema> {
+) -> Vec<hya_domain::ToolSchema> {
     let offered = offered_tool_schemas(resources, visibility, model);
     let Some(code) = code_in_effect(&offered, code) else {
         return offered;
@@ -167,7 +167,7 @@ fn offered_tool_schemas(
     resources: &CompiledResourceView,
     visibility: &ToolVisibilityOutcome,
     model: &ModelRef,
-) -> Vec<hya_native_v3_wire::domain::ToolSchema> {
+) -> Vec<hya_domain::ToolSchema> {
     resources
         .tool_schemas()
         .into_iter()
@@ -183,7 +183,7 @@ fn offered_tool_schemas(
 }
 
 fn code_in_effect<'a>(
-    offered: &[hya_native_v3_wire::domain::ToolSchema],
+    offered: &[hya_domain::ToolSchema],
     code: Option<&'a CodeTool>,
 ) -> Option<&'a CodeTool> {
     code.filter(|code| {
@@ -197,7 +197,7 @@ fn code_in_effect<'a>(
 /// `name` is behind it: not in the round's `offered` schemas while the Code
 /// Mode tool is, and code-only or every tool is behind it.
 pub(super) fn hidden_behind<'a>(
-    offered: &[hya_native_v3_wire::domain::ToolSchema],
+    offered: &[hya_domain::ToolSchema],
     code: Option<&'a CodeTool>,
     name: &str,
     code_only: bool,
@@ -217,7 +217,7 @@ const DECLARATION_BUDGET: usize = 12_000;
 /// What the exclusive Code Mode tool's description says about the tools the
 /// model is not offered: it is the model's way to learn their names and
 /// arguments without a call.
-fn declared_tools_section(declared: &[hya_native_v3_wire::domain::ToolSchema]) -> String {
+fn declared_tools_section(declared: &[hya_domain::ToolSchema]) -> String {
     let mut declarations = String::new();
     let mut undeclared = Vec::new();
     for schema in declared {
@@ -366,7 +366,7 @@ mod tests {
             hya_core::kernel::tools::todo_schema(),
         ]);
         let spec = AgentSpec {
-            name: hya_native_v3_wire::domain::AgentName::new(agent),
+            name: hya_domain::AgentName::new(agent),
             model,
             system_prompt: "AGENT PROMPT".to_string(),
             workdir: "/work".into(),
@@ -604,8 +604,8 @@ mod tests {
 
     #[test]
     fn hidden_tools_past_the_budget_are_named_only() {
-        let tool = |name: &str, size: usize| hya_native_v3_wire::domain::ToolSchema {
-            name: hya_native_v3_wire::domain::ToolName::new(name),
+        let tool = |name: &str, size: usize| hya_domain::ToolSchema {
+            name: hya_domain::ToolName::new(name),
             description: "x".repeat(size),
             input_schema: serde_json::json!({"type": "object"}),
             output_schema: None,

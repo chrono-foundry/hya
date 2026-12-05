@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, SessionId,
     TokenUsage, ToolCallId, ToolName, ToolPartState,
 };

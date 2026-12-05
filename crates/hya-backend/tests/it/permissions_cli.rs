@@ -165,12 +165,10 @@ fn show_without_session_preserves_legacy_output() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn show_session_grants_from_the_daemon_and_offline_projection() -> crate::common::TestResult {
-    use hya_native_v3_wire::domain::permission::{
+    use hya_domain::permission::{
         PermissionGrant, PermissionGrantBinding, PermissionGrantScope, PermissionSource,
     };
-    use hya_native_v3_wire::domain::{
-        AgentName, Event, ModelRef, PermissionRequestId, SessionId, SessionKind,
-    };
+    use hya_domain::{AgentName, Event, ModelRef, PermissionRequestId, SessionId, SessionKind};
     use hya_store::SessionStore;
 
     let home = tempfile::tempdir()?;

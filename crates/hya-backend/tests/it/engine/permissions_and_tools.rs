@@ -18,6 +18,10 @@ use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent,
     ResourceView, SourceFile,
 };
+use hya_domain::{
+    AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolName,
+    ToolPartState, ToolSchema,
+};
 use hya_engine::hooks::NativePermissionApproveInput;
 use hya_engine::hooks::{
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
@@ -27,10 +31,6 @@ use hya_engine::hooks::{
 use hya_engine::{
     AgentCatalog, CreateSession, EventBus, NativeHook, RuntimePermissionMode, RuntimeRegistry,
     RuntimeSource, RuntimeSourceId, SessionEngine,
-};
-use hya_native_v3_wire::domain::{
-    AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolName,
-    ToolPartState, ToolSchema,
 };
 use hya_provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
@@ -285,7 +285,7 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
             model: ModelRef::new("fake"),
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -384,7 +384,7 @@ async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch()
             model: ModelRef::new("fake"),
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -437,7 +437,7 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
             model: ModelRef::new("fake"),
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -1370,7 +1370,7 @@ async fn compaction_hooks_surround_rewrite_and_ignore_overflow_skip() {
                 matches!(
                     e.event,
                     Event::ContextCompacted {
-                        strategy: hya_native_v3_wire::domain::CompactionStrategy::Rewrite,
+                        strategy: hya_domain::CompactionStrategy::Rewrite,
                         ..
                     }
                 )

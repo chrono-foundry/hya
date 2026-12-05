@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::StreamExt as _;
-use hya_native_v3_wire::domain::{Event, MessageId, SessionId};
+use hya_domain::{Event, MessageId, SessionId};
 use hya_provider::{HttpProvider, OpenAiChatProtocol, Protocol, ProviderRouter, RouteCredential};
 use hya_provider_test_support as test_support;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

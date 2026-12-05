@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hya_api::v2 as pb;
 use hya_backend::server::{AppState, V2Grpc, build, router};
-use hya_native_v3_wire::domain::FinishReason;
+use hya_domain::FinishReason;
 use hya_provider_test_support::{FakeProvider, FakeStep};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -720,7 +720,7 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
 
     // This fixture has no parked calls. The grouped-wire fixture checks
     // successive pages against a live group on both transports.
-    let missing = hya_native_v3_wire::domain::PermissionRequestId::new().to_string();
+    let missing = hya_domain::PermissionRequestId::new().to_string();
     assert_err(
         get_json(
             &app,

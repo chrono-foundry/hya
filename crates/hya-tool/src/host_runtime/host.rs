@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::bundle::{ApiMethod, Bundle, PreparedAgent};
-use hya_native_v3_wire::domain::{
+use hya_domain::bundle::{ApiMethod, Bundle, PreparedAgent};
+use hya_domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
     OwnerRunId, ProjectChanges, ProjectId, Projection, SessionId, TokenUsage, ToolCallId, ToolName,
     ToolSchema, UsagePurpose,
@@ -745,7 +745,7 @@ pub trait HostRuntime: Send + Sync {
     }
 
     /// The finish cause of a host drain in progress.
-    fn drain_cause(&self) -> Option<hya_native_v3_wire::domain::FinishCause> {
+    fn drain_cause(&self) -> Option<hya_domain::FinishCause> {
         None
     }
 

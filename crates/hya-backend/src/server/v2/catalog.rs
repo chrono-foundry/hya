@@ -100,7 +100,7 @@ async fn refresh_bundles(
 async fn refresh_scope(
     st: &ServerState,
     directory: &str,
-    session: Option<hya_native_v3_wire::domain::SessionId>,
+    session: Option<hya_domain::SessionId>,
 ) -> Result<pb::RefreshBundlesResponse, V2Error> {
     let refreshed = match session {
         Some(session) => st.engine.refresh_session_bundles(session).await?,

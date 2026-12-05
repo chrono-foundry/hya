@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 
-use hya_native_v3_wire::domain::{ModelRef, SessionId};
+use hya_domain::{ModelRef, SessionId};
 use hya_provider::{ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
 use hya_tool::AgentDef;
 

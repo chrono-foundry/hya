@@ -10,11 +10,12 @@
 //! (including a re-emitted `WorkflowRunStarted` for an already-seen run, which
 //! only replay-only reducer state can deduplicate), and team roster/mail
 //! traffic. The same seed always yields the same events, so a failing seed is
-//! reproducible. Shared with `hya-store` tests through a `#[path]` include.
+//! reproducible. Shared with `hya-store` tests through a `#[path]` include; each
+//! includer names its `domain` model in the parent module.
 
 #![allow(dead_code)]
 
-use hya_native_v3_wire::domain::{
+use super::domain::{
     AgentName, CompactionStrategy, Event, FileChange, FileRestore, FileState, FinishReason,
     MessageId, ModelRef, PartId, ProjectId, Role, SessionId, SessionKind, StepCut, TodoItem,
     TodoStatus, TokenUsage, ToolCallId, UsagePurpose,
@@ -333,7 +334,7 @@ impl Script {
                 Event::FilesObserved {
                     session,
                     external: self.rng.chance(50),
-                    files: vec![hya_native_v3_wire::domain::event::FileStamp {
+                    files: vec![super::domain::event::FileStamp {
                         path: format!("/tmp/scripted/f{}", self.rng.below(4)),
                         mtime_ns: exists.then_some(1_700_000_000_000_000_000),
                         size: exists.then_some(32),

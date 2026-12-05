@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use hya_native_v3_wire::domain::{Message, MessageId, ModelRef, SessionId};
+use hya_domain::{Message, MessageId, ModelRef, SessionId};
 use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
 };
@@ -1263,8 +1263,8 @@ impl HttpProvider {
                 request: prepared.clone(),
             });
         }
-        let phase = hya_native_v3_wire::domain::bench::phase::WIRE_BODY_SERIALIZATIONS;
-        hya_native_v3_wire::domain::bench::phase::count(phase, 1);
+        let phase = hya_domain::bench::phase::WIRE_BODY_SERIALIZATIONS;
+        hya_domain::bench::phase::count(phase, 1);
         Ok(prepared)
     }
 
@@ -1623,7 +1623,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::{Decoder, OpenAiChatProtocol};
-    use hya_native_v3_wire::domain::{MessageId, SessionId};
+    use hya_domain::{MessageId, SessionId};
 
     fn credential(token: &str, account_id: Option<&str>) -> Option<RouteCredential> {
         Some(RouteCredential::new(token, account_id.map(str::to_string)))

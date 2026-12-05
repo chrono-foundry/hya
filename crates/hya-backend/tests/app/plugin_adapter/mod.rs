@@ -10,7 +10,7 @@ mod hooks_dispatch;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use hya_native_v3_wire::domain::{ModelRef, SessionId};
+use hya_domain::{ModelRef, SessionId};
 use hya_plugin::config::PluginSpec;
 use hya_plugin::messages::{
     CompactionAfterParams, CompactionBeforeOutcomeWire, CompactionBeforeParams,
@@ -135,7 +135,7 @@ fn wire_hook_names_and_shapes_round_trip() {
     // Legacy chat.params without additive lineage fields still decodes.
     let legacy: hya_plugin::messages::ChatParamsParams = serde_json::from_value(json!({
         "session": session,
-        "message": hya_native_v3_wire::domain::MessageId::new(),
+        "message": hya_domain::MessageId::new(),
         "request": {"model": "fake/model", "messages": [], "tools": [], "headers": {}},
     }))
     .unwrap();
@@ -145,7 +145,7 @@ fn wire_hook_names_and_shapes_round_trip() {
     let fallback: ModelFallbackParams = serde_json::from_value(json!({
         "session": session,
         "root_session": session,
-        "message": hya_native_v3_wire::domain::MessageId::new(),
+        "message": hya_domain::MessageId::new(),
         "model": "a/b",
         "error": {"class": "unknown_model", "message": "unknown provider for model: a/b"},
         "attempt": 1,

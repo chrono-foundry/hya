@@ -1,4 +1,4 @@
-use hya_native_v3_wire::domain::{MessageId, PartId, SessionId};
+use hya_domain::{MessageId, PartId, SessionId};
 
 use super::SessionEngine;
 use crate::hooks::NativeTextCompleteInput;

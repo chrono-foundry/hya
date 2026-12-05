@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hya_backend::app::{InvocationPolicy, agent_with_model, build_session_engine, offline_router};
+use hya_domain::{ProjectId, SessionId};
 use hya_engine::hooks::NativeMessageUserBeforeInput;
 use hya_engine::{
     CatalogScope, CatalogScopeCacheConfig, CreateSession, EventBus, HookChain, RuntimeRegistry,
     SessionEngine, TurnBinding,
 };
-use hya_native_v3_wire::domain::{ProjectId, SessionId};
 use hya_plugin::config::PluginSpec;
 use hya_plugin::messages::PluginKindWire;
 use hya_provider::ProviderRouter;
@@ -322,7 +322,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
             model: agent.model.clone(),
             workdir: cfg_root.display().to_string(),
             project: Some(with_p.id),
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -333,7 +333,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
             model: agent.model.clone(),
             workdir: other_root.display().to_string(),
             project: Some(without_p.id),
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -429,11 +429,11 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
         .engine
         .create(CreateSession {
             parent: None,
-            agent: hya_native_v3_wire::domain::AgentName::new(hya_engine::BARE_AGENT_ID),
-            model: hya_native_v3_wire::domain::ModelRef::new("fake"),
+            agent: hya_domain::AgentName::new(hya_engine::BARE_AGENT_ID),
+            model: hya_domain::ModelRef::new("fake"),
             workdir: root.display().to_string(),
             project: Some(project_id),
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{ToolName, ToolSchema};
+use hya_domain::{ToolName, ToolSchema};
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError};
 use serde_json::{Value, json};
 

@@ -17,7 +17,7 @@ use axum::{
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
-use hya_native_v3_wire::domain::{
+use hya_domain::{
     FinishReason, Message, ModelRef, Part, PartId, Projection, Role, ToolCallId, ToolPartState,
 };
 use hya_provider::{
@@ -140,7 +140,7 @@ models = ["fixture"]
         let store = hya_store::SessionStore::connect_memory().await.unwrap();
         let host = Arc::new(crate::app::host_runtime::AppHostRuntime::new(
             store.clone(),
-            hya_native_v3_wire::domain::OwnerRunId::new(),
+            hya_domain::OwnerRunId::new(),
             config.clone(),
             Arc::new(hya_provider::ProviderRouter::new()),
             hya_engine::AgentSpec {
@@ -748,7 +748,7 @@ async fn http_catalog_and_compaction_use_rpc_controls() {
     drop(kinds);
     let mut persisted = hya_provider::format_responses_compact_system(&marker.items);
     persisted.push_str("\n\n");
-    persisted.push_str(hya_native_v3_wire::domain::context::TODO_LIST_HEADER);
+    persisted.push_str(hya_domain::context::TODO_LIST_HEADER);
     persisted.push_str("\n- [ ] carried");
     let items = hya_provider::parse_responses_compact_items(&persisted)
         .unwrap()
@@ -1113,14 +1113,14 @@ async fn rewrite_through_peer(tools: usize) {
                 model: model.clone(),
                 workdir: workdir.path().to_str().unwrap().to_owned(),
                 project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Temporary,
+                kind: hya_domain::SessionKind::Temporary,
             },
             Event::TodosUpdated {
                 session,
-                todos: vec![hya_native_v3_wire::domain::TodoItem {
+                todos: vec![hya_domain::TodoItem {
                     id: "1".into(),
                     content: "carried criterion".into(),
-                    status: hya_native_v3_wire::domain::TodoStatus::Pending,
+                    status: hya_domain::TodoStatus::Pending,
                 }],
             },
             Event::MessageStarted {
@@ -1144,7 +1144,7 @@ async fn rewrite_through_peer(tools: usize) {
     let projection = log.projection(session).await.unwrap();
     let host = Arc::new(crate::app::host_runtime::AppHostRuntime::new(
         log.store.clone(),
-        hya_native_v3_wire::domain::OwnerRunId::new(),
+        hya_domain::OwnerRunId::new(),
         workdir.path().join("config.toml"),
         Arc::new(hya_provider::ProviderRouter::new()),
         hya_engine::AgentSpec {

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use futures::future::BoxFuture;
-use hya_native_v3_wire::domain::{AgentName, Message, MessageId, ModelRef, SessionId, ToolSchema};
+use hya_domain::{AgentName, Message, MessageId, ModelRef, SessionId, ToolSchema};
 use hya_provider::{CompletionRequest, ReasoningEffort};
 use hya_tool::host_runtime::HostError;
 use serde::Serialize;
@@ -325,7 +325,7 @@ mod tests {
         let mut request = hya_core::kernel::request::request_with_messages(
             "system",
             tools,
-            &hya_native_v3_wire::domain::ModelRef::new("test/model"),
+            &hya_domain::ModelRef::new("test/model"),
             original.clone(),
             None,
         );

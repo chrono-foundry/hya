@@ -1,7 +1,7 @@
 use super::*;
 use futures::future::BoxFuture;
 use hya_api::v2::turn_client::TurnClient;
-use hya_native_v3_wire::domain::Role;
+use hya_domain::Role;
 use hya_store::count_projection_reads;
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
@@ -119,7 +119,7 @@ async fn failure_before_assistant_start_is_published_and_replayed() {
             model: agent.model.clone(),
             workdir: agent.workdir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
+            kind: hya_domain::SessionKind::Project,
         })
         .await
         .unwrap();
