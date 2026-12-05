@@ -192,7 +192,12 @@ fn spawn_child(cmd: &mut Command, timeout: Duration) -> Result<Spawned, E2eError
     let err = match readiness.recv_timeout(timeout) {
         Ok(Ok(url)) => return Ok((url, proc, lines, [out_t, err_t])),
         Ok(Err(e)) => format!("read stdout: {e}"),
-        Err(_) => format!("timeout waiting for listen line ({timeout:?})"),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            format!("timeout waiting for listen line after {timeout:?}")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            "backend stdout closed before readiness".into()
+        }
     };
     terminate_group(&mut proc, Duration::ZERO);
     for t in [out_t, err_t] {
@@ -439,6 +444,11 @@ mod tests {
             Ok(_) => panic!("expected readiness failure"),
             Err(e) => e.to_string(),
         };
+        assert!(
+            err.contains("backend stdout closed before readiness"),
+            "{err}"
+        );
+        assert!(!err.contains("timeout"), "{err}");
         assert!(err.contains("hya relay link: <redacted>"), "{err}");
         assert!(err.contains("other diag"), "{err}");
         assert!(!err.contains("secret-token-xyz"), "{err}");

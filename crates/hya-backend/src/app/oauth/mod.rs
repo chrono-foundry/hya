@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::app::auth::{AccountLogout, AuthCredential, JsonFileCredentialStore};
+use crate::app::auth::{AccountLogout, AuthCredential, CachedAuth, JsonFileCredentialStore};
 use crate::app::config::{self};
 use crate::app::provider_kinds::ProviderKinds;
 pub(crate) use crate::provider::OAuthError;
@@ -13,7 +13,7 @@ use crate::provider::{
     SecretString,
 };
 
-const DEFAULT_SKEW: Duration = Duration::from_secs(300);
+const DEFAULT_SKEW: time::Duration = time::Duration::minutes(5);
 
 fn default_oauth_http() -> Result<Arc<dyn OAuthHttpClient>, OAuthError> {
     static CLIENT: OnceLock<Arc<dyn OAuthHttpClient>> = OnceLock::new();
@@ -43,10 +43,13 @@ pub(crate) fn id_token_email(id_token: &str) -> Option<String> {
     )
 }
 
+pub(crate) fn parse_expires_at(expires_at: &str) -> Result<time::OffsetDateTime, OAuthError> {
+    time::OffsetDateTime::parse(expires_at, &time::format_description::well_known::Rfc3339)
+        .map_err(|e| OAuthError::Protocol(format!("invalid expires_at '{expires_at}': {e}")))
+}
+
 pub(crate) fn is_expired(expires_at: &str, skew: Duration) -> Result<bool, OAuthError> {
-    let exp =
-        time::OffsetDateTime::parse(expires_at, &time::format_description::well_known::Rfc3339)
-            .map_err(|e| OAuthError::Protocol(format!("invalid expires_at '{expires_at}': {e}")))?;
+    let exp = parse_expires_at(expires_at)?;
     let skew = time::Duration::try_from(skew)
         .map_err(|_| OAuthError::Protocol("invalid refresh skew".into()))?;
     Ok(time::OffsetDateTime::now_utc() >= exp - skew)
@@ -304,64 +307,66 @@ fn needs_login(p: &str, ot: &str) -> OAuthError {
     }
 }
 
-fn unwrap_usable(
-    cred: AuthCredential,
+fn unwrap_usable<'a>(
+    cred: &'a AuthCredential,
     p: &str,
     exp: &str,
-) -> Result<Result<SecretString, OAuthCredential>, OAuthError> {
+) -> Result<Result<SecretString, &'a OAuthCredential>, OAuthError> {
     match cred {
-        AuthCredential::Api { token } => Ok(Ok(SecretString::new(token))),
+        AuthCredential::Api { token } => Ok(Ok(SecretString::new(token.clone()))),
         AuthCredential::OAuth(o) => {
             verify_type(p, exp, &o.oauth_type)?;
             Ok(Err(o))
         }
-        AuthCredential::SignedOut(_) => unreachable!(),
+        AuthCredential::SignedOut(_) => unreachable!("cached usable credential"),
     }
 }
 
 pub(crate) async fn ensure_token(
-    store: &JsonFileCredentialStore,
+    auth: &CachedAuth,
     p: &str,
     flow: &dyn ProviderAuthFlow,
     stale: Option<&str>,
 ) -> Result<SecretString, OAuthError> {
     let exp = flow.oauth_type();
-    if stale.is_none()
-        && let Some(cred) = store.load_usable(p)?
-    {
-        match unwrap_usable(cred, p, exp)? {
+    if stale.is_none() {
+        let cred = match auth.credential(p, false)? {
+            Some(c) => Some(c),
+            None => auth.credential(p, true)?,
+        }
+        .ok_or_else(|| needs_login(p, exp))?;
+        match unwrap_usable(cred.credential(), p, exp)? {
             Ok(tok) => return Ok(tok),
-            Err(o) if !is_expired(&o.expires_at, DEFAULT_SKEW)? => {
-                return Ok(SecretString::new(o.access_token));
+            Err(o) if !cred.expired(DEFAULT_SKEW)? => {
+                return Ok(SecretString::new(o.access_token.clone()));
             }
             Err(_) => {}
         }
     }
-    let lock = store.refresh_lock(p);
+    let lock = auth.refresh_lock(p);
     let _guard = lock.lock().await;
-    let oauth = match unwrap_usable(
-        store.load_usable(p)?.ok_or_else(|| needs_login(p, exp))?,
-        p,
-        exp,
-    )? {
+    let latest = auth
+        .credential(p, stale.is_some())?
+        .ok_or_else(|| needs_login(p, exp))?;
+    let oauth = match unwrap_usable(latest.credential(), p, exp)? {
         Ok(tok) => return Ok(tok),
         Err(o) => o,
     };
-    let still_fresh = !stale.map_or_else(
-        || is_expired(&oauth.expires_at, DEFAULT_SKEW),
-        |s| Ok(s == oauth.access_token),
-    )?;
-    if still_fresh {
-        return Ok(SecretString::new(oauth.access_token));
+    let needs_refresh = match stale {
+        Some(s) => s == oauth.access_token,
+        None => latest.expired(DEFAULT_SKEW)?,
+    };
+    if !needs_refresh {
+        return Ok(SecretString::new(oauth.access_token.clone()));
     }
-    let outcome = match flow.refresh(&oauth, default_oauth_http()?).await {
+    let outcome = match flow.refresh(oauth, default_oauth_http()?).await {
         Ok(mut c) => {
             verify_type(p, exp, &c.oauth_type)?;
             if c.account_id.is_none() {
                 c.account_id = oauth.account_id.clone();
             }
             let access = SecretString::new(c.access_token.clone());
-            if store.save_refresh(p, &oauth, c)? {
+            if auth.store().save_refresh(p, oauth, c)? {
                 return Ok(access);
             }
             needs_login(p, exp)
@@ -390,14 +395,15 @@ pub(crate) async fn ensure_token(
         }
         Err(e) => return Err(e),
     };
-    match store
-        .load_usable(p)?
-        .map(|c| unwrap_usable(c, p, exp))
+    match auth
+        .credential(p, true)?
+        .as_deref()
+        .map(|entry| unwrap_usable(entry.credential(), p, exp))
         .transpose()?
     {
         Some(Ok(tok)) => Ok(tok),
         Some(Err(cur)) if cur.access_token != oauth.access_token => {
-            Ok(SecretString::new(cur.access_token))
+            Ok(SecretString::new(cur.access_token.clone()))
         }
         _ => Err(outcome),
     }
@@ -471,6 +477,100 @@ mod tests {
         assert_eq!(
             id_token_email(&format!("h.{payload}.s")).as_deref(),
             Some("a@b.c")
+        );
+    }
+
+    struct DummyFlow;
+    impl ProviderAuthFlow for DummyFlow {
+        fn oauth_type(&self) -> &'static str {
+            "flow"
+        }
+        fn default_base_url(&self) -> &'static str {
+            "https://example.invalid"
+        }
+        fn default_model(&self) -> &'static str {
+            "model"
+        }
+        fn login(
+            &self,
+            _request: OAuthLoginRequest,
+            _http: Arc<dyn OAuthHttpClient>,
+        ) -> futures::future::BoxFuture<'static, Result<OAuthCredential, OAuthError>> {
+            Box::pin(async { Err(OAuthError::Protocol("unused".into())) })
+        }
+        fn refresh(
+            &self,
+            _cred: &OAuthCredential,
+            _http: Arc<dyn OAuthHttpClient>,
+        ) -> futures::future::BoxFuture<'static, Result<OAuthCredential, OAuthError>> {
+            Box::pin(async { Err(OAuthError::Protocol("unused".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn bearer_cache_uses_no_io_until_external_atomic_replacement() {
+        use crate::app::auth::{auth_file_in, cached_auth};
+        use crate::provider::ExposeSecret as _;
+
+        let save = |dir: &Path, token: &str| {
+            JsonFileCredentialStore::new(auth_file_in(dir))
+                .save(
+                    "api",
+                    &AuthCredential::Api {
+                        token: token.into(),
+                    },
+                )
+                .unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = tempfile::tempdir_in(dir.path()).unwrap();
+        let flow = DummyFlow;
+        let cache = cached_auth(dir.path());
+        save(dir.path(), "first");
+        assert_eq!(
+            ensure_token(&cache, "api", &flow, None)
+                .await
+                .unwrap()
+                .expose_secret(),
+            "first"
+        );
+        let before = cache.slow_paths();
+        for _ in 0..32 {
+            assert_eq!(
+                ensure_token(&cache, "api", &flow, None)
+                    .await
+                    .unwrap()
+                    .expose_secret(),
+                "first"
+            );
+        }
+        if cache.is_watched() {
+            assert_eq!(
+                cache.slow_paths(),
+                before,
+                "steady state skips the reload mutex, stat and read"
+            );
+        }
+
+        save(replacement.path(), "second");
+        std::fs::rename(auth_file_in(replacement.path()), auth_file_in(dir.path())).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let token = ensure_token(&cache, "api", &flow, None).await.unwrap();
+                if token.expose_secret() == "second" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("external atomic rename did not invalidate the credential");
+        let released = Arc::downgrade(&cache);
+        drop(cache);
+        assert!(
+            released.upgrade().is_none(),
+            "the global index must not own the cache"
         );
     }
 }

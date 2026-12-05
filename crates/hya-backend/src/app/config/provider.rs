@@ -123,7 +123,7 @@ struct Plan {
     state: ProviderCatalogState,
 }
 struct LiveAuth {
-    store: JsonFileCredentialStore,
+    auth: Arc<crate::app::auth::CachedAuth>,
     flows: HashMap<String, Arc<dyn ProviderAuthFlow>>,
     fallback: Result<Option<RouteCredential>, String>,
     id: String,
@@ -979,8 +979,8 @@ impl LiveAuth {
             self.expired(format!("OAuth type `{ot}` is unavailable in this runtime"))
         })
     }
-    fn load(&self) -> Result<Option<AuthCredential>, PE> {
-        self.store.load_usable(&self.id).map_err(|e| {
+    fn load(&self, force: bool) -> Result<Option<Arc<crate::app::auth::CachedCredential>>, PE> {
+        self.auth.credential(&self.id, force).map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 self.expired(e.to_string())
             } else {
@@ -989,31 +989,31 @@ impl LiveAuth {
         })
     }
     async fn resolve(&self) -> Result<(Option<RouteCredential>, bool), PE> {
-        match self.load()? {
+        let saved = self.load(false)?;
+        match saved.as_deref().map(|s| s.credential()) {
             None => self
                 .fallback
                 .clone()
                 .map(|c| (c, self.own_proto))
                 .map_err(PE::Http),
-            Some(AuthCredential::SignedOut(_)) => unreachable!(),
-            Some(AuthCredential::Api { token }) => {
-                Ok((Some(RouteCredential::new(token, None)), self.own_proto))
-            }
+            Some(AuthCredential::SignedOut(_)) => unreachable!("cached usable credential"),
+            Some(AuthCredential::Api { token }) => Ok((
+                Some(RouteCredential::new(token.clone(), None)),
+                self.own_proto,
+            )),
             Some(AuthCredential::OAuth(o)) => {
                 let flow = self.flow(&o.oauth_type)?;
-                let tok = crate::app::oauth::ensure_token(&self.store, &self.id, flow, None)
+                let tok = crate::app::oauth::ensure_token(&self.auth, &self.id, flow, None)
                     .await
                     .map_err(map_oauth_err)?;
-                let cur = self.load()?;
-                if cur
-                    .as_ref()
-                    .is_none_or(|c| c.access_token() != *tok.expose_secret())
-                {
+                let cur = self.load(false)?;
+                let cur = cur.as_deref().map(|entry| entry.credential());
+                if cur.is_none_or(|c| c.access_token() != *tok.expose_secret()) {
                     return Err(self.expired(
                         "the active credential changed during request preparation; retry the request",
                     ));
                 }
-                let co = cur.as_ref().and_then(AuthCredential::oauth);
+                let co = cur.and_then(AuthCredential::oauth);
                 Ok((
                     Some(RouteCredential {
                         token: tok,
@@ -1025,12 +1025,13 @@ impl LiveAuth {
         }
     }
     async fn refresh(&self, stale: SecretString) -> Result<(), PE> {
-        if let Some(AuthCredential::OAuth(o)) = self.load()?
+        let cur = self.load(true)?;
+        if let Some(o) = cur.as_deref().and_then(|entry| entry.credential().oauth())
             && o.access_token == *stale.expose_secret()
         {
             let flow = self.flow(&o.oauth_type)?;
             crate::app::oauth::ensure_token(
-                &self.store,
+                &self.auth,
                 &self.id,
                 flow,
                 Some(stale.expose_secret()),
@@ -1099,7 +1100,7 @@ fn build_route(
             Ok(cred.route())
         };
         let live = Arc::new(LiveAuth {
-            store: JsonFileCredentialStore::new(ap),
+            auth: crate::app::auth::cached_auth_file(ap),
             flows: kinds
                 .oauth_types()
                 .filter_map(|k| Some((k.into(), Arc::clone(kinds.auth_flow(k)?))))

@@ -5,8 +5,9 @@ use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind as EK};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::app::agent_model_config::{atomic_replace, lock_for};
@@ -15,8 +16,6 @@ pub(crate) use crate::provider::OAuthCredential;
 
 pub(crate) const MISSING_DATA_DIR: &str =
     "no Hya data directory (set HYA_HOME, XDG_DATA_HOME, or HOME)";
-const _: fn(&crate::app::file_changes::FileChanges) -> Option<u64> =
-    crate::app::file_changes::FileChanges::native_generation;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthCredential {
@@ -440,11 +439,55 @@ impl JsonFileCredentialStore {
                 Ok(())
             }
         };
-        if regs_first {
+        let res = if regs_first {
             wr().and_then(|()| wc())
         } else {
             wc().and_then(|()| wr())
+        };
+        self.invalidate_cache();
+        res
+    }
+
+    fn invalidate_cache(&self) {
+        if let Some(cache) = AUTH_CACHES.load().get(&self.path).and_then(Weak::upgrade) {
+            cache.changes.invalidate();
         }
+    }
+
+    fn read_snapshot_entries(
+        &self,
+    ) -> io::Result<HashMap<String, Result<Arc<CachedCredential>, io::Error>>> {
+        let _l = self.lock()?;
+        let (raw_creds, regs) = self.read_raw_locked()?;
+        let mut names = std::collections::BTreeSet::new();
+        names.extend(raw_creds.keys().cloned());
+        for (p, m) in &regs {
+            if !m.is_empty() {
+                names.insert(p.clone());
+            }
+        }
+        let mut out = HashMap::with_capacity(names.len());
+        for p in names {
+            let entry = validate_provider_id(&p)
+                .and_then(|()| self.parse_provider(&p, &raw_creds, &regs))
+                .and_then(|opt| {
+                    let Some(a) = opt else {
+                        return Ok(None);
+                    };
+                    let cred = a.map[&a.active].to_cred()?;
+                    Ok(Some(Arc::new(CachedCredential::new(a.active, cred))))
+                });
+            match entry {
+                Ok(Some(c)) => {
+                    out.insert(p, Ok(c));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    out.insert(p, Err(e));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn read_provider<R>(
@@ -665,16 +708,249 @@ impl JsonFileCredentialStore {
             }
         })
     }
+}
 
-    pub(crate) fn refresh_lock(&self, p: &str) -> Arc<tokio::sync::Mutex<()>> {
-        type RefreshLocks = HashMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>;
-        static LOCKS: LazyLock<Mutex<RefreshLocks>> = LazyLock::new(Mutex::default);
-        LOCKS
+#[derive(Debug)]
+pub(crate) struct CachedCredential {
+    id: u32,
+    credential: AC,
+    expiry: Option<Result<time::OffsetDateTime, String>>,
+}
+
+impl CachedCredential {
+    fn new(id: u32, credential: AC) -> Self {
+        let expiry = credential.oauth().map(|o| {
+            crate::app::oauth::parse_expires_at(&o.expires_at).map_err(|e| match e {
+                crate::provider::OAuthError::Protocol(detail) => detail,
+                other => other.to_string(),
+            })
+        });
+        Self {
+            id,
+            credential,
+            expiry,
+        }
+    }
+
+    pub(crate) fn expired(
+        &self,
+        skew: time::Duration,
+    ) -> Result<bool, crate::provider::OAuthError> {
+        let Some(expiry) = &self.expiry else {
+            return Ok(false);
+        };
+        expiry
+            .as_ref()
+            .map(|expires| time::OffsetDateTime::now_utc() + skew >= *expires)
+            .map_err(|detail| crate::provider::OAuthError::Protocol(detail.clone()))
+    }
+
+    pub(crate) fn credential(&self) -> &AC {
+        &self.credential
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FileFingerprint {
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileFingerprint {
+    fn read(path: &Path) -> io::Result<Option<Self>> {
+        match fs::metadata(path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                use std::os::unix::fs::MetadataExt as _;
+                Ok(Some(Self {
+                    modified: meta.modified().ok(),
+                    size: meta.len(),
+                    #[cfg(unix)]
+                    identity: (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()),
+                }))
+            }
+            Err(e) if e.kind() == EK::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+struct AuthSnapshot {
+    generation: Option<u64>,
+    fingerprint: Option<FileFingerprint>,
+    registrations_fingerprint: Option<FileFingerprint>,
+    entries: HashMap<String, Result<Arc<CachedCredential>, io::Error>>,
+}
+
+impl AuthSnapshot {
+    fn credential(&self, provider: &str) -> io::Result<Option<Arc<CachedCredential>>> {
+        self.entries
+            .get(provider)
+            .map(|entry| {
+                entry
+                    .as_ref()
+                    .map(Arc::clone)
+                    .map_err(|e| io_err(e.kind(), e.to_string()))
+            })
+            .transpose()
+    }
+}
+
+pub(crate) struct CachedAuth {
+    store: JsonFileCredentialStore,
+    changes: crate::app::file_changes::FileChanges,
+    snapshot: ArcSwapOption<AuthSnapshot>,
+    reload: Mutex<()>,
+    #[cfg(test)]
+    slow_paths: std::sync::atomic::AtomicUsize,
+    refreshes: ArcSwap<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+static AUTH_CACHES: LazyLock<ArcSwap<HashMap<PathBuf, Weak<CachedAuth>>>> =
+    LazyLock::new(ArcSwap::default);
+
+pub(crate) fn cached_auth_file(path: PathBuf) -> Arc<CachedAuth> {
+    if let Some(cache) = AUTH_CACHES.load().get(&path).and_then(Weak::upgrade) {
+        return cache;
+    }
+    static CREATE: Mutex<()> = Mutex::new(());
+    let _creation = CREATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cache) = AUTH_CACHES.load().get(&path).and_then(Weak::upgrade) {
+        return cache;
+    }
+    let cache = Arc::new(CachedAuth {
+        store: JsonFileCredentialStore::new(path.clone()),
+        changes: crate::app::file_changes::FileChanges::new(),
+        snapshot: ArcSwapOption::empty(),
+        reload: Mutex::new(()),
+        #[cfg(test)]
+        slow_paths: std::sync::atomic::AtomicUsize::new(0),
+        refreshes: ArcSwap::default(),
+    });
+    let mut live = (**AUTH_CACHES.load()).clone();
+    live.retain(|_, entry| entry.strong_count() != 0);
+    live.insert(path, Arc::downgrade(&cache));
+    AUTH_CACHES.store(Arc::new(live));
+    cache
+}
+
+#[cfg(test)]
+pub(crate) fn cached_auth(dir: &Path) -> Arc<CachedAuth> {
+    cached_auth_file(auth_file_in(dir))
+}
+
+impl CachedAuth {
+    pub(crate) fn store(&self) -> &JsonFileCredentialStore {
+        &self.store
+    }
+
+    pub(crate) fn refresh_lock(&self, provider: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(lock) = self.refreshes.load().get(provider) {
+            return Arc::clone(lock);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let previous = self.refreshes.rcu(|current| {
+            if current.contains_key(provider) {
+                return Arc::clone(current);
+            }
+            let mut next = (**current).clone();
+            next.insert(provider.to_owned(), Arc::clone(&lock));
+            Arc::new(next)
+        });
+        previous.get(provider).cloned().unwrap_or(lock)
+    }
+
+    pub(crate) fn credential(
+        &self,
+        provider: &str,
+        mut force: bool,
+    ) -> io::Result<Option<Arc<CachedCredential>>> {
+        validate_provider_id(provider)?;
+        loop {
+            let snapshot = self.snapshot(force)?;
+            let Some(entry) = snapshot.credential(provider)? else {
+                return Ok(None);
+            };
+            match &entry.credential {
+                AC::SignedOut(account) => {
+                    return Err(io_err(
+                        EK::PermissionDenied,
+                        account.hint(provider, entry.id),
+                    ));
+                }
+                AC::OAuth(_) => {
+                    if self.store.check_logout(provider, entry.id)?
+                        && FileFingerprint::read(&self.store.path)? != snapshot.fingerprint
+                    {
+                        force = true;
+                        continue;
+                    }
+                }
+                AC::Api { .. } => {}
+            }
+            return Ok(Some(entry));
+        }
+    }
+
+    fn snapshot(&self, force: bool) -> io::Result<Arc<AuthSnapshot>> {
+        let snapshot = self.snapshot.load();
+        let generation = self.changes.native_generation();
+        if !force
+            && generation.is_some()
+            && let Some(snapshot) = snapshot.as_ref()
+            && snapshot.generation == generation
+        {
+            return Ok(Arc::clone(snapshot));
+        }
+        drop(snapshot);
+        #[cfg(test)]
+        self.slow_paths
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _reload = self
+            .reload
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry((self.path.clone(), p.into()))
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let regs_path = self.store.regs_path();
+        self.changes.set_paths([
+            (
+                self.store.path.clone(),
+                crate::app::file_changes::WatchPath::File,
+            ),
+            (regs_path.clone(), crate::app::file_changes::WatchPath::File),
+        ]);
+        let generation = self.changes.native_generation();
+        let fingerprint = FileFingerprint::read(&self.store.path)?;
+        let registrations_fingerprint = FileFingerprint::read(&regs_path)?;
+        if !force
+            && let Some(snapshot) = self.snapshot.load().as_ref()
+            && snapshot.fingerprint == fingerprint
+            && snapshot.registrations_fingerprint == registrations_fingerprint
+            && snapshot.generation == generation
+        {
+            return Ok(Arc::clone(snapshot));
+        }
+        let snapshot = Arc::new(AuthSnapshot {
+            generation,
+            fingerprint,
+            registrations_fingerprint,
+            entries: self.store.read_snapshot_entries()?,
+        });
+        self.snapshot.store(Some(Arc::clone(&snapshot)));
+        Ok(snapshot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_watched(&self) -> bool {
+        self.changes.native_generation().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slow_paths(&self) -> usize {
+        self.slow_paths.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -855,5 +1131,29 @@ mod tests {
         let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(raw["empty-provider"]["token"], "   ");
         assert_eq!(raw["malformed-provider"]["garbage"], 42);
+        // Watcher-backed snapshot isolates broken entries per provider as well.
+        let cache = cached_auth(dir.path());
+        assert_eq!(
+            cache
+                .credential("anthropic", false)
+                .unwrap()
+                .as_deref()
+                .map(|c| c.credential().access_token()),
+            Some("sk-valid-anthropic")
+        );
+        assert_eq!(
+            cache
+                .credential("empty-provider", false)
+                .unwrap_err()
+                .kind(),
+            EK::InvalidData
+        );
+        assert_eq!(
+            cache
+                .credential("malformed-provider", false)
+                .unwrap_err()
+                .kind(),
+            EK::InvalidData
+        );
     }
 }

@@ -26,8 +26,9 @@ binary if needed. Capture stdout separately for each run.
 | --- | --- |
 | E5a SSE frame decoder | `cargo test --release -p hya-backend --test it perf_decoder_per_frame -- --ignored --nocapture --test-threads=1` |
 | E5b SSE loopback transport | `cargo test --release -p hya-backend --test it perf_sse_loopback -- --ignored --nocapture --test-threads=1` |
+| Mixed writer occupancy | `cargo test --locked --release -p hya-backend --lib read_in_code_writer_fanout -- --ignored --nocapture --test-threads=1` |
 
-The earlier standalone probes from the [baseline verification report](perf-baselines/report.md) — E1/E7 (`perf_fanout`), E2a/E2b (`perf_writer_closed`, `perf_writer_overload`), E3 (`perf_projection_cache`), E4 (`--test perf_request` and `e4_request_setup`), E6 (`hub_cost_per_event`), and the read-in-code micro-probes (`read_in_code_writer_fanout`) — were retired during the workspace consolidation. Their recorded measurements remain in the baseline reports for historical reference.
+The earlier standalone probes from the [baseline verification report](perf-baselines/report.md) — E1/E7 (`perf_fanout`), E2a/E2b (`perf_writer_closed`, `perf_writer_overload`), E3 (`perf_projection_cache`), E4 (`--test perf_request` and `e4_request_setup`), and E6 (`hub_cost_per_event`) — were retired during the workspace consolidation. Their recorded measurements remain in the baseline reports for historical reference.
 
 The warm E4 check appends 10 KB to an active assistant after stocking the
 render, token, digest, and OpenAI Chat wire caches with 0.64, 1.31 or 2.41 MB of projected text.
@@ -80,9 +81,16 @@ release measurements for the writer, projection cache, client folds, event
 publication, hook transports, and fixed round and tool costs. It includes
 reproduction commands and five measured samples per scenario.
 
-### Mixed writer occupancy (historical baseline)
+### Mixed writer occupancy
 
-The five-sample release fixture in [HT-0.4 baseline](perf-baselines/read-in-code-baseline.md) (`read_in_code_writer_fanout`, retired during workspace consolidation) measured 1,000 concurrent root producers. In each mixed sample,
+Run the five-sample release fixture serially from a checkout.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" cargo test --locked --release -p hya-backend \
+  --lib read_in_code_writer_fanout -- --ignored --nocapture --test-threads=1
+```
+
+The fixture includes 1,000 concurrent root producers. In each mixed sample,
 each producer submits 64 ordinary tool results, eight fenced results with
 4 KiB blobs, two parent/child append batches with a claim acquisition and
 release, one snapshot, two scoped state CAS writes, and two standalone claim
