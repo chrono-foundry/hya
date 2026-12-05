@@ -12,7 +12,6 @@ use crate::engine::{
     ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SidecarEnvironment as _,
     StoreHostAdapter, TurnBinding, apply_agent_model_preference, resolve_configured_agent_model,
 };
-use async_trait::async_trait;
 use futures::StreamExt as _;
 use hya_bundle::{Bundle, PreparedAgent};
 use hya_native_v3_wire::domain::{
@@ -2444,13 +2443,26 @@ impl AppHostRuntime {
 }
 
 #[cfg(unix)]
-#[async_trait]
+// Like `HostRuntime` above: the boxed future is built by an inherent fn.
 impl crate::tool_loader::PreparedApi for AppHostRuntime {
-    async fn invoke(
+    fn invoke<'life0, 'async_trait>(
+        &'life0 self,
+        call: BundleApiInvocation,
+    ) -> BoxFuture<'async_trait, Result<crate::tool_loader::PreparedApiReply, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.invoke_prepared_api(call)
+    }
+}
+
+#[cfg(unix)]
+impl AppHostRuntime {
+    fn invoke_prepared_api(
         &self,
         call: BundleApiInvocation,
-    ) -> Result<crate::tool_loader::PreparedApiReply, HostError> {
-        self.invoke_api_with_offers(call).await
+    ) -> BoxFuture<'_, Result<crate::tool_loader::PreparedApiReply, HostError>> {
+        Box::pin(self.invoke_api_with_offers(call))
     }
 }
 
