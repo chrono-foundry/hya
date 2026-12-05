@@ -54,17 +54,27 @@ See [Developing, Installing & Publishing Bundles](../extend/bundles.md) and
   cargo build-core
   ./target/debug/hya --bare --model hya/offline exec "hello"
   ```
-- **Dev build profiles (`[profile.dev]` vs `--profile dev-full`):**
+- **Dev build profiles (`[profile.dev]` vs `--profile dev-full`) & target pruning:**
   The workspace `[profile.dev]` builds workspace crates with `debug = "line-tables-only"` and `codegen-units = 32`, while stripping debuginfo from third-party dependencies and build scripts (`debug = 0`, with `opt-level = 2` for `sha2`, `base64`, `sevenz-rust2`, `lzma-rust2`, and the signature-verification crates). On Linux, `.cargo/config.toml` passes `-Wl,--compress-debug-sections=zlib` so `RUST_BACKTRACE=1` resolves real `file:line` frames with compressed `.debug_*` sections without needing a separate `target/dev-full/` tree. When you need full DWARF variable inspection in `gdb`/`lldb`, pass `--profile dev-full` (`debug = 2` with `split-debuginfo = "unpacked"`, keeping full DWARF in separate `.dwo` files out of linked binaries):
   ```sh
   cargo build --profile dev-full -p hya-backend --bin hya
   ```
+  To reclaim stale Cargo build-hash directories, superseded workspace roots, orphaned crates, and old incremental caches under `target/` while keeping `cargo build-core`, `cargo test`, and `cargo clippy` warm, run:
+  ```sh
+  cargo prune-target
+  ```
+  For the smallest dev-only footprint (dropping `check`/`clippy` `.rmeta` units, test harnesses, non-dev profiles like `release/` and `target/<triple>/`, and trimming `incremental/` to the primary edited crates `hya_backend`, `hya`, and `xtask` while keeping `cargo build-core` and prod `.rlib`s cache-hot), run:
+  ```sh
+  cargo prune-target --compact
+  ```
+  Pass `--dry-run` to preview what would be freed, or compose `--drop-check-units`, `--drop-test-bins`, `--drop-non-dev`, `--all-profiles`, and `--keep-all-incremental` individually.
 
 ### Interface reference
 
 | Surface | Contract |
 | --- | --- |
 | Cargo alias `cargo build-core` | `cargo build -p hya-backend --bin hya` (defined in `.cargo/config.toml`). |
+| Cargo alias `cargo prune-target` | `cargo run -p xtask -- prune-target` (defined in `.cargo/config.toml`). Default mode sweeps orphaned crates, superseded workspace roots, stale hashes, legacy `deps/`/`.fingerprint/`, stale top-level/example artifacts, and test/fixture incremental caches while keeping `cargo build-core`, `cargo test`, and `cargo clippy` warm. Composable flags: `--dry-run`, `--all-profiles`, `--keep-hashes <N>`, `--drop-check-units`, `--drop-test-bins`, `--drop-non-dev`, `--compact` (preset enabling all three `--drop-*` flags plus primary-crate incremental trimming unless `--keep-all-incremental` / `--keep-incremental <CSV>` is set). |
 | Global flag `--bundles <SPEC>` | Supported on runtime-composing `hya` commands whose `FlagCaps` allow bundle selection, and propagated to auto-started daemons. Install the official `default` profile, then select from installed bundles using names, presets (`static`/`presets`, `tui`, `providers`), and negation (`-<name>`). Use `--bare` for zero bundles. See the [CLI reference](../reference/cli.md#built-in-bundle-selection---bundles) for prerequisite closure and precedence. |
 | `HYA_BUILTIN_BUNDLES` | Same `<SPEC>` grammar as `--bundles`. Precedence: `--bare` / `--bundles` > `HYA_BUILTIN_BUNDLES` > `config.toml` `bundles.builtin`. |
 

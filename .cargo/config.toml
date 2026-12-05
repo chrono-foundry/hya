@@ -1,5 +1,6 @@
 [alias]
 build-core = "build -p hya-backend --bin hya"
+prune-target = "run -p xtask -- prune-target"
 
 # Compress DWARF debug sections in Linux dev binaries (~3x smaller .debug_*).
 # Scoped to Linux targets so macOS ld64 is unaffected, and pinned to zlib
