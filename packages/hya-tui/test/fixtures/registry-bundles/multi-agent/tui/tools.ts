@@ -18,7 +18,7 @@ const statusGlyphs: Record<string, string> = { running: "●", starting: "●", 
 
 /**
  * A `task` card: per subagent, its session's title (a click opens the
- * session) and, below, its status and what it reports doing. Both follow the
+ * session) and, below, its status and what it reports doing (selectable text). Both follow the
  * subagent live: the renderer watches the session list and the bundle state.
  */
 function taskCard(call: ToolCallInput, context: ExtensionContext, rows: readonly SubagentRow[]): ToolCardPresentation {
@@ -42,9 +42,13 @@ function taskCard(call: ToolCallInput, context: ExtensionContext, rows: readonly
     const session = child ? context.sessions?.items.find((item) => item.id === child) : undefined;
     const row = child ? rows.find((item) => item.sessionId === child) : undefined;
     const title = session?.title || detail || who;
-    const reported = count ? text(outcome.status) : undefined;
+    // A launch report ("running") stands in only until the session says more; a final one (completed, error) holds.
+    const reported = text(outcome.status);
+    const launched = reported === "running" || reported === "starting";
     const raw = session?.waiting ? "waiting"
-      : row?.status ?? reported ?? (session ? session.busy ? "running" : "idle" : call.status === "pending" ? "starting" : call.status);
+      : row?.status ?? (reported && !launched ? reported
+        : session ? session.busy ? "running" : "idle"
+        : reported ?? (call.status === "pending" ? "starting" : call.status));
     const status = raw === "completed" ? "done" : raw === "error" ? "failed" : raw;
     const color = statusColors[status] ?? "muted";
     const badge = status === "waiting" ? "waiting for approval or an answer" : status;
@@ -60,8 +64,8 @@ function taskCard(call: ToolCallInput, context: ExtensionContext, rows: readonly
         ...(child ? [{ kind: "text", text: "  open ↗", style: { color: "focus" }, ...action } as const] : []),
       ] },
       { kind: "row", children: [
-        { kind: "text", text: `  ${badge}`, style: { color }, ...action },
-        ...(summary ? [{ kind: "text", text: ` · ${summary}`, style: { color: "muted" }, ...action } as const] : []),
+        { kind: "text", text: `  ${badge}`, style: { color } },
+        ...(summary ? [{ kind: "text", text: ` · ${summary}`, style: { color: "muted" } } as const] : []),
       ] },
     );
   }
@@ -93,7 +97,8 @@ export function registerToolCards(api: TuiExtensionApi, ui: MultiAgentUiState): 
     id: "task-card",
     tools: ["task", "multi-agent__task"],
     watch: ["sessions", "extension_state"],
-    render: (call, { context }) => taskCard(call, context, buildSubagentRows(context, api.extensionState.get(), { ...ui, showArchived: true })),
+    // The bundle state, which follows each member live, not the /subagents pane's last `/members` snapshot.
+    render: (call, { context }) => taskCard(call, context, buildSubagentRows(context, api.extensionState.get(), { ...ui, apiSnapshot: undefined, showArchived: true })),
     onAction: ({ name, data }) => {
       if (name === "open-child" && typeof data === "string") {
         return { commands: [{ command: "session.open", id: data, exact: true }] };
