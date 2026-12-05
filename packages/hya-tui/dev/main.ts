@@ -123,7 +123,7 @@ const server = startDevServer({
 })
 process.stdout.write(`hya TUI dev: ${options.terminal ? "controls at" : "open"} ${server.url}/\n`)
 if (options.proxy) process.stdout.write(`  proxying to ${options.proxy}; save a recording on the page\n`)
-process.stdout.write(`  gallery ${server.url}/__dev/gallery (frames as text in ${join(home, "gallery")})\n`)
+process.stdout.write(`  gallery ${server.url}/__dev/gallery/ (frames as text in ${join(home, "gallery")})\n`)
 process.stdout.write(`  ${bundles.length} bundle TUI${bundles.length === 1 ? "" : "s"}${bundles.length ? `: ${bundles.map((b) => b.id).join(", ")}` : ""}\n`)
 
 const tui = [process.execPath, join(import.meta.dir, "tui.ts"), "--server", server.url, "--dir", options.dir]

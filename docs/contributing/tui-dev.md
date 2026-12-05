@@ -153,7 +153,7 @@ handler stops at its next helper call, as the real server stops the turn.
 The gallery shows every loaded scenario at 80, 120, and 160 columns, 40 rows
 high. Each scenario appears once when its newest session opens, then again
 after each timeline step. Open it with the **Gallery** link on the page, or
-at `/__dev/gallery`. The first visit renders it, in about 20 seconds for the
+at `/__dev/gallery/`. The first visit renders it, in about 20 seconds for the
 built-in scenarios. After that it renders again whenever a file under
 `packages/hya-tui/src`, `packages/hya-tui/dev`, or a loaded bundle changes,
 and the open page reloads when the new gallery is ready.

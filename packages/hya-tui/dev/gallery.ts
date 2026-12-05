@@ -4,7 +4,7 @@
  * each timeline step. It writes `<scenario>.w<width>.txt` (plain frames, for
  * agents and diffs) and a colored `index.html` to --out, replacing the
  * previous run only when this one is complete. The dev server runs it as a
- * subprocess at `/__dev/gallery`, so each run renders the current source.
+ * subprocess at `/__dev/gallery/`, so each run renders the current source.
  *
  * Usage: bun dev/gallery.ts --out DIR [--bundle DIR]... [--scenario ID]...
  */

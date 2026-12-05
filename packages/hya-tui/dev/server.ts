@@ -61,7 +61,7 @@ export interface DevServerOptions {
   scenarios?: ScenarioEntry[]
   /** The scenario to start in (default `empty` when it is among `scenarios`). */
   scenario?: string
-  /** Where dev/gallery.ts writes the gallery served at `/__dev/gallery`. */
+  /** Where dev/gallery.ts writes the gallery served at `/__dev/gallery/`. */
   galleryDir?: string
   /** Forward `/v2` to this server instead of the mock, and save what the TUI saw as a scenario (dev/record.ts). */
   proxy?: string
@@ -203,7 +203,7 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
       if (url.pathname === "/") return new Response(Bun.file(join(import.meta.dir, "page.html")))
       if (url.pathname === "/__dev/state") return Response.json(state())
       if (url.pathname === "/__dev/log") return logStream(request.signal, url.searchParams.get("replay") !== "0")
-      if (url.pathname === "/__dev/gallery" || url.pathname.startsWith("/__dev/gallery/")) return gallery.serve(request, url.pathname.slice("/__dev/gallery".length))
+      if (url.pathname === "/__dev/gallery" || url.pathname.startsWith("/__dev/gallery/")) return gallery.serve(url.pathname.slice("/__dev/gallery".length))
       const controlPath = /^\/__dev\/(scenario|action|timeline|record)$/.exec(url.pathname)
       if (controlPath) return control(controlPath[1]!, request)
       if (!url.pathname.startsWith("/v2/")) return new Response("not found", { status: 404 })
@@ -280,20 +280,18 @@ function galleryRunner(dir: string | undefined, sources: BundleSource[], record:
   }
 
   return {
-    async serve(request: Request, rest: string): Promise<Response> {
+    async serve(rest: string): Promise<Response> {
       if (!dir) return new Response("the gallery is off (no galleryDir)", { status: 404 })
-      if (request.method === "POST" && !rest) {
-        run()
-        return new Response(null, { status: 202 })
-      }
+      // The gallery's links are relative, so it lives under a trailing slash.
+      if (!rest) return new Response(null, { status: 308, headers: { location: "/__dev/gallery/" } })
       if (!unwatch) {
         unwatch = watchTrees([join(packageDir, "src"), join(packageDir, "dev"), ...sources.map((s) => s.dir)], () => run(), 300)
         run()
       }
-      if (rest && !/^\/[\w.-]+\.txt$/.test(rest)) return new Response("not found", { status: 404 })
-      const file = Bun.file(join(dir, rest || "/index.html"))
+      if (rest !== "/" && !/^\/[\w.-]+\.txt$/.test(rest)) return new Response("not found", { status: 404 })
+      const file = Bun.file(join(dir, rest === "/" ? "index.html" : rest))
       if (await file.exists()) return new Response(file, { headers: { "cache-control": "no-store" } })
-      if (rest) return new Response("not found", { status: 404 })
+      if (rest !== "/") return new Response("not found", { status: 404 })
       return new Response(`<!doctype html><meta charset="utf-8"><title>hya TUI gallery</title>
 <body style="background:#0f1115;color:#8b93a1;font:13px sans-serif;padding:16px">Rendering every scenario; this page reloads when the gallery is ready.
 <pre id="error" style="color:#e5737a"></pre>

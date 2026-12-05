@@ -1,10 +1,11 @@
 /** The scenario gallery writes plain and colored frames per scenario and width. */
 import { afterEach, expect, test } from "bun:test"
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { galleryWidths, sheetFile, writeGallery } from "../dev/gallery"
 import { defineScenario } from "../dev/scenario"
+import { startDevServer } from "../dev/server"
 
 let dir: string | undefined
 afterEach(() => {
@@ -44,3 +45,23 @@ test("writes each scenario's checkpoints at every width, and failed scenarios as
   expect(html).toMatch(/<span style="color:#[0-9a-f]{6}[^"]*">[^<]*First reply/)
   expect(html).toContain("160×40")
 }, 30_000)
+
+test("the dev server serves the gallery under a trailing slash, so its relative links resolve", async () => {
+  dir = mkdtempSync(join(tmpdir(), "hya-gallery-"))
+  const gallery = join(dir, "gallery")
+  mkdirSync(gallery)
+  writeFileSync(join(gallery, "index.html"), `<a href="${sheetFile("empty", 80)}">frame</a>`)
+  writeFileSync(join(gallery, sheetFile("empty", 80)), "=== empty ===")
+  const server = startDevServer({ galleryDir: gallery })
+  try {
+    const bare = await fetch(`${server.url}/__dev/gallery`, { redirect: "manual" })
+    expect([bare.status, bare.headers.get("location")]).toEqual([308, "/__dev/gallery/"])
+    const page = await fetch(`${server.url}/__dev/gallery`)
+    expect(page.url).toBe(`${server.url}/__dev/gallery/`)
+    const href = /href="([^"]+)"/.exec(await page.text())![1]!
+    expect(await (await fetch(new URL(href, page.url))).text()).toBe("=== empty ===")
+    expect((await fetch(`${server.url}/__dev/gallery/index.html`)).status).toBe(404)
+  } finally {
+    await server.stop()
+  }
+})
