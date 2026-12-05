@@ -1,4 +1,4 @@
-//! Standard pure-Rust `grep` tool for `crate::core`.
+//! Standard pure-Rust `grep` tool for `hya-core`.
 //!
 //! Performs regex or literal traversal with `.gitignore` / `.ignore` respect,
 //! [`hya_tool::ProjectScope`] enforcement, [`hya_tool::Action::Grep`]
@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Poll;
 
-use crate::core::output_cap::{cap_tool_output_with_policy, serialized_string_len};
-use crate::core::{line_window::BUFFER_BYTES, scan_pool};
+use crate::output_cap::{cap_tool_output_with_policy, serialized_string_len};
+use crate::{line_window::BUFFER_BYTES, scan_pool};
 use async_trait::async_trait;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::path::{display_path, resolve_file};

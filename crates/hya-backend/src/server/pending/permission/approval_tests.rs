@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use axum::{body::Body, http::Request};
+use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};

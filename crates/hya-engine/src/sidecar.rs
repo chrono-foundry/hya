@@ -4,8 +4,8 @@ use hya_tool::ResolvedTool;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use crate::core::CoreError;
-use crate::engine::hooks::HookEntry;
+use crate::hooks::HookEntry;
+use hya_core::CoreError;
 
 /// Scheduling lifecycle for a harness sidecar activation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +92,7 @@ pub trait SidecarEnvironment: Send + Sync {
     /// Resolve a bound factory for `stable_id` under `binding`, if any.
     fn factory_for(
         &self,
-        binding: &crate::engine::TurnBinding,
+        binding: &crate::TurnBinding,
         stable_id: &str,
     ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError>;
 }

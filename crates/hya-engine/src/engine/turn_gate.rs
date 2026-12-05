@@ -37,8 +37,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
 use super::scoped_grants::{GrantLifetime, ScopedGrants};
-use crate::core::error::CoreError;
-use crate::engine::{EventBus, SessionActivity, SessionActivityObserver};
+use crate::{EventBus, SessionActivity, SessionActivityObserver};
+use hya_core::CoreError;
 
 tokio::task_local! {
     /// Sessions whose turn lease the current task already holds, innermost
@@ -62,7 +62,7 @@ struct ActiveTurn {
     /// The catalog/runtime binding pinned for this active turn so child spawns
     /// admitted during the turn inherit the caller's catalog binding even if a
     /// newer catalog is published concurrently.
-    binding: Option<crate::engine::TurnBinding>,
+    binding: Option<crate::TurnBinding>,
     _bundle_work: super::bundle_sessions::BundleWork,
 }
 
@@ -121,7 +121,7 @@ impl TurnOutcomeWatch {
     /// Wait for engine leases to settle and return the last observed outcome.
     /// The epoch identifies this idle observation. If no lease reported an
     /// outcome, use the supplied run result.
-    pub(crate) async fn wait_settled(
+    pub async fn wait_settled(
         &self,
         result: &Result<FinishReason, CoreError>,
     ) -> (u64, TurnOutcome) {
@@ -147,7 +147,7 @@ impl TurnOutcomeWatch {
     }
 
     /// Verify that the session is still idle at the observed epoch.
-    pub(crate) fn still_settled(&self, epoch: u64) -> bool {
+    pub fn still_settled(&self, epoch: u64) -> bool {
         let state = self.gate.state();
         !state.active.contains_key(&self.session) && state.outcomes[&self.session].epoch == epoch
     }
@@ -579,8 +579,8 @@ impl TurnLease {
         }
     }
 
-    /// Pin the turn's resolved [`crate::engine::TurnBinding`] on the active lease.
-    pub(crate) fn set_binding(&self, binding: crate::engine::TurnBinding) {
+    /// Pin the turn's resolved [`crate::TurnBinding`] on the active lease.
+    pub(crate) fn set_binding(&self, binding: crate::TurnBinding) {
         let mut state = self.gate.state();
         if let Some(turn) = state.active.get_mut(&self.session)
             && turn.id == self.id
@@ -629,14 +629,14 @@ pub struct AdmittedTurn {
 
 impl AdmittedTurn {
     /// Let the turn's first step use `step`, reserved before admission.
-    pub(crate) fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
+    pub fn with_step(mut self, step: super::stream_governor::StepReservation) -> Self {
         self.step = Some(step);
         self
     }
 
     /// The admitted prompt.
     #[must_use]
-    pub(crate) fn prompt(&self) -> MessageId {
+    pub fn prompt(&self) -> MessageId {
         self.prompt
     }
 }
@@ -660,7 +660,7 @@ pub(super) fn held_session() -> Option<SessionId> {
 
 impl SessionEngine {
     /// Observe engine outcomes from leases on this session until the handle is dropped.
-    pub(crate) fn watch_turn_outcomes(&self, session: SessionId) -> TurnOutcomeWatch {
+    pub fn watch_turn_outcomes(&self, session: SessionId) -> TurnOutcomeWatch {
         let outcomes = self
             .turn_gate
             .state()
@@ -707,7 +707,7 @@ impl SessionEngine {
 
     /// Identity of the live turn lease for a session, if one exists.
     #[must_use]
-    pub(crate) fn active_turn_identity(&self, session: SessionId) -> Option<u64> {
+    pub fn active_turn_identity(&self, session: SessionId) -> Option<u64> {
         self.turn_gate
             .state()
             .active
@@ -715,12 +715,9 @@ impl SessionEngine {
             .map(|turn| turn.id)
     }
 
-    /// The [`crate::engine::TurnBinding`] pinned by `session`'s active turn, if any.
+    /// The [`crate::TurnBinding`] pinned by `session`'s active turn, if any.
     #[must_use]
-    pub(crate) fn active_turn_binding(
-        &self,
-        session: SessionId,
-    ) -> Option<crate::engine::TurnBinding> {
+    pub fn active_turn_binding(&self, session: SessionId) -> Option<crate::TurnBinding> {
         self.turn_gate
             .state()
             .active
@@ -733,7 +730,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns lineage lookup or turn admission errors.
-    pub(crate) async fn begin_turn(
+    pub async fn begin_turn(
         &self,
         session: SessionId,
         cancel: &tokio_util::sync::CancellationToken,

@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::engine::{AgentCatalog, RuntimeRegistry};
 use crate::server::McpControl as _;
 use async_trait::async_trait;
 use hya_bundle::BundleCatalog;
+use hya_engine::{AgentCatalog, RuntimeRegistry};
 use hya_native_v3_wire::domain::AgentName;
 use hya_plugin::mcp::McpServerConfig;
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use crate::app::test_env::StableEnvGuard;
 
 struct RefreshHarness {
     root: std::path::PathBuf,
-    engine: crate::engine::SessionEngine,
+    engine: hya_engine::SessionEngine,
     reconciler: Arc<RuntimeReconciler>,
     refresh: Arc<super::ProjectScopeRefresh>,
 }
@@ -49,12 +49,12 @@ impl RefreshHarness {
         });
         let refresh = Arc::new(refresh);
         let (permission, _) = hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
-        let engine = crate::engine::SessionEngine::new(
+        let engine = hya_engine::SessionEngine::new(
             hya_store::SessionStore::connect_memory().await?,
             Arc::new(hya_provider::ProviderRouter::new()),
             registry,
             permission,
-            crate::engine::EventBus::default(),
+            hya_engine::EventBus::default(),
         )
         .with_catalog_refresh(refresh.clone());
         Ok(Self {
@@ -112,11 +112,11 @@ for line in sys.stdin:
             .count()
     }
 
-    async fn bind(&self) -> anyhow::Result<crate::engine::TurnBinding> {
+    async fn bind(&self) -> anyhow::Result<hya_engine::TurnBinding> {
         Ok(self
             .engine
             .bind_scope_runtime(
-                &crate::engine::CatalogScope::Directory(self.root.clone()),
+                &hya_engine::CatalogScope::Directory(self.root.clone()),
                 &self.root,
             )
             .await?)
@@ -175,7 +175,7 @@ async fn failed_config_does_not_repeat_on_bind_and_explicit_refresh_retries() ->
     let refreshed = h
         .engine
         .refresh_bundles(
-            &crate::engine::CatalogScope::Directory(h.root.clone()),
+            &hya_engine::CatalogScope::Directory(h.root.clone()),
             &h.root,
         )
         .await?;
@@ -278,7 +278,7 @@ for line in sys.stdin:
     let refreshed = h
         .engine
         .refresh_bundles(
-            &crate::engine::CatalogScope::Directory(h.root.clone()),
+            &hya_engine::CatalogScope::Directory(h.root.clone()),
             &h.root,
         )
         .await?;
@@ -289,53 +289,53 @@ for line in sys.stdin:
 
 struct HookedSidecar;
 #[async_trait]
-impl crate::engine::BoundSidecarFactory for HookedSidecar {
+impl hya_engine::BoundSidecarFactory for HookedSidecar {
     async fn start(
         &self,
-        _: crate::engine::SidecarStart,
-    ) -> Result<Box<dyn crate::engine::SidecarHandle>, crate::core::CoreError> {
+        _: hya_engine::SidecarStart,
+    ) -> Result<Box<dyn hya_engine::SidecarHandle>, hya_core::CoreError> {
         Ok(Box::new(HookedSidecar))
     }
 }
 #[async_trait]
-impl crate::engine::NativeHook for HookedSidecar {
+impl hya_engine::NativeHook for HookedSidecar {
     fn id(&self) -> &str {
         "test-sidecar"
     }
-    fn hook_points(&self) -> &[crate::engine::HookPoint] {
+    fn hook_points(&self) -> &[hya_engine::HookPoint] {
         &[]
     }
 }
 
 /// Starts a [`HookedSidecar`] for every agent.
 struct HookedEnvironment;
-impl crate::engine::SidecarEnvironment for HookedEnvironment {
+impl hya_engine::SidecarEnvironment for HookedEnvironment {
     fn factory_for(
         &self,
-        _: &crate::engine::TurnBinding,
+        _: &hya_engine::TurnBinding,
         _: &str,
-    ) -> Result<Option<Arc<dyn crate::engine::BoundSidecarFactory>>, crate::core::CoreError> {
+    ) -> Result<Option<Arc<dyn hya_engine::BoundSidecarFactory>>, hya_core::CoreError> {
         Ok(Some(Arc::new(HookedSidecar)))
     }
 }
 
 #[async_trait]
-impl crate::engine::SidecarHandle for HookedSidecar {
-    async fn ready(&mut self) -> Result<(), crate::core::CoreError> {
+impl hya_engine::SidecarHandle for HookedSidecar {
+    async fn ready(&mut self) -> Result<(), hya_core::CoreError> {
         Ok(())
     }
-    async fn shutdown(&mut self) -> Result<(), crate::core::CoreError> {
+    async fn shutdown(&mut self) -> Result<(), hya_core::CoreError> {
         Ok(())
     }
-    fn hook_dispatcher(&self) -> Option<crate::engine::HookEntry> {
-        Some(crate::engine::HookEntry::new(Arc::new(HookedSidecar)))
+    fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
+        Some(hya_engine::HookEntry::new(Arc::new(HookedSidecar)))
     }
 }
 
 #[tokio::test]
 async fn global_events_survive_eviction_and_include_fenced_sidecar_preturn() -> anyhow::Result<()> {
     let _env = StableEnvGuard::new();
-    use crate::engine::{AgentSpec, CreateSession, DrivenTurn, FencedSidecars, SessionEngine};
+    use hya_engine::{AgentSpec, CreateSession, DrivenTurn, FencedSidecars, SessionEngine};
     use hya_native_v3_wire::domain::{
         ActorClaim, ActorEpoch, Event, ModelRef, OwnerRunId, Role, SessionKind,
     };
@@ -373,7 +373,7 @@ for line in sys.stdin:
         })
         .await?;
     h.engine
-        .set_catalog_scope_cache_config(crate::engine::CatalogScopeCacheConfig {
+        .set_catalog_scope_cache_config(hya_engine::CatalogScopeCacheConfig {
             max_directory_scopes: 0,
             max_project_scopes: 0,
             idle_ttl: Duration::ZERO,
@@ -407,7 +407,7 @@ for line in sys.stdin:
             ))),
             runtime,
             permission,
-            crate::engine::EventBus::default(),
+            hya_engine::EventBus::default(),
         )
         .with_sidecar_environment(Arc::new(HookedEnvironment)),
     );
@@ -544,7 +544,7 @@ async fn removed_global_plugin_stops_despite_idle_sessions() -> anyhow::Result<(
         .await?;
     let session = h
         .engine
-        .create(crate::engine::CreateSession {
+        .create(hya_engine::CreateSession {
             parent: None,
             agent: AgentName::new("hya-main"),
             model: hya_native_v3_wire::domain::ModelRef::new("hya/offline"),
@@ -624,8 +624,8 @@ async fn http_refresh_reports_partial_publication_and_retries() -> anyhow::Resul
 
 #[tokio::test]
 async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
-    use crate::engine::CreateSession;
     use futures::FutureExt as _;
+    use hya_engine::CreateSession;
     const CHILD: &str = "HYA_TEST_REBIND_TRACE_CHILD";
     const START: &str = "hya-rebind-measure-start";
     const STOP: &str = "hya-rebind-measure-stop";
@@ -729,12 +729,12 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
         hya_store::SessionStore::connect(&database.path().join("sessions.db").to_string_lossy())
             .await?;
     let router = Arc::new(hya_provider::ProviderRouter::new());
-    let engine = crate::engine::SessionEngine::new(
+    let engine = hya_engine::SessionEngine::new(
         store.clone(),
         router.clone(),
         Arc::clone(&registry),
         hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default()).0,
-        crate::engine::EventBus::default(),
+        hya_engine::EventBus::default(),
     )
     .with_catalog_refresh(refresh.clone());
     let workdir = root.to_string_lossy().into_owned();

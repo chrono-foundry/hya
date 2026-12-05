@@ -3,8 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::core::CoreError;
-use crate::engine::{SessionEngine, StreamGovernorPolicy};
+use hya_core::CoreError;
+use hya_engine::{SessionEngine, StreamGovernorPolicy};
 #[cfg(test)]
 use hya_native_v3_wire::{dispatch::bundle::service, rpc::Encoded, wire::bundle as b};
 use hya_native_v3_wire::{

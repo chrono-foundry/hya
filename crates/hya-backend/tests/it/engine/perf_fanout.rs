@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use hya_backend::engine::AgentSpec;
+use hya_engine::AgentSpec;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, ModelRef, SessionId, SessionKind,
 };
@@ -115,7 +115,7 @@ async fn perf_fanout() {
                     vec![Event::SessionCreated {
                         session,
                         parent: None,
-                        agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+                        agent: AgentName::new(hya_engine::BARE_AGENT_ID),
                         model: model.clone(),
                         workdir: workdir.display().to_string(),
                         project: None,
@@ -129,7 +129,7 @@ async fn perf_fanout() {
                 router,
                 permission,
                 &[if bash {
-                    hya_backend::core::kernel::tools::builtin()
+                    hya_core::kernel::tools::builtin()
                         .into_iter()
                         .find(|tool| tool.name() == "bash")
                         .unwrap()
@@ -142,7 +142,7 @@ async fn perf_fanout() {
                 .await
                 .unwrap();
             let agent = AgentSpec {
-                name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+                name: AgentName::new(hya_engine::BARE_AGENT_ID),
                 model,
                 system_prompt: String::new(),
                 workdir: workdir.clone(),

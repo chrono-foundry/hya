@@ -3,8 +3,8 @@ use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::Arc;
 
-use crate::engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
 use hya_bundle::{PreparedResource, PreparedSchema};
+use hya_engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
 use hya_plugin::messages::{PluginContributionSet, SkillContribution};
 use hya_tool::SkillCatalogEntry;
 #[cfg(test)]

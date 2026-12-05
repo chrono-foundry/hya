@@ -9,12 +9,12 @@ use hya_tool::handle::ArtifactPlane;
 use hya_tool::{InteractionPlane, PermissionPlane, ResolvedTool, ToolError};
 use serde_json::Value;
 
-use crate::core::error::CoreError;
-use crate::engine::agent_catalog::AgentDefinition;
-use crate::engine::bus::EventBus;
-use crate::engine::sidecar::SidecarEnvironment;
-use crate::engine::tokens::TokenAccounting;
-use crate::engine::{CategoryRegistry, RuntimeRegistry};
+use crate::agent_catalog::AgentDefinition;
+use crate::bus::EventBus;
+use crate::sidecar::SidecarEnvironment;
+use crate::tokens::TokenAccounting;
+use crate::{CategoryRegistry, RuntimeRegistry};
+use hya_core::CoreError;
 
 mod admission;
 mod agent_binding;
@@ -31,7 +31,7 @@ mod revert;
 mod roots;
 mod scope_binding;
 mod scoped_grants;
-pub(crate) use scoped_grants::{SessionGrantChange, SessionGrantChangeKind};
+pub use scoped_grants::{SessionGrantChange, SessionGrantChangeKind};
 mod session_hooks;
 mod session_state;
 mod shell;
@@ -52,11 +52,11 @@ use agent_binding::{agent_roster, agent_with_bound_skills};
 pub(crate) use agent_binding::{
     agent_with_guidance_layer, effective_agent_for_binding_with_sidecar_tools,
 };
-pub(crate) use host_runtime::StoreHostAdapter;
+pub use host_runtime::StoreHostAdapter;
 pub use model_probe::{MODEL_PROBE_PROMPT, ModelProbeReply};
 pub use models::ProviderSnapshot;
 use models::{ProviderSnapshots, TurnEffortFallback};
-pub(crate) use permissions::StepApprovalBatch;
+pub use permissions::StepApprovalBatch;
 pub use scope_binding::RuntimeCatalogRefresh;
 pub use session_state::CreateSession;
 pub(crate) use session_state::projection_workdir;
@@ -65,7 +65,7 @@ pub use shell::ClaimedUserTool;
 pub use shell::ShellTurnOutcome;
 pub use side_call::SideCallOptions;
 pub use turn::DrivenTurn;
-pub(crate) use turn::DrivenTurnAdmission;
+pub use turn::DrivenTurnAdmission;
 pub use turn::DrivenTurnEnd;
 pub use turn::ExplicitModelRoute;
 pub use turn::ExplicitModelRouteCandidate;
@@ -107,15 +107,14 @@ async fn authorize_invocation(
     }
 }
 
-pub(crate) use fork::{ForkAt, ForkError, fork_cut};
+pub use fork::{ForkAt, ForkError, fork_cut};
 pub use revert::RevertError;
 pub use revert::RevertOutcome;
 pub use revert::RevertTarget;
 pub use scope_binding::BundleRefresh;
 pub use scope_binding::CatalogScopeCacheConfig;
-#[cfg(test)]
-pub(crate) use stream_governor::DepthAdmissionMetrics;
-pub(crate) use stream_governor::StreamGovernorPolicy;
+pub use stream_governor::DepthAdmissionMetrics;
+pub use stream_governor::StreamGovernorPolicy;
 pub use turn_end::{DRAIN_DEADLINE, TurnDrainReport};
 pub use turn_gate::{AdmittedTurn, TurnLease, TurnOutcome, TurnOutcomeWatch};
 
@@ -135,7 +134,7 @@ pub(crate) struct CodeTool {
 /// Clones share execution handles and live provider publications.
 #[derive(Clone)]
 pub struct SessionEngine {
-    workspace_watches: crate::core::kernel::WorkspaceWatches,
+    workspace_watches: hya_core::kernel::WorkspaceWatches,
     store: SessionStore,
     pure_context: bool,
     providers: ProviderSnapshots,
@@ -155,14 +154,14 @@ pub struct SessionEngine {
     permission: PermissionPlane,
     session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
-    service_leases: Arc<crate::engine::service_activity::ServiceActivity>,
+    service_leases: Arc<crate::service_activity::ServiceActivity>,
     native_services: Arc<RwLock<Vec<Arc<dyn hya_tool::host_runtime::NativeService>>>>,
     /// Spilled tool-output artifact store carried to every tool call.
     artifacts: ArtifactPlane,
     bus: EventBus,
     token_accounting: TokenAccounting,
     /// Host hooks supplied by an embedder. Bound bundle and plugin hooks follow.
-    hooks: Arc<crate::engine::hooks::HookChain>,
+    hooks: Arc<crate::hooks::HookChain>,
     /// Captured per-session lifecycle/event hooks ([`session_hooks`]).
     session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
     transient_state: host_runtime::TransientState,
@@ -170,7 +169,7 @@ pub struct SessionEngine {
     staged_events: host_runtime::StagedEvents,
     tool_completion: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
     sidecar_environment: Option<Arc<dyn SidecarEnvironment>>,
-    fenced_sidecars: Arc<crate::engine::FencedSidecars>,
+    fenced_sidecars: Arc<crate::FencedSidecars>,
     /// Runtime-owner claim used for durable stop/start records.
     runtime_owner: hya_native_v3_wire::domain::OwnerRunId,
     /// Single-active-turn registry shared by every clone of this engine.
@@ -187,11 +186,7 @@ pub struct SessionEngine {
 impl SessionEngine {
     /// Set transient MCP sources for this session alone. Pass an empty list
     /// when the owning transport closes.
-    pub(crate) fn set_session_mcp_sources(
-        &self,
-        session: SessionId,
-        sources: Vec<crate::engine::RuntimeSource>,
-    ) {
+    pub fn set_session_mcp_sources(&self, session: SessionId, sources: Vec<crate::RuntimeSource>) {
         self.runtime.set_session_sources(session, sources);
     }
 
@@ -237,7 +232,7 @@ impl SessionEngine {
             artifacts,
             bus,
             token_accounting: TokenAccounting::default(),
-            hooks: Arc::new(crate::engine::hooks::HookChain::default()),
+            hooks: Arc::new(crate::hooks::HookChain::default()),
             session_bundle_hooks: Arc::default(),
             transient_state: Arc::default(),
             staged_events: Arc::default(),
@@ -249,7 +244,7 @@ impl SessionEngine {
             bundle_session_idle: Duration::from_secs(bundle_sessions::DEFAULT_IDLE_SECS),
             stream_governor: Arc::default(),
             permission_mode_revisions: Default::default(),
-            round_retry_waits: &crate::core::kernel::ROUND_RETRY_WAITS,
+            round_retry_waits: &hya_core::kernel::ROUND_RETRY_WAITS,
             event_observers,
         }
     }
@@ -284,7 +279,7 @@ impl SessionEngine {
 
     /// Install the configured Agent model-category registry.
     #[must_use]
-    pub(crate) fn with_model_categories(mut self, categories: Arc<CategoryRegistry>) -> Self {
+    pub fn with_model_categories(mut self, categories: Arc<CategoryRegistry>) -> Self {
         self.model_categories = categories;
         self
     }
@@ -298,7 +293,7 @@ impl SessionEngine {
 
     /// Whether this engine suppresses ambient project/user context (`--pure`).
     #[must_use]
-    pub(crate) fn is_pure_context(&self) -> bool {
+    pub fn is_pure_context(&self) -> bool {
         self.pure_context
     }
 
@@ -329,31 +324,31 @@ impl SessionEngine {
     /// Append a hook to the process-wide chain.
     #[must_use]
     pub fn with_hooks(mut self, hook: Arc<dyn hya_tool::host_runtime::NativeHook>) -> Self {
-        Arc::make_mut(&mut self.hooks).push(crate::engine::hooks::HookEntry::new(hook));
+        Arc::make_mut(&mut self.hooks).push(crate::hooks::HookEntry::new(hook));
         self
     }
 
     /// Replace the process-wide chain with the hooks of the enabled sources.
     #[must_use]
     pub fn with_hook_list(self, hooks: Vec<Arc<dyn hya_tool::host_runtime::NativeHook>>) -> Self {
-        self.with_hook_chain(crate::engine::hooks::HookChain::of_hooks(hooks))
+        self.with_hook_chain(crate::hooks::HookChain::of_hooks(hooks))
     }
 
     /// Replace the process-wide chain with prepared hook entries.
     #[must_use]
-    pub fn with_hook_chain(mut self, hooks: crate::engine::hooks::HookChain) -> Self {
+    pub fn with_hook_chain(mut self, hooks: crate::hooks::HookChain) -> Self {
         self.hooks = Arc::new(hooks);
         self
     }
 
     /// The process-wide hook chain.
     #[must_use]
-    pub(crate) fn process_hooks(&self) -> &Arc<crate::engine::hooks::HookChain> {
+    pub fn process_hooks(&self) -> &Arc<crate::hooks::HookChain> {
         &self.hooks
     }
 
     /// Read a process-local bundle value scoped to one session.
-    pub(crate) fn get_transient_state(
+    pub fn get_transient_state(
         &self,
         bundle: &str,
         session: SessionId,
@@ -363,7 +358,7 @@ impl SessionEngine {
     }
 
     /// Set a process-local bundle value or remove it with `None`.
-    pub(crate) fn set_transient_state(
+    pub fn set_transient_state(
         &self,
         bundle: &str,
         session: SessionId,
@@ -374,7 +369,7 @@ impl SessionEngine {
     }
 
     /// Subscribe to changes of a process-local bundle value.
-    pub(crate) fn subscribe_transient_state(
+    pub fn subscribe_transient_state(
         &self,
         bundle: &str,
         session: SessionId,
@@ -409,7 +404,7 @@ impl SessionEngine {
 
     /// Capture the current tool-result staging authority for a reverse RPC.
     /// It accepts events until that tool result leaves the staging phase.
-    pub(crate) fn capture_event_stager(
+    pub fn capture_event_stager(
         &self,
         session: SessionId,
     ) -> Option<
@@ -454,10 +449,7 @@ impl SessionEngine {
 
     /// Share the bundle-driven sidecar table with the host runtime so session
     /// lifecycle operations can close its entries.
-    pub(crate) fn with_fenced_sidecars(
-        mut self,
-        sidecars: Arc<crate::engine::FencedSidecars>,
-    ) -> Self {
+    pub fn with_fenced_sidecars(mut self, sidecars: Arc<crate::FencedSidecars>) -> Self {
         self.fenced_sidecars = sidecars;
         self
     }
@@ -500,10 +492,10 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns store errors resolving the session's lineage.
-    pub(crate) async fn acquire_service_lease(
+    pub async fn acquire_service_lease(
         &self,
         session: SessionId,
-    ) -> Result<crate::engine::ServiceLease, CoreError> {
+    ) -> Result<crate::ServiceLease, CoreError> {
         self.bundle_root(session).await?;
         let work = self.turn_gate.bundle_sessions.start(session, false);
         Ok(self
@@ -530,17 +522,14 @@ impl SessionEngine {
 
     /// Return `true` if a host lease or any registered native service owns active background work on `session`.
     #[must_use]
-    pub(crate) fn has_active_service_work(&self, session: SessionId) -> bool {
+    pub fn has_active_service_work(&self, session: SessionId) -> bool {
         self.admitted_scope_work(session) || self.has_native_service_work(session)
     }
 
     /// Observe activity without the client ring's lag semantics. The caller
     /// retains the observer and must only enqueue updates in the callback:
     /// turn updates run under the gate lock to preserve lease order.
-    pub(crate) fn observe_session_activity(
-        &self,
-        observer: &Arc<crate::engine::SessionActivityObserver>,
-    ) {
+    pub fn observe_session_activity(&self, observer: &Arc<crate::SessionActivityObserver>) {
         self.service_leases
             .observe(observer, || self.turn_gate.observe_activity(observer));
     }
@@ -581,7 +570,7 @@ impl SessionEngine {
 
     /// Cancel active background work on `session` across all registered native services.
     #[must_use]
-    pub(crate) async fn cancel_service_work(&self, session: SessionId) -> bool {
+    pub async fn cancel_service_work(&self, session: SessionId) -> bool {
         let services = self
             .native_services
             .read()
@@ -613,7 +602,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns [`CoreError::Invalid`] if a native service reports a wait error.
-    pub(crate) async fn wait_service_work_idle(&self, session: SessionId) -> Result<(), CoreError> {
+    pub async fn wait_service_work_idle(&self, session: SessionId) -> Result<(), CoreError> {
         self.wait_admitted_scope_work(session).await;
         for service in self.runtime.push_services() {
             service
@@ -647,7 +636,7 @@ impl SessionEngine {
 
     /// Choose how window occupancy is measured for compaction decisions.
     ///
-    /// Defaults to [`crate::engine::tokens::TokenAccountingMode::Auto`], which believes
+    /// Defaults to [`crate::tokens::TokenAccountingMode::Auto`], which believes
     /// a route's reported usage only while it stays plausible and otherwise
     /// falls back to the local tokenizer.
     #[must_use]
@@ -658,7 +647,7 @@ impl SessionEngine {
 
     /// Override the per-retry backoff schedule for provider round retries.
     ///
-    /// Defaults to [`crate::core::kernel::ROUND_RETRY_WAITS`].
+    /// Defaults to [`hya_core::kernel::ROUND_RETRY_WAITS`].
     #[must_use]
     pub fn with_round_retry_waits(mut self, waits: &'static [Duration]) -> Self {
         self.round_retry_waits = waits;
@@ -680,7 +669,7 @@ impl SessionEngine {
     /// Process permission plane. Remembered grants installed on it are shared
     /// with every session plane derived from it.
     #[must_use]
-    pub(crate) fn permission_plane(&self) -> &PermissionPlane {
+    pub fn permission_plane(&self) -> &PermissionPlane {
         &self.permission
     }
 }
@@ -698,18 +687,14 @@ pub(crate) fn side_call_options_from_definition(
 ) -> SideCallOptions {
     SideCallOptions {
         system: definition.prompt.map(str::to_string),
-        model: crate::engine::category::resolve_configured_agent_model(
+        model: crate::category::resolve_configured_agent_model(
             &definition.model_policy,
             categories,
             is_servable,
         )
         .or_else(|| {
-            crate::engine::category::eligible_agent_model_preference(
-                definition,
-                preference,
-                is_servable,
-            )
-            .cloned()
+            crate::category::eligible_agent_model_preference(definition, preference, is_servable)
+                .cloned()
         }),
         reasoning: definition
             .model_policy

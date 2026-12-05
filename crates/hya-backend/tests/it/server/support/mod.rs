@@ -11,13 +11,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hya_backend::engine::runtime_registry::RuntimeSourceSkill;
-use hya_backend::engine::{
-    AgentCatalog, RuntimeRegistry, RuntimeSource, RuntimeSourceId, RuntimeSourceKind,
-};
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, PreparedResource,
     PreparedTuiExtension, ResourceView,
+};
+use hya_engine::runtime_registry::RuntimeSourceSkill;
+use hya_engine::{
+    AgentCatalog, RuntimeRegistry, RuntimeSource, RuntimeSourceId, RuntimeSourceKind,
 };
 use hya_native_v3_wire::domain::AgentName;
 use hya_tool::{SkillCatalogEntry, ToolRegistry};
@@ -94,7 +94,7 @@ pub fn runtime_with_catalog(
         .collect::<Vec<_>>();
     let runtime = Arc::new(
         RuntimeRegistry::from_snapshot(tools.snapshot(), agent_catalog_of(&bundles))
-            .with_skill_discovery(hya_backend::engine::skill_catalog::discover, Vec::new),
+            .with_skill_discovery(hya_engine::skill_catalog::discover, Vec::new),
     );
     if !sources.is_empty() {
         runtime
@@ -284,7 +284,7 @@ fn bundle_skill_source(bundle: &Bundle) -> Option<RuntimeSource> {
         .skills()
         .iter()
         .map(|resource| {
-            let parsed = hya_backend::engine::skill_catalog::parse_skill(&resource.content)
+            let parsed = hya_engine::skill_catalog::parse_skill(&resource.content)
                 .expect("server fixture Skill must contain valid frontmatter");
             let path = PathBuf::from(format!(
                 "bundle:{}/{}",
@@ -336,7 +336,7 @@ pub fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
 
 /// Standard file tools for fixtures whose scripted turns exercise file access.
 pub fn hashline_tools() -> Arc<ToolRegistry> {
-    Arc::new(hya_backend::core::kernel::tools::standard_registry())
+    Arc::new(hya_core::kernel::tools::standard_registry())
 }
 
 pub fn tempdir(label: &str) -> PathBuf {

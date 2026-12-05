@@ -27,18 +27,16 @@ use super::messages::{AttachmentData, prompt_digests, system_prompt};
 use super::rewrite_host::{HostErrors, TurnLog, TurnModels, TurnTranscript, resolved_window};
 use super::tool_gate::{GateCtx, ToolState, TurnToolGate};
 use super::{RequestLineage, TurnExecution, TurnRebindInputs, TurnRoutes};
-use crate::core::error::CoreError;
-use crate::core::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
-use crate::core::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
-use crate::engine::TurnBinding;
-use crate::engine::hooks::chat_params::ChatParamsEdits;
-use crate::engine::hooks::{
+use crate::TurnBinding;
+use crate::hooks::chat_params::ChatParamsEdits;
+use crate::hooks::{
     ChatParamsContext, HookChain, HookPoint, activation_hook_for, replace_activation_hooks,
 };
-use crate::engine::prompt::{
-    PromptEnv, discover_context_files, render_environment_and_context, today,
-};
-use crate::engine::runtime_registry::CompiledResourceView;
+use crate::prompt::{PromptEnv, discover_context_files, render_environment_and_context, today};
+use crate::runtime_registry::CompiledResourceView;
+use hya_core::CoreError;
+use hya_core::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
+use hya_core::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
 
 impl SessionEngine {
     /// Admit a step, redeeming the reservation a client turn took before

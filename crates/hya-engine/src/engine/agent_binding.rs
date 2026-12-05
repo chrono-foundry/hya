@@ -8,10 +8,10 @@ use hya_tool::{AgentDef, ResolvedTool};
 use super::{
     SessionEngine, SideCallOptions, projection_workdir, side_call_options_from_definition,
 };
-use crate::core::CoreError;
-use crate::engine::agent_catalog::AgentDefinition;
-use crate::engine::runtime_registry::CompiledResourceView;
-use crate::engine::{AgentResourcePolicy, TurnBinding};
+use crate::agent_catalog::AgentDefinition;
+use crate::runtime_registry::CompiledResourceView;
+use crate::{AgentResourcePolicy, TurnBinding};
+use hya_core::CoreError;
 
 /// Turn-time agent identity: name, model, prompt, workdir, and reasoning effort.
 #[derive(Clone)]
@@ -33,7 +33,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns [`CoreError::AgentDefinitionMissing`] or bundle errors.
-    pub(crate) fn agent_spec_for_binding(
+    pub fn agent_spec_for_binding(
         &self,
         binding: &TurnBinding,
         base: &AgentSpec,

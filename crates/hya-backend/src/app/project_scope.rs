@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::core::CoreError;
-use crate::engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
 use async_trait::async_trait;
 use hya_bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
+use hya_core::CoreError;
+use hya_engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
 use hya_tool::{Action, PermissionModel, PermissionPlane, permission_batch::saved_selector_scope};
 use sha2::Digest as _;
 
@@ -798,7 +798,7 @@ impl ProjectScopeRefresh {
                 },
             ));
             let catalog = Arc::new(
-                crate::engine::AgentCatalog::new(Arc::new(bundles)).map_err(CoreError::bundle)?,
+                hya_engine::AgentCatalog::new(Arc::new(bundles)).map_err(CoreError::bundle)?,
             );
             (catalog, bundle_sources, project_bundle_dirs, sources)
         };
@@ -1209,14 +1209,14 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             .permissions_snapshot()
             .map(|snapshot| runtime_roots_trust(&snapshot, scope.roots()).trusted_all_roots)
             .unwrap_or_default();
-        let skills =
-            if crate::engine::catalog_scope::trusted_workdir(workdir, scope.roots(), &trusted) {
-                crate::engine::skill_catalog::skill_dirs_for(workdir, &trusted)
-            } else if let Some(root) = trusted.first() {
-                crate::engine::skill_catalog::skill_dirs_for(root, &trusted)
-            } else {
-                crate::engine::skill_catalog::skill_dirs(&[])
-            };
+        let skills = if hya_engine::catalog_scope::trusted_workdir(workdir, scope.roots(), &trusted)
+        {
+            hya_engine::skill_catalog::skill_dirs_for(workdir, &trusted)
+        } else if let Some(root) = trusted.first() {
+            hya_engine::skill_catalog::skill_dirs_for(root, &trusted)
+        } else {
+            hya_engine::skill_catalog::skill_dirs(&[])
+        };
         let mut paths: Vec<_> = skills
             .into_iter()
             .map(|path| (path, WatchPath::Tree))
@@ -1343,9 +1343,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "serial release measurement"]
     async fn read_in_code_project_scope_detachment() {
-        use crate::engine::{
-            CatalogScopeCacheConfig, EventBus, RuntimeSource, RuntimeSourceId, SessionEngine,
-            engine::CreateSession,
+        use hya_engine::{
+            CatalogScopeCacheConfig, CreateSession, EventBus, RuntimeSource, RuntimeSourceId,
+            SessionEngine,
             hooks::{HookPoint, NativeHook},
         };
         use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
@@ -1437,7 +1437,7 @@ mod tests {
                 let session = engine
                     .create(CreateSession {
                         parent: None,
-                        agent: AgentName::new(crate::engine::BARE_AGENT_ID),
+                        agent: AgentName::new(hya_engine::BARE_AGENT_ID),
                         model: ModelRef::new("offline"),
                         workdir: workdir.to_string_lossy().into_owned(),
                         project: Some(project.id),

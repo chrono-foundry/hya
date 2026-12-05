@@ -79,10 +79,10 @@ impl PermissionRequests {
 
     pub(super) async fn publish_batch(
         &self,
-        batch: crate::engine::engine::StepApprovalBatch,
-        engine: &crate::engine::SessionEngine,
+        batch: hya_engine::StepApprovalBatch,
+        engine: &hya_engine::SessionEngine,
     ) {
-        let crate::engine::engine::StepApprovalBatch {
+        let hya_engine::StepApprovalBatch {
             asks,
             finished,
             published,

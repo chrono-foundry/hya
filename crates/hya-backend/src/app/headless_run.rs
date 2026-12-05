@@ -7,9 +7,9 @@
 //! In a budgeted run the deadline bounds this: past the grace no turn starts,
 //! and in the final window one ignored notice ends the run.
 
-use crate::core::CoreError;
-use crate::engine::{AdmittedTurn, AgentSpec, SessionEngine};
 use anyhow::Context as _;
+use hya_core::CoreError;
+use hya_engine::{AdmittedTurn, AgentSpec, SessionEngine};
 use hya_native_v3_wire::domain::{
     FinishReason, MessageId, PartProjection, Projection, Role, SessionId,
 };
@@ -113,17 +113,14 @@ async fn run_lead(
                     row.role == Role::System
                         && row.parts.iter().any(|part| {
                             matches!(part, PartProjection::Text { text, .. }
-                        if crate::core::kernel::is_completion_check(text))
+                        if hya_core::kernel::is_completion_check(text))
                         })
                 })
                 && !cancel.is_cancelled()
             {
                 completion_checked = true;
                 engine
-                    .inject_system_message(
-                        session,
-                        crate::core::kernel::COMPLETION_CHECK.to_string(),
-                    )
+                    .inject_system_message(session, hya_core::kernel::COMPLETION_CHECK.to_string())
                     .await?;
                 ignored = 0;
                 last_notice = None;

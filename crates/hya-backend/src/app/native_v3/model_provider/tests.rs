@@ -99,9 +99,9 @@ struct ProviderReload {
     dir: tempfile::TempDir,
     _env: crate::app::test_env::EnvGuard,
     registry: crate::app::bundle_registry::BundleRegistry,
-    runtime: Arc<crate::engine::RuntimeRegistry>,
+    runtime: Arc<hya_engine::RuntimeRegistry>,
     refresh: Arc<crate::app::ProjectScopeRefresh>,
-    engine: Arc<crate::engine::SessionEngine>,
+    engine: Arc<hya_engine::SessionEngine>,
     providers: Arc<crate::app::ProviderManager>,
 }
 
@@ -132,7 +132,7 @@ models = ["fixture"]
         let registry = crate::app::bundle_registry::BundleRegistry::connect(path.to_str().unwrap())
             .await
             .unwrap();
-        let runtime = Arc::new(crate::engine::RuntimeRegistry::new(
+        let runtime = Arc::new(hya_engine::RuntimeRegistry::new(
             hya_tool::ToolRegistry::default(),
             crate::app::runtime::builtin_agent_catalog().unwrap(),
         ));
@@ -142,14 +142,14 @@ models = ["fixture"]
             hya_native_v3_wire::domain::OwnerRunId::new(),
             config.clone(),
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::engine::AgentSpec {
+            hya_engine::AgentSpec {
                 name: "build".into(),
                 model: ModelRef::new("demo/fixture"),
                 workdir: dir.path().into(),
                 system_prompt: String::new(),
                 reasoning: None,
             },
-            Arc::new(crate::engine::CategoryRegistry::default()),
+            Arc::new(hya_engine::CategoryRegistry::default()),
         ));
         let refresh = Arc::new(
             crate::app::ProjectScopeRefresh::new(Arc::new(
@@ -166,12 +166,12 @@ models = ["fixture"]
             .unwrap(),
         );
         let engine = Arc::new(
-            crate::engine::SessionEngine::new(
+            hya_engine::SessionEngine::new(
                 store,
                 Arc::new(hya_provider::ProviderRouter::new()),
                 runtime.clone(),
                 PermissionPlane::new(PermissionRules::default()).0,
-                crate::engine::EventBus::default(),
+                hya_engine::EventBus::default(),
             )
             .with_catalog_refresh(refresh.clone()),
         );
@@ -215,14 +215,14 @@ models = ["fixture"]
 
     async fn bind(&self) {
         self.engine
-            .bind_scope_runtime(&crate::engine::CatalogScope::Global, self.dir.path())
+            .bind_scope_runtime(&hya_engine::CatalogScope::Global, self.dir.path())
             .await
             .unwrap();
     }
 
-    async fn refresh_now(&self) -> crate::engine::BundleRefresh {
+    async fn refresh_now(&self) -> hya_engine::BundleRefresh {
         self.engine
-            .refresh_bundles(&crate::engine::CatalogScope::Global, self.dir.path())
+            .refresh_bundles(&hya_engine::CatalogScope::Global, self.dir.path())
             .await
             .unwrap()
     }
@@ -260,11 +260,11 @@ fn mismatched_peer() -> PreparedCatalog {
     prepare_peer("test", "2.0.0")
 }
 
-fn assert_handshake_failure(result: &crate::engine::BundleRefresh) {
+fn assert_handshake_failure(result: &hya_engine::BundleRefresh) {
     assert!(
         result.errors.iter().any(|error| matches!(
             error,
-            crate::core::CoreError::BundleRefresh(errors) if errors.iter().any(|(id, error)| {
+            hya_core::CoreError::BundleRefresh(errors) if errors.iter().any(|(id, error)| {
                 id == &bundle().identity().id && error.contains("1.0.0") && error.contains("2.0.0")
             })
         )),
@@ -1136,14 +1136,14 @@ async fn rewrite_through_peer(tools: usize) {
         hya_native_v3_wire::domain::OwnerRunId::new(),
         workdir.path().join("config.toml"),
         Arc::new(hya_provider::ProviderRouter::new()),
-        crate::engine::AgentSpec {
+        hya_engine::AgentSpec {
             name: "build".into(),
             model: model.clone(),
             workdir: workdir.path().into(),
             system_prompt: String::new(),
             reasoning: None,
         },
-        Arc::new(crate::engine::CategoryRegistry::default()),
+        Arc::new(hya_engine::CategoryRegistry::default()),
     ));
     let (_loaded, regs, _) = super::super::load(bundle(), &host).unwrap();
     assert!(
@@ -1213,7 +1213,7 @@ async fn post_write_keeps_reservation_until_peer_acknowledges_cancellation() {
     .0;
     let mut ctx = ToolCtx::new(dir.path().into(), permission, cancel.clone());
     ctx.post_write = Some(PostWritePlane::new(vec![normalizer]));
-    let registry = crate::core::kernel::tools::standard_registry();
+    let registry = hya_core::kernel::tools::standard_registry();
     let tool = registry.resolve("write").unwrap().tool;
     let output = tool
         .execute(&ctx, json!({"path":"normal.txt","content":"initial"}))

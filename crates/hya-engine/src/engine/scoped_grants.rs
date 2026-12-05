@@ -17,7 +17,7 @@ use hya_tool::permission_batch::{
 
 /// A change to the active temporary grants of one session.
 #[derive(Clone, Debug)]
-pub(crate) struct SessionGrantChange {
+pub struct SessionGrantChange {
     /// Session that issued the grant.
     pub session: SessionId,
     /// Process-local identity.
@@ -30,7 +30,7 @@ pub(crate) struct SessionGrantChange {
 
 /// Lifecycle transition of a temporary grant.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SessionGrantChangeKind {
+pub enum SessionGrantChangeKind {
     /// A grant was issued.
     Created,
     /// The grant was revoked, expired, or its issuing session was removed.
@@ -165,7 +165,7 @@ impl ScopedGrants {
         &self,
         session: SessionId,
         records: impl IntoIterator<Item = PermissionGrant>,
-    ) -> Result<(), crate::core::CoreError> {
+    ) -> Result<(), hya_core::CoreError> {
         let mut entries = Vec::new();
         for record in records {
             if record.scope != PermissionGrantScope::Session || record.budget == Some(0) {
@@ -175,13 +175,13 @@ impl ScopedGrants {
                 continue;
             };
             let selector = serde_json::from_value(binding.selector.clone()).map_err(|error| {
-                crate::core::CoreError::Invalid(format!(
+                hya_core::CoreError::Invalid(format!(
                     "grant {} has an invalid selector: {error}",
                     record.id
                 ))
             })?;
             let uuid = record.id.parse::<PermissionRequestId>().map_err(|error| {
-                crate::core::CoreError::Invalid(format!(
+                hya_core::CoreError::Invalid(format!(
                     "grant {} has an invalid ID: {error}",
                     record.id
                 ))
@@ -194,7 +194,7 @@ impl ScopedGrants {
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| {
-                    crate::core::CoreError::Invalid(format!(
+                    hya_core::CoreError::Invalid(format!(
                         "grant {} has an invalid root: {error}",
                         record.id
                     ))

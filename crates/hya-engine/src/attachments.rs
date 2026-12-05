@@ -33,7 +33,7 @@ const ENTRY_TYPE: &str = "image_attachment";
 
 /// One image attached to a prompt turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PromptAttachment {
+pub struct PromptAttachment {
     /// File name shown in the transcript and sent to the model.
     pub name: String,
     /// MIME type; empty to detect it from the bytes.
@@ -46,7 +46,7 @@ pub(crate) struct PromptAttachment {
 
 /// Why prompt attachments were refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum AttachmentError {
+pub enum AttachmentError {
     /// The attachment has no name.
     #[error("attachment {index} has no name")]
     MissingName {
@@ -126,7 +126,7 @@ pub(crate) fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
 ///
 /// # Errors
 /// The first [`AttachmentError`] found; nothing should be admitted then.
-pub(crate) fn validate_prompt_attachments(
+pub fn validate_prompt_attachments(
     attachments: &mut [PromptAttachment],
 ) -> Result<(), AttachmentError> {
     let mut total = 0usize;
@@ -217,11 +217,11 @@ pub(crate) fn file_entry(part: PartId, attachment: &PromptAttachment, hash: &str
     entry
 }
 
-use crate::core::kernel::request::RecordedAttachment;
+use hya_core::kernel::request::RecordedAttachment;
 
 /// The prompt images recorded in a message's `files`, in order.
 #[must_use]
-pub(crate) fn recorded_attachments(files: &[Value]) -> Vec<RecordedAttachment> {
+pub fn recorded_attachments(files: &[Value]) -> Vec<RecordedAttachment> {
     files
         .iter()
         .filter_map(RecordedAttachment::from_entry)

@@ -7,12 +7,12 @@ use hya_tool::host_runtime::{HookPoint, HostError, NativeTurnAdmitInput, SHELL_C
 use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
-use crate::core::error::CoreError;
-use crate::engine::hooks::{
+use crate::hooks::{
     NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeMessageUserBeforeInput,
     activation_hook_for,
 };
-use crate::engine::{HookChain, TurnBinding};
+use crate::{HookChain, TurnBinding};
+use hya_core::CoreError;
 
 fn map_admission_error(error: HostError) -> CoreError {
     match error {
@@ -104,7 +104,7 @@ impl SessionEngine {
         if hooks.is_empty() {
             return text;
         }
-        crate::engine::HookChain::new(hooks)
+        crate::HookChain::new(hooks)
             .message_user_before(NativeMessageUserBeforeInput { session, text })
             .await
     }
@@ -125,7 +125,7 @@ impl SessionEngine {
         if hooks.is_empty() {
             return NativeCommandBeforeOutcome::Continue { text };
         }
-        crate::engine::HookChain::new(hooks)
+        crate::HookChain::new(hooks)
             .command_execute_before(NativeCommandBeforeInput { text, ..input })
             .await
     }
@@ -134,10 +134,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// [`CoreError::Invalid`] with a hook's refusal; store failures.
-    pub(crate) async fn ensure_external_turn_allowed(
-        &self,
-        session: SessionId,
-    ) -> Result<(), CoreError> {
+    pub async fn ensure_external_turn_allowed(&self, session: SessionId) -> Result<(), CoreError> {
         let (root, depth) = self.session_lineage(session).await?;
         if depth == 0 {
             return Ok(());
@@ -283,7 +280,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// An unknown session or a binding failure.
-    pub(crate) async fn user_text_for(
+    pub async fn user_text_for(
         &self,
         session: SessionId,
         text: String,
@@ -328,7 +325,7 @@ impl SessionEngine {
             .await
     }
 
-    /// Admit a user prompt with image attachments (see [`crate::engine::attachments`])
+    /// Admit a user prompt with image attachments (see [`crate::attachments`])
     /// under the caller-supplied `message` id.
     ///
     /// The images are stored in the session's blob table and the user
@@ -340,20 +337,20 @@ impl SessionEngine {
     ///
     /// # Errors
     /// [`CoreError::Invalid`] when the attachments fail
-    /// [`crate::engine::attachments::validate_prompt_attachments`] (callers validate
+    /// [`crate::attachments::validate_prompt_attachments`] (callers validate
     /// first to map the error); store failures.
-    pub(crate) async fn admit_user_prompt_with_attachments(
+    pub async fn admit_user_prompt_with_attachments(
         &self,
         session: SessionId,
         message: MessageId,
         text: String,
-        mut attachments: Vec<crate::engine::attachments::PromptAttachment>,
+        mut attachments: Vec<crate::attachments::PromptAttachment>,
     ) -> Result<MessageId, CoreError> {
         self.ensure_external_turn_allowed(session).await?;
         if attachments.is_empty() {
             return self.admit_user_prompt_with_id(session, message, text).await;
         }
-        crate::engine::attachments::validate_prompt_attachments(&mut attachments)
+        crate::attachments::validate_prompt_attachments(&mut attachments)
             .map_err(|error| CoreError::Invalid(error.to_string()))?;
         let (binding, stable_id) = self.admission_binding(session).await?;
         let text = self
@@ -363,8 +360,8 @@ impl SessionEngine {
         let mut blobs = Vec::with_capacity(attachments.len());
         let mut files = Vec::with_capacity(attachments.len());
         for attachment in attachments {
-            let hash = crate::engine::attachments::blob_hash(&attachment.data);
-            files.push(crate::engine::attachments::file_entry(
+            let hash = crate::attachments::blob_hash(&attachment.data);
+            files.push(crate::attachments::file_entry(
                 PartId::new(),
                 &attachment,
                 &hash,
@@ -508,7 +505,7 @@ impl SessionEngine {
     }
 
     /// Admit a command-triggered prompt with a fixed message id.
-    pub(crate) async fn admit_command_prompt_with_id(
+    pub async fn admit_command_prompt_with_id(
         &self,
         session: SessionId,
         message: MessageId,
@@ -565,7 +562,7 @@ mod tests {
     use hya_tool::{PermissionPlane, PermissionRules};
 
     use super::*;
-    use crate::engine::{CreateSession, EventBus};
+    use crate::{CreateSession, EventBus};
     use hya_tool::host_runtime::{NativeHook, NativeTurnAdmitOutcome};
 
     struct TestAdmissionHook {
@@ -608,7 +605,7 @@ mod tests {
         let engine = SessionEngine::new(
             store,
             Arc::new(ProviderRouter::new()),
-            crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
+            crate::test_support::runtime(crate::test_support::stand_in_registry()),
             permission,
             EventBus::default(),
         );
@@ -683,7 +680,7 @@ mod tests {
         let engine = SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new()),
-            crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
+            crate::test_support::runtime(crate::test_support::stand_in_registry()),
             permission,
             EventBus::default(),
         );

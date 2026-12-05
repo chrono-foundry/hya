@@ -39,13 +39,13 @@ use super::super::{AgentSpec, SessionEngine, authorize_invocation};
 use super::bash_artifact::BashArtifactGuard;
 use super::bash_capture::BashCapture;
 use super::messages::hidden_behind;
-use crate::core::error::CoreError;
-use crate::core::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
-use crate::core::kernel::{ToolCall, WorkspaceWatches};
-use crate::engine::TurnBinding;
-use crate::engine::hooks::{HookChain, HookPoint, TurnHookGrants, activation_hook_for};
-use crate::engine::runtime_registry::CompiledResourceView;
-use crate::engine::store_bridge::{SessionStoreExt as _, ToolResultBatch};
+use crate::TurnBinding;
+use crate::hooks::{HookChain, HookPoint, TurnHookGrants, activation_hook_for};
+use crate::runtime_registry::CompiledResourceView;
+use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch};
+use hya_core::CoreError;
+use hya_core::kernel::file_snapshot::{BatchBlobBudget, FileCapture, observation};
+use hya_core::kernel::{ToolCall, WorkspaceWatches};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -486,7 +486,7 @@ enum CompletionCapture {
 #[derive(Default)]
 struct CaptureWave {
     budget: BatchBlobBudget,
-    checkpoint: Option<crate::core::kernel::ToolFileCheckpoint>,
+    checkpoint: Option<hya_core::kernel::ToolFileCheckpoint>,
 }
 
 // Retain the workspace reservation through the last shell's file receipt.
@@ -1878,7 +1878,7 @@ impl TurnToolGate<'_> {
                                 guidance: guidance.clone(),
                             };
                             let visibility = if own_call {
-                                crate::engine::hooks::ToolVisibilityOutcome::Preserve
+                                crate::hooks::ToolVisibilityOutcome::Preserve
                             } else {
                                 engine
                                     .tool_visibility_outcome(
@@ -2116,7 +2116,7 @@ impl TurnToolGate<'_> {
                                                 bundle_slot,
                                             ));
                                             let result = if let Some(capture) = &bash_capture {
-                                                crate::core::kernel::tools::process_group::track_capture_job(
+                                                hya_core::kernel::tools::process_group::track_capture_job(
                                                     capture.jobs.clone(),
                                                     body,
                                                 )
@@ -2541,9 +2541,9 @@ impl TurnToolGate<'_> {
         // shell turns cap in place without spilling to the artifact store.
         let result = result.map(|output| {
             if own_call {
-                crate::core::output_cap::cap_tool_output_with_policy(output, result_policy)
+                hya_core::output_cap::cap_tool_output_with_policy(output, result_policy)
             } else {
-                crate::core::output_cap::cap_tool_output_spilling(
+                hya_core::output_cap::cap_tool_output_spilling(
                     output,
                     result_policy,
                     &engine.artifacts.store(binding.workdir()),
@@ -2794,7 +2794,7 @@ pub(crate) async fn execute_body(
     let body = permission.execute_tool(resolved.tool.as_ref(), ctx, input);
     if resolved.tool.name() == "bash" {
         // The process supervisor acknowledges cancellation after reaping.
-        return crate::core::kernel::tools::process_group::with_shell_job_context(
+        return hya_core::kernel::tools::process_group::with_shell_job_context(
             shell_jobs.clone(),
             reservation
                 .cloned()
@@ -2891,7 +2891,7 @@ pub(crate) async fn execute_body(
     let execution = async {
         match reservation {
             Some(held) => {
-                crate::core::kernel::tools::blocking_mutation::with_reservation(
+                hya_core::kernel::tools::blocking_mutation::with_reservation(
                     mutations.clone(),
                     held.clone() as Arc<dyn Send + Sync>,
                     body,

@@ -11,11 +11,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hya_backend::app::bundle_registry::{
     BundleInstallCandidate, BundleInstallOutcome, BundleRegistry, NamespaceInstallPolicy,
 };
-use hya_backend::engine::{
-    EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
-};
 use hya_bundle::prepare::prepare_package;
 use hya_bundle::{BundleSource, SourceFile};
+use hya_engine::{
+    EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
+};
 use hya_provider::ProviderRouter;
 use hya_store::SessionStore;
 use hya_tool::{PermissionPlane, PermissionRules, ToolCtx};
@@ -94,7 +94,7 @@ async fn installed_agent_workflow_and_schema_refresh_pins_old_bindings() {
     let old_gen = old_binding.generation();
     assert!(
         old_binding
-            .resolve_agent(hya_backend::engine::BARE_AGENT_ID)
+            .resolve_agent(hya_engine::BARE_AGENT_ID)
             .is_some()
     );
     assert!(old_binding.resolve_agent("installed-agent").is_none());
@@ -264,7 +264,7 @@ for line in sys.stdin:
     refresh.refresh_if_changed(&runtime).await.unwrap();
     let old = runtime.bind_turn(&root).unwrap();
     assert!(old.resolve_tool("process-fixture__echo").is_some());
-    let retained_hooks = old.bundle_hooks_for_agent(hya_backend::engine::BARE_AGENT_ID);
+    let retained_hooks = old.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID);
     assert_eq!(retained_hooks.len(), 1);
 
     registry.uninstall("acme/process-fixture").await.unwrap();
@@ -273,8 +273,8 @@ for line in sys.stdin:
     assert!(new.resolve_tool("process-fixture__echo").is_none());
     assert!(old.resolve_tool("process-fixture__echo").is_some());
 
-    match hya_backend::engine::HookChain::new(retained_hooks)
-        .tool_execute_before(hya_backend::engine::hooks::NativeToolBeforeInput {
+    match hya_engine::HookChain::new(retained_hooks)
+        .tool_execute_before(hya_engine::hooks::NativeToolBeforeInput {
             session: hya_native_v3_wire::domain::SessionId::new(),
             message: hya_native_v3_wire::domain::MessageId::new(),
             call: hya_native_v3_wire::domain::ToolCallId::new(),
@@ -283,10 +283,10 @@ for line in sys.stdin:
         })
         .await
     {
-        hya_backend::engine::hooks::NativeToolBeforeOutcome::Continue { input } => {
+        hya_engine::hooks::NativeToolBeforeOutcome::Continue { input } => {
             assert_eq!(input["marker"], "RETAINED_HOOK_FILES");
         }
-        hya_backend::engine::hooks::NativeToolBeforeOutcome::Veto { reason } => {
+        hya_engine::hooks::NativeToolBeforeOutcome::Veto { reason } => {
             panic!("retained hook lost packaged files: {reason}");
         }
     }
@@ -369,7 +369,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
     let error = refresh.refresh_if_changed(&runtime).await.unwrap_err();
     assert!(matches!(
         error,
-        hya_backend::core::CoreError::BundleRefresh(ref errs) if errs.len() == 1 && errs[0].0 == "acme/old-process"
+        hya_core::CoreError::BundleRefresh(ref errs) if errs.len() == 1 && errs[0].0 == "acme/old-process"
     ));
     assert!(!refresh.refresh_if_changed(&runtime).await.unwrap());
     assert!(refresh.refresh_explicit(&runtime).await.is_err());
@@ -452,11 +452,7 @@ async fn failed_process_start_and_old_format_retain_healthy_sources() {
         "{err}"
     );
     let binding = rt2.bind_turn(&std::env::temp_dir()).unwrap();
-    assert!(
-        binding
-            .resolve_agent(hya_backend::engine::BARE_AGENT_ID)
-            .is_some()
-    );
+    assert!(binding.resolve_agent(hya_engine::BARE_AGENT_ID).is_some());
     assert!(binding.resolve_agent("old-fmt-agent").is_none());
     assert!(!rf2.refresh_if_changed(&rt2).await.unwrap());
 }

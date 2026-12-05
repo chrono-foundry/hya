@@ -17,18 +17,18 @@ use hya_tool::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::engine::hooks::{HookChain, NativePermissionApproveInput};
+use crate::hooks::{HookChain, NativePermissionApproveInput};
 
 /// Wire name of the built-in mode that sends asks to the user.
-pub(crate) const MANUAL: &str = "manual";
+pub const MANUAL: &str = "manual";
 /// Wire name of the built-in mode that bypasses every permission check.
-pub(crate) const YOLO: &str = "yolo";
+pub const YOLO: &str = "yolo";
 /// `source` of the built-in modes in [`PublishedPermissionMode`].
 pub(crate) const BUILTIN_SOURCE: &str = "builtin";
 
 /// A parsed session permission mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SessionPermissionMode {
+pub enum SessionPermissionMode {
     /// Asks go to the user (the process policy, with `danger` lowered to
     /// `default`).
     Manual,
@@ -54,7 +54,7 @@ impl SessionPermissionMode {
     /// and the bundle id must itself contain a `/` (bundle ids are
     /// `<publisher>/<name>`). Availability is checked separately.
     #[must_use]
-    pub(crate) fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text {
             MANUAL => Some(Self::Manual),
             YOLO => Some(Self::Yolo),
@@ -125,7 +125,7 @@ pub struct PublishedPermissionMode {
 
 /// The built-in modes, with the compatibility names first.
 #[must_use]
-pub(crate) fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
+pub fn builtin_permission_modes() -> Vec<PublishedPermissionMode> {
     let mut modes = vec![
         PublishedPermissionMode {
             id: MANUAL.to_string(),

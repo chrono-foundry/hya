@@ -5,11 +5,9 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use hya_bundle::{BundleCatalog, BundleError, ExportKind, ResourceView};
 
-use crate::engine::agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin};
-use crate::engine::catalog_scope::{
-    CatalogScope, ScopeKey, ScopeOverlay, ScopePin, cache::ScopeCache,
-};
-use crate::engine::hooks::HookChain;
+use crate::agent_catalog::{AgentCatalog, AgentDefinition, AgentOrigin};
+use crate::catalog_scope::{CatalogScope, ScopeKey, ScopeOverlay, ScopePin, cache::ScopeCache};
+use crate::hooks::HookChain;
 use hya_native_v3_wire::domain::{ConfigGeneration, ModelRef, ToolName, ToolSchema};
 use hya_provider::ReasoningEffort;
 use hya_tool::{
@@ -116,7 +114,7 @@ struct RuntimeSnapshot {
 /// registry lock.
 ///
 /// Besides the base snapshot the registry keeps one lazily composed snapshot
-/// per published [`ScopeOverlay`] (see [`crate::engine::catalog_scope`]). Base and
+/// per published [`ScopeOverlay`] (see [`crate::catalog_scope`]). Base and
 /// scope snapshots draw from one registry-wide generation counter, so every
 /// published snapshot has a unique, increasing [`ConfigGeneration`].
 pub struct RuntimeRegistry {
@@ -351,11 +349,7 @@ impl RuntimeRegistry {
 
     /// Discover skills and diagnostics for an unbound catalog listing.
     #[must_use]
-    pub(crate) fn discover_skills(
-        &self,
-        workdir: Option<&Path>,
-        roots: &[PathBuf],
-    ) -> SkillDiscovery {
+    pub fn discover_skills(&self, workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
         (self.discover_skills)(workdir, roots)
     }
 
@@ -365,20 +359,20 @@ impl RuntimeRegistry {
     /// registered even when no native tool-family bundles are loaded.
     #[must_use]
     pub fn from_snapshot(tools: ToolRegistrySnapshot, catalog: Arc<AgentCatalog>) -> Self {
-        let needs_skill = tools.resolve(crate::core::kernel::tools::SKILL).is_none();
-        let needs_bash = tools.resolve(crate::core::kernel::tools::BASH).is_none();
+        let needs_skill = tools.resolve(hya_core::kernel::tools::SKILL).is_none();
+        let needs_bash = tools.resolve(hya_core::kernel::tools::BASH).is_none();
         let tools = if needs_skill || needs_bash {
             let builder = ToolRegistry::from_snapshot(&tools);
             if needs_skill {
-                crate::core::kernel::tools::register_standard_tool(
+                hya_core::kernel::tools::register_standard_tool(
                     &builder,
-                    crate::core::kernel::tools::skill_tool(),
+                    hya_core::kernel::tools::skill_tool(),
                 );
             }
             if needs_bash {
-                crate::core::kernel::tools::register_standard_tool(
+                hya_core::kernel::tools::register_standard_tool(
                     &builder,
-                    crate::core::kernel::tools::bash_tool(),
+                    hya_core::kernel::tools::bash_tool(),
                 );
             }
             builder.snapshot()
@@ -440,7 +434,7 @@ impl RuntimeRegistry {
     ///
     /// # Errors
     /// Returns the configuration error if the tool cannot be registered.
-    pub(crate) fn with_tool_configuration(
+    pub fn with_tool_configuration(
         mut self,
         configure: impl Fn(&ToolRegistry) -> Result<(), RuntimeRefreshError> + Send + Sync + 'static,
     ) -> Result<Self, RuntimeRefreshError> {
@@ -460,7 +454,7 @@ impl RuntimeRegistry {
 
     /// Stop and join current and retired source connections retained by bindings.
     /// Call after composition intake and resident activations have stopped.
-    pub(crate) async fn shutdown_sources(&self) {
+    pub async fn shutdown_sources(&self) {
         let owners = self
             .source_owners
             .lock()
@@ -580,11 +574,7 @@ impl RuntimeRegistry {
                     Some(roots) => (
                         directory
                             .filter(|dir| {
-                                crate::engine::catalog_scope::trusted_workdir(
-                                    dir,
-                                    scope.roots(),
-                                    roots,
-                                )
+                                crate::catalog_scope::trusted_workdir(dir, scope.roots(), roots)
                             })
                             .or_else(|| roots.first().map(PathBuf::as_path)),
                         roots,
@@ -750,7 +740,7 @@ impl RuntimeRegistry {
     /// # Errors
     ///
     /// Same as [`Self::publish_scope`].
-    pub(crate) fn publish_scope_inheriting_base(
+    pub fn publish_scope_inheriting_base(
         &self,
         key: ScopeKey,
         overlay: ScopeOverlay,
@@ -933,7 +923,7 @@ impl RuntimeRegistry {
 
     /// Apply prepared process-wide state after validation and immediately before
     /// a new base snapshot becomes visible.
-    pub(crate) fn refresh_prepared(
+    pub fn refresh_prepared(
         &self,
         build: impl FnOnce(&mut RuntimeCandidate) -> Result<(), RuntimeRefreshError>,
         before_publish: impl FnOnce() -> Result<(), RuntimeRefreshError>,
@@ -1017,7 +1007,7 @@ impl RuntimeRegistry {
 
     #[must_use]
     /// Model-facing tool schemas from this snapshot or view.
-    pub(crate) fn tool_schemas(&self) -> Vec<ToolSchema> {
+    pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         self.active().tools.schemas()
     }
 
@@ -1048,18 +1038,13 @@ impl RuntimeRegistry {
     /// `None` when the bundle is not in the published catalog or declares no
     /// endpoints. The returned handle retains that generation's process.
     #[must_use]
-    pub(crate) fn bundle_apis(
-        &self,
-        bundle_id: &str,
-    ) -> Option<crate::engine::bundle_apis::SourceApis> {
+    pub fn bundle_apis(&self, bundle_id: &str) -> Option<crate::bundle_apis::SourceApis> {
         snapshot_bundle_apis(&self.active(), bundle_id)
     }
 
     /// Every published bundle's declared endpoints, sorted by bundle id.
     #[must_use]
-    pub(crate) fn published_bundle_apis(
-        &self,
-    ) -> Vec<crate::engine::bundle_apis::PublishedBundleApis> {
+    pub(crate) fn published_bundle_apis(&self) -> Vec<crate::bundle_apis::PublishedBundleApis> {
         snapshot_published_bundle_apis(&self.active())
     }
 
@@ -1068,7 +1053,7 @@ impl RuntimeRegistry {
     #[must_use]
     pub(crate) fn published_permission_modes(
         &self,
-    ) -> Vec<crate::engine::permission_mode::PublishedPermissionMode> {
+    ) -> Vec<crate::permission_mode::PublishedPermissionMode> {
         let active = self.active();
         published_permission_modes(&active)
     }
@@ -1138,7 +1123,7 @@ impl RuntimeRegistry {
     /// Bundle sources of the last base publication, for composing Project
     /// catalogs without preparing unrelated running sources again.
     #[must_use]
-    pub(crate) fn published_bundle_sources(&self) -> Vec<RuntimeSource> {
+    pub fn published_bundle_sources(&self) -> Vec<RuntimeSource> {
         self.active()
             .sources
             .values()
@@ -1150,14 +1135,14 @@ impl RuntimeRegistry {
     /// Current user-global config plugin hooks. Idle sessions never retain
     /// these dispatchers; a config removal releases them at publication.
     #[must_use]
-    pub(crate) fn global_plugin_hooks(&self) -> Vec<crate::engine::hooks::HookEntry> {
+    pub(crate) fn global_plugin_hooks(&self) -> Vec<crate::hooks::HookEntry> {
         self.global_plugin_chain()
             .map_or_else(Vec::new, |hooks| hooks.entries().to_vec())
     }
 
     pub(crate) fn global_plugin_chain(&self) -> Option<Arc<HookChain>> {
         #[cfg(test)]
-        crate::engine::hooks::publish_counts::PLUGIN_LOCKS.with(|n| n.set(n.get() + 1));
+        crate::hooks::publish_counts::PLUGIN_LOCKS.with(|n| n.set(n.get() + 1));
         self.active().global_plugin_hooks.clone()
     }
 
@@ -1172,7 +1157,7 @@ impl RuntimeRegistry {
 
     /// Whether the latest base publication declares a native hook point.
     #[must_use]
-    pub(crate) fn declares_native_hook(&self, point: &str) -> bool {
+    pub fn declares_native_hook(&self, point: &str) -> bool {
         self.active()
             .sources
             .values()
@@ -1186,7 +1171,7 @@ impl RuntimeRegistry {
             })
     }
 
-    pub(crate) fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
+    pub(crate) fn push_services(&self) -> Vec<Arc<dyn crate::PushService>> {
         self.active()
             .sources
             .values()
@@ -1196,7 +1181,7 @@ impl RuntimeRegistry {
 
     /// Look up a driver in the newest base publication, retaining its source.
     #[must_use]
-    pub(crate) fn native_driver(
+    pub fn native_driver(
         &self,
         qualified_name: &str,
     ) -> Option<Arc<dyn hya_tool::host_runtime::NativeDriver>> {
@@ -1240,7 +1225,7 @@ impl RuntimeRegistry {
     /// source id with the active provider last. See
     /// [`TurnBinding::scheme_chain`] for the binding-level accessor.
     #[must_use]
-    pub(crate) fn scheme_chain(&self, scheme: &str) -> Vec<(String, String)> {
+    pub fn scheme_chain(&self, scheme: &str) -> Vec<(String, String)> {
         self.active()
             .sources
             .values()
@@ -1441,7 +1426,7 @@ fn overlay_agent_model_configuration(
 fn snapshot_bundle_apis(
     snapshot: &RuntimeSnapshot,
     bundle_id: &str,
-) -> Option<crate::engine::bundle_apis::SourceApis> {
+) -> Option<crate::bundle_apis::SourceApis> {
     if !snapshot
         .catalog
         .bundles()
@@ -1459,9 +1444,8 @@ fn snapshot_bundle_apis(
 
 fn snapshot_published_bundle_apis(
     snapshot: &RuntimeSnapshot,
-) -> Vec<crate::engine::bundle_apis::PublishedBundleApis> {
-    let mut by_bundle: BTreeMap<String, Vec<crate::engine::bundle_apis::SourceApi>> =
-        BTreeMap::new();
+) -> Vec<crate::bundle_apis::PublishedBundleApis> {
+    let mut by_bundle: BTreeMap<String, Vec<crate::bundle_apis::SourceApi>> = BTreeMap::new();
     let active_ids: BTreeSet<&str> = snapshot
         .catalog
         .bundles()
@@ -1479,13 +1463,13 @@ fn snapshot_published_bundle_apis(
     }
     by_bundle
         .into_iter()
-        .map(|(bundle, apis)| crate::engine::bundle_apis::PublishedBundleApis { bundle, apis })
+        .map(|(bundle, apis)| crate::bundle_apis::PublishedBundleApis { bundle, apis })
         .collect()
 }
 
 fn published_permission_modes(
     snapshot: &RuntimeSnapshot,
-) -> Vec<crate::engine::permission_mode::PublishedPermissionMode> {
+) -> Vec<crate::permission_mode::PublishedPermissionMode> {
     snapshot
         .sources
         .iter()
@@ -1501,7 +1485,7 @@ fn published_permission_modes(
         .flat_map(|(id, source)| {
             let bundle = id.configured_id();
             source.permission_modes.iter().map(move |mode| {
-                crate::engine::permission_mode::PublishedPermissionMode {
+                crate::permission_mode::PublishedPermissionMode {
                     id: format!("{bundle}/{}", mode.id),
                     title: mode.title.clone(),
                     description: mode.description.clone(),

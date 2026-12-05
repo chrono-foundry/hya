@@ -1455,6 +1455,8 @@ dependencies = [
  "hya-bundle-trust",
  "hya-cli-driver-example",
  "hya-code-mode",
+ "hya-core",
+ "hya-engine",
  "hya-native-v3-wire",
  "hya-plugin",
  "hya-provider",
@@ -1568,7 +1570,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
- "hya-backend",
+ "hya-core",
  "hya-native-v3-wire",
  "hya-tool",
  "oxc_allocator",
@@ -1592,6 +1594,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "hya-core"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "gif",
+ "hashlink",
+ "hya-native-v3-wire",
+ "hya-provider",
+ "hya-store",
+ "hya-tool",
+ "image-webp",
+ "libc",
+ "memchr",
+ "png",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "hya-e2e"
 version = "0.0.0"
 dependencies = [
@@ -1612,6 +1643,42 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "hya-engine"
+version = "0.0.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "hashlink",
+ "hya-api",
+ "hya-bundle",
+ "hya-code-mode",
+ "hya-core",
+ "hya-native-v3-wire",
+ "hya-provider",
+ "hya-provider-test-support",
+ "hya-sdk",
+ "hya-store",
+ "hya-tool",
+ "hya-version",
+ "libc",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1754,6 +1821,7 @@ dependencies = [
  "hya-api",
  "hya-backend",
  "hya-bundle",
+ "hya-engine",
  "hya-native-v3-wire",
  "hya-provider",
  "hya-provider-test-support",

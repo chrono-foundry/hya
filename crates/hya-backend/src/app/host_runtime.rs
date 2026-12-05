@@ -5,16 +5,16 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
-use crate::core::CoreError;
-use crate::engine::{
+use async_trait::async_trait;
+use futures::StreamExt as _;
+use hya_bundle::{Bundle, PreparedAgent};
+use hya_core::CoreError;
+use hya_engine::{
     AgentSpec, BundleApiCall, BundleApiError, CategoryRegistry, CreateSession, DrivenTurn,
     DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate,
     ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SidecarEnvironment as _,
     StoreHostAdapter, TurnBinding, apply_agent_model_preference, resolve_configured_agent_model,
 };
-use async_trait::async_trait;
-use futures::StreamExt as _;
-use hya_bundle::{Bundle, PreparedAgent};
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
     MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
@@ -91,7 +91,7 @@ impl AppHostRuntime {
     #[cfg(unix)]
     pub(crate) fn with_governor(
         mut self,
-        policy: crate::engine::StreamGovernorPolicy,
+        policy: hya_engine::StreamGovernorPolicy,
         override_: bool,
     ) -> Self {
         self.governor = crate::app::native_v3::governor::Control::new(policy, override_);
@@ -481,14 +481,7 @@ impl AppHostRuntime {
         caller: Option<&AgentName>,
         agent: &AgentName,
         route: Option<&ResolvedModelRoute>,
-    ) -> Result<
-        (
-            AgentSpec,
-            Arc<[AgentDef]>,
-            crate::engine::AgentResourcePolicy,
-        ),
-        HostError,
-    > {
+    ) -> Result<(AgentSpec, Arc<[AgentDef]>, hya_engine::AgentResourcePolicy), HostError> {
         let definition = match caller {
             Some(caller) => binding
                 .resolve_agent_run(caller.as_str(), agent.as_str())
@@ -664,7 +657,7 @@ fn declared_hook_chain(
         .resolve_agent(stable_agent_id)
         .is_some_and(|agent| agent.origin.bundle_id() == owner);
     let selected = binding.bundle_hooks_for_agent(if active_is_owner {
-        crate::engine::MAIN_AGENT_ID
+        hya_engine::MAIN_AGENT_ID
     } else {
         stable_agent_id
     });
@@ -1571,14 +1564,14 @@ impl HostRuntime for AppHostRuntime {
             };
             // Only these directories can contribute repository catalog assets.
             let roots = binding.trusted_skill_roots().unwrap_or_default();
-            let trusted_workdir = crate::engine::catalog_scope::trusted_workdir(
+            let trusted_workdir = hya_engine::catalog_scope::trusted_workdir(
                 &workdir,
                 binding.scope().roots(),
                 roots,
             )
             .then_some(workdir.as_path());
             let project_roots =
-                crate::engine::catalog_scope::inert_catalog_dirs(trusted_workdir, roots)
+                hya_engine::catalog_scope::inert_catalog_dirs(trusted_workdir, roots)
                     .into_iter()
                     .map(Path::to_path_buf)
                     .collect();
@@ -1839,7 +1832,7 @@ impl hya_tool_loader::PreparedApi for AppHostRuntime {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::engine::{AgentCatalog, EventBus, RuntimeRegistry};
+    use hya_engine::{AgentCatalog, EventBus, RuntimeRegistry};
     use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
 
     #[tokio::test]
@@ -1935,7 +1928,7 @@ mod tests {
             PathBuf::new(),
             Arc::clone(&router),
             AgentSpec {
-                name: AgentName::new(crate::engine::BARE_AGENT_ID),
+                name: AgentName::new(hya_engine::BARE_AGENT_ID),
                 model: ModelRef::new("offline/echo"),
                 workdir: workdir.clone(),
                 system_prompt: String::new(),
@@ -1979,7 +1972,7 @@ mod tests {
             )]))),
         );
         let agent = AgentSpec {
-            name: AgentName::new(crate::engine::BARE_AGENT_ID),
+            name: AgentName::new(hya_engine::BARE_AGENT_ID),
             model: ModelRef::new("fake"),
             workdir: ".".into(),
             system_prompt: String::new(),

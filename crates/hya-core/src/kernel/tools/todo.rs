@@ -9,7 +9,7 @@ pub(super) struct Todo;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::core::kernel) struct Args {
+pub(in crate::kernel) struct Args {
     ops: Vec<Op>,
 }
 
@@ -102,7 +102,7 @@ where
 }
 
 impl Args {
-    pub(in crate::core::kernel) fn apply(
+    pub(in crate::kernel) fn apply(
         self,
         mut items: Vec<TodoItem>,
         mut last_id: u64,

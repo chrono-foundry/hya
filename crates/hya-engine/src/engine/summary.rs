@@ -5,7 +5,7 @@ use hya_tool::rewrite::RewriteCtx;
 
 use super::turn::rewrite_host::{HostErrors, TurnLog, TurnModels, WindowTranscript, model_window};
 use super::{SessionEngine, projection_workdir};
-use crate::core::error::CoreError;
+use hya_core::CoreError;
 
 use hya_provider::COMPACT_CONTEXT_MARKER;
 
@@ -74,13 +74,12 @@ impl SessionEngine {
             binding.agent_catalog().default_agent_id(),
             hya_native_v3_wire::domain::AgentName::as_str,
         );
-        let hooks = std::sync::Arc::new(crate::engine::HookChain::new(
-            binding.bundle_hooks_for_agent(agent),
-        ));
-        let changed = crate::engine::hooks::scope_activation_hooks(
+        let hooks =
+            std::sync::Arc::new(crate::HookChain::new(binding.bundle_hooks_for_agent(agent)));
+        let changed = crate::hooks::scope_activation_hooks(
             session,
             hooks,
-            crate::core::kernel::rewrite_now(cx, binding.rewriters()),
+            hya_core::kernel::rewrite_now(cx, binding.rewriters()),
         )
         .await;
         if !changed.map_err(|error| errors.into_error(error))? {
@@ -127,7 +126,7 @@ pub(crate) fn summary_messages(projection: &Projection) -> Result<Vec<Message>, 
         .session
         .agent
         .clone()
-        .unwrap_or_else(|| AgentName::new(crate::engine::MAIN_AGENT_ID));
+        .unwrap_or_else(|| AgentName::new(crate::MAIN_AGENT_ID));
     let model = projection
         .session
         .model

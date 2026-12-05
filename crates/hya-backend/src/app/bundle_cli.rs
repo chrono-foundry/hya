@@ -16,7 +16,7 @@ use hya_bundle::{
 use hya_native_v3_wire::domain::SessionId;
 use hya_tool::host_runtime::{HostError, HostRuntime, ScopeCatalogSnapshot};
 
-use crate::engine::BundleApiReply;
+use hya_engine::BundleApiReply;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -224,7 +224,7 @@ async fn invoke_v3_global(
     let bundle_id = &bundle.identity().id;
     let missing = || format!("bundle `{bundle_id}` serves no API endpoint `{api_id}`");
     let (apis, provider) = crate::app::native_v3::apis(bundle, loaded)?.with_context(missing)?;
-    let source = crate::engine::SourceApis::from_provider(apis, provider);
+    let source = hya_engine::SourceApis::from_provider(apis, provider);
     let endpoint = source
         .apis()
         .iter()
@@ -237,7 +237,7 @@ async fn invoke_v3_global(
         anyhow::bail!("database: read route `{bundle_id}` `{api_id}` must be Global-scoped");
     }
     let reply = source
-        .invoke(crate::engine::BundleApiCall {
+        .invoke(hya_engine::BundleApiCall {
             bundle: bundle_id.clone(),
             method: endpoint.method,
             session: None,
@@ -279,10 +279,10 @@ fn build_read_only_scope_snapshot(
         "project trust is set to none in permissions.toml; run `hya trust <path> limited|all` to allow opening"
     );
     let workdir =
-        crate::engine::catalog_scope::trusted_workdir(cwd, project_roots, &trust.trusted_all_roots)
+        hya_engine::catalog_scope::trusted_workdir(cwd, project_roots, &trust.trusted_all_roots)
             .then_some(cwd);
     let trusted_dirs =
-        crate::engine::catalog_scope::inert_catalog_dirs(workdir, &trust.trusted_all_roots);
+        hya_engine::catalog_scope::inert_catalog_dirs(workdir, &trust.trusted_all_roots);
 
     let mut project_catalogs: Vec<PreparedCatalog> = Vec::new();
     if !pure {

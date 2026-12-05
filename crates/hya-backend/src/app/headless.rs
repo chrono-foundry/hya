@@ -103,7 +103,7 @@ mod tests {
             .register_drivers("acme/driver", vec![Arc::new(ProbingDriver)]);
         let session = built
             .engine()
-            .create(crate::engine::engine::CreateSession {
+            .create(hya_engine::CreateSession {
                 parent: None,
                 agent: AgentName::new("hya-main"),
                 model: ModelRef::new("hya/offline"),

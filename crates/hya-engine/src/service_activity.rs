@@ -7,7 +7,7 @@ use hya_native_v3_wire::domain::SessionId;
 use hya_tool::host_runtime::HostError;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{EventBus, SessionActivity, SessionActivityObserver};
+use crate::{EventBus, SessionActivity, SessionActivityObserver};
 
 /// Session operations of an asynchronous background service.
 #[async_trait::async_trait]
@@ -91,17 +91,17 @@ impl ServiceActivity {
 }
 
 /// A host-owned busy reference. Dropping the last reference publishes idle.
-pub(crate) struct ServiceLease {
+pub struct ServiceLease {
     activity: Arc<ServiceActivity>,
     bus: EventBus,
     session: SessionId,
-    _bundle_work: Option<crate::engine::engine::bundle_sessions::BundleWork>,
+    _bundle_work: Option<crate::engine::bundle_sessions::BundleWork>,
 }
 
 impl ServiceLease {
     pub(crate) fn with_bundle_work(
         mut self,
-        work: crate::engine::engine::bundle_sessions::BundleWork,
+        work: crate::engine::bundle_sessions::BundleWork,
     ) -> Self {
         self._bundle_work = Some(work);
         self

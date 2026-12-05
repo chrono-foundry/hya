@@ -7,7 +7,7 @@ use crate::support;
 use std::sync::Arc;
 
 use hya_backend::app::{AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl};
-use hya_backend::engine::{EventBus, SessionEngine};
+use hya_engine::{EventBus, SessionEngine};
 use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId};
 use hya_provider::{DevProvider, ProviderRouter};
 use hya_store::{AgentModelPreference, SessionStore};

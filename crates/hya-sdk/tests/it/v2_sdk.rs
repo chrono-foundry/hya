@@ -10,9 +10,9 @@ use std::time::Duration;
 use futures::StreamExt;
 
 use hya_api::v2 as pb;
-use hya_backend::engine::{AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
 use hya_backend::server::{AppState, router};
 use hya_bundle::BundleCatalog;
+use hya_engine::{AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
 use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
@@ -54,8 +54,7 @@ fn test_runtime(tools: Arc<ToolRegistry>) -> Arc<RuntimeRegistry> {
     // `hya/core-agents` provides the default `hya-main` agent.
     let core_agents = fixture_catalogs::catalog("hya/core-agents");
     let catalog = BundleCatalog::from_prepared(core_agents.bundles()).expect("sdk test catalog");
-    let catalog =
-        hya_backend::engine::AgentCatalog::new(Arc::new(catalog)).expect("sdk agent catalog");
+    let catalog = hya_engine::AgentCatalog::new(Arc::new(catalog)).expect("sdk agent catalog");
     Arc::new(RuntimeRegistry::from_snapshot(
         tools.snapshot(),
         Arc::new(catalog),

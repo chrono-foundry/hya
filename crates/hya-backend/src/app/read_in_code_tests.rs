@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use crate::engine::{AgentCatalog, RuntimeRegistry};
+use hya_engine::{AgentCatalog, RuntimeRegistry};
 use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
@@ -104,7 +104,7 @@ pub(super) fn context(bytes: usize) -> hya_provider::CompletionRequest {
             }
         })
         .collect();
-    crate::core::kernel::request::request_with_messages(
+    hya_core::kernel::request::request_with_messages(
         "Measure a streamed coding request.",
         Vec::new(),
         &model,
@@ -121,9 +121,7 @@ fn read_in_code_canonical_request() {
         for sample in 0..5 {
             let start = Instant::now();
             for _ in 0..64 {
-                std::hint::black_box(
-                    crate::core::kernel::request::request_sha256(&request).unwrap(),
-                );
+                std::hint::black_box(hya_core::kernel::request::request_sha256(&request).unwrap());
             }
             println!(
                 "digest sample={sample} text_bytes={bytes} us={:.3}",
@@ -136,7 +134,7 @@ fn read_in_code_canonical_request() {
 #[test]
 #[ignore = "serial release baseline"]
 fn read_in_code_canonical_path() {
-    use crate::engine::catalog_scope::canonical_project_path;
+    use hya_engine::catalog_scope::canonical_project_path;
     use std::hint::black_box;
 
     let dir = tempfile::tempdir().unwrap();
@@ -162,8 +160,8 @@ fn read_in_code_canonical_path() {
 
 fn hook_context(
     session: hya_native_v3_wire::domain::SessionId,
-) -> crate::engine::hooks::ChatParamsContext {
-    crate::engine::hooks::ChatParamsContext {
+) -> hya_engine::hooks::ChatParamsContext {
+    hya_engine::hooks::ChatParamsContext {
         session,
         root_session: session,
         agent: Some(hya_native_v3_wire::domain::AgentName::new("build")),
@@ -173,14 +171,14 @@ fn hook_context(
 
 #[cfg(unix)]
 async fn workspace_chat_params() -> (
-    crate::engine::HookChain,
+    hya_engine::HookChain,
     hya_native_v3_wire::domain::SessionId,
-    Arc<crate::engine::SessionEngine>,
+    Arc<hya_engine::SessionEngine>,
     tempfile::TempDir,
     Arc<hya_tool_loader::LoadedV3>,
 ) {
     use crate::app::host_runtime::AppHostRuntime;
-    use crate::engine::{AgentSpec, CategoryRegistry, EventBus, HookChain, SessionEngine};
+    use hya_engine::{AgentSpec, CategoryRegistry, EventBus, HookChain, SessionEngine};
     use hya_native_v3_wire::domain::{Event, OwnerRunId, SessionId, SessionKind};
     use hya_tool::{PermissionPlane, PermissionRules};
     use std::path::PathBuf;
@@ -239,7 +237,7 @@ async fn workspace_chat_params() -> (
     for entry in crate::app::native_v3::hooks::entries(bundle, &loaded, &host, false).unwrap() {
         chain.push(entry);
     }
-    assert!(chain.handles(crate::engine::HookPoint::ChatParams));
+    assert!(chain.handles(hya_engine::HookPoint::ChatParams));
     (chain, session, engine, dir, loaded)
 }
 
@@ -320,8 +318,8 @@ fn chat_context(bytes: usize) -> hya_provider::CompletionRequest {
 
 #[tokio::test]
 async fn native_params_only_keeps_large_context_in_place() {
-    use crate::engine::{HookChain, HookPoint, NativeHook};
     use async_trait::async_trait;
+    use hya_engine::{HookChain, HookPoint, NativeHook};
     use hya_tool::host_runtime::{HostError, NativeChatParamsInput};
     use serde_json::{Value, json};
 
@@ -373,7 +371,7 @@ async fn native_params_only_keeps_large_context_in_place() {
 #[tokio::test]
 async fn plugin_chat_params_scopes_over_stdio() {
     use crate::app::plugin_adapter::PluginHostAdapter;
-    use crate::engine::{HookChain, HookEntry};
+    use hya_engine::{HookChain, HookEntry};
     use hya_native_v3_wire::domain::{Message, Part, SessionId};
     use hya_plugin::config::PluginSpec;
     use hya_plugin::messages::{HostInfo, PluginKindWire};

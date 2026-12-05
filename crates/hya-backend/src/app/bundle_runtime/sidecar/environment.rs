@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::core::CoreError;
-use crate::engine::{
+use hya_core::CoreError;
+use hya_engine::{
     BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
     TurnBinding,
 };
@@ -272,7 +272,7 @@ impl SidecarHandle for NotifySidecarHandle {
     fn tool_bindings(&self) -> Arc<[ResolvedTool]> {
         self.inner.tool_bindings()
     }
-    fn hook_dispatcher(&self) -> Option<crate::engine::HookEntry> {
+    fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
         self.inner.hook_dispatcher()
     }
 }

@@ -1,7 +1,7 @@
 //! The one compiled-in agent, `hya-bare`, and the well-known agent ids.
 //!
 //! Every other agent, `hya-main` included, comes from an enabled bundle through
-//! [`crate::engine::AgentCatalog`]; nothing else is compiled into the binary.
+//! [`crate::AgentCatalog`]; nothing else is compiled into the binary.
 
 use std::sync::OnceLock;
 

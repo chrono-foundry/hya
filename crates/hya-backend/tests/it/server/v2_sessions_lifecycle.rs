@@ -17,12 +17,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use futures::stream;
 use hya_api::v2 as pb;
-use hya_backend::core::CoreError;
-use hya_backend::engine::{
+use hya_backend::server::{AppState, AppStateBuilder, EphemeralGrace, router};
+use hya_core::CoreError;
+use hya_engine::{
     BoundSidecarFactory, CreateSession, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
 };
-use hya_backend::server::{AppState, AppStateBuilder, EphemeralGrace, router};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
 };
@@ -258,7 +258,7 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
     }
 
     #[async_trait]
-    impl hya_backend::engine::NativeHook for VetoHook {
+    impl hya_engine::NativeHook for VetoHook {
         fn id(&self) -> &str {
             "veto-hook"
         }
@@ -870,7 +870,7 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
     }
 
     #[async_trait]
-    impl hya_backend::engine::NativeHook for LifecycleHook {
+    impl hya_engine::NativeHook for LifecycleHook {
         fn id(&self) -> &str {
             "temp-chat-lifecycle"
         }

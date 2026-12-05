@@ -2,9 +2,9 @@ use super::*;
 
 use std::time::Duration;
 
-use crate::engine::TurnLease;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use hya_engine::TurnLease;
 use hya_native_v3_wire::domain::{Event, SessionKind};
 use tower::ServiceExt as _;
 
@@ -191,8 +191,8 @@ async fn busy_tracker_seeds_archive_state_and_ignores_older_publication() {
 
 #[tokio::test]
 async fn busy_tracker_closes_an_engine_turn_that_errors_before_assistant_start() {
-    use crate::core::CoreError;
-    use crate::engine::{BoundSidecarFactory, SidecarEnvironment, TurnBinding};
+    use hya_core::CoreError;
+    use hya_engine::{BoundSidecarFactory, SidecarEnvironment, TurnBinding};
 
     struct FailingSidecar;
 

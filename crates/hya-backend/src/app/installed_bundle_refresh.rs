@@ -5,12 +5,12 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use crate::app::bundle_registry::BundleRegistry;
 use crate::app::bundle_runtime::CachedBundleSource;
-use crate::core::CoreError;
-use crate::engine::{
-    RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
-};
 use async_trait::async_trait;
 use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};
+use hya_core::CoreError;
+use hya_engine::{
+    RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
+};
 use tokio::sync::Mutex;
 
 use crate::app::ProviderManager;
@@ -394,7 +394,7 @@ pub(crate) async fn compose(
     disabled: &BTreeSet<String>,
     resolver: &BundleConfigResolver,
     cache: &SourceCache,
-    reads: Option<&Arc<dyn crate::engine::HostSessionReads>>,
+    reads: Option<&Arc<dyn hya_engine::HostSessionReads>>,
     host_runtime: Option<&Arc<crate::app::host_runtime::AppHostRuntime>>,
 ) -> Result<Composition, CoreError> {
     let single = |catalog: &&PreparedCatalog| {
@@ -542,7 +542,7 @@ pub struct InstalledBundleRefresh {
     sources: Arc<SourceCache>,
     base: std::sync::Mutex<Arc<BaseCatalogs>>,
     /// Read-only host services behind bundle process capabilities.
-    host_reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
+    host_reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
     host_runtime: Option<Arc<crate::app::host_runtime::AppHostRuntime>>,
     providers: OnceLock<Weak<ProviderManager>>,
     /// Active built-in bundle selection from `config.toml`.
@@ -601,10 +601,7 @@ impl InstalledBundleRefresh {
     /// Back bundle process capabilities (`session.usage`, for tool calls and
     /// bundle API requests) with these read-only host services.
     #[must_use]
-    pub(crate) fn with_host_reads(
-        mut self,
-        reads: Arc<dyn crate::engine::HostSessionReads>,
-    ) -> Self {
+    pub(crate) fn with_host_reads(mut self, reads: Arc<dyn hya_engine::HostSessionReads>) -> Self {
         self.host_reads = Some(reads);
         self
     }
@@ -669,7 +666,7 @@ impl InstalledBundleRefresh {
         self.host_runtime.as_ref()
     }
 
-    pub(crate) fn host_reads(&self) -> Option<&Arc<dyn crate::engine::HostSessionReads>> {
+    pub(crate) fn host_reads(&self) -> Option<&Arc<dyn hya_engine::HostSessionReads>> {
         self.host_reads.as_ref()
     }
 
@@ -970,7 +967,7 @@ impl InstalledBundleRefresh {
         };
         let static_sources = composition.runtime_sources();
         let agent_catalog = Arc::new(
-            crate::engine::AgentCatalog::new(Arc::clone(&composition.bundles))
+            hya_engine::AgentCatalog::new(Arc::clone(&composition.bundles))
                 .map_err(CoreError::bundle)?,
         );
         let providers = self.providers.get().and_then(Weak::upgrade);
@@ -1013,7 +1010,7 @@ impl InstalledBundleRefresh {
                             .filter_map(|native| native.reducer.as_ref())
                             .collect::<Vec<_>>();
                         let publication_error = |error: &dyn std::fmt::Display| {
-                            crate::engine::RuntimeRefreshError::InvalidCandidate(error.to_string())
+                            hya_engine::RuntimeRefreshError::InvalidCandidate(error.to_string())
                         };
                         if reducers.len() != old_reducers.len()
                             || reducers
@@ -1130,7 +1127,7 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
         }
     }
 
-    async fn diagnostics(&self, _scope: &crate::engine::CatalogScope) -> Vec<String> {
+    async fn diagnostics(&self, _scope: &hya_engine::CatalogScope) -> Vec<String> {
         InstalledBundleRefresh::diagnostics(self)
     }
 }

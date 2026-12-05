@@ -200,7 +200,7 @@ pub(crate) async fn registered_roots(
     let store = hya_store::SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
-    Ok(crate::engine::catalog_scope::resolve_project(&store, &dir)
+    Ok(hya_engine::catalog_scope::resolve_project(&store, &dir)
         .await?
         .map(|project| project.roots.into_iter().map(PathBuf::from).collect())
         .unwrap_or_default())

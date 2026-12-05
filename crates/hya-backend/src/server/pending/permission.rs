@@ -96,7 +96,7 @@ impl PermissionRequests {
     pub(crate) fn spawn(
         mut rx: mpsc::UnboundedReceiver<AskRequest>,
         store: SessionStore,
-        engine: Option<Arc<crate::engine::SessionEngine>>,
+        engine: Option<Arc<hya_engine::SessionEngine>>,
         handlers: &ServerHandlers,
     ) -> Self {
         let mut requests = Self::new(store.clone());
@@ -301,16 +301,14 @@ impl PermissionRequests {
                         .with_projection(session, |p| p.session.workdir.clone())
                         .await?;
                     let workdir = projection.as_deref().and_then(|dir| {
-                        crate::engine::catalog_scope::canonical_project_path(std::path::Path::new(
-                            dir,
-                        ))
-                        .ok()
+                        hya_engine::catalog_scope::canonical_project_path(std::path::Path::new(dir))
+                            .ok()
                     });
                     let root = project
                         .roots
                         .iter()
                         .filter_map(|root| {
-                            let canonical = crate::engine::catalog_scope::canonical_project_path(
+                            let canonical = hya_engine::catalog_scope::canonical_project_path(
                                 std::path::Path::new(root),
                             )
                             .ok()?;
@@ -451,7 +449,7 @@ impl PermissionRequests {
     /// Resolve asks in the updated tree only when the new policy decides them.
     pub(crate) async fn reevaluate_tree(
         &self,
-        engine: &crate::engine::SessionEngine,
+        engine: &hya_engine::SessionEngine,
         root: SessionId,
     ) {
         self.reevaluate_tree_before_apply(engine, root, std::future::ready(()))
@@ -460,7 +458,7 @@ impl PermissionRequests {
 
     async fn reevaluate_tree_before_apply(
         &self,
-        engine: &crate::engine::SessionEngine,
+        engine: &hya_engine::SessionEngine,
         root: SessionId,
         before_apply: impl Future<Output = ()>,
     ) {
@@ -581,7 +579,7 @@ async fn lineage_root(store: &SessionStore, session: SessionId) -> Option<Sessio
 }
 
 async fn reevaluate(
-    engine: &crate::engine::SessionEngine,
+    engine: &hya_engine::SessionEngine,
     session: SessionId,
     action: Action,
     resource: &Resource,
@@ -837,9 +835,7 @@ mod tests {
     #[tokio::test]
     async fn switching_to_manual_discards_a_delayed_yolo_sweep()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::engine::{
-            AgentCatalog, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
-        };
+        use hya_engine::{AgentCatalog, CreateSession, EventBus, RuntimeRegistry, SessionEngine};
         use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
         use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
 
@@ -860,7 +856,7 @@ mod tests {
         let root = engine
             .create(CreateSession {
                 parent: None,
-                agent: AgentName::new(crate::engine::BARE_AGENT_ID),
+                agent: AgentName::new(hya_engine::BARE_AGENT_ID),
                 model: ModelRef::new("hya/offline"),
                 workdir: ".".into(),
                 project: None,
@@ -1110,8 +1106,8 @@ mod tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod shutdown_order_tests {
     use super::*;
-    use crate::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
     use axum::{body::Body, http::Request};
+    use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
     use hya_native_v3_wire::domain::{AgentName, FinishCause, FinishReason, ModelRef, Role};
     use hya_provider::ProviderRouter;
     use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};

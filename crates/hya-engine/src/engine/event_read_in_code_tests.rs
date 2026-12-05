@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use crate::engine::engine::read_in_code_tests::engine;
-use crate::engine::hooks::{HookEntry, HookPoint};
+use crate::engine::read_in_code_tests::engine;
+use crate::hooks::{HookEntry, HookPoint};
 use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::{MessageId, PartId};
 use hya_tool::host_runtime::NativeHook;
@@ -83,7 +83,7 @@ async fn read_in_code_event_publish() {
                         continue;
                     }
                     let mut engine = engine().await;
-                    engine.bus = crate::engine::EventBus::new(COUNT);
+                    engine.bus = crate::EventBus::new(COUNT);
                     let observer = Arc::new(Observer::default());
                     if active {
                         Arc::make_mut(&mut engine.hooks)

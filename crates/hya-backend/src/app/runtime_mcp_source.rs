@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::engine::{RuntimeSourceExport, RuntimeSourceOwner};
+use hya_engine::{RuntimeSourceExport, RuntimeSourceOwner};
 use hya_plugin::mcp::{McpExposure, McpServerConfig, McpToolExport, PreparedMcpServer};
 use hya_tool::{ToolNamespace, ToolPermission};
 use serde_json::Value;

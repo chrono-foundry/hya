@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::engine::RuntimeRegistry;
+use hya_engine::RuntimeRegistry;
 use hya_plugin::mcp::McpServerConfig;
 
 use super::RuntimeMcpControl;

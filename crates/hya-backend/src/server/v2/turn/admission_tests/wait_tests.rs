@@ -128,7 +128,7 @@ async fn failure_before_assistant_start_is_published_and_replayed() {
     let run = st.start_run(session).unwrap();
     let claimed = st
         .engine
-        .admit_turn::<crate::core::CoreError>(session, TurnStart::IfIdle, &run.token(), async {
+        .admit_turn::<hya_core::CoreError>(session, TurnStart::IfIdle, &run.token(), async {
             Ok(Some(prompt))
         })
         .await
@@ -405,7 +405,7 @@ async fn wait_survives_run_release_and_two_continuation_wakes() {
 struct HandoffOnIdleCheck {
     engine: std::sync::Weak<SessionEngine>,
     checks: std::sync::atomic::AtomicUsize,
-    lease: std::sync::Mutex<Option<crate::engine::TurnLease>>,
+    lease: std::sync::Mutex<Option<hya_engine::TurnLease>>,
     release_inline: bool,
 }
 
@@ -730,7 +730,7 @@ async fn live_timeout_and_cancel_count_reads_across_completion_and_waiters() {
                 run,
                 completion,
                 outcomes,
-                Err(crate::core::CoreError::Cancelled),
+                Err(hya_core::CoreError::Cancelled),
             )
             .await;
         };

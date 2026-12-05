@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::engine::{PushService, ServiceLease};
 use async_trait::async_trait;
 use hya_bundle::{Bundle, PreparedNativeCapability as Capability};
+use hya_engine::{PushService, ServiceLease};
 use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::{
     dispatch::{

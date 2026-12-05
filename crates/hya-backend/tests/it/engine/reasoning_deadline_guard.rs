@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use hya_backend::core::kernel;
-use hya_backend::engine::{AgentSpec, BARE_AGENT_ID};
+use hya_core::kernel;
+use hya_engine::{AgentSpec, BARE_AGENT_ID};
 use hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,

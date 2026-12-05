@@ -6,7 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use hya_backend::core::kernel::request::{
+use hya_core::kernel::request::{
     AttachmentData, projection_to_messages, request_sha256, request_with_messages,
 };
 use hya_native_v3_wire::domain::context::REASONING_CONTENT_TYPE;
@@ -310,7 +310,7 @@ fn perf_request_passes() {
 #[test]
 #[ignore = "release E4 warm request passes"]
 fn perf_request_incremental_passes() {
-    use hya_backend::core::kernel::request::RenderedTranscriptCache;
+    use hya_core::kernel::request::RenderedTranscriptCache;
     use hya_native_v3_wire::domain::bench::phase;
     use hya_native_v3_wire::domain::{MessageId, PartId};
     use hya_provider::{HttpProvider, http::RequestBodyCache, router::CompletionRequestView};

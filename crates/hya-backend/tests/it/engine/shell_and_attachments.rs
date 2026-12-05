@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_backend::engine::hooks::{
+use hya_engine::hooks::{
     HookPoint, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeToolAfterInput,
     NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
 };
-use hya_backend::engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
+use hya_engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, Message, MessageId, ModelRef, Part, PartProjection, Role, SessionId,
     ToolPartState,
@@ -332,7 +332,7 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
         )
         .await;
     assert!(
-        matches!(&refused, Err(hya_backend::core::CoreError::Invalid(message)) if message.contains("hya/direct-shell")),
+        matches!(&refused, Err(hya_core::CoreError::Invalid(message)) if message.contains("hya/direct-shell")),
         "{refused:?}"
     );
     assert_eq!(bare.replay(session).await.unwrap().len(), before);
@@ -385,10 +385,7 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
         .run_shell(session, &agent, "true".into(), CancellationToken::new())
         .await;
     assert!(
-        matches!(
-            busy,
-            Err(hya_backend::core::CoreError::TurnAlreadyActive { .. })
-        ),
+        matches!(busy, Err(hya_core::CoreError::TurnAlreadyActive { .. })),
         "{busy:?}"
     );
     drop(lease);
@@ -408,7 +405,7 @@ async fn a_claimed_slash_command_fails_its_admission() {
         .admit_command_prompt(session, "review".into(), String::new(), "Review".into())
         .await;
     assert!(
-        matches!(&refused, Err(hya_backend::core::CoreError::Invalid(message)) if message.contains("/review")),
+        matches!(&refused, Err(hya_core::CoreError::Invalid(message)) if message.contains("/review")),
         "{refused:?}"
     );
     let projection = engine.read_projection(session).await.unwrap();
@@ -419,7 +416,7 @@ async fn a_claimed_slash_command_fails_its_admission() {
         .run_shell(session, &agent, "true".into(), CancellationToken::new())
         .await;
     assert!(
-        matches!(&refused, Err(hya_backend::core::CoreError::Invalid(message)) if message.contains("empty tool name")),
+        matches!(&refused, Err(hya_core::CoreError::Invalid(message)) if message.contains("empty tool name")),
         "{refused:?}"
     );
 }
@@ -1065,8 +1062,8 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
         .runtime_registry()
         .refresh(|candidate| {
             candidate.upsert_sources(vec![
-                hya_backend::engine::RuntimeSource::new(
-                    hya_backend::engine::RuntimeSourceId::bundle("test/rewriter"),
+                hya_engine::RuntimeSource::new(
+                    hya_engine::RuntimeSourceId::bundle("test/rewriter"),
                     [0; 32],
                     Arc::new(()),
                     Vec::new(),
@@ -1114,7 +1111,7 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     struct ReplaceArtifact {
-        engine: hya_backend::engine::SessionEngine,
+        engine: hya_engine::SessionEngine,
         start: Arc<AtomicU64>,
         callback_ran: Arc<AtomicBool>,
     }
@@ -1185,7 +1182,7 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
         store.clone(),
         Arc::new(ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![])))),
         permission,
-        &[hya_backend::core::kernel::tools::bash_tool()],
+        &[hya_core::kernel::tools::bash_tool()],
     );
     let callback_ran = Arc::new(AtomicBool::new(false));
     let hook = ReplaceArtifact {
@@ -1195,9 +1192,8 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
     };
     let engine = engine.with_hooks(Arc::new(hook));
     let session =
-        support::create_root_session(&engine, hya_backend::engine::BARE_AGENT_ID, "fake", &work)
-            .await;
-    let agent = support::agent_spec(hya_backend::engine::BARE_AGENT_ID, "fake", &work);
+        support::create_root_session(&engine, hya_engine::BARE_AGENT_ID, "fake", &work).await;
+    let agent = support::agent_spec(hya_engine::BARE_AGENT_ID, "fake", &work);
     let mut stream = engine.bus().subscribe_stream();
     let outcome = support::user_bash(
         &engine,

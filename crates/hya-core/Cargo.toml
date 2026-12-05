@@ -1,0 +1,40 @@
+[package]
+name = "hya-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.hya]
+version-reference = "hya"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+futures = { workspace = true }
+gif = { version = "0.14", default-features = false, features = ["std"] }
+hashlink = "0.10"
+hya-native-v3-wire = { workspace = true }
+hya-provider = { workspace = true }
+hya-store = { workspace = true }
+hya-tool = { workspace = true }
+image-webp = "0.2"
+libc = { workspace = true }
+memchr = "2"
+png = "0.18"
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = "3"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+zune-jpeg = "0.5"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

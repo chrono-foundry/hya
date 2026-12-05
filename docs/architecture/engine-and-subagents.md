@@ -1,6 +1,6 @@
 # Session Engine, Subagents & Channels
 
-`crates/hya-backend/src/engine` provides the single-agent `SessionEngine` and extension host on top of the `hya_backend::core` kernel, while modular native ABI v3 bundles (`hya/multi-agent`, `hya/agent-channels`, `hya/goal`, `hya/loop`, and `hya/workflow`) layer multi-agent supervision, vertical channels, governed loops, and Workflow DAG execution solely through `Arc<dyn HostRuntime>`.
+`crates/hya-engine/src` provides the single-agent `SessionEngine` and extension host on top of the `hya-core` kernel, while modular native ABI v3 bundles (`hya/multi-agent`, `hya/agent-channels`, `hya/goal`, `hya/loop`, and `hya/workflow`) layer multi-agent supervision, vertical channels, governed loops, and Workflow DAG execution solely through `Arc<dyn HostRuntime>`.
 
 ---
 

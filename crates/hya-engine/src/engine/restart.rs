@@ -5,7 +5,7 @@ use std::time::Duration;
 use hya_native_v3_wire::domain::FinishCause;
 
 use super::{SessionEngine, TurnDrainReport};
-use crate::core::error::CoreError;
+use hya_core::CoreError;
 
 impl SessionEngine {
     /// Inject a queued restore once and return the restore prompt the next
@@ -46,10 +46,10 @@ impl SessionEngine {
     /// # Errors
     /// A bundle failed to start its recovered work: startup fails as it did
     /// when the core installed recovered episodes.
-    pub(crate) async fn notify_runtime_restored(&self) -> Result<(), CoreError> {
+    pub async fn notify_runtime_restored(&self) -> Result<(), CoreError> {
         let global = self.global_hooks();
         let native = self.runtime.native_hook_chain(false);
-        crate::engine::HookChain::concat([Some(&global), native.as_deref()].into_iter().flatten())
+        crate::HookChain::concat([Some(&global), native.as_deref()].into_iter().flatten())
             .runtime_restored()
             .await
             .map_err(|error| CoreError::Tool(std::sync::Arc::new(error.into())))

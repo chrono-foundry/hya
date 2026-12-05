@@ -14,12 +14,10 @@ use hya_tool::{PermissionPlane, PermissionRules};
 use tokio_util::sync::CancellationToken;
 
 use super::{DrivenTurn, DrivenTurnEnd, FencedSidecars};
-use crate::core::error::CoreError;
-use crate::engine::engine::{AgentSpec, SessionEngine};
-use crate::engine::sidecar::{
-    BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarStart,
-};
-use crate::engine::{CreateSession, EventBus};
+use crate::engine::{AgentSpec, SessionEngine};
+use crate::sidecar::{BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarStart};
+use crate::{CreateSession, EventBus};
+use hya_core::CoreError;
 
 #[derive(Default)]
 struct Counts {
@@ -64,7 +62,7 @@ impl BoundSidecarFactory for FakeSidecars {
     async fn start(&self, start: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
         assert_eq!(
             start.lifecycle,
-            crate::engine::sidecar::SidecarLifecycle::Persistent
+            crate::sidecar::SidecarLifecycle::Persistent
         );
         self.counts.started.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeHandle {
@@ -80,7 +78,7 @@ struct FakeEnvironment(Arc<FakeSidecars>);
 impl SidecarEnvironment for FakeEnvironment {
     fn factory_for(
         &self,
-        _binding: &crate::engine::TurnBinding,
+        _binding: &crate::TurnBinding,
         _stable_id: &str,
     ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError> {
         Ok(Some(Arc::clone(&self.0) as Arc<dyn BoundSidecarFactory>))
@@ -105,7 +103,7 @@ async fn fixture(turns: usize, lose: bool) -> Fixture {
     let engine = SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
+        crate::test_support::runtime(crate::test_support::stand_in_registry()),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     )
@@ -232,8 +230,8 @@ async fn a_fenced_sidecar_is_replaced_when_its_bundle_pin_activates() {
         .to_owned();
     registry
         .refresh(|candidate| {
-            candidate.upsert_sources(vec![crate::engine::RuntimeSource::new(
-                crate::engine::RuntimeSourceId::bundle(id),
+            candidate.upsert_sources(vec![crate::RuntimeSource::new(
+                crate::RuntimeSourceId::bundle(id),
                 [12; 32],
                 Arc::new(()),
                 Vec::new(),
@@ -340,7 +338,7 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
     impl SidecarEnvironment for GatedEnv {
         fn factory_for(
             &self,
-            _: &crate::engine::TurnBinding,
+            _: &crate::TurnBinding,
             _: &str,
         ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError> {
             Ok(Some(Arc::new(GatedEnv {
@@ -365,7 +363,7 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
                     FakeStep::Finish(FinishReason::Stop),
                 ]))),
             ),
-            crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
+            crate::test_support::runtime(crate::test_support::stand_in_registry()),
             permission,
             EventBus::default(),
         )

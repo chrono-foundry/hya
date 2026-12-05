@@ -26,7 +26,7 @@ tokio::task_local! {
 
 /// Let the Bash supervisor retain a workspace reservation and let the host
 /// wait for an acknowledged process-group stop even if its caller is dropped.
-pub(crate) async fn with_shell_job_context<T>(
+pub async fn with_shell_job_context<T>(
     jobs: TaskTracker,
     reservation: Option<std::sync::Arc<dyn Send + Sync>>,
     execution: impl Future<Output = T>,
@@ -37,10 +37,7 @@ pub(crate) async fn with_shell_job_context<T>(
 }
 
 /// Track this command separately so abandoned capture waits for its writes to stop.
-pub(crate) async fn track_capture_job<T>(
-    jobs: TaskTracker,
-    execution: impl Future<Output = T>,
-) -> T {
+pub async fn track_capture_job<T>(jobs: TaskTracker, execution: impl Future<Output = T>) -> T {
     CAPTURE_JOBS.scope(jobs, execution).await
 }
 

@@ -6,8 +6,8 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::core::CoreError;
-use crate::engine::TurnBinding;
+use hya_core::CoreError;
+use hya_engine::TurnBinding;
 use hya_plugin::PreparedPlugin;
 use hya_plugin::messages::{HookId, HookName, HookRegistration};
 use hya_tool::{ResolvedTool, ToolPermission};

@@ -1,6 +1,6 @@
 # Kernel & Context Engine
 
-At the heart of Hya (`crates/hya-backend/src/core`) is a deliberate split between **the irreducible agent loop** (*the Kernel*) and **everything optional layered around it** (*Full Mode*).
+At the heart of Hya (`crates/hya-core/src`) is a deliberate split between **the irreducible agent loop** (*the Kernel*) and **everything optional layered around it** (*Full Mode*).
 
 ---
 
@@ -55,7 +55,7 @@ watch is available and an empty option otherwise.
 
 ---
 
-## 2. The Three Primitives (`hya_backend::core::kernel`)
+## 2. The Three Primitives (`hya_core::kernel`)
 
 Every turn uses `SessionEngine` to drive `kernel::drive`. The runtime composes
 the enabled bundle registrations with that turn path. Round retries and the
@@ -176,9 +176,9 @@ are counted for the composed request.
 
 | Surface / Capability | Official `default` profile installed (`profile = "full"`) | Empty set (`--bare`, `profile = "bare"`) | `--bare --pure` |
 | --- | --- | --- | --- |
-| Engine & Kernel loop | `SessionEngine` on `hya_backend::core::kernel` | `SessionEngine` on `hya_backend::core::kernel` | `SessionEngine` on `hya_backend::core::kernel` |
+| Engine & Kernel loop | `SessionEngine` on `hya_core::kernel` | `SessionEngine` on `hya_core::kernel` | `SessionEngine` on `hya_core::kernel` |
 | Bundles | Installed bundles selected by `bundles.builtin` and project bundles | None loaded | None loaded |
-| Default agent | `hya-main` (the `default_agent` of `hya/core-agents`) | `hya-bare` (`hya_backend::engine::BARE_AGENT_ID`) | `hya-bare` |
+| Default agent | `hya-main` (the `default_agent` of `hya/core-agents`) | `hya-bare` (`hya_engine::BARE_AGENT_ID`) | `hya-bare` |
 | Core tools | Built-in native ABI v3 bundles (`hya/hashline`, `hya/coding-extras`, `hya/multi-agent`, `hya/network`, `hya/agent-channels`, `hya/plan`, `hya/workflow`) + core `bash`, `skill`, and kernel `todo`/`rewrite` | 8 standard bare tools: `read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill` | 8 standard bare tools (`skill` catalog empty) |
 | Built-in `code-mode` | Enabled when configured | Enabled when configured | Disabled |
 | Context & external extensions | `AGENTS.md`, disk skills, MCP, user/project bundles and plugins | `AGENTS.md`, disk skills, MCP and plugins | Skipped |
@@ -187,7 +187,7 @@ are counted for the composed request.
 - **CLI usage:** `hya --bare` (interactive TUI/WebUI + auto-started `--bare` daemon), `hya server run --bare` / `hya server start --bare` (HTTP/gRPC server), `hya exec --bare "<prompt>"`, `hya exec --bare --pure "<prompt>"`, `hya --bare agent list`. "Bare plus A" is `profile = "bare"` with `enable = ["A"]` in `config.toml`.
 - **Rust / config interfaces:**
   - `hya_backend::app::builtin_selection_for(bare: bool, bundles: Option<&str>) -> anyhow::Result<BuiltinBundleSelection>` is the one selection a CLI invocation resolves: `BuiltinBundleSelection::bare()` under `--bare`, else `--bundles <SPEC>`, else `HYA_BUILTIN_BUNDLES`, else `config.toml` `bundles.builtin`. `hya_backend::app::resolve_runtime(model, RuntimeFlags { bare, pure })` applies it: the selection decides the registered provider kinds (`hya_backend::app::provider_kinds::load`) before the providers resolve, and `RuntimeConfig::with_flags` carries it into the engine settings.
-  - **One roster.** `hya_backend::engine::AgentCatalog::new(bundles)` builds the agent roster from the enabled bundles alone. The default agent is the `default_agent` an enabled bundle declares (at most one may); when none does, the compiled-in `hya-bare` is part of the roster and is the default. `hya/core-agents` is an ordinary catalog bundle that declares `default_agent: hya-main`, so with it enabled `hya-bare` is not listed. All profiles construct the engine with `SessionEngine::new`; the application passes enabled native registrations through `with_rewriters` and the other extension builders.
+  - **One roster.** `hya_engine::AgentCatalog::new(bundles)` builds the agent roster from the enabled bundles alone. The default agent is the `default_agent` an enabled bundle declares (at most one may); when none does, the compiled-in `hya-bare` is part of the roster and is the default. `hya/core-agents` is an ordinary catalog bundle that declares `default_agent: hya-main`, so with it enabled `hya-bare` is not listed. All profiles construct the engine with `SessionEngine::new`; the application passes enabled native registrations through `with_rewriters` and the other extension builders.
   - The server's prompt-template commands come only from enabled bundles (`hya_backend::server::commands_from_bundles` into `AppState::with_bundle_commands`), so bare servers load no `hya/core-commands` (`GET /v2/commands` returns only workspace/skill/bundle commands; `GET /v2/agents` returns `hya-bare`; `GET /v2/bundles` reports zero built-in bundles). Session titles come from the `hya/session-title` bundle, not the server.
 
 ---
@@ -200,9 +200,9 @@ submission tool returns `true` from `ends_turn` and `Ok(output)` on
 successful submission. When a deadline notice addresses an agent with an offered
 turn-ending tool, it names the tool the model can call to deliver its result.
 
-## 2a. The Seven Standard Kernel Tools (`hya_backend::core::kernel::tools`)
+## 2a. The Seven Standard Kernel Tools (`hya_core::kernel::tools`)
 
-`hya_backend::core` ships seven self-contained standard primitives so bare mode (`hya --bare`) and trimmed bundle profiles operate cleanly without requiring `hya/hashline`, LSP, formatters, or channel bundles:
+`hya-core` ships seven self-contained standard primitives so bare mode (`hya --bare`) and trimmed bundle profiles operate cleanly without requiring `hya/hashline`, LSP, formatters, or channel bundles:
 
 | Tool | Purpose & Boundaries | Permission Action | Result Policy | Overridable? |
 | --- | --- | --- | --- | --- |
@@ -216,7 +216,7 @@ turn-ending tool, it names the tool the model can call to deliver its result.
 
 ### Usage & Interfaces
 
-- **Invocation:** Call `hya_backend::core::kernel::tools::builtin()` to obtain all seven tools in prompt order, paired with `hya_backend::core::kernel::prompt::system_prompt(&workdir)` (or `prompt::compose(...)`).
+- **Invocation:** Call `hya_core::kernel::tools::builtin()` to obtain all seven tools in prompt order, paired with `hya_core::kernel::prompt::system_prompt(&workdir)` (or `prompt::compose(...)`).
 - **Standard tool schemas:**
   - `read`: `{ "path": string, "offset"?: integer (>=1), "limit"?: integer (>=1) }`
   - `write`: `{ "path": string, "content": string }`
@@ -250,7 +250,7 @@ turn-ending tool, it names the tool the model can call to deliver its result.
     // `read` and `write` now delegate `custom://...` URIs through `HandleRouter`.
     ```
 - **Permanent reservation of `todo` and `rewrite`:**
-  - `hya_tool::RESERVED_KERNEL_TOOLS` / `hya_backend::core::kernel::tools::is_reserved(name)` mark `todo` and `rewrite` as permanently kernel-exclusive.
+  - `hya_tool::RESERVED_KERNEL_TOOLS` / `hya_core::kernel::tools::is_reserved(name)` mark `todo` and `rewrite` as permanently kernel-exclusive.
   - `ToolRegistry` rejects registering or aliasing either name, ABI v3 bundle loading (`hya-tool-loader`) rejects bundles exporting either name, and `SessionEngine` advertises the canonical kernel schemas, and `kernel::drive` intercepts the calls.
 
 ### Bash file history
@@ -313,7 +313,7 @@ ends or the round retries. The step slot covers its tool batch. Leaf tool
 execution uses a separate pool, leaving orchestration and nested waits free
 to make progress at the next depth. See the [Config v3 admission policy](../reference/configuration.md#admission).
 
-Because both bare mode and full mode share `hya_backend::core::kernel`, every agent gets three tricky edge-case protections automatically:
+Because both bare mode and full mode share `hya_core::kernel`, every agent gets three tricky edge-case protections automatically:
 
 1. **Malformed tool-call JSON guard:** If a model cuts off mid-JSON or appends trailing garbage to tool arguments, the decoder records `{"invalid_json_arguments": ...}` and the kernel returns a clean `ToolError` telling the model to resend valid JSON—without crashing the stream or poisoning future provider requests.
 2. **Dropped-reasoning detection:** Some OpenAI-compatible gateways silently strip replayed private reasoning tokens between tool rounds, causing reasoning models to suffer sudden amnesia. The kernel compares round-over-round prompt token counts (`curr.prompt < prev.prompt + prev.reasoning / 2`) and injects a one-time notice telling the model to write key findings in visible text or `todo` items instead of relying on private thinking.

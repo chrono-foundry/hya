@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use hya_backend::core::CoreError;
-use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+use hya_core::CoreError;
+use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, Message, MessageId, MessageProjection, ModelRef,
     Part, PartId, PartProjection, Projection, Role, SessionId, SessionProjection, TodoItem,
@@ -437,7 +437,7 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
             session: SessionId,
             message: MessageId,
         ) -> Result<EventStream, ProviderError> {
-            let tokenizer = hya_backend::engine::tokens::TokenAccounting::default();
+            let tokenizer = hya_engine::tokens::TokenAccounting::default();
             let estimated = tokenizer.estimate_with_reasoning_policy(
                 &req.messages,
                 hya_provider::ReasoningReplayPolicy::ProviderData,
@@ -473,7 +473,7 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
     let file = dir.path().join("small.txt");
     tokio::fs::write(&file, "ok").await.unwrap();
     let path = file.to_string_lossy().into_owned();
-    let tokenizer = hya_backend::engine::tokens::TokenAccounting::default();
+    let tokenizer = hya_engine::tokens::TokenAccounting::default();
     let unit = "lorem ipsum dolor sit amet ".repeat(100);
     let blob = unit.repeat(20_000 / tokenizer.tokenizer().count_text(&unit) + 1);
     let item_tokens = tokenizer.tokenizer().count_text(&blob);
@@ -1500,7 +1500,7 @@ async fn slow_event_observer_does_not_block_append_events() {
     }
 
     #[async_trait]
-    impl hya_backend::engine::NativeHook for BlockingObserver {
+    impl hya_engine::NativeHook for BlockingObserver {
         fn id(&self) -> &str {
             "blocking-observer"
         }

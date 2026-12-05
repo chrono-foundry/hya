@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::engine::{AgentSpec, SessionEngine};
+use hya_engine::{AgentSpec, SessionEngine};
 use hya_tool::{AskRequest, QuestionRequest};
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
@@ -75,7 +75,7 @@ impl AppState {
     pub async fn stop_for_restart(
         &self,
         deadline: std::time::Duration,
-    ) -> Result<crate::engine::TurnDrainReport, crate::core::CoreError> {
+    ) -> Result<hya_engine::TurnDrainReport, hya_core::CoreError> {
         self.streams.close(crate::server::ShutdownReason::Restart);
         Ok(self.drain_server(deadline).await)
     }
@@ -90,10 +90,10 @@ impl AppState {
     /// Drain turns and reserved runs before cancelling and joining server
     /// services. Embedders drain their composition/resident owner first.
     pub async fn shutdown(&self) {
-        self.drain_server(crate::engine::DRAIN_DEADLINE).await;
+        self.drain_server(hya_engine::DRAIN_DEADLINE).await;
     }
 
-    async fn drain_server(&self, deadline: std::time::Duration) -> crate::engine::TurnDrainReport {
+    async fn drain_server(&self, deadline: std::time::Duration) -> hya_engine::TurnDrainReport {
         let until = tokio::time::Instant::now() + deadline;
         self.begin_shutdown();
         let report = self
@@ -493,7 +493,7 @@ impl ServerState {
                 self.engine.stop_user_turn(*session).await;
                 if !self
                     .engine
-                    .wait_turn_idle(*session, crate::engine::DRAIN_DEADLINE)
+                    .wait_turn_idle(*session, hya_engine::DRAIN_DEADLINE)
                     .await
                 {
                     return Err(crate::server::ApiError::unavailable(
@@ -503,7 +503,7 @@ impl ServerState {
             }
             Ok(())
         };
-        tokio::time::timeout(crate::engine::DRAIN_DEADLINE, settle).await.map_err(|_| {
+        tokio::time::timeout(hya_engine::DRAIN_DEADLINE, settle).await.map_err(|_| {
             crate::server::ApiError::unavailable("session deletion timed out waiting for active writers; no sessions were deleted")
         })??;
         let deleted = self.engine.delete_session(session).await?;

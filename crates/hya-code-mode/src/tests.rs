@@ -1686,7 +1686,7 @@ async fn nested_overload_retains_its_type_at_the_script_boundary() {
 fn all_seven_host_tools_declare_effects() {
     use hya_tool::effects::{EffectClass, Exclusivity};
 
-    let tools = hya_backend::core::kernel::tools::standard_registry();
+    let tools = hya_core::kernel::tools::standard_registry();
     register(
         &tools,
         Arc::new(CodeModeTool::new(CodeModeConfig::default())),

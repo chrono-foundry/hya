@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 
-use crate::core::CoreError;
-use crate::engine::SessionEngine;
 use crate::server::ApiError;
 use anyhow::Context as _;
 use hya_api::v2 as pb;
+use hya_core::CoreError;
+use hya_engine::SessionEngine;
 
 use crate::app::config::{self, ConfigEditError, DiscoverMode, PendingCatalogDiscovery};
 

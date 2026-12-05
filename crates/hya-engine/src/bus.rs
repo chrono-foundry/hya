@@ -6,11 +6,11 @@ use tokio::sync::broadcast;
 /// Default live-broadcast capacity. Raised well above the original 1024 so bursts
 /// from 100+ concurrently-streaming subagents do not immediately lag SSE/WebSocket
 /// subscribers into a resync. The production runtime can override this from config/env.
-pub(crate) const DEFAULT_BUS_CAPACITY: usize = 8192;
+pub const DEFAULT_BUS_CAPACITY: usize = 8192;
 
 /// Lossless, session-scoped input for the host's live busy indexes.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SessionActivity {
+pub enum SessionActivity {
     /// A turn lease was acquired or released.
     Turn(SessionId, bool),
     /// First or last push lease for a session.
@@ -18,7 +18,7 @@ pub(crate) enum SessionActivity {
 }
 
 /// Observer called inline to enqueue an activity update without blocking.
-pub(crate) type SessionActivityObserver = dyn Fn(SessionActivity) + Send + Sync;
+pub type SessionActivityObserver = dyn Fn(SessionActivity) + Send + Sync;
 
 /// Host-side selection for a native event subscriber.
 pub(crate) type EventInterest = dyn Fn(&Envelope) -> bool + Send + Sync;
@@ -137,7 +137,7 @@ impl EventBus {
     }
 
     /// Subscribe to events selected before they enter the subscriber's buffer.
-    pub(crate) fn subscribe_filtered(
+    pub fn subscribe_filtered(
         &self,
         interest: Arc<EventInterest>,
     ) -> broadcast::Receiver<Envelope> {

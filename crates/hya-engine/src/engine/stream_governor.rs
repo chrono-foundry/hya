@@ -15,7 +15,7 @@ const HASHLINE_SESSION_READERS: u32 = 8;
 
 /// Process capacity for sessions at one recursion depth.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DepthCapacity {
+pub struct DepthCapacity {
     /// Concurrent model streams.
     pub streams: u32,
     /// Steps from admission through completion of their tool batch.
@@ -26,7 +26,7 @@ pub(crate) struct DepthCapacity {
 
 /// Host admission policy. The process ceiling is the sum of the depth capacities.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct StreamGovernorPolicy {
+pub struct StreamGovernorPolicy {
     /// Capacity indexed by recursion depth (0, 1, 2).
     pub depths: [DepthCapacity; DEPTH_COUNT],
     /// Waiting slots per depth, independently for steps and streams.
@@ -66,7 +66,7 @@ impl Default for StreamGovernorPolicy {
 
 impl StreamGovernorPolicy {
     /// Validate policy supplied through startup configuration or the host control plane.
-    pub(crate) fn validate(&self) -> Result<(), crate::core::CoreError> {
+    pub(crate) fn validate(&self) -> Result<(), hya_core::CoreError> {
         if self
             .depths
             .iter()
@@ -74,7 +74,7 @@ impl StreamGovernorPolicy {
             || self.session_tools == 0
             || self.wait_timeout.is_zero()
         {
-            return Err(crate::core::CoreError::Invalid(
+            return Err(hya_core::CoreError::Invalid(
                 "stream, step, tool, per-session tool, and wait timeout limits must be positive"
                     .into(),
             ));
@@ -85,7 +85,7 @@ impl StreamGovernorPolicy {
 
 /// Counters and current occupancy for one admission pool, since engine creation.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct AdmissionMetrics {
+pub struct AdmissionMetrics {
     /// Permits granted.
     pub admitted: u64,
     /// Requests that entered the queue, including those later admitted.
@@ -97,7 +97,6 @@ pub(crate) struct AdmissionMetrics {
     /// Permits held now.
     pub active: u32,
     /// Requests queued now.
-    #[cfg(test)]
     pub queue_depth: usize,
     /// Cumulative time in queue, including cancelled and timed-out waits.
     pub wait_micros: u64,
@@ -106,9 +105,8 @@ pub(crate) struct AdmissionMetrics {
 }
 
 /// Stream, step and tool metrics at one depth.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DepthAdmissionMetrics {
+pub struct DepthAdmissionMetrics {
     /// Stream pool.
     pub streams: AdmissionMetrics,
     /// Step pool.
@@ -195,11 +193,11 @@ impl StreamGovernor {
         resource: Resource,
         depth: u32,
         cancel: &CancellationToken,
-    ) -> Result<Permit, crate::core::CoreError> {
+    ) -> Result<Permit, hya_core::CoreError> {
         self.acquire(resource, depth, cancel)
             .await
             .map_err(|error| match error {
-                ToolError::Cancelled => crate::core::CoreError::Cancelled,
+                ToolError::Cancelled => hya_core::CoreError::Cancelled,
                 other => other.into(),
             })
     }
@@ -224,7 +222,7 @@ impl StreamGovernor {
         self: &Arc<Self>,
         reservation: StepReservation,
         cancel: &CancellationToken,
-    ) -> Result<Permit, crate::core::CoreError> {
+    ) -> Result<Permit, hya_core::CoreError> {
         let StepReservation { entry, deadline } = reservation;
         match entry {
             Entry::Granted(permit) => Ok(permit),
@@ -232,7 +230,7 @@ impl StreamGovernor {
                 self.wait(waiter, cancel, deadline)
                     .await
                     .map_err(|error| match error {
-                        ToolError::Cancelled => crate::core::CoreError::Cancelled,
+                        ToolError::Cancelled => hya_core::CoreError::Cancelled,
                         other => other.into(),
                     })
             }
@@ -495,7 +493,7 @@ enum Entry {
 
 /// A step permit or queue slot taken when a client submits a turn, redeemed by
 /// the turn's first step. Dropping it releases the slot.
-pub(crate) struct StepReservation {
+pub struct StepReservation {
     entry: Entry,
     deadline: tokio::time::Instant,
 }
@@ -547,7 +545,7 @@ impl SessionEngine {
     /// Reserve a stream for a host side call. An active child keeps its depth.
     /// Calls without child context use depth 1, leaving root capacity for turns.
     /// Keep the returned guard alive until the stream closes.
-    pub(crate) async fn admit_unbound_stream(
+    pub async fn admit_unbound_stream(
         &self,
         cancel: &CancellationToken,
     ) -> Result<impl Drop + Send + use<>, ToolError> {
@@ -571,19 +569,19 @@ impl SessionEngine {
     ///
     /// # Errors
     /// [`ToolError::Overloaded`] when the session depth's steps and queue are full.
-    pub(crate) async fn reserve_turn_step(
+    pub async fn reserve_turn_step(
         &self,
         session: SessionId,
-    ) -> Result<StepReservation, crate::core::CoreError> {
+    ) -> Result<StepReservation, hya_core::CoreError> {
         let depth = self.session_lineage(session).await?.1;
         Ok(self.stream_governor.reserve_step(depth)?)
     }
 
     /// Replace the shared host policy in place. Existing permits drain normally.
-    pub(crate) fn configure_stream_governor(
+    pub fn configure_stream_governor(
         &self,
         policy: StreamGovernorPolicy,
-    ) -> Result<(), crate::core::CoreError> {
+    ) -> Result<(), hya_core::CoreError> {
         policy.validate()?;
         let mut state = self.stream_governor.state();
         state.policy = policy;
@@ -594,8 +592,7 @@ impl SessionEngine {
     }
 
     /// Snapshot admission counters and occupancy for each depth, starting at root.
-    #[cfg(test)]
-    pub(crate) fn stream_governor_metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
+    pub fn stream_governor_metrics(&self) -> [DepthAdmissionMetrics; DEPTH_COUNT] {
         self.stream_governor.state().pools.each_ref().map(|pools| {
             let read = |resource: Resource| {
                 let pool = &pools[resource as usize];
@@ -851,7 +848,7 @@ mod tests {
 
     async fn harness(
         provider: Arc<hya_provider_test_support::FakeProvider>,
-    ) -> (SessionEngine, SessionId, crate::engine::AgentSpec) {
+    ) -> (SessionEngine, SessionId, crate::AgentSpec) {
         let tools = hya_tool::ToolRegistry::default();
         for (name, permission) in [
             ("task", ToolPermission::Task),
@@ -871,14 +868,14 @@ mod tests {
         let engine = SessionEngine::new(
             hya_store::SessionStore::connect_memory().await.unwrap(),
             Arc::new(hya_provider::ProviderRouter::new().with(provider)),
-            crate::engine::test_support::runtime(tools),
+            crate::test_support::runtime(tools),
             hya_tool::PermissionPlane::new(rules).0,
-            crate::engine::EventBus::default(),
+            crate::EventBus::default(),
         );
         engine
             .configure_stream_governor(governor(1, 1).state().policy)
             .unwrap();
-        let agent = crate::engine::AgentSpec {
+        let agent = crate::AgentSpec {
             name: hya_native_v3_wire::domain::AgentName::new("hya-main"),
             model: hya_native_v3_wire::domain::ModelRef::new("fake"),
             workdir: std::env::temp_dir(),
@@ -886,7 +883,7 @@ mod tests {
             reasoning: None,
         };
         let session = engine
-            .create(crate::engine::CreateSession {
+            .create(crate::CreateSession {
                 parent: None,
                 agent: agent.name.clone(),
                 model: agent.model.clone(),
@@ -991,7 +988,7 @@ mod tests {
             .run_turn(session, &agent, CancellationToken::new())
             .await;
         assert!(
-            matches!(result, Err(crate::core::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(_)))
+            matches!(result, Err(hya_core::CoreError::Tool(error)) if matches!(&*error, ToolError::Overloaded(_)))
         );
         assert_eq!(provider.requests().len(), 2);
         let metrics = engine.stream_governor_metrics();
@@ -1013,7 +1010,7 @@ mod tests {
         let mut parent = root;
         for _ in 0..2 {
             parent = engine
-                .create(crate::engine::CreateSession {
+                .create(crate::CreateSession {
                     parent: Some(parent),
                     agent: agent.name.clone(),
                     model: agent.model.clone(),

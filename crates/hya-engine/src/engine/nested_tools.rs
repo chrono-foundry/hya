@@ -31,12 +31,12 @@ use super::tool_completion::ToolHookContext;
 use super::tool_reservation::{Footprint, Reservation, ToolReservation, WORKSPACE};
 use super::turn::tool_gate::{call_effects, execute_body};
 use super::{AgentSpec, CreateSession, SessionEngine, authorize_tool_call};
-use crate::core::kernel::file_snapshot;
-use crate::engine::TurnBinding;
-use crate::engine::category::{apply_agent_model_preference, resolve_configured_agent_model};
-use crate::engine::hooks::{HookChain, TurnHookGrants};
-use crate::engine::runtime_registry::CompiledResourceView;
-use crate::engine::store_bridge::ToolResultBatch;
+use crate::TurnBinding;
+use crate::category::{apply_agent_model_preference, resolve_configured_agent_model};
+use crate::hooks::{HookChain, TurnHookGrants};
+use crate::runtime_registry::CompiledResourceView;
+use crate::store_bridge::ToolResultBatch;
+use hya_core::kernel::file_snapshot;
 
 /// What one model tool call needs to dispatch nested calls.
 pub(super) struct TurnNestedTools {
@@ -65,7 +65,7 @@ pub(super) struct TurnNestedTools {
     /// The calling tool's context, with `nested` disconnected.
     pub(super) base: ToolCtx,
     /// `tool.visibility` hook outcome captured when the calling tool started.
-    pub(super) visibility: crate::engine::hooks::ToolVisibilityOutcome,
+    pub(super) visibility: crate::hooks::ToolVisibilityOutcome,
 }
 
 impl TurnNestedTools {
@@ -78,10 +78,10 @@ impl TurnNestedTools {
     }
 }
 
-fn core_error(error: crate::core::error::CoreError) -> ToolError {
+fn core_error(error: hya_core::CoreError) -> ToolError {
     match error {
-        crate::core::CoreError::Cancelled => ToolError::Cancelled,
-        crate::core::CoreError::Tool(error) if matches!(&*error, ToolError::Overloaded(_)) => {
+        hya_core::CoreError::Cancelled => ToolError::Cancelled,
+        hya_core::CoreError::Tool(error) if matches!(&*error, ToolError::Overloaded(_)) => {
             ToolError::Overloaded(error.to_string())
         }
         other => ToolError::Other(other.to_string()),
@@ -601,7 +601,7 @@ impl NestedTools for TurnNestedTools {
             });
         }
         if let Err(error) = turn_result {
-            if matches!(&error, crate::core::CoreError::Tool(error) if matches!(&**error, ToolError::Overloaded(_)))
+            if matches!(&error, hya_core::CoreError::Tool(error) if matches!(&**error, ToolError::Overloaded(_)))
             {
                 self.overloaded.store(true, Ordering::Relaxed);
                 return Err(core_error(error));
@@ -696,13 +696,13 @@ mod tests {
     ) -> TurnNestedTools {
         let store = SessionStore::connect_memory().await.unwrap();
         let router = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
-        let runtime = crate::engine::test_support::runtime(tools);
+        let runtime = crate::test_support::runtime(tools);
         let engine = Arc::new(SessionEngine::new(
             store,
             router,
             Arc::clone(&runtime),
             permission.clone(),
-            crate::engine::EventBus::default(),
+            crate::EventBus::default(),
         ));
         let session = engine
             .create(CreateSession {
@@ -749,7 +749,7 @@ mod tests {
                 permission,
                 tokio_util::sync::CancellationToken::new(),
             ),
-            visibility: crate::engine::hooks::ToolVisibilityOutcome::Preserve,
+            visibility: crate::hooks::ToolVisibilityOutcome::Preserve,
         }
     }
 

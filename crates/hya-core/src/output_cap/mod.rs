@@ -230,7 +230,7 @@ fn head_and_tail(text: &str, n: usize, artifact: Option<&str>) -> String {
 /// and bounded presentation fields. A non-object coding result is treated as
 /// an ordinary result because it is not an approved presentation envelope.
 #[must_use]
-pub(crate) fn cap_tool_output_with_policy(output: Value, policy: ToolResultPolicy) -> Value {
+pub fn cap_tool_output_with_policy(output: Value, policy: ToolResultPolicy) -> Value {
     match policy {
         ToolResultPolicy::Default => cap_tool_output(output),
         ToolResultPolicy::SelfBudgeted => output,
@@ -251,7 +251,7 @@ pub(crate) fn cap_tool_output_with_policy(output: Value, policy: ToolResultPolic
 /// describes a file the model can re-read by path, so an artifact would be a
 /// second copy of something that is addressable.
 #[must_use]
-pub(crate) fn cap_tool_output_spilling(
+pub fn cap_tool_output_spilling(
     output: Value,
     policy: ToolResultPolicy,
     store: &ArtifactStore,

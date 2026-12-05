@@ -1,4 +1,4 @@
-//! Standard `write` tool for `crate::core`.
+//! Standard `write` tool for `hya-core`.
 //!
 //! Creates or overwrites workspace files, `local://` scratch handles, or
 //! writable custom URI schemes registered on [`hya_tool::handle::HandleRouter`].
@@ -9,7 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 
-use crate::core::output_cap::cap_tool_output_with_policy;
+use crate::output_cap::cap_tool_output_with_policy;
 use async_trait::async_trait;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};

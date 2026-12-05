@@ -449,7 +449,7 @@ fn apply_environment(report: &mut EffectiveConfigReport) -> anyhow::Result<()> {
         );
     }
     if let Ok(value) = std::env::var("HYA_TOKEN_ACCOUNTING")
-        && crate::engine::TokenAccountingMode::parse(&value).is_some()
+        && hya_engine::TokenAccountingMode::parse(&value).is_some()
     {
         add(
             "HYA_TOKEN_ACCOUNTING",

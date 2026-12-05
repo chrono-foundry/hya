@@ -4,7 +4,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use crate::core::kernel::request::{
+use hya_core::kernel::request::{
     AttachmentData, RenderedTranscriptCache, projection_to_messages, request_with_messages,
 };
 use hya_native_v3_wire::domain::{

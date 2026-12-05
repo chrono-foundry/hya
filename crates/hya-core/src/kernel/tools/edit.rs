@@ -1,4 +1,4 @@
-//! Standard `edit` tool for `crate::core`.
+//! Standard `edit` tool for `hya-core`.
 //!
 //! Performs exact unique literal-text replacement with
 //! [`hya_tool::PermissionPlane`], [`hya_tool::ProjectScope`], `local://`
@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use super::literal_span::{UniqueSpanError, find_unique_span};
-use crate::core::output_cap::cap_tool_output_with_policy;
+use crate::output_cap::cap_tool_output_with_policy;
 use async_trait::async_trait;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::handle::{HandleError, HandleRef, SchemeRegistry};

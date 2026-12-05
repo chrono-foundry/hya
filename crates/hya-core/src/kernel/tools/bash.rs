@@ -1,4 +1,4 @@
-//! Standard `bash` tool for `crate::core`.
+//! Standard `bash` tool for `hya-core`.
 //!
 //! Executes shell commands in isolated process groups with
 //! [`hya_tool::PermissionPlane`] (`Action::Bash`) authorization, run-budget
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::process_group::{BudgetGroup, GroupOutcome};
-use crate::core::output_cap::cap_tool_output_with_policy;
+use crate::output_cap::cap_tool_output_with_policy;
 use async_trait::async_trait;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::path::display_path;

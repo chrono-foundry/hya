@@ -35,7 +35,7 @@ impl SelectedBundle {
 }
 
 impl BundleSelection {
-    pub(crate) fn retains_hook(&self, hook: &Arc<dyn crate::engine::hooks::NativeHook>) -> bool {
+    pub(crate) fn retains_hook(&self, hook: &Arc<dyn crate::hooks::NativeHook>) -> bool {
         self.0
             .values()
             .filter_map(|bundle| bundle.source.as_ref())

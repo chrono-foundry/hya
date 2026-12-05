@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use hya_backend::core::kernel::{self, View, request::AttachmentData};
+use hya_core::kernel::{self, View, request::AttachmentData};
 use hya_native_v3_wire::domain::{Event, Projection};
 use hya_store::SessionStore;
 

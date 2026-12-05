@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
 use super::host_runtime::{ACTIVE_STAGED_CALL_KEY, StagedCallKey, StagedEvent, StagedEvents};
-use crate::engine::hooks::{
+use crate::hooks::{
     HookChain, NativeToolAfterInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
     NativeToolResult, TurnHookGrants,
 };
@@ -44,7 +44,7 @@ impl SessionEngine {
         &self,
         session: SessionId,
         cancel: &CancellationToken,
-    ) -> Result<OwnedMutexGuard<()>, crate::core::CoreError> {
+    ) -> Result<OwnedMutexGuard<()>, hya_core::CoreError> {
         let lock = Arc::clone(
             self.tool_completion
                 .lock()
@@ -58,7 +58,7 @@ impl SessionEngine {
             Err(_) => {
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => Err(crate::core::CoreError::Cancelled),
+                    () = cancel.cancelled() => Err(hya_core::CoreError::Cancelled),
                     guard = lock.lock_owned() => Ok(guard),
                 }
             }

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use hya_backend::app::plugin_adapter::PluginHostAdapter;
-use hya_backend::engine::hooks::{
+use hya_engine::hooks::{
     ModelFailureClass, NativeHook, NativeModelFallbackInput, NativePermissionApproveInput,
 };
 use hya_native_v3_wire::domain::{AgentName, MessageId, ModelRef, SessionId};

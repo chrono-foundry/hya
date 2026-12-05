@@ -61,7 +61,7 @@ pub enum CoreError {
 
 impl CoreError {
     /// Wrap a bundle catalog or package error as [`CoreError::Bundle`].
-    pub(crate) fn bundle(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+    pub fn bundle(error: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Bundle(Arc::new(error))
     }
 

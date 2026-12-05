@@ -3,8 +3,8 @@
 //! load order, and applies fixed failure behavior (guards fail safe,
 //! enrichment fails open).
 
-use crate::engine::{HookPoint, NativeHook};
 use async_trait::async_trait;
+use hya_engine::{HookPoint, NativeHook};
 use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId};
 use hya_tool::host_runtime::{
     HostError, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeCompactionAfterInput,
@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::engine::hooks::{
+use hya_engine::hooks::{
     BeforeHookOutcome, ChatParamsContext, ChatParamsHook, ChatParamsScalarPatch, ChatParamsScope,
     ChatParamsState, HookChain, HookEntry, HookMode, HostHook, HostToolHook,
 };

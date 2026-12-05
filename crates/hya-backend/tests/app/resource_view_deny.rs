@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use hya_backend::app::bundle_registry::{
     BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy,
 };
-use hya_backend::engine::{RuntimeCatalogRefresh, RuntimeRegistry};
 use hya_bundle::prepare::prepare_package;
 use hya_bundle::{BundleError, BundleSource, SourceFile};
+use hya_engine::{RuntimeCatalogRefresh, RuntimeRegistry};
 use hya_native_v3_wire::domain::SessionId;
 
 fn temp_path(label: &str) -> PathBuf {

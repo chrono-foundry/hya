@@ -226,7 +226,7 @@ pub(crate) fn cli_trust_override() -> ProjectTrustStatus {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(crate) use crate::engine::catalog_scope::canonical_project_path as canonical_path;
+pub(crate) use hya_engine::catalog_scope::canonical_project_path as canonical_path;
 
 fn project_key(path: &Path) -> anyhow::Result<String> {
     canonical_path(path)?

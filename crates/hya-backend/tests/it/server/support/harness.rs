@@ -14,8 +14,8 @@ use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine as _;
 use futures::StreamExt;
 use http_body_util::BodyExt;
-use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
 use hya_backend::server::{AppState, AppStateBuilder, Server, build};
+use hya_engine::{AgentSpec, EventBus, SessionEngine};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId,
 };
@@ -172,7 +172,7 @@ pub fn default_agent(workdir: PathBuf) -> Arc<AgentSpec> {
 pub struct DirectShellStandIn;
 
 #[async_trait]
-impl hya_backend::engine::NativeHook for DirectShellStandIn {
+impl hya_engine::NativeHook for DirectShellStandIn {
     fn id(&self) -> &str {
         "direct-shell-stand-in"
     }

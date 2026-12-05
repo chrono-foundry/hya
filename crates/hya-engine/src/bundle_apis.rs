@@ -26,7 +26,7 @@ use serde_json::Value;
 
 pub use hya_bundle::{ApiMethod, ApiPathTemplate, ApiScope};
 
-use crate::core::error::CoreError;
+use hya_core::CoreError;
 
 /// Upper bound on sessions folded into one usage report (cycle/runaway guard).
 pub(crate) const MAX_USAGE_REPORT_SESSIONS: usize = 512;
@@ -434,13 +434,13 @@ pub trait BundleApiProvider: Send + Sync {
 pub struct SourceApis {
     pub(crate) apis: Vec<SourceApi>,
     pub(crate) provider: Arc<dyn BundleApiProvider>,
-    pub(crate) _owner: Option<Arc<dyn crate::engine::RuntimeSourceOwner>>,
+    pub(crate) _owner: Option<Arc<dyn crate::RuntimeSourceOwner>>,
 }
 
 impl SourceApis {
     /// Declared endpoints, sorted by id.
     #[must_use]
-    pub(crate) fn apis(&self) -> &[SourceApi] {
+    pub fn apis(&self) -> &[SourceApi] {
         &self.apis
     }
 
@@ -559,10 +559,7 @@ pub struct PublishedBundleApis {
 
 impl SourceApis {
     /// Create a native API source from its checked declarations and provider.
-    pub(crate) fn from_provider(
-        apis: Vec<SourceApi>,
-        provider: Arc<dyn BundleApiProvider>,
-    ) -> Self {
+    pub fn from_provider(apis: Vec<SourceApi>, provider: Arc<dyn BundleApiProvider>) -> Self {
         Self {
             apis,
             provider,

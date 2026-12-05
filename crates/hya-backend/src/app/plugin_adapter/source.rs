@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::engine::RuntimeSourceExport;
-use crate::engine::runtime_registry::RuntimeSourceSkill;
+use hya_engine::RuntimeSourceExport;
+use hya_engine::runtime_registry::RuntimeSourceSkill;
 use hya_plugin::PreparedPlugin;
 use hya_plugin::config::PluginSpec;
 use hya_plugin::messages::SkillContribution;
@@ -34,7 +34,7 @@ pub(crate) fn parse_skill_contribution(
     path: PathBuf,
 ) -> Result<SkillCatalogEntry, ReconcileError> {
     let parsed =
-        crate::engine::skill_catalog::parse_skill(&contribution.content).ok_or_else(|| {
+        hya_engine::skill_catalog::parse_skill(&contribution.content).ok_or_else(|| {
             ReconcileError::InvalidPrepared(format!(
                 "Skill contribution `{}` has invalid SKILL.md frontmatter",
                 contribution.id

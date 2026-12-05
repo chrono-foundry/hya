@@ -3,11 +3,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hya_backend::core::{
+use hya_core::{
     CoreError,
     kernel::{Emit, round},
 };
-use hya_backend::engine::SessionStoreExt as _;
+use hya_engine::SessionStoreExt as _;
 use hya_native_v3_wire::domain::{Event, FinishReason, MessageId, ModelRef, SessionId};
 use hya_provider::{CompletionRequest, HttpProvider, OpenAiChatProtocol};
 use hya_store::SessionStore;

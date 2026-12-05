@@ -887,7 +887,7 @@ fn splice_catalog(
 /// Force network discovery for the queued providers, update the model
 /// cache, and return rebuilt routes plus a replacement snapshot.
 ///
-/// Callers swap the result onto the live [`crate::engine::SessionEngine`] and notify
+/// Callers swap the result onto the live [`hya_engine::SessionEngine`] and notify
 /// the TUI (`catalog.updated`) after this future completes.
 ///
 /// # Errors

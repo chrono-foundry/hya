@@ -6,8 +6,8 @@ use hya_bundle::{
 use hya_native_v3_wire::domain::AgentName;
 use hya_tool::ToolRegistry;
 
-use crate::engine::RuntimeRegistry;
-use crate::engine::agent_catalog::AgentCatalog;
+use crate::RuntimeRegistry;
+use crate::agent_catalog::AgentCatalog;
 
 mod stand_ins;
 pub(crate) use stand_ins::{stand_in_registry, standard_with_stand_ins};
@@ -91,7 +91,7 @@ pub(crate) fn first_party_catalog(id: &str) -> &'static hya_bundle::PreparedCata
     stand_ins::fixture_catalog(id)
 }
 
-/// Tool ids every first-party manifest declares, as crate::app hands them to
+/// Tool ids every first-party manifest declares, as `hya-backend` hands them to
 /// [`RuntimeRegistry::set_known_bundle_tools`].
 pub(crate) fn first_party_declared_tools() -> std::collections::BTreeSet<String> {
     [

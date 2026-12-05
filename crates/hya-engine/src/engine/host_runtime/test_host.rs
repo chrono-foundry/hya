@@ -1,4 +1,4 @@
-//! A [`HostRuntime`] over [`SessionEngine`](crate::engine::SessionEngine)'s
+//! A [`HostRuntime`] over [`SessionEngine`](crate::SessionEngine)'s
 //! shared handles for engine tests.
 
 use super::*;
@@ -20,14 +20,14 @@ pub(crate) use serde_json::Value;
 pub(crate) use tokio::sync::{broadcast, mpsc, watch};
 pub(crate) use tokio_util::sync::CancellationToken;
 
-pub(crate) use crate::engine::bus::EventBus;
-pub(crate) use crate::engine::engine::turn_gate::TurnGate;
+pub(crate) use crate::bus::EventBus;
+pub(crate) use crate::engine::turn_gate::TurnGate;
 
 /// Minimal [`HostRuntime`] exposing store, bus, bundle claims, permission
 /// checks, and turn-runner mailbox hooks directly from `SessionEngine`'s shared
 /// `Arc` fields.
 pub(crate) struct EngineHostRuntime {
-    pub(crate) engine: crate::engine::SessionEngine,
+    pub(crate) engine: crate::SessionEngine,
     pub(crate) adapter: StoreHostAdapter,
     pub(crate) bus: EventBus,
     pub(crate) transient_state: TransientState,

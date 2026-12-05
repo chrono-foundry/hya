@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hya_backend::app::bundle_registry::{
     BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy,
 };
-use hya_backend::engine::{
+use hya_engine::{
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
     TurnBinding,
 };
@@ -510,7 +510,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
     // Capacity eviction stops the idle Project child and preserves the
     // installed process it shared with a still-bound Project.
     h.engine
-        .set_catalog_scope_cache_config(hya_backend::engine::CatalogScopeCacheConfig {
+        .set_catalog_scope_cache_config(hya_engine::CatalogScopeCacheConfig {
             max_project_scopes: 1,
             ..Default::default()
         });
@@ -851,7 +851,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
         .await
         .unwrap();
     let session = engine
-        .create(hya_backend::engine::CreateSession {
+        .create(hya_engine::CreateSession {
             parent: None,
             agent: hya_native_v3_wire::domain::AgentName::new("tools-agent"),
             model: ModelRef::new("p/fallback"),

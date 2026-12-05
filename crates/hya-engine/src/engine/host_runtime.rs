@@ -17,7 +17,7 @@ use hya_tool::host_runtime::{
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::engine::store_bridge::SessionStoreExt as _;
+use crate::store_bridge::SessionStoreExt as _;
 
 type TransientKey = (SessionId, String, String);
 pub(super) type TransientState = Arc<RwLock<HashMap<TransientKey, watch::Sender<Option<Value>>>>>;
@@ -172,7 +172,7 @@ pub(super) fn sweep_staged(staged: &StagedEvents, sessions: &[SessionId]) {
 /// `bundle_state` (injective `(bundle, scope, key)` + real monotonic CAS),
 /// `bundle_claim`, and indexed child-session reads over [`SessionStore`].
 #[derive(Clone)]
-pub(crate) struct StoreHostAdapter {
+pub struct StoreHostAdapter {
     store: SessionStore,
     runtime_owner: OwnerRunId,
 }
@@ -189,12 +189,12 @@ impl StoreHostAdapter {
 
     /// Stable process-instance owner id.
     #[must_use]
-    pub(crate) fn runtime_owner(&self) -> OwnerRunId {
+    pub fn runtime_owner(&self) -> OwnerRunId {
         self.runtime_owner
     }
 
     /// Check whether `session` exists without folding its projection.
-    pub(crate) async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
+    pub async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
         self.store
             .session_exists(session)
             .await
@@ -202,7 +202,7 @@ impl StoreHostAdapter {
     }
 
     /// Read a sequence page using SQLite `replay_page`.
-    pub(crate) async fn read_events(
+    pub async fn read_events(
         &self,
         session: SessionId,
         after_seq: Option<EventSeq>,
@@ -224,7 +224,7 @@ impl StoreHostAdapter {
 
     /// Append events to `session`, optionally fenced by `claim` (enforcing
     /// `claim.actor_id == session`).
-    pub(crate) async fn append_events(
+    pub async fn append_events(
         &self,
         session: SessionId,
         claim: Option<ActorClaim>,
@@ -251,10 +251,7 @@ impl StoreHostAdapter {
     }
 
     /// Read the shared folded projection for `session`.
-    pub(crate) async fn read_projection(
-        &self,
-        session: SessionId,
-    ) -> Result<Arc<Projection>, HostError> {
+    pub async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
         self.store
             .read_projection_shared(session)
             .await
@@ -262,7 +259,7 @@ impl StoreHostAdapter {
     }
 
     /// Read summary metadata derived from `session`'s projection.
-    pub(crate) async fn session_metadata(
+    pub async fn session_metadata(
         &self,
         session: SessionId,
     ) -> Result<Option<SessionSummaryMeta>, HostError> {
@@ -286,7 +283,7 @@ impl StoreHostAdapter {
     }
 
     /// Find all sessions whose event log contains an `Event::Extension` matching `(bundle, kind)`.
-    pub(crate) async fn find_sessions_with_extension(
+    pub async fn find_sessions_with_extension(
         &self,
         bundle: &str,
         kind: &str,
@@ -298,7 +295,7 @@ impl StoreHostAdapter {
     }
 
     /// Read recent project session and file changes.
-    pub(crate) async fn project_changes(
+    pub async fn project_changes(
         &self,
         project: ProjectId,
         since_ms: i64,
@@ -320,10 +317,7 @@ impl StoreHostAdapter {
 
     /// Commit `batch` atomically after verifying every `(session, event)` tuple
     /// has `event.session() == Some(session)`.
-    pub(crate) async fn append_batch(
-        &self,
-        batch: AppendBatch,
-    ) -> Result<AppendedBatch, HostError> {
+    pub async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
         let AppendBatch {
             fence,
             expect,
@@ -342,9 +336,7 @@ impl StoreHostAdapter {
         let (envelopes, acquired) = self
             .store
             .append_guarded(GuardedAppend {
-                fence: fence
-                    .as_ref()
-                    .map(crate::engine::store_bridge::claim_to_bundle),
+                fence: fence.as_ref().map(crate::store_bridge::claim_to_bundle),
                 expect,
                 events,
                 acquire: acquire
@@ -370,9 +362,7 @@ impl StoreHostAdapter {
 
     /// Registered project roots and active (non-archived) session working
     /// directories known to the store.
-    pub(crate) async fn allowed_workspace_roots(
-        &self,
-    ) -> Result<Vec<std::path::PathBuf>, HostError> {
+    pub async fn allowed_workspace_roots(&self) -> Result<Vec<std::path::PathBuf>, HostError> {
         let mut roots = std::collections::BTreeSet::new();
         let projects = self
             .store
@@ -410,7 +400,7 @@ impl StoreHostAdapter {
     }
 
     /// Read one `bundle_state` entry by injective `(bundle, scope, key)`.
-    pub(crate) async fn get_state(
+    pub async fn get_state(
         &self,
         bundle: &str,
         scope: &str,
@@ -425,7 +415,7 @@ impl StoreHostAdapter {
     }
 
     /// Write one `bundle_state` entry enforcing `expected_version` CAS.
-    pub(crate) async fn put_state(
+    pub async fn put_state(
         &self,
         bundle: &str,
         scope: &str,
@@ -451,7 +441,7 @@ impl StoreHostAdapter {
     }
 
     /// Acquire a fenced lease in `bundle_claim`.
-    pub(crate) async fn acquire_claim(
+    pub async fn acquire_claim(
         &self,
         request: BundleClaimRequest,
     ) -> Result<BundleClaimLease, HostError> {
@@ -471,7 +461,7 @@ impl StoreHostAdapter {
     }
 
     /// Renew an active fenced lease in `bundle_claim`.
-    pub(crate) async fn renew_claim(
+    pub async fn renew_claim(
         &self,
         lease: &BundleClaimLease,
         ttl_millis: u64,
@@ -487,7 +477,7 @@ impl StoreHostAdapter {
     }
 
     /// Release an active fenced lease in `bundle_claim`.
-    pub(crate) async fn release_claim(&self, lease: &BundleClaimLease) -> Result<(), HostError> {
+    pub async fn release_claim(&self, lease: &BundleClaimLease) -> Result<(), HostError> {
         let claim = lease_to_claim(lease);
         self.store
             .release_bundle_claim(&claim)
@@ -496,7 +486,7 @@ impl StoreHostAdapter {
     }
 
     /// Read the active non-expired claim for `(bundle, resource_key)`, if any.
-    pub(crate) async fn read_claim(
+    pub async fn read_claim(
         &self,
         bundle: &str,
         resource_key: &str,
@@ -510,10 +500,7 @@ impl StoreHostAdapter {
     }
 
     /// List all active non-expired claims owned by `bundle`.
-    pub(crate) async fn list_claims(
-        &self,
-        bundle: &str,
-    ) -> Result<Vec<BundleClaimLease>, HostError> {
+    pub async fn list_claims(&self, bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
         let rows = self
             .store
             .list_active_bundle_claims_at(bundle, now_millis())
@@ -573,11 +560,11 @@ fn map_store_err(error: StoreError) -> HostError {
     }
 }
 
-fn map_core_err(error: crate::core::CoreError) -> HostError {
+fn map_core_err(error: hya_core::CoreError) -> HostError {
     match error {
-        crate::core::CoreError::Store(store) => map_store_err(store),
-        crate::core::CoreError::Invalid(msg) => HostError::InvalidInput(msg),
-        crate::core::CoreError::Tool(error)
+        hya_core::CoreError::Store(store) => map_store_err(store),
+        hya_core::CoreError::Invalid(msg) => HostError::InvalidInput(msg),
+        hya_core::CoreError::Tool(error)
             if matches!(&*error, hya_tool::ToolError::Overloaded(_)) =>
         {
             HostError::Unavailable(error.to_string())
@@ -601,15 +588,15 @@ mod tests {
         let store = SessionStore::connect_memory().await.unwrap();
         let (permission, _rx) =
             hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
-        let engine = crate::engine::SessionEngine::new(
+        let engine = crate::SessionEngine::new(
             store,
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
+            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
             permission,
             EventBus::default(),
         );
         let create = |parent| {
-            engine.create(crate::engine::CreateSession {
+            engine.create(crate::CreateSession {
                 parent,
                 agent: AgentName::new("build"),
                 model: ModelRef::new("fake"),
@@ -665,13 +652,13 @@ mod tests {
         }
     }
 
-    fn test_engine(store: SessionStore) -> crate::engine::SessionEngine {
+    fn test_engine(store: SessionStore) -> crate::SessionEngine {
         let (permission, _rx) =
             hya_tool::PermissionPlane::new(hya_tool::PermissionRules::default());
-        crate::engine::SessionEngine::new(
+        crate::SessionEngine::new(
             store,
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
+            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
             permission,
             EventBus::default(),
         )
@@ -821,10 +808,10 @@ mod tests {
                 resource_pattern: "*".into(),
                 mode: hya_tool::Mode::Deny,
             }]));
-        let deny_engine = crate::engine::SessionEngine::new(
+        let deny_engine = crate::SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
+            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
             deny_plane,
             EventBus::default(),
         );
@@ -850,10 +837,10 @@ mod tests {
                 resource_pattern: "*".into(),
                 mode: hya_tool::Mode::Ask,
             }]));
-        let ask_engine = crate::engine::SessionEngine::new(
+        let ask_engine = crate::SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
+            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
             ask_plane,
             EventBus::default(),
         );
@@ -879,10 +866,10 @@ mod tests {
                 resource_pattern: "*".into(),
                 mode: hya_tool::Mode::Allow,
             }]));
-        let allow_engine = crate::engine::SessionEngine::new(
+        let allow_engine = crate::SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(hya_provider::ProviderRouter::new()),
-            crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
+            crate::test_support::runtime(hya_tool::ToolRegistry::default()),
             allow_plane,
             EventBus::default(),
         );
@@ -942,7 +929,7 @@ mod tests {
         assert_eq!((ok_v1, conflict), (1, 1));
 
         // 2. Session tree: list_child_sessions returns direct children (incl. archived, excl. grandchildren).
-        let create = |parent| crate::engine::CreateSession {
+        let create = |parent| crate::CreateSession {
             parent,
             agent: hya_native_v3_wire::domain::AgentName::new("hya-bare"),
             model: hya_native_v3_wire::domain::ModelRef::new("fake"),

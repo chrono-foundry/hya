@@ -26,7 +26,7 @@ fn permission_catalog_scopes_and_v1_rejection() {
     );
     assert_eq!(
         resolve_catalog_scope_cache(None),
-        crate::engine::CatalogScopeCacheConfig::default()
+        hya_engine::CatalogScopeCacheConfig::default()
     );
 
     let file = parse_config(

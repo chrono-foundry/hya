@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use hya_native_v3_wire::domain::SessionId;
 
 use super::SessionEngine;
-use crate::core::CoreError;
-use crate::engine::runtime_registry::BundleSelection;
+use crate::runtime_registry::BundleSelection;
+use hya_core::CoreError;
 
 pub(crate) const DEFAULT_IDLE_SECS: u64 = 3600;
 
@@ -173,14 +173,14 @@ impl SessionEngine {
 
     /// The configured idle interval for stateless bundle activation.
     #[must_use]
-    pub(crate) fn bundle_session_idle_secs(&self) -> u64 {
+    pub fn bundle_session_idle_secs(&self) -> u64 {
         self.bundle_session_idle.as_secs()
     }
 
     /// Set how long a session tree must remain quiescent before its next root
     /// turn activates the currently published stateless bundles.
     #[must_use]
-    pub(crate) fn with_bundle_session_idle(mut self, idle: Duration) -> Self {
+    pub fn with_bundle_session_idle(mut self, idle: Duration) -> Self {
         self.bundle_session_idle = idle;
         self
     }
@@ -194,9 +194,9 @@ mod tests {
     use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
 
     use super::*;
-    use crate::engine::CreateSession;
-    use crate::engine::runtime_registry::BundleSourceIdentity;
-    use crate::engine::{
+    use crate::CreateSession;
+    use crate::runtime_registry::BundleSourceIdentity;
+    use crate::{
         AgentCatalog, EventBus, RuntimeRegistry, RuntimeSource, RuntimeSourceId, RuntimeSourceKind,
         TurnBinding,
     };
@@ -205,7 +205,7 @@ mod tests {
     const STATEFUL: &str = "hya/core-unit-tests-reviewer";
 
     fn catalog(version: u8) -> Arc<AgentCatalog> {
-        let runtime = crate::engine::test_support::runtime(ToolRegistry::default());
+        let runtime = crate::test_support::runtime(ToolRegistry::default());
         let mut bundles = runtime
             .base_catalog()
             .bundles()
@@ -249,7 +249,7 @@ mod tests {
 
     async fn engine() -> SessionEngine {
         let registry = RuntimeRegistry::new(ToolRegistry::default(), catalog(1))
-            .with_skill_discovery(crate::engine::skill_catalog::discover, Vec::new);
+            .with_skill_discovery(crate::skill_catalog::discover, Vec::new);
         publish(&registry, 1);
         SessionEngine::new(
             hya_store::SessionStore::connect_memory().await.unwrap(),
@@ -366,12 +366,12 @@ mod tests {
 
     struct NamedHook(&'static str);
 
-    impl crate::engine::hooks::NativeHook for NamedHook {
+    impl crate::hooks::NativeHook for NamedHook {
         fn id(&self) -> &str {
             self.0
         }
 
-        fn hook_points(&self) -> &[crate::engine::hooks::HookPoint] {
+        fn hook_points(&self) -> &[crate::hooks::HookPoint] {
             &[]
         }
     }
@@ -440,10 +440,10 @@ mod tests {
             .runtime
             .publish_scope(
                 scope.key(),
-                crate::engine::ScopeOverlay::new(engine.runtime.base_catalog()),
+                crate::ScopeOverlay::new(engine.runtime.base_catalog()),
             )
             .unwrap();
-        engine.set_catalog_scope_cache_config(crate::engine::CatalogScopeCacheConfig {
+        engine.set_catalog_scope_cache_config(crate::CatalogScopeCacheConfig {
             idle_ttl: Duration::ZERO,
             ..Default::default()
         });

@@ -13,12 +13,12 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::engine::engine::read_in_code_tests::engine;
-use crate::engine::hooks::{
+use crate::engine::read_in_code_tests::engine;
+use crate::hooks::{
     HookChain, HookEntry, HookPoint, publish_counts::*, replace_activation_hooks,
     scope_optional_activation_hooks,
 };
-use crate::engine::runtime_registry::{RuntimeSource, RuntimeSourceId};
+use crate::runtime_registry::{RuntimeSource, RuntimeSourceId};
 
 #[derive(Default)]
 struct Plugin(AtomicUsize);
@@ -158,7 +158,7 @@ async fn stalled_round_releases_removed_plugin_at_publication() {
     .boxed();
     let model = ModelRef::new("stalled-round");
     let cancel = CancellationToken::new();
-    let mut round = std::pin::pin!(crate::core::kernel::round::collect_batches(
+    let mut round = std::pin::pin!(hya_core::kernel::round::collect_batches(
         &emit, None, session, message, 0, &model, reads, &cancel,
     ));
     assert!(futures::poll!(&mut round).is_pending());
@@ -213,7 +213,7 @@ async fn round_timestamps_live_frames_instead_of_input_deltas() {
             std::task::Poll::Ready(None)
         }))
         .boxed();
-    let result = crate::core::kernel::round::collect_batches(
+    let result = hya_core::kernel::round::collect_batches(
         &emit,
         None,
         session,
@@ -331,7 +331,7 @@ async fn round_emit_cpu_at_5000_tokens_per_second() {
             message,
             part,
         }])]));
-        let result = crate::core::kernel::round::collect_batches(
+        let result = hya_core::kernel::round::collect_batches(
             &emit,
             None,
             session,

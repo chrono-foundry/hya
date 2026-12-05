@@ -345,7 +345,7 @@ Both **JS Bundles** and **Native Bundles** use the exact same five descriptor sc
   - JS (`managed`): `<module-path>#<exported-tool-name>`.
   - JS (`process`): tool name dispatched via JSON-RPC `tool/call`.
   - Native: matches `ToolRegistration.schema.name` in v3 `Describe` or `Tool::name()` in v2 registration. Mismatches fail bundle loading.
-- **Names & overrides:** A native tool registers under its own name (`Tool::name()`), whatever the bundle's publisher. When two enabled bundles export the same name, exactly one of them must declare `overrides: <other-bundle-id>` (`overrides: hya/bare` to replace a standard tool, as `hya/hashline` does for `read`, `write`, `edit`, and `grep`); otherwise the load fails, and load order never decides. Only tools served by a bundle's JS runtime (managed or process) and plugin tools are qualified, as `namespace__local` (the namespace must not be `mcp`, `harness`, or `builtin`), and MCP tools are `mcp__<server>__<local>`. `rewrite` and `todo` remain permanently reserved for `hya_backend::core`.
+- **Names & overrides:** A native tool registers under its own name (`Tool::name()`), whatever the bundle's publisher. When two enabled bundles export the same name, exactly one of them must declare `overrides: <other-bundle-id>` (`overrides: hya/bare` to replace a standard tool, as `hya/hashline` does for `read`, `write`, `edit`, and `grep`); otherwise the load fails, and load order never decides. Only tools served by a bundle's JS runtime (managed or process) and plugin tools are qualified, as `namespace__local` (the namespace must not be `mcp`, `harness`, or `builtin`), and MCP tools are `mcp__<server>__<local>`. `rewrite` and `todo` remain permanently reserved for `hya-core`.
 
 #### Declaring call effects
 

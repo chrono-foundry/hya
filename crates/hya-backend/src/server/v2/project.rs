@@ -94,7 +94,7 @@ pub(crate) async fn ensure_project_for_path(
     check_trust(st, &path)?;
     let store = st.engine.store();
     if let Some(project) =
-        crate::engine::catalog_scope::resolve_project(store, Path::new(&path)).await?
+        hya_engine::catalog_scope::resolve_project(store, Path::new(&path)).await?
     {
         check_placement(st, &path, &project.roots)?;
         return Ok((project, false));
@@ -131,7 +131,7 @@ async fn current_project(
 ) -> Result<Json<pb::ProjectInfo>, V2Error> {
     let request: pb::GetCurrentProjectRequest = super::query_request(&[], &query)?;
     let scope = scope_directory(&request.directory)?;
-    let project = crate::engine::catalog_scope::resolve_project(st.engine.store(), &scope)
+    let project = hya_engine::catalog_scope::resolve_project(st.engine.store(), &scope)
         .await?
         .ok_or_else(|| V2Error::not_found(format!("no project contains {}", scope.display())))?;
     Ok(Json(project_info(&st, &project, None).await?))
@@ -144,7 +144,7 @@ async fn resolve_project(
     let request: pb::ResolveProjectRequest = super::query_request(&[], &query)?;
     let path = canonical_workdir(request.path.trim())?;
     let project =
-        match crate::engine::catalog_scope::resolve_project(st.engine.store(), Path::new(&path))
+        match hya_engine::catalog_scope::resolve_project(st.engine.store(), Path::new(&path))
             .await?
         {
             Some(project) => Some(project_info(&st, &project, None).await?),
@@ -401,7 +401,7 @@ async fn apply_patch(
 
 pub(super) fn canonical_workdir(path: &str) -> Result<String, V2Error> {
     let path = hya_store::normalize_project_path(path)?;
-    crate::engine::catalog_scope::canonical_project_path(Path::new(&path))
+    hya_engine::catalog_scope::canonical_project_path(Path::new(&path))
         .map_err(|error| V2Error::invalid_argument(format!("resolve {path}: {error}")))?
         .into_os_string()
         .into_string()

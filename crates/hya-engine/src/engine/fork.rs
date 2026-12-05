@@ -4,11 +4,11 @@ use hya_native_v3_wire::domain::{
 };
 
 use super::SessionEngine;
-use crate::core::error::CoreError;
+use hya_core::CoreError;
 
 /// Where a fork cuts the source transcript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ForkAt {
+pub enum ForkAt {
     /// Copy every visible message (the head).
     Head,
     /// Copy the messages strictly before this visible user message.
@@ -19,7 +19,7 @@ pub(crate) enum ForkAt {
 
 /// Why a fork cut was refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum ForkError {
+pub enum ForkError {
     /// The cut message is not in the source's visible transcript.
     #[error("message not found: {0}")]
     MessageNotFound(MessageId),
@@ -35,7 +35,7 @@ pub(crate) enum ForkError {
 ///
 /// # Errors
 /// [`ForkError`] when `ForkAt::Message` names no visible user message.
-pub(crate) fn fork_cut(
+pub fn fork_cut(
     envs: &[Envelope],
     projection: &Projection,
     at: ForkAt,
@@ -74,7 +74,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Propagates store append failures.
-    pub(crate) async fn record_session_forked(
+    pub async fn record_session_forked(
         &self,
         target: SessionId,
         source: SessionId,
@@ -131,7 +131,7 @@ impl SessionEngine {
         // Prompt images live in the source session's blob table; the copy
         // needs its own (blobs are removed with their session).
         if let Some(from) = from {
-            for attachment in crate::engine::attachments::recorded_attachments(&source.files) {
+            for attachment in crate::attachments::recorded_attachments(&source.files) {
                 if let Some(bytes) = self.store.file_blob(from, &attachment.blob).await? {
                     self.store
                         .put_file_blob(session, &attachment.blob, &bytes)

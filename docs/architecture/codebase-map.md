@@ -43,6 +43,8 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-nati
 | **`hya-provider`** | Provider contract (`Provider`, `Protocol`, `ProviderKinds`, `ProviderAuthFlow`), router, preflight, the one HTTP+SSE transport and model-list discovery loop, OpenAI-compatible Chat, scripted `FakeProvider`, and offline `DevProvider`; the other wires (Anthropic, Gemini, OpenAI Responses/Codex, Grok Build) are provider kinds registered by `provider-*` in the official bundle repository. |
 | **`hya-store`** | SQLite WAL v2 persistence (`format_version = 2`): `schema_meta`, `event_log`, `projection_snapshot`, `project`/`project_root`, generic `bundle_state` (CAS KV), generic `bundle_claim` (fenced leases), `pending_resume`, `file_blob`, and `<db>.runtime-owner.lock`. The standard runtime persists grants in `permissions.toml`. Fails fast on unmigrated v1 databases. |
 | **`hya-bundle`** | Prepared catalog and `.hyabundle` reader, archive closure verification, installed bundle selection, and `overrides: hya/bare`. Verified official provenance gates the full tool plane. Its `prepare` module parses and validates `schema_version: 2` source manifests; the runtime decodes pre-prepared catalogs unless a process installs that preparer. |
+| **`hya-core`** | The three-primitive `kernel` loop (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, plus built-in `skill`), kernel prompt builder, and 80% `Rewrite` trigger. Loads and links no bundle. |
+| **`hya-engine`** | Slimmed single-agent `SessionEngine` + extension host adapters (`TurnBinding`, `CatalogScope` overlays, one `HookChain` per point, `RuntimeRegistry`, `NativeService`/`NativeHook`/`ProjectionReducer` wiring, and one kernel harness for all profiles). Uses no bundle crate; the `resource_view.deny` rule reads the known-bundle set `hya-backend` hands it. |
 | **`hya-tool-loader`** | Host-side native ABI v3 loader: negotiates the C tables and revisions, scopes reverse RPCs, manages batched conduits, and registers exported tools under their manifest descriptors. |
 | **`hya-bundle-trust`** | Offline Sigstore verification for artifact signatures and signed advisories. |
 | **`hya-plugin`** | Out-of-process NDJSON JSON-RPC 2.0 plugin host, hook chain dispatcher, permission bridge, and `host/capability` handler; `child_io` holds the bounded NDJSON framing and child I/O task tracking shared with `mcp`, the MCP stdio, Streamable HTTP, and SSE client manager bridging `mcp__<server>__<tool>` into `hya-tool`. |
@@ -59,8 +61,6 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-nati
 
 | Module | Role |
 | --- | --- |
-| **`core`** | The three-primitive `kernel` loop (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, plus built-in `skill`), kernel prompt builder, and 80% `Rewrite` trigger. Loads and links no bundle. |
-| **`engine`** | Slimmed single-agent `SessionEngine` + extension host adapters (`TurnBinding`, `CatalogScope` overlays, one `HookChain` per point, `RuntimeRegistry`, `NativeService`/`NativeHook`/`ProjectionReducer` wiring, and one kernel harness for all profiles). Uses no bundle crate; the `resource_view.deny` rule reads the known-bundle set `app` hands it. |
 | **`app`** | Runtime composition: Config v3 (`config.toml`, `models.toml`, profiles, and per-bundle TOML), OAuth/provider loading, core `code_mode` adapter (`crates/hya-code-mode`), `HostRuntime` implementation, project bundle/plugin watchers, and server runtime shutdown orchestration. |
 | **`server`** | Single-port `/v2` Axum HTTP/SSE/WS router + `V2Grpc` (`BundleApi` mounting native + JS handlers), Host allowlist guard, ephemeral session reaper, and `relay_host` connector. |
 | **`bundle_tooling`** | Offline bundle tooling: the deterministic package writer, staging of untrusted packages, install/remove/enable administration and listings (`BundleManager`, which also serves the bundle routes), and the `hya bundle` CLI. |
@@ -77,8 +77,8 @@ flowchart BT
     Planes["hya-tool · hya-provider · hya-store · hya-bundle"]
     Loader["hya-tool-loader · hya-bundle-trust"]
     Sidecars["hya-plugin (child_io · mcp) · hya-plugin-bun · hya-plugin-claude"]
-    Kernel["hya-backend::core (3-primitive kernel + 8 bare tools)"]
-    Engine["hya-backend::engine (SessionEngine + Extension Host)"]
+    Kernel["hya-core (3-primitive kernel + 8 bare tools)"]
+    Engine["hya-engine (SessionEngine + Extension Host)"]
     Bundles["Installed and project bundles"]
     App["hya-backend::app (Composition · HostRuntime · Code Mode)"]
     Surface["hya-backend::server · hya-sdk · hya-backend::migration · hya-relay"]
@@ -106,7 +106,7 @@ flowchart BT
 | A wire `Event` / `Event::Extension`, ID type, or `Projection` folding rule | `crates/hya-native-v3-wire/src/domain` (and the v3 codec in `crates/hya-native-v3-wire/src/codec.rs`) |
 | A `/v2` HTTP route, gRPC method, or error code | `proto/hya/v2/*.proto` → run `cargo run -p xtask -- gen-api` → `crates/hya-backend/src/server` |
 | An LLM provider encoder/decoder or capability check | `crates/hya-provider` (contract, transport, OpenAI-compatible) or its `provider-*` in the official bundle repository bundle |
-| One of the 8 bare-mode core tools (`read`/`write`/`edit`/`bash`/`grep`/`todo`/`rewrite`/`skill`) or `Rewrite` rules | `crates/hya-backend/src/core/kernel` |
+| One of the 8 bare-mode core tools (`read`/`write`/`edit`/`bash`/`grep`/`todo`/`rewrite`/`skill`) or `Rewrite` rules | `crates/hya-core/src/kernel` |
 | Core Code Mode runtime | `crates/hya-code-mode` + `crates/hya-backend/src/app/code_mode.rs` |
 | Hashline file tools, LSP/formatters, project activity, web tools, plan mode, goal/loop drivers, subagents, channels (and channel templates), workflows, or compaction | `{hashline,coding-extras,network,plan,goal,loop,multi-agent,agent-channels,workflow,compaction}/native` in the official bundle repository |
 | Permission rules, `ProjectScope`, `HandleRouter`, `ToolCtx`, or the `Tool` trait | `crates/hya-tool` |
@@ -115,7 +115,7 @@ flowchart BT
 | `.hyabundle` `schema_version: 2` source manifest parsing or validation | `crates/hya-bundle/src/prepare` |
 | `hya bundle …` (pack, verify, install, remove, list), package writing, or what the server's bundle management routes do | `crates/hya-backend/src/bundle_tooling` |
 | `*.hya.md` Workflow syntax or DAG compilation | `workflow/native/core` in the official bundle repository (`src/compile/`) |
-| Single-agent turn loops or extension host wiring | `crates/hya-backend/src/engine` |
+| Single-agent turn loops or extension host wiring | `crates/hya-engine/src` |
 | Config v3 loading, per-bundle TOML, OAuth, or Project catalog refresh | `crates/hya-backend/src/app` |
 | CLI flags (`--bare`, `--pure`), daemon start/stop, or bare `hya` process launch | `crates/hya-backend` |
 | TUI core shell, slash commands, keybindings, or `tui.toml` | `packages/hya-tui` (and built-in TUI bundles under `*/tui/` in the official bundle repository) |

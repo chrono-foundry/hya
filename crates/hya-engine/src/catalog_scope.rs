@@ -1,6 +1,6 @@
 //! Catalog scopes: which catalog tier a turn binds.
 //!
-//! The [`crate::engine::RuntimeRegistry`] keeps one process-wide base snapshot. A
+//! The [`crate::RuntimeRegistry`] keeps one process-wide base snapshot. A
 //! [`CatalogScope`] names the view a turn wants on top of it: the base alone
 //! ([`CatalogScope::Global`] and [`CatalogScope::Directory`] without an
 //! overlay) or the base plus one published [`ScopeOverlay`] (typically a
@@ -19,8 +19,8 @@ pub(crate) mod cache;
 pub use cache::CatalogScopeCacheConfig;
 pub(crate) use cache::ScopePin;
 
-use crate::engine::agent_catalog::AgentCatalog;
-use crate::engine::runtime_registry::RuntimeSource;
+use crate::agent_catalog::AgentCatalog;
+use crate::runtime_registry::RuntimeSource;
 
 /// The catalog tier one turn or catalog read binds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -71,7 +71,7 @@ impl CatalogScope {
 
     /// The registered Project roots. Directory and global scopes have none.
     #[must_use]
-    pub(crate) fn project_roots(&self) -> &[PathBuf] {
+    pub fn project_roots(&self) -> &[PathBuf] {
         match self {
             Self::Project { roots, .. } => roots,
             Self::Global | Self::Directory(_) => &[],
@@ -84,7 +84,7 @@ impl CatalogScope {
 ///
 /// # Errors
 /// Returns path resolution errors.
-pub(crate) fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
+pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut missing = Vec::new();
     for prefix in absolute.ancestors() {
@@ -112,12 +112,12 @@ pub(crate) fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
 ///
 /// # Errors
 /// Returns database errors or a failure to resolve the working directory.
-pub(crate) async fn resolve_project(
+pub async fn resolve_project(
     store: &hya_store::SessionStore,
     workdir: &Path,
-) -> Result<Option<hya_store::Project>, crate::core::CoreError> {
+) -> Result<Option<hya_store::Project>, hya_core::CoreError> {
     let workdir = canonical_project_path(workdir).map_err(|error| {
-        crate::core::CoreError::Invalid(format!("resolve {}: {error}", workdir.display()))
+        hya_core::CoreError::Invalid(format!("resolve {}: {error}", workdir.display()))
     })?;
     let mut best = None;
     let mut depth = 0;
@@ -160,11 +160,7 @@ pub fn inert_catalog_dirs<'a>(workdir: Option<&'a Path>, roots: &'a [PathBuf]) -
 
 /// Whether the workdir belongs to a trusted root, preferring the most specific root.
 #[must_use]
-pub(crate) fn trusted_workdir(
-    workdir: &Path,
-    roots: &[PathBuf],
-    trusted_roots: &[PathBuf],
-) -> bool {
+pub fn trusted_workdir(workdir: &Path, roots: &[PathBuf], trusted_roots: &[PathBuf]) -> bool {
     if trusted_roots.is_empty() {
         return false;
     }
@@ -227,7 +223,7 @@ pub struct ScopeOverlay {
     /// the user-scope model configuration of the same bundle id.
     pub project_bundle_dirs: BTreeMap<String, PathBuf>,
     /// Caller-defined digest of the inputs this overlay was built from;
-    /// compare it with [`crate::engine::RuntimeRegistry::scope_overlay`] to skip a
+    /// compare it with [`crate::RuntimeRegistry::scope_overlay`] to skip a
     /// rebuild. The registry never interprets it.
     pub fingerprint: [u8; 32],
     /// Trusted roots for repository skill discovery. Absent preserves the host's default.

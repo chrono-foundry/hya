@@ -41,12 +41,12 @@ pub struct RuntimeSourceId {
 /// Shutdown stops and joins connection tasks even while bindings retain the source.
 pub trait RuntimeSourceOwner: Send + Sync {
     /// Host-side chat-params dispatcher for retained process hooks.
-    fn chat_params_hook(&self) -> Option<&dyn crate::engine::hooks::ChatParamsHook> {
+    fn chat_params_hook(&self) -> Option<&dyn crate::hooks::ChatParamsHook> {
         None
     }
 
     /// Host registrations for this process's tool hooks.
-    fn tool_hooks(&self) -> Option<Arc<[crate::engine::hooks::HostToolHook]>> {
+    fn tool_hooks(&self) -> Option<Arc<[crate::hooks::HostToolHook]>> {
         None
     }
 
@@ -61,7 +61,7 @@ pub trait RuntimeSourceOwner: Send + Sync {
     }
 
     /// Native background services this source exports in the base publication.
-    fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
+    fn push_services(&self) -> Vec<Arc<dyn crate::PushService>> {
         Vec::new()
     }
 
@@ -118,15 +118,15 @@ pub struct RuntimeSource {
     pub(super) skills: Vec<RuntimeSourceSkill>,
     pub(super) resources: Arc<BTreeMap<String, Value>>,
     pub(super) schemas: Vec<SourceSchema>,
-    pub(super) hooks: Vec<crate::engine::hooks::HookEntry>,
-    pub(super) native_hooks: Vec<crate::engine::hooks::HookEntry>,
+    pub(super) hooks: Vec<crate::hooks::HookEntry>,
+    pub(super) native_hooks: Vec<crate::hooks::HookEntry>,
     rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>,
     normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
     uri_handlers: Vec<(String, Arc<dyn hya_tool::handle::DynamicUriHandler>)>,
     stateful: bool,
     pub(super) commands: Vec<BundleCommandTemplate>,
-    pub(super) apis: Option<crate::engine::bundle_apis::SourceApis>,
-    pub(super) permission_modes: Vec<crate::engine::permission_mode::RuntimePermissionMode>,
+    pub(super) apis: Option<crate::bundle_apis::SourceApis>,
+    pub(super) permission_modes: Vec<crate::permission_mode::RuntimePermissionMode>,
 }
 
 /// One external URI-scheme claim a runtime source makes.
@@ -513,13 +513,13 @@ impl RuntimeSourceId {
 
     #[must_use]
     /// Return the source kind.
-    pub(crate) fn kind(&self) -> RuntimeSourceKind {
+    pub fn kind(&self) -> RuntimeSourceKind {
         self.kind
     }
 
     #[must_use]
     /// Return the configured id string.
-    pub(crate) fn configured_id(&self) -> &str {
+    pub fn configured_id(&self) -> &str {
         &self.configured_id
     }
 }
@@ -559,24 +559,21 @@ impl RuntimeSourceExport {
 
     /// Keep the tool from the model's offer while a Code Mode tool is offered.
     #[must_use]
-    pub(crate) fn with_code_only(mut self, code_only: bool) -> Self {
+    pub fn with_code_only(mut self, code_only: bool) -> Self {
         self.code_only = code_only;
         self
     }
 
     /// Attach what the source says about the tool's namespace.
     #[must_use]
-    pub(crate) fn with_namespace(
-        mut self,
-        namespace: Option<Arc<hya_tool::ToolNamespace>>,
-    ) -> Self {
+    pub fn with_namespace(mut self, namespace: Option<Arc<hya_tool::ToolNamespace>>) -> Self {
         self.namespace = namespace;
         self
     }
 
     /// Attach the optional scheduling declaration without changing permission.
     #[must_use]
-    pub(crate) fn with_effect_selector(mut self, effects: Option<EffectSelector>) -> Self {
+    pub fn with_effect_selector(mut self, effects: Option<EffectSelector>) -> Self {
         self.effects = effects;
         self
     }
@@ -610,36 +607,32 @@ impl RuntimeSourceSkill {
     }
 
     /// Stable resource id used in bundle resource views.
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn stable_id(&self) -> &str {
+    pub fn stable_id(&self) -> &str {
         &self.stable_id
     }
 
     /// Bundle or plugin-local Skill id.
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn local_id(&self) -> &str {
+    pub fn local_id(&self) -> &str {
         &self.local_id
     }
 
     /// Declared SHA-256 digest of the complete Skill content.
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn digest(&self) -> &str {
+    pub fn digest(&self) -> &str {
         &self.digest
     }
 
     /// Complete Skill Markdown declaration bytes.
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn content(&self) -> &str {
+    pub fn content(&self) -> &str {
         &self.content
     }
 
     /// Parsed Skill metadata retained by the source.
     #[must_use]
-    pub(crate) fn entry(&self) -> &SkillCatalogEntry {
+    pub fn entry(&self) -> &SkillCatalogEntry {
         &self.entry
     }
 }
@@ -683,14 +676,14 @@ impl RuntimeSource {
 
     /// Mark a bundle source whose negotiated instance owns shared state.
     #[must_use]
-    pub(crate) fn with_stateful(mut self, stateful: bool) -> Self {
+    pub fn with_stateful(mut self, stateful: bool) -> Self {
         self.stateful = stateful;
         self
     }
 
     /// Whether this bundle source must follow the newest publication.
     #[must_use]
-    pub(crate) fn is_stateful(&self) -> bool {
+    pub fn is_stateful(&self) -> bool {
         self.stateful
     }
 
@@ -698,7 +691,7 @@ impl RuntimeSource {
     #[must_use]
     pub fn with_native_integrations(
         mut self,
-        hooks: Vec<crate::engine::hooks::HookEntry>,
+        hooks: Vec<crate::hooks::HookEntry>,
         rewriters: Vec<Arc<dyn hya_tool::rewrite::Rewriter>>,
         normalizers: Vec<Arc<dyn hya_tool::PostWriteNormalizer>>,
         uri_handlers: Vec<(String, Arc<dyn hya_tool::handle::DynamicUriHandler>)>,
@@ -715,7 +708,7 @@ impl RuntimeSource {
 
     /// The API endpoints attached with [`Self::with_apis`], if any.
     #[must_use]
-    pub fn apis(&self) -> Option<&crate::engine::bundle_apis::SourceApis> {
+    pub fn apis(&self) -> Option<&crate::bundle_apis::SourceApis> {
         self.apis.as_ref()
     }
 
@@ -728,15 +721,15 @@ impl RuntimeSource {
     #[must_use]
     pub fn with_apis(
         mut self,
-        mut apis: Vec<crate::engine::bundle_apis::SourceApi>,
-        provider: Arc<dyn crate::engine::bundle_apis::BundleApiProvider>,
+        mut apis: Vec<crate::bundle_apis::SourceApi>,
+        provider: Arc<dyn crate::bundle_apis::BundleApiProvider>,
     ) -> Self {
         if apis.is_empty() {
             self.apis = None;
             return self;
         }
         apis.sort_by(|left, right| left.id.cmp(&right.id));
-        self.apis = Some(crate::engine::bundle_apis::SourceApis {
+        self.apis = Some(crate::bundle_apis::SourceApis {
             apis,
             provider,
             _owner: Some(Arc::clone(&self.owner)),
@@ -749,7 +742,7 @@ impl RuntimeSource {
     #[must_use]
     pub fn with_permission_modes(
         mut self,
-        mut modes: Vec<crate::engine::permission_mode::RuntimePermissionMode>,
+        mut modes: Vec<crate::permission_mode::RuntimePermissionMode>,
     ) -> Self {
         modes.sort_by(|left, right| left.id.cmp(&right.id));
         self.permission_modes = modes;
@@ -757,20 +750,16 @@ impl RuntimeSource {
     }
 
     /// The session permission modes this source declares.
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn permission_modes(
-        &self,
-    ) -> &[crate::engine::permission_mode::RuntimePermissionMode] {
+    pub fn permission_modes(&self) -> &[crate::permission_mode::RuntimePermissionMode] {
         &self.permission_modes
     }
 
     /// Attach process hooks retained by this immutable runtime generation.
     #[must_use]
-    pub fn with_hooks(mut self, hooks: Arc<dyn crate::engine::hooks::NativeHook>) -> Self {
+    pub fn with_hooks(mut self, hooks: Arc<dyn crate::hooks::NativeHook>) -> Self {
         self.hooks = vec![
-            crate::engine::hooks::HookEntry::retaining(hooks, Arc::clone(&self.owner))
-                .with_live_events(),
+            crate::hooks::HookEntry::retaining(hooks, Arc::clone(&self.owner)).with_live_events(),
         ];
         self
     }
@@ -791,14 +780,14 @@ impl RuntimeSource {
 
     #[must_use]
     /// Attach opaque JSON resources to the source.
-    pub(crate) fn with_resources(mut self, resources: BTreeMap<String, Value>) -> Self {
+    pub fn with_resources(mut self, resources: BTreeMap<String, Value>) -> Self {
         self.resources = Arc::new(resources);
         self
     }
 
     #[must_use]
     /// Borrow the source identifier.
-    pub(crate) fn id(&self) -> &RuntimeSourceId {
+    pub fn id(&self) -> &RuntimeSourceId {
         &self.id
     }
 }

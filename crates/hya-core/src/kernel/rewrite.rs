@@ -11,7 +11,7 @@ use hya_tool::rewrite::{Pressure, RewriteCtx, Rewriter, ToolError};
 
 use super::request::{collect_text, compacted_messages, is_marker};
 use super::round::system_message_events;
-use crate::core::error::CoreError;
+use crate::error::CoreError;
 
 pub(crate) mod token_cache;
 
@@ -61,7 +61,7 @@ pub async fn before_round(
 
 /// Reduce context using the rendered messages of `cx.projection` and the
 /// turn's memoized part estimates. Re-render if an extension changes the log.
-pub(crate) async fn before_round_cached(
+pub async fn before_round_cached(
     cx: RewriteCtx<'_>,
     extensions: &[Arc<dyn Rewriter>],
     transcript: &super::request::RenderedTranscriptCache,
@@ -132,7 +132,7 @@ async fn before_round_impl(
 ///
 /// A reduction on request has no threshold: the pressure carries `0`, which
 /// is how the log marks a manual reduction.
-pub(crate) async fn rewrite_now(
+pub async fn rewrite_now(
     cx: RewriteCtx<'_>,
     extensions: &[Arc<dyn Rewriter>],
 ) -> Result<bool, ToolError> {
@@ -455,8 +455,8 @@ mod tests {
     };
 
     use super::{before_round, rewrite_now};
-    use crate::core::kernel::request::{AttachmentData, projection_to_messages};
-    use crate::core::kernel::round::system_message_events;
+    use crate::kernel::request::{AttachmentData, projection_to_messages};
+    use crate::kernel::round::system_message_events;
 
     struct MemLog {
         projection: Mutex<Projection>,

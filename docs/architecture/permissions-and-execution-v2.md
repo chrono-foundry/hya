@@ -209,12 +209,12 @@ three outcomes.
 | `yolo` (wire) | `YOLO`, `permission_mode.rs:26`; `mode_permission_plane`, `permissions.rs:263` | `bypass` when a policy exists, else `danger`. |
 | `allow`, `strict`, `danger` (legacy `permissions.toml` labels) | `PermissionModel::from_label`, `permission.rs:78` | `allow` approves unmatched subjects; `strict` asks even for reads; `danger` skips every check including `deny`. Unchanged. |
 | `<bundle-id>/<mode-id>` | `SessionPermissionMode::Bundle`, `permission_mode.rs:43`; `ModeApprover`, `permission_mode.rs:227`; `HookPoint::PermissionApprove`, `crates/hya-runtime-abi/src/extensions.rs:134` | `manual` policy. For each new group, after the `permission.ask` chain defers, `ModeApprover` asks the bundle's `permission.approve` hook once with the group's head subject. |
-| `permission.ask` hooks | `HookPoint::PermissionAsk` (`extensions.rs:132`), `BundlePermissionInterceptor` (`crates/hya-backend/src/engine/bundle_hooks.rs:20`); the one official override is `hya/workspace-files` (see the [ABI v2 inventory](../extend/abi-v2-inventory.md)) | Consulted once per new group, with the group's head `(Action, Resource)`, before the group is shown to a user. |
+| `permission.ask` hooks | `HookPoint::PermissionAsk` (`extensions.rs:132`), `BundlePermissionInterceptor` (`crates/hya-engine/src/bundle_hooks.rs:20`); the one official override is `hya/workspace-files` (see the [ABI v2 inventory](../extend/abi-v2-inventory.md)) | Consulted once per new group, with the group's head `(Action, Resource)`, before the group is shown to a user. |
 | JS plugins (`permission.ask` over JSON-RPC) | `PermissionBridge`, `crates/hya-plugin/src/permission_bridge.rs:25` | Same as above: once per group. |
 | Interceptor answers | `Decision`, `permission.rs:420` | `AllowOnce` and `AllowAlways` allow the members present when the answer arrives, with scope `call`. An interceptor never persists a rule; this matches today, where `AllowAlways` under a policy only allows (`permission.rs:1462`). `Reject { feedback }` denies those members with `feedback` as the model-facing reason. `None` defers. |
 | `tool.execute.before` | `HookPoint::ToolExecuteBefore` (`extensions.rs:105`); fail-closed per `crates/hya-bundle/src/prepare/resources.rs:700` | Runs first (D2), per call, in model order. A veto ends that call with `blocked by plugin: <reason>` and leaves the rest of the step alone. |
 | `tool.execute.after` | `HookPoint::ToolExecuteAfter` (`extensions.rs:107`); `apply_tool_execute_after_hooks` (`tool_gate.rs:483`) | Runs after each call that reached a result, including calls denied by the decision, whose result is a `ToolError::Permission`. The existing guard stays: a hook may observe a permission error but cannot replace it (`was_permission_err`, `tool_gate.rs:304`; checked at `tool_gate.rs:333`). So no after-hook can turn a denied call into a success. |
-| `!cmd` own calls | `PermissionPlane::approving_own_call` (`permission.rs:1026`), granted only in `crates/hya-backend/src/engine/engine/shell.rs` | `Bash` and `Tool` subjects that would need approval are allowed without opening a group. Explicit `deny`, `dont_ask` and `ExternalDirectory` still apply. |
+| `!cmd` own calls | `PermissionPlane::approving_own_call` (`permission.rs:1026`), granted only in `crates/hya-engine/src/engine/shell.rs` | `Bash` and `Tool` subjects that would need approval are allowed without opening a group. Explicit `deny`, `dont_ask` and `ExternalDirectory` still apply. |
 | Non-interactive callers (BundleApi) | `PermissionPlane::check_non_interactive`, `permission.rs:1335` | `NeedsApproval` fails closed as `Deny`. |
 | Nested `code-mode__run` calls | `TurnNestedTools::call`, `nested_tools.rs:82` | Each nested call is resolved and decided like a top-level call. Each nested call has its own `ToolCallId` for permission checks, after-hooks, and staged commits. |
 | MCP tools | `McpTool::execute`, `bridge.rs:96` | `batch_decide` extracts `(server, tool)` up front, so the in-tool `assert` of `Action::Mcp` finds the call's approval and does not ask again. |
@@ -538,9 +538,9 @@ any other token does. So, until HT-7.3:
 - Put the snapshot, `ResolvedSubject`, normalizers and `batch_decide` in
   `crates/hya-tool/src/permission/policy.rs` or in submodules it declares
   (`permission/policy/<name>.rs`); per-session snapshot cells and the path
-  cache in `crates/hya-backend/src/engine/engine/permissions.rs`; the batch step
-  boundary in `crates/hya-backend/src/core/kernel/mod.rs` (keeping `rewrite` and
-  `todo` inline) and `crates/hya-backend/src/engine/engine/turn/tool_gate.rs`; group
+  cache in `crates/hya-engine/src/engine/permissions.rs`; the batch step
+  boundary in `crates/hya-core/src/kernel/mod.rs` (keeping `rewrite` and
+  `todo` inline) and `crates/hya-engine/src/engine/turn/tool_gate.rs`; group
   parking and id rotation in `crates/hya-backend/src/server/pending/permission.rs`.
   None of these is hashed. Adding a `mod` line to `permission.rs` is a token
   change and breaks `check-abi`.

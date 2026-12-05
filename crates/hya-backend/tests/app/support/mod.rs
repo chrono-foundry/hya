@@ -6,8 +6,8 @@ pub(crate) mod fixture_catalogs;
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, OnceLock};
 
-use hya_backend::engine::RuntimeRegistry;
 use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
+use hya_engine::RuntimeRegistry;
 use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId};
 use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
 use hya_provider_test_support::FakeProvider;
@@ -182,8 +182,7 @@ pub fn test_runtime(
     refs.push(core_agents);
     let catalog = BundleCatalog::from_verified_catalogs(&refs)
         .expect("test bundles must retain verified identity");
-    let catalog =
-        hya_backend::engine::AgentCatalog::new(Arc::new(catalog)).expect("test agent catalog");
+    let catalog = hya_engine::AgentCatalog::new(Arc::new(catalog)).expect("test agent catalog");
     Arc::new(RuntimeRegistry::from_snapshot(
         tools.snapshot(),
         Arc::new(catalog),

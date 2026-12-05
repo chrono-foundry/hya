@@ -37,9 +37,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use hya_native_v3_wire::domain::{ConfigGeneration, SessionId};
 
 use super::SessionEngine;
-use crate::engine::catalog_scope::{ScopeKey, ScopePin};
-use crate::engine::hooks::{HookChain, NativeHook, activation_hook_for};
-use crate::engine::runtime_registry::{BoundAgentHook, TurnBinding};
+use crate::catalog_scope::{ScopeKey, ScopePin};
+use crate::hooks::{HookChain, NativeHook, activation_hook_for};
+use crate::runtime_registry::{BoundAgentHook, TurnBinding};
 
 /// Identity of one captured chain entry. The `Weak` pins the allocation
 /// (never the process), so a later dispatcher cannot reuse its address.
@@ -167,7 +167,7 @@ impl SessionEngine {
         session: SessionId,
     ) -> Option<(Arc<HookChain>, Option<ScopePin>)> {
         #[cfg(test)]
-        crate::engine::hooks::publish_counts::CAPTURE_LOCKS.with(|n| n.set(n.get() + 1));
+        crate::hooks::publish_counts::CAPTURE_LOCKS.with(|n| n.set(n.get() + 1));
         let cache = &self.runtime.scope_cache;
         let admission = cache.admit();
         let captures = self.session_bundle_hooks.read();
@@ -426,9 +426,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::core::kernel::Emit;
-    use crate::engine::engine::{read_in_code_tests::engine, stream_round::TurnEmit};
-    use crate::engine::hooks::publish_counts::CAPTURE_LOCKS;
+    use crate::engine::{read_in_code_tests::engine, stream_round::TurnEmit};
+    use crate::hooks::publish_counts::CAPTURE_LOCKS;
+    use hya_core::kernel::Emit;
     use hya_native_v3_wire::domain::Event;
     use std::time::Duration;
 

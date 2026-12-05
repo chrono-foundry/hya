@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use crate::core::CoreError;
-use crate::engine::AgentSpec;
+use hya_core::CoreError;
+use hya_engine::AgentSpec;
 use hya_native_v3_wire::domain::SessionId;
 
 use crate::server::ServerState;

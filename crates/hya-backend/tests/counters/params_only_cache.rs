@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use hya_backend::app::{plugin_adapter::PluginHostAdapter, runtime};
-use hya_backend::engine::{
+use hya_engine::{
     AgentCatalog, AgentSpec, CreateSession, EventBus, HookChain, HookEntry, RuntimeRegistry,
     SessionEngine,
 };
@@ -138,7 +138,7 @@ for line in sys.stdin:
             &request.tools,
             ReasoningReplayPolicy::None,
         );
-        expected_hashes.push(hya_backend::core::kernel::request::request_sha256(request).unwrap());
+        expected_hashes.push(hya_core::kernel::request::request_sha256(request).unwrap());
     }
     let hashes: Vec<_> = engine
         .store()

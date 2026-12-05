@@ -329,7 +329,7 @@ impl Binding {
     /// `status`, and only host-side failures become a gRPC error.
     async fn invoke_bundle_api(
         &self,
-        call: Result<crate::engine::BundleApiCall, super::V2Error>,
+        call: Result<hya_engine::BundleApiCall, super::V2Error>,
     ) -> Result<GrpcResponse<pb::BundleApiResponse>, Status> {
         let call = call.map_err(|error| error.grpc_status())?;
         let bundle = call.bundle.clone();
@@ -727,12 +727,12 @@ fn bundle_api_call(
     query: std::collections::HashMap<String, String>,
     body: Option<hya_api::protobuf::Value>,
     body_json: Option<Vec<u8>>,
-) -> Result<crate::engine::BundleApiCall, super::V2Error> {
+) -> Result<hya_engine::BundleApiCall, super::V2Error> {
     let session = session.map(super::session::parse_session).transpose()?;
     let method = super::bundle_api::parse_method(method)?;
     let body = match (body, body_json) {
         (Some(_), Some(_)) => {
-            return Err(crate::engine::BundleApiError::BadRequest(
+            return Err(hya_engine::BundleApiError::BadRequest(
                 "set only one of body and body_json".into(),
             )
             .into());
@@ -742,7 +742,7 @@ fn bundle_api_call(
             .map_err(|error| super::V2Error::internal(format!("decode body: {error}")))?,
         (None, None) => Value::Null,
     };
-    Ok(crate::engine::BundleApiCall {
+    Ok(hya_engine::BundleApiCall {
         bundle,
         method,
         session,

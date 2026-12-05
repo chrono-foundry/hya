@@ -16,7 +16,7 @@ use super::{
 
 /// A host tool-hook callback receiving an immutable shared payload.
 #[async_trait]
-pub(crate) trait HostHook: Send + Sync {
+pub trait HostHook: Send + Sync {
     /// Diagnostic hook identity.
     fn id(&self) -> &str;
 
@@ -53,7 +53,7 @@ pub(crate) trait HostHook: Send + Sync {
 }
 
 /// Result of a before interceptor. A grant skips only this interceptor.
-pub(crate) enum BeforeHookOutcome {
+pub enum BeforeHookOutcome {
     /// Continue with the current arguments.
     Continue,
     /// Replace the arguments seen by the next hook and tool body.
@@ -84,7 +84,7 @@ struct Registration {
 
 impl HostToolHook {
     /// Register a host callback at a tool execution point.
-    pub(crate) fn new(
+    pub fn new(
         point: HookPoint,
         matcher: HookMatcher,
         mode: HookMode,
@@ -105,7 +105,7 @@ impl HostToolHook {
 
     /// Run an interceptor in the session's ordered completion phase.
     #[must_use]
-    pub(crate) fn ordered_completion(mut self) -> Self {
+    pub fn ordered_completion(mut self) -> Self {
         Arc::get_mut(&mut self.0)
             .unwrap_or_else(|| unreachable!("configure registration before sharing"))
             .stateful = true;
@@ -114,7 +114,7 @@ impl HostToolHook {
 
     /// Serialize cache misses for this grant-producing registration.
     #[must_use]
-    pub(crate) fn caching_grants(mut self) -> Self {
+    pub fn caching_grants(mut self) -> Self {
         Arc::get_mut(&mut self.0)
             .unwrap_or_else(|| unreachable!("configure registration before sharing"))
             .cache_grants = true;

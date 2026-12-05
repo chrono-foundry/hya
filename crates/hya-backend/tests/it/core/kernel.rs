@@ -4,7 +4,7 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use hya_backend::core::kernel;
+use hya_core::kernel;
 use hya_native_v3_wire::domain::context::tool_result_text;
 use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, Tool, ToolCtx, ToolError};
 use serde_json::json;

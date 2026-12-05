@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::engine::{ScopeKey, SessionEngine};
 use crate::server::{PermissionsControl, ProjectTrustView, RulePermission, StoredRuleView};
+use hya_engine::{ScopeKey, SessionEngine};
 use hya_tool::{Action, ProjectTrust, format_rule_for_grant};
 
 use crate::app::ProjectScopeRefresh;

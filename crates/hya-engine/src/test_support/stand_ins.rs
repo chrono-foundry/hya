@@ -5,7 +5,7 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
-#[path = "../../../../../tests/fixtures/catalogs.rs"]
+#[path = "../../../../tests/fixtures/catalogs.rs"]
 mod fixture_catalogs;
 
 use std::sync::Arc;
@@ -68,7 +68,7 @@ impl Tool for StandIn {
 /// The standard registry plus a stand-in for every tool the first-party
 /// bundles `ids` declare that it does not already hold.
 pub fn standard_with_stand_ins(ids: &[&'static str]) -> ToolRegistry {
-    let registry = hya_backend::core::kernel::tools::standard_registry();
+    let registry = hya_core::kernel::tools::standard_registry();
     for id in ids.iter().filter(|id| fixture_catalogs::IDS.contains(id)) {
         let catalog = fixture_catalogs::catalog(id);
         for resource in catalog.bundles().iter().flat_map(|bundle| bundle.tools()) {

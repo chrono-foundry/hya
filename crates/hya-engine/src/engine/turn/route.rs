@@ -6,7 +6,7 @@ use hya_native_v3_wire::domain::ModelRef;
 use hya_provider::{ProviderError, ReasoningEffort};
 use hya_tool::host_runtime::{TurnRouteFailureClass, TurnRouteOutcome};
 
-use crate::core::error::CoreError;
+use hya_core::CoreError;
 
 /// One runtime-resolved candidate in an explicit turn model route.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,7 +61,7 @@ impl ExplicitTurnRoute {
 
     /// Return all finalized [`TurnRouteOutcome`] records collected so far.
     #[must_use]
-    pub(crate) fn outcomes(&self) -> Vec<TurnRouteOutcome> {
+    pub fn outcomes(&self) -> Vec<TurnRouteOutcome> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

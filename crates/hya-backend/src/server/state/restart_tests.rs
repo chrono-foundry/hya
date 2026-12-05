@@ -5,12 +5,12 @@
 mod fixture;
 
 use self::fixture::*;
-use crate::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use crate::server::{AppState, router, test_support as support};
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use hya_native_v3_wire::domain::{
     AgentName, FinishCause, FinishReason, MessageId, ModelRef, OwnerRunId, Role, SessionId,
 };

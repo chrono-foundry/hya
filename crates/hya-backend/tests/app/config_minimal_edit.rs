@@ -4,7 +4,7 @@ use hya_backend::app::agent_model_config::AgentModelConfigFiles;
 use hya_backend::app::config::{
     ModelEntryOverride, remove_model_entry, set_model_entry, upsert_provider_entry,
 };
-use hya_backend::engine::AgentOrigin;
+use hya_engine::AgentOrigin;
 use hya_native_v3_wire::domain::ModelRef;
 
 fn config_path() -> anyhow::Result<PathBuf> {

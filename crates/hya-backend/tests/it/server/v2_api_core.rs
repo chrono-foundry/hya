@@ -340,18 +340,18 @@ struct RecordingWorkflowApiHandler {
 }
 
 #[async_trait::async_trait]
-impl hya_backend::engine::BundleApiProvider for RecordingWorkflowApiHandler {
+impl hya_engine::BundleApiProvider for RecordingWorkflowApiHandler {
     async fn request(
         &self,
-        request: hya_backend::engine::BundleApiRequest,
-    ) -> Result<hya_backend::engine::BundleApiReply, String> {
+        request: hya_engine::BundleApiRequest,
+    ) -> Result<hya_engine::BundleApiReply, String> {
         let scope = request
             .query
             .get("directory")
             .filter(|dir| !dir.is_empty())
             .map(std::path::PathBuf::from);
         self.seen.lock().unwrap().push(scope);
-        Ok(hya_backend::engine::BundleApiReply {
+        Ok(hya_engine::BundleApiReply {
             status: 200,
             body: json!({ "workflows": [] }),
         })
@@ -376,20 +376,19 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
     let state = hello_state().await.with_mcp_control(mcp_control).build();
     let wf_bundle = support::fixture_catalogs::catalog("hya/workflow");
     let wf_catalog = hya_bundle::BundleCatalog::from_verified_catalogs(&[wf_bundle]).unwrap();
-    let agent_catalog =
-        Arc::new(hya_backend::engine::AgentCatalog::new(Arc::new(wf_catalog)).unwrap());
-    let source = hya_backend::engine::RuntimeSource::new(
-        hya_backend::engine::RuntimeSourceId::bundle("hya/workflow"),
+    let agent_catalog = Arc::new(hya_engine::AgentCatalog::new(Arc::new(wf_catalog)).unwrap());
+    let source = hya_engine::RuntimeSource::new(
+        hya_engine::RuntimeSourceId::bundle("hya/workflow"),
         [0; 32],
         Arc::new(()),
         Vec::new(),
     )
     .with_apis(
-        vec![hya_backend::engine::SourceApi {
+        vec![hya_engine::SourceApi {
             id: "list_workflows".to_owned(),
-            method: hya_backend::engine::ApiMethod::Get,
-            scope: hya_backend::engine::ApiScope::Global,
-            path: hya_backend::engine::ApiPathTemplate::parse("/workflows").unwrap(),
+            method: hya_engine::ApiMethod::Get,
+            scope: hya_engine::ApiScope::Global,
+            path: hya_engine::ApiPathTemplate::parse("/workflows").unwrap(),
             description: "List discovered workflow sources for a directory.".to_owned(),
             request_schema: None,
             response_schema: None,
@@ -594,8 +593,8 @@ async fn pagination_preserves_contents_and_cursors() {
 
 #[tokio::test]
 async fn refresh_bundles_activates_only_the_named_session_tree() {
-    use hya_backend::engine::AgentCatalog;
     use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
+    use hya_engine::AgentCatalog;
 
     let state = hello_state().await.build();
     let engine = Arc::clone(&state.engine);
@@ -619,8 +618,8 @@ async fn refresh_bundles_activates_only_the_named_session_tree() {
                         .unwrap();
                 candidate.replace_catalog(Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()));
                 candidate.upsert_sources(vec![
-                    hya_backend::engine::RuntimeSource::new(
-                        hya_backend::engine::RuntimeSourceId::bundle("acme/commands"),
+                    hya_engine::RuntimeSource::new(
+                        hya_engine::RuntimeSourceId::bundle("acme/commands"),
                         [version; 32],
                         Arc::new(()),
                         Vec::new(),

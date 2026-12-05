@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::sync::{Arc, Mutex};
 
-use crate::engine::hooks::*;
+use hya_engine::hooks::*;
 use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, FinishReason, ModelRef, SessionId};
 use hya_native_v3_wire::{
     dispatch::bundle::hook,
@@ -34,11 +34,11 @@ pub(crate) fn entries(
     loaded: &LoadedV3,
     host: &Arc<AppHostRuntime>,
     requires_approver: bool,
-) -> std::result::Result<Vec<HookEntry>, crate::core::CoreError> {
+) -> std::result::Result<Vec<HookEntry>, hya_core::CoreError> {
     use w::handshake::registration::Descriptor;
     let id = &bundle.identity().id;
     let invalid = |error: HostError| {
-        crate::core::CoreError::Invalid(format!("bundle `{id}` native hooks: {error}"))
+        hya_core::CoreError::Invalid(format!("bundle `{id}` native hooks: {error}"))
     };
     let mut entries = Vec::new();
     let mut has_approver = false;

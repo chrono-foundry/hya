@@ -1,4 +1,4 @@
-//! Integration tests for `hya_backend::core`; each module covers one area.
+//! Integration tests for `hya-core`; each module covers one area.
 
 mod kernel;
 mod reasoning_deadline_guard;

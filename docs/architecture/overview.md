@@ -21,7 +21,7 @@ Nothing maintains a separate "shadow state" table that can drift out of sync. Wh
 
 ### 2. A tiny three-primitive Kernel underneath Full Mode
 
-At the bottom of the runtime sits `hya_backend::core::kernel`—a minimal agent loop with just three context operations (**Model append**, **Tool append**, and **Rewrite**) and seven built-in kernel tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`). Passing the global `--bare` flag (`hya --bare`, `hya server run --bare`, `hya exec --bare`) runs the unified `SessionEngine` on top of that kernel with the empty built-in bundle set (adding `skill`, optional native Code Mode, `AGENTS.md`/MCP/plugin adapters, and the minimal `hya-bare` agent—while loading zero built-in bundles). Add `--pure` (`hya exec --bare --pure`) to also skip external `AGENTS.md`, disk skills, MCP, plugins, and Code Mode for pure kernel benchmarks.
+At the bottom of the runtime sits `hya_core::kernel`—a minimal agent loop with just three context operations (**Model append**, **Tool append**, and **Rewrite**) and seven built-in kernel tools (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`). Passing the global `--bare` flag (`hya --bare`, `hya server run --bare`, `hya exec --bare`) runs the unified `SessionEngine` on top of that kernel with the empty built-in bundle set (adding `skill`, optional native Code Mode, `AGENTS.md`/MCP/plugin adapters, and the minimal `hya-bare` agent—while loading zero built-in bundles). Add `--pure` (`hya exec --bare --pure`) to also skip external `AGENTS.md`, disk skills, MCP, plugins, and Code Mode for pure kernel benchmarks.
 
 The official [`default` profile](../extend/registry-protocol.md) extends the same kernel loop through `Arc<dyn HostRuntime>`. Its bundles add hashline editing (`hya/hashline`), LSP/formatters (`hya/coding-extras`), web tools (`hya/network`), plan mode (`hya/plan`), goal/loop drivers (`hya/goal`, `hya/loop`), episodic subagents (`hya/multi-agent`), vertical channels (`hya/agent-channels`), Workflows (`hya/workflow`), gentler context-reduction steps (`hya/compaction`), session titles (`hya/session-title`), the `!` shell command (`hya/direct-shell`), and the provider kinds beyond OpenAI-compatible (`hya/provider-*`).
 
@@ -68,7 +68,7 @@ flowchart TB
     subgraph Daemon["Detached Backend Daemon (hya server)"]
         Server["hya-backend::server<br/>Single-Port /v2 HTTP+SSE+WS & V2Grpc"]
         App["hya-backend::app<br/>Config v2 · Auth · CatalogScope · HostRuntime"]
-        Engine["hya-backend::engine on hya-backend::core::kernel<br/>Single-Agent Turns · Extension Host"]
+        Engine["hya-engine on hya_core::kernel<br/>Single-Agent Turns · Extension Host"]
         Bundles["Installed and Project Bundles<br/>ABI v3 Native cdylibs · Static · TUI v2"]
         Planes["hya-provider · hya-tool · hya-plugin (mcp)"]
         Store[("hya-store (SQLite WAL v2)<br/>event_log · bundle_state · bundle_claim")]

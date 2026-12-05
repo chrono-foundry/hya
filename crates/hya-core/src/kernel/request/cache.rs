@@ -6,7 +6,7 @@ use hya_native_v3_wire::domain::MessageId;
 use hya_native_v3_wire::domain::context_tokens::TokenAccounting;
 use hya_store::TranscriptChange;
 
-use crate::core::kernel::rewrite::token_cache::{MessageMemo, RoundTokenCache, TranscriptTokens};
+use crate::kernel::rewrite::token_cache::{MessageMemo, RoundTokenCache, TranscriptTokens};
 
 use super::canonical::HashCheckpoint;
 
@@ -52,7 +52,7 @@ impl Notice {
 
 impl RenderedTranscriptCache {
     /// Projection cut whose event tail the next update starts after.
-    pub(crate) fn seq(&self) -> Option<u64> {
+    pub fn seq(&self) -> Option<u64> {
         self.seq
     }
 

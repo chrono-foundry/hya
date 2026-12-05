@@ -1,4 +1,4 @@
-//! Integration tests for `hya_backend::engine`: agent catalogs, builtins, fixed system
+//! Integration tests for `hya-engine`: agent catalogs, builtins, fixed system
 //! agents, historical identity, resource views, effort/model/category routing,
 //! catalog scopes, runtime registry/generations/refresh/rebind, root turn
 //! bundle precedence & sidecar lifecycle, and bundle API routing.
@@ -23,13 +23,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream;
-use hya_backend::core::CoreError;
-use hya_backend::engine::hooks::{
+use hya_bundle::prepare::prepare_package;
+use hya_bundle::{
+    AgentRole, Bundle, BundleCatalog, BundleError, BundleIdentity, BundleSource, ExportKind,
+    HandoffPolicy, ModelPolicy, PreparedAgent, PreparedCatalog, PreparedResource, ResourceView,
+    SourceFile,
+};
+use hya_core::CoreError;
+use hya_engine::hooks::{
     NativeChatParamsInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
     NativeToolBeforeOutcome,
 };
-use hya_backend::engine::runtime_registry::RuntimeSourceSkill;
-use hya_backend::engine::{
+use hya_engine::runtime_registry::RuntimeSourceSkill;
+use hya_engine::{
     AgentCatalog, AgentDefinition, AgentEffortSource, AgentModelConfiguration, AgentOrigin,
     AgentSpec, ApiMethod, ApiPathTemplate, ApiScope, BoundSidecarFactory, BundleApiCall,
     BundleApiError, BundleApiProvider, BundleApiReply, BundleApiRequest, CatalogScope,
@@ -40,12 +46,6 @@ use hya_backend::engine::{
     ScopeOverlay, SessionEngine, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
     SourceApi, SourceApis, SourceSchema, TurnBinding, apply_agent_model_preference,
     resolve_configured_agent_model,
-};
-use hya_bundle::prepare::prepare_package;
-use hya_bundle::{
-    AgentRole, Bundle, BundleCatalog, BundleError, BundleIdentity, BundleSource, ExportKind,
-    HandoffPolicy, ModelPolicy, PreparedAgent, PreparedCatalog, PreparedResource, ResourceView,
-    SourceFile,
 };
 use hya_native_v3_wire::domain::{
     AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
@@ -178,8 +178,7 @@ fn local_runtime(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> RuntimeRegi
                 .resources(ExportKind::Skill)
                 .iter()
                 .map(|r| {
-                    let parsed =
-                        hya_backend::engine::skill_catalog::parse_skill(&r.content).unwrap();
+                    let parsed = hya_engine::skill_catalog::parse_skill(&r.content).unwrap();
                     let path =
                         PathBuf::from(format!("bundle:{}/{}", bundle.identity().id, r.source_path));
                     let dir = path.parent().unwrap().to_path_buf();
@@ -1089,11 +1088,7 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     .await;
     let base = agent_spec("general", "fake", dir.path());
 
-    for id in [
-        "narrowed-agent",
-        "clamped-agent",
-        hya_backend::engine::BARE_AGENT_ID,
-    ] {
+    for id in ["narrowed-agent", "clamped-agent", hya_engine::BARE_AGENT_ID] {
         let sess = create_root_session(&engine, id, "fake", dir.path()).await;
         prompt_turn(&engine, sess, "exercise", &base).await.unwrap();
     }
@@ -3027,8 +3022,8 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
             && Arc::ptr_eq(h_hooks[2].hook(), ow.hook())
     );
     let owner_hooks = HookChain::new(vec![h_hooks[2].clone()]);
-    assert!(owner_hooks.handles(hya_backend::engine::HookPoint::ChatParams));
-    assert!(!owner_hooks.handles(hya_backend::engine::HookPoint::ToolExecuteBefore));
+    assert!(owner_hooks.handles(hya_engine::HookPoint::ChatParams));
+    assert!(!owner_hooks.handles(hya_engine::HookPoint::ToolExecuteBefore));
     let p_hooks = hb.bundle_hooks_for_agent("plain-agent");
     assert!(
         p_hooks.len() == 2
@@ -4022,10 +4017,10 @@ impl SidecarHandle for SpyHandle {
         self.0.tool_bindings.fetch_add(1, Ordering::SeqCst);
         Arc::from([])
     }
-    fn hook_dispatcher(&self) -> Option<hya_backend::engine::HookEntry> {
+    fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
         self.0.hooks.as_ref().map(|h| {
             self.0.hook_accessors.fetch_add(1, Ordering::SeqCst);
-            hya_backend::engine::HookEntry::new(h.clone())
+            hya_engine::HookEntry::new(h.clone())
         })
     }
     fn loss_token(&self) -> Option<CancellationToken> {

@@ -19,7 +19,7 @@ pub use crate::registry::{
 };
 pub use hya_native_v3_wire::domain::tool_error::ToolError;
 
-/// Canonical tool names permanently reserved for the `hya_backend::core` kernel loop.
+/// Canonical tool names permanently reserved for the `hya-core` kernel loop.
 ///
 /// No bundle, plugin, MCP server, or registry caller may register, override,
 /// shadow, or alias either name (ADR-0035, ADR-0039).

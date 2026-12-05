@@ -13,8 +13,6 @@ extern crate self as hya_backend;
 
 pub mod app;
 pub mod bundle_tooling;
-pub mod core;
-pub mod engine;
 pub mod migration;
 pub mod server;
 
@@ -53,8 +51,8 @@ mod update_cmd;
 use std::io::{Read as _, Write as _};
 
 use crate::app::{config, open_store, prepare_driver, resolve_runtime, run_headless_lead};
-use crate::engine::render_transcript;
 use anyhow::Context as _;
+use hya_engine::render_transcript;
 use hya_native_v3_wire::domain::SessionId;
 use hya_store::SessionStore;
 use tokio_util::sync::CancellationToken;
@@ -488,7 +486,7 @@ async fn read_scope_project(
     let store = SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
-    Ok(crate::engine::catalog_scope::resolve_project(&store, cwd).await?)
+    Ok(hya_engine::catalog_scope::resolve_project(&store, cwd).await?)
 }
 
 /// Call a bundle's BundleApi endpoint `api` headlessly on `store` with
@@ -534,7 +532,7 @@ async fn cmd_bundle_api(
                 })
                 .with_context(|| format!("bundle `{bundle}` serves no API endpoint `{api}`"))?;
             let (session, created) = match endpoint.scope {
-                crate::engine::ApiScope::Session => {
+                hya_engine::ApiScope::Session => {
                     let opened = runtime.open_session(session, command).await?;
                     let created = match session {
                         Some(_) => None,
@@ -546,9 +544,9 @@ async fn cmd_bundle_api(
                     };
                     (Some(opened), created)
                 }
-                crate::engine::ApiScope::Global => (None, None),
+                hya_engine::ApiScope::Global => (None, None),
             };
-            let call = crate::engine::BundleApiCall {
+            let call = hya_engine::BundleApiCall {
                 bundle: bundle.to_string(),
                 method: endpoint.method,
                 session,
@@ -1326,7 +1324,7 @@ mod tests {
         .unwrap();
         let engine = built.engine();
         let root = engine
-            .create(crate::engine::CreateSession {
+            .create(hya_engine::CreateSession {
                 parent: None,
                 agent: agent.name.clone(),
                 model: agent.model.clone(),
@@ -1341,7 +1339,7 @@ mod tests {
             .await;
         engine.notify_runtime_restored().await.unwrap();
         let child = engine
-            .create(crate::engine::CreateSession {
+            .create(hya_engine::CreateSession {
                 parent: Some(root),
                 agent: agent.name.clone(),
                 model: agent.model.clone(),

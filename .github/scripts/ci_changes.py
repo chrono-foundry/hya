@@ -107,6 +107,8 @@ CONTRACT_PREFIXES = (
     "proto/hya/native/v3/",
     "crates/hya-api/",
     "crates/hya-backend/",
+    "crates/hya-core/",
+    "crates/hya-engine/",
     "crates/hya-tool-loader/",
     "crates/hya-bundle-trust/",
     "crates/hya-plugin/",

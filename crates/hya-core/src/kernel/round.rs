@@ -16,7 +16,7 @@ use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 
 use super::Emit;
-use crate::core::error::CoreError;
+use crate::error::CoreError;
 
 /// A tool call the model requested in a round.
 pub struct ToolCall {
@@ -35,7 +35,7 @@ pub struct ToolCall {
 impl ToolCall {
     /// Pair a successful outcome with the call that produced it.
     #[must_use]
-    pub(crate) fn result_event(
+    pub fn result_event(
         &self,
         session: SessionId,
         message: MessageId,
@@ -55,7 +55,7 @@ impl ToolCall {
 
     /// Pair a failed outcome with this call, including any structured error supplied by the host.
     #[must_use]
-    pub(crate) fn error_event(
+    pub fn error_event(
         &self,
         session: SessionId,
         message: MessageId,

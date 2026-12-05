@@ -3,7 +3,7 @@ use hya_provider::ReasoningEffort;
 
 /// Origin of an effective reasoning effort selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum EffortSource {
+pub enum EffortSource {
     /// Explicit `#variant` model suffix.
     Suffix,
     /// The Agent's own default effort (see [`AgentEffortSource`]).
@@ -20,7 +20,7 @@ pub(crate) enum EffortSource {
 
 /// Effective effort and the layer that supplied it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct EffectiveEffort {
+pub struct EffectiveEffort {
     /// Typed effort, or `None` when the request omits effort.
     pub effort: Option<ReasoningEffort>,
     /// Precedence layer that supplied `effort`.

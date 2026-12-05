@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use crate::engine::{RuntimeSource, RuntimeSourceId};
+use hya_engine::{RuntimeSource, RuntimeSourceId};
 use hya_plugin::{HostInfo, PluginHost};
 
 use crate::app::plugin_adapter::source::prepared_plugin_host;

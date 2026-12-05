@@ -60,7 +60,7 @@ class ClassifyPathsTests(unittest.TestCase):
         for path in [
             "crates/hya-backend/src/server/v2/session.rs",
             "crates/hya-api/src/lib.rs",
-            "crates/hya-backend/src/engine/mod.rs",
+            "crates/hya-engine/src/lib.rs",
             "crates/hya-native-v3-wire/src/domain/event.rs",
             "crates/hya-backend/src/main.rs",
             "crates/hya-plugin/src/messages.rs",

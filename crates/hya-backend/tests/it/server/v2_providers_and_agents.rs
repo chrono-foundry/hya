@@ -13,8 +13,8 @@ use axum::http::{Method, StatusCode};
 use hya_api::v2 as pb;
 use hya_backend::app::PersistentAgentModelControl;
 use hya_backend::app::agent_model_config::AgentModelConfigFiles;
-use hya_backend::engine::{AgentModelConfiguration, AgentSpec, EventBus, SessionEngine};
 use hya_backend::server::{AppState, router};
+use hya_engine::{AgentModelConfiguration, AgentSpec, EventBus, SessionEngine};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
 };

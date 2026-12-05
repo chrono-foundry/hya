@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 pub(super) struct Rewrite;
 
 /// Check a `rewrite` call's input: `summary` must be a string.
-pub(in crate::core::kernel) fn check(input: &Value) -> Result<(), ToolError> {
+pub(in crate::kernel) fn check(input: &Value) -> Result<(), ToolError> {
     match input.get("summary") {
         Some(Value::String(_)) => Ok(()),
         _ => Err(ToolError::Input(

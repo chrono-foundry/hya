@@ -17,11 +17,11 @@ use axum::routing::{get, post};
 
 use super::Json;
 
-use crate::engine::attachments::PromptAttachment;
 use crate::server::ServerState;
 use crate::server::runs::{CompletionResult, RunGuard, TurnCompletion};
 use hya_api::v2 as pb;
 use hya_api::v2::create_turn_request::Kind;
+use hya_engine::attachments::PromptAttachment;
 use hya_native_v3_wire::domain::{FinishReason, MessageId, ModelRef, SessionId};
 use hya_tool::host_runtime::TurnStart;
 
@@ -32,7 +32,7 @@ use super::session::parse_session;
 /// fallible a turn needs runs before anything is admitted, so a failure
 /// admits nothing and a stop never waits on it.
 struct PreparedTurn {
-    agent: crate::engine::AgentSpec,
+    agent: hya_engine::AgentSpec,
     guidance: Option<Arc<str>>,
     external_dirs: Vec<PathBuf>,
     explicit_model: Option<ModelRef>,
@@ -245,8 +245,8 @@ async fn complete_prompt_turn(
     prompt: MessageId,
     run: RunGuard,
     completion: TurnCompletion,
-    outcomes: crate::engine::TurnOutcomeWatch,
-    result: Result<FinishReason, crate::core::CoreError>,
+    outcomes: hya_engine::TurnOutcomeWatch,
+    result: Result<FinishReason, hya_core::CoreError>,
 ) {
     drop(run);
     let settle = async {
@@ -262,7 +262,7 @@ async fn complete_prompt_turn(
             }
         }
     };
-    let outcome: Result<_, crate::core::CoreError> = tokio::select! {
+    let outcome: Result<_, hya_core::CoreError> = tokio::select! {
         biased;
         () = completion.deleted() => return,
         result = settle => result,
@@ -552,7 +552,7 @@ async fn create_turn(
     }
 }
 
-/// Validate a prompt's attachments ([`crate::engine::attachments`]): image types
+/// Validate a prompt's attachments ([`hya_engine::attachments`]): image types
 /// only, 10 MiB each, 20 MiB per turn. Any failure is `invalid_argument`.
 fn prompt_attachments(
     attachments: Vec<pb::PromptAttachment>,
@@ -566,7 +566,7 @@ fn prompt_attachments(
             path: Some(attachment.path),
         })
         .collect::<Vec<_>>();
-    crate::engine::attachments::validate_prompt_attachments(&mut attachments)
+    hya_engine::attachments::validate_prompt_attachments(&mut attachments)
         .map_err(|error| V2Error::invalid_argument(error.to_string()))?;
     Ok(attachments)
 }
@@ -576,7 +576,7 @@ fn prompt_attachments(
 async fn ensure_image_input(
     st: &ServerState,
     session: SessionId,
-    agent: &crate::engine::AgentSpec,
+    agent: &hya_engine::AgentSpec,
 ) -> Result<(), V2Error> {
     let (model, capabilities) = st
         .engine
@@ -734,7 +734,7 @@ async fn cancel_turn(
 mod admission_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::engine::{
+    use hya_engine::{
         AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
     };
     use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
@@ -781,7 +781,7 @@ mod admission_tests {
             None => engine,
         });
         let agent = Arc::new(AgentSpec {
-            name: AgentName::new(crate::engine::BARE_AGENT_ID),
+            name: AgentName::new(hya_engine::BARE_AGENT_ID),
             model: ModelRef::new("hya/offline"),
             workdir: std::env::temp_dir(),
             system_prompt: String::new(),
@@ -870,7 +870,7 @@ mod admission_tests {
         let stop_hook = Arc::new(SlowStop(tokio::sync::Notify::new()));
         let (_, st, agent, first) = fixture_with_store(store, Some(stop_hook.clone())).await;
         let engine = st.engine.clone();
-        let mut policy = crate::engine::StreamGovernorPolicy::default();
+        let mut policy = hya_engine::StreamGovernorPolicy::default();
         policy.depths[0].steps = 1;
         policy.depths[0].streams = 1;
         policy.queue_capacity = 1;
@@ -915,7 +915,7 @@ mod admission_tests {
             })
         };
         let engine_ref = &engine;
-        let poll = |stage, ready: fn(crate::engine::engine::DepthAdmissionMetrics) -> bool| async move {
+        let poll = |stage, ready: fn(hya_engine::DepthAdmissionMetrics) -> bool| async move {
             if tokio::time::timeout(Duration::from_secs(5), async {
                 while !ready(engine_ref.stream_governor_metrics()[0]) {
                     tokio::task::yield_now().await;

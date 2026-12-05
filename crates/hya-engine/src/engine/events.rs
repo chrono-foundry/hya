@@ -15,12 +15,10 @@ use hya_tool::host_runtime::NativeService;
 use super::SessionEngine;
 use super::host_runtime::StagedEvent;
 use super::tool_reservation::ToolReservation;
-use crate::core::error::CoreError;
-use crate::engine::catalog_scope::ScopePin;
-use crate::engine::hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks};
-use crate::engine::store_bridge::{
-    SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results,
-};
+use crate::catalog_scope::ScopePin;
+use crate::hooks::{HookChain, activation_hook_for, scope_optional_activation_hooks};
+use crate::store_bridge::{SessionStoreExt as _, ToolResultBatch, commit_staged_tool_results};
+use hya_core::CoreError;
 
 const OBSERVER_QUEUE_CAP: usize = 256;
 // An observer can be waiting on the turn lease held by this emitter.
@@ -223,7 +221,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns store failures as [`CoreError::Store`].
-    pub(crate) async fn session_exists(&self, session: SessionId) -> Result<bool, CoreError> {
+    pub async fn session_exists(&self, session: SessionId) -> Result<bool, CoreError> {
         Ok(self.store.session_exists(session).await?)
     }
 
@@ -242,7 +240,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns store failures as [`CoreError::Store`].
-    pub(crate) async fn read_projection_shared(
+    pub async fn read_projection_shared(
         &self,
         session: SessionId,
     ) -> Result<Arc<Projection>, CoreError> {
@@ -433,7 +431,7 @@ impl SessionEngine {
     ///
     /// Host adapters preserve this runtime when entering engine calls from callbacks.
     #[must_use]
-    pub(crate) fn in_event_observer_context(&self) -> bool {
+    pub fn in_event_observer_context(&self) -> bool {
         self.event_observers.in_callback_context()
     }
 
@@ -506,7 +504,7 @@ impl SessionEngine {
 
     pub(super) fn publish_turn_live(&self, event: Event, chains: ObserverChains) {
         #[cfg(test)]
-        crate::engine::hooks::publish_counts::LIVE_CLOCKS.with(|n| n.set(n.get() + 1));
+        crate::hooks::publish_counts::LIVE_CLOCKS.with(|n| n.set(n.get() + 1));
         self.publish_to_observers(
             Envelope {
                 seq: EventSeq(0),
@@ -632,8 +630,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::engine::engine::read_in_code_tests::engine;
-    use crate::engine::hooks::{HookEntry, HookPoint};
+    use crate::engine::read_in_code_tests::engine;
+    use crate::hooks::{HookEntry, HookPoint};
     use hya_tool::host_runtime::NativeHook;
     use std::future::{Future, poll_fn};
     use std::sync::Mutex;
@@ -866,16 +864,16 @@ mod tests {
             let service = Arc::new(Service::default());
             let engine = engine().await.with_hooks(service.clone());
             engine.register_native_services(vec![service.clone()]);
-            engine.set_catalog_scope_cache_config(crate::engine::CatalogScopeCacheConfig {
+            engine.set_catalog_scope_cache_config(crate::CatalogScopeCacheConfig {
                 idle_ttl: Duration::ZERO,
                 ..Default::default()
             });
-            let scope = crate::engine::CatalogScope::Directory("service-scope".into());
+            let scope = crate::CatalogScope::Directory("service-scope".into());
             let runtime = engine.runtime_registry();
             runtime
                 .publish_scope(
                     scope.key(),
-                    crate::engine::ScopeOverlay::new(runtime.base_catalog()),
+                    crate::ScopeOverlay::new(runtime.base_catalog()),
                 )
                 .unwrap();
             let session = SessionId::new();

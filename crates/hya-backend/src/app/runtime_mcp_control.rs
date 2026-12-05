@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::engine::RuntimeSourceKind;
+use hya_engine::RuntimeSourceKind;
 use hya_plugin::mcp::{McpServerConfig, McpStatus};
 use serde_json::Value;
 

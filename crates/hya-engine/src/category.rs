@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use hya_bundle::ModelPolicy;
 use hya_native_v3_wire::domain::ModelRef;
 
-use crate::engine::agent_catalog::AgentDefinition;
-use crate::engine::engine::AgentSpec;
+use crate::agent_catalog::AgentDefinition;
+use crate::engine::AgentSpec;
 
 /// Resolve explicit direct/category Agent policy against the current providers.
 ///
@@ -163,7 +163,7 @@ impl CategoryRegistry {
     /// Return each category's exact ordered model candidates in canonical key
     /// order.
     #[must_use]
-    pub(crate) fn resolution_candidates(&self) -> Vec<(String, Vec<ModelRef>)> {
+    pub fn resolution_candidates(&self) -> Vec<(String, Vec<ModelRef>)> {
         let mut entries = self
             .entries
             .iter()

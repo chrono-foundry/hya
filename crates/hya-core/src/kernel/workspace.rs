@@ -8,7 +8,7 @@ use hya_native_v3_wire::domain::{Projection, SessionId, event::FileStamp};
 use hya_store::SessionStore;
 
 use super::{Emit, file_snapshot};
-use crate::core::error::CoreError;
+use crate::error::CoreError;
 
 #[cfg(target_os = "linux")]
 mod native;
@@ -35,7 +35,7 @@ static WATCH_IO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 /// `.dev` path components and the root's `.hya/tool-output` and `.hya/local`
 /// directories. Files a tool observes in skipped trees are checked by metadata.
 #[derive(Default, Clone)]
-pub(crate) struct WorkspaceWatches {
+pub struct WorkspaceWatches {
     pub(super) git: Arc<file_snapshot::GitCache>,
     #[cfg(target_os = "linux")]
     git_roots: Arc<Mutex<VecDeque<Arc<Root>>>>,
@@ -66,7 +66,7 @@ pub(super) struct Batch {
 }
 
 /// One notification fence shared by the tool receipts in a completion batch.
-pub(crate) struct ToolFileCheckpoint(Batch);
+pub struct ToolFileCheckpoint(Batch);
 
 impl ToolFileCheckpoint {
     pub(super) fn observe(&self, files: &[FileStamp]) {
@@ -114,7 +114,7 @@ impl WorkspaceWatches {
     /// Fence the native watch that covers this path's parent. A missing
     /// revision means a caller must resolve the path again on the next check.
     #[must_use]
-    pub(crate) fn path_revision(&self, path: &Path) -> Option<(u64, u64)> {
+    pub fn path_revision(&self, path: &Path) -> Option<(u64, u64)> {
         #[cfg(target_os = "linux")]
         {
             let root = lock(&self.roots)
@@ -150,7 +150,7 @@ impl WorkspaceWatches {
     ///
     /// # Errors
     /// Store or emit failures.
-    pub(crate) async fn reconcile(
+    pub async fn reconcile(
         &self,
         store: &SessionStore,
         emit: &dyn Emit,
@@ -262,7 +262,7 @@ impl WorkspaceWatches {
     }
 
     /// Release cursors when the owning sessions are archived or deleted.
-    pub(crate) async fn remove_sessions(&self, sessions: &[SessionId]) {
+    pub async fn remove_sessions(&self, sessions: &[SessionId]) {
         if sessions.is_empty() {
             return;
         }
@@ -275,7 +275,7 @@ impl WorkspaceWatches {
     }
 
     /// Expire idle cursors while leaving each shared root watch warm.
-    pub(crate) async fn sweep_idle_readers(&self) {
+    pub async fn sweep_idle_readers(&self) {
         #[cfg(target_os = "linux")]
         self.visit_readers(|journal| journal.expire_readers(Instant::now()))
             .await;

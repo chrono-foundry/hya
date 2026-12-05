@@ -1,6 +1,6 @@
 //! One resolution seam over two agent origins.
 //!
-//! The compiled-in `hya-bare` ([`crate::engine::builtin_agents`]) is part of the
+//! The compiled-in `hya-bare` ([`crate::builtin_agents`]) is part of the
 //! roster only when no enabled bundle declares `default_agent`; every other
 //! agent comes from a [`BundleCatalog`]. Call sites must not branch on the
 //! difference: they resolve through [`AgentCatalog`] and receive an
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use hya_bundle::{AgentRole, BundleCatalog, BundleError, ModelPolicy, SPAWN_ANY_AGENT};
 
-use crate::engine::builtin_agents::{BARE_AGENT_ID, core_agent, core_agent_digest};
+use crate::builtin_agents::{BARE_AGENT_ID, core_agent, core_agent_digest};
 
 /// Where a resolved agent came from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,7 +30,7 @@ pub enum AgentOrigin<'a> {
 impl AgentOrigin<'_> {
     /// Whether this agent is compiled in.
     #[must_use]
-    pub(crate) const fn is_builtin(&self) -> bool {
+    pub const fn is_builtin(&self) -> bool {
         matches!(self, Self::Builtin)
     }
 
@@ -70,7 +70,7 @@ pub struct AgentDefinition<'a> {
 impl AgentDefinition<'_> {
     /// Compat/TUI selector mode for this agent's role.
     #[must_use]
-    pub(crate) const fn selector_mode(&self) -> &'static str {
+    pub const fn selector_mode(&self) -> &'static str {
         self.role.selector_mode()
     }
 }

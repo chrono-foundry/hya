@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use crate::engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
-use crate::engine::{
+use hya_engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
+use hya_engine::{
     RuntimeRefreshError, RuntimeRegistry, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
     RuntimeSourceKind, RuntimeSourceOwner,
 };
@@ -93,7 +93,7 @@ pub(crate) struct PreparedSource {
     skills: Vec<RuntimeSourceSkill>,
     resources: BTreeMap<String, Value>,
     schemas: Vec<SourceSchema>,
-    pub(crate) hooks: Option<Arc<dyn crate::engine::NativeHook>>,
+    pub(crate) hooks: Option<Arc<dyn hya_engine::NativeHook>>,
 }
 
 pub(crate) struct PreparedFailure {
@@ -643,11 +643,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::engine::{AgentCatalog, RuntimeRegistry};
     use async_trait::async_trait;
     use hya_bundle::{
         AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
     };
+    use hya_engine::{AgentCatalog, RuntimeRegistry};
     use hya_native_v3_wire::domain::{AgentName, ToolName, ToolSchema};
     use hya_plugin::config::PluginSpec;
     use hya_plugin::mcp::McpServerConfig;
@@ -684,7 +684,7 @@ mod tests {
     }
 
     struct CloseCounter(Arc<AtomicUsize>);
-    impl crate::engine::RuntimeSourceOwner for CloseCounter {}
+    impl hya_engine::RuntimeSourceOwner for CloseCounter {}
 
     impl Drop for CloseCounter {
         fn drop(&mut self) {
@@ -1217,7 +1217,7 @@ mod tests {
         let source = super::prepared_static_bundle_source(bundle_id, &[prepared], &valid)?
             .into_runtime_source();
         registry.refresh(|c| {
-            c.replace_sources_of_kind(crate::engine::RuntimeSourceKind::Bundle, vec![source])
+            c.replace_sources_of_kind(hya_engine::RuntimeSourceKind::Bundle, vec![source])
         })?;
         let manifest = registry
             .effective_manifest()

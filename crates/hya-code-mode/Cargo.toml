@@ -35,5 +35,5 @@ tracing.workspace = true
 workspace = true
 
 [dev-dependencies]
-hya-backend.workspace = true
+hya-core.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

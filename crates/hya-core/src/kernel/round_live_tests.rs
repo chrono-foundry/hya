@@ -730,7 +730,7 @@ async fn interleaved_live_starts_follow_the_buffered_tail() {
 
 #[tokio::test]
 async fn cancellation_inside_request_commit_skips_inline_tools() {
-    use crate::core::kernel::{Scope, ToolGate, WorkspaceWatches, execute_calls};
+    use crate::kernel::{Scope, ToolGate, WorkspaceWatches, execute_calls};
     use hya_store::SessionStore;
 
     struct CancelDuringCommit<'a> {

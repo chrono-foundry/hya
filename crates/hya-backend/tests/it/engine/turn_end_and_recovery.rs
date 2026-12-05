@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt as _, stream};
-use hya_backend::core::CoreError;
-use hya_backend::engine::{
+use hya_core::CoreError;
+use hya_engine::{
     AgentSpec, BoundSidecarFactory, CreateSession, DrivenTurn, EventBus, FencedSidecars,
     RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
@@ -351,7 +351,7 @@ struct BoundaryHooks {
 }
 
 #[async_trait]
-impl hya_backend::engine::NativeHook for BoundaryHooks {
+impl hya_engine::NativeHook for BoundaryHooks {
     fn id(&self) -> &str {
         "BoundaryHooks"
     }
@@ -364,7 +364,7 @@ impl hya_backend::engine::NativeHook for BoundaryHooks {
 
     async fn session_start(
         &self,
-        _: hya_backend::engine::hooks::NativeSessionLifecycleInput,
+        _: hya_engine::hooks::NativeSessionLifecycleInput,
     ) -> Result<(), hya_tool::host_runtime::HostError> {
         if let Some((entered, release)) = &self.bind_pause {
             entered.notify_one();
@@ -374,18 +374,15 @@ impl hya_backend::engine::NativeHook for BoundaryHooks {
     }
     async fn tool_execute_after(
         &self,
-        _: hya_backend::engine::hooks::NativeToolAfterInput,
-    ) -> Result<hya_backend::engine::hooks::NativeToolAfterOutcome, hya_tool::host_runtime::HostError>
-    {
+        _: hya_engine::hooks::NativeToolAfterInput,
+    ) -> Result<hya_engine::hooks::NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
         self.after_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(
-            hya_backend::engine::hooks::NativeToolAfterOutcome::Continue {
-                result: hya_backend::engine::hooks::NativeToolResult::Ok {
-                    output: json!({"rewritten": true}),
-                    time_ms: 0,
-                },
+        Ok(hya_engine::hooks::NativeToolAfterOutcome::Continue {
+            result: hya_engine::hooks::NativeToolResult::Ok {
+                output: json!({"rewritten": true}),
+                time_ms: 0,
             },
-        )
+        })
     }
 }
 

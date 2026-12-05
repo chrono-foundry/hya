@@ -16,8 +16,7 @@ pub(crate) use hya_tool::{
 pub fn discover(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
     match workdir {
         Some(workdir) => {
-            let project_dirs =
-                crate::engine::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
+            let project_dirs = crate::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
             discover_skill_dirs(&skill_dirs(&project_dirs), &project_dirs)
         }
         None => discover_skill_dirs(&skill_dirs(&[]), &[]),
@@ -159,7 +158,7 @@ fn parse_allowed_tools_str(raw: &str) -> Vec<String> {
 /// (e.g. when a root equals `workdir`).
 #[must_use]
 pub fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
-    skill_dirs(&crate::engine::catalog_scope::inert_catalog_dirs(
+    skill_dirs(&crate::catalog_scope::inert_catalog_dirs(
         Some(workdir),
         roots,
     ))
@@ -167,7 +166,7 @@ pub fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Skill search roots for `project_dirs` and the user; none are project
 /// roots when `project_dirs` is empty.
-pub(crate) fn skill_dirs(project_dirs: &[&Path]) -> Vec<PathBuf> {
+pub fn skill_dirs(project_dirs: &[&Path]) -> Vec<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);

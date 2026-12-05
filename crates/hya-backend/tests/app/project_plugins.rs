@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hya_backend::app::{InvocationPolicy, agent_with_model, build_session_engine, offline_router};
-use hya_backend::engine::hooks::NativeMessageUserBeforeInput;
-use hya_backend::engine::{
+use hya_engine::hooks::NativeMessageUserBeforeInput;
+use hya_engine::{
     CatalogScope, CatalogScopeCacheConfig, CreateSession, EventBus, HookChain, RuntimeRegistry,
     SessionEngine, TurnBinding,
 };
@@ -191,7 +191,7 @@ fn project(roots: &[&Path]) -> CatalogScope {
 }
 
 async fn user_text(binding: &TurnBinding, session: SessionId, text: &str) -> String {
-    HookChain::new(binding.bundle_hooks_for_agent(hya_backend::engine::BARE_AGENT_ID))
+    HookChain::new(binding.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID))
         .message_user_before(NativeMessageUserBeforeInput {
             session,
             text: text.to_string(),
@@ -200,7 +200,7 @@ async fn user_text(binding: &TurnBinding, session: SessionId, text: &str) -> Str
 }
 
 async fn permission(binding: &TurnBinding, session: SessionId) -> Option<Decision> {
-    HookChain::new(binding.bundle_hooks_for_agent(hya_backend::engine::BARE_AGENT_ID))
+    HookChain::new(binding.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID))
         .permission_ask(Some(session), Action::Bash, &Resource::Command("ls".into()))
         .await
 }
@@ -429,7 +429,7 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
         .engine
         .create(CreateSession {
             parent: None,
-            agent: hya_native_v3_wire::domain::AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+            agent: hya_native_v3_wire::domain::AgentName::new(hya_engine::BARE_AGENT_ID),
             model: hya_native_v3_wire::domain::ModelRef::new("fake"),
             workdir: root.display().to_string(),
             project: Some(project_id),

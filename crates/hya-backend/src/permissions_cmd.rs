@@ -184,7 +184,7 @@ pub(crate) async fn permissions(command: PermissionsCommand, db: &str) -> anyhow
             let trust = config::effective_roots_trust(&permissions, &roots);
             let effective_trust = if trust.has_blocked || view.trust == Some(ProjectTrust::None) {
                 ProjectTrust::None
-            } else if crate::engine::catalog_scope::trusted_workdir(
+            } else if hya_engine::catalog_scope::trusted_workdir(
                 &view.canonical_path,
                 &roots,
                 &trust.trusted_all_roots,

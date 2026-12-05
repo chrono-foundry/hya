@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_backend::core::CoreError;
-use hya_backend::core::kernel::{self, View, request::AttachmentData};
-use hya_backend::engine::{AgentSpec, SessionEngine};
+use hya_core::CoreError;
+use hya_core::kernel::{self, View, request::AttachmentData};
+use hya_engine::{AgentSpec, SessionEngine};
 use hya_native_v3_wire::domain::context::tool_result_text;
 use hya_native_v3_wire::domain::{
     AgentName, CompactionStrategy, Envelope, Event, FileState, FinishReason, Message, MessageId,
@@ -75,7 +75,7 @@ async fn fixture_with_store(dir: PathBuf, provider: FakeProvider, store: Session
             vec![Event::SessionCreated {
                 session,
                 parent: None,
-                agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+                agent: AgentName::new(hya_engine::BARE_AGENT_ID),
                 model: model.clone(),
                 workdir: dir.display().to_string(),
                 project: None,
@@ -174,7 +174,7 @@ impl Fixture {
             .await?;
         let mut events = engine.bus().subscribe_stream();
         let agent = AgentSpec {
-            name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+            name: AgentName::new(hya_engine::BARE_AGENT_ID),
             model: self.model.clone(),
             system_prompt: String::new(),
             workdir: self.dir.clone(),
@@ -940,7 +940,7 @@ Then give your final answer.";
         .unwrap();
     let projection = fx.store.read_projection_shared(fx.session).await.unwrap();
     let messages = kernel::request::projection_to_messages(
-        &AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+        &AgentName::new(hya_engine::BARE_AGENT_ID),
         &projection,
         &fx.model,
         &AttachmentData::new(),
@@ -1654,7 +1654,7 @@ async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhau
             requests[attempts].system.as_deref().unwrap(),
             requests[attempts].tools.clone(),
             &fx.model,
-            &AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+            &AgentName::new(hya_engine::BARE_AGENT_ID),
             &AttachmentData::new(),
             None,
         );
@@ -1949,7 +1949,7 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
             requests[step].system.as_deref().unwrap(),
             requests[step].tools.clone(),
             &fx.model,
-            &AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+            &AgentName::new(hya_engine::BARE_AGENT_ID),
             &AttachmentData::new(),
             None,
         );
@@ -2625,7 +2625,7 @@ async fn budgeted_bash_releases_redirected_background_jobs() {
 
 #[tokio::test]
 async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
-    use hya_backend::core::kernel::tools::process_group::{BudgetGroup, GroupOutcome};
+    use hya_core::kernel::tools::process_group::{BudgetGroup, GroupOutcome};
     use tokio::{process::Command, time::sleep};
 
     // Budgeted case runs in-process on its own ScopedDeadline.
@@ -2694,7 +2694,7 @@ async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
 
 #[tokio::test]
 async fn bash_unbudgeted_shutdown_child() {
-    use hya_backend::core::kernel::tools::process_group::{BudgetGroup, GroupOutcome};
+    use hya_core::kernel::tools::process_group::{BudgetGroup, GroupOutcome};
     use tokio::{process::Command, time::sleep};
 
     if std::env::var_os("HYA_BASH_UNBUDGETED_SHUTDOWN").is_none() {
@@ -3093,7 +3093,7 @@ struct KernelTranscript(ModelRef);
 impl Transcript for KernelTranscript {
     async fn messages(&self, projection: &Projection) -> Result<Vec<Message>, ToolError> {
         Ok(kernel::request::projection_to_messages(
-            &AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+            &AgentName::new(hya_engine::BARE_AGENT_ID),
             projection,
             &self.0,
             &AttachmentData::new(),
@@ -3263,7 +3263,7 @@ async fn a6_harness_rewrite_and_restart() {
             requests[attempts].system.as_deref().unwrap(),
             requests[attempts].tools.clone(),
             &fx.model,
-            &AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+            &AgentName::new(hya_engine::BARE_AGENT_ID),
             &AttachmentData::new(),
             None,
         );
@@ -4516,7 +4516,7 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
             vec![Event::SessionCreated {
                 session,
                 parent: None,
-                agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+                agent: AgentName::new(hya_engine::BARE_AGENT_ID),
                 model: model.clone(),
                 workdir: dir.path().display().to_string(),
                 project: None,
@@ -4552,7 +4552,7 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
         registry,
     );
     let agent = AgentSpec {
-        name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+        name: AgentName::new(hya_engine::BARE_AGENT_ID),
         model,
         system_prompt: String::new(),
         workdir: dir.path().to_path_buf(),
@@ -4630,7 +4630,7 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
                 vec![Event::SessionCreated {
                     session,
                     parent: None,
-                    agent: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+                    agent: AgentName::new(hya_engine::BARE_AGENT_ID),
                     model: model.clone(),
                     workdir: dir.path().display().to_string(),
                     project: None,
@@ -4668,13 +4668,13 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
             store.clone(),
             Arc::new(router),
             perm,
-            hya_backend::core::kernel::tools::standard_registry(),
+            hya_core::kernel::tools::standard_registry(),
         )
         .with_token_accounting(
             hya_native_v3_wire::domain::context_tokens::TokenAccounting::new(mode),
         );
         let agent = AgentSpec {
-            name: AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+            name: AgentName::new(hya_engine::BARE_AGENT_ID),
             model,
             system_prompt: String::new(),
             workdir: dir.path().to_path_buf(),

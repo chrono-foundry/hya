@@ -62,7 +62,7 @@ impl BindingPlace {
 impl TurnBinding {
     /// Prepared prompt-template commands in this bound catalog.
     #[must_use]
-    pub(crate) fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
+    pub fn bundle_commands(&self) -> Vec<BundleCommandTemplate> {
         self.snapshot
             .sources
             .values()
@@ -98,7 +98,7 @@ impl TurnBinding {
         (!hooks.is_empty()).then(|| Arc::new(HookChain::new(hooks)))
     }
 
-    fn installed_stateful_hooks(&self) -> impl Iterator<Item = &crate::engine::hooks::HookEntry> {
+    fn installed_stateful_hooks(&self) -> impl Iterator<Item = &crate::hooks::HookEntry> {
         self.snapshot
             .sources
             .values()
@@ -112,7 +112,7 @@ impl TurnBinding {
     }
 
     /// Native hooks retained by the bound bundle sources.
-    pub(crate) fn native_hooks(&self) -> impl Iterator<Item = &crate::engine::hooks::HookEntry> {
+    pub fn native_hooks(&self) -> impl Iterator<Item = &crate::hooks::HookEntry> {
         self.snapshot
             .sources
             .values()
@@ -130,12 +130,12 @@ impl TurnBinding {
     /// Roots authorized for discovery of repository skills and prompt templates.
     /// Absent when the runtime host did not configure Project trust.
     #[must_use]
-    pub(crate) fn trusted_skill_roots(&self) -> Option<&[PathBuf]> {
+    pub fn trusted_skill_roots(&self) -> Option<&[PathBuf]> {
         self.place.trusted_skill_roots.as_deref()
     }
 
     /// Policy published for this workspace, when the runtime manages scoped permissions.
-    pub(crate) fn scoped_permission(&self) -> Option<&PermissionPlane> {
+    pub fn scoped_permission(&self) -> Option<&PermissionPlane> {
         self.place.permission.as_ref()
     }
 
@@ -325,7 +325,7 @@ impl TurnBinding {
     }
 
     /// Authorise a directed agent run (`AgentCatalog::resolve_agent_run`) with the model overlay.
-    pub(crate) fn resolve_agent_run(
+    pub fn resolve_agent_run(
         &self,
         caller: &str,
         requested: &str,

@@ -25,9 +25,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::tests::{StagingHook, engine, root_session};
 use super::{GateCtx, ToolCall, ToolState, TurnToolGate};
-use crate::core::CoreError;
-use crate::engine::EventBus;
-use crate::engine::engine::{AgentSpec, SessionEngine, roots::SessionWorkspace};
+use crate::EventBus;
+use crate::engine::{AgentSpec, SessionEngine, roots::SessionWorkspace};
+use hya_core::CoreError;
 
 const BUNDLE: &str = "test/per-call";
 
@@ -150,7 +150,7 @@ async fn probe_engine(
     let engine = SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::engine::test_support::runtime(tools),
+        crate::test_support::runtime(tools),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     );
@@ -516,7 +516,7 @@ async fn code_mode_nested_before_hook_rewrites_and_vetoes() {
     let engine = SessionEngine::new(
         hya_store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        crate::engine::test_support::runtime(tools),
+        crate::test_support::runtime(tools),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     )
@@ -781,9 +781,9 @@ impl NativeHook for CommitObserver {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_after_commit_submission_preserves_reservation_and_callback() {
-    use crate::engine::engine::host_runtime::StagedEvent;
-    use crate::engine::engine::tool_reservation::{Reservation, WORKSPACE};
-    use crate::engine::store_bridge::ToolResultBatch;
+    use crate::engine::host_runtime::StagedEvent;
+    use crate::engine::tool_reservation::{Reservation, WORKSPACE};
+    use crate::store_bridge::ToolResultBatch;
     use hya_tool::effects::{EffectClass, Exclusivity};
 
     let observer = Arc::new(CommitObserver::default());
@@ -923,9 +923,9 @@ async fn after_hooks_in_one_parallel_step_see_staged_watermarks_in_result_order(
 
 #[tokio::test]
 async fn abort_after_ordinary_queue_submission_preserves_reservation_and_completion() {
-    use crate::engine::engine::tool_reservation::{Reservation, WORKSPACE};
-    use crate::engine::hooks::{HookChain, HookEntry, scope_activation_hooks};
-    use crate::engine::store_bridge::ToolResultBatch;
+    use crate::engine::tool_reservation::{Reservation, WORKSPACE};
+    use crate::hooks::{HookChain, HookEntry, scope_activation_hooks};
+    use crate::store_bridge::ToolResultBatch;
     use hya_tool::effects::{EffectClass, Exclusivity};
     use sqlx::{Connection, Executor};
 
@@ -937,7 +937,7 @@ async fn abort_after_ordinary_queue_submission_preserves_reservation_and_complet
     let engine = SessionEngine::new(
         store.clone(),
         Arc::new(ProviderRouter::new()),
-        crate::engine::test_support::runtime(hya_tool::ToolRegistry::default()),
+        crate::test_support::runtime(hya_tool::ToolRegistry::default()),
         PermissionPlane::new(PermissionRules::default()).0,
         EventBus::default(),
     );

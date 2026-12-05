@@ -10,14 +10,14 @@ use crate::app::provider_kinds::ProviderKinds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::core::CoreError;
-use crate::engine::agent_catalog::AgentCatalog;
-use crate::engine::{
+use anyhow::Context as _;
+use hya_bundle::BundleCatalog;
+use hya_core::CoreError;
+use hya_engine::agent_catalog::AgentCatalog;
+use hya_engine::{
     AgentSpec, CategoryRegistry, DRAIN_DEADLINE, EventBus, RuntimeRegistry, SessionEngine,
     TokenAccounting, TurnDrainReport,
 };
-use anyhow::Context as _;
-use hya_bundle::BundleCatalog;
 
 // Single discovery/date implementation lives in crate::engine; re-export for callers.
 use hya_native_v3_wire::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
@@ -72,7 +72,7 @@ pub(crate) async fn installed_agent_catalog(
 /// forms the complete 8-tool `hya-bare` surface (ADR-0039).
 #[must_use]
 pub fn bare_tool_registry() -> hya_tool::ToolRegistry {
-    crate::core::kernel::tools::standard_registry()
+    hya_core::kernel::tools::standard_registry()
 }
 
 /// Host identity sent to plugins during `initialize` (`name` + crate version).
@@ -101,7 +101,7 @@ pub(crate) const HARNESS_AGENT_BASE: &str = "You are hya, a coding agent.";
 /// Built-in root-session agent id used when neither an explicit override nor
 /// config `default_agent` selects one. Matches `serve`'s own fallback
 /// (`ServerState.default_agent`, then this same built-in agent).
-pub(crate) const BUILTIN_DEFAULT_AGENT_ID: &str = crate::engine::MAIN_AGENT_ID;
+pub(crate) const BUILTIN_DEFAULT_AGENT_ID: &str = hya_engine::MAIN_AGENT_ID;
 
 /// Agent base for server and interactive TUI sessions.
 ///
@@ -863,7 +863,7 @@ pub async fn build_session_engine(
         app_host_runtime.with_governor(settings.admission(), settings.has_stream_override());
     let app_host_runtime = Arc::new(app_host_runtime);
     let host_runtime: Arc<dyn hya_tool::host_runtime::HostRuntime> = app_host_runtime.clone();
-    let registry = crate::core::kernel::tools::standard_registry();
+    let registry = hya_core::kernel::tools::standard_registry();
     let catalog = catalog_from_prepared(&[])?;
 
     let project_plugins = if options.pure || !options.project_plugins {
@@ -880,7 +880,7 @@ pub async fn build_session_engine(
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
     let code_mode = settings.code_mode();
     let runtime_registry = RuntimeRegistry::new(registry, catalog)
-        .with_skill_discovery(crate::engine::skill_catalog::discover, Vec::new);
+        .with_skill_discovery(hya_engine::skill_catalog::discover, Vec::new);
     let runtime_registry = if !options.pure
         && let Some(tool) = crate::app::code_mode::tool_for_mode(
             code_mode,
@@ -952,9 +952,7 @@ pub async fn build_session_engine(
         })
         .with_config_file(settings.resolved_config_file())
         .with_io_tasks(lifecycle.io_tasks.clone())
-        .with_host_reads(Arc::new(crate::engine::StoreSessionReads::new(
-            store.clone(),
-        )))
+        .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
         .with_host_runtime(app_host_runtime.clone())
         .with_startup_provider_kinds(startup_provider_kinds.clone());
     let installed_refresh = Arc::new(installed_refresh);

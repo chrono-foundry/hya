@@ -11,7 +11,6 @@ use std::{
     },
 };
 
-use crate::engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind};
 use axum::{
     Router,
     extract::State,
@@ -21,6 +20,7 @@ use axum::{
 };
 use futures::{Stream, StreamExt, stream};
 use hya_api::v2 as pb;
+use hya_engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId, RuntimeSourceKind};
 use tokio::net::UnixStream;
 
 use super::{Json, V2Error};
@@ -51,7 +51,7 @@ static LEASES: LazyLock<Mutex<HashMap<hya_native_v3_wire::domain::SessionId, u64
 static NEXT_LEASE: AtomicU64 = AtomicU64::new(0);
 
 struct Lease {
-    engine: Arc<crate::engine::SessionEngine>,
+    engine: Arc<hya_engine::SessionEngine>,
     id: hya_native_v3_wire::domain::SessionId,
     generation: u64,
     // Dropping the prepared peers closes even the clients held by in-flight tools.
@@ -59,7 +59,7 @@ struct Lease {
 }
 impl Lease {
     fn install(
-        engine: Arc<crate::engine::SessionEngine>,
+        engine: Arc<hya_engine::SessionEngine>,
         id: hya_native_v3_wire::domain::SessionId,
         sources: Vec<RuntimeSource>,
         peers: Vec<hya_plugin::mcp::PreparedMcpServer>,

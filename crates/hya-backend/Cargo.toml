@@ -53,6 +53,8 @@ hya-api = { workspace = true }
 hya-bundle = { workspace = true }
 hya-bundle-trust = { workspace = true }
 hya-code-mode = { workspace = true }
+hya-core = { workspace = true }
+hya-engine = { workspace = true }
 hya-native-v3-wire = { workspace = true }
 hya-plugin = { workspace = true }
 hya-provider = { workspace = true }

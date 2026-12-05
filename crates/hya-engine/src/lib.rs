@@ -1,4 +1,4 @@
-//! Full-mode agent runtime on the `crate::core` kernel: session engine, turn
+//! Full-mode agent runtime on the `hya-core` kernel: session engine, turn
 //! loop, extension host, and live event fan-out.
 //!
 //! This crate owns:
@@ -12,16 +12,16 @@
 //! crate stays free of terminal UI and HTTP routing.
 
 /// Built-ins plus installed bundles resolved as one agent namespace.
-pub(crate) mod agent_catalog;
+pub mod agent_catalog;
 /// Prompt image attachments: limits, validation, and blob-backed storage.
-pub(crate) mod attachments;
+pub mod attachments;
 /// Compiled-in agent definitions (not AgentBundles).
 pub(crate) mod builtin_agents;
 /// Bundle-registered HTTP endpoints and the host reads behind their capability.
 pub mod bundle_apis;
 mod bundle_hooks;
 /// Live envelope broadcast for observers (SSE, TUI, plugins).
-pub(crate) mod bus;
+pub mod bus;
 /// Catalog scopes (Global / Directory / Project) and their registry overlays.
 pub mod catalog_scope;
 /// Model category resolution and member-agent construction.
@@ -29,22 +29,18 @@ pub(crate) mod category;
 /// Effective reasoning effort resolution shared by request and display layers.
 pub(crate) mod effort;
 /// Session engine, agent specs, and turn admission.
-#[expect(
-    clippy::module_inception,
-    reason = "kept from the former hya-engine crate"
-)]
 pub(crate) mod engine;
 /// Plugin/host hook dispatch contract and native payload types.
 pub mod hooks;
 
 /// Session permission modes (`manual`, `yolo`, bundle-declared approvers).
-pub(crate) mod permission_mode;
+pub mod permission_mode;
 /// System prompt construction and context file discovery.
 pub(crate) mod prompt;
 /// Immutable runtime snapshots, sources, and turn bindings.
 pub mod runtime_registry;
 /// Bundle sidecar lifecycle for executable public packages.
-pub(crate) mod sidecar;
+pub mod sidecar;
 /// Filesystem and trusted builtin skill discovery for full-mode hosts.
 pub mod skill_catalog;
 /// Fenced session appends over `hya-store` v2 claims.
@@ -77,8 +73,8 @@ pub use bundle_apis::StoreSessionReads;
 pub use bundle_apis::UsageScope;
 pub use bundle_apis::{MAX_BUNDLE_API_BODY_BYTES, SessionUsageReport};
 pub use bus::EventBus;
-pub(crate) use bus::SessionActivity;
-pub(crate) use bus::SessionActivityObserver;
+pub use bus::SessionActivity;
+pub use bus::SessionActivityObserver;
 pub use catalog_scope::CatalogScope;
 pub use catalog_scope::ScopeKey;
 pub use catalog_scope::ScopeOverlay;
@@ -88,8 +84,8 @@ pub use category::ResolvedCategory;
 pub use category::apply_agent_model_preference;
 pub use category::resolve_configured_agent_model;
 pub use effort::AgentEffortSource;
-pub(crate) use effort::EffectiveEffort;
-pub(crate) use effort::EffortSource;
+pub use effort::EffectiveEffort;
+pub use effort::EffortSource;
 pub(crate) use effort::agent_effort;
 pub(crate) use effort::resolve_effort;
 pub use engine::AdmittedTurn;
@@ -99,14 +95,15 @@ pub use engine::CatalogScopeCacheConfig;
 pub use engine::ClaimedUserTool;
 pub use engine::CreateSession;
 pub use engine::DRAIN_DEADLINE;
+pub use engine::DepthAdmissionMetrics;
 pub use engine::DrivenTurn;
-pub(crate) use engine::DrivenTurnAdmission;
+pub use engine::DrivenTurnAdmission;
 pub use engine::DrivenTurnEnd;
 pub use engine::ExplicitModelRoute;
 pub use engine::ExplicitModelRouteCandidate;
 pub use engine::ExplicitTurnRoute;
-pub(crate) use engine::ForkAt;
-pub(crate) use engine::ForkError;
+pub use engine::ForkAt;
+pub use engine::ForkError;
 pub use engine::MODEL_PROBE_PROMPT;
 pub use engine::ModelProbeReply;
 pub use engine::ProviderSnapshot;
@@ -114,15 +111,18 @@ pub use engine::RevertOutcome;
 pub use engine::RevertTarget;
 pub use engine::RuntimeCatalogRefresh;
 pub use engine::SessionEngine;
+pub use engine::SessionGrantChange;
+pub use engine::SessionGrantChangeKind;
 pub use engine::ShellTurnOutcome;
 pub use engine::SideCallOptions;
-pub(crate) use engine::StoreHostAdapter;
-pub(crate) use engine::StreamGovernorPolicy;
+pub use engine::StepApprovalBatch;
+pub use engine::StoreHostAdapter;
+pub use engine::StreamGovernorPolicy;
 pub use engine::TurnDrainReport;
 pub use engine::TurnLease;
 pub use engine::TurnOutcome;
 pub use engine::TurnOutcomeWatch;
-pub(crate) use engine::fork_cut;
+pub use engine::fork_cut;
 pub use engine::{FencedSidecars, RevertError};
 pub use hooks::HookChain;
 pub use hooks::HookEntry;
@@ -131,8 +131,8 @@ pub use hooks::ModelFailureClass;
 pub use hooks::NativeHook;
 pub use permission_mode::PublishedPermissionMode;
 pub use permission_mode::RuntimePermissionMode;
-pub(crate) use permission_mode::SessionPermissionMode;
-pub(crate) use prompt::context_file_entries;
+pub use permission_mode::SessionPermissionMode;
+pub use prompt::context_file_entries;
 pub use runtime_registry::AgentModelConfiguration;
 pub use runtime_registry::AgentResourcePolicy;
 pub use runtime_registry::BundleCommandTemplate;
@@ -160,7 +160,7 @@ pub use tokens::{
 
 /// Render a simple role-tagged transcript string from a session projection.
 #[must_use]
-pub(crate) fn render_transcript(projection: &hya_native_v3_wire::domain::Projection) -> String {
+pub fn render_transcript(projection: &hya_native_v3_wire::domain::Projection) -> String {
     let mut s = String::new();
     for m in &projection.session.messages {
         let mut text = String::new();
@@ -182,4 +182,4 @@ pub(crate) fn render_transcript(projection: &hya_native_v3_wire::domain::Project
 
 mod service_activity;
 pub use service_activity::PushService;
-pub(crate) use service_activity::ServiceLease;
+pub use service_activity::ServiceLease;

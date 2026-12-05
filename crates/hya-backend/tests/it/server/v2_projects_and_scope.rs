@@ -12,13 +12,13 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use hya_api::v2 as pb;
-use hya_backend::core::CoreError;
-use hya_backend::engine::{
+use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
+use hya_core::CoreError;
+use hya_engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimePermissionMode, RuntimeRegistry,
     RuntimeSource, RuntimeSourceId, ScopeOverlay, SessionEngine, SourceApi,
 };
-use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
 use hya_native_v3_wire::domain::FinishReason;
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};

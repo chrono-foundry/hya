@@ -310,7 +310,7 @@ pub(crate) async fn run_check(
 /// `hya-bare`. Other agent id clashes fail at catalog composition.
 #[must_use]
 pub(crate) fn reserved_agent_ids() -> Vec<&'static str> {
-    vec![crate::engine::BARE_AGENT_ID]
+    vec![hya_engine::BARE_AGENT_ID]
 }
 
 /// Verify a detached Sigstore proof against the exact archive that was inspected.

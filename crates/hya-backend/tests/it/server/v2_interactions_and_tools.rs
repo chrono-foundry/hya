@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
 use hya_api::v2 as pb;
-use hya_backend::engine::{EventBus, SessionEngine};
 use hya_backend::server::router;
+use hya_engine::{EventBus, SessionEngine};
 use hya_native_v3_wire::domain::{
     Envelope, Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part,
     PermissionRequestId, QuestionRequestId, Role, SessionId, ToolCallId,

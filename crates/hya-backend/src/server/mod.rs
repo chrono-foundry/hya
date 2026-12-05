@@ -1,4 +1,4 @@
-//! `crate::server` — Axum HTTP and SSE surface over `crate::core`.
+//! `crate::server` — Axum HTTP and SSE surface over `hya-core`.
 //!
 //! Serves the consolidated `hya.v2` contract:
 //!
@@ -120,7 +120,7 @@ pub(crate) fn spawn_background_drivers(
 }
 
 /// Relay every dropped catalog scope
-/// ([`crate::engine::SessionEngine::invalidate_catalog_scope`]) as one live
+/// ([`hya_engine::SessionEngine::invalidate_catalog_scope`]) as one live
 /// `catalogUpdated {projectId}`; a lagged receiver may have missed any
 /// Project, so it publishes one global (empty `projectId`) notice. Holds
 /// only the receiver and the notice sender, so it ends with the engine.
@@ -131,7 +131,7 @@ fn spawn_catalog_scope_notices(state: &ServerState) {
     state.spawn_background(async move {
         loop {
             let project = match invalidations.recv().await {
-                Ok(crate::engine::ScopeKey::Project(project)) => Some(project),
+                Ok(hya_engine::ScopeKey::Project(project)) => Some(project),
                 Ok(_) | Err(RecvError::Lagged(_)) => None,
                 Err(RecvError::Closed) => break,
             };

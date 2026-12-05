@@ -4,7 +4,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use futures::stream;
-use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use hya_native_v3_wire::domain::{
     AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, OwnerRunId, Role, SessionId,
 };

@@ -16,8 +16,8 @@ use std::path::Path;
 use hya_native_v3_wire::domain::{Event, FileRestore, FileState, MessageId, Role, SessionId};
 
 use super::SessionEngine;
-use crate::core::error::CoreError;
-use crate::core::kernel::file_snapshot::BatchBlobBudget;
+use hya_core::CoreError;
+use hya_core::kernel::file_snapshot::BatchBlobBudget;
 
 /// Which user message a revert hides from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

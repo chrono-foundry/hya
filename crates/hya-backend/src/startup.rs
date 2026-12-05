@@ -1,8 +1,8 @@
 //! Runtime composition for headless CLI commands.
 
 use crate::app::BuiltSessionEngine;
-use crate::engine::{AgentSpec, CreateSession};
 use anyhow::Context as _;
+use hya_engine::{AgentSpec, CreateSession};
 use hya_native_v3_wire::domain::SessionId;
 use hya_store::SessionStore;
 
@@ -177,12 +177,12 @@ impl HeadlessRuntime {
             session
         } else {
             let agent = &mut self.agent;
-            agent.workdir = crate::engine::catalog_scope::canonical_project_path(&agent.workdir)?;
+            agent.workdir = hya_engine::catalog_scope::canonical_project_path(&agent.workdir)?;
             engine.validate_scope_trust(&agent.workdir, &[])?;
             let store = engine.store();
             // Ensure before resolving agent/model so new Projects get their catalog.
             let project =
-                match crate::engine::catalog_scope::resolve_project(store, &agent.workdir).await? {
+                match hya_engine::catalog_scope::resolve_project(store, &agent.workdir).await? {
                     Some(project) => project,
                     None => {
                         store

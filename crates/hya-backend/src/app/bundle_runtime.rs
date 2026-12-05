@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use crate::core::CoreError;
-use crate::engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
 use hya_bundle::{
     Bundle, PreparedApi, PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind,
     PreparedSchema,
 };
+use hya_core::CoreError;
+use hya_engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
 use hya_plugin::config::PluginSpec;
 use hya_plugin::mcp::{McpServerConfig, PreparedMcpServer};
 use hya_plugin::messages::PluginKindWire;
@@ -155,15 +155,15 @@ struct BundleOwner {
     _root: Option<MaterializedRoot>,
 }
 
-impl crate::engine::RuntimeSourceOwner for BundleOwner {
-    fn tool_hooks(&self) -> Option<Arc<[crate::engine::hooks::HostToolHook]>> {
+impl hya_engine::RuntimeSourceOwner for BundleOwner {
+    fn tool_hooks(&self) -> Option<Arc<[hya_engine::hooks::HostToolHook]>> {
         self.plugin.as_ref().map(|plugin| plugin.tool_hooks.clone())
     }
 
-    fn chat_params_hook(&self) -> Option<&dyn crate::engine::hooks::ChatParamsHook> {
+    fn chat_params_hook(&self) -> Option<&dyn hya_engine::hooks::ChatParamsHook> {
         self.plugin
             .as_deref()
-            .map(|plugin| plugin as &dyn crate::engine::hooks::ChatParamsHook)
+            .map(|plugin| plugin as &dyn hya_engine::hooks::ChatParamsHook)
     }
 
     #[cfg(unix)]
@@ -180,11 +180,11 @@ impl crate::engine::RuntimeSourceOwner for BundleOwner {
     }
 
     #[cfg(unix)]
-    fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
+    fn push_services(&self) -> Vec<Arc<dyn hya_engine::PushService>> {
         self.native
             .iter()
             .flat_map(|native| native.services.iter().cloned())
-            .map(|service| service as Arc<dyn crate::engine::PushService>)
+            .map(|service| service as Arc<dyn hya_engine::PushService>)
             .collect()
     }
 
@@ -390,7 +390,7 @@ pub(crate) struct BundleRuntimeParts<'a> {
     /// Declared session permission modes.
     pub(crate) permission_modes: &'a [PreparedPermissionMode],
     /// Read-only host services behind the process's capabilities.
-    pub(crate) reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
+    pub(crate) reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
     pub(crate) host_runtime: Option<&'a Arc<crate::app::host_runtime::AppHostRuntime>>,
     pub(crate) official: bool,
     #[cfg(unix)]
@@ -403,7 +403,7 @@ pub(crate) struct BundleRuntimeParts<'a> {
 fn source_apis(
     bundle: &Bundle,
     apis: &[PreparedApi],
-) -> Result<Vec<crate::engine::SourceApi>, CoreError> {
+) -> Result<Vec<hya_engine::SourceApi>, CoreError> {
     let id = &bundle.identity().id;
     let schema = |path: &Option<String>| -> Result<Option<serde_json::Value>, CoreError> {
         let Some(path) = path else {
@@ -424,11 +424,11 @@ fn source_apis(
     };
     apis.iter()
         .map(|api| {
-            Ok(crate::engine::SourceApi {
+            Ok(hya_engine::SourceApi {
                 id: api.id.clone(),
                 method: api.method,
                 scope: api.scope,
-                path: crate::engine::ApiPathTemplate::parse(&api.path).map_err(|reason| {
+                path: hya_engine::ApiPathTemplate::parse(&api.path).map_err(|reason| {
                     CoreError::Invalid(format!(
                         "bundle `{id}` API `{}` path `{}` {reason}",
                         api.id, api.path
@@ -591,8 +591,8 @@ pub(crate) async fn prepare_source(
         _root: None,
     };
     let mut resources = BTreeMap::new();
-    let mut hooks: Option<Arc<dyn crate::engine::NativeHook>> = None;
-    let mut api_provider: Option<Arc<dyn crate::engine::BundleApiProvider>> = None;
+    let mut hooks: Option<Arc<dyn hya_engine::NativeHook>> = None;
+    let mut api_provider: Option<Arc<dyn hya_engine::BundleApiProvider>> = None;
     let mut declaration = Sha256::new();
     declaration.update(fingerprint);
     if process.is_some() || !bundle.mcp().is_empty() {
@@ -855,7 +855,7 @@ pub(crate) async fn prepare_source(
         source = source.with_permission_modes(
             permission_modes
                 .iter()
-                .map(|mode| crate::engine::RuntimePermissionMode {
+                .map(|mode| hya_engine::RuntimePermissionMode {
                     id: mode.id.clone(),
                     title: mode.title.clone(),
                     description: mode.description.clone(),
@@ -1182,7 +1182,7 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(
             cached.source.permission_modes(),
-            [crate::engine::RuntimePermissionMode {
+            [hya_engine::RuntimePermissionMode {
                 id: "careful".into(),
                 title: "Careful".into(),
                 description: "Approves reads".into(),

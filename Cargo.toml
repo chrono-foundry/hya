@@ -30,6 +30,8 @@ hya-tool = { path = "crates/hya-tool", version = "=0.0.0" }
 hya-tool-loader = { path = "crates/hya-tool-loader" }
 hya-store = { path = "crates/hya-store" }
 hya-code-mode = { path = "crates/hya-code-mode" }
+hya-core = { path = "crates/hya-core" }
+hya-engine = { path = "crates/hya-engine" }
 hya-plugin = { path = "crates/hya-plugin" }
 hya-sdk = { path = "crates/hya-sdk" }
 hya-relay = { path = "crates/hya-relay" }

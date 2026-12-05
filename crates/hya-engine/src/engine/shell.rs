@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::turn::{TurnActivation, TurnRequestContext, UserCall};
 use super::{AgentSpec, SessionEngine, TurnLease};
-use crate::core::error::CoreError;
-use crate::engine::hooks::{NativeCommandBeforeInput, NativeCommandBeforeOutcome};
+use crate::hooks::{NativeCommandBeforeInput, NativeCommandBeforeOutcome};
+use hya_core::CoreError;
 
 mod admission;
 
@@ -55,7 +55,7 @@ impl SessionEngine {
     /// # Errors
     /// [`CoreError::Invalid`] when no hook claims `!` or the hook returned an
     /// empty tool name; store/admission failures otherwise.
-    pub(crate) async fn claim_shell_command(
+    pub async fn claim_shell_command(
         &self,
         session: SessionId,
         command: String,

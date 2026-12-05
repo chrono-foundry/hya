@@ -5,10 +5,10 @@ use async_trait::async_trait;
 use hya_native_v3_wire::domain::{ActorClaim, Event, SessionId};
 
 use super::{SessionEngine, events::CachedObserverChains};
-use crate::core::error::CoreError;
-use crate::core::kernel::Emit;
-use crate::engine::hooks::activation_hook_generation;
-use crate::engine::store_bridge::SessionStoreExt as _;
+use crate::hooks::activation_hook_generation;
+use crate::store_bridge::SessionStoreExt as _;
+use hya_core::CoreError;
+use hya_core::kernel::Emit;
 
 /// [`Emit`] for one turn's writer: appends under its actor claim.
 pub(super) struct TurnEmit<'a> {

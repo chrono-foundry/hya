@@ -5,11 +5,11 @@ use hya_native_v3_wire::domain::{
 };
 
 use super::{AgentSpec, SessionEngine};
-use crate::core::error::CoreError;
+use hya_core::CoreError;
 
 impl SessionEngine {
     /// Record an agent switch event for the session.
-    pub(crate) async fn switch_agent(
+    pub async fn switch_agent(
         &self,
         session: SessionId,
         agent: AgentName,
@@ -44,10 +44,7 @@ impl SessionEngine {
     /// `CoreError::Invalid("session not found")` for an unknown session,
     /// `CoreError::Invalid("session busy")` while a turn of it runs, plus
     /// store failures.
-    pub(crate) async fn refresh_initial_context(
-        &self,
-        session: SessionId,
-    ) -> Result<bool, CoreError> {
+    pub async fn refresh_initial_context(&self, session: SessionId) -> Result<bool, CoreError> {
         let projection = self.read_projection_shared(session).await?;
         if projection.session.id.is_none() {
             return Err(CoreError::Invalid("session not found".to_owned()));
@@ -64,7 +61,7 @@ impl SessionEngine {
     }
 
     /// Set arbitrary session metadata key/value.
-    pub(crate) async fn set_metadata(
+    pub async fn set_metadata(
         &self,
         session: SessionId,
         metadata: serde_json::Value,
@@ -74,7 +71,7 @@ impl SessionEngine {
     }
 
     /// Release idle workspace reader state during daemon maintenance.
-    pub(crate) async fn sweep_idle_workspace_readers(&self) {
+    pub async fn sweep_idle_workspace_readers(&self) {
         self.workspace_watches.sweep_idle_readers().await;
     }
 
@@ -115,7 +112,7 @@ impl SessionEngine {
     /// # Errors
     /// `CoreError::Invalid("session not found")` for an unknown session, plus
     /// store failures.
-    pub(crate) async fn unarchive_session(&self, session: SessionId) -> Result<bool, CoreError> {
+    pub async fn unarchive_session(&self, session: SessionId) -> Result<bool, CoreError> {
         let changed = self.set_session_archived(session, false).await?;
         if changed {
             self.notify_session_lifecycle(session, true).await;
@@ -179,7 +176,7 @@ impl SessionEngine {
     }
 
     /// Delete a part within a message.
-    pub(crate) async fn delete_part(
+    pub async fn delete_part(
         &self,
         session: SessionId,
         message: MessageId,
@@ -292,7 +289,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns store, scope validation, or append failures.
-    pub(crate) async fn create_with_options(
+    pub async fn create_with_options(
         &self,
         id: Option<SessionId>,
         spec: CreateSession,
@@ -385,10 +382,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// [`CoreError::Invalid`] with the refusing hook's reason; store failures.
-    pub(crate) async fn ensure_session_delete_allowed(
-        &self,
-        session: SessionId,
-    ) -> Result<(), CoreError> {
+    pub async fn ensure_session_delete_allowed(&self, session: SessionId) -> Result<(), CoreError> {
         let (_, depth) = self.session_lineage(session).await?;
         if depth == 0 {
             return Ok(());
@@ -405,7 +399,7 @@ impl SessionEngine {
             return Ok(());
         };
         hooks
-            .session_close(crate::engine::hooks::NativeSessionCloseInput { session })
+            .session_close(crate::hooks::NativeSessionCloseInput { session })
             .await
             .map_err(|error| CoreError::Invalid(error.to_string()))
     }

@@ -54,7 +54,7 @@ pub struct AgentResourcePolicy {
 impl AgentResourcePolicy {
     /// Bundle-local tool ids selected for this agent view.
     #[must_use]
-    pub(crate) fn selected_bundle_tool_ids(&self) -> &[String] {
+    pub fn selected_bundle_tool_ids(&self) -> &[String] {
         self.selected_bundle_tool_ids.as_slice()
     }
 
@@ -66,13 +66,13 @@ impl AgentResourcePolicy {
 
     /// Canonical hook ids activated for this agent view.
     #[must_use]
-    pub(crate) fn canonical_hook_ids(&self) -> &[String] {
+    pub fn canonical_hook_ids(&self) -> &[String] {
         self.canonical_hook_ids.as_ref()
     }
 
     /// Owning bundle id, or `None` for a built-in agent.
     #[must_use]
-    pub(crate) fn bundle_id(&self) -> Option<&str> {
+    pub fn bundle_id(&self) -> Option<&str> {
         self.bundle_id.as_deref()
     }
 
@@ -95,7 +95,7 @@ impl AgentResourcePolicy {
 }
 
 #[derive(Default)]
-pub(in crate::engine::runtime_registry) struct ResourceSelections {
+pub(in crate::runtime_registry) struct ResourceSelections {
     agents: Mutex<BTreeMap<String, Arc<SelectedResources>>>,
 }
 

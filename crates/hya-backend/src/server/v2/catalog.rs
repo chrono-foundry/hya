@@ -137,9 +137,9 @@ async fn refresh_scope(
     }
     Ok(pb::RefreshBundlesResponse {
         scope: match binding.scope() {
-            crate::engine::CatalogScope::Global => "global",
-            crate::engine::CatalogScope::Directory(_) => "directory",
-            crate::engine::CatalogScope::Project { .. } => "project",
+            hya_engine::CatalogScope::Global => "global",
+            hya_engine::CatalogScope::Directory(_) => "directory",
+            hya_engine::CatalogScope::Project { .. } => "project",
         }
         .to_string(),
         generation: binding.generation().get(),
@@ -149,14 +149,14 @@ async fn refresh_scope(
             .errors
             .iter()
             .flat_map(|error| match error {
-                crate::core::CoreError::BundleRefresh(errors) => errors
+                hya_core::CoreError::BundleRefresh(errors) => errors
                     .iter()
                     .map(|(id, message)| pb::BundleRefreshError {
                         bundle_id: id.clone(),
                         message: message.clone(),
                     })
                     .collect(),
-                crate::core::CoreError::BundleRuntime { bundle_id, source } => {
+                hya_core::CoreError::BundleRuntime { bundle_id, source } => {
                     vec![pb::BundleRefreshError {
                         bundle_id: bundle_id.clone(),
                         message: source.to_string(),
@@ -871,11 +871,11 @@ async fn list_permission_modes(
         Some(session) => st.engine.session_permission_modes(session).await?,
         None => {
             let place = catalog_scope(&st, &request.directory).await?;
-            if matches!(place.scope(), crate::engine::CatalogScope::Global) {
+            if matches!(place.scope(), hya_engine::CatalogScope::Global) {
                 // Q7: the global view is the base catalog only.
                 st.engine.permission_modes().await
             } else {
-                let mut modes = crate::engine::permission_mode::builtin_permission_modes();
+                let mut modes = hya_engine::permission_mode::builtin_permission_modes();
                 modes.extend(place.bind(&st).await?.published_permission_modes());
                 modes
             }
@@ -887,7 +887,7 @@ async fn list_permission_modes(
             st.permissions_control.is_none()
                 || !matches!(
                     mode.id.as_str(),
-                    crate::engine::permission_mode::MANUAL | crate::engine::permission_mode::YOLO
+                    hya_engine::permission_mode::MANUAL | hya_engine::permission_mode::YOLO
                 )
         })
         .map(|mode| pb::PermissionModeSummary {

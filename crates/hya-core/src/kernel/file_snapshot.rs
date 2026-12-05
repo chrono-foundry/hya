@@ -40,15 +40,15 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::ToolFileCheckpoint;
-use crate::core::error::CoreError;
+use crate::error::CoreError;
 
 /// Prepared blobs, revert event, and workspace observations for a completed tool.
-pub(crate) type CapturedFiles = (Vec<FileBlob>, Option<Event>, Vec<FileStamp>);
+pub type CapturedFiles = (Vec<FileBlob>, Option<Event>, Vec<FileStamp>);
 
 /// Largest file whose content is kept for revert.
-pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Largest total of kept contents per session.
-pub(crate) const MAX_SESSION_BLOB_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_SESSION_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 /// Most dirty files the bash pre-capture reads.
 pub(crate) const MAX_DIRTY_FILES: usize = 2_000;
 /// Most bytes the bash pre-capture reads in total.
@@ -176,7 +176,7 @@ impl GitCache {
 
 /// The paths a tool may read or change, with pre-call content for revert.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct FileCapture(Capture);
+pub struct FileCapture(Capture);
 
 impl FileCapture {
     /// Capture a tool's reads or potential writes before execution.
@@ -186,7 +186,7 @@ impl FileCapture {
     }
 
     /// Use the runtime's worktree watch and Git snapshot cache.
-    pub(crate) async fn full_watched(
+    pub async fn full_watched(
         tool: &str,
         input: &Value,
         workdir: &Path,
@@ -216,7 +216,7 @@ impl FileCapture {
     }
 
     /// Capture additional resolved writes before handing them to a native tool.
-    pub(crate) async fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+    pub async fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         let mut additional = None;
         for path in paths {
             let captured = match &mut self.0 {
@@ -234,7 +234,7 @@ impl FileCapture {
     }
 
     /// Merge write pre-images collected as a tool resolved secondary targets.
-    pub(crate) fn merge_writes(&mut self, late: Self) {
+    pub fn merge_writes(&mut self, late: Self) {
         let Capture::Paths(late) = late.0 else {
             return;
         };
@@ -269,7 +269,7 @@ impl FileCapture {
     }
 
     /// Check both sides of the snapshot fence without starting Git.
-    pub(crate) async fn shell_unchanged(&self, watches: &super::WorkspaceWatches) -> bool {
+    pub async fn shell_unchanged(&self, watches: &super::WorkspaceWatches) -> bool {
         let Capture::Shell(Some(capture)) = &self.0 else {
             return false;
         };
@@ -278,7 +278,7 @@ impl FileCapture {
     }
 
     /// Whether a canonical shell directory still belongs to this capture's checkout.
-    pub(crate) fn covers_shell_cwd(&self, cwd: &Path) -> bool {
+    pub fn covers_shell_cwd(&self, cwd: &Path) -> bool {
         if let Capture::Shell(Some(capture)) = &self.0
             && let Some((root, marker)) = git_checkout(cwd)
         {
@@ -290,7 +290,7 @@ impl FileCapture {
 
     /// Prepare the revert snapshot and stamps once the tool has ended.
     /// A failed mutation can still leave changed files behind.
-    pub(crate) async fn finish(
+    pub async fn finish(
         self,
         store: &SessionStore,
         session: SessionId,
@@ -313,7 +313,7 @@ impl FileCapture {
 
     /// Finish a shell interval. A shared interval has no individual call ID.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn finish_span(
+    pub async fn finish_span(
         self,
         store: &SessionStore,
         session: SessionId,
@@ -331,7 +331,7 @@ impl FileCapture {
 
     /// Finish a receipt using the completion wave's notification fence and blob budget.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn finish_in_wave(
+    pub async fn finish_in_wave(
         self,
         store: &SessionStore,
         session: SessionId,
@@ -546,11 +546,7 @@ pub(super) async fn external_changes(known: &BTreeMap<String, FileStamp>) -> Vec
 }
 
 /// A nonempty batch of stamps for the session log.
-pub(crate) fn observation(
-    session: SessionId,
-    external: bool,
-    files: Vec<FileStamp>,
-) -> Option<Event> {
+pub fn observation(session: SessionId, external: bool, files: Vec<FileStamp>) -> Option<Event> {
     (!files.is_empty()).then_some(Event::FilesObserved {
         session,
         external,
@@ -1109,7 +1105,7 @@ impl BudgetState {
 /// publication. That makes checking and reserving bytes atomic across both
 /// concurrent receipts and successive batches, including RAM acknowledgments.
 #[derive(Default)]
-pub(crate) struct BatchBlobBudget {
+pub struct BatchBlobBudget {
     state: BudgetState,
     content: HashMap<Vec<u8>, String>,
     #[cfg(test)]
@@ -1120,7 +1116,7 @@ pub(crate) struct BatchBlobBudget {
 
 impl BatchBlobBudget {
     /// Load eagerly for revert, which propagates store errors before changing files.
-    pub(crate) async fn load(store: &SessionStore, session: SessionId) -> Result<Self, CoreError> {
+    pub async fn load(store: &SessionStore, session: SessionId) -> Result<Self, CoreError> {
         Ok(Self {
             state: BudgetState::load(store, session).await?,
             ..Self::default()
@@ -1128,7 +1124,7 @@ impl BatchBlobBudget {
     }
 
     /// The current state of `path`, its content kept as a blob.
-    pub(crate) async fn snapshot_path(
+    pub async fn snapshot_path(
         &mut self,
         store: &SessionStore,
         session: SessionId,
@@ -1253,7 +1249,7 @@ mod tests {
         std::fs::create_dir(workdir.join("parent")).unwrap();
         symlink("parent", workdir.join("parent_alias")).unwrap();
 
-        let registry = crate::core::kernel::tools::standard_registry();
+        let registry = crate::kernel::tools::standard_registry();
         let write = registry.resolve("write").unwrap();
         let edit = registry.resolve("edit").unwrap();
         for (alias, target) in [
@@ -1283,7 +1279,7 @@ mod tests {
         std::fs::hard_link(workdir.join("src/lib.rs"), workdir.join("alias.txt")).unwrap();
         std::fs::write(workdir.join(".gitignore"), "").unwrap();
         std::os::unix::fs::symlink("src", workdir.join("linked")).unwrap();
-        let tools = crate::core::kernel::tools::standard_registry();
+        let tools = crate::kernel::tools::standard_registry();
         let effects = |name: &str, path: &str| {
             tools
                 .resolve(name)
@@ -1309,7 +1305,7 @@ mod tests {
     fn shell_effects_do_not_trust_path_resolved_builtins() {
         use hya_tool::effects::{EffectClass, Exclusivity};
 
-        let tools = crate::core::kernel::tools::standard_registry();
+        let tools = crate::kernel::tools::standard_registry();
         let bash = tools.resolve("bash").unwrap();
         for command in [
             "true",
@@ -1382,7 +1378,7 @@ mod tests {
             .await
             .unwrap();
 
-        let registry = crate::core::kernel::tools::standard_registry();
+        let registry = crate::kernel::tools::standard_registry();
         for (name, input, expected) in [
             ("read", json!({"path":"source.txt"}), None),
             ("grep", json!({"pattern":"alpha"}), None),
@@ -1404,7 +1400,7 @@ mod tests {
             let expected_key = expected.and_then(|path| ResourceKey::for_path(workdir, path));
 
             // Use the repo-wide capture so an unexpected write elsewhere is visible.
-            let watches = crate::core::kernel::WorkspaceWatches::default();
+            let watches = crate::kernel::WorkspaceWatches::default();
             let capture = FileCapture::git(workdir, workdir, &watches).await;
             assert!(matches!(&capture.0, Capture::Shell(Some(_))));
             let output = resolved.tool.execute(&ctx, input).await.unwrap();
@@ -1474,7 +1470,7 @@ mod tests {
         } else {
             main.clone()
         };
-        let watches = crate::core::kernel::WorkspaceWatches::default();
+        let watches = crate::kernel::WorkspaceWatches::default();
         std::fs::write(root.join("tracked"), "new").unwrap();
         let initial = GitCapture::before(&root, &root, &watches).await.unwrap();
         let cut = initial.before.cut.expect("native Git worktree watch");
@@ -1563,7 +1559,7 @@ mod tests {
             "fixture",
         ]);
         for sample in 0..5 {
-            let watches = crate::core::kernel::WorkspaceWatches::default();
+            let watches = crate::kernel::WorkspaceWatches::default();
             let t = Instant::now();
             let capture = GitCapture::before(&root, &root, &watches).await.unwrap();
             let before = t.elapsed();
@@ -1723,7 +1719,7 @@ mod tests {
         let store = SessionStore::connect(db.to_str().unwrap()).await.unwrap();
         let session = SessionId::new();
         let message = MessageId::new();
-        let watches = crate::core::kernel::WorkspaceWatches::default();
+        let watches = crate::kernel::WorkspaceWatches::default();
         let mut budget = BatchBlobBudget::default();
         let mut checkpoint = None;
         let mut blobs = Vec::new();
@@ -1844,7 +1840,7 @@ mod tests {
                 Some(ToolCallId::new()),
                 Some(&json!("ok")),
                 Vec::new(),
-                &crate::core::kernel::WorkspaceWatches::default(),
+                &crate::kernel::WorkspaceWatches::default(),
                 &mut BatchBlobBudget::default(),
             )
             .await
@@ -1972,7 +1968,7 @@ mod tests {
                 Some(ToolCallId::new()),
                 Some(&json!("ok")),
                 Vec::new(),
-                &crate::core::kernel::WorkspaceWatches::default(),
+                &crate::kernel::WorkspaceWatches::default(),
                 &mut BatchBlobBudget::default(),
             ),
         )
@@ -2038,7 +2034,7 @@ mod tests {
                 Some(ToolCallId::new()),
                 Some(&json!("ok")),
                 Vec::new(),
-                &crate::core::kernel::WorkspaceWatches::default(),
+                &crate::kernel::WorkspaceWatches::default(),
                 &mut BatchBlobBudget::default(),
             ),
         )

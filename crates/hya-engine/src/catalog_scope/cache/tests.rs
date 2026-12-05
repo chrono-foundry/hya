@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::engine::{CatalogScope, ScopeOverlay};
+use crate::{CatalogScope, ScopeOverlay};
 
 thread_local! {
     static HOLD: Cell<Option<Duration>> = const { Cell::new(None) };
@@ -41,7 +41,7 @@ impl Drop for HoldTimer {
 #[tokio::test]
 #[ignore = "serial release measurement"]
 async fn read_in_code_scope_eviction() {
-    let engine = crate::engine::engine::read_in_code_tests::engine().await;
+    let engine = crate::engine::read_in_code_tests::engine().await;
     let runtime = engine.runtime_registry();
     let scope = CatalogScope::Directory("benchmark-bind".into());
     const BINDS: u32 = 10_000;
@@ -100,14 +100,14 @@ async fn read_in_code_scope_eviction() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_bindings_and_background_work_survive_eviction_across_1000_sessions() {
     const SESSIONS: usize = 1000;
-    let engine = crate::engine::engine::read_in_code_tests::engine().await;
+    let engine = crate::engine::read_in_code_tests::engine().await;
     let runtime = engine.runtime_registry();
     let overlay = ScopeOverlay::new(runtime.base_catalog());
     let mut sessions = Vec::with_capacity(SESSIONS);
     for i in 0..SESSIONS {
         let workdir = format!("/scope-stress/{i}");
         let session = engine
-            .create(crate::engine::engine::CreateSession {
+            .create(crate::engine::CreateSession {
                 parent: None,
                 agent: hya_native_v3_wire::domain::AgentName::new("resident"),
                 model: hya_native_v3_wire::domain::ModelRef::new("offline"),
@@ -187,7 +187,7 @@ async fn live_bindings_and_background_work_survive_eviction_across_1000_sessions
 
 #[tokio::test]
 async fn silent_service_protects_idle_scope_before_watcher_discovery() {
-    use crate::engine::engine::CreateSession;
+    use crate::engine::CreateSession;
     use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionId, SessionKind};
     use hya_tool::host_runtime::{HostError, HostRuntime, NativeService, ServiceHealth};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -226,7 +226,7 @@ async fn silent_service_protects_idle_scope_before_watcher_discovery() {
         }
     }
 
-    let engine = crate::engine::engine::read_in_code_tests::engine().await;
+    let engine = crate::engine::read_in_code_tests::engine().await;
     let runtime = engine.runtime_registry();
     let workdir = Path::new("/silent-service-scope");
     let key = ScopeKey::Directory(workdir.into());
@@ -277,9 +277,9 @@ async fn silent_service_protects_idle_scope_before_watcher_discovery() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_admission_waits_for_false_probe_and_rebuilds_scope_before_work() {
-    use crate::core::CoreError;
-    use crate::engine::RuntimeRegistry;
-    use crate::engine::engine::{CreateSession, RuntimeCatalogRefresh};
+    use crate::RuntimeRegistry;
+    use crate::engine::{CreateSession, RuntimeCatalogRefresh};
+    use hya_core::CoreError;
     use hya_native_v3_wire::domain::{SessionId, SessionKind};
     use hya_tool::host_runtime::{HostError, HostRuntime, NativeService, ServiceHealth};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -342,7 +342,7 @@ async fn service_admission_waits_for_false_probe_and_rebuilds_scope_before_work(
         }
     }
 
-    let engine = crate::engine::engine::read_in_code_tests::engine()
+    let engine = crate::engine::read_in_code_tests::engine()
         .await
         .with_catalog_refresh(Arc::new(Refresh));
     let session = engine

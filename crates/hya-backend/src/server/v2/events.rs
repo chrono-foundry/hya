@@ -343,7 +343,7 @@ fn interaction_frame(event: PendingEvent) -> pb::StreamFrame {
             )
         }
         PendingEvent::SessionGrantChanged(event) => {
-            use crate::engine::engine::SessionGrantChangeKind;
+            use hya_engine::SessionGrantChangeKind;
             let change = match event.kind {
                 SessionGrantChangeKind::Created => pb::SessionGrantChange::Created,
                 SessionGrantChangeKind::Revoked => pb::SessionGrantChange::Revoked,
@@ -400,11 +400,11 @@ mod events_perf;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod fanout_tests {
     use super::*;
-    use crate::engine::{
-        AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
-    };
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt as _;
+    use hya_engine::{
+        AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
+    };
     use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
     use hya_provider::ProviderRouter;
     use hya_tool::{PermissionPlane, PermissionRules};

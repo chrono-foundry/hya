@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_backend::engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
-use hya_backend::engine::{
-    AgentCatalog, AgentSpec, CreateSession, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
-};
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
+};
+use hya_engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
+use hya_engine::{
+    AgentCatalog, AgentSpec, CreateSession, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
 };
 use hya_native_v3_wire::domain::{
     AgentName, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName, ToolSchema,
@@ -26,24 +26,24 @@ use hya_tool::{
 };
 use serde_json::{Value, json};
 
-#[path = "../../../../src/engine/test_support/stand_ins.rs"]
+#[path = "../../../../../hya-engine/src/test_support/stand_ins.rs"]
 mod stand_ins;
 pub use stand_ins::stand_in_registry;
 
 static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
-/// Zero-delay retry schedule matching [`hya_backend::core::kernel::ROUND_RETRY_WAITS`] length
+/// Zero-delay retry schedule matching [`hya_core::kernel::ROUND_RETRY_WAITS`] length
 /// so retry/fallback integration tests run without wall-clock sleeps.
 pub const ZERO_RETRY_WAITS: [Duration; 8] = [Duration::ZERO; 8];
 
 /// Discover skills only from `workdir` and `roots` (plus bundled builtins),
 /// never reading `$HOME`, so tests never mutate process-global env vars.
 pub fn discover_local_skills(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
-    let project_dirs = hya_backend::engine::catalog_scope::inert_catalog_dirs(workdir, roots);
+    let project_dirs = hya_engine::catalog_scope::inert_catalog_dirs(workdir, roots);
     let mut dirs = Vec::new();
     dirs.extend(project_dirs.iter().map(|d| d.join(".hya/skills")));
     dirs.extend(project_dirs.iter().map(|d| d.join(".agents/skills")));
-    hya_backend::engine::skill_catalog::discover_skills_from_dirs_with_diagnostics(&dirs)
+    hya_engine::skill_catalog::discover_skills_from_dirs_with_diagnostics(&dirs)
 }
 
 /// Load a first-party bundle catalog with source preparation registered for
@@ -301,7 +301,7 @@ pub async fn user_bash(
         hya_native_v3_wire::domain::MessageId,
         hya_native_v3_wire::domain::FinishReason,
     ),
-    hya_backend::core::CoreError,
+    hya_core::CoreError,
 > {
     engine
         .run_claimed_shell(
@@ -309,7 +309,7 @@ pub async fn user_bash(
             hya_native_v3_wire::domain::MessageId::new(),
             agent,
             None,
-            hya_backend::engine::ClaimedUserTool {
+            hya_engine::ClaimedUserTool {
                 tool: ToolName::new("bash"),
                 input: json!({ "command": command }),
             },
@@ -326,7 +326,7 @@ pub async fn run_fenced_child(
     engine: &SessionEngine,
     parent: SessionId,
     agent: &AgentSpec,
-    binding: hya_backend::engine::TurnBinding,
+    binding: hya_engine::TurnBinding,
     prompt: &str,
 ) -> SessionId {
     let child = engine
@@ -371,7 +371,7 @@ pub async fn run_fenced_child(
     engine
         .run_driven_turn(
             child,
-            hya_backend::engine::DrivenTurn {
+            hya_engine::DrivenTurn {
                 agent: agent.clone(),
                 binding,
                 resolved: Some((agents, resources)),
@@ -381,7 +381,7 @@ pub async fn run_fenced_child(
                 lease: None,
                 admitted_prompt: Some(admitted),
             },
-            &hya_backend::engine::FencedSidecars::default(),
+            &hya_engine::FencedSidecars::default(),
             tokio_util::sync::CancellationToken::new(),
         )
         .await

@@ -1,4 +1,4 @@
-//! Consolidated integration tests for `hya_backend::engine`: hook seam, command/text
+//! Consolidated integration tests for `hya-engine`: hook seam, command/text
 //! hooks, bundle hook generations, scoped session hook lifecycle, grant scope,
 //! session project/kind inheritance, and workspace roots.
 
@@ -13,19 +13,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_backend::core::CoreError;
-use hya_backend::engine::hooks::{
+use hya_bundle::prepare::prepare_package;
+use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
+use hya_core::CoreError;
+use hya_engine::hooks::{
     NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
     NativeMessageUserBeforeInput, NativeSessionLifecycleInput, NativeTextCompleteInput,
     NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
-use hya_backend::engine::{
+use hya_engine::{
     AgentCatalog, CatalogScope, CatalogScopeCacheConfig, CreateSession, EventBus, NativeHook,
     RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeKey, ScopeOverlay,
     SessionEngine,
 };
-use hya_bundle::prepare::prepare_package;
-use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
     SessionKind, ToolName, ToolPartState, ToolSchema,
@@ -786,7 +786,7 @@ async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
         "fresh"
     );
 
-    let text = hya_backend::engine::HookChain::new(old_hooks)
+    let text = hya_engine::HookChain::new(old_hooks)
         .message_user_before(NativeMessageUserBeforeInput {
             session: SessionId::new(),
             text: "body".into(),

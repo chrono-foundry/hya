@@ -12,7 +12,7 @@ use hya_store::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::core::error::CoreError;
+use hya_core::CoreError;
 
 pub(crate) fn claim_to_bundle(claim: &ActorClaim) -> BundleClaim {
     BundleClaim {
@@ -239,7 +239,7 @@ fn flush_tool_observations(
     observations: &mut BTreeMap<String, hya_native_v3_wire::domain::event::FileStamp>,
     events: &mut Vec<(SessionId, Event)>,
 ) {
-    if let Some(event) = crate::core::kernel::file_snapshot::observation(
+    if let Some(event) = hya_core::kernel::file_snapshot::observation(
         session,
         false,
         std::mem::take(observations).into_values().collect(),
@@ -267,9 +267,9 @@ pub(crate) async fn commit_permission_change<T: Send + 'static>(
         })
         .collect();
     let (tx, envelopes) = prepare_durable(store, claim, session, Vec::new(), events).await?;
-    let activation = crate::engine::hooks::activation_hook_for(session);
+    let activation = crate::hooks::activation_hook_for(session);
     Ok(tx
-        .commit_then(crate::engine::hooks::scope_optional_activation_hooks(
+        .commit_then(crate::hooks::scope_optional_activation_hooks(
             session,
             activation,
             async move { on_commit(envelopes) },

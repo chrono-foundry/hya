@@ -16,14 +16,14 @@ use super::{
     AgentSpec, SessionEngine, agent_roster, agent_with_bound_skills, agent_with_guidance_layer,
     effective_agent_for_binding_with_sidecar_tools, session_workdir,
 };
-use crate::core::error::CoreError;
-use crate::engine::hooks::{
+use crate::hooks::{
     HookChain, ModelFailureClass, NativeModelFallbackInput, activation_hook_for,
     scope_activation_hooks, scope_optional_activation_hooks,
 };
-use crate::engine::runtime_registry::CompiledResourceView;
-use crate::engine::sidecar::{SidecarEnvironment, SidecarHandle, SidecarStart};
-use crate::engine::{AgentResourcePolicy, TurnBinding};
+use crate::runtime_registry::CompiledResourceView;
+use crate::sidecar::{SidecarEnvironment, SidecarHandle, SidecarStart};
+use crate::{AgentResourcePolicy, TurnBinding};
+use hya_core::CoreError;
 
 mod bash_artifact;
 mod bash_capture;
@@ -43,7 +43,7 @@ mod route_retry_test;
 pub(super) mod tool_gate;
 
 pub use driven::DrivenTurn;
-pub(crate) use driven::DrivenTurnAdmission;
+pub use driven::DrivenTurnAdmission;
 pub use driven::DrivenTurnEnd;
 pub use driven::FencedSidecars;
 pub(super) use hooks::UserCall;
@@ -396,7 +396,7 @@ impl SessionEngine {
     fn check_request_context(
         route: &ResolvedRoute,
         view: &CompletionRequestView<'_>,
-        estimate: &mut crate::core::kernel::request::RequestTokenEstimate,
+        estimate: &mut hya_core::kernel::request::RequestTokenEstimate,
     ) -> Result<(), ProviderError> {
         let request = view.request();
         let capabilities = route.capabilities();
@@ -522,7 +522,7 @@ impl SessionEngine {
     /// round bindings, including kernel primitives and activation sidecars.
     /// `admitted`: the run's prompt and its claim; without it the turn
     /// queues for its claim and answers no prompt.
-    pub(crate) async fn run_headless_lead_turn(
+    pub async fn run_headless_lead_turn(
         &self,
         session: SessionId,
         agent: &AgentSpec,
@@ -802,7 +802,7 @@ impl SessionEngine {
         message: MessageId,
         agent: &AgentSpec,
         activation: TurnActivation,
-        lease: &crate::engine::engine::turn_gate::TurnLease,
+        lease: &crate::engine::turn_gate::TurnLease,
         request: TurnRequestContext<'_>,
     ) -> Result<FinishReason, CoreError> {
         let TurnRequestContext {
@@ -893,7 +893,7 @@ impl SessionEngine {
         let sidecar_hooks = sidecar_handle
             .as_ref()
             .and_then(|handle| handle.hook_dispatcher())
-            .map(crate::engine::bundle_hooks::restricted_sidecar_hooks);
+            .map(crate::bundle_hooks::restricted_sidecar_hooks);
         let stable_id = user_agent_override
             .as_ref()
             .or(projection.session.agent.as_ref())
@@ -1098,7 +1098,7 @@ impl SessionEngine {
     }
 
     /// Load the prompt images the next request sends (see
-    /// [`crate::engine::attachments`]) from the session blob table as `data:` URLs.
+    /// [`crate::attachments`]) from the session blob table as `data:` URLs.
     async fn attachment_data(
         &self,
         session: SessionId,
@@ -1110,7 +1110,7 @@ impl SessionEngine {
                 continue;
             }
             if let Some(bytes) = self.store.file_blob(session, &blob).await? {
-                data.insert(blob, crate::engine::attachments::data_url(&mime, &bytes));
+                data.insert(blob, crate::attachments::data_url(&mime, &bytes));
             }
         }
         Ok(())
@@ -1120,7 +1120,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Projection read or runtime binding failures.
-    pub(crate) async fn root_turn_model_with_capabilities(
+    pub async fn root_turn_model_with_capabilities(
         &self,
         session: SessionId,
         agent: &AgentSpec,
@@ -1182,7 +1182,7 @@ impl SessionEngine {
             .or_else(|| overlays?.configured_agent_model(stable_id).cloned())
             .or_else(|| {
                 let definition = overlays?.agent_catalog().resolve(stable_id)?;
-                crate::engine::category::resolve_configured_agent_model(
+                crate::category::resolve_configured_agent_model(
                     &definition.model_policy,
                     &self.model_categories,
                     &|candidate| router.resolve(candidate).is_some(),
@@ -1202,9 +1202,9 @@ impl SessionEngine {
         agent: Option<&AgentName>,
         resources: &CompiledResourceView,
         depth: u32,
-    ) -> crate::engine::hooks::ToolVisibilityOutcome {
+    ) -> crate::hooks::ToolVisibilityOutcome {
         let Some(hooks) = self.active_hook_dispatcher(session) else {
-            return crate::engine::hooks::ToolVisibilityOutcome::Preserve;
+            return crate::hooks::ToolVisibilityOutcome::Preserve;
         };
         let mut tools = Vec::new();
         for schema in resources.tool_schemas() {
@@ -1218,7 +1218,7 @@ impl SessionEngine {
             }
         }
         hooks
-            .tool_visibility(crate::engine::hooks::ToolVisibilityInput {
+            .tool_visibility(crate::hooks::ToolVisibilityInput {
                 session,
                 agent: agent.cloned(),
                 candidate_tools: tools,
@@ -1244,8 +1244,8 @@ impl SessionEngine {
         let mut tools =
             filtered_tool_schemas(resources, &visibility, self.code_tool.as_ref(), model);
         tools.extend([
-            crate::core::kernel::tools::rewrite_schema(),
-            crate::core::kernel::tools::todo_schema(),
+            hya_core::kernel::tools::rewrite_schema(),
+            hya_core::kernel::tools::todo_schema(),
         ]);
         tools
     }

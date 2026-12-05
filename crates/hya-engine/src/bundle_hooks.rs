@@ -1,7 +1,7 @@
 //! Bundle hook chains as the permission plane's `permission.ask` interceptor,
 //! and the hook view a private sidecar process may use.
 
-use crate::engine::hooks::{HookChain, HookEntry};
+use crate::hooks::{HookChain, HookEntry};
 use async_trait::async_trait;
 use hya_native_v3_wire::domain::SessionId;
 use hya_tool::{Action, Decision, PermissionInterceptor, Resource};

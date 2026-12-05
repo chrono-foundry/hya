@@ -9,8 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::core::CoreError;
-use crate::engine::{CatalogScope, TurnBinding};
+use hya_core::CoreError;
+use hya_engine::{CatalogScope, TurnBinding};
 use hya_native_v3_wire::domain::SessionId;
 
 use crate::server::ServerState;
@@ -122,7 +122,7 @@ impl CatalogPlace {
         match &self.trusted_roots {
             Some(roots) => (
                 self.workdir().filter(|dir| {
-                    crate::engine::catalog_scope::trusted_workdir(dir, self.scope.roots(), roots)
+                    hya_engine::catalog_scope::trusted_workdir(dir, self.scope.roots(), roots)
                 }),
                 roots,
             ),
@@ -133,16 +133,16 @@ impl CatalogPlace {
     /// The authorized directories of the inert disk tiers in precedence order.
     pub(crate) fn dirs(&self) -> Vec<&Path> {
         let (workdir, roots) = self.inert_workdir_and_roots();
-        crate::engine::catalog_scope::inert_catalog_dirs(workdir, roots)
+        hya_engine::catalog_scope::inert_catalog_dirs(workdir, roots)
     }
 
     /// Refresh the bundle catalogs of this place now and bind the result,
     /// reporting refresh failures instead of failing
-    /// ([`crate::engine::SessionEngine::refresh_bundles`]).
+    /// ([`hya_engine::SessionEngine::refresh_bundles`]).
     pub(crate) async fn refresh_bundles(
         &self,
         st: &ServerState,
-    ) -> Result<crate::engine::BundleRefresh, CoreError> {
+    ) -> Result<hya_engine::BundleRefresh, CoreError> {
         st.engine
             .refresh_bundles(&self.scope, self.workdir().unwrap_or(Path::new("")))
             .await

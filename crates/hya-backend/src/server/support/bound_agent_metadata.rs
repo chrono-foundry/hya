@@ -10,9 +10,9 @@
 use std::path::Path;
 const BARE_PROVIDER: &str = "hya";
 
-use crate::core::CoreError;
-use crate::engine::TurnBinding;
 use hya_bundle::BundleError;
+use hya_core::CoreError;
+use hya_engine::TurnBinding;
 use hya_native_v3_wire::domain::{AgentName, ModelRef};
 
 use crate::server::{ApiError, ServerState};
@@ -29,7 +29,7 @@ pub(crate) struct BoundAgentRow {
 /// Resolve a new root Session's Agent and model from one immutable binding.
 pub(crate) async fn resolve_new_session_agent_model(
     st: &ServerState,
-    scope: &crate::engine::CatalogScope,
+    scope: &hya_engine::CatalogScope,
     workdir: &Path,
     requested_agent: Option<&str>,
     explicit_model: Option<ModelRef>,

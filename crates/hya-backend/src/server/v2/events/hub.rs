@@ -501,7 +501,7 @@ struct Sources {
     catalogs: Source<Value>,
     projects: Source<()>,
     sessions: Source<crate::server::session_list::SessionListNotice>,
-    session_grants: Source<crate::engine::engine::SessionGrantChange>,
+    session_grants: Source<hya_engine::SessionGrantChange>,
 }
 
 impl Sources {

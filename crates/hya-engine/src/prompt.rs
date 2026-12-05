@@ -40,7 +40,7 @@ pub(crate) fn discover_context_files(workdir: &Path) -> Vec<(String, String)> {
 
 /// One `AGENTS.md` that [`discover_context_files`] reads, as frontends list it.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ContextFileEntry {
+pub struct ContextFileEntry {
     /// Absolute path.
     pub path: PathBuf,
     /// `project` (in `workdir` itself), `parent` (an ancestor), or `user`
@@ -53,7 +53,7 @@ pub(crate) struct ContextFileEntry {
 /// The files [`discover_context_files`] reads for `workdir`, with their scope
 /// and size, parent-first, without reading their contents.
 #[must_use]
-pub(crate) fn context_file_entries(workdir: &Path) -> Vec<ContextFileEntry> {
+pub fn context_file_entries(workdir: &Path) -> Vec<ContextFileEntry> {
     let start = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)

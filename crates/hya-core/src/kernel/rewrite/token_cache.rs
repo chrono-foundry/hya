@@ -13,7 +13,7 @@ use hya_native_v3_wire::domain::{Message, MessageId, Part, PartId, ToolPartState
 use hya_provider::CompletionRequest;
 use hya_tool::rewrite::ModelWindow;
 
-use crate::core::kernel::request::part_id;
+use crate::kernel::request::part_id;
 use serde_json::Value;
 
 // Matches the ABI estimator's charge for a replayed image.
@@ -732,7 +732,7 @@ mod tests {
         for (tool_id, aliases_image) in [(ordinary_id, false), (image_id, true)] {
             let mut messages = history.clone();
             messages[1] = assistant(latest, vec![tool(tool_id, json!("edited"))]);
-            let request = crate::core::kernel::request::request_with_messages(
+            let request = crate::kernel::request::request_with_messages(
                 "",
                 vec![],
                 &ModelRef::new("provider/model"),

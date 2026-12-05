@@ -31,11 +31,11 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::{SessionEngine, turn_gate::TurnLease};
-use crate::core::error::CoreError;
-pub use crate::engine::catalog_scope::CatalogScopeCacheConfig;
-use crate::engine::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
-use crate::engine::runtime_registry::TurnBinding;
-use crate::engine::{RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
+pub use crate::catalog_scope::CatalogScopeCacheConfig;
+use crate::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
+use crate::runtime_registry::TurnBinding;
+use crate::{RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
+use hya_core::CoreError;
 
 #[derive(Clone, Copy)]
 enum BundleBind<'a> {
@@ -93,7 +93,7 @@ struct AdmittedScopeWork {
 /// A catalog binding and busy lease for host-admitted background work.
 /// Acquire it before publishing work as runnable and retain it until completion.
 #[must_use = "dropping the lease ends the work's scope and busy admission"]
-pub(crate) struct SessionScopeWorkLease {
+pub struct SessionScopeWorkLease {
     binding: TurnBinding,
     session: SessionId,
     work: Arc<Mutex<HashMap<SessionId, AdmittedScopeWork>>>,
@@ -110,7 +110,7 @@ impl SessionScopeWorkLease {
 
     /// Cancellation of admitted background work on this session.
     #[must_use]
-    pub(crate) fn cancellation(&self) -> &CancellationToken {
+    pub fn cancellation(&self) -> &CancellationToken {
         &self.cancel
     }
 }
@@ -182,7 +182,7 @@ impl SessionEngine {
     }
 
     /// Forget scope placement for session trees deleted directly by the host.
-    pub(crate) fn forget_deleted_session_scopes(&self, sessions: &[SessionId]) {
+    pub fn forget_deleted_session_scopes(&self, sessions: &[SessionId]) {
         self.turn_gate.bundle_sessions.forget(sessions);
         let mut bound = self
             .scope_invalidations
@@ -249,7 +249,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns session lookup, catalog refresh or binding errors.
-    pub(crate) async fn admit_session_scope_work(
+    pub async fn admit_session_scope_work(
         &self,
         session: SessionId,
     ) -> Result<SessionScopeWorkLease, CoreError> {
@@ -342,7 +342,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns store errors, or `CoreError::Invalid` when the session or its workdir is missing.
-    pub(crate) async fn catalog_place_for_session(
+    pub async fn catalog_place_for_session(
         &self,
         session: SessionId,
     ) -> Result<(CatalogScope, PathBuf), CoreError> {
@@ -364,10 +364,10 @@ impl SessionEngine {
         let Some(dir) = dir.filter(|dir| !dir.as_os_str().is_empty()) else {
             return Ok(CatalogScope::Global);
         };
-        let canonical = crate::engine::catalog_scope::canonical_project_path(dir)
+        let canonical = crate::catalog_scope::canonical_project_path(dir)
             .map_err(|error| CoreError::Invalid(format!("resolve {}: {error}", dir.display())))?;
         Ok(
-            match crate::engine::catalog_scope::resolve_project(&self.store, &canonical).await? {
+            match crate::catalog_scope::resolve_project(&self.store, &canonical).await? {
                 Some(project) => CatalogScope::Project {
                     id: project.id,
                     roots: project.roots.into_iter().map(PathBuf::from).collect(),
@@ -400,11 +400,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns an error when the workdir or any registered root is blocked.
-    pub(crate) fn validate_scope_trust(
-        &self,
-        workdir: &Path,
-        roots: &[PathBuf],
-    ) -> Result<(), CoreError> {
+    pub fn validate_scope_trust(&self, workdir: &Path, roots: &[PathBuf]) -> Result<(), CoreError> {
         if let Some(refresh) = &self.catalog_refresh {
             refresh.validate_scope_trust(workdir, roots)?;
         }
@@ -561,7 +557,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns lookup errors for the lineage or its catalog scope.
-    pub(crate) async fn session_bundles_outdated(
+    pub async fn session_bundles_outdated(
         &self,
         session: SessionId,
         projection: &Projection,
@@ -584,7 +580,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns session lookup or catalog binding errors.
-    pub(crate) async fn acquire_session_catalog(
+    pub async fn acquire_session_catalog(
         &self,
         session: SessionId,
     ) -> Result<TurnBinding, CoreError> {
@@ -598,7 +594,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns projection lookup or resource view errors.
-    pub(crate) async fn session_skills_for_binding(
+    pub async fn session_skills_for_binding(
         &self,
         session: SessionId,
         binding: &TurnBinding,
@@ -655,7 +651,7 @@ impl SessionEngine {
 
     /// Sample the current external and in-process catalog input generations.
     #[doc(hidden)]
-    pub(crate) fn catalog_input_generation(&self) -> Option<(u64, u64)> {
+    pub fn catalog_input_generation(&self) -> Option<(u64, u64)> {
         let files = self
             .catalog_refresh
             .as_ref()
@@ -672,7 +668,7 @@ impl SessionEngine {
     /// # Errors
     /// Returns discovery or runtime binding errors.
     #[doc(hidden)]
-    pub(crate) async fn rebind_round_catalog(
+    pub async fn rebind_round_catalog(
         &self,
         binding: &TurnBinding,
         observed: &mut Option<(u64, u64)>,
@@ -706,7 +702,7 @@ impl SessionEngine {
     }
 
     /// Mark catalog inputs dirty after a successful in-process mutation.
-    pub(crate) fn invalidate_catalog_inputs(&self) {
+    pub fn invalidate_catalog_inputs(&self) {
         if let Some(refresh) = &self.catalog_refresh {
             refresh.invalidate_inputs();
         }
@@ -829,7 +825,7 @@ pub struct BundleRefresh {
 impl SessionEngine {
     /// Tool schemas from the current effective runtime snapshot.
     #[must_use]
-    pub(crate) fn tool_schemas(&self) -> Vec<ToolSchema> {
+    pub fn tool_schemas(&self) -> Vec<ToolSchema> {
         self.runtime.tool_schemas()
     }
 
@@ -841,10 +837,7 @@ impl SessionEngine {
 
     /// Semantic fingerprint for a bound turn (tools + permissions + sources).
     #[must_use]
-    pub(crate) fn runtime_semantic_fingerprint_v1(
-        &self,
-        binding: &TurnBinding,
-    ) -> Option<[u8; 32]> {
+    pub fn runtime_semantic_fingerprint_v1(&self, binding: &TurnBinding) -> Option<[u8; 32]> {
         binding.semantic_fingerprint_v1(binding.scoped_permission().unwrap_or(&self.permission))
     }
 
@@ -890,11 +883,8 @@ impl SessionEngine {
     /// # Errors
     /// Propagates catalog refresh or bind failures.
     pub async fn bind_global_runtime(&self) -> Result<TurnBinding, CoreError> {
-        self.bind_scope_runtime(
-            &crate::engine::catalog_scope::CatalogScope::Global,
-            Path::new(""),
-        )
-        .await
+        self.bind_scope_runtime(&crate::catalog_scope::CatalogScope::Global, Path::new(""))
+            .await
     }
 
     /// Bind a fresh runtime for a Session in its catalog scope
@@ -936,10 +926,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns session lookup, trust or runtime binding errors.
-    pub(crate) async fn prepare_turn_runtime(
-        &self,
-        lease: &TurnLease,
-    ) -> Result<TurnBinding, CoreError> {
+    pub async fn prepare_turn_runtime(&self, lease: &TurnLease) -> Result<TurnBinding, CoreError> {
         let session = lease.session();
         if let Some(binding) = self.active_turn_binding(session) {
             return Ok(binding);
@@ -966,7 +953,7 @@ impl SessionEngine {
     ///
     /// # Errors
     /// Returns lineage lookup, trust or runtime binding errors.
-    pub(crate) async fn prepare_fenced_turn_runtime(
+    pub async fn prepare_fenced_turn_runtime(
         &self,
         lease: &TurnLease,
         parent: SessionId,
@@ -1065,7 +1052,7 @@ impl SessionEngine {
 
     /// The sources the catalog refresh skipped for `scope`
     /// ([`RuntimeCatalogRefresh::diagnostics`]); empty without a refresher.
-    pub(crate) async fn catalog_diagnostics(&self, scope: &CatalogScope) -> Vec<String> {
+    pub async fn catalog_diagnostics(&self, scope: &CatalogScope) -> Vec<String> {
         match &self.catalog_refresh {
             Some(refresh) => refresh.diagnostics(scope).await,
             None => Vec::new(),
@@ -1098,7 +1085,7 @@ impl SessionEngine {
     /// Every base-published bundle's declared API endpoints (the global
     /// view: Project bundles are listed only by
     /// [`Self::session_bundle_apis`]).
-    pub async fn bundle_apis(&self) -> Vec<crate::engine::bundle_apis::PublishedBundleApis> {
+    pub async fn bundle_apis(&self) -> Vec<crate::bundle_apis::PublishedBundleApis> {
         self.refresh_catalog_for_bundle_api().await;
         self.runtime.published_bundle_apis()
     }
@@ -1110,7 +1097,7 @@ impl SessionEngine {
     pub async fn session_bundle_apis(
         &self,
         session: SessionId,
-    ) -> Result<Vec<crate::engine::bundle_apis::PublishedBundleApis>, CoreError> {
+    ) -> Result<Vec<crate::bundle_apis::PublishedBundleApis>, CoreError> {
         Ok(self
             .acquire_session_catalog(session)
             .await?
@@ -1128,13 +1115,13 @@ impl SessionEngine {
     /// session scope, to no session for global scope).
     ///
     /// # Errors
-    /// [`crate::engine::BundleApiError`] for an unknown session, bundle, or endpoint,
+    /// [`crate::BundleApiError`] for an unknown session, bundle, or endpoint,
     /// a disallowed method, a malformed call, a process failure, or a store
     /// failure.
     pub async fn invoke_bundle_api(
         &self,
-        call: crate::engine::bundle_apis::BundleApiCall,
-    ) -> Result<crate::engine::bundle_apis::BundleApiOutcome, crate::engine::BundleApiError> {
+        call: crate::bundle_apis::BundleApiCall,
+    ) -> Result<crate::bundle_apis::BundleApiOutcome, crate::BundleApiError> {
         if let Some(session) = call.session
             && !self
                 .store
@@ -1142,7 +1129,7 @@ impl SessionEngine {
                 .await
                 .map_err(CoreError::from)?
         {
-            return Err(crate::engine::BundleApiError::SessionNotFound(session));
+            return Err(crate::BundleApiError::SessionNotFound(session));
         }
         let work = match call.session {
             Some(session) => Some(self.admit_session_scope_work(session).await?),
@@ -1156,7 +1143,7 @@ impl SessionEngine {
             Some(binding) => binding.bundle_apis(&call.bundle),
             None => self.runtime.bundle_apis(&call.bundle),
         };
-        let apis = apis.ok_or_else(|| crate::engine::BundleApiError::NotFound {
+        let apis = apis.ok_or_else(|| crate::BundleApiError::NotFound {
             bundle: call.bundle.clone(),
             scope: call.scope(),
             path: call.path.clone(),
@@ -1228,7 +1215,7 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     async fn refresh_scope_explicit(
         &self,
         runtime: &RuntimeRegistry,
-        scope: &crate::engine::catalog_scope::CatalogScope,
+        scope: &crate::catalog_scope::CatalogScope,
     ) -> Result<bool, CoreError> {
         self.refresh_scope(runtime, scope).await
     }
@@ -1246,7 +1233,7 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     async fn refresh_scope(
         &self,
         runtime: &RuntimeRegistry,
-        scope: &crate::engine::catalog_scope::CatalogScope,
+        scope: &crate::catalog_scope::CatalogScope,
     ) -> Result<bool, CoreError> {
         let _ = (runtime, scope);
         Ok(false)
@@ -1255,7 +1242,7 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     /// The sources the last refreshes skipped for `scope`, one line each in
     /// load order (`installed bundle <id>: <error>`, then
     /// `project bundle <dir>: <error>`).
-    async fn diagnostics(&self, scope: &crate::engine::catalog_scope::CatalogScope) -> Vec<String> {
+    async fn diagnostics(&self, scope: &crate::catalog_scope::CatalogScope) -> Vec<String> {
         let _ = scope;
         Vec::new()
     }

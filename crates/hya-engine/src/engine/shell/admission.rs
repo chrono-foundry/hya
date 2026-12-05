@@ -1,7 +1,7 @@
 use hya_native_v3_wire::domain::{Event, FinishReason, MessageId, PartId, Role, SessionId};
 
-use crate::core::error::CoreError;
-use crate::engine::engine::SessionEngine;
+use crate::engine::SessionEngine;
+use hya_core::CoreError;
 
 impl SessionEngine {
     pub(super) async fn admit_shell_user_message(

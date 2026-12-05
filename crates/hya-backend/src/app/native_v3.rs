@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::core::CoreError;
-use crate::engine::{
+use hya_bundle::Bundle;
+use hya_core::CoreError;
+use hya_engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     SourceApi,
 };
-use hya_bundle::Bundle;
 use hya_native_v3_wire::domain::Event;
 use hya_native_v3_wire::{
     dispatch::bundle::bundle_api,

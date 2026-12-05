@@ -19,7 +19,7 @@ use hya_native_v3_wire::domain::{
 };
 
 use super::SessionEngine;
-use crate::core::error::CoreError;
+use hya_core::CoreError;
 
 /// How long a graceful stop waits for cancelled turns to end on their own
 /// before closing whatever is still open itself.
@@ -47,8 +47,7 @@ pub(crate) fn error_cause(error: &CoreError) -> Option<FinishCause> {
 pub(crate) fn error_code(error: &CoreError) -> &'static str {
     match error {
         CoreError::Provider(error)
-            if crate::engine::ModelFailureClass::of(error)
-                == crate::engine::ModelFailureClass::Auth =>
+            if crate::ModelFailureClass::of(error) == crate::ModelFailureClass::Auth =>
         {
             "provider_auth"
         }
@@ -151,12 +150,12 @@ impl SessionEngine {
     /// Cancel `session`'s in-flight turn with `cause: user_cancel`. `false`
     /// when it had no active turn. [`stop_user_turn`](Self::stop_user_turn)
     /// also runs the `turn.stop` hooks and cancels the turns below it.
-    pub(crate) fn cancel_user_turn(&self, session: SessionId) -> bool {
+    pub fn cancel_user_turn(&self, session: SessionId) -> bool {
         self.cancel_turn(session, FinishCause::UserCancel)
     }
 
     /// Signal an active turn only if its current assistant message matches.
-    pub(crate) fn cancel_user_turn_matching(&self, session: SessionId, message: MessageId) -> bool {
+    pub fn cancel_user_turn_matching(&self, session: SessionId, message: MessageId) -> bool {
         self.turn_gate
             .cancel_matching(session, FinishCause::UserCancel, Some(message))
     }
@@ -169,7 +168,7 @@ impl SessionEngine {
 
     /// Capture active leases now and return the deferred stop work for those leases.
     /// The caller signals the root separately before polling the returned future.
-    pub(crate) fn finish_user_stop(
+    pub fn finish_user_stop(
         self: &Arc<Self>,
         session: SessionId,
     ) -> impl Future<Output = ()> + Send + 'static {
@@ -189,7 +188,7 @@ impl SessionEngine {
         let mut cancelled = match self.session_hook_dispatcher(session) {
             Some(hooks) => {
                 hooks
-                    .turn_stop(crate::engine::hooks::NativeTurnStopInput {
+                    .turn_stop(crate::hooks::NativeTurnStopInput {
                         session,
                         cause: FinishCause::UserCancel,
                     })
@@ -237,15 +236,15 @@ impl SessionEngine {
     }
 
     /// The `run.headless` pending-work lines for `session` at `phase`.
-    pub(crate) async fn headless_run_lines(
+    pub async fn headless_run_lines(
         &self,
         session: SessionId,
-        phase: crate::engine::hooks::HeadlessRunPhase,
+        phase: crate::hooks::HeadlessRunPhase,
     ) -> Vec<String> {
         match self.session_hook_dispatcher(session) {
             Some(hooks) => {
                 hooks
-                    .headless_run(crate::engine::hooks::NativeHeadlessRunInput { session, phase })
+                    .headless_run(crate::hooks::NativeHeadlessRunInput { session, phase })
                     .await
             }
             None => Vec::new(),
@@ -289,7 +288,7 @@ impl SessionEngine {
 
     /// Wait for a session's turn owner to leave, without synthesizing terminal
     /// events or treating a still-running writer as settled.
-    pub(crate) async fn wait_turn_idle(&self, session: SessionId, deadline: Duration) -> bool {
+    pub async fn wait_turn_idle(&self, session: SessionId, deadline: Duration) -> bool {
         self.turn_gate
             .wait_released(session, tokio::time::Instant::now() + deadline)
             .await
@@ -310,7 +309,7 @@ impl SessionEngine {
 
     /// The cause of the drain [`begin_drain`](Self::begin_drain) started, if any.
     #[must_use]
-    pub(crate) fn drain_cause(&self) -> Option<FinishCause> {
+    pub fn drain_cause(&self) -> Option<FinishCause> {
         self.turn_gate.draining()
     }
 
@@ -321,11 +320,7 @@ impl SessionEngine {
     /// cause }`, open tool parts errored),
     /// and waits up to `deadline` for them to end. A turn still running at the
     /// deadline has its open messages closed here instead.
-    pub(crate) async fn drain_turns(
-        &self,
-        cause: FinishCause,
-        deadline: Duration,
-    ) -> TurnDrainReport {
+    pub async fn drain_turns(&self, cause: FinishCause, deadline: Duration) -> TurnDrainReport {
         let cancelled = self.turn_gate.begin_drain(cause);
         let until = tokio::time::Instant::now() + deadline;
         let mut report = TurnDrainReport {

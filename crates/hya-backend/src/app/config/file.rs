@@ -3,9 +3,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::engine::{CategoryEntry, CategoryRegistry, StreamGovernorPolicy, TokenAccountingMode};
 use anyhow::Context as _;
 use hya_bundle::BuiltinBundleSelection;
+use hya_engine::{CategoryEntry, CategoryRegistry, StreamGovernorPolicy, TokenAccountingMode};
 use hya_plugin::config::PluginEntry;
 use hya_plugin::mcp::McpServerConfig;
 use hya_provider::ReasoningEffort;
@@ -90,7 +90,7 @@ pub(crate) struct FileConfig {
     #[serde(default)]
     pub(super) provider_retry: Option<ProviderRetryFile>,
     /// Directory and Project catalog scope cache limits (`catalog_scopes` block).
-    /// Absent → [`crate::engine::CatalogScopeCacheConfig`] defaults.
+    /// Absent → [`hya_engine::CatalogScopeCacheConfig`] defaults.
     #[serde(default)]
     catalog_scopes: Option<CatalogScopesFile>,
     /// Context-window settings (`context:` block).
@@ -247,7 +247,7 @@ impl EngineSettings {
         categories: &CategoryRegistry,
         is_servable: impl Fn(&hya_native_v3_wire::domain::ModelRef) -> bool,
     ) -> anyhow::Result<(
-        crate::engine::AgentModelConfiguration,
+        hya_engine::AgentModelConfiguration,
         BTreeMap<String, ReasoningEffort>,
     )> {
         let (mut models, efforts) =
@@ -281,7 +281,7 @@ impl EngineSettings {
             .and_then(ReasoningEffort::parse)
     }
 
-    pub(crate) fn scopes(&self) -> crate::engine::CatalogScopeCacheConfig {
+    pub(crate) fn scopes(&self) -> hya_engine::CatalogScopeCacheConfig {
         resolve_catalog_scope_cache(self.file.catalog_scopes.as_ref())
     }
 
@@ -645,7 +645,7 @@ pub(super) fn resolve_mcp(file: &FileConfig) -> anyhow::Result<BTreeMap<String, 
 }
 
 /// Resolve the live EventBus capacity: `HYA_EVENT_BUS_CAPACITY` if set and valid,
-/// otherwise the raised [`crate::engine::bus::DEFAULT_BUS_CAPACITY`]. A larger buffer keeps
+/// otherwise the raised [`hya_engine::bus::DEFAULT_BUS_CAPACITY`]. A larger buffer keeps
 /// 100+ concurrently-streaming subagents from lagging subscribers into a resync.
 #[must_use]
 pub(crate) fn resolve_event_bus_capacity() -> usize {
@@ -655,7 +655,7 @@ pub(crate) fn resolve_event_bus_capacity() -> usize {
     {
         return parsed;
     }
-    crate::engine::bus::DEFAULT_BUS_CAPACITY
+    hya_engine::bus::DEFAULT_BUS_CAPACITY
 }
 
 /// A role declaration accepts a model/alias or an ordered candidate list.
@@ -718,9 +718,9 @@ fn expand_role<'a>(
 /// absent fields keep the engine defaults.
 fn resolve_catalog_scope_cache(
     file: Option<&CatalogScopesFile>,
-) -> crate::engine::CatalogScopeCacheConfig {
-    let defaults = crate::engine::CatalogScopeCacheConfig::default();
-    crate::engine::CatalogScopeCacheConfig {
+) -> hya_engine::CatalogScopeCacheConfig {
+    let defaults = hya_engine::CatalogScopeCacheConfig::default();
+    hya_engine::CatalogScopeCacheConfig {
         max_directory_scopes: file
             .and_then(|f| f.directory_max.or(f.max))
             .unwrap_or(defaults.max_directory_scopes),

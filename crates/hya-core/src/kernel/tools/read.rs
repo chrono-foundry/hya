@@ -1,4 +1,4 @@
-//! Standard `read` tool for `crate::core`.
+//! Standard `read` tool for `hya-core`.
 //!
 //! Reads UTF-8 text files, directories, images (PNG, JPEG, GIF, WebP), internal
 //! handles (`artifact://`, `skill://`, `local://`), and dynamic custom URI
@@ -12,8 +12,8 @@ use std::io::{BufRead, BufReader, Read as _};
 use std::path::Path;
 
 use super::media::{decode_image, max_image_attachment_bytes, sniff_image_mime};
-use crate::core::line_window::{BUFFER_BYTES, read_line_window};
-use crate::core::output_cap::{
+use crate::line_window::{BUFFER_BYTES, read_line_window};
+use crate::output_cap::{
     cap_tool_output_with_policy, json_char_len, serialized_string_len,
     serialized_string_len_bounded, serialized_string_len_within,
 };

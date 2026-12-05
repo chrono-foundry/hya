@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use hya_backend::core::CoreError;
-use hya_backend::core::kernel::{DeadlineCut, Emit, round};
+use hya_core::CoreError;
+use hya_core::kernel::{DeadlineCut, Emit, round};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
     ToolName,

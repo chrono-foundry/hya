@@ -9,9 +9,9 @@ use axum::routing::{get, post};
 
 use super::Json;
 
-use crate::engine::CreateSession;
 use crate::server::ServerState;
 use hya_api::v2 as pb;
+use hya_engine::CreateSession;
 use hya_native_v3_wire::domain::SessionId;
 
 use super::V2Error;
@@ -109,7 +109,7 @@ struct Placement {
     session: SessionId,
     parent: Option<SessionId>,
     workdir: String,
-    scope: crate::engine::CatalogScope,
+    scope: hya_engine::CatalogScope,
     kind: hya_native_v3_wire::domain::SessionKind,
 }
 
@@ -165,7 +165,7 @@ async fn session_placement(
         return Ok(Placement {
             session,
             parent: None,
-            scope: crate::engine::CatalogScope::Directory(workdir.clone().into()),
+            scope: hya_engine::CatalogScope::Directory(workdir.clone().into()),
             workdir,
             kind: hya_native_v3_wire::domain::SessionKind::Temporary,
         });
@@ -178,7 +178,7 @@ async fn session_placement(
             .ok_or_else(|| V2Error::internal("project has no roots"))?;
         let workdir = super::project::canonical_workdir(raw_workdir)?;
         let inside = project.roots.iter().any(|root| {
-            crate::engine::catalog_scope::canonical_project_path(std::path::Path::new(root))
+            hya_engine::catalog_scope::canonical_project_path(std::path::Path::new(root))
                 .is_ok_and(|root| std::path::Path::new(&workdir).starts_with(root))
         });
         if !inside {
@@ -205,7 +205,7 @@ async fn session_placement(
     if request.temp_chat {
         // A temp chat leaves nothing behind: it joins a Project, never registers one.
         super::project::check_trust(st, &workdir)?;
-        let project = crate::engine::catalog_scope::resolve_project(
+        let project = hya_engine::catalog_scope::resolve_project(
             st.engine.store(),
             std::path::Path::new(&workdir),
         )
@@ -228,7 +228,7 @@ async fn session_placement(
     Ok(Placement {
         session,
         parent: None,
-        scope: crate::engine::CatalogScope::Project {
+        scope: hya_engine::CatalogScope::Project {
             id: project.id,
             roots: project.roots.into_iter().map(Into::into).collect(),
         },
@@ -241,14 +241,14 @@ fn checked_scope(
     st: &ServerState,
     workdir: &str,
     project: Option<hya_store::Project>,
-) -> Result<crate::engine::CatalogScope, V2Error> {
+) -> Result<hya_engine::CatalogScope, V2Error> {
     super::project::check_placement(st, workdir, project.as_ref().map_or(&[], |p| &p.roots))?;
     Ok(match project {
-        Some(project) => crate::engine::CatalogScope::Project {
+        Some(project) => hya_engine::CatalogScope::Project {
             id: project.id,
             roots: project.roots.into_iter().map(Into::into).collect(),
         },
-        None => crate::engine::CatalogScope::Directory(workdir.into()),
+        None => hya_engine::CatalogScope::Directory(workdir.into()),
     })
 }
 
@@ -328,12 +328,12 @@ async fn projection_info_at(
             .map(|value| value.as_str().to_string())
             .unwrap_or_default();
         info.effort_source = match source {
-            crate::engine::EffortSource::Suffix => pb::EffortSource::Suffix,
-            crate::engine::EffortSource::Agent => pb::EffortSource::Agent,
-            crate::engine::EffortSource::Preference => pb::EffortSource::Preference,
-            crate::engine::EffortSource::ModelDefault => pb::EffortSource::ModelDefault,
-            crate::engine::EffortSource::GlobalDefault => pb::EffortSource::GlobalDefault,
-            crate::engine::EffortSource::None => pb::EffortSource::None,
+            hya_engine::EffortSource::Suffix => pb::EffortSource::Suffix,
+            hya_engine::EffortSource::Agent => pb::EffortSource::Agent,
+            hya_engine::EffortSource::Preference => pb::EffortSource::Preference,
+            hya_engine::EffortSource::ModelDefault => pb::EffortSource::ModelDefault,
+            hya_engine::EffortSource::GlobalDefault => pb::EffortSource::GlobalDefault,
+            hya_engine::EffortSource::None => pb::EffortSource::None,
         } as i32;
     }
     info.busy = st.is_busy(session);
@@ -440,7 +440,7 @@ async fn apply_session_update(
     // Validate the mode before applying any other field, so an unknown mode
     // leaves the session unchanged.
     if let Some(mode) = request.permission_mode.as_deref()
-        && crate::engine::SessionPermissionMode::parse(mode).is_none()
+        && hya_engine::SessionPermissionMode::parse(mode).is_none()
     {
         return Err(V2Error::invalid_argument(format!(
             "unknown permission mode: {mode:?}"
@@ -502,7 +502,7 @@ async fn apply_session_update(
             .set_permission_mode(session, &mode)
             .await
             .map_err(|error| match error {
-                crate::core::CoreError::Invalid(message) => V2Error::invalid_argument(message),
+                hya_core::CoreError::Invalid(message) => V2Error::invalid_argument(message),
                 other => V2Error::from(other),
             })?;
         st.permission_requests
@@ -527,9 +527,9 @@ async fn apply_session_update(
     Ok(Json(projection_info(st, session).await?))
 }
 
-fn archive_error(error: crate::core::CoreError) -> V2Error {
+fn archive_error(error: hya_core::CoreError) -> V2Error {
     match error {
-        crate::core::CoreError::Invalid(message) => V2Error::invalid_argument(message),
+        hya_core::CoreError::Invalid(message) => V2Error::invalid_argument(message),
         other => V2Error::from(other),
     }
 }
@@ -578,20 +578,20 @@ async fn fork_session(
     };
     checked_scope(&st, &workdir, project)?;
     let at = if !request.message_id.is_empty() {
-        crate::engine::ForkAt::Message(parse_message(&request.message_id)?)
+        hya_engine::ForkAt::Message(parse_message(&request.message_id)?)
     } else if request.until_seq > 0 {
-        crate::engine::ForkAt::UntilSeq(request.until_seq)
+        hya_engine::ForkAt::UntilSeq(request.until_seq)
     } else {
-        crate::engine::ForkAt::Head
+        hya_engine::ForkAt::Head
     };
-    let before = crate::engine::fork_cut(&envs, &projection, at).map_err(|error| match error {
-        crate::engine::ForkError::MessageNotFound(_) => {
+    let before = hya_engine::fork_cut(&envs, &projection, at).map_err(|error| match error {
+        hya_engine::ForkError::MessageNotFound(_) => {
             V2Error::new(hya_api::error::Code::NotFound, error.to_string())
         }
-        crate::engine::ForkError::NotUserMessage(_) => V2Error::invalid_argument(error.to_string()),
+        hya_engine::ForkError::NotUserMessage(_) => V2Error::invalid_argument(error.to_string()),
     })?;
     let prompt_text = match at {
-        crate::engine::ForkAt::Message(cut) => projection
+        hya_engine::ForkAt::Message(cut) => projection
             .session
             .messages
             .iter()
@@ -701,7 +701,7 @@ async fn compact_session(
                     _ => None,
                 })
                 .ok_or_else(|| {
-                    V2Error::from(crate::core::CoreError::Invalid(
+                    V2Error::from(hya_core::CoreError::Invalid(
                         "compaction record missing".to_string(),
                     ))
                 })?;
@@ -711,7 +711,7 @@ async fn compact_session(
                 strategy: strategy.as_str().to_owned(),
             }))
         }
-        Err(crate::core::CoreError::Invalid(message)) if message == "session not found" => {
+        Err(hya_core::CoreError::Invalid(message)) if message == "session not found" => {
             Err(V2Error::session_not_found(&id))
         }
         Err(other) => Err(V2Error::from(other)),
@@ -727,7 +727,7 @@ async fn summarize_session(
         Ok(summary) => Ok(Json(pb::SummarizeSessionResponse {
             summary_message: summary.to_string(),
         })),
-        Err(crate::core::CoreError::Invalid(message)) if message == "session not found" => {
+        Err(hya_core::CoreError::Invalid(message)) if message == "session not found" => {
             Err(V2Error::session_not_found(&id))
         }
         Err(other) => Err(V2Error::from(other)),
@@ -752,10 +752,10 @@ async fn refresh_session_context(
     let _run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
     match st.engine.refresh_initial_context(session).await {
         Ok(pending) => Ok(Json(pb::RefreshSessionContextResponse { pending })),
-        Err(crate::core::CoreError::Invalid(message)) if message == "session busy" => {
+        Err(hya_core::CoreError::Invalid(message)) if message == "session busy" => {
             Err(V2Error::session_busy())
         }
-        Err(crate::core::CoreError::Invalid(message)) if message == "session not found" => {
+        Err(hya_core::CoreError::Invalid(message)) if message == "session not found" => {
             Err(V2Error::session_not_found(&id))
         }
         Err(other) => Err(V2Error::from(other)),
@@ -776,9 +776,9 @@ async fn revert_session(
         ));
     }
     let target = if request.message_id.is_empty() {
-        crate::engine::RevertTarget::LastUserMessage
+        hya_engine::RevertTarget::LastUserMessage
     } else {
-        crate::engine::RevertTarget::Message(parse_message(&request.message_id)?)
+        hya_engine::RevertTarget::Message(parse_message(&request.message_id)?)
     };
     if st.is_busy(session) {
         return Err(V2Error::session_busy());
@@ -802,8 +802,8 @@ async fn revert_session(
     }))
 }
 
-fn revert_error(error: crate::engine::RevertError) -> V2Error {
-    use crate::engine::RevertError as E;
+fn revert_error(error: hya_engine::RevertError) -> V2Error {
+    use hya_engine::RevertError as E;
     match error {
         E::SessionNotFound => {
             V2Error::new(hya_api::error::Code::SessionNotFound, error.to_string())
