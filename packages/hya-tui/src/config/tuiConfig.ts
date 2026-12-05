@@ -36,7 +36,7 @@ export interface ResolvedTuiConfig { preferences: DeclarativePreferences; panes:
 
 const isTable = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 const parseMsg = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^TOML Parse error:\s*/, "")
-export const tuiConfigPath = (env: Record<string, string | undefined>) => env[tuiTomlEnv] || join(hyaConfigDir(env) ?? ".config/hya", "tui.toml")
+export const tuiConfigPath = (env: Record<string, string | undefined>) => env[tuiTomlEnv] || (env.HYA_TUI_CONFIG ? join(dirname(env.HYA_TUI_CONFIG), "tui.toml") : join(hyaConfigDir(env) ?? ".config/hya", "tui.toml"))
 export function tomlErrorLine(source: string, message: string): number | undefined {
   const lines = source.split("\n")
   for (let n = 1; n <= Math.min(lines.length, 2000); n++) { try { Bun.TOML.parse(`${lines.slice(0, n).join("\n")}\n`) } catch (e) { if (parseMsg(e) === message) return n } }
@@ -152,7 +152,7 @@ const validators: Record<keyof TuiPreferences, (v: unknown) => boolean> = {
   extensionEnabled: isBoolMap, extensionSandbox: (v) => sandboxPolicies.includes(v as SandboxPolicy), extensionTrusted: isBoolMap,
   seenNotices: (v) => Array.isArray(v) && v.every((x) => typeof x === "string"),
 }
-export const preferencesPath = (env: Record<string, string | undefined>) => env[preferencesEnv] || join(hyaStateDir(env) ?? ".local/state/hya", "tui-state.json")
+export const preferencesPath = (env: Record<string, string | undefined>) => env[preferencesEnv] || env.HYA_TUI_CONFIG || join(hyaStateDir(env) ?? ".local/state/hya", "tui-state.json")
 function readRaw(path: string): Record<string, unknown> | undefined | null {
   let text: string; try { text = readFileSync(path, "utf8") } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null }
   try { const v: unknown = JSON.parse(text); return isTable(v) ? v : null } catch { return null }

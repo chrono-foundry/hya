@@ -1,8 +1,12 @@
-import { readFileSync, rmSync, writeFileSync } from "node:fs"
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { constants } from "node:os"
 
-const markFile = process.env.HYA_STARTUP_MARKS_FILE
-export const startupMark = (name: string, detail?: string) => { if (!markFile) return; try { writeFileSync(markFile, `${JSON.stringify({ name, ts_ms: Date.now(), ...(detail ? { detail } : {}) })}\n`, { flag: "a" }) } catch {} }
+export function startupMark(mark: string, detail?: string): void {
+  const path = process.env.HYA_STARTUP_TRACE_FILE
+  if (!path) return
+  const wall_ms = performance.timeOrigin + performance.now()
+  try { appendFileSync(path, `${JSON.stringify({ hya_startup: true, mark, wall_ms, pid: process.pid, ...(detail ? { detail } : {}) })}\n`) } catch {}
+}
 
 export const supervisedEnv = "HYA_TUI_SUPERVISED", reloadExitCode = 75, reloadFileEnv = "HYA_TUI_RELOAD_FILE", supervisorEnv = "HYA_TUI_SUPERVISOR", reloadStateEnv = "HYA_TUI_RELOAD"
 export interface Draft { text: string; cursor: number }

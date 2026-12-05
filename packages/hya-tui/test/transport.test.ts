@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createController, createDebounce, createReconnector, createSessionKeeper, SessionViews } from "../src/app/controller"
 import { bridgeArgv, bridgeEnv, connectOrStart, containsRelayLink, databasePaths, findRunningServer, historyEntry, initialSessionId, looksLikeRelayLink, parseBridgeReady, parseConnectRemote, parseDiscovery, probeHealth, redactRelayLinks, resolveHyaBinary, startBridge, takeServerToken, type BridgeProcess } from "../src/cli"
 import { bridgeTokenHeaders, HttpError, HyaClient, parseApiCommand, SseDecoder } from "../src/client"
+import { preferencesPath, tuiConfigPath } from "../src/config/tuiConfig"
 import { GrpcHyaClient, resolveGrpcOperation } from "../src/grpc_client"
-import { parseReloadRequest, reloadArguments, requestReload, supervise, takeReloadState, takeSupervision } from "../src/reload"
+import { parseReloadRequest, reloadArguments, requestReload, startupMark, supervise, takeReloadState, takeSupervision } from "../src/reload"
 import { createAppStore } from "../src/state/store"
 import { tuiVersion } from "../src/version"
 
@@ -377,5 +378,29 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     expect(store.state.messages.map((m) => m.id)).toEqual(["m1", "m2"])
     expect(store.state.hasOlderMessages).toBe(false)
     ctrl.dispose()
+  })
+
+  test("HYA_TUI_CONFIG fallback for tuiConfigPath/preferencesPath and startupMark trace contract", () => {
+    const legacy = "/tmp/e2e/config/hya/tui.json"
+    expect(preferencesPath({ HYA_TUI_CONFIG: legacy })).toBe(legacy)
+    expect(preferencesPath({ HYA_TUI_STATE: "/tmp/state.json", HYA_TUI_CONFIG: legacy })).toBe("/tmp/state.json")
+    expect(tuiConfigPath({ HYA_TUI_CONFIG: legacy })).toBe("/tmp/e2e/config/hya/tui.toml")
+    expect(tuiConfigPath({ HYA_TUI_TOML: "/tmp/custom.toml", HYA_TUI_CONFIG: legacy })).toBe("/tmp/custom.toml")
+
+    const trace = join(tempDir(), "trace.jsonl")
+    const prev = process.env.HYA_STARTUP_TRACE_FILE
+    process.env.HYA_STARTUP_TRACE_FILE = trace
+    try {
+      startupMark("tui_app_entry")
+      startupMark("tui_extensions_loaded", "hya/basic-tui-components")
+    } finally {
+      if (prev === undefined) delete process.env.HYA_STARTUP_TRACE_FILE
+      else process.env.HYA_STARTUP_TRACE_FILE = prev
+    }
+    const entries = readFileSync(trace, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>)
+    expect(entries).toHaveLength(2)
+    expect(entries[0]).toMatchObject({ hya_startup: true, mark: "tui_app_entry", pid: process.pid })
+    expect(typeof entries[0]?.wall_ms).toBe("number")
+    expect(entries[1]).toMatchObject({ hya_startup: true, mark: "tui_extensions_loaded", detail: "hya/basic-tui-components", pid: process.pid })
   })
 })
