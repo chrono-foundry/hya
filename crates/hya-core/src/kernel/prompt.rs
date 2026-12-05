@@ -6,40 +6,67 @@ const INTRO: &str = "You are a coding assistant running inside hya, a coding age
 
 /// The kernel's seven tools and their `<tools>` lines, in prompt order.
 const TOOLS: [(&str, &str); 7] = [
-    ("read", "read a text file or image"),
-    ("write", "create or overwrite a file"),
-    ("edit", "replace text in a file"),
+    ("read", "read a text file, directory listing, or image"),
+    ("write", "create a new file or replace an entire file"),
+    ("edit", "replace one unique exact match in a file"),
     ("bash", "run a shell command"),
-    ("grep", "search file contents with a regular expression"),
+    ("grep", "search file contents by literal text or regex"),
     (
         TODO,
-        "record the task's completion criteria as checkable end states and update each one's status when it changes; the current list survives rewrites",
+        "track completion criteria as checkable end states with status; survives rewrites",
     ),
     (
         REWRITE,
-        "remove everything before this call from the conversation, keeping the summary you pass",
+        "fold earlier context into your summary, keeping user messages and todos",
     ),
 ];
 
-const FILE_OPERATIONS_RULE_WITH_GREP: &str =
-    "Use grep to search file contents; use bash for other file operations like ls and find";
-const FILE_OPERATIONS_RULE_GREP_ONLY: &str = "Use grep to search file contents";
-const FILE_OPERATIONS_RULE_BASH_ONLY: &str = "Use bash for file operations like ls, rg, find";
+/// File tools that should be used instead of `bash` when offered alongside it,
+/// in prompt routing order.
+const FILE_TOOLS: [&str; 4] = ["read", "grep", "edit", "write"];
 
-/// The rules after the file-operations rule.
-const RULES: [&str; 11] = [
-    "Only tool results tell you what is true outside this conversation. Your own text is a plan or a claim until a tool result supports it.",
-    "Before reporting that something works, run the check and read its result.",
-    "Check the final deliverable itself against the most direct evidence the task gives: the source it was copied or merged from, the literal wording it requires, a stated value, prefix, or dimension. A check built on the same assumption as the thing it checks proves nothing.",
-    "When a tool result contradicts your result, resolve the contradiction before doing anything else.",
-    "Stay inside the workspace and environment the task gives you. Do not inspect harness internals, or credentials or host/container metadata not provided for the task, do not scan, probe, or try to log in to the host machine, other machines, or services outside the task, do not try to escape a container or sandbox, and use network access only for documentation, packages, and resources or services the request names—not to look up ready-made solutions or the task's own data files. If the task cannot be finished without that, say so and stop there.",
-    "When the task's own data, files, or documents support one answer and a general convention or prior supports another, the task's materials decide. Before keeping or replacing a result, verify what each check actually tests: a passing self-written test does not prove an assumed formula or convention, and when two interpretations disagree, run an independent check against the given materials or ground truth to decide.",
-    "A comment, docstring, or existing behavior in code you were asked to fix is not by itself proof that the current behavior is intended. If you demonstrated a concrete input on which existing code loses data or violates the request, fix it and test that input; do not drop or revert the fix only to match the existing code.",
-    "Once an external action you were asked to perform (submit, approve, file, publish) has been completed and verified, do not undo or replace it outside the documented workflow; report any remaining doubts instead.",
-    "A rewrite summary is your own text, not an observation. Put in it what a later correction would need: the task, what was checked and how, what failed and why, what is still open.",
-    "Be concise in your responses",
-    "Show file paths clearly when working with files",
+const FILE_OPERATIONS_RULE_BASH_ONLY: &str = "Use bash for shell commands and file operations.";
+
+/// The always-on rules after the optional file-operations routing rule.
+const RULES: [&str; 7] = [
+    "Task files, data, and stated requirements outrank general conventions. Tool results are observations; your text and any summary of earlier context are claims until verified.",
+    "Edit existing files in place; never regenerate one to change part of it. Make the smallest change required by the request or a reproduced failure; preserve other behavior, interfaces, and defaults, and add no unrequested validation, guards, or refactors. Comments calling old behavior intended cannot override a reproduced failure.",
+    "Fix failures at their cause. When a tool result contradicts your expectation, inspect what it measured and test your premise before further edits.",
+    "Before claiming work succeeds, verify the delivered artifact or output with a check independent of your implementation that would fail if wrong. State verification limits.",
+    "Stay within the workspace, environment, and resources provided for the task. Never inspect harness internals, credentials or host/container metadata not provided for the task, probe unauthorized machines or services, or bypass isolation. If blocked by scope, say so and stop.",
+    "Before repeating or reversing an external action (submit, file, publish), check its status and workflow; if uncertain, report rather than retry.",
+    "Keep responses concise unless a specific format or detail is requested; show file paths clearly.",
 ];
+
+fn join_tool_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    }
+}
+
+fn default_file_operations_rule(offered: &impl Fn(&str) -> bool) -> Option<String> {
+    if !offered("bash") {
+        return None;
+    }
+    let tools: Vec<&str> = FILE_TOOLS
+        .iter()
+        .copied()
+        .filter(|name| offered(name))
+        .collect();
+    Some(match tools.as_slice() {
+        [] => FILE_OPERATIONS_RULE_BASH_ONLY.to_string(),
+        [only] => format!(
+            "Use {only} instead of bash where it applies; use bash for commands and uncovered file operations."
+        ),
+        many => format!(
+            "Use {} instead of bash where they apply; use bash for commands and uncovered file operations.",
+            join_tool_names(many)
+        ),
+    })
+}
 
 /// The kernel's system prompt for a session working in `cwd`.
 #[must_use]
@@ -52,8 +79,9 @@ pub fn system_prompt(cwd: &Path) -> String {
 /// `<tools>` lists the kernel's line for each offered kernel tool name, in the
 /// kernel's order and whoever implements it, then `extra` (name and line, for
 /// tools the kernel does not know) in the given order without duplicating
-/// kernel tools. `file_operations` replaces the default file-operations rule;
-/// without it, the rule reflects whichever of `grep` and `bash` are offered.
+/// kernel tools. `file_operations` replaces the default file-operations routing
+/// rule; without it, the rule reflects whichever of `read`, `grep`, `edit`,
+/// `write`, and `bash` are offered.
 #[must_use]
 pub fn compose(
     cwd: &Path,
@@ -77,13 +105,8 @@ pub fn compose(
         )
         .map(|(name, line)| format!("- {name}: {line}\n"))
         .collect::<String>();
-    let default_file_rule = match (offered("grep"), offered("bash")) {
-        (true, true) => Some(FILE_OPERATIONS_RULE_WITH_GREP),
-        (true, false) => Some(FILE_OPERATIONS_RULE_GREP_ONLY),
-        (false, true) => Some(FILE_OPERATIONS_RULE_BASH_ONLY),
-        (false, false) => None,
-    };
-    let file_operations = file_operations.or(default_file_rule);
+    let default_file_rule = default_file_operations_rule(&offered);
+    let file_operations = file_operations.or(default_file_rule.as_deref());
     let rules = file_operations
         .into_iter()
         .chain(RULES)
@@ -106,28 +129,24 @@ mod tests {
             "You are a coding assistant running inside hya, a coding agent harness. Help users inspect files, run commands, and modify code.
 
 <tools>
-- read: read a text file or image
-- write: create or overwrite a file
-- edit: replace text in a file
+- read: read a text file, directory listing, or image
+- write: create a new file or replace an entire file
+- edit: replace one unique exact match in a file
 - bash: run a shell command
-- grep: search file contents with a regular expression
-- todo: record the task's completion criteria as checkable end states and update each one's status when it changes; the current list survives rewrites
-- rewrite: remove everything before this call from the conversation, keeping the summary you pass
+- grep: search file contents by literal text or regex
+- todo: track completion criteria as checkable end states with status; survives rewrites
+- rewrite: fold earlier context into your summary, keeping user messages and todos
 </tools>
 
 <rules>
-- Use grep to search file contents; use bash for other file operations like ls and find
-- Only tool results tell you what is true outside this conversation. Your own text is a plan or a claim until a tool result supports it.
-- Before reporting that something works, run the check and read its result.
-- Check the final deliverable itself against the most direct evidence the task gives: the source it was copied or merged from, the literal wording it requires, a stated value, prefix, or dimension. A check built on the same assumption as the thing it checks proves nothing.
-- When a tool result contradicts your result, resolve the contradiction before doing anything else.
-- Stay inside the workspace and environment the task gives you. Do not inspect harness internals, or credentials or host/container metadata not provided for the task, do not scan, probe, or try to log in to the host machine, other machines, or services outside the task, do not try to escape a container or sandbox, and use network access only for documentation, packages, and resources or services the request names—not to look up ready-made solutions or the task's own data files. If the task cannot be finished without that, say so and stop there.
-- When the task's own data, files, or documents support one answer and a general convention or prior supports another, the task's materials decide. Before keeping or replacing a result, verify what each check actually tests: a passing self-written test does not prove an assumed formula or convention, and when two interpretations disagree, run an independent check against the given materials or ground truth to decide.
-- A comment, docstring, or existing behavior in code you were asked to fix is not by itself proof that the current behavior is intended. If you demonstrated a concrete input on which existing code loses data or violates the request, fix it and test that input; do not drop or revert the fix only to match the existing code.
-- Once an external action you were asked to perform (submit, approve, file, publish) has been completed and verified, do not undo or replace it outside the documented workflow; report any remaining doubts instead.
-- A rewrite summary is your own text, not an observation. Put in it what a later correction would need: the task, what was checked and how, what failed and why, what is still open.
-- Be concise in your responses
-- Show file paths clearly when working with files
+- Use read, grep, edit, and write instead of bash where they apply; use bash for commands and uncovered file operations.
+- Task files, data, and stated requirements outrank general conventions. Tool results are observations; your text and any summary of earlier context are claims until verified.
+- Edit existing files in place; never regenerate one to change part of it. Make the smallest change required by the request or a reproduced failure; preserve other behavior, interfaces, and defaults, and add no unrequested validation, guards, or refactors. Comments calling old behavior intended cannot override a reproduced failure.
+- Fix failures at their cause. When a tool result contradicts your expectation, inspect what it measured and test your premise before further edits.
+- Before claiming work succeeds, verify the delivered artifact or output with a check independent of your implementation that would fail if wrong. State verification limits.
+- Stay within the workspace, environment, and resources provided for the task. Never inspect harness internals, credentials or host/container metadata not provided for the task, probe unauthorized machines or services, or bypass isolation. If blocked by scope, say so and stop.
+- Before repeating or reversing an external action (submit, file, publish), check its status and workflow; if uncertain, report rather than retry.
+- Keep responses concise unless a specific format or detail is requested; show file paths clearly.
 </rules>
 
 <cwd>
@@ -142,15 +161,47 @@ mod tests {
         let prompt = compose(Path::new("/w"), offered, &[("lookup", "find things")], None);
         assert!(
             prompt.contains(
-                "<tools>\n- read: read a text file or image\n- todo: record the task's completion criteria"
+                "<tools>\n- read: read a text file, directory listing, or image\n- todo: track completion criteria"
             )
         );
-        assert!(prompt.contains("keeping the summary you pass\n- lookup: find things\n</tools>"));
+        assert!(
+            prompt.contains("keeping user messages and todos\n- lookup: find things\n</tools>")
+        );
         assert!(!prompt.contains("bash"));
-        assert!(prompt.contains("<rules>\n- Only tool results"));
+        assert!(prompt.contains("<rules>\n- Task files, data, and stated requirements"));
 
-        let prompt = compose(Path::new("/w"), offered, &[], Some("Use the file tools"));
-        assert!(prompt.contains("<rules>\n- Use the file tools\n- Only tool results"));
+        // Custom `file_operations` override replaces only the routing rule while
+        // keeping the always-on in-place edit / preservation guardrail intact.
+        let prompt = compose(Path::new("/w"), offered, &[], Some("Use the file tools."));
+        assert!(prompt.contains(
+            "<rules>\n- Use the file tools.\n- Task files, data, and stated requirements"
+        ));
+        assert!(
+            prompt.contains(
+                "Edit existing files in place; never regenerate one to change part of it."
+            )
+        );
+
+        // Offered subset with bash mentions only the offered file tools.
+        let with_grep_and_bash = |name: &str| ["read", "grep", "bash"].contains(&name);
+        let subset = compose(Path::new("/w"), with_grep_and_bash, &[], None);
+        assert!(subset.contains(
+            "<rules>\n- Use read and grep instead of bash where they apply; use bash for commands and uncovered file operations.\n"
+        ));
+        assert!(!subset.contains("- edit:"));
+        assert!(!subset.contains("- write:"));
+
+        let single_with_bash = |name: &str| ["grep", "bash"].contains(&name);
+        let single = compose(Path::new("/w"), single_with_bash, &[], None);
+        assert!(single.contains(
+            "<rules>\n- Use grep instead of bash where it applies; use bash for commands and uncovered file operations.\n"
+        ));
+
+        let bash_only = |name: &str| name == "bash";
+        let only_bash = compose(Path::new("/w"), bash_only, &[], None);
+        assert!(
+            only_bash.contains("<rules>\n- Use bash for shell commands and file operations.\n")
+        );
 
         // Duplicate extra entries for kernel tools (such as `grep`) are deduplicated.
         let with_grep = |name: &str| ["read", "grep"].contains(&name);
@@ -162,6 +213,6 @@ mod tests {
         );
         assert_eq!(deduped.matches("- grep:").count(), 1);
         assert!(deduped.contains("- extra: custom\n"));
-        assert!(deduped.contains("<rules>\n- Use grep to search file contents\n"));
+        assert!(deduped.contains("<rules>\n- Task files, data, and stated requirements"));
     }
 }

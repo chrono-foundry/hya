@@ -820,11 +820,11 @@ async fn completion_check_belongs_to_headless_driver() {
     assert_eq!(
         text.lines().nth(2),
         Some(concat!(
-            "2. For each item, look at the result as it is now (the file on disk, the output of the real command) ",
-            "and compare it with the request's wording. Where the wording is exact, print the actual text and read ",
-            "it against the request's text, character for character. A program or pattern you wrote to do the ",
-            "comparison does not count, and neither does a substring or a summary. Where the request says a value ",
-            "is unknown, try the result with a value other than the one you can see."
+            "2. Check final files on disk and real command output against each requirement. ",
+            "Reuse prior checks only if nothing changed since; otherwise inspect or test directly ",
+            "against expectations from the request or task materials, independent of your code. ",
+            "Compare required exact text or format character for character; for variable inputs, ",
+            "test beyond sample values."
         ))
     );
     fx.turn("explicit follow-up", &CancellationToken::new())
@@ -988,7 +988,7 @@ async fn empty_turn_thinking_only_and_whitespace_recovery() {
     let log = fx.log().await;
     let notices = notices_logged(&log);
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].contains("It ended after 65536 output tokens."));
+    assert!(notices[0].contains("(after 65536 output tokens)"));
     assert_eq!(checks_logged(&log), 0);
     assert_eq!(last_answer(&fx).await.as_deref(), Some("draft"));
     let empty_end = log

@@ -211,7 +211,7 @@ turn-ending tool, it names the tool the model can call to deliver its result.
 | `write` | Create or overwrite workspace files (creating parent directories), `local://` scratch handles, or writable custom `UriSchemaHandler` URIs. `artifact://` and `skill://` are read-only. Enforces `ProjectScope` on filesystem paths. | `Action::Edit` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` | Yes |
 | `edit` | Replace one exact, unique literal occurrence of `old` with `new` in a workspace file or `local://` handle. Returns bounded diff metadata (`diff`, `filediff`). Contains zero hashline, LSP, or formatter logic. | `Action::Edit` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::CodingWithDiff` | Yes |
 | `bash` | Run shell commands in isolated process groups with timeout/run-budget yielding (`still_running`) and 30 KiB head+tail output capping with spill file. Exempt from `ProjectScope`. | `Action::Bash` | `ToolResultPolicy::Coding` | Yes |
-| `grep` | Pure-Rust regex or literal file search respecting `.gitignore` and `.ignore`, glob filters (`glob`, `!` exclusion), context lines (`0–5`), lexical match limits (`1–200`, default `50`), binary/dotfile/symlink skipping, and `grep_budget` display capping. Standard `{line}:{text}` / `{line}-{text}` output with zero hashline anchors. | `Action::Grep` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` (`grep_budget`) | Yes |
+| `grep` | Pure-Rust regex or literal file search respecting `.gitignore` and `.ignore`, glob filters (`glob`, `!` exclusion), context lines (`0–5`, clamped), lexical match limits (`1–200`, default `50`; values above `200` clamped with a warning, `0` rejected), binary/dotfile/symlink skipping, and `grep_budget` display capping. Standard `{line}:{text}` / `{line}-{text}` output with zero hashline anchors. | `Action::Grep` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` (`grep_budget`) | Yes |
 | `todo` | Atomic checklist operations (`add`, `edit`, `status`, `remove`) updating Context $g$ (`TodosUpdated`). Intercepted directly by the kernel loop. | Kernel-managed | Kernel-managed | **Never** (permanently reserved) |
 | `rewrite` | Destructive Context reset keeping prior user prompts, current `todo` list ($g$), and model summary. Intercepted directly by the kernel loop. | Kernel-managed | Kernel-managed | **Never** (permanently reserved) |
 
@@ -223,7 +223,7 @@ turn-ending tool, it names the tool the model can call to deliver its result.
   - `write`: `{ "path": string, "content": string }`
   - `edit`: `{ "path": string, "old": string, "new": string }`
   - `bash`: `{ "command": string, "timeout"?: integer (1..=86400), "cwd"?: string }`
-  - `grep`: `{ "pattern": string, "path"?: string, "glob"?: string, "ignoreCase"?: boolean, "literal"?: boolean, "context"?: integer (0..=5), "limit"?: integer (1..=200) }`
+  - `grep`: `{ "pattern": string, "path"?: string, "glob"?: string, "ignoreCase"?: boolean, "literal"?: boolean, "context"?: integer (0..=5, clamped), "limit"?: integer (1..=200; >200 clamped) }`
     For example, `{"pattern":"pub fn","path":"crates","glob":"**/*.rs","literal":true,"context":1,"limit":50}`
     finds declarations and includes one neighboring line on either side. Directory searches
     keep the first matching lines in path-component order, then line order. They stop
