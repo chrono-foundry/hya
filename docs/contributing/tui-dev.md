@@ -204,3 +204,16 @@ lists from `test/fixtures/registry-bundles`, and exposes its context as
 `backend.mockBundleApi(bundleId, { "GET /path": (call, backend) => body })`,
 and push extension state with
 `backend.setExtensionState(sessionId, bundleId, state)`.
+
+`test/fixtures/registry-bundles` holds copies of the official bundles whose
+TUIs the tests load. Each copy is the bundle's `bundle.yaml` and the assets it
+lists. Refresh them after a bundle TUI changes in hya-bundles:
+
+```sh
+bun run dev sync-fixtures                    # from hya-bundles beside this checkout
+bun run dev sync-fixtures --bundles DIR      # or from DIR
+```
+
+It prints the hya-bundles commit it copied from, so pull that checkout first.
+To add a fixture, create an empty folder `<name>` for the bundle `hya/<name>`
+and run the command.

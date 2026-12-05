@@ -9,6 +9,7 @@
  * scenario (dev/record.ts).
  *
  * Usage: bun run dev [--terminal] [--scenario NAME | --proxy URL] [--port 7680] [--tui-port PORT] [--bundles DIR] [--bundle DIR]... [--dir DIR]
+ *        bun run dev sync-fixtures [--bundles DIR]   (dev/syncFixtures.ts)
  */
 import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -16,8 +17,10 @@ import { join, resolve } from "node:path"
 import { discoverTuiBundles, type BundleSource } from "./bundles"
 import { builtinScenarios, loadScenarios, scenarioFiles } from "./scenarioRunner"
 import { startDevServer } from "./server"
+import { syncFixtures } from "./syncFixtures"
 
 const usage = `Usage: bun run dev [options]
+       bun run dev sync-fixtures [--bundles DIR]   refresh test/fixtures/registry-bundles
 
   --terminal      run the TUI in this terminal instead of the dev page
   --scenario NAME start in this scenario (default: empty); the page switches scenarios
@@ -71,6 +74,19 @@ function bundleSources(options: NonNullable<ReturnType<typeof parse>>): BundleSo
   if (!rootDir) return []
   if (!existsSync(rootDir)) throw new Error(`--bundles ${rootDir} does not exist`)
   return discoverTuiBundles(rootDir)
+}
+
+if (process.argv[2] === "sync-fixtures") {
+  const [flag, value] = process.argv.slice(3)
+  if (flag !== undefined && (flag !== "--bundles" || !value)) {
+    process.stderr.write(usage)
+    process.exit(2)
+  }
+  const root = resolve(value ?? defaultBundles)
+  const head = Bun.spawnSync(["git", "-C", root, "log", "-1", "--format=%h %s"]).stdout.toString().trim()
+  for (const [id, files] of Object.entries(syncFixtures(root))) process.stdout.write(`${id}: ${files.join(" ")}\n`)
+  process.stdout.write(`synced from ${root}${head ? ` at ${head}` : ""}\n`)
+  process.exit(0)
 }
 
 let options: ReturnType<typeof parse>
