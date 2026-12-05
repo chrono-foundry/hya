@@ -3,19 +3,22 @@
  * Starts the dev server (mock hya.v2 + the dev page) and dev/tui.ts, which
  * restarts the TUI on source changes, either in the WebUI host shown on the
  * page or, with --terminal, in this terminal. Bundle TUIs reload in place
- * when their folder changes.
+ * when their folder changes. Scenarios (dev/scenario.ts) come from
+ * dev/scenarios/ and each loaded bundle's tui/ folder.
  *
- * Usage: bun run dev [--terminal] [--port 7680] [--tui-port PORT] [--bundles DIR] [--bundle DIR]... [--dir DIR]
+ * Usage: bun run dev [--terminal] [--scenario NAME] [--port 7680] [--tui-port PORT] [--bundles DIR] [--bundle DIR]... [--dir DIR]
  */
 import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { discoverTuiBundles, type BundleSource } from "./bundles"
+import { builtinScenarios, loadScenarios, scenarioFiles } from "./scenarioRunner"
 import { startDevServer } from "./server"
 
 const usage = `Usage: bun run dev [options]
 
   --terminal      run the TUI in this terminal instead of the dev page
+  --scenario NAME start in this scenario (default: empty); the page switches scenarios
   --port N        dev page and mock backend port (default 7680; 0 picks a free one)
   --tui-port N    terminal page port (default: --port + 1)
   --bundles DIR   load every bundle with a TUI under DIR
@@ -34,6 +37,7 @@ function parse(argv: string[]) {
   const bundleDirs: string[] = []
   let dir = process.cwd()
   let terminal = false
+  let scenario: string | undefined
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]
     if (flag === "-h" || flag === "--help") return undefined
@@ -48,9 +52,10 @@ function parse(argv: string[]) {
     else if (flag === "--bundles") bundlesRoot = resolve(value)
     else if (flag === "--bundle") bundleDirs.push(resolve(value))
     else if (flag === "--dir") dir = resolve(value)
+    else if (flag === "--scenario") scenario = value
     else throw new Error(`unknown or invalid option ${flag} ${value}`)
   }
-  return { port, tuiPort: tuiPort ?? port + 1, bundlesRoot, bundleDirs, dir, terminal }
+  return { port, tuiPort: tuiPort ?? port + 1, bundlesRoot, bundleDirs, dir, terminal, scenario }
 }
 
 function bundleSources(options: NonNullable<ReturnType<typeof parse>>): BundleSource[] {
@@ -74,10 +79,18 @@ if (!options) {
 }
 
 const bundles = bundleSources(options)
+const scenarios = await loadScenarios(scenarioFiles(builtinScenarios, bundles))
+for (const entry of scenarios) if (entry.error) process.stderr.write(`hya TUI dev: scenario not loaded: ${entry.error}\n`)
+if (options.scenario && !scenarios.some((e) => e.id === options.scenario && e.scenario)) {
+  process.stderr.write(`--scenario ${options.scenario}: no such loaded scenario; loaded: ${scenarios.filter((e) => e.scenario).map((e) => e.id).join(", ")}\n`)
+  process.exit(2)
+}
 const home = mkdtempSync(join(tmpdir(), "hya-tui-dev-home-"))
 const server = startDevServer({
   port: options.port,
   bundles,
+  scenarios,
+  ...(options.scenario ? { scenario: options.scenario } : {}),
   watch: true,
   tuiUrl: options.terminal ? undefined : `http://127.0.0.1:${options.tuiPort}/`,
   seed: { directory: options.dir, autoReply: (text) => `(mock reply) ${text}` },

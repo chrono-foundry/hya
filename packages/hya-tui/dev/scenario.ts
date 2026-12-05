@@ -6,7 +6,12 @@
  *
  * A scenario file default-exports one `defineScenario(...)` or an array of
  * them. Files are validated on load; every problem names the file and field.
+ * Files outside this package (a bundle's `tui/*.scenario.ts`) import
+ * `@hya/tui-dev` for these types and `@hya/tui-sdk`; both resolve to this
+ * checkout (in the scenario file itself; a helper module it imports uses
+ * relative paths).
  */
+import { join } from "node:path"
 import { FakeBackend, type FakeBackendSeed } from "./mock/backend"
 import type { BundleApiHandler, BundleApiRoutes } from "./mock/bundleApi"
 import { ScenarioContext } from "./scenarioContext"
@@ -127,8 +132,30 @@ export function validateScenario(value: unknown, where: string): Scenario {
   return value as Scenario
 }
 
+let importsRegistered = false
+
+function registerImports(): void {
+  if (importsRegistered) return
+  importsRegistered = true
+  const targets: Record<string, string> = {
+    "@hya/tui-dev": join(import.meta.dir, "scenario.ts"),
+    "@hya/tui-sdk": join(import.meta.dir, "../../hya-tui-sdk/src/index.ts"),
+  }
+  // Bun 1.4 runs runtime onResolve callbacks for no bare package name, so rewrite the specifiers as the file loads.
+  Bun.plugin({
+    name: "hya-tui-dev scenario imports",
+    setup(build) {
+      build.onLoad({ filter: /\.scenario\.tsx?$/ }, async (args) => ({
+        contents: (await Bun.file(args.path).text()).replace(/(["'])(@hya\/tui-(?:dev|sdk))\1/g, (_, quote: string, name: string) => `${quote}${targets[name]}${quote}`),
+        loader: args.path.endsWith("x") ? "tsx" : "ts",
+      }))
+    },
+  })
+}
+
 /** The scenarios a file default-exports (one, or an array). */
 export async function loadScenarioFile(file: string): Promise<Scenario[]> {
+  registerImports()
   const exported = (await import(file)).default as unknown
   if (exported === undefined) throw new ScenarioError([`${file}: default export: missing; export default defineScenario({...})`])
   if (!Array.isArray(exported)) return [validateScenario(exported, file)]

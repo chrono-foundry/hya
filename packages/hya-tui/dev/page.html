@@ -4,53 +4,127 @@
 <meta charset="utf-8">
 <title>hya TUI dev</title>
 <style>
-  :root { color-scheme: dark; --bg: #0f1115; --panel: #161a21; --line: #262c36; --text: #d6dae1; --muted: #8b93a1; --ok: #6cc28a; --bad: #e5737a; }
+  :root { color-scheme: dark; --bg: #0f1115; --panel: #161a21; --line: #262c36; --text: #d6dae1; --muted: #8b93a1; --ok: #6cc28a; --bad: #e5737a; --warn: #e3b55f; --accent: #6aa8e8; }
   * { box-sizing: border-box; }
-  body { margin: 0; height: 100vh; display: grid; grid-template-columns: 1fr 380px; background: var(--bg); color: var(--text); font: 13px/1.45 ui-sans-serif, system-ui, sans-serif; }
+  body { margin: 0; height: 100vh; display: grid; grid-template-columns: 1fr 400px; background: var(--bg); color: var(--text); font: 13px/1.45 ui-sans-serif, system-ui, sans-serif; }
   iframe { width: 100%; height: 100%; border: 0; background: #000; }
-  aside { display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); background: var(--panel); }
+  aside { display: flex; flex-direction: column; min-height: 0; border-left: 1px solid var(--line); background: var(--panel); overflow: auto; }
   h1 { margin: 0; padding: 10px 14px; font-size: 14px; border-bottom: 1px solid var(--line); }
   h2 { margin: 0; padding: 8px 14px 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
   section { padding-bottom: 8px; border-bottom: 1px solid var(--line); }
-  section.grow { flex: 1; min-height: 0; display: flex; flex-direction: column; border-bottom: 0; }
+  section.grow { flex: 1; min-height: 160px; display: flex; flex-direction: column; border-bottom: 0; }
   ul { list-style: none; margin: 0; padding: 0 14px; }
   li { padding: 2px 0; font: 12px/1.4 ui-monospace, monospace; overflow-wrap: anywhere; }
   .grow ul { overflow: auto; flex: 1; }
-  .ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+  .pad { padding: 0 14px; }
+  select, button { font: inherit; color: var(--text); background: #1f242d; border: 1px solid var(--line); border-radius: 4px; padding: 3px 8px; }
+  select { width: 100%; }
+  button { margin: 2px 4px 2px 0; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  p { margin: 4px 0; color: var(--muted); }
+  pre { margin: 2px 0 6px; padding: 6px; background: #11141a; border-radius: 4px; font: 11px/1.35 ui-monospace, monospace; overflow: auto; max-height: 220px; }
+  details summary { cursor: pointer; font: 12px ui-monospace, monospace; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .muted { color: var(--muted); } .next { color: var(--accent); }
 </style>
 </head>
 <body>
 <iframe id="tui" title="TUI"></iframe>
 <aside>
   <h1>hya TUI dev</h1>
+  <section>
+    <h2>Scenario</h2>
+    <div class="pad">
+      <select id="scenario"></select>
+      <p id="description"></p>
+      <p id="missing" class="warn"></p>
+      <div id="actions"></div>
+    </div>
+  </section>
+  <section id="timeline-section">
+    <h2>Timeline</h2>
+    <div class="pad"><button data-op="play">▶ Play</button><button data-op="pause">⏸ Pause</button><button data-op="step">⏭ Step</button></div>
+    <ul id="timeline"></ul>
+  </section>
   <section><h2>Session</h2><ul><li id="session" class="muted">none yet</li></ul></section>
   <section><h2>Bundle TUIs</h2><ul id="bundles"></ul></section>
+  <section><h2>Bundle state (open session)</h2><div id="extensions" class="pad"></div></section>
   <section class="grow"><h2>Log</h2><ul id="log"></ul></section>
 </aside>
 <script>
   const $ = (id) => document.getElementById(id)
   const item = (text, cls) => { const li = document.createElement("li"); li.textContent = text; if (cls) li.className = cls; return li }
+  const open = new Set()
 
-  async function refresh() {
-    const state = await (await fetch("/__dev/state")).json()
+  async function post(what, body) {
+    const response = await fetch(`/__dev/${what}`, { method: "POST", body: JSON.stringify(body) })
+    if (!response.ok) return show({ kind: "error", at: new Date().toISOString(), message: await response.text() })
+    render(await response.json())
+  }
+
+  function render(state) {
     if (!$("tui").src && state.tui) $("tui").src = state.tui
-    if (!state.tui) $("tui").srcdoc = "<p style='font:13px sans-serif;color:#8b93a1;padding:14px'>The TUI runs in the terminal (--terminal).</p>"
+    if (!state.tui && !$("tui").srcdoc) $("tui").srcdoc = "<p style='font:13px sans-serif;color:#8b93a1;padding:14px'>The TUI runs in the terminal (--terminal).</p>"
+    const current = state.scenario
+    $("scenario").replaceChildren(...(state.scenarios.length ? state.scenarios : [{ id: "", error: "none loaded" }]).map((s) => {
+      const option = document.createElement("option")
+      option.value = s.id
+      option.textContent = s.error ? `✗ ${s.id}` : s.id
+      option.disabled = !!s.error
+      option.title = s.error ?? s.description ?? ""
+      option.selected = s.id === current?.id
+      return option
+    }))
+    $("description").textContent = current ? current.description : "No scenario: the default mock world."
+    const loaded = new Set(state.bundles.filter((b) => !b.error).map((b) => b.id))
+    const missing = (current?.bundles ?? []).filter((id) => !loaded.has(id))
+    $("missing").textContent = missing.length ? `Not loaded: ${missing.join(", ")} (pass --bundles or --bundle)` : ""
+    $("actions").replaceChildren(...(current?.actions ?? []).map((label) => {
+      const button = document.createElement("button")
+      button.textContent = label
+      button.onclick = () => post("action", { label })
+      return button
+    }))
+    const timeline = current?.timeline
+    $("timeline-section").hidden = !timeline?.steps.length
+    $("timeline").replaceChildren(...(timeline?.steps ?? []).map((label, i) =>
+      item(`${i < timeline.next ? "✓" : i === timeline.next ? (timeline.playing ? "▶" : "›") : " "} ${label}`, i < timeline.next ? "muted" : i === timeline.next ? "next" : "")))
     $("session").textContent = state.session ?? "none yet"
     $("bundles").replaceChildren(...(state.bundles.length
       ? state.bundles.map((b) => item(b.error ? `✗ ${b.id}: ${b.error}` : `✓ ${b.id} ${b.digest.slice(0, 8)}`, b.error ? "bad" : "ok"))
       : [item("none (pass --bundles or --bundle)", "muted")]))
+    const extensions = Object.entries(state.extensions ?? {})
+    $("extensions").replaceChildren(...(extensions.length ? extensions.map(([id, value]) => {
+      const details = document.createElement("details")
+      details.open = open.has(id)
+      details.ontoggle = () => details.open ? open.add(id) : open.delete(id)
+      const summary = document.createElement("summary")
+      summary.textContent = id
+      const pre = document.createElement("pre")
+      pre.textContent = JSON.stringify(value, null, 2)
+      details.append(summary, pre)
+      return details
+    }) : [Object.assign(document.createElement("p"), { textContent: "none" })]))
+  }
+
+  async function refresh() {
+    render(await (await fetch("/__dev/state")).json())
   }
 
   function show(entry) {
     const time = entry.at.slice(11, 19)
-    const line = entry.kind === "bundle"
-      ? item(`${time} ↻ ${entry.id} ${entry.error ? entry.error : "reloaded"}`, entry.error ? "bad" : "ok")
-      : item(`${time} ${entry.method} ${entry.path} ${entry.status} ${entry.ms}ms`, entry.status >= 400 ? "bad" : "")
+    const line = entry.kind === "request"
+      ? item(`${time} ${entry.method} ${entry.path} ${entry.status} ${entry.ms}ms`, entry.status >= 400 ? "bad" : "")
+      : entry.kind === "bundle" ? item(`${time} ↻ ${entry.id} ${entry.error ? entry.error : "reloaded"}`, entry.error ? "bad" : "ok")
+      : entry.kind === "scenario" ? item(`${time} ⟲ scenario ${entry.id}`, "next")
+      : entry.kind === "error" ? item(`${time} ✗ ${entry.message}`, "bad")
+      : item(`${time} ${entry.kind === "action" ? "●" : "⏵"} ${entry.label}`, "next")
     $("log").prepend(line)
     while ($("log").childElementCount > 300) $("log").lastElementChild.remove()
-    if (entry.kind === "bundle" || entry.path?.includes("/events/stream")) void refresh()
+    if (entry.kind !== "request" || entry.path.includes("/events/stream") || /^\/v2\/sessions\/[^/?]+$/.test(entry.path)) void refresh()
   }
 
+  $("scenario").onchange = (event) => post("scenario", { id: event.target.value })
+  for (const button of document.querySelectorAll("[data-op]")) button.onclick = () => post("timeline", { op: button.dataset.op })
   new EventSource("/__dev/log").onmessage = (event) => show(JSON.parse(event.data))
   void refresh()
 </script>
