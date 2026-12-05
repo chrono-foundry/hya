@@ -50,16 +50,17 @@ fn foundation_crates_have_no_feature_splits() {
 fn dev_profile_and_workspace_lints_stay_strict() {
     let cargo = toml_file("Cargo.toml");
     for (k, v) in [
-        ("profile.dev.debug", 0),
-        ("profile.dev.package.\"*\".debug", 0),
-        ("profile.dev.build-override.debug", 0),
-        ("profile.dev-full.debug", 2),
+        ("profile.dev.debug", toml::Value::from("line-tables-only")),
+        ("profile.dev.codegen-units", toml::Value::from(32)),
+        ("profile.dev.package.\"*\".debug", toml::Value::from(0)),
+        ("profile.dev.build-override.debug", toml::Value::from(0)),
+        ("profile.dev-full.debug", toml::Value::from(2)),
+        (
+            "profile.dev-full.split-debuginfo",
+            toml::Value::from("unpacked"),
+        ),
     ] {
-        assert_eq!(
-            get(&cargo, k),
-            Some(&toml::Value::from(v)),
-            "Cargo.toml {k}"
-        );
+        assert_eq!(get(&cargo, k), Some(&v), "Cargo.toml {k}");
     }
     for f in tracked_files().into_iter().filter(|f| {
         f.starts_with("crates/") && f.ends_with("/Cargo.toml") && !f.contains("/tests/fixtures/")

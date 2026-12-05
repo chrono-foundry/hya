@@ -55,7 +55,7 @@ See [Developing, Installing & Publishing Bundles](../extend/bundles.md) and
   ./target/debug/hya --bare --model hya/offline exec "hello"
   ```
 - **Dev build profiles (`[profile.dev]` vs `--profile dev-full`):**
-  The workspace `[profile.dev]` builds without debuginfo (`debug = 0`, with `opt-level = 2` for `sha2`, `base64`, `sevenz-rust2`, `lzma-rust2` and the signature-verification crates) for fast links and a small `target/`. Backtraces name functions but carry no line numbers. When you need line numbers or full DWARF variable inspection in `gdb`/`lldb`, pass `--profile dev-full` (full debuginfo for workspace crates, none for dependencies):
+  The workspace `[profile.dev]` builds workspace crates with `debug = "line-tables-only"` and `codegen-units = 32`, while stripping debuginfo from third-party dependencies and build scripts (`debug = 0`, with `opt-level = 2` for `sha2`, `base64`, `sevenz-rust2`, `lzma-rust2`, and the signature-verification crates). On Linux, `.cargo/config.toml` passes `-Wl,--compress-debug-sections=zlib` so `RUST_BACKTRACE=1` resolves real `file:line` frames with compressed `.debug_*` sections without needing a separate `target/dev-full/` tree. When you need full DWARF variable inspection in `gdb`/`lldb`, pass `--profile dev-full` (`debug = 2` with `split-debuginfo = "unpacked"`, keeping full DWARF in separate `.dwo` files out of linked binaries):
   ```sh
   cargo build --profile dev-full -p hya-backend --bin hya
   ```
