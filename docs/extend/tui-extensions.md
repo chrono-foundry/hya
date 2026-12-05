@@ -138,10 +138,11 @@ execution state, elapsed time, and errors are drawn by the host.
 
 #### Pure tool-renderer caching and streaming behavior
 
-Tool-call renderers are treated as pure functions of `(ToolCallInput, resultJson, width)`:
+Tool-call renderers are treated as pure functions of `(ToolCallInput, resultJson, width)`, unless they declare `watch`:
 
 - **Stable per-call slot (stale-while-revalidate):** Each tool call is cached under a stable slot `renderer:<renderer-id>:<tool-call-id>` keyed by the hash of `(input, resultJson, width)`. While a streaming delta's updated `tui/render` RPC is in flight, the host continues displaying the previously rendered `ToolCardPresentation` so cards never flicker back to raw JSON.
 - **Decoupled from periodic `tui/context` updates:** `tui/context` ticks (every 200 ms) invalidate context-driven surfaces (panels, panes, status items, composer decorations, and formatters), **not** tool-call renderers. Completed tool cards trigger zero `tui/render` RPCs across `tui/context` ticks. Only extension start/reload/disable or an `invalidate: true` reply from a renderer's own `onAction` invalidates tool-call cards.
+- **Watched context:** a card that shows live context declares it: `watch: ["sessions", "extension_state"]` renders that renderer's cards again whenever `context.sessions` or the bundle's `extension_state` changes, after the extension has received the new context. `hya/multi-agent`'s `task` card watches both, so each subagent's title, status, and summary follow it.
 - **Per-card reactivity and bounded LRU cache:** Tool-card renders notify only the affected tool call's reactive slot rather than re-evaluating every card in scrollback. Cached tool cards are bounded per extension with LRU eviction (default 500 entries) so active and recently-used cards are retained while older scrollback entries evict incrementally.
 
 ### Managing extensions, trust tiers, and `--bare`
@@ -289,6 +290,8 @@ interface ToolRendererOptions {
   readonly id: string
   readonly tools: readonly string[]
   readonly priority?: number
+  /** Context fields the card shows; their change renders it again. */
+  readonly watch?: readonly ("sessions" | "extension_state")[]
   readonly render: (
     input: ToolCallInput,
     context: RenderContext,

@@ -198,6 +198,19 @@ describe("extension processes & security boundaries (real SDK, real bun)", () =>
     expect(extensions.list()).toEqual([])
   }, 20_000)
 
+  test("a tool renderer that watches sessions renders its cards again when they change; others stay pure in their input", async () => {
+    const src = `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerToolRenderer({ id: "live", tools: ["task"], watch: ["sessions"], render: (i, { context }) => ({ summary: "children " + (context.sessions?.items.length ?? 0) }) }); api.registerToolRenderer({ id: "pure", tools: ["bash"], render: (i, { context }) => ({ summary: "seen " + (context.sessions?.items.length ?? 0) }) }) } })`
+    const extensions = manager(), sessions = (n: number) => ({ ...context, sessions: { ready: true, items: Array.from({ length: n }, (_, i) => ({ id: `hysec_${i}`, agent: "a", temporary: false, archived: false, busy: false, waiting: false })) } })
+    extensions.setContext(sessions(0))
+    await extensions.load([catalogRow("acme/live", { "tui/main.ts": src }, ["tui.render", "tui.sessions.read"])], local)
+    const summary = (tool: string) => extensions.toolCall({ id: `t-${tool}`, tool, status: "running", summary: "" }).card?.summary
+    await until(() => summary("task") === "children 0" && summary("bash") === "seen 0" || undefined, "first render")
+    extensions.setContext(sessions(2))
+    await until(() => summary("task") === "children 2" || undefined, "watched re-render")
+    expect(summary("bash")).toBe("seen 0")
+    await extensions.stopAll()
+  }, 20_000)
+
   test("permissions, remote/disabled policy, replacement precedence, and VM/JIT trust tiers", async () => {
     const panel = (text: string, extra = "") => `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", ${extra} render: ({ context }) => ${text} }) } })`
     const extensions = manager()
