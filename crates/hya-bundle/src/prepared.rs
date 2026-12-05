@@ -175,6 +175,42 @@ impl PreparedCatalog {
         )?;
         Ok(document)
     }
+
+    /// Construct a [`PreparedCatalog`] from a pre-verified manifest-only [`Bundle`]
+    /// (typically produced by [`crate::without_native_library_payload`] and stored in
+    /// the registry's verified fast-path cache).
+    ///
+    /// Preserves the original `prepared_digest` and verified `trust_tier` without
+    /// re-decoding or hashing multi-megabyte embedded native libraries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BundleError::UnsupportedPreparedFormat`] if `bundle.format_version`
+    /// does not match [`PREPARED_FORMAT_VERSION`].
+    pub fn from_verified_manifest_bundle(
+        bundle: Bundle,
+        prepared_digest: String,
+        trust_tier: crate::TrustTier,
+    ) -> Result<Self, BundleError> {
+        if bundle.format_version != PREPARED_FORMAT_VERSION {
+            return Err(BundleError::UnsupportedPreparedFormat {
+                found: bundle.format_version,
+            });
+        }
+        let mut document = catalog_from_bundle(bundle, Vec::new(), prepared_digest);
+        document.trust_tier = trust_tier;
+        Ok(document)
+    }
+
+    /// Return a copy of this catalog without its embedded native library Base64
+    /// payload or raw canonical JSON bytes, preserving [`Self::digest`] and trust tier.
+    #[must_use]
+    pub fn without_native_library_payload(&self) -> Self {
+        let stripped = crate::without_native_library_payload(self.bundle.as_ref());
+        let mut document = catalog_from_bundle(stripped, Vec::new(), self.digest.clone());
+        document.trust_tier = self.trust_tier;
+        document
+    }
 }
 
 fn catalog_from_bundle(bundle: Bundle, bytes: Vec<u8>, digest: String) -> PreparedCatalog {
@@ -491,20 +527,301 @@ fn build_index(bundles: &[Bundle]) -> Vec<PreparedBundleIndex> {
         .collect()
 }
 
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streaming serializer that wraps `serde_json::Serializer` and mirrors
+/// `serde_json::Map::remove("digest")` (`IndexMap::swap_remove` under
+/// `preserve_order`, which swaps the last top-level field into `"digest"`'s
+/// slot) without building an intermediate `serde_json::Value` DOM or
+/// allocating a serialized byte buffer for multi-megabyte `extensions`.
+struct SwapRemoveDigestSerializer<'a, W: std::io::Write> {
+    inner: &'a mut serde_json::Serializer<W>,
+    swap_key: &'static str,
+    swap_value: &'a serde_json::value::RawValue,
+}
+
+struct SwapRemoveDigestStruct<'a, S> {
+    inner: S,
+    swap_key: &'static str,
+    swap_value: &'a serde_json::value::RawValue,
+    saw_swap_key: bool,
+    saw_field_after_swap: bool,
+}
+
+impl<S: serde::ser::SerializeStruct<Ok = (), Error = serde_json::Error>> serde::ser::SerializeStruct
+    for SwapRemoveDigestStruct<'_, S>
+{
+    type Ok = ();
+    type Error = serde_json::Error;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        if key == "digest" {
+            return serde::ser::SerializeStruct::serialize_field(
+                &mut self.inner,
+                self.swap_key,
+                self.swap_value,
+            );
+        }
+        if key == self.swap_key {
+            self.saw_swap_key = true;
+            return Ok(());
+        }
+        if self.saw_swap_key {
+            self.saw_field_after_swap = true;
+        }
+        serde::ser::SerializeStruct::serialize_field(&mut self.inner, key, value)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        if !self.saw_swap_key || self.saw_field_after_swap {
+            return Err(serde::ser::Error::custom(
+                "prepared bundle swap-remove field was not the final serialized field",
+            ));
+        }
+        serde::ser::SerializeStruct::end(self.inner)
+    }
+}
+
+impl<'a, W: std::io::Write> serde::Serializer for SwapRemoveDigestSerializer<'a, W> {
+    type Ok = ();
+    type Error = serde_json::Error;
+    type SerializeSeq = serde::ser::Impossible<(), serde_json::Error>;
+    type SerializeTuple = serde::ser::Impossible<(), serde_json::Error>;
+    type SerializeTupleStruct = serde::ser::Impossible<(), serde_json::Error>;
+    type SerializeTupleVariant = serde::ser::Impossible<(), serde_json::Error>;
+    type SerializeMap = serde::ser::Impossible<(), serde_json::Error>;
+    type SerializeStruct = SwapRemoveDigestStruct<
+        'a,
+        <&'a mut serde_json::Serializer<W> as serde::Serializer>::SerializeStruct,
+    >;
+    type SerializeStructVariant = serde::ser::Impossible<(), serde_json::Error>;
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        let inner = self.inner.serialize_struct(name, len)?;
+        Ok(SwapRemoveDigestStruct {
+            inner,
+            swap_key: self.swap_key,
+            swap_value: self.swap_value,
+            saw_swap_key: false,
+            saw_field_after_swap: false,
+        })
+    }
+
+    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_i64(self, _: i64) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_u64(self, _: u64) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_f32(self, _: f32) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_f64(self, _: f64) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_none(self) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, _: &T) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_unit(self) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: &T,
+    ) -> Result<(), Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        Err(serde::ser::Error::custom(
+            "prepared bundle did not encode as an object",
+        ))
+    }
+}
+
 fn prepared_bundle_digest(bundle: &Bundle) -> Result<String, BundleError> {
-    let mut value = serde_json::to_value(bundle).map_err(|error| BundleError::PreparedEncode {
+    let encode_err = |error: serde_json::Error| BundleError::PreparedEncode {
         detail: error.to_string(),
-    })?;
-    let Some(fields) = value.as_object_mut() else {
-        return Err(BundleError::PreparedEncode {
-            detail: "prepared bundle did not encode as an object".to_string(),
-        });
     };
-    fields.remove("digest");
-    let bytes = serde_json::to_vec(&value).map_err(|error| BundleError::PreparedEncode {
-        detail: error.to_string(),
-    })?;
-    Ok(digest_bytes(&bytes))
+    let (swap_key, swap_json) = if !bundle.cli.is_empty() {
+        (
+            "cli",
+            serde_json::to_string(&bundle.cli).map_err(encode_err)?,
+        )
+    } else {
+        (
+            "permission_modes",
+            serde_json::to_string(&bundle.permission_modes).map_err(encode_err)?,
+        )
+    };
+    let swap_value = serde_json::value::RawValue::from_string(swap_json).map_err(encode_err)?;
+    let mut writer = Sha256Writer(Sha256::new());
+    let mut serializer = serde_json::Serializer::new(&mut writer);
+    serde::Serialize::serialize(
+        bundle,
+        SwapRemoveDigestSerializer {
+            inner: &mut serializer,
+            swap_key,
+            swap_value: swap_value.as_ref(),
+        },
+    )
+    .map_err(encode_err)?;
+    Ok(hex_digest(writer.0.finalize().as_slice()))
 }
 
 /// Compute and store `bundle.digest` over the canonical prepared bundle JSON.
@@ -1452,4 +1769,28 @@ pub fn validate_hook_local_id(bundle_id: &str, local_id: &str) -> Result<(), Bun
         bundle_id: bundle_id.to_string(),
         feature: format!("hook:{local_id}"),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod fastpath_tests {
+    use crate::native_library_path_in;
+
+    #[test]
+    fn native_library_path_in_validates_hex_sha256() {
+        let dir = std::path::Path::new("/tmp/native-cache");
+        let upper = "ABCDEF0123456789".repeat(4);
+        let resolved = native_library_path_in(dir, &upper).expect("valid sha256");
+        assert_eq!(
+            resolved,
+            dir.join(format!(
+                "{}.{}",
+                upper.to_ascii_lowercase(),
+                std::env::consts::DLL_EXTENSION
+            ))
+        );
+        assert!(native_library_path_in(dir, "short").is_none());
+        assert!(native_library_path_in(dir, &format!("../{}", "a".repeat(61))).is_none());
+        assert!(native_library_path_in(dir, &"g".repeat(64)).is_none());
+    }
 }

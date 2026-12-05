@@ -1,5 +1,6 @@
+import { batch } from "solid-js"
 import type { Bridge, BridgeFlags } from "../bridge"
-import { HttpError, type HyaClient, type ProjectInfo, type SessionInfo, type StreamEvent } from "../client"
+import { HttpError, type HyaClient, type HydrateTuiRequest, type HydrateTuiResponse, type ProjectInfo, type ProjectTrustInfo, type SessionInfo, type StreamEvent } from "../client"
 import { initialSessionId, probeHealth } from "../launch"
 import { stripTerminalControls } from "../sanitize"
 import { webNotice } from "../state/format"
@@ -24,21 +25,25 @@ interface BackendOptions {
   home: (() => Promise<ServerSwitch>) | undefined
   onScopeChanged: (() => void | Promise<void>) | undefined
   allowProject: (paths: readonly string[], exitOnDecline: boolean) => Promise<boolean>
+  allowProjectDecisions?: (decisions: readonly ProjectTrustInfo[], exitOnDecline: boolean, inputPaths?: readonly string[]) => Promise<boolean>
+  waitForServer?: () => Promise<void>
+  loadPreloadedExtensions?: (catalog: unknown[]) => void
+  markSessionCreated?: (id: string) => void
   status: (text: string) => void
   isClosing: () => boolean
   refresh: () => Promise<void>
   refreshVcs: () => Promise<void>
   subscribeFocus: () => void
-  startGlobalStream: () => void
+  startGlobalStream: (options?: { skipInitialSync?: boolean }) => void
   startStream: (sessionId: string) => void
   stopGlobalStream: () => void
   stopSessionStream: () => void
   leaveOpenSession: () => Promise<void>
-  activateProject: (project: ProjectInfo) => void
+  activateProject: (project: ProjectInfo, options?: { skipScopeRefresh?: boolean }) => void
   openProjectOverlay: () => void
   openSession: (sessionId: string) => Promise<boolean>
   newSession: () => Promise<void>
-  resume: (id: string | undefined, onCancel?: () => void) => Promise<void>
+  resume: (id: string | undefined, onCancel?: () => void, options?: { skipRefresh?: boolean }) => Promise<void>
 }
 
 /** How long the startup list waits for MCP servers that are still connecting, and how often it asks. */
@@ -55,7 +60,7 @@ export function createBackendLifecycle({
   probe = (url) => probeHealth(url, fetch, undefined, url.replace(/\/+$/, "") === client.baseUrl ? client.token : undefined),
   startRemoteBridge, home, onScopeChanged, status, isClosing, refresh, refreshVcs, subscribeFocus,
   startGlobalStream, startStream, stopGlobalStream, stopSessionStream, leaveOpenSession, activateProject, openProjectOverlay,
-  openSession, newSession, resume, allowProject,
+  openSession, newSession, resume, allowProject, allowProjectDecisions, waitForServer, loadPreloadedExtensions, markSessionCreated,
 }: BackendOptions) {
   /** No `EnsureProjectForPath`; new sessions need a chosen Project: `--remote`, or connected through `/connect-remote`. */
   let remote = startedRemote
@@ -101,11 +106,13 @@ export function createBackendLifecycle({
    * push for connection changes: poll `GetMcpStatus` while a server is still
    * connecting, at most `mcpSettleMs`. Failures leave the sections out.
    */
-  async function loadStartupResources(): Promise<void> {
+  async function loadStartupResources(options: { skipBundles?: boolean } = {}): Promise<void> {
     const attempt = async <T>(read: () => Promise<T>): Promise<T | undefined> => {
       try { return await read() } catch { return undefined }
     }
-    const bundles = attempt(() => client.listBundles()).then((rows) => { if (rows) store.setBundles(rows) })
+    const bundles = options.skipBundles
+      ? Promise.resolve()
+      : attempt(() => client.listBundles()).then((rows) => { if (rows) store.setBundles(rows) })
     const deadline = Date.now() + mcpSettleMs
     for (;;) {
       const servers = await attempt(() => client.getMcpStatus())
@@ -118,10 +125,102 @@ export function createBackendLifecycle({
     store.setStartupReady(true)
   }
 
+  /**
+   * Fast path: hydrate the entire initial workspace state in ONE `POST /v2/tui-hydrate`
+   * round trip (trust, project, catalogs, sessions, initial session + tail messages,
+   * todos, extensions, bundles). Returns `true` if handled, `false` to fall back
+   * to legacy multi-RPC startup (older backend or mock test client).
+   */
+  async function startHydrated(): Promise<boolean> {
+    if (typeof client.hydrateTui !== "function") return false
+    const knownExtensions = typeof client.knownExtensionDigests === "function"
+      ? await client.knownExtensionDigests()
+      : []
+    const buildRequest = (): HydrateTuiRequest => ({
+      directory: remote ? "" : directory,
+      remote,
+      ...(startup.session ? { session: startup.session } : {}),
+      ...(startup.resume?.id ? { resumeSession: startup.resume.id } : {}),
+      ...(startup.resume && !startup.resume.id ? { resumePicker: true } : {}),
+      ...(startup.continue ? { continueSession: true } : {}),
+      tailMessages: 50,
+      knownExtensions,
+      ensureProject: !remote,
+      createEphemeralIfNone: !remote && !startup.session && !startup.continue && !startup.resume,
+      unarchiveInitial: true,
+    })
+    let hydrated: HydrateTuiResponse | undefined = await client.hydrateTui(buildRequest())
+    if (!hydrated) return false
+    requireCompatibleBackend(hydrated.location?.version ?? hydrated.bootstrap?.location?.version)
+    if (!remote && hydrated.trusted === false) {
+      const paths = [...new Set([directory, ...(hydrated.activeProject?.roots ?? [])].filter(Boolean))]
+      const allowed = hydrated.trust?.length && allowProjectDecisions
+        ? await allowProjectDecisions(hydrated.trust, true, paths)
+        : await allowProject(paths, true)
+      if (!allowed) return true
+      hydrated = await client.hydrateTui(buildRequest())
+      if (!hydrated) return false
+    } else if (!remote && hydrated.trust?.length && allowProjectDecisions) {
+      // Seed the in-process trust cache without any extra RPC.
+      await allowProjectDecisions(hydrated.trust, false, [directory, ...(hydrated.activeProject?.roots ?? [])])
+    }
+    const bootstrap = hydrated.bootstrap ?? { location: hydrated.location }
+    let missing = hydrated.initialSessionMissing ? ` · ${hydrated.initialSessionMissing}` : ""
+    batch(() => {
+      store.applyBootstrap(bootstrap)
+      store.setRemote(remote)
+      store.applyCatalog({
+        sessions: hydrated.sessions ?? [],
+        interactions: bootstrap.interactions ?? [],
+        models: bootstrap.models ?? [],
+        agents: bootstrap.agents ?? [],
+        providers: bootstrap.providers ?? [],
+        commands: bootstrap.commands ?? [],
+        ...(hydrated.permissionModes ? { permissionModes: hydrated.permissionModes } : {}),
+        ...(hydrated.projects ? { projects: hydrated.projects } : {}),
+      })
+      store.setCommandDiagnostics(hydrated.commandDiagnostics ?? [])
+      store.setSkills({ skills: bootstrap.skills ?? [], diagnostics: hydrated.skillDiagnostics ?? [] })
+      if (hydrated.bundles) store.setBundles(hydrated.bundles)
+      projectOpeningBlocked = false
+      if (hydrated.activeProject) activateProject(hydrated.activeProject, { skipScopeRefresh: true })
+      if (hydrated.initialSession) {
+        if (hydrated.initialSessionCreated) markSessionCreated?.(hydrated.initialSession.id)
+        if (hydrated.initialSessionCreated || hydrated.initialSessionResumed) store.upsertSession(hydrated.initialSession)
+        store.openSession(hydrated.initialSession)
+        store.setMessages(hydrated.initialSession.id, hydrated.initialMessages ?? [], {
+          hasOlder: hydrated.hasOlderMessages === true,
+          olderCursor: hydrated.olderMessagesCursor || undefined,
+        })
+        if (hydrated.initialTodos?.items) store.setTodos(hydrated.initialTodos.items)
+        if (hydrated.initialSessionResumed) store.setStatus(`Resumed ${hydrated.initialSession.title || hydrated.initialSession.id}`)
+      }
+    })
+    if (hydrated.initialSession) {
+      startStream(hydrated.initialSession.id)
+    } else if (startup.resume && !startup.resume.id) {
+      await resume(undefined, () => void newSession().catch(() => undefined))
+    } else if (startup.continue && !missing) {
+      missing += remote ? " · --continue needs a project" : " · no earlier session in this project"
+    }
+    if (remote && !store.state.selected) missing += ` · ${noProjectStatus}`
+    if (remote && !store.state.activeProjectId && !startup.resume) openProjectOverlay()
+    const version = bootstrap.location?.version ?? hydrated.location?.version ?? ""
+    const resumed = !missing && store.state.status.startsWith("Resumed ")
+    if (!resumed) status(webNotice(store.state.web) ?? `Connected to hya ${version} · ? or /help for keys and commands${missing}`)
+    startGlobalStream({ skipInitialSync: true })
+    void refreshVcs()
+    void loadStartupResources({ skipBundles: hydrated.bundles !== undefined })
+    if (hydrated.tuiExtensions !== undefined) loadPreloadedExtensions?.(hydrated.tuiExtensions)
+    return true
+  }
+
   async function startOnce(): Promise<void> {
     subscribeFocus()
     try {
       projectOpeningBlocked = true
+      if (waitForServer) await waitForServer()
+      if (await startHydrated()) return
       const global = await bootstrapGlobal()
       if (!remote && !await authorizeLocalProject(true)) return
       if (!remote) client.setDirectory(directory)
@@ -135,13 +234,13 @@ export function createBackendLifecycle({
       }
       projectOpeningBlocked = false
       await refresh()
-      if (ensured) activateProject(ensured)
+      if (ensured) activateProject(ensured, { skipScopeRefresh: true })
       void refreshVcs()
       void loadStartupResources()
       startGlobalStream()
       const target = initialSessionId(store.state.sessions, startup, store.state.activeProjectId)
       const resumeId = startup.resume?.id
-      if (resumeId) await resume(resumeId).catch(() => { missing += ` · session ${resumeId} not found` })
+      if (resumeId) await resume(resumeId, undefined, { skipRefresh: true }).catch(() => { missing += ` · session ${resumeId} not found` })
       else if (startup.resume) {
         // The picker waits for a choice; Esc (or nothing to pick) starts a new session.
         await resume(undefined, () => void newSession().catch(() => undefined))
@@ -158,7 +257,7 @@ export function createBackendLifecycle({
         const waiting = durable.filter((session) => store.state.interactions.some((ask) => ask.session && treeSessionIds(session.id, history).has(ask.session)))
         const prior = newestTopLevelSession(waiting, projectId, { includeArchived: true })
           ?? newestTopLevelSession(durable, projectId, { includeArchived: true })
-        if (prior) await resume(prior.id).catch((error: unknown) => { missing += ` · could not resume ${prior.id}: ${String(error)}` })
+        if (prior) await resume(prior.id, undefined, { skipRefresh: true }).catch((error: unknown) => { missing += ` · could not resume ${prior.id}: ${String(error)}` })
         if (!store.state.selected) await newSession().catch(() => undefined)
       }
       // With no local Project or model, no session is created until the first prompt.

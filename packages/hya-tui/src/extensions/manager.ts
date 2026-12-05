@@ -15,10 +15,10 @@
  * of them when the host dies, restarts at most `restartBudget` times per
  * `restartWindowMs`.
  */
-import { mkdir } from "node:fs/promises"
+import { access, mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { createSignal, type Accessor, type Setter } from "solid-js"
-import { locateSdk, materialize, parseCatalogEntry, sdkCompatible, type CatalogExtension, type InstalledSdk } from "./install"
+import { bundledScriptPath, locateSdk, materialize, parseCatalogEntry, sdkCompatible, writeBundledScript, type CatalogExtension, type InstalledSdk } from "./install"
 import { ExtensionFiles, type FsEvent } from "./files"
 import { HostChannel, HostTimeoutError, type Spawn } from "./hostChannel"
 import { planSandbox, type SandboxPolicy } from "./sandbox"
@@ -80,6 +80,8 @@ export interface ManagerOptions {
   readonly sandbox?: SandboxPolicy
   /** The bun binary that runs extensions; defaults to the one running the TUI. */
   readonly bun?: string
+  /** Optional native `hya` binary for fast `hya __confine` extension sandboxing. */
+  readonly confineBin?: string
   readonly spawn?: Spawn
   readonly timeoutMs?: number
   /** Per-request extension VM/JIT execution deadline (default: SDK `VM_DEADLINE_MS` = 2000 ms). */
@@ -1074,7 +1076,13 @@ export class ExtensionManager {
       // The launcher adds system libraries and the bun install to what the host may read.
       // It resolves every readable path, so the cache must exist before the first extension is written there.
       await mkdir(this.options.cacheRoot, { recursive: true })
-      const plan = await planSandbox({ argv: [bun, join(sdk.dir, "src", "main.ts")], policy: this.options.sandbox ?? "best-effort", readable: [sdk.dir, this.options.cacheRoot], cacheRoot: this.options.cacheRoot })
+      const plan = await planSandbox({
+        argv: [bun, "--config=/dev/null", join(sdk.dir, "src", "main.ts")],
+        policy: this.options.sandbox ?? "best-effort",
+        readable: [sdk.dir, this.options.cacheRoot],
+        cacheRoot: this.options.cacheRoot,
+        ...(this.options.confineBin ? { confineBin: this.options.confineBin } : {}),
+      })
       this.hostIsolated = plan.isolated
       this.hostWarning = plan.warning
       const link: HostChannel = new HostChannel({
@@ -1117,13 +1125,19 @@ export class ExtensionManager {
       host = started
       entry.isolated = this.hostIsolated
       if (this.hostWarning) entry.warnings.push(this.hostWarning)
-      await host.request("host/load", {
+      const cachedBundle = bundledScriptPath(dir, sdk)
+      const hasBundle = await access(cachedBundle).then(() => true, () => false)
+      const loaded = await host.request<{ bundled?: string } | null>("host/load", {
         ext,
         entry: join(dir, catalog.entry),
         permissions: catalog.permissions,
         jit: entry.jit,
+        ...(hasBundle ? { bundledPath: cachedBundle } : { returnBundled: true }),
         ...(this.options.vmDeadlineMs !== undefined ? { deadlineMs: this.options.vmDeadlineMs } : {}),
       })
+      if (!hasBundle && loaded && typeof loaded.bundled === "string" && loaded.bundled) {
+        void writeBundledScript(cachedBundle, loaded.bundled)
+      }
       const authorized = this.authorizedFor(ext)
       await this.extRequest(host, ext, "tui/initialize", {
         api_version: extensionApiVersion,

@@ -160,6 +160,9 @@ pub struct SessionEngine {
     artifacts: ArtifactPlane,
     bus: EventBus,
     token_accounting: TokenAccounting,
+    /// Effective context window cap (in tokens) for compaction thresholds
+    /// (`0` disables the cap and uses the route's raw `max_context`).
+    compact_max_context: u32,
     /// Host hooks supplied by an embedder. Bound bundle and plugin hooks follow.
     hooks: Arc<crate::hooks::HookChain>,
     /// Captured per-session lifecycle/event hooks ([`session_hooks`]).
@@ -232,6 +235,7 @@ impl SessionEngine {
             artifacts,
             bus,
             token_accounting: TokenAccounting::default(),
+            compact_max_context: hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT,
             hooks: Arc::new(crate::hooks::HookChain::default()),
             session_bundle_hooks: Arc::default(),
             transient_state: Arc::default(),
@@ -642,6 +646,18 @@ impl SessionEngine {
     #[must_use]
     pub fn with_token_accounting(mut self, accounting: TokenAccounting) -> Self {
         self.token_accounting = accounting;
+        self
+    }
+
+    /// Cap the effective context window (in tokens) used for compaction
+    /// thresholds (`60%` Goal checkpoint, `80%` automatic rewrite).
+    ///
+    /// Defaults to [`hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT`] (`400_000`).
+    /// Pass `0` to disable the cap and use each model's raw `max_context`.
+    /// Hard prompt admission always uses the model's real `max_context`.
+    #[must_use]
+    pub fn with_compact_max_context(mut self, max_context: u32) -> Self {
+        self.compact_max_context = max_context;
         self
     }
 

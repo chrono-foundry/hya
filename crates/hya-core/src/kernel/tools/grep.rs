@@ -83,7 +83,7 @@ impl Tool for Grep {
             json!({
                 "pattern": {
                     "type": "string",
-                    "description": "Search pattern (regex unless literal is true). Uses Rust `regex` crate syntax: no look-around ((?=...), (?!...), (?<=...), (?<!...)) and no backreferences (\\1) are supported. Escape literal ( ) [ ] { } . + * ? | ^ $ with a backslash, or set literal: true to search for exact text."
+                    "description": "Literal text when literal: true; otherwise Rust regex (no look-around or backreferences). Escape literal ( ) [ ] { } . + * ? | ^ $ in regex mode."
                 },
                 "path": {
                     "type": "string",
@@ -111,8 +111,7 @@ impl Tool for Grep {
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": MAX_LIMIT,
-                    "description": "Maximum matched lines to return (1–200, default 50)"
+                    "description": "Maximum matched lines to return (1–200, default 50); values above 200 are clamped"
                 }
             }),
             &["pattern"],
@@ -133,7 +132,8 @@ impl Tool for Grep {
             reject_null_fields(&input)?;
             let input: GrepArgs = super::args(input)?;
             let (context, context_note) = clamp_context(input.context);
-            let limit = validate_limit(input.limit)?;
+        let (limit, limit_note) = clamp_limit(input.limit)?;
+        let clamp_note = join_clamp_notes(context_note.as_deref(), limit_note.as_deref());
             validate_glob_pattern(input.glob.as_deref())?;
             let ignore_case = input.ignore_case.unwrap_or(false);
             let literal = input.literal.unwrap_or(false);
@@ -259,12 +259,15 @@ impl Tool for Grep {
                 .into_iter()
                 .map(|warning| warning.text)
                 .collect();
+        if let Some(note) = &limit_note {
+            warnings.insert(0, note.clone());
+        }
             if let Some(note) = &context_note {
                 warnings.insert(0, note.clone());
             }
             if search.total == 0 {
                 return Ok(cap_tool_output_with_policy(
-                    no_matches(&input.pattern, warnings, context_note.as_deref()),
+                no_matches(&input.pattern, warnings, clamp_note.as_deref()),
                     ToolResultPolicy::Coding,
                 ));
             }
@@ -305,7 +308,7 @@ impl Tool for Grep {
                     limit,
                 );
                 summary_with_file.push_str(DISPLAY_TRUNCATION_NOTICE);
-                if let Some(note) = &context_note {
+            if let Some(note) = &clamp_note {
                     summary_with_file.push_str(&format!(" ({note})"));
                 }
                 let summary_serialized =
@@ -365,7 +368,7 @@ impl Tool for Grep {
             if display_truncated {
                 summary.push_str(DISPLAY_TRUNCATION_NOTICE);
             }
-            if let Some(note) = &context_note {
+        if let Some(note) = &clamp_note {
                 summary.push_str(&format!(" ({note})"));
             }
             let output = if output_parts.is_empty() {
@@ -450,14 +453,30 @@ fn clamp_context(context: Option<i64>) -> (usize, Option<String>) {
     (used, note)
 }
 
-fn validate_limit(limit: Option<usize>) -> Result<usize, ToolError> {
-    let limit = limit.unwrap_or(DEFAULT_LIMIT);
-    if !(1..=MAX_LIMIT).contains(&limit) {
+fn clamp_limit(limit: Option<usize>) -> Result<(usize, Option<String>), ToolError> {
+    let requested = limit.unwrap_or(DEFAULT_LIMIT);
+    if requested == 0 {
         return Err(ToolError::Input(format!(
-            "limit must be between 1 and {MAX_LIMIT}"
+            "limit must be at least 1 (max {MAX_LIMIT})"
         )));
     }
-    Ok(limit)
+    if requested > MAX_LIMIT {
+        return Ok((
+            MAX_LIMIT,
+            Some(format!(
+                "limit clamped to {MAX_LIMIT}: requested {requested}, allowed 1–{MAX_LIMIT}"
+            )),
+        ));
+    }
+    Ok((requested, None))
+}
+
+fn join_clamp_notes(context_note: Option<&str>, limit_note: Option<&str>) -> Option<String> {
+    match (context_note, limit_note) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (Some(note), None) | (None, Some(note)) => Some(note.to_string()),
+        (None, None) => None,
+    }
 }
 
 fn regex_input_error(literal: bool, error: &regex::Error) -> ToolError {

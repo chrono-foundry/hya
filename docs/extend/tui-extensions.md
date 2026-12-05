@@ -99,6 +99,8 @@ export default defineTuiExtension({
 
 Package and install the bundle (`hya bundle install ...`), or place the folder under `<project>/.hya/bundles/<name>/` and run **`/reload-bundles`**.
 
+An open TUI re-reads the extension catalog whenever the server sends a `catalogUpdated` frame. Only an extension whose prepared digest changed restarts with its new code; the others keep running.
+
 ### Tool call cards
 
 Use `api.registerToolRenderer` to present a tool your bundle supplies. The
@@ -152,6 +154,53 @@ Tool-call renderers are treated as pure functions of `(ToolCallInput, resultJson
 - **Live extension state updates:** Whenever a bundle emits an `extensionEvent` on the session or global `/v2` stream, the TUI host refreshes the open session's `SessionInfo.extensions` projection and pushes the updated `context.extension_state` slice to the owning bundle's surfaces.
 - **Bare mode (`hya --bare`):** When the backend advertises zero TUI extensions, `ExtensionManager.settled()` resolves immediately, no extension host process runs, and the TUI uses the minimal single-column chat layout while keeping core overlays (`/key`, `/mcp`, `/skills`, `/bundles`, `/rules`, `/diff`) available.
 - **Browser-safe keybindings:** Keep custom `onKey` bindings browser-safe—do not rely exclusively on shortcuts reserved by browsers (`Ctrl/Cmd+W`, `T`, `N`, `L`, `Tab`, `Ctrl+Tab`).
+
+### Live preview
+
+You can work on a bundle TUI without a running server or a model. From a hya
+checkout, run the TUI against a mock backend with your bundle loaded:
+
+```sh
+cd packages/hya-tui
+bun run dev --bundle /path/to/your-bundle     # then open http://127.0.0.1:7680/
+```
+
+When you save a file in the bundle folder, the TUI reloads that extension in
+place. A broken `bundle.yaml` shows its error on the page until a save fixes
+it. Without `--bundle` or `--bundles`, every bundle with a TUI in a
+`hya-bundles` checkout beside the hya checkout is loaded.
+
+Your extension reads backend data through `api.bundleApi` and
+`api.extensionState`. To give it data, add a scenario to the bundle as
+`tui/<name>.scenario.ts`:
+
+```ts
+import { defineScenario } from "@hya/tui-dev"
+
+export default defineScenario({
+  name: "queue-full",
+  description: "Three reviews waiting",
+  bundles: ["acme/reviews"],
+  seed: { sessions: [{ id: "hysec_1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work" }] },
+  mocks: {
+    "acme/reviews": {
+      api: { "GET /queue": { items: [{ id: 1, title: "Fix the loader" }] } },
+      state: { hysec_1: { pending: 3 } },
+    },
+  },
+  actions: {
+    "Approve one": (ctx) => ctx.backend.setExtensionState("hysec_1", "acme/reviews", { pending: 2 }),
+  },
+})
+```
+
+Pick it on the page as `acme/reviews:queue-full`, or start in it with
+`--scenario acme/reviews:queue-full`. Its actions and timeline steps change
+the mock data while the TUI runs. The page's gallery shows the scenario at
+80, 120, and 160 columns, and it also writes each view as text. To mock what
+a real server sends, record it with `--proxy`. The
+[TUI development loop](../contributing/tui-dev.md) has the full scenario
+format, its helpers, the gallery, and recording.
 
 ---
 

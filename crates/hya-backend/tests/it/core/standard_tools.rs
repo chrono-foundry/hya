@@ -253,6 +253,58 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
     );
     assert_eq!(capped["metadata"]["truncated"], true);
 
+    // 2b. `limit > 200` clamps to 200 with a clear note (both on hits and misses),
+    // while `limit == 0` stays a ToolError::Input. The advertised schema omits
+    // `maximum` so schema-validating callers let values above 200 reach clamping.
+    let limit_schema = &grep.schema().input_schema["properties"]["limit"];
+    assert_eq!(limit_schema["minimum"], json!(1));
+    assert!(
+        limit_schema.get("maximum").is_none(),
+        "clamped limit must not advertise a hard schema maximum"
+    );
+    let clamped = grep
+        .execute(&ctx, json!({"pattern": "needle", "limit": 500}))
+        .await
+        .unwrap();
+    assert_eq!(clamped["total"], 200);
+    assert_eq!(clamped["metadata"]["truncated"], true);
+    assert!(
+        clamped["output"]
+            .as_str()
+            .unwrap()
+            .contains("limit clamped to 200: requested 500, allowed 1–200")
+    );
+    assert!(
+        clamped["metadata"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("limit clamped to 200")))
+    );
+
+    let clamped_both = grep
+        .execute(
+            &ctx,
+            json!({"pattern": "no-such-match-xyz", "context": 9, "limit": 999}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clamped_both["total"], 0);
+    let miss_output = clamped_both["output"].as_str().unwrap();
+    assert!(miss_output.contains("context clamped to 5"));
+    assert!(miss_output.contains("limit clamped to 200"));
+
+    let zero_err = grep
+        .execute(&ctx, json!({"pattern": "needle", "limit": 0}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(zero_err, ToolError::Input(ref msg) if msg.contains("at least 1")),
+        "expected ToolError::Input for limit=0, got {zero_err:?}"
+    );
+
     // 3. Action::Grep permission denied.
     let (deny_ctx, _asks) = ctx_with(
         root,

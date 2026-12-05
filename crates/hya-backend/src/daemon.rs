@@ -19,15 +19,23 @@
 
 use std::fs::OpenOptions;
 use std::io::Write as _;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
+use tokio::io::unix::AsyncFd;
 
 use crate::cli_args::RelayFlags;
 use crate::db_lock::{self, Discovery};
+
+/// Inherited pipe write-end fd number passed to a spawned `hya server run`
+/// daemon so it can signal readiness immediately after binding + publishing.
+pub(crate) const READY_FD_ENV: &str = "HYA_READY_FD";
+/// Max bytes read from the daemon readiness pipe (a single `Discovery` JSON line).
+const READY_PIPE_MAX_BYTES: usize = 64 * 1024;
 
 /// Longest wait for a started daemon to publish a healthy server (a first
 /// run may build catalogs).
@@ -150,7 +158,18 @@ pub(crate) async fn start_with_relay(
                 .context("check the database lock")?
                 .is_none()
         {
-            child = Some(spawn(spec, relay, &paths.log)?);
+            let (ours, ready_rx) = spawn(spec, relay, &paths.log)?;
+            if let Some(discovery) = wait_ready_pipe(ready_rx, deadline).await {
+                reap(ours);
+                return Ok(Ready {
+                    discovery,
+                    started: true,
+                });
+            }
+            // Pipe hit EOF (child exited 75 / crashed) or deadline expired:
+            // inspect the child immediately without an extra poll sleep.
+            child = Some(ours);
+            continue;
         }
         if tokio::time::Instant::now() >= deadline {
             let holder = db_lock::holder(&spec.db).ok().flatten();
@@ -268,6 +287,71 @@ fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -
     command
 }
 
+/// Create a Unix pipe with `FD_CLOEXEC` set on both descriptors.
+fn ready_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds: [RawFd; 2] = [-1, -1];
+    // SAFETY: `fds` is a valid 2-element array; return value is checked.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just created by `pipe`.
+    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read_end.as_raw_fd(), write_end.as_raw_fd()] {
+        // SAFETY: `fd` is an open pipe descriptor owned by us.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((read_end, write_end))
+}
+
+/// Read the `Discovery` JSON line from the daemon's `HYA_READY_FD` pipe until
+/// newline, EOF, or `deadline`.
+async fn wait_ready_pipe(read_end: OwnedFd, deadline: tokio::time::Instant) -> Option<Discovery> {
+    let raw = read_end.as_raw_fd();
+    // SAFETY: setting `O_NONBLOCK` on our owned pipe read-end is required for `AsyncFd`.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return None;
+    }
+    let async_fd = AsyncFd::new(read_end).ok()?;
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 512];
+    let read_all = async {
+        loop {
+            let mut guard = async_fd.readable().await.ok()?;
+            match guard.try_io(|inner| {
+                // SAFETY: `inner` is an open non-blocking pipe read-end and `chunk` is valid.
+                let n = unsafe {
+                    libc::read(inner.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len())
+                };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    let take = n.min(READY_PIPE_MAX_BYTES.saturating_sub(buf.len()));
+                    buf.extend_from_slice(&chunk[..take]);
+                    if buf.contains(&b'\n') || buf.len() >= READY_PIPE_MAX_BYTES {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => return None,
+                Err(_would_block) => continue,
+            }
+        }
+        serde_json::from_slice::<Discovery>(&buf).ok()
+    };
+    tokio::time::timeout_at(deadline, read_all)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Open `log` for appending, first rotating it once to `<log>.1` when it grew too large.
 pub(crate) fn open_log(log: &std::path::Path) -> std::io::Result<std::fs::File> {
     if std::fs::metadata(log).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES) {
@@ -279,8 +363,12 @@ pub(crate) fn open_log(log: &std::path::Path) -> std::io::Result<std::fs::File> 
 }
 
 /// [`serve_command`] in [`daemon_dir`], in its own session, output appended
-/// to `log`.
-fn spawn(spec: &DaemonSpec, relay: &RelayFlags, log: &std::path::Path) -> anyhow::Result<Child> {
+/// to `log`, paired with the read end of the `HYA_READY_FD` readiness pipe.
+fn spawn(
+    spec: &DaemonSpec,
+    relay: &RelayFlags,
+    log: &std::path::Path,
+) -> anyhow::Result<(Child, OwnedFd)> {
     let mut file =
         open_log(log).with_context(|| format!("open the daemon log {}", log.display()))?;
     let _ = writeln!(
@@ -291,26 +379,35 @@ fn spawn(spec: &DaemonSpec, relay: &RelayFlags, log: &std::path::Path) -> anyhow
         unix_ms(),
         spec.db
     );
+    let (read_end, write_end) = ready_pipe().context("create the daemon readiness pipe")?;
+    let write_raw = write_end.as_raw_fd();
     let mut command = serve_command(spec, relay, &daemon_dir(std::env::var_os("HOME")));
     command
+        .env(READY_FD_ENV, write_raw.to_string())
         .stdin(Stdio::null())
         .stdout(file.try_clone().context("share the daemon log")?)
         .stderr(file);
-    // SAFETY: `setsid` is async-signal-safe and touches no memory of the
-    // parent; it detaches the daemon from the starter's session and
-    // controlling terminal, so neither a terminal hangup nor the starter's
-    // exit reaches it.
+    // SAFETY: `setsid` and `fcntl(F_SETFD)` are async-signal-safe and touch no
+    // memory of the parent; `setsid` detaches the daemon from the starter's
+    // session and controlling terminal, and clearing `FD_CLOEXEC` passes only
+    // `write_raw` across `exec`.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(write_raw, libc::F_SETFD, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    command
+    let child = command
         .spawn()
-        .with_context(|| format!("start {} serve", spec.exe.display()))
+        .with_context(|| format!("start {} serve", spec.exe.display()))?;
+    // Drop our copy of the write end so EOF fires immediately if the child dies.
+    drop(write_end);
+    Ok((child, read_end))
 }
 
 fn log_tail(log: &std::path::Path) -> String {
@@ -617,5 +714,38 @@ mod tests {
         };
         let error = start(&spec, Duration::from_millis(10)).await.unwrap_err();
         assert!(error.to_string().contains("--db"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn ready_pipe_delivers_discovery_immediately_and_eof_returns_none() {
+        let (read_end, write_end) = ready_pipe().unwrap();
+        let expected = Discovery {
+            url: "http://127.0.0.1:4242".into(),
+            pid: 999,
+            version: env!("CARGO_PKG_VERSION").into(),
+            started_at: 1_700_000_000_000,
+            relay: None,
+            allow_hosts: Vec::new(),
+        };
+        let payload = serde_json::to_vec(&expected).unwrap();
+        let mut writer = std::fs::File::from(write_end);
+        writer.write_all(&payload).unwrap();
+        writer.write_all(b"\n").unwrap();
+        drop(writer);
+        let received = wait_ready_pipe(
+            read_end,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(received, Some(expected));
+
+        let (read_eof, write_eof) = ready_pipe().unwrap();
+        drop(write_eof);
+        let eof = wait_ready_pipe(
+            read_eof,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(eof, None);
     }
 }

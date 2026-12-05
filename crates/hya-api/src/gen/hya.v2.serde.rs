@@ -10438,6 +10438,739 @@ impl<'de> serde::Deserialize<'de> for GetVcsStatusRequest {
         deserializer.deserialize_struct("hya.v2.GetVcsStatusRequest", FIELDS, GeneratedVisitor)
     }
 }
+impl serde::Serialize for HydrateTuiRequest {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if !self.directory.is_empty() {
+            len += 1;
+        }
+        if self.remote {
+            len += 1;
+        }
+        if !self.session.is_empty() {
+            len += 1;
+        }
+        if !self.resume_session.is_empty() {
+            len += 1;
+        }
+        if self.resume_picker {
+            len += 1;
+        }
+        if self.continue_session {
+            len += 1;
+        }
+        if self.tail_messages != 0 {
+            len += 1;
+        }
+        if !self.known_extensions.is_empty() {
+            len += 1;
+        }
+        if self.ensure_project {
+            len += 1;
+        }
+        if self.create_ephemeral_if_none {
+            len += 1;
+        }
+        if self.unarchive_initial {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.v2.HydrateTuiRequest", len)?;
+        if !self.directory.is_empty() {
+            struct_ser.serialize_field("directory", &self.directory)?;
+        }
+        if self.remote {
+            struct_ser.serialize_field("remote", &self.remote)?;
+        }
+        if !self.session.is_empty() {
+            struct_ser.serialize_field("session", &self.session)?;
+        }
+        if !self.resume_session.is_empty() {
+            struct_ser.serialize_field("resumeSession", &self.resume_session)?;
+        }
+        if self.resume_picker {
+            struct_ser.serialize_field("resumePicker", &self.resume_picker)?;
+        }
+        if self.continue_session {
+            struct_ser.serialize_field("continueSession", &self.continue_session)?;
+        }
+        if self.tail_messages != 0 {
+            struct_ser.serialize_field("tailMessages", &self.tail_messages)?;
+        }
+        if !self.known_extensions.is_empty() {
+            struct_ser.serialize_field("knownExtensions", &self.known_extensions)?;
+        }
+        if self.ensure_project {
+            struct_ser.serialize_field("ensureProject", &self.ensure_project)?;
+        }
+        if self.create_ephemeral_if_none {
+            struct_ser.serialize_field("createEphemeralIfNone", &self.create_ephemeral_if_none)?;
+        }
+        if self.unarchive_initial {
+            struct_ser.serialize_field("unarchiveInitial", &self.unarchive_initial)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for HydrateTuiRequest {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "directory",
+            "remote",
+            "session",
+            "resume_session",
+            "resumeSession",
+            "resume_picker",
+            "resumePicker",
+            "continue_session",
+            "continueSession",
+            "tail_messages",
+            "tailMessages",
+            "known_extensions",
+            "knownExtensions",
+            "ensure_project",
+            "ensureProject",
+            "create_ephemeral_if_none",
+            "createEphemeralIfNone",
+            "unarchive_initial",
+            "unarchiveInitial",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Directory,
+            Remote,
+            Session,
+            ResumeSession,
+            ResumePicker,
+            ContinueSession,
+            TailMessages,
+            KnownExtensions,
+            EnsureProject,
+            CreateEphemeralIfNone,
+            UnarchiveInitial,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "directory" => Ok(GeneratedField::Directory),
+                            "remote" => Ok(GeneratedField::Remote),
+                            "session" => Ok(GeneratedField::Session),
+                            "resumeSession" | "resume_session" => Ok(GeneratedField::ResumeSession),
+                            "resumePicker" | "resume_picker" => Ok(GeneratedField::ResumePicker),
+                            "continueSession" | "continue_session" => Ok(GeneratedField::ContinueSession),
+                            "tailMessages" | "tail_messages" => Ok(GeneratedField::TailMessages),
+                            "knownExtensions" | "known_extensions" => Ok(GeneratedField::KnownExtensions),
+                            "ensureProject" | "ensure_project" => Ok(GeneratedField::EnsureProject),
+                            "createEphemeralIfNone" | "create_ephemeral_if_none" => Ok(GeneratedField::CreateEphemeralIfNone),
+                            "unarchiveInitial" | "unarchive_initial" => Ok(GeneratedField::UnarchiveInitial),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = HydrateTuiRequest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct hya.v2.HydrateTuiRequest")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<HydrateTuiRequest, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut directory__ = None;
+                let mut remote__ = None;
+                let mut session__ = None;
+                let mut resume_session__ = None;
+                let mut resume_picker__ = None;
+                let mut continue_session__ = None;
+                let mut tail_messages__ = None;
+                let mut known_extensions__ = None;
+                let mut ensure_project__ = None;
+                let mut create_ephemeral_if_none__ = None;
+                let mut unarchive_initial__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Directory => {
+                            if directory__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("directory"));
+                            }
+                            directory__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Remote => {
+                            if remote__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("remote"));
+                            }
+                            remote__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Session => {
+                            if session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("session"));
+                            }
+                            session__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ResumeSession => {
+                            if resume_session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("resumeSession"));
+                            }
+                            resume_session__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ResumePicker => {
+                            if resume_picker__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("resumePicker"));
+                            }
+                            resume_picker__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ContinueSession => {
+                            if continue_session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("continueSession"));
+                            }
+                            continue_session__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::TailMessages => {
+                            if tail_messages__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tailMessages"));
+                            }
+                            tail_messages__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::KnownExtensions => {
+                            if known_extensions__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("knownExtensions"));
+                            }
+                            known_extensions__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::EnsureProject => {
+                            if ensure_project__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("ensureProject"));
+                            }
+                            ensure_project__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::CreateEphemeralIfNone => {
+                            if create_ephemeral_if_none__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("createEphemeralIfNone"));
+                            }
+                            create_ephemeral_if_none__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::UnarchiveInitial => {
+                            if unarchive_initial__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("unarchiveInitial"));
+                            }
+                            unarchive_initial__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(HydrateTuiRequest {
+                    directory: directory__.unwrap_or_default(),
+                    remote: remote__.unwrap_or_default(),
+                    session: session__.unwrap_or_default(),
+                    resume_session: resume_session__.unwrap_or_default(),
+                    resume_picker: resume_picker__.unwrap_or_default(),
+                    continue_session: continue_session__.unwrap_or_default(),
+                    tail_messages: tail_messages__.unwrap_or_default(),
+                    known_extensions: known_extensions__.unwrap_or_default(),
+                    ensure_project: ensure_project__.unwrap_or_default(),
+                    create_ephemeral_if_none: create_ephemeral_if_none__.unwrap_or_default(),
+                    unarchive_initial: unarchive_initial__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.v2.HydrateTuiRequest", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for HydrateTuiResponse {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.location.is_some() {
+            len += 1;
+        }
+        if self.trusted {
+            len += 1;
+        }
+        if self.active_project.is_some() {
+            len += 1;
+        }
+        if self.project_created {
+            len += 1;
+        }
+        if !self.trust.is_empty() {
+            len += 1;
+        }
+        if self.bootstrap.is_some() {
+            len += 1;
+        }
+        if !self.projects.is_empty() {
+            len += 1;
+        }
+        if !self.protocols.is_empty() {
+            len += 1;
+        }
+        if !self.permission_modes.is_empty() {
+            len += 1;
+        }
+        if !self.command_diagnostics.is_empty() {
+            len += 1;
+        }
+        if !self.skill_diagnostics.is_empty() {
+            len += 1;
+        }
+        if !self.sessions.is_empty() {
+            len += 1;
+        }
+        if self.initial_session.is_some() {
+            len += 1;
+        }
+        if self.initial_session_created {
+            len += 1;
+        }
+        if self.initial_session_resumed {
+            len += 1;
+        }
+        if !self.initial_session_missing.is_empty() {
+            len += 1;
+        }
+        if !self.initial_messages.is_empty() {
+            len += 1;
+        }
+        if self.has_older_messages {
+            len += 1;
+        }
+        if !self.older_messages_cursor.is_empty() {
+            len += 1;
+        }
+        if self.initial_todos.is_some() {
+            len += 1;
+        }
+        if !self.tui_extensions.is_empty() {
+            len += 1;
+        }
+        if !self.bundles.is_empty() {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("hya.v2.HydrateTuiResponse", len)?;
+        if let Some(v) = self.location.as_ref() {
+            struct_ser.serialize_field("location", v)?;
+        }
+        if self.trusted {
+            struct_ser.serialize_field("trusted", &self.trusted)?;
+        }
+        if let Some(v) = self.active_project.as_ref() {
+            struct_ser.serialize_field("activeProject", v)?;
+        }
+        if self.project_created {
+            struct_ser.serialize_field("projectCreated", &self.project_created)?;
+        }
+        if !self.trust.is_empty() {
+            struct_ser.serialize_field("trust", &self.trust)?;
+        }
+        if let Some(v) = self.bootstrap.as_ref() {
+            struct_ser.serialize_field("bootstrap", v)?;
+        }
+        if !self.projects.is_empty() {
+            struct_ser.serialize_field("projects", &self.projects)?;
+        }
+        if !self.protocols.is_empty() {
+            struct_ser.serialize_field("protocols", &self.protocols)?;
+        }
+        if !self.permission_modes.is_empty() {
+            struct_ser.serialize_field("permissionModes", &self.permission_modes)?;
+        }
+        if !self.command_diagnostics.is_empty() {
+            struct_ser.serialize_field("commandDiagnostics", &self.command_diagnostics)?;
+        }
+        if !self.skill_diagnostics.is_empty() {
+            struct_ser.serialize_field("skillDiagnostics", &self.skill_diagnostics)?;
+        }
+        if !self.sessions.is_empty() {
+            struct_ser.serialize_field("sessions", &self.sessions)?;
+        }
+        if let Some(v) = self.initial_session.as_ref() {
+            struct_ser.serialize_field("initialSession", v)?;
+        }
+        if self.initial_session_created {
+            struct_ser.serialize_field("initialSessionCreated", &self.initial_session_created)?;
+        }
+        if self.initial_session_resumed {
+            struct_ser.serialize_field("initialSessionResumed", &self.initial_session_resumed)?;
+        }
+        if !self.initial_session_missing.is_empty() {
+            struct_ser.serialize_field("initialSessionMissing", &self.initial_session_missing)?;
+        }
+        if !self.initial_messages.is_empty() {
+            struct_ser.serialize_field("initialMessages", &self.initial_messages)?;
+        }
+        if self.has_older_messages {
+            struct_ser.serialize_field("hasOlderMessages", &self.has_older_messages)?;
+        }
+        if !self.older_messages_cursor.is_empty() {
+            struct_ser.serialize_field("olderMessagesCursor", &self.older_messages_cursor)?;
+        }
+        if let Some(v) = self.initial_todos.as_ref() {
+            struct_ser.serialize_field("initialTodos", v)?;
+        }
+        if !self.tui_extensions.is_empty() {
+            struct_ser.serialize_field("tuiExtensions", &self.tui_extensions)?;
+        }
+        if !self.bundles.is_empty() {
+            struct_ser.serialize_field("bundles", &self.bundles)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for HydrateTuiResponse {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "location",
+            "trusted",
+            "active_project",
+            "activeProject",
+            "project_created",
+            "projectCreated",
+            "trust",
+            "bootstrap",
+            "projects",
+            "protocols",
+            "permission_modes",
+            "permissionModes",
+            "command_diagnostics",
+            "commandDiagnostics",
+            "skill_diagnostics",
+            "skillDiagnostics",
+            "sessions",
+            "initial_session",
+            "initialSession",
+            "initial_session_created",
+            "initialSessionCreated",
+            "initial_session_resumed",
+            "initialSessionResumed",
+            "initial_session_missing",
+            "initialSessionMissing",
+            "initial_messages",
+            "initialMessages",
+            "has_older_messages",
+            "hasOlderMessages",
+            "older_messages_cursor",
+            "olderMessagesCursor",
+            "initial_todos",
+            "initialTodos",
+            "tui_extensions",
+            "tuiExtensions",
+            "bundles",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Location,
+            Trusted,
+            ActiveProject,
+            ProjectCreated,
+            Trust,
+            Bootstrap,
+            Projects,
+            Protocols,
+            PermissionModes,
+            CommandDiagnostics,
+            SkillDiagnostics,
+            Sessions,
+            InitialSession,
+            InitialSessionCreated,
+            InitialSessionResumed,
+            InitialSessionMissing,
+            InitialMessages,
+            HasOlderMessages,
+            OlderMessagesCursor,
+            InitialTodos,
+            TuiExtensions,
+            Bundles,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "location" => Ok(GeneratedField::Location),
+                            "trusted" => Ok(GeneratedField::Trusted),
+                            "activeProject" | "active_project" => Ok(GeneratedField::ActiveProject),
+                            "projectCreated" | "project_created" => Ok(GeneratedField::ProjectCreated),
+                            "trust" => Ok(GeneratedField::Trust),
+                            "bootstrap" => Ok(GeneratedField::Bootstrap),
+                            "projects" => Ok(GeneratedField::Projects),
+                            "protocols" => Ok(GeneratedField::Protocols),
+                            "permissionModes" | "permission_modes" => Ok(GeneratedField::PermissionModes),
+                            "commandDiagnostics" | "command_diagnostics" => Ok(GeneratedField::CommandDiagnostics),
+                            "skillDiagnostics" | "skill_diagnostics" => Ok(GeneratedField::SkillDiagnostics),
+                            "sessions" => Ok(GeneratedField::Sessions),
+                            "initialSession" | "initial_session" => Ok(GeneratedField::InitialSession),
+                            "initialSessionCreated" | "initial_session_created" => Ok(GeneratedField::InitialSessionCreated),
+                            "initialSessionResumed" | "initial_session_resumed" => Ok(GeneratedField::InitialSessionResumed),
+                            "initialSessionMissing" | "initial_session_missing" => Ok(GeneratedField::InitialSessionMissing),
+                            "initialMessages" | "initial_messages" => Ok(GeneratedField::InitialMessages),
+                            "hasOlderMessages" | "has_older_messages" => Ok(GeneratedField::HasOlderMessages),
+                            "olderMessagesCursor" | "older_messages_cursor" => Ok(GeneratedField::OlderMessagesCursor),
+                            "initialTodos" | "initial_todos" => Ok(GeneratedField::InitialTodos),
+                            "tuiExtensions" | "tui_extensions" => Ok(GeneratedField::TuiExtensions),
+                            "bundles" => Ok(GeneratedField::Bundles),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = HydrateTuiResponse;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct hya.v2.HydrateTuiResponse")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<HydrateTuiResponse, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut location__ = None;
+                let mut trusted__ = None;
+                let mut active_project__ = None;
+                let mut project_created__ = None;
+                let mut trust__ = None;
+                let mut bootstrap__ = None;
+                let mut projects__ = None;
+                let mut protocols__ = None;
+                let mut permission_modes__ = None;
+                let mut command_diagnostics__ = None;
+                let mut skill_diagnostics__ = None;
+                let mut sessions__ = None;
+                let mut initial_session__ = None;
+                let mut initial_session_created__ = None;
+                let mut initial_session_resumed__ = None;
+                let mut initial_session_missing__ = None;
+                let mut initial_messages__ = None;
+                let mut has_older_messages__ = None;
+                let mut older_messages_cursor__ = None;
+                let mut initial_todos__ = None;
+                let mut tui_extensions__ = None;
+                let mut bundles__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Location => {
+                            if location__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("location"));
+                            }
+                            location__ = map_.next_value()?;
+                        }
+                        GeneratedField::Trusted => {
+                            if trusted__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("trusted"));
+                            }
+                            trusted__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::ActiveProject => {
+                            if active_project__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("activeProject"));
+                            }
+                            active_project__ = map_.next_value()?;
+                        }
+                        GeneratedField::ProjectCreated => {
+                            if project_created__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("projectCreated"));
+                            }
+                            project_created__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Trust => {
+                            if trust__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("trust"));
+                            }
+                            trust__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Bootstrap => {
+                            if bootstrap__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bootstrap"));
+                            }
+                            bootstrap__ = map_.next_value()?;
+                        }
+                        GeneratedField::Projects => {
+                            if projects__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("projects"));
+                            }
+                            projects__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Protocols => {
+                            if protocols__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("protocols"));
+                            }
+                            protocols__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::PermissionModes => {
+                            if permission_modes__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("permissionModes"));
+                            }
+                            permission_modes__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::CommandDiagnostics => {
+                            if command_diagnostics__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("commandDiagnostics"));
+                            }
+                            command_diagnostics__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::SkillDiagnostics => {
+                            if skill_diagnostics__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("skillDiagnostics"));
+                            }
+                            skill_diagnostics__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Sessions => {
+                            if sessions__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sessions"));
+                            }
+                            sessions__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::InitialSession => {
+                            if initial_session__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("initialSession"));
+                            }
+                            initial_session__ = map_.next_value()?;
+                        }
+                        GeneratedField::InitialSessionCreated => {
+                            if initial_session_created__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("initialSessionCreated"));
+                            }
+                            initial_session_created__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::InitialSessionResumed => {
+                            if initial_session_resumed__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("initialSessionResumed"));
+                            }
+                            initial_session_resumed__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::InitialSessionMissing => {
+                            if initial_session_missing__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("initialSessionMissing"));
+                            }
+                            initial_session_missing__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::InitialMessages => {
+                            if initial_messages__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("initialMessages"));
+                            }
+                            initial_messages__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::HasOlderMessages => {
+                            if has_older_messages__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("hasOlderMessages"));
+                            }
+                            has_older_messages__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::OlderMessagesCursor => {
+                            if older_messages_cursor__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("olderMessagesCursor"));
+                            }
+                            older_messages_cursor__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::InitialTodos => {
+                            if initial_todos__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("initialTodos"));
+                            }
+                            initial_todos__ = map_.next_value()?;
+                        }
+                        GeneratedField::TuiExtensions => {
+                            if tui_extensions__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tuiExtensions"));
+                            }
+                            tui_extensions__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::Bundles => {
+                            if bundles__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("bundles"));
+                            }
+                            bundles__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(HydrateTuiResponse {
+                    location: location__,
+                    trusted: trusted__.unwrap_or_default(),
+                    active_project: active_project__,
+                    project_created: project_created__.unwrap_or_default(),
+                    trust: trust__.unwrap_or_default(),
+                    bootstrap: bootstrap__,
+                    projects: projects__.unwrap_or_default(),
+                    protocols: protocols__.unwrap_or_default(),
+                    permission_modes: permission_modes__.unwrap_or_default(),
+                    command_diagnostics: command_diagnostics__.unwrap_or_default(),
+                    skill_diagnostics: skill_diagnostics__.unwrap_or_default(),
+                    sessions: sessions__.unwrap_or_default(),
+                    initial_session: initial_session__,
+                    initial_session_created: initial_session_created__.unwrap_or_default(),
+                    initial_session_resumed: initial_session_resumed__.unwrap_or_default(),
+                    initial_session_missing: initial_session_missing__.unwrap_or_default(),
+                    initial_messages: initial_messages__.unwrap_or_default(),
+                    has_older_messages: has_older_messages__.unwrap_or_default(),
+                    older_messages_cursor: older_messages_cursor__.unwrap_or_default(),
+                    initial_todos: initial_todos__,
+                    tui_extensions: tui_extensions__.unwrap_or_default(),
+                    bundles: bundles__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("hya.v2.HydrateTuiResponse", FIELDS, GeneratedVisitor)
+    }
+}
 impl serde::Serialize for IngestLogRequest {
     #[allow(deprecated)]
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -13581,12 +14314,24 @@ impl serde::Serialize for ListMessagesRequest {
         if self.page.is_some() {
             len += 1;
         }
+        if self.tail != 0 {
+            len += 1;
+        }
+        if !self.before.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("hya.v2.ListMessagesRequest", len)?;
         if !self.session.is_empty() {
             struct_ser.serialize_field("session", &self.session)?;
         }
         if let Some(v) = self.page.as_ref() {
             struct_ser.serialize_field("page", v)?;
+        }
+        if self.tail != 0 {
+            struct_ser.serialize_field("tail", &self.tail)?;
+        }
+        if !self.before.is_empty() {
+            struct_ser.serialize_field("before", &self.before)?;
         }
         struct_ser.end()
     }
@@ -13600,12 +14345,16 @@ impl<'de> serde::Deserialize<'de> for ListMessagesRequest {
         const FIELDS: &[&str] = &[
             "session",
             "page",
+            "tail",
+            "before",
         ];
 
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Session,
             Page,
+            Tail,
+            Before,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -13629,6 +14378,8 @@ impl<'de> serde::Deserialize<'de> for ListMessagesRequest {
                         match value {
                             "session" => Ok(GeneratedField::Session),
                             "page" => Ok(GeneratedField::Page),
+                            "tail" => Ok(GeneratedField::Tail),
+                            "before" => Ok(GeneratedField::Before),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -13650,6 +14401,8 @@ impl<'de> serde::Deserialize<'de> for ListMessagesRequest {
             {
                 let mut session__ = None;
                 let mut page__ = None;
+                let mut tail__ = None;
+                let mut before__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Session => {
@@ -13664,11 +14417,27 @@ impl<'de> serde::Deserialize<'de> for ListMessagesRequest {
                             }
                             page__ = map_.next_value()?;
                         }
+                        GeneratedField::Tail => {
+                            if tail__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("tail"));
+                            }
+                            tail__ =
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Before => {
+                            if before__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("before"));
+                            }
+                            before__ = Some(map_.next_value()?);
+                        }
                     }
                 }
                 Ok(ListMessagesRequest {
                     session: session__.unwrap_or_default(),
                     page: page__,
+                    tail: tail__.unwrap_or_default(),
+                    before: before__.unwrap_or_default(),
                 })
             }
         }

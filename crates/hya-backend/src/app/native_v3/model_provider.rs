@@ -23,9 +23,9 @@ use hya_provider::{
         Authority, EncodeInput, Encoded, HostDecoder, HostEncoder, HostProtocol, Purpose, SseRead,
     },
 };
-use hya_tool_loader::{Attachment, Conduit, LoadedV3, decode_v3_event, encode_v3_message};
+use hya_tool_loader::{Attachment, Conduit, decode_v3_event, encode_v3_message};
 
-use super::{Peer, rpc_error, scope_token};
+use super::{LazyLoaded, Peer, rpc_error, scope_token};
 
 mod oauth;
 
@@ -33,7 +33,7 @@ pub(super) use oauth::Flows;
 
 pub(super) fn registrations(
     bundle: &Bundle,
-    loaded: &Arc<LoadedV3>,
+    loaded: &Arc<LazyLoaded>,
     oauth: &Arc<Flows>,
 ) -> anyhow::Result<Vec<NativeKind>> {
     use w::handshake::registration::Descriptor;
@@ -109,7 +109,7 @@ fn wire_error(error: impl std::fmt::Display) -> ProviderError {
 }
 
 struct Codec {
-    _generation: Arc<LoadedV3>,
+    _generation: Arc<LazyLoaded>,
     peer: Peer,
     handle: u64,
     facts: p::ProtocolRegistration,
@@ -305,7 +305,7 @@ struct EncoderCache {
 }
 
 struct Encoder {
-    _generation: Arc<LoadedV3>,
+    _generation: Arc<LazyLoaded>,
     peer: Peer,
     protocol: u64,
     cache: EncoderCache,
@@ -314,7 +314,7 @@ struct Encoder {
 impl Encoder {
     fn release(&mut self) {
         if self.cache.handle != 0 {
-            let _ = self.peer.start(
+            let _ = self.peer.start_if_loaded(
                 protocol::RELEASE_ENCODER,
                 Packet::new(p::ReleaseEncoderRequest {
                     encoder: self.cache.handle,
@@ -489,9 +489,12 @@ impl HostProtocol for Codec {
             if handle == 0 {
                 return Err(wire_error("native codec returned a zero decoder handle"));
             }
+            let (client, encoding) = self.peer.resolve().await.map_err(wire_error)?;
             let mut decoder = Decoder {
                 _generation: self._generation.clone(),
                 peer: self.peer.clone(),
+                client: client.clone(),
+                encoding,
                 session,
                 message,
                 handle,
@@ -499,9 +502,7 @@ impl HostProtocol for Codec {
                 pending: None,
                 runtime: tokio::runtime::Handle::current(),
             };
-            let conduit = self
-                .peer
-                .client
+            let conduit = client
                 .take_conduit(reply.message.durable_conduit)
                 .map_err(|code| wire_error(rpc_error(code.into())))?;
             let config = conduit.config();
@@ -646,8 +647,10 @@ impl HostProtocol for Codec {
 }
 
 struct Decoder {
-    _generation: Arc<LoadedV3>,
+    _generation: Arc<LazyLoaded>,
     peer: Peer,
+    client: hya_tool_loader::V3Client,
+    encoding: u32,
     session: SessionId,
     message: MessageId,
     handle: u64,
@@ -659,7 +662,7 @@ struct Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         if let Some(call) = self.pending.take() {
-            self.peer.client.cancel(call.id());
+            self.client.cancel(call.id());
             drop(self.conduit.take());
             let peer = self.peer.clone();
             let generation = self._generation.clone();
@@ -677,7 +680,7 @@ impl Drop for Decoder {
 }
 
 fn release_decoder(peer: &Peer, handle: u64, session: SessionId) {
-    let _ = peer.start(
+    let _ = peer.start_if_loaded(
         protocol::RELEASE_DECODER,
         Packet::new(p::ReleaseDecoderRequest { decoder: handle }),
         Some(session),
@@ -713,13 +716,14 @@ impl HostDecoder for Decoder {
                 packet.message.frame_offsets =
                     Some(attach_bytes(&mut packet, MEDIA_OPAQUE, offsets)?);
             }
-            let running = self
+            let (running, _, _) = self
                 .peer
-                .start(protocol::DECODE_READ, packet, Some(self.session), 0)
+                .start_async(protocol::DECODE_READ, packet, Some(self.session), 0)
+                .await
                 .map_err(wire_error)?;
             let running = self.pending.insert(running);
             let output = DecodedRead {
-                encoding: self.peer.encoding,
+                encoding: self.encoding,
                 session: self.session,
                 message: self.message,
             };
@@ -731,7 +735,7 @@ impl HostDecoder for Decoder {
                     reply = running.wait_ref() => {
                         self.pending = None;
                         output.drain(conduit, events, &mut consumed)?;
-                        let expected = self.peer.decode_reply::<p::DecodeReadResponse>(reply)
+                        let expected = Peer::decode_reply_with::<p::DecodeReadResponse>(self.encoding, reply)
                             .map_err(wire_error)?.message.records_emitted;
                         if expected != events.len() as u64 - previous_events {
                             return Err(wire_error("decoder reported a mismatched record count"));

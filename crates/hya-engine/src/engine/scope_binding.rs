@@ -469,6 +469,16 @@ impl SessionEngine {
         scope: &CatalogScope,
         workdir: &Path,
     ) -> Result<TurnBinding, CoreError> {
+        self.bind_scope_current_with_skills(scope, workdir, true)
+            .await
+    }
+
+    async fn bind_scope_current_with_skills(
+        &self,
+        scope: &CatalogScope,
+        workdir: &Path,
+        include_skills: bool,
+    ) -> Result<TurnBinding, CoreError> {
         let pin = self.runtime.pin_catalog_scope(scope.key());
         if let Some(refresh) = &self.catalog_refresh {
             self.validate_catalog_trust(scope, workdir)?;
@@ -484,7 +494,11 @@ impl SessionEngine {
                 tracing::warn!(scope = %scope.key(), %error, "scope refresh failed; retaining published sources");
             }
         }
-        self.bind_scope_unrefreshed(scope, workdir, pin)
+        if include_skills {
+            self.bind_scope_unrefreshed(scope, workdir, pin)
+        } else {
+            self.bind_scope_unrefreshed_without_skills(scope, workdir, pin)
+        }
     }
 
     async fn bind_selected_scope(
@@ -495,7 +509,24 @@ impl SessionEngine {
         root: SessionId,
         mode: BundleBind<'_>,
     ) -> Result<TurnBinding, CoreError> {
-        let current = self.bind_scope_current(scope, workdir).await?;
+        self.bind_selected_scope_with_options(scope, workdir, session, root, mode, true, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bind_selected_scope_with_options(
+        &self,
+        scope: &CatalogScope,
+        workdir: &Path,
+        session: SessionId,
+        root: SessionId,
+        mode: BundleBind<'_>,
+        include_skills: bool,
+        follow_hooks: bool,
+    ) -> Result<TurnBinding, CoreError> {
+        let current = self
+            .bind_scope_current_with_skills(scope, workdir, include_skills)
+            .await?;
         let sessions = &self.turn_gate.bundle_sessions;
         let (pin, stateless_only) = match mode {
             BundleBind::Read => (sessions.pin(root), true),
@@ -524,7 +555,7 @@ impl SessionEngine {
             .runtime
             .bind_session_sources(session, binding)
             .map_err(CoreError::runtime_refresh)?;
-        if !matches!(mode, BundleBind::Read) || !self.turn_active(session) {
+        if follow_hooks && (!matches!(mode, BundleBind::Read) || !self.turn_active(session)) {
             self.follow_session_hooks(session, &binding).await;
         }
         Ok(binding)
@@ -644,6 +675,26 @@ impl SessionEngine {
         let binding = self
             .runtime
             .bind_for_engine(scope, workdir, managed, pin)
+            .map_err(CoreError::runtime_refresh)?;
+        self.evict_catalog_scopes();
+        Ok(binding)
+    }
+
+    fn bind_scope_unrefreshed_without_skills(
+        &self,
+        scope: &CatalogScope,
+        workdir: &Path,
+        pin: Option<ScopePin>,
+    ) -> Result<TurnBinding, CoreError> {
+        let managed = if let Some(refresh) = &self.catalog_refresh {
+            self.validate_catalog_trust(scope, workdir)?;
+            refresh.enforces_project_trust()
+        } else {
+            false
+        };
+        let binding = self
+            .runtime
+            .bind_for_engine_without_skills(scope, workdir, managed, pin)
             .map_err(CoreError::runtime_refresh)?;
         self.evict_catalog_scopes();
         Ok(binding)
@@ -905,6 +956,54 @@ impl SessionEngine {
         let router = self.provider_router();
         self.bind_session_runtime_with_router(session, workdir, &router)
             .await
+    }
+
+    /// Lightweight read-only binding for session metadata views (`SessionInfo`
+    /// effort & permission mode): skips filesystem skill discovery and hook
+    /// updates and reuses the caller's already-loaded projection.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Invalid`] when `session` (or its lineage root) is
+    /// absent, plus runtime refresh/provider errors from binding the scope.
+    pub async fn bind_session_metadata(
+        &self,
+        session: SessionId,
+        projection: &Projection,
+        workdir: &Path,
+    ) -> Result<TurnBinding, CoreError> {
+        if projection.session.id != Some(session) {
+            return Err(CoreError::Invalid(format!("session not found: {session}")));
+        }
+        let router = self.provider_router();
+        let root = self.bundle_root(session).await?;
+        let overrides = if projection.session.parent.is_some() {
+            let root_projection = self.read_projection_shared(root).await?;
+            if root_projection.session.id != Some(root) {
+                return Err(CoreError::Invalid(format!(
+                    "session root not found: {root}"
+                )));
+            }
+            root_projection.session.agent_model_overrides.clone()
+        } else {
+            projection.session.agent_model_overrides.clone()
+        };
+        let scope = self.scope_for_projection(projection, workdir).await?;
+        let binding = self
+            .bind_selected_scope_with_options(
+                &scope,
+                workdir,
+                session,
+                root,
+                BundleBind::Read,
+                false,
+                false,
+            )
+            .await?;
+        let overrides = overrides
+            .into_iter()
+            .filter(|(_, model)| router.resolve(model).is_some())
+            .collect::<BTreeMap<_, _>>();
+        Ok(binding.with_session_agent_models(overrides))
     }
 
     pub(super) async fn bind_session_runtime_with_router(

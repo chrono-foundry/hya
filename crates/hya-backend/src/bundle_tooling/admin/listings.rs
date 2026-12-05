@@ -98,14 +98,12 @@ pub(crate) async fn listings_for(
     let registry = existing_registry().await?;
     let (disabled, installed, unreadable) = match &registry {
         Some(registry) => {
-            let snapshot = registry
-                .snapshot_with_catalogs()
-                .await
-                .map_err(store_error)?;
+            let (_, catalogs, unreadable) =
+                registry.verified_catalogs().await.map_err(store_error)?;
             (
                 registry.disabled_bundle_ids().await.map_err(store_error)?,
-                snapshot.bundles,
-                snapshot.unreadable,
+                catalogs,
+                unreadable,
             )
         }
         None => (BTreeSet::new(), Vec::new(), Vec::new()),
@@ -159,25 +157,18 @@ pub(crate) async fn listings_for(
             ..BundleListing::default()
         });
     }
-    for loaded in &installed {
-        let record = &loaded.record;
-        let bundle = &loaded.prepared.bundles()[0];
-        let enabled =
-            selection.is_enabled(&record.bundle_id) && !disabled.contains(&record.bundle_id);
-        let shadowed = higher_ids.contains(&record.bundle_id)
-            || higher_namespaces.contains(bundle.namespace());
+    for prepared in &installed {
+        let bundle = &prepared.bundles()[0];
+        let bundle_id = &bundle.identity().id;
+        let enabled = selection.is_enabled(bundle_id) && !disabled.contains(bundle_id);
+        let shadowed =
+            higher_ids.contains(bundle_id) || higher_namespaces.contains(bundle.namespace());
         let state = match (enabled, shadowed) {
             (false, _) => "disabled",
             (true, true) => "shadowed",
             (true, false) => "active",
         };
-        rows.push(listing(
-            &loaded.prepared,
-            bundle,
-            SCOPE_USER,
-            state,
-            enabled,
-        ));
+        rows.push(listing(prepared, bundle, SCOPE_USER, state, enabled));
     }
     let rank = |scope: &str| match scope {
         SCOPE_PROJECT => 0,

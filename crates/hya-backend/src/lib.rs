@@ -731,15 +731,21 @@ pub fn cli_main() -> anyhow::Result<()> {
     match bundle_cli::parse_core(&argv)? {
         Ok(cli) => run(cli, None),
         Err(scan) => {
-            let runtime = build_runtime()?;
+            let runtime = build_current_thread_runtime()?;
             match runtime.block_on(bundle_cli::parse_bundled(argv, scan))? {
-                bundle_cli::Parsed::Core(cli) => run(cli, Some(runtime)),
+                bundle_cli::Parsed::Core(cli) => {
+                    let reused = uses_current_thread_runtime(&cli).then_some(runtime);
+                    run(cli, reused)
+                }
                 bundle_cli::Parsed::Bundle {
                     cli,
                     route,
                     args,
                     label,
-                } => runtime.block_on(run_bundle_command(cli, route, args, &label)),
+                } => {
+                    drop(runtime);
+                    build_runtime()?.block_on(run_bundle_command(cli, route, args, &label))
+                }
             }
         }
     }
@@ -750,6 +756,39 @@ fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
         .context("build the Tokio runtime")
+}
+
+fn build_current_thread_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build the single-threaded Tokio runtime")
+}
+
+fn uses_current_thread_runtime(cli: &Cli) -> bool {
+    if cli.print.is_some() {
+        return false;
+    }
+    matches!(
+        &cli.command,
+        None | Some(
+            Command::Attach(_)
+                | Command::Permissions { .. }
+                | Command::Config { .. }
+                | Command::Auth { .. }
+                | Command::Provider { .. }
+                | Command::Bundle {
+                    command: bundle_tooling::cli::BundleCommand::List { .. }
+                }
+                | Command::Server {
+                    action: cli_args::ServerCommand::Start { .. }
+                        | cli_args::ServerCommand::Stop { .. }
+                        | cli_args::ServerCommand::Restart { .. }
+                        | cli_args::ServerCommand::Status { .. }
+                        | cli_args::ServerCommand::Logs { .. }
+                }
+        )
+    )
 }
 
 /// A bundle-contributed command (top-level or nested under a namespace).
@@ -873,6 +912,7 @@ fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result
             cli.command = command;
             let runtime = match runtime {
                 Some(runtime) => runtime,
+                None if uses_current_thread_runtime(&cli) => build_current_thread_runtime()?,
                 None => build_runtime()?,
             };
             runtime.block_on(run_async(cli))
@@ -1050,7 +1090,7 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             exec_entry(run, &db, flags).await
         }
         Some(Command::Acp(args)) => {
-            validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
+                    validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
             startup::preflight_project_trust(&cli)?;
             let flags = run_flags(&cli)?;
             acp::run(db(), flags, args.temp).await

@@ -57,6 +57,18 @@ impl SessionEngine {
         }
     }
 
+    /// Admit a model stream through the stream governor. Used by both normal
+    /// turn rounds and bare-mode compaction summarization.
+    pub(in crate::engine) async fn admit_model_stream(
+        &self,
+        depth: u32,
+        cancel: &CancellationToken,
+    ) -> Result<Permit, CoreError> {
+        self.stream_governor
+            .admit_turn_resource(Resource::Stream, depth, cancel)
+            .await
+    }
+
     /// Drive the streaming rounds of one turn activation on the kernel loop,
     /// then finish the assistant message, unless the turn was cancelled (the
     /// turn end closes it then).
@@ -792,7 +804,9 @@ impl Harness for EngineHarness<'_> {
                 .await?;
             self.prepare_prompt(projection).await?;
             let route = self.routes.resolve(&self.model);
-            let window = route.as_deref().map(resolved_window);
+        let window = route
+            .as_deref()
+            .map(|r| resolved_window(r, engine.compact_max_context));
             self.refresh_transcript(projection);
             let errors = HostErrors::default();
             let log = TurnLog {
@@ -806,10 +820,14 @@ impl Harness for EngineHarness<'_> {
                 attachments: &self.attachments,
             };
             let models = TurnModels {
+            engine,
+            depth: self.depth,
                 router: &self.routes.router,
                 resolved: Some((&self.model, route.as_deref())),
+            cancel: Some(self.cancel),
                 errors: &errors,
             };
+        let todo_offered = todo_is_offered(self.prompt.tools.as_deref(), &self.offered);
             let cx = RewriteCtx {
                 session: self.session,
                 message: self.message,
@@ -824,6 +842,7 @@ impl Harness for EngineHarness<'_> {
                 transcript: &transcript,
                 models: Some(&models),
                 hooks: Some(engine),
+            todo_offered,
             };
             kernel::before_round_cached(cx, self.binding.rewriters(), &self.transcript)
                 .await
@@ -973,12 +992,7 @@ impl Harness for EngineHarness<'_> {
                         .await?,
                 );
             }
-            self.stream_permit = Some(
-                engine
-                    .stream_governor
-                    .admit_turn_resource(Resource::Stream, self.depth, cancel)
-                    .await?,
-            );
+            self.stream_permit = Some(engine.admit_model_stream(self.depth, cancel).await?);
             for entry in &mut self.entries {
                 tokio::select! {
                     biased;
@@ -1191,6 +1205,10 @@ impl Harness for EngineHarness<'_> {
         Ok(turn_hooks::delivery_tool(&self.resources, &self.offered))
     }
 
+    fn compact_max_context(&self) -> u32 {
+        self.engine.compact_max_context
+    }
+
     fn served_route(
         &self,
         model: &ModelRef,
@@ -1203,6 +1221,13 @@ impl Harness for EngineHarness<'_> {
     }
 }
 
+fn todo_is_offered(prepared: Option<&[ToolSchema]>, offered: &[ToolSchema]) -> bool {
+    prepared
+        .unwrap_or(offered)
+        .iter()
+        .any(|tool| tool.name.as_str() == hya_core::kernel::tools::TODO)
+}
+
 fn is_retryable_round_error(failure: &Failure) -> bool {
     let CoreError::Provider(error) = &failure.error else {
         return false;
@@ -1213,5 +1238,23 @@ fn is_retryable_round_error(failure: &Failure) -> bool {
             !failure.saw_text
         }
         ProviderRetryClass::Terminal => false,
+    }
+}
+
+#[cfg(test)]
+mod todo_offered_tests {
+    use super::todo_is_offered;
+
+    #[test]
+    fn todo_is_offered_prefers_prepared_tools_over_previous_request_tools() {
+        let todo = vec![hya_core::kernel::tools::todo_schema()];
+        let empty = Vec::new();
+        // Round 0: prepared tools contain todo while previous request tools are empty.
+        assert!(todo_is_offered(Some(&todo), &empty));
+        // Visibility change: prepared tools dropped todo while previous request still had it.
+        assert!(!todo_is_offered(Some(&empty), &todo));
+        // Unchanged later round: prepared is None, fall back to previous request tools.
+        assert!(todo_is_offered(None, &todo));
+        assert!(!todo_is_offered(None, &empty));
     }
 }

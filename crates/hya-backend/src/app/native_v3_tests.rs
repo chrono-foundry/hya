@@ -2643,9 +2643,9 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
         );
         host.governor().attach(&f.engine).unwrap();
         let (peer, registrations, _) = super::load_generation(bundle, &host, true, None).unwrap();
-        let peer = &peer.loaded;
+        let peer = peer.loaded.get_or_load_sync().unwrap();
         assert!(peer.granted(stream_governor::ID));
-        super::governor::start_governor_services(peer)
+        super::governor::start_governor_services(&peer)
             .await
             .unwrap();
         let err = unary(
@@ -2683,7 +2683,7 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
         drop(permits);
         assert_eq!(f.engine.stream_governor_metrics()[1].streams.active, 0);
         let (newer, registrations, _) = super::load_generation(bundle, &host, true, None).unwrap();
-        let newer = &newer.loaded;
+        let newer = newer.loaded.get_or_load_sync().unwrap();
         let mut replacement = request.clone();
         replacement.tiers[1].capacity = 1;
         replacement.tiers[1].reserved = 1;

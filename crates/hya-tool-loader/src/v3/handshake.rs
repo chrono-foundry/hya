@@ -25,6 +25,87 @@ use wire::handshake::{
 static LIBRARIES_V3: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(super) fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], V3Failure> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err(V3Failure::Library(format!(
+            "invalid library SHA-256 hex length ({})",
+            bytes.len()
+        )));
+    }
+    let mut out = [0u8; 32];
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (index, pair) in pairs.iter().enumerate() {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out[index] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> Result<u8, V3Failure> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(V3Failure::Library(
+            "invalid hex character in library SHA-256".into(),
+        )),
+    }
+}
+
+pub(super) fn cached_handle(digest: [u8; 32]) -> Option<usize> {
+    let libraries = LIBRARIES_V3
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    libraries.get(&digest).copied()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_from_handle(
+    handle: usize,
+    bundle_id: &str,
+    version: &str,
+    providers: bool,
+    rpc: HostRpc,
+    metadata: Option<&hya_bundle::NativeV3Metadata>,
+) -> Result<LoadedV3, V3Failure> {
+    let symbol = crate::library::symbol(handle, b"hya_v3_entry\0").map_err(V3Failure::Library)?;
+    // SAFETY: v3 libraries export this symbol with the EntryFn signature.
+    let entry = unsafe { std::mem::transmute::<usize, ffi::EntryFn>(symbol) };
+    load_entry(
+        entry,
+        bundle_id,
+        version,
+        providers,
+        rpc,
+        BOOTSTRAP_TIMEOUT,
+        metadata,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_from_path(
+    library_path: &std::path::Path,
+    expected_sha256: &str,
+    bundle_id: &str,
+    version: &str,
+    providers: bool,
+    rpc: HostRpc,
+    metadata: Option<&hya_bundle::NativeV3Metadata>,
+) -> Result<LoadedV3, V3Failure> {
+    let digest = parse_sha256_hex(expected_sha256)?;
+    let handle = if let Some(handle) = cached_handle(digest) {
+        handle
+    } else {
+        crate::library::verify_private_library_path(library_path, None)
+            .map_err(|error| V3Failure::Library(format!("{}: {error}", library_path.display())))?;
+        dlopen_and_pin(library_path, digest)?
+    };
+    load_from_handle(handle, bundle_id, version, providers, rpc, metadata)
+}
+
 pub(super) fn load(
     payload: &[u8],
     expected_sha256: &str,
@@ -45,44 +126,54 @@ pub(super) fn load(
             actual,
         });
     }
-    let handle = pinned_library(payload, digest)?;
-    let symbol = crate::library::symbol(handle, b"hya_v3_entry\0").map_err(V3Failure::Library)?;
-    // SAFETY: v3 libraries export this symbol with the EntryFn signature.
-    let entry = unsafe { std::mem::transmute::<usize, ffi::EntryFn>(symbol) };
-    load_entry(
-        entry,
-        bundle_id,
-        version,
-        providers,
-        rpc,
-        BOOTSTRAP_TIMEOUT,
-        metadata,
-    )
+    let handle = pinned_library_with_hex(payload, digest, &actual)?;
+    load_from_handle(handle, bundle_id, version, providers, rpc, metadata)
 }
 
+#[cfg(test)]
 fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<usize, V3Failure> {
-    let mut libraries = LIBRARIES_V3
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(handle) = libraries.get(&digest) {
-        return Ok(*handle);
+    let hex = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    pinned_library_with_hex(payload, digest, &hex)
+}
+
+fn pinned_library_with_hex(
+    payload: &[u8],
+    digest: [u8; 32],
+    digest_hex: &str,
+) -> Result<usize, V3Failure> {
+    if let Some(handle) = cached_handle(digest) {
+        return Ok(handle);
     }
-    let staged = crate::library::stage_library(
+    let staged = crate::library::stage_library_with_digest(
         payload,
+        digest_hex,
         &format!("libhya-native-v3.{}", std::env::consts::DLL_EXTENSION),
     )
     .map_err(V3Failure::Library)?;
+    let result = dlopen_and_pin(&staged, digest);
+    crate::library::remove_staged_temp(&staged);
+    result
+}
+
+fn dlopen_and_pin(staged: &std::path::Path, digest: [u8; 32]) -> Result<usize, V3Failure> {
+    if let Some(handle) = cached_handle(digest) {
+        return Ok(handle);
+    }
     let path = CString::new(staged.as_os_str().as_encoded_bytes())
         .map_err(|error| V3Failure::Library(error.to_string()))?;
     // SAFETY: the path is a NUL-terminated name for the staged, verified image.
+    // RTLD_LAZY defers PLT symbol resolution until first call, avoiding eager
+    // relocation of unused symbols across every bundle at startup.
     let handle = unsafe {
         libc::dlopen(
             path.as_ptr(),
-            libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+            libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
         )
     };
-    let result = if handle.is_null() {
+    if handle.is_null() {
         // SAFETY: dlerror returns the thread's last loader error, valid until
         // another loader call on this thread.
         let error = unsafe { libc::dlerror() };
@@ -93,17 +184,18 @@ fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<usize, V3Failure> 
                 .to_string_lossy()
                 .into_owned()
         };
-        Err(V3Failure::Library(format!(
+        return Err(V3Failure::Library(format!(
             "dlopen {}: {detail}",
             staged.display()
-        )))
-    } else {
-        // Keep the mapping even if symbol lookup or negotiation later fails.
-        libraries.insert(digest, handle as usize);
-        Ok(handle as usize)
-    };
-    crate::library::remove_staged_temp(&staged);
-    result
+        )));
+    }
+    // Keep the mapping even if symbol lookup or negotiation later fails.
+    let mut libraries = LIBRARIES_V3
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pinned = *libraries.entry(digest).or_insert(handle as usize);
+    Ok(pinned)
 }
 
 fn load_entry(

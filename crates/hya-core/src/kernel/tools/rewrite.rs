@@ -26,8 +26,8 @@ impl Tool for Rewrite {
     fn schema(&self) -> ToolSchema {
         obj_schema(
             super::REWRITE,
-            "Remove everything before this call from the conversation. The summary stays, as your own text.",
-            json!({"summary": {"type": "string", "description": "What a later correction would need: the task, what was checked and how, what failed and why, what is still open"}}),
+            "Fold earlier steps before this call behind a compaction marker while keeping prior user messages, your todo list, and your summary (as your own text, not an observation).",
+            json!({"summary": {"type": "string", "description": "What a later step needs to resume: what changed, what was verified and how, what failed and any established cause, and what remains open"}}),
             &["summary"],
         )
     }

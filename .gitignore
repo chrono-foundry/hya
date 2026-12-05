@@ -31,3 +31,6 @@
 
 # Precompiled frontend output; rebuilt for each release.
 /packages/hya-tui/dist/
+
+# Scenarios recorded from a real server (bun run dev --proxy); they hold real session content.
+/packages/hya-tui/dev/scenarios/recorded/

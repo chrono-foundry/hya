@@ -229,6 +229,38 @@ impl Provider for Paced {
         session: SessionId,
         message: MessageId,
     ) -> Result<EventStream, ProviderError> {
+        if req.tools.is_empty() {
+            // Side summarization call during auto-rewrite: reply immediately
+            // without consuming a paced turn script or advancing the clock.
+            let part = PartId::new();
+            let events = vec![
+                Ok(Event::TextStart {
+                    session,
+                    message,
+                    part,
+                }),
+                Ok(Event::TextDelta {
+                    session,
+                    message,
+                    part,
+                    delta: "## Changes made\n(none)".to_string(),
+                }),
+                Ok(Event::TextEnd {
+                    session,
+                    message,
+                    part,
+                }),
+                Ok(Event::MessageFinished {
+                    session,
+                    message,
+                    role: Role::Assistant,
+                    finish: FinishReason::Stop,
+                    tokens: None,
+                    cause: None,
+                }),
+            ];
+            return Ok(stream::iter(events).boxed());
+        }
         self.requests.lock().unwrap().push(req);
         let script = self
             .scripts

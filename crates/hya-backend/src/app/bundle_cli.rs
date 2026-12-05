@@ -20,8 +20,9 @@ use hya_engine::BundleApiReply;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
+use crate::app::bundle_registry::{BundleCliCacheEntry, BundleRegistry};
 use crate::app::installed_bundle_refresh::{
-    ActiveBundles, resolve_active_bundles, retain_satisfied,
+    ActiveBundles, bundle_registry_path, resolve_active_bundles, retain_satisfied,
 };
 
 /// One bundle's CLI contribution.
@@ -53,10 +54,63 @@ pub(crate) async fn cli_contributions_for(
         return Ok(Vec::new());
     }
     let selection = resolve_cli_selection(bare, bundles)?;
-    let active = resolve_active_bundles(&selection, pure)
+    if pure || selection.is_bare() {
+        return Ok(Vec::new());
+    }
+    let registry_path = bundle_registry_path();
+    if !registry_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let registry = BundleRegistry::connect(&registry_path.to_string_lossy())
         .await
-        .context("resolve active bundle CLI contributions")?;
-    Ok(contributions_of(&active))
+        .context("open bundle registry for CLI contributions")?;
+    let disabled = registry
+        .disabled_bundle_ids()
+        .await
+        .context("read disabled bundle ids for CLI contributions")?;
+    let all_entries = registry
+        .verified_cli_entries()
+        .await
+        .context("read verified bundle CLI contributions")?;
+    let enabled: Vec<&BundleCliCacheEntry> = all_entries
+        .iter()
+        .filter(|entry| {
+            selection.is_enabled(&entry.bundle_id) && !disabled.contains(&entry.bundle_id)
+        })
+        .collect();
+    let satisfied = retain_satisfied_cli_entries(enabled);
+    Ok(satisfied
+        .into_iter()
+        .flat_map(|entry| {
+            entry.cli.iter().map(|command| CliContribution {
+                bundle: entry.bundle_id.clone(),
+                command: command.clone(),
+            })
+        })
+        .collect())
+}
+
+fn retain_satisfied_cli_entries(
+    mut entries: Vec<&BundleCliCacheEntry>,
+) -> Vec<&BundleCliCacheEntry> {
+    loop {
+        let present: BTreeSet<&str> = entries
+            .iter()
+            .copied()
+            .flat_map(|entry| [Some(entry.bundle_id.as_str()), entry.overrides.as_deref()])
+            .flatten()
+            .collect();
+        let before = entries.len();
+        entries.retain(|entry| {
+            entry
+                .requires
+                .iter()
+                .all(|required| present.contains(required.as_str()))
+        });
+        if entries.len() == before {
+            return entries;
+        }
+    }
 }
 
 fn resolve_cli_selection(
@@ -79,6 +133,7 @@ fn resolve_cli_selection(
     Ok(crate::app::config::configured_builtin_bundles().unwrap_or_default())
 }
 
+#[cfg(test)]
 fn contributions_of(active: &ActiveBundles) -> Vec<CliContribution> {
     active
         .installed

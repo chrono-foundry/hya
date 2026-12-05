@@ -600,6 +600,15 @@
             }
           ],
           "description": "How window occupancy is measured; `HYA_TOKEN_ACCOUNTING` wins over it."
+        },
+        "compact_max_context": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Effective window cap in tokens for auto-compaction thresholds (60% Goal\ncheckpoint, 80% automatic rewrite); `HYA_COMPACT_MAX_CONTEXT` wins over\nit. Defaults to `400000`; set `0` to disable the cap and use each\nmodel's raw `max_context`."
         }
       },
       "description": "`context:` block of `config.toml`."

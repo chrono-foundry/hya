@@ -721,3 +721,163 @@ async fn refresh_bundles_activates_only_the_named_session_tree() {
         "{messages}"
     );
 }
+
+#[tokio::test]
+async fn tui_hydrate_and_tail_before_message_pagination() {
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::Text("reply one".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+        vec![
+            FakeStep::Text("reply two".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+        vec![
+            FakeStep::Text("reply three".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+    ]);
+    let app = router(state_with_provider(provider).await);
+    let dir = std::env::temp_dir().join(format!("hya-hydrate-{}", hya_domain::SessionId::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_str = dir.to_string_lossy().into_owned();
+
+    // 1. Cold fresh-directory hydration ensures project + creates initial ephemeral session in ONE RPC.
+    let first = ok_post(
+        &app,
+        "/v2/tui-hydrate",
+        json!({
+            "directory": dir_str,
+            "ensureProject": true,
+            "createEphemeralIfNone": true,
+            "tailMessages": 2,
+        }),
+    )
+    .await;
+    assert_eq!(first["trusted"], json!(true));
+    assert_eq!(first["projectCreated"], json!(true));
+    assert_eq!(first["initialSessionCreated"], json!(true));
+    let project_id = id_str(&first["activeProject"]["id"]);
+    let session_id = id_str(&first["initialSession"]["id"]);
+    assert!(!project_id.is_empty());
+    assert!(!session_id.is_empty());
+    assert!(
+        first["bootstrap"]["models"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty())
+    );
+    assert!(
+        first["permissionModes"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty())
+    );
+    assert!(
+        first["projects"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|row| row["id"] == project_id))
+    );
+    assert!(
+        first["sessions"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|row| row["id"] == session_id))
+    );
+
+    // 2. Run 3 turns (6 messages total) so we can verify tailMessages + reverse `before` pagination.
+    run_prompt(&app, &session_id, "first prompt").await;
+    run_prompt(&app, &session_id, "second prompt").await;
+    run_prompt(&app, &session_id, "third prompt").await;
+
+    // 3. Re-hydrate: resumes the now-durable session with only the last 2 messages + older cursor.
+    let second = ok_post(
+        &app,
+        "/v2/tui-hydrate",
+        json!({
+            "directory": dir_str,
+            "ensureProject": true,
+            "createEphemeralIfNone": true,
+            "tailMessages": 2,
+        }),
+    )
+    .await;
+    assert!(!second["projectCreated"].as_bool().unwrap_or(false));
+    assert_eq!(second["initialSessionResumed"], json!(true));
+    assert_eq!(second["initialSession"]["id"], json!(session_id));
+    assert_eq!(second["hasOlderMessages"], json!(true));
+    let tail = second["initialMessages"].as_array().unwrap();
+    assert_eq!(tail.len(), 2);
+    assert!(tail[0].to_string().contains("third prompt"), "{tail:?}");
+    assert!(tail[1].to_string().contains("reply three"), "{tail:?}");
+
+    // 4. Walk backwards with `ListMessages?before=<cursor>&page.limit=2`.
+    let cursor1 = second["olderMessagesCursor"].as_str().unwrap();
+    assert!(!cursor1.is_empty());
+    let older1 = ok_get(
+        &app,
+        &format!(
+            "/v2/sessions/{session_id}/messages?before={}&page.limit=2",
+            enc(cursor1)
+        ),
+    )
+    .await;
+    assert_eq!(older1["page"]["hasMore"], json!(true));
+    let older1_msgs = older1["messages"].as_array().unwrap();
+    assert_eq!(older1_msgs.len(), 2);
+    assert!(
+        older1_msgs[0].to_string().contains("second prompt"),
+        "{older1_msgs:?}"
+    );
+    assert!(
+        older1_msgs[1].to_string().contains("reply two"),
+        "{older1_msgs:?}"
+    );
+
+    let cursor2 = older1["page"]["nextCursor"].as_str().unwrap();
+    let older2 = ok_get(
+        &app,
+        &format!(
+            "/v2/sessions/{session_id}/messages?before={}&page.limit=2",
+            enc(cursor2)
+        ),
+    )
+    .await;
+    assert!(!older2["page"]["hasMore"].as_bool().unwrap_or(false));
+    let older2_msgs = older2["messages"].as_array().unwrap();
+    assert_eq!(older2_msgs.len(), 2);
+    assert!(
+        older2_msgs[0].to_string().contains("first prompt"),
+        "{older2_msgs:?}"
+    );
+    assert!(
+        older2_msgs[1].to_string().contains("reply one"),
+        "{older2_msgs:?}"
+    );
+
+    // 5. Direct `?tail=2` returns the same trailing slice.
+    let direct_tail = ok_get(&app, &format!("/v2/sessions/{session_id}/messages?tail=2")).await;
+    assert_eq!(direct_tail["page"]["hasMore"], json!(true));
+    assert_eq!(direct_tail["messages"].as_array().unwrap().len(), 2);
+    assert!(
+        direct_tail["messages"][0]
+            .to_string()
+            .contains("third prompt")
+    );
+
+    // 6. Remote mode skips local project ensure and session auto-creation.
+    let remote = ok_post(
+        &app,
+        "/v2/tui-hydrate",
+        json!({
+            "directory": dir_str,
+            "remote": true,
+            "ensureProject": true,
+            "createEphemeralIfNone": true,
+        }),
+    )
+    .await;
+    assert_eq!(remote["trusted"], json!(true));
+    assert!(remote.get("activeProject").is_none());
+    assert!(remote.get("initialSession").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

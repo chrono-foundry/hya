@@ -27,6 +27,38 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v2/sessions/{id}/todo", get(get_session_todo))
 }
 
+/// Slice the trailing `limit` (default 50, max 500) messages of `all` in append
+/// order, returning `(messages, has_older, older_cursor)`.
+pub(crate) fn tail_messages(
+    session: hya_domain::SessionId,
+    all: &[hya_domain::MessageProjection],
+    limit: u32,
+) -> (Vec<pb::MessageInfo>, bool, String) {
+    let limit = if limit == 0 {
+        50
+    } else {
+        limit.min(500) as usize
+    };
+    let total = all.len();
+    let start = total.saturating_sub(limit);
+    let has_older = start > 0;
+    let older_cursor = if has_older {
+        hya_api::cursor::encode_offset(start as u64)
+    } else {
+        String::new()
+    };
+    let session_str = session.to_string();
+    let messages = all[start..total]
+        .iter()
+        .map(|message| {
+            let mut info = message_info(message);
+            info.session.clone_from(&session_str);
+            info
+        })
+        .collect();
+    (messages, has_older, older_cursor)
+}
+
 async fn list_messages(
     State(st): State<ServerState>,
     AxumPath(id): AxumPath<String>,
@@ -38,6 +70,49 @@ async fn list_messages(
     let projection = st.engine.read_projection_shared(session).await?;
     if projection.session.id.is_none() {
         return Err(V2Error::session_not_found(&request.session));
+    }
+    if !request.before.is_empty() || request.tail > 0 {
+        let total = projection.session.messages.len();
+        let end = if request.before.is_empty() {
+            total
+        } else {
+            let offset = hya_api::cursor::decode_offset(&request.before)
+                .map_err(|_| V2Error::invalid_argument("invalid pagination cursor"))?;
+            usize::try_from(offset).unwrap_or(usize::MAX).min(total)
+        };
+        let requested_limit = if request.tail > 0 {
+            request.tail
+        } else {
+            request.page.as_ref().map_or(0, |page| page.limit)
+        };
+        let limit = if requested_limit == 0 {
+            50
+        } else {
+            requested_limit.min(500) as usize
+        };
+        let start = end.saturating_sub(limit);
+        let has_more = start > 0;
+        let next_cursor = if has_more {
+            hya_api::cursor::encode_offset(start as u64)
+        } else {
+            String::new()
+        };
+        let session_str = session.to_string();
+        let messages = projection.session.messages[start..end]
+            .iter()
+            .map(|message| {
+                let mut info = message_info(message);
+                info.session.clone_from(&session_str);
+                info
+            })
+            .collect();
+        return Ok(Json(pb::ListMessagesResponse {
+            messages,
+            page: Some(pb::PageInfo {
+                next_cursor,
+                has_more,
+            }),
+        }));
     }
     let (messages, page) =
         super::catalog::paginate(projection.session.messages.iter().collect(), &request.page)?;

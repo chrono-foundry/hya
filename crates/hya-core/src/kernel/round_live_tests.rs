@@ -832,6 +832,7 @@ async fn cancellation_inside_request_commit_skips_inline_tools() {
     execute_calls(
         &scope,
         &ModelRef::new("fake"),
+        hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT,
         &mut NoExternalTools,
         drained.tool_calls,
         &cancel,

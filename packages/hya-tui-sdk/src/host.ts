@@ -10,10 +10,12 @@
  * Host side (Bun): bundle the entry with `Bun.build` (relative imports and
  * `@hya/tui-sdk` only), then pass each JSON-RPC frame as a string to the VM.
  */
-import { dirname, resolve } from "node:path"
 import { newQuickJSWASMModuleFromVariant, newVariant, shouldInterruptAfterDeadline, type QuickJSContext, type QuickJSHandle, type QuickJSRuntime } from "quickjs-emscripten-core"
 import releaseSync from "@jitl/quickjs-wasmfile-release-sync"
+import { bundleExtension, ExtensionBuildError } from "./bundle"
 import { VM_DEADLINE_MS, VM_STOPPED_ERROR_CODE } from "./protocol"
+
+export { bundleExtension, ExtensionBuildError }
 
 /** Hard cap of one extension VM's memory. */
 export const VM_MEMORY_BYTES = 64 * 1024 * 1024
@@ -21,55 +23,9 @@ export const VM_MEMORY_BYTES = 64 * 1024 * 1024
 const WASM_PAGE = 64 * 1024
 /** The QuickJS build's declared minimum memory (pages): a VM's memory starts at least this large. */
 const QUICKJS_MIN_PAGES = 256
-const sdkSource = resolve(import.meta.dir)
-const entryModule = "hya:extension-entry"
-
-export class ExtensionBuildError extends Error {
-  override name = "ExtensionBuildError"
-}
 
 /** A call from the VM to its host (the SDK's `api.fs`); resolves to the JSON value the VM receives. */
 export type HostCall = (method: string, params: Record<string, unknown>) => Promise<unknown>
-
-/**
- * Bundle `entry` and the SDK runner into one script that installs
- * `globalThis.__hyaHandle(frameJson) → Promise<responseJson>`.
- */
-export async function bundleExtension(entry: string): Promise<string> {
-  const absolute = resolve(entry)
-  const result = await Bun.build({
-    entrypoints: [entryModule],
-    target: "browser",
-    format: "iife",
-    plugins: [{
-      name: "hya-tui-extension",
-      setup(build) {
-        build.onResolve({ filter: /^hya:extension-entry$/ }, () => ({ path: "entry", namespace: "hya" }))
-        build.onLoad({ filter: /.*/, namespace: "hya" }, () => ({
-          loader: "ts",
-          contents: [
-            `import extension from ${JSON.stringify(absolute)}`,
-            `import { TuiExtensionRunner } from ${JSON.stringify(resolve(sdkSource, "runtime.ts"))}`,
-            "const host = (method, params) => globalThis.__hyaHost(method, JSON.stringify(params)).then(JSON.parse)",
-            "const runner = new TuiExtensionRunner(extension, host)",
-            "globalThis.__hyaHandle = async (json) => JSON.stringify(await runner.handle(JSON.parse(json)))",
-          ].join("\n"),
-        }))
-        build.onResolve({ filter: /^@hya\/tui-sdk$/ }, () => ({ path: resolve(sdkSource, "index.ts") }))
-        // Anything else that is not a relative or absolute path: a package or a runtime module, unavailable in the VM.
-        build.onResolve({ filter: /^[^./]/ }, (args) => {
-          if (args.namespace === "hya" || args.path.startsWith("@hya/tui-sdk")) return undefined
-          throw new ExtensionBuildError(`cannot import ${JSON.stringify(args.path)}: extensions run in an isolated VM; only relative imports and @hya/tui-sdk are available`)
-        })
-      },
-    }],
-    root: dirname(absolute),
-  }).catch((error: unknown) => {
-    throw new ExtensionBuildError(error instanceof AggregateError ? error.errors.map(String).join("; ") : String(error))
-  })
-  if (!result.success || !result.outputs[0]) throw new ExtensionBuildError(result.logs.map(String).join("; ") || "bundle failed")
-  return await result.outputs[0].text()
-}
 
 /**
  * The QuickJS WebAssembly module, compiled once per thread: every VM

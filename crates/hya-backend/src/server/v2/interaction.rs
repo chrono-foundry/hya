@@ -30,6 +30,26 @@ pub(crate) fn router() -> Router<ServerState> {
         .route("/v2/permissions/grants/{id}", delete(revoke_session_grant))
 }
 
+/// All pending permission and question interactions across every session.
+pub(crate) async fn all_interactions(st: &ServerState) -> Vec<pb::Interaction> {
+    let mut interactions = Vec::new();
+    interactions.extend(
+        st.permission_requests
+            .list()
+            .await
+            .into_iter()
+            .map(pb::Interaction::from),
+    );
+    interactions.extend(
+        st.question_requests
+            .list()
+            .await
+            .into_iter()
+            .map(pb::Interaction::from),
+    );
+    interactions
+}
+
 async fn list_interactions(
     State(st): State<ServerState>,
     Query(query): Query<BTreeMap<String, String>>,

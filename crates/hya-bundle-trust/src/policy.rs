@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+
 use crate::{FulcioExtensions, TrustError};
 
 const ORG_URI: &str = "https://github.com/chrono-foundry/";
@@ -87,6 +89,32 @@ impl OfficialPolicy {
             return Err(TrustError::WrongRunner);
         }
         Ok(())
+    }
+
+    /// Stable SHA-256 fingerprint of this policy for attestation cache keys.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"hya-official-policy-v1\0");
+        hasher.update(b"https://token.actions.githubusercontent.com\0");
+        hasher.update(b"338064108\0");
+        hasher.update(ORG_URI.as_bytes());
+        hasher.update(b"\0");
+        hasher.update((self.build_signer_uri_prefix.len() as u64).to_le_bytes());
+        hasher.update(self.build_signer_uri_prefix.as_bytes());
+        let mut repos: Vec<&str> = self
+            .source_repositories
+            .iter()
+            .map(String::as_str)
+            .collect();
+        repos.sort_unstable();
+        repos.dedup();
+        hasher.update((repos.len() as u64).to_le_bytes());
+        for repo in repos {
+            hasher.update((repo.len() as u64).to_le_bytes());
+            hasher.update(repo.as_bytes());
+        }
+        hasher.finalize().into()
     }
 }
 

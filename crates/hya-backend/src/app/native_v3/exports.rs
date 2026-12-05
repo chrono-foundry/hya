@@ -17,14 +17,14 @@ use hya_native_v3_wire::{
 };
 use hya_tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
 use hya_tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
-use hya_tool_loader::{Attachment, HostRpc, Incoming, LoadedV3, Reply};
+use hya_tool_loader::{Attachment, HostRpc, Incoming, Reply};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 use hya_tool::host_runtime::ServiceHealth;
 
-use super::{Peer, attach_json, decode_json};
+use super::{LazyLoaded, Peer, attach_json, decode_json};
 use crate::app::host_runtime::AppHostRuntime;
 
 #[derive(Default)]
@@ -165,6 +165,9 @@ impl Service {
 
     pub(crate) async fn start(&self) -> Result<(), HostError> {
         let mut started = self.lifecycle.lock().await;
+        if *started {
+            return Ok(());
+        }
         let leases = self
             .leases
             .upgrade()
@@ -177,20 +180,20 @@ impl Service {
             .insert(self.handle);
         let reply = self
             .peer
-            .call(
+            .call_lifecycle(
                 service::START,
                 Packet::new(b::ExportRef {
                     handle: self.handle,
                 }),
-                None,
-                None,
             )
             .await;
         if let Err(error) = reply {
             leases.retire(self.handle);
             return Err(error);
         }
-        self.peer.client.record_service_running(self.handle, true);
+        if let Some((client, _)) = self.peer.try_resolved() {
+            client.record_service_running(self.handle, true);
+        }
         *started = true;
         Ok(())
     }
@@ -211,22 +214,22 @@ impl Service {
         };
         let reply = self
             .peer
-            .call(
+            .call_lifecycle(
                 service::STOP,
                 Packet::new(b::StopRequest {
                     handle: self.handle,
                     cause: Some(cause as i32),
                 }),
-                None,
-                None,
             )
             .await;
         if let Some(leases) = self.leases.upgrade() {
             leases.retire(self.handle);
         }
         *started = false;
-        if reply.is_ok() {
-            self.peer.client.record_service_running(self.handle, false);
+        if reply.is_ok()
+            && let Some((client, _)) = self.peer.try_resolved()
+        {
+            client.record_service_running(self.handle, false);
         }
         reply.map(|_| ())
     }
@@ -473,7 +476,7 @@ impl DynamicUriHandler for Uri {
 
 pub(super) fn exports(
     bundle: &Bundle,
-    loaded: &LoadedV3,
+    loaded: &Arc<LazyLoaded>,
     leases: &Arc<Leases>,
     rewrites: &Arc<super::rewrite::Scopes>,
 ) -> Result<(super::Registrations, Vec<Arc<Service>>), HostError> {

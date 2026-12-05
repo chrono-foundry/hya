@@ -26,7 +26,9 @@ mod rpc;
 #[cfg(unix)]
 mod tool;
 #[cfg(unix)]
-pub use tool::{NativeTools, prepare_v3_tools, wire_actor_claim};
+pub use reducer::stateful_reducer_lazy;
+#[cfg(unix)]
+pub use tool::{NativeTools, prepare_v3_tools, prepare_v3_tools_lazy, wire_actor_claim};
 
 #[cfg(unix)]
 pub use conduit::Conduit;
@@ -224,6 +226,52 @@ pub(crate) enum V3Failure {
     },
 }
 
+/// Deferred loader used by lazy native v3 proxies (tools, reducers, codecs)
+/// to trigger `dlopen` + handshake on first invocation.
+#[cfg(unix)]
+pub trait LazyV3Loader: Send + Sync {
+    /// Load and negotiate the bundle generation, caching the result inside the loader.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if dynamic loading or handshake fails.
+    fn load_v3(&self) -> Result<std::sync::Arc<LoadedV3>, String>;
+}
+
+/// Whether a v3 bundle's native library is available either inline, already
+/// mapped in-process, or pre-extracted in the private native cache.
+#[cfg(unix)]
+#[must_use]
+pub fn has_v3_library_available(bundle: &Bundle) -> bool {
+    let Some(runtime) = bundle.runtime().filter(|_| is_v3_bundle(bundle)) else {
+        return false;
+    };
+    let Some(library) = runtime.library.as_deref() else {
+        return false;
+    };
+    let Some(resource) = bundle
+        .extensions()
+        .iter()
+        .find(|resource| resource.source_path == library)
+    else {
+        return false;
+    };
+    if resource.binary_base64.is_some() {
+        return true;
+    }
+    let expected_sha256 = runtime
+        .native_artifact
+        .as_ref()
+        .map_or(resource.digest.as_str(), |artifact| {
+            artifact.library_sha256.as_str()
+        });
+    if let Ok(digest) = platform::parse_sha256_hex(expected_sha256)
+        && platform::cached_handle(digest).is_some()
+    {
+        return true;
+    }
+    crate::library::find_cached_library_path(expected_sha256).is_some()
+}
+
 /// Whether a prepared bundle selects the v3 loader.
 pub fn is_v3_bundle(bundle: &Bundle) -> bool {
     bundle.runtime().is_some_and(|runtime| {
@@ -258,6 +306,10 @@ pub fn load_bundle_v3(bundle: &Bundle) -> Result<LoadedV3, V3LoadError> {
 
 /// Stage and negotiate a bundle with application-supplied reverse RPCs.
 ///
+/// When the verified content-addressed native library is already present in the
+/// private native cache (or already mapped in this process), it is opened
+/// directly without decoding inline base64 or re-hashing the library.
+///
 /// # Errors
 /// Loading or handshake negotiation fails, or a required interface is absent.
 #[cfg(unix)]
@@ -274,24 +326,59 @@ pub fn load_bundle_v3_with_host(bundle: &Bundle, rpc: HostRpc) -> Result<LoadedV
         let resource = bundle
             .extensions()
             .iter()
-            .find(|resource| resource.source_path == library && resource.binary_base64.is_some())
+            .find(|resource| resource.source_path == library)
             .ok_or_else(|| {
                 V3Failure::Library(format!("package carries no library at {library}"))
             })?;
         let artifact = runtime.and_then(|runtime| runtime.native_artifact.as_ref());
+        let expected_sha256 = artifact.map_or(resource.digest.as_str(), |artifact| {
+            artifact.library_sha256.as_str()
+        });
+        let providers = runtime.is_some_and(|runtime| {
+            runtime
+                .capabilities
+                .contains(&PreparedNativeCapability::Providers)
+        });
+        // Fast path 1: library already mapped in this process.
+        if let Ok(digest) = platform::parse_sha256_hex(expected_sha256)
+            && let Some(handle) = platform::cached_handle(digest)
+        {
+            return platform::load_from_handle(
+                handle,
+                &identity.id,
+                &identity.version,
+                providers,
+                rpc,
+                metadata.as_ref(),
+            );
+        }
+        // Fast path 2: pre-extracted content-addressed path in private cache.
+        if let Some(cached_path) = crate::library::find_cached_library_path(expected_sha256) {
+            return platform::load_from_path(
+                &cached_path,
+                expected_sha256,
+                &identity.id,
+                &identity.version,
+                providers,
+                rpc,
+                metadata.as_ref(),
+            );
+        }
+        // Cold fallback: inline base64 bytes carried by the prepared catalog.
+        if resource.binary_base64.is_none() {
+            return Err(V3Failure::Library(format!(
+                "package carries no inline library bytes at {library} and no cached library for {expected_sha256}"
+            )));
+        }
         let payload = resource
             .source_bytes()
             .map_err(|error| V3Failure::Library(error.to_string()))?;
         platform::load(
             &payload,
-            artifact.map_or(&resource.digest, |artifact| &artifact.library_sha256),
+            expected_sha256,
             &identity.id,
             &identity.version,
-            runtime.is_some_and(|runtime| {
-                runtime
-                    .capabilities
-                    .contains(&PreparedNativeCapability::Providers)
-            }),
+            providers,
             rpc,
             metadata.as_ref(),
         )

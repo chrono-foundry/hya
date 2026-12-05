@@ -612,6 +612,7 @@ async fn shutdown_stops_sources_retained_by_a_plugin_tool_and_a_retired_mcp_bind
         ),
         EngineBuild {
             defer_mcp: false,
+            defer_cached_services: false,
             pure: true,
             project_plugins: true,
         },
@@ -704,6 +705,7 @@ async fn built_shutdown_cancels_and_joins_deferred_mcp_preparation() {
         ),
         EngineBuild {
             defer_mcp: true,
+            defer_cached_services: false,
             pure: true,
             project_plugins: true,
         },
@@ -1265,6 +1267,7 @@ async fn deferred_mcp_and_hot_reload_plugin_source_wiring() {
         ),
         EngineBuild {
             defer_mcp: true,
+            defer_cached_services: false,
             pure: false,
             project_plugins: true,
         },
@@ -1356,6 +1359,7 @@ async fn startup_mixed_mcp_plugin_and_compat_mcp_control() {
         ),
         EngineBuild {
             defer_mcp: false,
+            defer_cached_services: false,
             pure: false,
             project_plugins: true,
         },
@@ -1488,6 +1492,7 @@ async fn initial_context_backfills_and_survives_runtime_restart() {
                 (InvocationPolicy::default(), settings),
                 EngineBuild {
                     defer_mcp: false,
+                    defer_cached_services: false,
                     pure,
                     project_plugins: true,
                 },
@@ -2264,6 +2269,8 @@ for line in sys.stdin:
             official: false,
             #[cfg(unix)]
             preload: None,
+            #[cfg(unix)]
+            defer_cached_services: false,
         },
         &crate::app::bundle_runtime::BundleRuntimeConfig::capture(bundle, process_extension, cfg),
     )

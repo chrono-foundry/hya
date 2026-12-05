@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hya_provider::registry::{
-    ModelRegistry, parse_models_dev_json, parse_models_dev_json_for_families,
+    ModelRegistry, canonical_family_key, parse_models_dev_json, parse_models_dev_json_for_families,
 };
 use hya_provider::{DiscoveredModel, ModelCost, valid_provider_id};
 use serde::{Deserialize, Serialize};
@@ -81,7 +81,90 @@ pub(crate) fn now_ms() -> i64 {
 
 const DISCOVERY_DIR: &str = "models-discovered";
 const REGISTRY_FILE: &str = "models-registry.json";
+const STARTUP_REGISTRY_SIDECAR_FILE: &str = "models-registry.startup.json";
+const STARTUP_REGISTRY_SIDECAR_VERSION: u32 = 1;
 const REGISTRY_URL: &str = "https://models.dev/api.json";
+
+#[derive(Deserialize, Serialize)]
+struct StartupRegistrySidecar {
+    version: u32,
+    source_len: u64,
+    source_mtime_secs: u64,
+    source_mtime_nanos: u32,
+    families: Option<Vec<String>>,
+    registry: ModelRegistry,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct SourceStamp {
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
+fn sidecar_path_for(registry_path: &Path) -> PathBuf {
+    registry_path.with_file_name(STARTUP_REGISTRY_SIDECAR_FILE)
+}
+
+fn canonical_families_key(families: Option<&BTreeSet<&str>>) -> Option<Vec<String>> {
+    families.map(|set| {
+        set.iter()
+            .map(|family| canonical_family_key(family).to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    })
+}
+
+fn source_stamp(metadata: &std::fs::Metadata) -> Option<SourceStamp> {
+    let modified = metadata.modified().ok()?;
+    let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(SourceStamp {
+        len: metadata.len(),
+        mtime_secs: duration.as_secs(),
+        mtime_nanos: duration.subsec_nanos(),
+    })
+}
+
+async fn read_startup_sidecar(
+    sidecar_path: &Path,
+    stamp: SourceStamp,
+    families_key: Option<&[String]>,
+) -> Option<ModelRegistry> {
+    let raw = tokio::fs::read_to_string(sidecar_path).await.ok()?;
+    let sidecar: StartupRegistrySidecar = serde_json::from_str(&raw).ok()?;
+    if sidecar.version != STARTUP_REGISTRY_SIDECAR_VERSION
+        || sidecar.source_len != stamp.len
+        || sidecar.source_mtime_secs != stamp.mtime_secs
+        || sidecar.source_mtime_nanos != stamp.mtime_nanos
+        || sidecar.families.as_deref() != families_key
+    {
+        return None;
+    }
+    Some(sidecar.registry)
+}
+
+fn write_startup_sidecar(
+    sidecar_path: &Path,
+    stamp: SourceStamp,
+    families_key: Option<Vec<String>>,
+    registry: &ModelRegistry,
+) {
+    let sidecar = StartupRegistrySidecar {
+        version: STARTUP_REGISTRY_SIDECAR_VERSION,
+        source_len: stamp.len,
+        source_mtime_secs: stamp.mtime_secs,
+        source_mtime_nanos: stamp.mtime_nanos,
+        families: families_key,
+        registry: registry.clone(),
+    };
+    let Ok(json) = serde_json::to_string(&sidecar) else {
+        return;
+    };
+    if let Err(error) = write_json(sidecar_path, &json) {
+        tracing::debug!("write startup registry sidecar: {error:#}");
+    }
+}
 
 fn write_json(path: &Path, json: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
@@ -197,6 +280,11 @@ pub(crate) async fn synced_registry(
     }
 }
 
+pub(crate) async fn read_cached_full_registry() -> Option<ModelRegistry> {
+    let (path, _) = registry_cache(true, 0)?;
+    read_registry(&path, None).await
+}
+
 async fn registry_is_fresh(path: &Path, ttl: Duration) -> bool {
     tokio::fs::metadata(path)
         .await
@@ -221,8 +309,40 @@ async fn load_startup_registry(
     ttl: Duration,
     families: Option<&BTreeSet<&str>>,
 ) -> Option<ModelRegistry> {
-    let fresh = registry_is_fresh(&path, ttl).await;
-    let cached = read_registry(&path, families).await;
+    let metadata = tokio::fs::metadata(&path).await.ok();
+    let fresh = metadata
+        .as_ref()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < ttl);
+    let stamp = metadata.as_ref().and_then(source_stamp);
+    let families_key = canonical_families_key(families);
+    let sidecar_path = sidecar_path_for(&path);
+    let cached = if let Some(stamp) = stamp {
+        if let Some(registry) =
+            read_startup_sidecar(&sidecar_path, stamp, families_key.as_deref()).await
+        {
+            Some(registry)
+        } else {
+            let parsed = read_registry(&path, families).await;
+            if let Some(registry) = parsed.as_ref() {
+                let registry_for_write = registry.clone();
+                let sidecar_path = sidecar_path.clone();
+                let families_for_write = families_key.clone();
+                tokio::task::spawn_blocking(move || {
+                    write_startup_sidecar(
+                        &sidecar_path,
+                        stamp,
+                        families_for_write,
+                        &registry_for_write,
+                    );
+                });
+            }
+            parsed
+        }
+    } else {
+        None
+    };
     if !fresh || cached.is_none() {
         let url = url.to_owned();
         tokio::spawn(async move {
@@ -269,7 +389,14 @@ async fn fetch_registry(path: PathBuf, url: &str) -> anyhow::Result<ModelRegistr
     }
     let raw = String::from_utf8(bytes)?;
     let registry = parse_models_dev_json(&raw)?;
-    match tokio::task::spawn_blocking(move || write_json(&path, &raw)).await {
+    let sidecar = sidecar_path_for(&path);
+    match tokio::task::spawn_blocking(move || {
+        write_json(&path, &raw)?;
+        let _ = std::fs::remove_file(sidecar);
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::debug!("write synced registry: {error:#}"),
         Err(error) if error.is_cancelled() => {}
@@ -356,6 +483,92 @@ mod tests {
         })
         .await??;
         assert_eq!(std::fs::read_to_string(path)?, refreshed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_sidecar_hits_and_invalidates_on_source_or_family_change() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(REGISTRY_FILE);
+        let sidecar = sidecar_path_for(&path);
+        let raw = r#"{
+            "openai": {"models": {"gpt-5": {"name": "GPT-5", "limit": {"context": 128000}}}},
+            "anthropic": {"models": {"claude-sonnet": {"name": "Claude Sonnet"}}},
+            "unused": {"models": {"big": {"name": "Unused"}}}
+        }"#;
+        std::fs::write(&path, raw)?;
+
+        let families = BTreeSet::from(["openai-compatible"]);
+        let first = load_startup_registry(
+            path.clone(),
+            "http://127.0.0.1:1",
+            Duration::from_secs(3600),
+            Some(&families),
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("missing first registry"))?;
+        assert_eq!(
+            first.get("openai", "gpt-5").and_then(|m| m.limit.context),
+            Some(128_000)
+        );
+        assert!(first.get("unused", "big").is_none());
+
+        // Wait briefly for the background sidecar writer to land.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !sidecar.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+
+        // Sidecar should be smaller and exclude unused families.
+        let sidecar_raw = std::fs::read_to_string(&sidecar)?;
+        assert!(sidecar_raw.contains("gpt-5"));
+        assert!(!sidecar_raw.contains("Unused"));
+
+        // Second load with the same families hits the sidecar even if we verify the result matches.
+        let second = load_startup_registry(
+            path.clone(),
+            "http://127.0.0.1:1",
+            Duration::from_secs(3600),
+            Some(&families),
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("missing second registry"))?;
+        assert_eq!(
+            second.get("openai", "gpt-5").and_then(|m| m.limit.context),
+            Some(128_000)
+        );
+
+        // Changing requested families misses the sidecar and loads anthropic.
+        let families2 = BTreeSet::from(["openai", "anthropic"]);
+        let third = load_startup_registry(
+            path.clone(),
+            "http://127.0.0.1:1",
+            Duration::from_secs(3600),
+            Some(&families2),
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("missing third registry"))?;
+        assert!(third.get("anthropic", "claude-sonnet").is_some());
+
+        // Modifying source file length invalidates the sidecar.
+        let updated =
+            r#"{"openai": {"models": {"gpt-5": {"name": "GPT-5", "limit": {"context": 256000}}}}}"#;
+        std::fs::write(&path, updated)?;
+        let fourth = load_startup_registry(
+            path,
+            "http://127.0.0.1:1",
+            Duration::from_secs(3600),
+            Some(&families),
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("missing fourth registry"))?;
+        assert_eq!(
+            fourth.get("openai", "gpt-5").and_then(|m| m.limit.context),
+            Some(256_000)
+        );
         Ok(())
     }
 }

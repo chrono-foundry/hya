@@ -1,16 +1,8 @@
 import type { MouseEvent, Selection } from "@opentui/core"
 import { useRenderer, useSelectionHandler, useTerminalDimensions } from "@opentui/solid"
-import { createEffect } from "solid-js"
-import { AgentsView } from "../components/AgentsView"
+import { createEffect, lazy, Show, Suspense } from "solid-js"
 import { CommandPane } from "../components/CommandPane"
-import { DiffView } from "../components/DiffView"
-import { BundlesView } from "../components/BundlesView"
-import { McpView } from "../components/McpView"
-import { Picker } from "../components/Picker"
 import { PaneWorkspace } from "../components/PaneWorkspace"
-import { ProviderView } from "../components/ProviderView"
-import { RulesView } from "../components/RulesView"
-import { SkillsView } from "../components/SkillsView"
 import { paintSelection } from "../components/selection"
 import { copyNotice } from "../composer/clipboard"
 import { extensionContext } from "../extensions/context"
@@ -20,6 +12,15 @@ import { shownServer } from "../state/format"
 import { paneLeaves } from "../state/panes"
 import { colors } from "../theme"
 import { useApp } from "./context"
+
+const AgentsView = lazy(() => import("../components/AgentsView").then((m) => ({ default: m.AgentsView })))
+const BundlesView = lazy(() => import("../components/BundlesView").then((m) => ({ default: m.BundlesView })))
+const DiffView = lazy(() => import("../components/DiffView").then((m) => ({ default: m.DiffView })))
+const McpView = lazy(() => import("../components/McpView").then((m) => ({ default: m.McpView })))
+const Picker = lazy(() => import("../components/Picker").then((m) => ({ default: m.Picker })))
+const ProviderView = lazy(() => import("../components/ProviderView").then((m) => ({ default: m.ProviderView })))
+const RulesView = lazy(() => import("../components/RulesView").then((m) => ({ default: m.RulesView })))
+const SkillsView = lazy(() => import("../components/SkillsView").then((m) => ({ default: m.SkillsView })))
 
 export function App() {
   const { store, controller, server } = useApp()
@@ -65,15 +66,15 @@ export function App() {
       <box width="100%" height="100%" flexGrow={1}>
         <PaneWorkspace />
       </box>
-      <ProviderView />
-      <DiffView />
-      <McpView />
-      <BundlesView />
-      <RulesView />
-      <SkillsView />
-      <AgentsView />
-      <Picker />
-      <ExtensionOverlay />
+      <Show when={Boolean(store.state.providerView)}><Suspense><ProviderView /></Suspense></Show>
+      <Show when={Boolean(store.state.diffView)}><Suspense><DiffView /></Suspense></Show>
+      <Show when={Boolean(store.state.mcpView)}><Suspense><McpView /></Suspense></Show>
+      <Show when={Boolean(store.state.bundlesView)}><Suspense><BundlesView /></Suspense></Show>
+      <Show when={Boolean(store.state.rulesView)}><Suspense><RulesView /></Suspense></Show>
+      <Show when={Boolean(store.state.skillsView)}><Suspense><SkillsView /></Suspense></Show>
+      <Show when={Boolean(store.state.agentsView)}><Suspense><AgentsView /></Suspense></Show>
+      <Show when={Boolean(store.state.picker)}><Suspense><Picker /></Suspense></Show>
+      <Show when={Boolean(store.state.extensionOverlay)}><ExtensionOverlay /></Show>
     </box>
   )
 }

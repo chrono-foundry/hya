@@ -33,6 +33,12 @@ use super::{check_cancel, closed_obj_schema, workdir_normalized};
 /// Seconds a call waits for its command when it names no `timeout`.
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 
+/// Fraction of the run time budget one call may wait by default (`budget / 5`)
+/// or with an explicit `timeout` (`budget * 2 / 5`, staying below `deadline.cap`'s
+/// `remaining / 2` floor so explicit waits yield cleanly on short budgets).
+const BUDGET_WAIT_DENOMINATOR: u32 = 5;
+const BUDGET_EXPLICIT_WAIT_NUMERATOR: u32 = 2;
+
 /// Longest `timeout` a call may name: far below the range in which a timer deadline overflows.
 const MAX_TIMEOUT_SECS: u64 = 86_400;
 
@@ -81,10 +87,10 @@ impl Tool for Bash {
     fn schema(&self) -> ToolSchema {
         closed_obj_schema(
             "bash",
-            "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). The result combines stdout and stderr with `[exit code: N]`, `[still running: …]`, `[stopped: …]`, or `[not started: …]`. Above 30,000 bytes it shows the first 10,000 and last 20,000 and names the full output file. With a run budget each call waits at most one tenth of it. Bash returns when the shell exits. Jobs started with `&` can outlive the run. Redirect stdout and stderr to keep their logs, for example `cd /app && nohup cmd >out.log 2>&1 &`. At the wait limit a live command yields `still_running` with output and exit-file paths. Run shutdown stops groups still under supervision. Cancellation or the end-of-budget cap stops the group during the call.",
+            "Run a command in the working directory via `bash -c` (or `sh -c` if Bash is unavailable). Combines stdout and stderr with `[exit code: N]`, `[still running: …]`, `[stopped: …]`, or `[not started: …]`. Above 30,000 bytes, shows the first 10,000 and last 20,000 bytes and names the full output file. Returns as soon as the shell exits; jobs started with `&` can outlive the run (redirect their output to keep logs). A command still running at the wait limit yields `still_running` with output and exit-file paths and stays supervised until it exits or run shutdown stops it. Cancellation or the end-of-budget cap stops the process group during the call.",
             json!({
                 "command": {"type": "string", "description": "Shell command"},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS, "description": "Seconds this call waits for the command. Default 300. With a run time budget, one call waits at most a tenth of the budget. A command still running then keeps running in the background, unless the end-of-budget cap ends the wait."},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS, "description": "Seconds to wait for the command (default 300). With a run time budget, waits are capped at one fifth of the budget by default, or two fifths when `timeout` is explicit. A command still running at that limit continues in the background unless the end-of-budget cap stops it."},
                 "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"},
             }),
             &["command"],
@@ -154,7 +160,12 @@ impl Tool for Bash {
             let deadline = deadline::current();
             let (limit, capped) = match deadline {
                 Some(deadline) => {
-                    let wait = requested.min(deadline.budget() / 10);
+                let budget_cap = if timeout.is_some() {
+                    (deadline.budget() / BUDGET_WAIT_DENOMINATOR) * BUDGET_EXPLICIT_WAIT_NUMERATOR
+                } else {
+                    deadline.budget() / BUDGET_WAIT_DENOMINATOR
+                };
+                let wait = requested.min(budget_cap);
                     let (cap, capped) = deadline.cap(Some(wait));
                     let left = deadline.remaining();
                     (cap.min(left), capped || left < cap)
@@ -267,7 +278,11 @@ impl Tool for Bash {
             abandoned.disarm();
             job.dir = None;
             let reason = if limit < requested {
-                "the run's time budget lets one call wait at most a tenth of it"
+            if timeout.is_some() {
+                "the run's time budget lets one call with an explicit `timeout` wait at most two fifths of it"
+            } else {
+                "the run's time budget lets a default call wait at most a fifth of it; pass `timeout` in seconds to wait up to two fifths of the budget"
+            }
             } else if timeout.is_some() {
                 "the `timeout` this call passed"
             } else {

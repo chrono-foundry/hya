@@ -1239,3 +1239,60 @@ fn resolves_hya_and_legacy_backend_version_references_in_bundle_source() {
         assert_eq!(prepared.bundles()[0].identity().version, VERSION);
     }
 }
+
+#[test]
+fn streaming_prepared_bundle_digest_and_manifest_stripping_parity() {
+    fn reference_bundle_digest(bundle: &hya_bundle::Bundle) -> String {
+        let mut value = serde_json::to_value(bundle).expect("to_value");
+        value.as_object_mut().expect("object").remove("digest");
+        let bytes = serde_json::to_vec(&value).expect("to_vec");
+        hya_bundle::validation::digest_bytes(&bytes)
+    }
+
+    let plain = prepare_package(BundleSource::new(
+        "plain",
+        vec![SourceFile::new(
+            "bundle.yaml",
+            "kind: Bundle\nschema_version: 2\nidentity: { id: test/plain, version: 1.0.0, publisher: test }\n",
+        )],
+    ))
+    .expect("prepare plain");
+    assert_eq!(
+        plain.bundles()[0].digest(),
+        reference_bundle_digest(&plain.bundles()[0])
+    );
+
+    let with_cli = prepare_package(BundleSource::new(
+        "with-cli",
+        vec![
+            SourceFile::new(
+                "bundle.yaml",
+                "kind: Bundle\nschema_version: 2\nidentity: { id: test/cli, version: 1.0.0, publisher: test }\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/libdemo.so\n  capabilities: [apis]\ncli:\n  - name: demo-cmd\n    about: Demo command.\n    api: status\n",
+            ),
+            SourceFile::new("native/libdemo.so", b"\x7fELFdemo-bytes".as_slice()),
+        ],
+    ))
+    .expect("prepare with cli");
+    assert_eq!(
+        with_cli.bundles()[0].digest(),
+        reference_bundle_digest(&with_cli.bundles()[0])
+    );
+
+    let stripped = hya_bundle::without_native_library_payload(&with_cli.bundles()[0]);
+    assert_eq!(
+        hya_bundle::native_library_identity(&stripped),
+        Some((
+            "native/libdemo.so",
+            with_cli.bundles()[0].extensions()[0].digest.as_str()
+        ))
+    );
+    assert!(stripped.extensions()[0].binary_base64.is_none());
+    let catalog = PreparedCatalog::from_verified_manifest_bundle(
+        stripped,
+        with_cli.digest().to_owned(),
+        hya_bundle::TrustTier::Official,
+    )
+    .expect("manifest-only catalog");
+    assert_eq!(catalog.digest(), with_cli.digest());
+    assert!(catalog.bytes().is_empty());
+}

@@ -59,6 +59,24 @@ const STOP_GRACE: Duration = Duration::from_secs(8);
 const STDERR_KEEP: usize = 4096;
 /// One health probe of an explicit `--backend`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Exit code the TUI uses to ask its supervisor to reload it from disk.
+const RELOAD_EXIT_CODE: i32 = 75;
+/// Marks the TUI process as directly supervised by Rust (skips Bun supervisor).
+const TUI_SUPERVISED_ENV: &str = "HYA_TUI_SUPERVISED";
+/// Path where a reloading TUI writes its `{ argv, draft? }` reload request.
+const TUI_RELOAD_FILE_ENV: &str = "HYA_TUI_RELOAD_FILE";
+/// Supervisor pid watched by the TUI.
+const TUI_SUPERVISOR_ENV: &str = "HYA_TUI_SUPERVISOR";
+/// JSON reload state (`{ draft? }`) handed to a reloaded TUI.
+const TUI_RELOAD_ENV: &str = "HYA_TUI_RELOAD";
+/// Tells the TUI that `--server` was already verified alive by the launcher.
+const SERVER_VERIFIED_ENV: &str = "HYA_SERVER_VERIFIED";
+/// Known backend daemon PID passed alongside `HYA_SERVER_VERIFIED=1`.
+const SERVER_PID_ENV: &str = "HYA_SERVER_PID";
+/// Known backend daemon start timestamp (unix ms) passed alongside `HYA_SERVER_VERIFIED=1`.
+const SERVER_STARTED_AT_ENV: &str = "HYA_SERVER_STARTED_AT";
+/// Single-argument Bun flag to skip scanning for `bunfig.toml` and preloads.
+const BUN_NO_CONFIG_ARG: &str = "--config=/dev/null";
 
 /// A Bun package `hya` runs: where to find it and how to name it in errors.
 pub(crate) struct Asset {
@@ -224,6 +242,12 @@ pub(crate) struct BackendLink {
     /// The in-process bridge's token (`--connect`), handed to the TUIs as
     /// `HYA_SERVER_TOKEN` in their environment (never argv).
     pub(crate) token: Option<String>,
+    /// Whether `url` was already verified reachable by the launcher.
+    pub(crate) verified: bool,
+    /// Known backend daemon PID when attached to a local daemon.
+    pub(crate) pid: Option<u32>,
+    /// Known backend daemon start time (unix ms) when attached to a local daemon.
+    pub(crate) started_at: Option<u64>,
 }
 
 /// The environment of a frontend child (web host or TUI): never the relay
@@ -235,6 +259,29 @@ pub(crate) fn frontend_env(command: &mut std::process::Command, backend: &Backen
         Some(token) => command.env(crate::bridge::TOKEN_ENV, token),
         None => command.env_remove(crate::bridge::TOKEN_ENV),
     };
+}
+
+/// Apply verified-server hints to the TUI environment on initial warm launch;
+/// scrub them on reloads or cold concurrent launches so stale metadata never
+/// skips health/discovery checks.
+fn apply_tui_server_env(
+    command: &mut std::process::Command,
+    backend: &BackendLink,
+    is_reload: bool,
+) {
+    command
+        .env_remove(SERVER_VERIFIED_ENV)
+        .env_remove(SERVER_PID_ENV)
+        .env_remove(SERVER_STARTED_AT_ENV);
+    if !is_reload && backend.verified && !backend.url.is_empty() {
+        command.env(SERVER_VERIFIED_ENV, "1");
+        if let Some(pid) = backend.pid {
+            command.env(SERVER_PID_ENV, pid.to_string());
+        }
+        if let Some(started_at) = backend.started_at {
+            command.env(SERVER_STARTED_AT_ENV, started_at.to_string());
+        }
+    }
 }
 
 /// `hya --continue` / `hya --resume [id]`: what the terminal TUI opens at start.
@@ -260,6 +307,7 @@ pub(crate) fn web_host_argv(
 ) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec![
         bun.into(),
+        BUN_NO_CONFIG_ARG.into(),
         web_dir.join("src/main.ts").into(),
         "--host".into(),
         "127.0.0.1".into(),
@@ -278,12 +326,13 @@ pub(crate) fn web_host_argv(
 fn tui_base_argv(bun: &Path, tui_dir: &Path, backend: &BackendLink, cwd: &Path) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec![
         bun.into(),
+        BUN_NO_CONFIG_ARG.into(),
         tui_dir.join("src/main.ts").into(),
-        "--server".into(),
-        backend.url.as_str().into(),
-        "--dir".into(),
-        cwd.into(),
     ];
+    if !backend.url.is_empty() {
+        argv.extend(["--server".into(), backend.url.as_str().into()]);
+    }
+    argv.extend(["--dir".into(), cwd.into()]);
     if let Some(db) = &backend.db {
         argv.extend(["--db".into(), db.into()]);
     }
@@ -296,13 +345,18 @@ fn tui_base_argv(bun: &Path, tui_dir: &Path, backend: &BackendLink, cwd: &Path) 
     argv
 }
 
-/// Whether the WebUI came up: its URL, or why not.
+/// Whether the WebUI came up: its URL, why not, or an async status file
+/// written once the background web host finishes starting.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum WebStatus {
     /// The web host is listening on this URL.
     Ready(String),
     /// The web host could not start; the reason is shown in the TUI.
     Failed(String),
+    /// The web host is starting concurrently; `frontend.rs` atomically writes
+    /// `{"url": ...}` or `{"error": ...}` to this path once ready.
+    Pending(PathBuf),
 }
 
 /// argv of the terminal TUI.
@@ -314,10 +368,26 @@ pub(crate) fn tui_argv(
     web: &WebStatus,
     resume: Option<&Resume>,
 ) -> Vec<OsString> {
+    tui_argv_with_ready_file(bun, tui_dir, backend, cwd, web, resume, None)
+}
+
+fn tui_argv_with_ready_file(
+    bun: &Path,
+    tui_dir: &Path,
+    backend: &BackendLink,
+    cwd: &Path,
+    web: &WebStatus,
+    resume: Option<&Resume>,
+    server_ready_file: Option<&Path>,
+) -> Vec<OsString> {
     let mut argv = tui_base_argv(bun, tui_dir, backend, cwd);
+    if let Some(path) = server_ready_file {
+        argv.extend(["--server-ready-file".into(), path.into()]);
+    }
     match web {
         WebStatus::Ready(url) => argv.extend(["--web-url".into(), url.into()]),
         WebStatus::Failed(reason) => argv.extend(["--web-error".into(), reason.into()]),
+        WebStatus::Pending(path) => argv.extend(["--web-status-file".into(), path.into()]),
     }
     match resume {
         Some(Resume::Continue) => argv.push("--continue".into()),
@@ -347,6 +417,9 @@ pub(crate) async fn connect(
             hya: None,
             remote: None,
             token: None,
+            verified: true,
+            pid: None,
+            started_at: None,
         };
         return Ok((link, vec![format!("hya: attached to {url}")]));
     }
@@ -354,22 +427,41 @@ pub(crate) async fn connect(
     // invalid specs fail immediately instead of waiting on daemon exit.
     let runtime = &request.flags.runtime;
     let _ = crate::app::builtin_selection_for(runtime.bare, runtime.bundles.as_deref())?;
-    let spec = daemon::DaemonSpec {
+    let spec = daemon_spec(request, exe);
+    let ready = daemon::start(&spec, daemon::START_WAIT).await?;
+    let notes = daemon_notes(&ready, &request.db);
+    let found = &ready.discovery;
+    let link = BackendLink {
+        url: found.url.clone(),
+        db: Some(request.db.clone()),
+        hya: Some(exe.to_path_buf()),
+        remote: None,
+        token: None,
+        verified: true,
+        pid: Some(found.pid),
+        started_at: Some(found.started_at),
+    };
+    Ok((link, notes))
+}
+
+fn daemon_spec(request: &LaunchRequest, exe: &Path) -> daemon::DaemonSpec {
+    daemon::DaemonSpec {
         db: request.db.clone(),
         flags: request.flags.clone(),
         allow_hosts: request.allow_hosts.clone(),
         exe: exe.to_path_buf(),
-    };
-    let ready = daemon::start(&spec, daemon::START_WAIT).await?;
+    }
+}
+
+fn daemon_notes(ready: &daemon::Ready, db: &str) -> Vec<String> {
     let found = &ready.discovery;
     let mut notes = vec![if ready.started {
         format!(
             "hya: started the backend daemon pid {} at {} (db {}, log {})",
             found.pid,
             found.url,
-            request.db,
-            daemon::log_path(&request.db)
-                .map_or_else(String::new, |path| path.display().to_string())
+            db,
+            daemon::log_path(db).map_or_else(String::new, |path| path.display().to_string())
         )
     } else {
         format!(
@@ -378,14 +470,7 @@ pub(crate) async fn connect(
         )
     }];
     notes.extend(daemon::version_note(found).map(|note| format!("hya: {note}")));
-    let link = BackendLink {
-        url: found.url.clone(),
-        db: Some(request.db.clone()),
-        hya: Some(exe.to_path_buf()),
-        remote: None,
-        token: None,
-    };
-    Ok((link, notes))
+    notes
 }
 
 /// `--connect <link>`: no daemon; start the bridge in this process (it
@@ -414,6 +499,9 @@ pub(crate) async fn connect_remote(
         hya: Some(exe.to_path_buf()),
         remote: Some(bridge.label().to_owned()),
         token: Some(bridge.token().to_owned()),
+        verified: true,
+        pid: None,
+        started_at: None,
     };
     let notes = vec![format!(
         "hya: relay bridge to {} on {}",
@@ -494,6 +582,113 @@ fn resolve() -> anyhow::Result<Resolved> {
     Ok(Resolved { bun, tui, web, cwd })
 }
 
+/// RAII temporary file guard that removes the file and any `.tmp` staging file.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn unique(prefix: &str) -> Self {
+        Self(std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}.json",
+            std::process::id(),
+            hya_domain::SessionId::new()
+        )))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(temp_staging_path(&self.0));
+    }
+}
+
+/// RAII private temporary directory (`0o700`) for launch status files.
+///
+/// Keeping watched readiness files in a tiny dedicated directory avoids
+/// `fs.watch` scanning a large shared `/tmp` directory table.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn unique(prefix: &str) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            hya_domain::SessionId::new()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_staging_path(path: &Path) -> PathBuf {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    PathBuf::from(tmp)
+}
+
+/// Atomically write `value` as JSON to `path` (write `.tmp` + rename) so
+/// concurrent readers never observe partial bytes.
+fn atomic_write_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let tmp = temp_staging_path(path);
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(&bytes)?;
+    file.flush()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
+}
+
+#[derive(Debug, PartialEq)]
+struct ReloadRequest {
+    argv: Vec<String>,
+    draft: Option<serde_json::Value>,
+}
+
+/// Parse a TUI reload request JSON matching `packages/hya-tui/src/reload.ts`.
+fn parse_reload_request(text: &str) -> Option<ReloadRequest> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let obj = value.as_object()?;
+    let argv_vals = obj.get("argv")?.as_array()?;
+    let mut argv = Vec::with_capacity(argv_vals.len());
+    for entry in argv_vals {
+        argv.push(entry.as_str()?.to_owned());
+    }
+    let draft = obj.get("draft").and_then(|draft| {
+        let d = draft.as_object()?;
+        let text = d.get("text")?.as_str()?;
+        let cursor = d.get("cursor")?.as_f64()?;
+        if !cursor.is_finite() || cursor < 0.0 || cursor.fract() != 0.0 {
+            return None;
+        }
+        Some(serde_json::json!({ "text": text, "cursor": cursor as u64 }))
+    });
+    Some(ReloadRequest { argv, draft })
+}
+
+fn take_reload_request(path: &Path) -> Option<ReloadRequest> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let _ = std::fs::remove_file(path);
+    parse_reload_request(&text)
+}
+
 /// Run bare `hya` on a terminal. Returns only on an error before or while
 /// starting; otherwise it exits the process with the TUI's status.
 pub(crate) async fn run(request: LaunchRequest) -> anyhow::Result<()> {
@@ -501,8 +696,21 @@ pub(crate) async fn run(request: LaunchRequest) -> anyhow::Result<()> {
     // Everything that can fail cheaply fails here, before the terminal is touched.
     let resolved = resolve()?;
     let exe = std::env::current_exe().context("find the hya binary")?;
-    // Held until `hya` exits: the remote backend's in-process bridge.
-    let (_bridge, backend, notes) = match request.connect.clone() {
+
+    enum LaunchBackend {
+        Ready {
+            _bridge: Option<crate::bridge::Bridge>,
+            link: BackendLink,
+            notes: Vec<String>,
+        },
+        ColdDaemon {
+            spec: daemon::DaemonSpec,
+            db: String,
+            exe: PathBuf,
+        },
+    }
+
+    let launch = match request.connect.clone() {
         Some(link) => {
             let (bridge, backend, notes) = connect_remote(
                 link,
@@ -511,13 +719,62 @@ pub(crate) async fn run(request: LaunchRequest) -> anyhow::Result<()> {
                 crate::bridge::stderr_log(),
             )
             .await?;
-            (Some(bridge), backend, notes)
+            LaunchBackend::Ready {
+                _bridge: Some(bridge),
+                link: backend,
+                notes,
+            }
+        }
+        None if request.backend.is_some() => {
+            let (backend, notes) = connect(&request, &exe).await?;
+            LaunchBackend::Ready {
+                _bridge: None,
+                link: backend,
+                notes,
+            }
         }
         None => {
-            let (backend, notes) = connect(&request, &exe).await?;
-            (None, backend, notes)
+            // Validate `--bundles` and `--db` before touching the terminal so
+            // invalid arguments fail cleanly on stderr.
+            let runtime = &request.flags.runtime;
+            let _ = crate::app::builtin_selection_for(runtime.bare, runtime.bundles.as_deref())?;
+            if hya_store::database_paths(&request.db)?.is_none() {
+                anyhow::bail!(
+                    "the backend daemon needs a database file; {:?} is in memory (pass --db <path>)",
+                    request.db
+                );
+            }
+            if let Some(found) = daemon::running(&request.db).await {
+                let ready = daemon::Ready {
+                    discovery: found,
+                    started: false,
+                };
+                let notes = daemon_notes(&ready, &request.db);
+                let link = BackendLink {
+                    url: ready.discovery.url,
+                    db: Some(request.db.clone()),
+                    hya: Some(exe.clone()),
+                    remote: None,
+                    token: None,
+                    verified: true,
+                    pid: Some(ready.discovery.pid),
+                    started_at: Some(ready.discovery.started_at),
+                };
+                LaunchBackend::Ready {
+                    _bridge: None,
+                    link,
+                    notes,
+                }
+            } else {
+                LaunchBackend::ColdDaemon {
+                    spec: daemon_spec(&request, &exe),
+                    db: request.db.clone(),
+                    exe: exe.clone(),
+                }
+            }
         }
     };
+
     let log_file = log_path(&request.state_dir);
     let log = std::fs::create_dir_all(&request.state_dir)
         .and_then(|()| crate::daemon::open_log(&log_file))
@@ -525,30 +782,57 @@ pub(crate) async fn run(request: LaunchRequest) -> anyhow::Result<()> {
     let mut signals =
         crate::stop_signals::HangupSignals::install().context("install signal handlers")?;
     let terminal = Terminal::detach(&log).context("hand the terminal to the TUI")?;
-    eprintln!(
-        "hya {}: bare launch pid {} in {} (backend {}, db {})",
-        env!("CARGO_PKG_VERSION"),
-        std::process::id(),
-        resolved.cwd.display(),
-        backend.url,
-        backend
-            .db
-            .as_deref()
-            .or(backend.remote.as_deref())
-            .unwrap_or("(explicit --backend)")
-    );
-    for note in notes {
-        eprintln!("{note}");
-    }
-    let outcome = run_frontends(
-        request.port,
-        &resolved,
-        &backend,
-        request.resume.as_ref(),
-        &terminal,
-        &mut signals,
-    )
-    .await;
+    let outcome = match launch {
+        LaunchBackend::Ready {
+            _bridge,
+            link,
+            notes,
+        } => {
+            eprintln!(
+                "hya {}: bare launch pid {} in {} (backend {}, db {})",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id(),
+                resolved.cwd.display(),
+                link.url,
+                link.db
+                    .as_deref()
+                    .or(link.remote.as_deref())
+                    .unwrap_or("(explicit --backend)")
+            );
+            for note in notes {
+                eprintln!("{note}");
+            }
+            run_frontends_ready(
+                request.port,
+                &resolved,
+                &link,
+                request.resume.as_ref(),
+                &terminal,
+                &mut signals,
+            )
+            .await
+        }
+        LaunchBackend::ColdDaemon { spec, db, exe } => {
+            eprintln!(
+                "hya {}: bare launch pid {} in {} (starting daemon concurrently, db {})",
+                env!("CARGO_PKG_VERSION"),
+                std::process::id(),
+                resolved.cwd.display(),
+                db
+            );
+            run_frontends_cold(
+                request.port,
+                &resolved,
+                spec,
+                db,
+                exe,
+                request.resume.as_ref(),
+                &terminal,
+                &mut signals,
+            )
+            .await
+        }
+    };
     terminal.restore();
     match outcome {
         Ok(code) => {
@@ -562,7 +846,42 @@ pub(crate) async fn run(request: LaunchRequest) -> anyhow::Result<()> {
     }
 }
 
-async fn run_frontends(
+/// Spawn `hya-tui-web` concurrently without blocking the TUI; once it prints
+/// its readiness line (or exits/times out), atomically write `{"url": ...}` or
+/// `{"error": ...}` to `status_file`.
+fn spawn_web_host_background(
+    host_argv: Vec<OsString>,
+    web_dir: PathBuf,
+    port: u16,
+    backend: BackendLink,
+    status_file: PathBuf,
+    slot: Arc<tokio::sync::Mutex<Option<Child>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let outcome = start_web_host(&host_argv, &web_dir, port, &backend, &slot).await;
+        match outcome {
+            Ok(url) => {
+                eprintln!("hya: WebUI Ready({url:?})");
+                crate::app::startup_trace::mark("frontend_web_ready", None);
+                let _ = atomic_write_json(&status_file, &serde_json::json!({ "url": url }));
+            }
+            Err(reason) => {
+                eprintln!("hya: WebUI Failed({reason:?})");
+                crate::app::startup_trace::mark("frontend_web_ready", None);
+                let _ = atomic_write_json(&status_file, &serde_json::json!({ "error": reason }));
+            }
+        }
+    })
+}
+
+async fn stop_web_slot(slot: &Arc<tokio::sync::Mutex<Option<Child>>>) {
+    let host = slot.lock().await.take();
+    if let Some(mut host) = host {
+        stop_child(&mut host, "web host").await;
+    }
+}
+
+async fn run_frontends_ready(
     port: u16,
     resolved: &Resolved,
     backend: &BackendLink,
@@ -572,34 +891,139 @@ async fn run_frontends(
 ) -> anyhow::Result<i32> {
     let Resolved { bun, tui, web, cwd } = resolved;
     crate::app::startup_trace::mark("frontend_backend_ready", None);
+    let launch_dir = TempDir::unique("hya-launch").context("create launch status directory")?;
+    let web_status_path = launch_dir.file("web-status.json");
+    let web_slot: Arc<tokio::sync::Mutex<Option<Child>>> = Arc::new(tokio::sync::Mutex::new(None));
     let host_argv = web_host_argv(bun, web, tui, port, cwd, backend);
-    let started = tokio::select! {
-        started = start_web_host(&host_argv, cwd, port, backend) => started,
-        signal = signals.recv() => return Ok(128 + signal),
-    };
-    let (host, web_status) = match started {
-        Ok((child, url)) => (Some(child), WebStatus::Ready(url)),
-        Err(reason) => (None, WebStatus::Failed(reason)),
-    };
-    eprintln!("hya: WebUI {web_status:?}");
-    crate::app::startup_trace::mark("frontend_web_ready", None);
+    let bg_task = spawn_web_host_background(
+        host_argv,
+        web.clone(),
+        port,
+        backend.clone(),
+        web_status_path.clone(),
+        Arc::clone(&web_slot),
+    );
+    let web_status = WebStatus::Pending(web_status_path);
     let argv = tui_argv(bun, tui, backend, cwd, &web_status, resume);
-    let code = run_tui(&argv, cwd, terminal, backend, signals).await;
-    if let Some(mut host) = host {
-        stop_child(&mut host, "web host").await;
-    }
+    let code = run_tui(&argv, tui, terminal, backend, signals).await;
+    bg_task.abort();
+    stop_web_slot(&web_slot).await;
     eprintln!("hya: frontends stopped ({code:?})");
     code
 }
 
-/// Start the web host and wait for its readiness line; on failure the reason
-/// the TUI shows (`WebUI unavailable: <reason>`).
+#[allow(clippy::too_many_arguments)]
+async fn run_frontends_cold(
+    port: u16,
+    resolved: &Resolved,
+    spec: daemon::DaemonSpec,
+    db: String,
+    exe: PathBuf,
+    resume: Option<&Resume>,
+    terminal: &Terminal,
+    signals: &mut crate::stop_signals::HangupSignals,
+) -> anyhow::Result<i32> {
+    let Resolved { bun, tui, web, cwd } = resolved;
+    let launch_dir = TempDir::unique("hya-launch").context("create launch status directory")?;
+    let server_ready_path = launch_dir.file("server-ready.json");
+    let web_status_path = launch_dir.file("web-status.json");
+    let web_slot: Arc<tokio::sync::Mutex<Option<Child>>> = Arc::new(tokio::sync::Mutex::new(None));
+
+    let bg_bun = bun.clone();
+    let bg_tui = tui.clone();
+    let bg_web = web.clone();
+    let bg_cwd = cwd.clone();
+    let bg_db = db.clone();
+    let bg_exe = exe.clone();
+    let bg_ready_path = server_ready_path.clone();
+    let bg_web_status_path = web_status_path.clone();
+    let bg_web_slot = Arc::clone(&web_slot);
+    let bg_task = tokio::spawn(async move {
+        match daemon::start(&spec, daemon::START_WAIT).await {
+            Ok(ready) => {
+                crate::app::startup_trace::mark("frontend_backend_ready", None);
+                let _ = atomic_write_json(&bg_ready_path, &daemon::ready_json(&ready, &bg_db));
+                for note in daemon_notes(&ready, &bg_db) {
+                    eprintln!("{note}");
+                }
+                let link = BackendLink {
+                    url: ready.discovery.url,
+                    db: Some(bg_db),
+                    hya: Some(bg_exe),
+                    remote: None,
+                    token: None,
+                    verified: true,
+                    pid: Some(ready.discovery.pid),
+                    started_at: Some(ready.discovery.started_at),
+                };
+                let host_argv = web_host_argv(&bg_bun, &bg_web, &bg_tui, port, &bg_cwd, &link);
+                match start_web_host(&host_argv, &bg_web, port, &link, &bg_web_slot).await {
+                    Ok(url) => {
+                        eprintln!("hya: WebUI Ready({url:?})");
+                        crate::app::startup_trace::mark("frontend_web_ready", None);
+                        let _ = atomic_write_json(
+                            &bg_web_status_path,
+                            &serde_json::json!({ "url": url }),
+                        );
+                    }
+                    Err(reason) => {
+                        eprintln!("hya: WebUI Failed({reason:?})");
+                        crate::app::startup_trace::mark("frontend_web_ready", None);
+                        let _ = atomic_write_json(
+                            &bg_web_status_path,
+                            &serde_json::json!({ "error": reason }),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                eprintln!("hya: backend daemon start failed: {message}");
+                let _ = atomic_write_json(&bg_ready_path, &serde_json::json!({ "error": message }));
+                let _ = atomic_write_json(
+                    &bg_web_status_path,
+                    &serde_json::json!({ "error": "backend failed to start" }),
+                );
+            }
+        }
+    });
+
+    let cold_backend = BackendLink {
+        url: String::new(),
+        db: Some(db),
+        hya: Some(exe),
+        remote: None,
+        token: None,
+        verified: false,
+        pid: None,
+        started_at: None,
+    };
+    let web_status = WebStatus::Pending(web_status_path);
+    let argv = tui_argv_with_ready_file(
+        bun,
+        tui,
+        &cold_backend,
+        cwd,
+        &web_status,
+        resume,
+        Some(&server_ready_path),
+    );
+    let code = run_tui(&argv, tui, terminal, &cold_backend, signals).await;
+    bg_task.abort();
+    stop_web_slot(&web_slot).await;
+    eprintln!("hya: frontends stopped ({code:?})");
+    code
+}
+
+/// Start the web host, store its child in `slot` immediately, and wait for its
+/// readiness line; on failure return the reason the TUI shows.
 async fn start_web_host(
     argv: &[OsString],
-    cwd: &Path,
+    web_dir: &Path,
     port: u16,
     backend: &BackendLink,
-) -> Result<(Child, String), String> {
+    slot: &Arc<tokio::sync::Mutex<Option<Child>>>,
+) -> Result<String, String> {
     let Some((program, args)) = argv.split_first() else {
         return Err("empty web host command".to_string());
     };
@@ -607,7 +1031,7 @@ async fn start_web_host(
     frontend_env(command.as_std_mut(), backend);
     command
         .args(args)
-        .current_dir(cwd)
+        .current_dir(web_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -637,6 +1061,9 @@ async fn start_web_host(
     let Some(stdout) = child.stdout.take() else {
         return Err("web host stdout unavailable".to_string());
     };
+    // Publish the running child to `slot` before awaiting stdout so early TUI
+    // exit can stop it cleanly.
+    *slot.lock().await = Some(child);
     let mut lines = BufReader::new(stdout).lines();
     let ready = tokio::time::timeout(WEB_READY_TIMEOUT, async {
         while let Ok(Some(line)) = lines.next_line().await {
@@ -655,14 +1082,20 @@ async fn start_web_host(
                     eprintln!("[webui] {line}");
                 }
             });
-            Ok((child, url))
+            Ok(url)
         }
         Ok(None) => {
-            let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            let mut child = slot.lock().await.take();
+            let status = match child.as_mut() {
+                Some(child) => {
+                    Some(tokio::time::timeout(Duration::from_secs(5), child.wait()).await)
+                }
+                None => None,
+            };
             // Let the stderr reader take the last lines.
             tokio::time::sleep(Duration::from_millis(50)).await;
             let code = match status {
-                Ok(Ok(status)) => status.code(),
+                Some(Ok(Ok(status))) => status.code(),
                 _ => None,
             };
             let text = stderr_text
@@ -672,7 +1105,7 @@ async fn start_web_host(
             Err(web_failure_reason(code, &text, port))
         }
         Err(_) => {
-            stop_child(&mut child, "web host").await;
+            stop_web_slot(slot).await;
             Err(format!(
                 "the web host printed no readiness line within {} s",
                 WEB_READY_TIMEOUT.as_secs()
@@ -681,41 +1114,92 @@ async fn start_web_host(
     }
 }
 
+/// Run the terminal TUI directly under Rust supervision (`HYA_TUI_SUPERVISED=1`),
+/// looping on exit code 75 (`RELOAD_EXIT_CODE`) to eliminate the redundant Bun
+/// supervisor process.
 async fn run_tui(
     argv: &[OsString],
-    cwd: &Path,
+    tui_dir: &Path,
     terminal: &Terminal,
     backend: &BackendLink,
     signals: &mut crate::stop_signals::HangupSignals,
 ) -> anyhow::Result<i32> {
-    anyhow::ensure!(argv.len() >= 2, "TUI command needs Bun and an entry script");
-    let mut child = spawn_tui(argv, cwd, terminal, backend)?;
-    tokio::select! {
-        biased;
-        signal = signals.recv() => {
-            eprintln!("hya: signal {signal}; stopping the TUI");
-            stop_child(&mut child, "TUI").await;
-            Ok(128 + signal)
+    anyhow::ensure!(
+        argv.len() >= 3,
+        "TUI command needs Bun, --config flag, and an entry script"
+    );
+    let prefix = argv[..3].to_vec();
+    let reload_file = TempFile::unique("hya-tui-reload");
+    let mut current_argv = argv.to_vec();
+    let mut reload_state: Option<String> = None;
+    let mut is_reload = false;
+    crate::app::startup_trace::mark("tui_supervisor_entry", None);
+    loop {
+        let mut child = spawn_tui(
+            &current_argv,
+            tui_dir,
+            terminal,
+            backend,
+            &reload_file.0,
+            reload_state.as_deref(),
+            is_reload,
+        )?;
+        let code = tokio::select! {
+            biased;
+            signal = signals.recv() => {
+                eprintln!("hya: signal {signal}; stopping the TUI");
+                stop_child(&mut child, "TUI").await;
+                return Ok(128 + signal);
+            }
+            status = child.wait() => status.map(exit_code).context("wait for the TUI")?,
+        };
+        if code == RELOAD_EXIT_CODE
+            && let Some(request) = take_reload_request(&reload_file.0)
+        {
+            eprintln!("hya: reloading TUI ({} args)", request.argv.len());
+            let mut next = prefix.clone();
+            next.extend(request.argv.into_iter().map(OsString::from));
+            let state = match request.draft {
+                Some(draft) => serde_json::json!({ "draft": draft }),
+                None => serde_json::json!({}),
+            };
+            current_argv = next;
+            reload_state = Some(state.to_string());
+            is_reload = true;
+            continue;
         }
-        status = child.wait() => status.map(exit_code).context("wait for the TUI"),
+        return Ok(code);
     }
 }
 
 fn spawn_tui(
     argv: &[OsString],
-    cwd: &Path,
+    tui_dir: &Path,
     terminal: &Terminal,
     backend: &BackendLink,
+    reload_file: &Path,
+    reload_state: Option<&str>,
+    is_reload: bool,
 ) -> anyhow::Result<Child> {
     let Some((program, args)) = argv.split_first() else {
         anyhow::bail!("empty TUI command");
     };
     let (stdin, stdout, stderr) = terminal.stdio().context("pass the terminal to the TUI")?;
     let mut command = Command::new(program);
-    frontend_env(command.as_std_mut(), backend);
+    let std_cmd = command.as_std_mut();
+    frontend_env(std_cmd, backend);
+    apply_tui_server_env(std_cmd, backend, is_reload);
+    std_cmd
+        .env(TUI_SUPERVISED_ENV, "1")
+        .env(TUI_RELOAD_FILE_ENV, reload_file)
+        .env(TUI_SUPERVISOR_ENV, std::process::id().to_string());
+    match reload_state {
+        Some(state) => std_cmd.env(TUI_RELOAD_ENV, state),
+        None => std_cmd.env_remove(TUI_RELOAD_ENV),
+    };
     command
         .args(args)
-        .current_dir(cwd)
+        .current_dir(tui_dir)
         .stdin(stdin)
         .stdout(stdout)
         .stderr(stderr)
@@ -848,6 +1332,9 @@ mod tests {
             hya: Some(PathBuf::from("/bin/hya")),
             remote: None,
             token: None,
+            verified: true,
+            pid: Some(4242),
+            started_at: Some(1_700_000_000_000),
         }
     }
 
@@ -858,6 +1345,9 @@ mod tests {
             hya: Some(PathBuf::from("/opt/hya/bin/hya")),
             remote: Some("remote: relay.example.com/hya/eh7ddx5bksrgcytl7bkai36se4".into()),
             token: Some("ab".repeat(32)),
+            verified: true,
+            pid: None,
+            started_at: None,
         }
     }
 
@@ -970,7 +1460,7 @@ mod tests {
         );
         assert_eq!(
             join_os(&host),
-            "/b/bun /lib/tui-web/src/main.ts --host 127.0.0.1 --port 3250 --cwd /work --shift-enter-lf -- /b/bun /lib/tui/src/main.ts --server http://127.0.0.1:5555 --dir /work --db /state/hya/sessions.db --hya /bin/hya --web-tab"
+            "/b/bun --config=/dev/null /lib/tui-web/src/main.ts --host 127.0.0.1 --port 3250 --cwd /work --shift-enter-lf -- /b/bun --config=/dev/null /lib/tui/src/main.ts --server http://127.0.0.1:5555 --dir /work --db /state/hya/sessions.db --hya /bin/hya --web-tab"
         );
 
         let tui = tui_argv(
@@ -983,7 +1473,7 @@ mod tests {
         );
         assert!(!tui.contains(&OsString::from("--web-tab")));
         assert_eq!(
-            join_os(&tui[10..]),
+            join_os(&tui[11..]),
             "--web-url http://127.0.0.1:3250/ --resume hysec_1"
         );
         let failed = tui_argv(
@@ -995,8 +1485,28 @@ mod tests {
             Some(&Resume::Pick),
         );
         assert_eq!(
-            join_os(&failed[10..]),
+            join_os(&failed[11..]),
             "--web-error port 3250 is in use --resume"
+        );
+        let cold_link = BackendLink {
+            url: String::new(),
+            verified: false,
+            pid: None,
+            started_at: None,
+            ..daemon_link()
+        };
+        let cold_tui = tui_argv_with_ready_file(
+            Path::new("/b/bun"),
+            Path::new("/lib/tui"),
+            &cold_link,
+            Path::new("/work"),
+            &WebStatus::Pending(PathBuf::from("/tmp/web.json")),
+            None,
+            Some(Path::new("/tmp/server.json")),
+        );
+        assert_eq!(
+            join_os(&cold_tui),
+            "/b/bun --config=/dev/null /lib/tui/src/main.ts --dir /work --db /state/hya/sessions.db --hya /bin/hya --server-ready-file /tmp/server.json --web-status-file /tmp/web.json"
         );
 
         let remote_host = web_host_argv(
@@ -1143,5 +1653,65 @@ mod tests {
             );
         }
         relay_task.abort();
+    }
+
+    #[test]
+    fn reload_request_parsing_verified_env_and_atomic_json() {
+        assert_eq!(
+            parse_reload_request(r#"{"argv":["--server","http://127.0.0.1:9","--session","s1"]}"#),
+            Some(ReloadRequest {
+                argv: vec![
+                    "--server".into(),
+                    "http://127.0.0.1:9".into(),
+                    "--session".into(),
+                    "s1".into(),
+                ],
+                draft: None,
+            })
+        );
+        assert_eq!(
+            parse_reload_request(r#"{"argv":["--dir","/w"],"draft":{"text":"hello","cursor":5}}"#),
+            Some(ReloadRequest {
+                argv: vec!["--dir".into(), "/w".into()],
+                draft: Some(serde_json::json!({ "text": "hello", "cursor": 5 })),
+            })
+        );
+        assert_eq!(parse_reload_request("not json"), None);
+        assert_eq!(parse_reload_request(r#"{"argv":[123]}"#), None);
+
+        let env_map = |backend: &BackendLink, is_reload: bool| {
+            let mut cmd = std::process::Command::new("true");
+            apply_tui_server_env(&mut cmd, backend, is_reload);
+            cmd.get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let warm = env_map(&daemon_link(), false);
+        assert_eq!(warm.get(SERVER_VERIFIED_ENV), Some(&Some("1".into())));
+        assert_eq!(warm.get(SERVER_PID_ENV), Some(&Some("4242".into())));
+        assert_eq!(
+            warm.get(SERVER_STARTED_AT_ENV),
+            Some(&Some("1700000000000".into()))
+        );
+        let reload = env_map(&daemon_link(), true);
+        assert_eq!(reload.get(SERVER_VERIFIED_ENV), Some(&None));
+        assert_eq!(reload.get(SERVER_PID_ENV), Some(&None));
+
+        let scratch = Scratch::new("atomic-json");
+        let target = scratch.0.join("status.json");
+        atomic_write_json(
+            &target,
+            &serde_json::json!({ "url": "http://127.0.0.1:3250/" }),
+        )
+        .unwrap();
+        assert!(!temp_staging_path(&target).exists());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(parsed["url"], "http://127.0.0.1:3250/");
     }
 }

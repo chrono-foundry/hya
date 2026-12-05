@@ -210,7 +210,7 @@ turn-ending tool, it names the tool the model can call to deliver its result.
 | `write` | Create or overwrite workspace files (creating parent directories), `local://` scratch handles, or writable custom `DynamicUriHandler` URIs. `artifact://` and `skill://` are read-only. Enforces `ProjectScope` on filesystem paths. | `Action::Edit` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` | Yes |
 | `edit` | Replace one exact, unique literal occurrence of `old` with `new` in a workspace file or `local://` handle. Returns bounded diff metadata (`diff`, `filediff`). Contains zero hashline, LSP, or formatter logic. | `Action::Edit` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::CodingWithDiff` | Yes |
 | `bash` | Run shell commands in isolated process groups with timeout/run-budget yielding (`still_running`) and 30 KiB head+tail output capping with spill file. Exempt from `ProjectScope`. | `Action::Bash` | `ToolResultPolicy::Coding` | Yes |
-| `grep` | Pure-Rust regex or literal file search respecting `.gitignore` and `.ignore`, glob filters (`glob`, `!` exclusion), context lines (`0–5`), lexical match limits (`1–200`, default `50`), binary/dotfile/symlink skipping, and `grep_budget` display capping. Standard `{line}:{text}` / `{line}-{text}` output with zero hashline anchors. | `Action::Grep` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` (`grep_budget`) | Yes |
+| `grep` | Pure-Rust regex or literal file search respecting `.gitignore` and `.ignore`, glob filters (`glob`, `!` exclusion), context lines (`0–5`, clamped), lexical match limits (`1–200`, default `50`; values above `200` clamped with a warning, `0` rejected), binary/dotfile/symlink skipping, and `grep_budget` display capping. Standard `{line}:{text}` / `{line}-{text}` output with zero hashline anchors. | `Action::Grep` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` (`grep_budget`) | Yes |
 | `todo` | Atomic checklist operations (`add`, `edit`, `status`, `remove`) updating Context $g$ (`TodosUpdated`). Intercepted directly by the kernel loop. | Kernel-managed | Kernel-managed | **Never** (permanently reserved) |
 | `rewrite` | Destructive Context reset keeping prior user prompts, current `todo` list ($g$), and model summary. Intercepted directly by the kernel loop. | Kernel-managed | Kernel-managed | **Never** (permanently reserved) |
 
@@ -222,7 +222,7 @@ turn-ending tool, it names the tool the model can call to deliver its result.
   - `write`: `{ "path": string, "content": string }`
   - `edit`: `{ "path": string, "old": string, "new": string }`
   - `bash`: `{ "command": string, "timeout"?: integer (1..=86400), "cwd"?: string }`
-  - `grep`: `{ "pattern": string, "path"?: string, "glob"?: string, "ignoreCase"?: boolean, "literal"?: boolean, "context"?: integer (0..=5), "limit"?: integer (1..=200) }`
+  - `grep`: `{ "pattern": string, "path"?: string, "glob"?: string, "ignoreCase"?: boolean, "literal"?: boolean, "context"?: integer (0..=5, clamped), "limit"?: integer (1..=200; >200 clamped) }`
     For example, `{"pattern":"pub fn","path":"crates","glob":"**/*.rs","literal":true,"context":1,"limit":50}`
     finds declarations and includes one neighboring line on either side. Directory searches
     keep the first matching lines in path-component order, then line order. They stop
@@ -284,13 +284,16 @@ watch forces a fresh status sample.
 ### Bash process groups and run shutdown
 
 `bash` captures stdout and stderr in one file per call. Normal completion
-follows the shell leader on all supported Unix platforms. As soon as it
-exits, the tool returns its numeric `exit_code`, including when a
-background job started with `&` is still running. Redirect both streams
-to keep the job's output in its own log. When the engine supplies a
-workspace reservation, the supervisor holds it until the process group
-exits, even if the shell leader has already returned its result. The
-reservation covers the Project roots and the command's working directory.
+follows the shell leader on all supported Unix platforms. Once the leader exits
+and the call accepts the result, the supervisor releases its own reservation
+reference and stops supervising the group so detached `&` jobs can outlive both
+the call and run shutdown (redirect both streams to keep their logs). The
+engine continues to hold the step's workspace reservation through file capture,
+after-hooks, and result publication; conflicting follow-up tools can start once
+publication finishes. If the call is cancelled or abandoned before accepting
+normal completion, the supervisor stops the process group before releasing its
+capture tracker and workspace reservation. The reservation covers the Project
+roots and the command's working directory.
 
 A shell still running at the per-call wait limit can yield with
 `exit_code: null`, a `still_running` string, and
@@ -333,12 +336,19 @@ Because both bare mode and full mode share `hya_core::kernel`, every agent gets 
 
 ## 4. Context Reduction Ladder (80% Threshold)
 
-Before every model round, the kernel measures window pressure against **80% of the model's `max_context`**:
+Before every model round, the kernel measures window pressure against **80% of the effective compaction window** (and sends a Goal checkpoint notice once per compaction epoch at **60%** when `todo` is offered):
 
 ```text
+effective_window =
+  compact_max_context == 0         -> model_max_context
+  model_max_context == 0           -> compact_max_context
+  otherwise                        -> min(model_max_context, compact_max_context)
+
 used = max(last round's prompt + output, usage-anchored request count, local token estimate)
-threshold = max_context * 8 / 10
+threshold = effective_window * 8 / 10
 ```
+
+By default `compact_max_context` is `400_000` (so 1M-window models checkpoint at `240K` and compact at `320K`, while smaller models such as `128K` use their own window, and unknown/local models with `max_context = 0` fall back to `400K`). Hard prompt admission always checks the model's raw `max_context`. Set `context.compact_max_context = 0` in `config.toml` or `HYA_COMPACT_MAX_CONTEXT=0` to disable the cap and use raw `max_context`.
 
 The engine reuses the system prompt, tool schemas, and their estimated tokens while the round's runtime generation, model, workdir, and initial context stay the same. Active `tool.visibility` hooks can still change the tool list at each round. Part estimates are reused within the turn, with reasoning and tool-image replay evaluated against the current request.
 
@@ -355,12 +365,13 @@ flowchart LR
     Re1 -->|Yes, Responses/Codex/Grok| Remote["2. remote (hya/compaction)<br/>Provider /responses/compact"]
     Remote --> Re2{"Still > 80%?<br/>(or unsupported route)"}
     Re2 -->|No| Send
-    Re2 -->|Yes (or --bare)| Rewrite["3. Kernel Rewrite<br/>Keep user prompts + todo list"]
+    Re2 -->|Yes (or --bare)| Rewrite["3. Kernel Rewrite<br/>Structured handoff + files + user prompts + todo list"]
     Rewrite --> Send
 ```
 
 - **`shake` (`context_evicted`):** Provided by the official native ABI v3 bundle `hya/compaction`. Evicts completed tool outputs outside the last `keep_recent` (default `6`) messages/steps, spilling bodies ≥ 512 bytes to `artifact://...` so the model can still `read` them back if needed. Eviction notices are persisted as `Event::Extension { bundle: "hya/compaction", kind: "context_evicted", payload }` and folded by the bundle's [ABI v3 reducer](../extend/native-v3-reducers.md) into `projection.extensions["hya/compaction"]`; its `tool_output_overrides` set `PartProjection::Tool.eviction_notice`, so prompt prefixes stay byte-stable for provider KV caching. With `hya/compaction` disabled no reducer folds these records, and old evicted outputs are sent in full again (the kernel's 80% `Rewrite` still bounds the window).
 - **`remote` (`ContextCompacted { strategy: native }`):** Calls upstream `/responses/compact` on routes that support native window folding (falling back to `host.ModelCaller.CompactWindow`), persisting `HYA_COMPACTED_CONTEXT` plus the active `todo` list.
+- **Kernel `Rewrite` (`ContextCompacted { strategy: rewrite }`):** When no extension brings the prompt below 80% (or in `--bare`), the kernel preserves the current step tail via `StepCut` (falling back to a full cut only when a single step alone exceeds the threshold), runs a fail-open structured summarization call (`ModelHost::summarize_window`, tools disabled, `<think>` omitted, instructions placed after `<history>`), appends mechanically tracked `<modified-files>` / `<read-files>`, and retains prior user prompts and the `todo` list verbatim. On subsequent rewrites, `<previous-summary>` is fed forward so valid findings persist while superseded claims are dropped.
 - **Manual `/compact` & `/summarize`:** Acquires the session turn lease, tries `remote` first, and falls back to Kernel `Rewrite` (`threshold: 0`, marked `manual: true`).
 - **Configuration (`hya/compaction`):**
   - Set `keep_recent` in `~/.config/hya/bundles/hya/compaction.toml`. The rewriter reads it on first use, with `HYA_COMPACTION_KEEP_RECENT` taking precedence.
@@ -369,7 +380,7 @@ flowchart LR
     keep_recent = 6
     ```
   - The ABI v3 `hya/multi-agent` bundle reads its terminal handoff cap at startup. See the [handoff migration example](../guide/limits-and-tuning.md#configuration-interface).
-  - Token accounting is a core setting, read whatever bundles are enabled: `config.toml` `context.token_accounting` (`auto`, `provider`, or `estimate`) (env `HYA_TOKEN_ACCOUNTING` wins). It drives the request overhead estimate, the pre-send check, and reaches rewriters as `RewriteCtx::token_accounting`.
+  - Context settings are core settings, read whatever bundles are enabled: `config.toml` `context.token_accounting` (`auto`, `provider`, or `estimate`; env `HYA_TOKEN_ACCOUNTING` wins) and `context.compact_max_context` (`u32`, default `400000`, `0` disables the cap; env `HYA_COMPACT_MAX_CONTEXT` wins). They drive window occupancy measurement, compaction thresholds, and reach rewriters via `RewriteCtx`.
 
   - Extension event schemas (`Event::Extension`, `bundle: "hya/compaction"`):
     - `kind: "context_status"`: `{ "tokens": u64, "source": "provider" | "estimate", "mode": "auto" | "provider" | "estimate", "threshold": u64 }` → folds into `projection.extensions["hya/compaction"].context_status`.

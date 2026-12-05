@@ -56,11 +56,8 @@ impl Tool for Read {
         closed_obj_schema(
             "read",
             concat!(
-                "Read a UTF-8 text file, directory listing, or image (PNG, JPEG, GIF, WebP). ",
-                "An image, when it is attached, is shown to you in the next step only; read it again to see it again.\n\n",
-                "`path` also accepts a handle URI: `artifact://<id>`, `skill://<name>`, `local://<path>`, ",
-                "or any registered custom URI scheme. Internal handles accept one projection: ",
-                "`?lines=N`, `?lines=N-M`, `?head=N`, `?tail=N`, `?grep=<pattern>`, or `?q=<.dotted.path>`."
+                "Read a UTF-8 text file (with optional 1-based offset and limit), directory listing, or image (PNG, JPEG, GIF, WebP; attached for the next step only). ",
+                "`path` also accepts internal handle URIs (`artifact://`, `skill://`, `local://`, which support one projection: `?lines=N`, `?lines=N-M`, `?head=N`, `?tail=N`, `?grep=<pattern>`, or `?q=<.dotted.path>`) or registered custom URI schemes."
             ),
             json!({
                 "path": {

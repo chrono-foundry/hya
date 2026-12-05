@@ -501,6 +501,7 @@ process disposal/upgrade, and the one-round-trip bootstrap snapshot.
 | `GetConfig` | `GET /v2/config` | `hya.v2.Process.GetConfig` | `GetConfigRequest` | `GetConfigResponse` |
 | `UpdateConfig` | `PATCH /v2/config` | `hya.v2.Process.UpdateConfig` | `UpdateConfigRequest` | `GetConfigResponse` |
 | `GetBootstrap` | `GET /v2/bootstrap` | `hya.v2.Process.GetBootstrap` | `GetBootstrapRequest` | `Bootstrap` |
+| `HydrateTui` | `POST /v2/tui-hydrate` | `hya.v2.Process.HydrateTui` | `HydrateTuiRequest` | `HydrateTuiResponse` |
 
 ### `Process.GetHealth`
 
@@ -527,6 +528,14 @@ Deep-merge a JSON object into the runtime configuration bag.
 Aggregated startup snapshot: config, catalogs, pending interactions,
 and session summaries in a single round trip. Frontends call this once
 at launch instead of fanning out over every list rpc.
+
+
+### `Process.HydrateTui`
+
+One-round-trip TUI startup hydration: process identity, project trust
+check, optional project ensure, scoped catalogs with diagnostics,
+sessions, initial session selection (or ephemeral creation) with
+trailing messages and todos, TUI extensions, and bundle inventory.
 
 
 ## Service `Project`
@@ -2459,6 +2468,8 @@ Recorded failure of the turn behind an assistant message.
 |---|---|---|
 | `session` (1) | `string` | Session identifier. |
 | `page` (2) | `PageRequest` | Standard pagination controls. |
+| `tail` (3) | `uint32` | When non-zero, return up to this many trailing messages (clamped to 500) in append order; `PageInfo.next_cursor` carries an opaque `before` cursor for loading older pages. |
+| `before` (4) | `string` | Opaque cursor from `HydrateTuiResponse.older_messages_cursor` or a prior tail/reverse `ListMessagesResponse.page.next_cursor`: return up to `page.limit` (or `tail`, default 50) messages strictly preceding this position, in append order. |
 
 ### `ListMessagesResponse`
 
@@ -2603,6 +2614,53 @@ One context file (`AGENTS.md`) of `Bootstrap.context_files`.
 | `path` (1) | `string` | Absolute path on the backend machine. |
 | `scope` (2) | `string` | `project` (in the directory itself), `parent` (an ancestor directory), or `user` (`$HOME/AGENTS.md`). |
 | `bytes` (3) | `uint64` | File size in bytes. |
+
+### `HydrateTuiRequest`
+
+Request for one-round-trip TUI startup hydration.
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Absolute working directory on the backend machine; empty for remote or global startup. |
+| `remote` (2) | `bool` | Whether the frontend is connecting in remote mode (skips local trust enforcement and automatic project ensure). |
+| `session` (3) | `string` | Explicit session identifier to open (`--session <id>`). |
+| `resume_session` (4) | `string` | Explicit session identifier to resume (`--resume <id>`). |
+| `resume_picker` (5) | `bool` | Whether `--resume` picker mode is active (do not auto-select or auto-create an initial session). |
+| `continue_session` (6) | `bool` | Whether `--continue` was passed (select newest non-archived root session of the active project). |
+| `tail_messages` (7) | `uint32` | Maximum trailing messages to include for `initial_session` (0 defaults to 50; clamped to 500). |
+| `known_extensions` (8) | `repeated string` | Known TUI extension prepared digests (64-character lowercase hex); matching descriptors omit `files` and set `cached = true`. |
+| `ensure_project` (9) | `bool` | When true, `!remote`, and the directory is trusted, ensure a Project exists for `directory`. |
+| `create_ephemeral_if_none` (10) | `bool` | When true, `!remote`, trusted, `!resume_picker`, `!continue_session`, and no session was selected, create an initial ephemeral session in the active project so cold startup finishes in one round trip. |
+| `unarchive_initial` (11) | `bool` | When true, unarchive `initial_session` if it was selected as an archived prior session to resume. |
+
+### `HydrateTuiResponse`
+
+One-round-trip TUI startup hydration snapshot.
+
+| Field | Type | Description |
+|---|---|---|
+| `location` (1) | `LocationInfo` | Process identity (directory, hostname, pid, version); always populated. |
+| `trusted` (2) | `bool` | Whether the requested local directory (and any enclosing project's roots) is trusted. Always true for `remote = true` or empty `directory`. When false, project-scoped catalogs and sessions are omitted and `trust` holds the entries to prompt or report on. |
+| `active_project` (3) | `ProjectInfo` | Resolved project for `directory` (or ensured project when trusted). |
+| `project_created` (4) | `bool` | Whether `ensure_project` created `active_project` during this call. |
+| `trust` (5) | `repeated GetProjectTrustResponse` | Project trust views for `[directory, ...resolved_project.roots]` (deduplicated by canonical path). |
+| `bootstrap` (6) | `Bootstrap` | Full scoped bootstrap snapshot (populated when `trusted = true`). |
+| `projects` (7) | `repeated ProjectInfo` | Non-archived projects, most recently updated first. |
+| `protocols` (8) | `repeated ProviderProtocol` | Registered provider protocols (same as `ListProvidersResponse.protocols`). |
+| `permission_modes` (9) | `repeated PermissionModeSummary` | Permission modes for the active scope (or `initial_session` when set). |
+| `command_diagnostics` (10) | `repeated CatalogDiagnostic` | Slash-command catalog diagnostics for the active scope. |
+| `skill_diagnostics` (11) | `repeated CatalogDiagnostic` | Skill catalog diagnostics for the active scope. |
+| `sessions` (12) | `repeated SessionInfo` | Non-archived sessions list. |
+| `initial_session` (13) | `SessionInfo` | Selected or newly created initial session, if any. |
+| `initial_session_created` (14) | `bool` | Whether `initial_session` was freshly created as an ephemeral session. |
+| `initial_session_resumed` (15) | `bool` | Whether `initial_session` was resumed from an existing prior or explicit session. |
+| `initial_session_missing` (16) | `string` | Diagnostic notice when an explicit `session`, `resume_session`, or `continue_session` target was not found. |
+| `initial_messages` (17) | `repeated MessageInfo` | Trailing messages of `initial_session` in append order. |
+| `has_older_messages` (18) | `bool` | Whether `initial_session` has older messages preceding `initial_messages[0]`. |
+| `older_messages_cursor` (19) | `string` | Opaque `before` cursor for `Messages.ListMessages` to load the page preceding `initial_messages`. |
+| `initial_todos` (20) | `TodoList` | Todo list projection of `initial_session`. |
+| `tui_extensions` (21) | `repeated TuiExtensionDescriptor` | Verified TUI extension descriptors for the active scope. |
+| `bundles` (22) | `repeated BundleSummary` | Bundle inventory for the active scope. |
 
 ### `ProjectInfo`
 

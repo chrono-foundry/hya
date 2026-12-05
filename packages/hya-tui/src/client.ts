@@ -533,9 +533,10 @@ export interface VcsStatus {
 }
 
 export interface Bootstrap {
-  location?: { version?: string; directory?: string; pid?: number }
+  location?: { version?: string; directory?: string; pid?: number; hostname?: string }
   agents?: AgentSummary[]
   models?: ModelSummary[]
+  providers?: ProviderSummary[]
   interactions?: Interaction[]
   /** The startup list's `[Skills]` (state/startup.ts). */
   skills?: SkillSummary[]
@@ -543,6 +544,54 @@ export interface Bootstrap {
   commands?: CommandSummary[]
   /** The startup list's `[Context]`: the `AGENTS.md` files a session here reads (absent on older backends). */
   contextFiles?: { path: string; scope?: string; bytes?: string | number }[]
+}
+
+/** `HydrateTuiRequest` (`POST /v2/tui-hydrate`): single-round-trip TUI startup hydration. */
+export interface HydrateTuiRequest {
+  directory?: string
+  remote?: boolean
+  session?: string
+  resumeSession?: string
+  resumePicker?: boolean
+  continueSession?: boolean
+  tailMessages?: number
+  knownExtensions?: string[]
+  ensureProject?: boolean
+  createEphemeralIfNone?: boolean
+  unarchiveInitial?: boolean
+}
+
+/** `HydrateTuiResponse` (`POST /v2/tui-hydrate`). */
+export interface HydrateTuiResponse {
+  location?: { version?: string; directory?: string; pid?: number; hostname?: string }
+  trusted?: boolean
+  activeProject?: ProjectInfo
+  projectCreated?: boolean
+  trust?: ProjectTrustInfo[]
+  bootstrap?: Bootstrap
+  projects?: ProjectInfo[]
+  protocols?: ProviderProtocol[]
+  permissionModes?: PermissionModeInfo[]
+  commandDiagnostics?: CatalogDiagnostic[]
+  skillDiagnostics?: SkillDiagnostic[]
+  sessions?: SessionInfo[]
+  initialSession?: SessionInfo
+  initialSessionCreated?: boolean
+  initialSessionResumed?: boolean
+  initialSessionMissing?: string
+  initialMessages?: MessageInfo[]
+  hasOlderMessages?: boolean
+  olderMessagesCursor?: string
+  initialTodos?: { items?: TodoItem[] }
+  tuiExtensions?: unknown[]
+  bundles?: BundleSummary[]
+}
+
+/** One page of tail/reverse-paginated messages (`ListMessages` with `tail` or `before`). */
+export interface MessagePage {
+  messages: MessageInfo[]
+  hasMore: boolean
+  nextCursor?: string
 }
 
 export interface StreamEvent {
@@ -903,6 +952,21 @@ export class HyaClient {
     return this.request("GET", this.scoped("/v2/bootstrap"))
   }
 
+  /**
+   * `Process.HydrateTui` (`POST /v2/tui-hydrate`): single-round-trip startup
+   * snapshot (trust, project, catalogs, sessions, initial session + tail
+   * messages, todos, extensions, bundles). Returns `undefined` when an older
+   * backend does not implement the route (404/405/501) so startup falls back.
+   */
+  async hydrateTui(request: HydrateTuiRequest): Promise<HydrateTuiResponse | undefined> {
+    try {
+      return await this.request<HydrateTuiResponse>("POST", "/v2/tui-hydrate", request)
+    } catch (error) {
+      if (error instanceof HttpError && (error.status === 404 || error.status === 405 || error.status === 501)) return undefined
+      throw error
+    }
+  }
+
   /** Every page of a list rpc; `scoped`: name the client's scope (`directory`). */
   private async listAll<T>(path: string, field: string, extraQuery = "", scoped = false): Promise<T[]> {
     const rows: T[] = []
@@ -976,6 +1040,32 @@ export class HyaClient {
 
   async listMessages(session: string): Promise<MessageInfo[]> {
     return this.listAll(`/v2/sessions/${encodeURIComponent(session)}/messages`, "messages")
+  }
+
+  /**
+   * Tail or reverse-paginated `ListMessages`:
+   * - `{ tail }`: last `tail` messages in append order, with `hasMore` + `nextCursor` pointing to older history.
+   * - `{ before, limit }`: up to `limit` messages strictly before `before`, in append order.
+   */
+  async listMessagesTail(session: string, options: { tail?: number; before?: string; limit?: number } = {}): Promise<MessagePage> {
+    const params: string[] = []
+    if (options.before) {
+      params.push(`before=${encodeURIComponent(options.before)}`)
+      params.push(`page.limit=${options.limit ?? 50}`)
+    } else if (options.tail && options.tail > 0) {
+      params.push(`tail=${Math.floor(options.tail)}`)
+    } else {
+      params.push(`page.limit=${options.limit ?? 500}`)
+    }
+    const result = await this.request<{ messages?: MessageInfo[]; page?: PageInfo }>(
+      "GET",
+      `/v2/sessions/${encodeURIComponent(session)}/messages?${params.join("&")}`,
+    )
+    return {
+      messages: result.messages ?? [],
+      hasMore: result.page?.hasMore === true,
+      ...(result.page?.nextCursor ? { nextCursor: result.page.nextCursor } : {}),
+    }
   }
 
   async listInteractions(): Promise<Interaction[]> {
@@ -1242,6 +1332,24 @@ export class HyaClient {
     await this.request("DELETE", `/v2/sessions/${encodeURIComponent(session)}`)
   }
 
+  /** Digests of locally cached TUI extensions (`.complete` markers under the cache root). */
+  async knownExtensionDigests(): Promise<string[]> {
+    const root = extensionCacheRoot(process.env)
+    try {
+      const dirs = await readdir(root, { withFileTypes: true })
+      return (await Promise.all(dirs.filter((dir) => dir.isDirectory() && /^[0-9a-f]{64}$/.test(dir.name)).map(async (dir) => {
+        try {
+          const marker = join(root, dir.name, ".complete")
+          const value = (await readFile(marker, "utf8")).trim()
+          const markerStat = await stat(marker)
+          return markerStat.isFile() && value === dir.name ? dir.name : undefined
+        } catch { return undefined }
+      }))).filter((digest): digest is string => digest !== undefined).slice(0, 64)
+    } catch {
+      return []
+    }
+  }
+
   /**
    * `ListTuiExtensions` (`GET /v2/tui-extensions`): the scope's bundle TUI
    * extensions with their files. Rows are untrusted until
@@ -1249,19 +1357,7 @@ export class HyaClient {
    */
   async listTuiExtensions(): Promise<unknown[]> {
     try {
-      const root = extensionCacheRoot(process.env)
-      let known: string[] = []
-      try {
-        const dirs = await readdir(root, { withFileTypes: true })
-        known = (await Promise.all(dirs.filter((dir) => dir.isDirectory() && /^[0-9a-f]{64}$/.test(dir.name)).map(async (dir) => {
-          try {
-            const marker = join(root, dir.name, ".complete")
-            const value = (await readFile(marker, "utf8")).trim()
-            const markerStat = await stat(marker)
-            return markerStat.isFile() && value === dir.name ? dir.name : undefined
-          } catch { return undefined }
-        }))).filter((digest): digest is string => digest !== undefined).slice(0, 64)
-      } catch { /* cache directory may not exist yet */ }
+      const known = await this.knownExtensionDigests()
       const query = known.length ? `?known=${encodeURIComponent(known.join(","))}` : ""
       const result = await this.request<{ extensions?: unknown }>("GET", this.scoped(`/v2/tui-extensions${query}`))
       return Array.isArray(result.extensions) ? result.extensions : []

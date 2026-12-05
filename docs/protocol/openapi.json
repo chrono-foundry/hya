@@ -1125,6 +1125,17 @@
         "x-server-streaming": false
       }
     },
+    "/v2/tui-hydrate": {
+      "post": {
+        "operationId": "Process.HydrateTui",
+        "summary": "One-round-trip TUI startup hydration: process identity, project trust",
+        "tags": [
+          "Process"
+        ],
+        "x-grpc-method": "hya.v2.Process.HydrateTui",
+        "x-server-streaming": false
+      }
+    },
     "/v2/vcs": {
       "get": {
         "operationId": "Project.GetVcsStatus",
@@ -3980,6 +3991,13 @@
           },
           "page": {
             "$ref": "#/components/schemas/PageRequest"
+          },
+          "tail": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "before": {
+            "type": "string"
           }
         }
       },
@@ -4237,6 +4255,151 @@
           "bytes": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "HydrateTuiRequest": {
+        "type": "object",
+        "description": "Request for one-round-trip TUI startup hydration.",
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "remote": {
+            "type": "boolean"
+          },
+          "session": {
+            "type": "string"
+          },
+          "resume_session": {
+            "type": "string"
+          },
+          "resume_picker": {
+            "type": "boolean"
+          },
+          "continue_session": {
+            "type": "boolean"
+          },
+          "tail_messages": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "known_extensions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ensure_project": {
+            "type": "boolean"
+          },
+          "create_ephemeral_if_none": {
+            "type": "boolean"
+          },
+          "unarchive_initial": {
+            "type": "boolean"
+          }
+        }
+      },
+      "HydrateTuiResponse": {
+        "type": "object",
+        "description": "One-round-trip TUI startup hydration snapshot.",
+        "properties": {
+          "location": {
+            "$ref": "#/components/schemas/LocationInfo"
+          },
+          "trusted": {
+            "type": "boolean"
+          },
+          "active_project": {
+            "$ref": "#/components/schemas/ProjectInfo"
+          },
+          "project_created": {
+            "type": "boolean"
+          },
+          "trust": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GetProjectTrustResponse"
+            }
+          },
+          "bootstrap": {
+            "$ref": "#/components/schemas/Bootstrap"
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectInfo"
+            }
+          },
+          "protocols": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderProtocol"
+            }
+          },
+          "permission_modes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PermissionModeSummary"
+            }
+          },
+          "command_diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CatalogDiagnostic"
+            }
+          },
+          "skill_diagnostics": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CatalogDiagnostic"
+            }
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionInfo"
+            }
+          },
+          "initial_session": {
+            "$ref": "#/components/schemas/SessionInfo"
+          },
+          "initial_session_created": {
+            "type": "boolean"
+          },
+          "initial_session_resumed": {
+            "type": "boolean"
+          },
+          "initial_session_missing": {
+            "type": "string"
+          },
+          "initial_messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageInfo"
+            }
+          },
+          "has_older_messages": {
+            "type": "boolean"
+          },
+          "older_messages_cursor": {
+            "type": "string"
+          },
+          "initial_todos": {
+            "$ref": "#/components/schemas/TodoList"
+          },
+          "tui_extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TuiExtensionDescriptor"
+            }
+          },
+          "bundles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleSummary"
+            }
           }
         }
       },

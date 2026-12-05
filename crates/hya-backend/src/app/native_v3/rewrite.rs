@@ -166,31 +166,37 @@ impl NativeRewriter {
         let call = async {
             // The call's context token authorizes only the local rewrite dispatcher.
             if manual {
-                let call = self.peer.start(
-                    rewriter::REWRITE_NOW,
-                    Packet::new(b::RewriteNowRequest {
-                        handle: self.handle,
-                        context,
-                    }),
-                    None,
-                    token,
-                )?;
+                let (call, client, encoding) = self
+                    .peer
+                    .start_async(
+                        rewriter::REWRITE_NOW,
+                        Packet::new(b::RewriteNowRequest {
+                            handle: self.handle,
+                            context,
+                        }),
+                        None,
+                        token,
+                    )
+                    .await?;
                 self.peer
-                    .finish::<b::RewriteNowResponse>(call, None)
+                    .finish_with::<b::RewriteNowResponse>(&client, encoding, call, None)
                     .await
                     .map(|reply| reply.message.log_changed)
             } else {
-                let call = self.peer.start(
-                    rewriter::BEFORE_ROUND,
-                    Packet::new(b::BeforeRoundRequest {
-                        handle: self.handle,
-                        context,
-                    }),
-                    None,
-                    token,
-                )?;
+                let (call, client, encoding) = self
+                    .peer
+                    .start_async(
+                        rewriter::BEFORE_ROUND,
+                        Packet::new(b::BeforeRoundRequest {
+                            handle: self.handle,
+                            context,
+                        }),
+                        None,
+                        token,
+                    )
+                    .await?;
                 self.peer
-                    .finish::<b::BeforeRoundResponse>(call, None)
+                    .finish_with::<b::BeforeRoundResponse>(&client, encoding, call, None)
                     .await
                     .map(|reply| reply.message.log_changed)
             }

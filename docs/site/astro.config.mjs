@@ -126,6 +126,7 @@ export default defineConfig({
           { label: 'Development & Coding Standards', slug: 'contributing/development' },
           { label: 'Plan Template', slug: 'templates/plan' },
           { label: 'Testing & Verification', slug: 'contributing/testing' },
+          { label: 'TUI Development Loop', slug: 'contributing/tui-dev' },
           { label: 'Performance Bottleneck Harness', slug: 'contributing/perf-harness' },
           { label: 'Native ABI v3 Prototype Benchmark', slug: 'contributing/perf-baselines/abi-v3-prototype-bench' },
           { label: 'Read-in-code Baseline', slug: 'contributing/perf-baselines/read-in-code-baseline' },

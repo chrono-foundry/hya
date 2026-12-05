@@ -400,7 +400,7 @@ impl SessionEngine {
     ) -> Result<(), ProviderError> {
         let request = view.request();
         let capabilities = route.capabilities();
-        let tokens = estimate.estimate(request, rewrite_host::resolved_window(route));
+        let tokens = estimate.estimate(request, rewrite_host::resolved_window(route, 0));
         use hya_domain::bench::phase;
         phase::count(phase::ADMITTED_INPUT_TOKENS, tokens as u64);
         let required = tokens.saturating_add(request.max_output_tokens.unwrap_or(0) as usize);

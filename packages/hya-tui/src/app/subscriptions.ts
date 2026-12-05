@@ -18,6 +18,8 @@ interface SubscriptionOptions {
   refreshVcs: () => Promise<void>
   newSession: () => Promise<void>
   grantsChanged: (session?: string) => void
+  /** Re-read the scope's bundle TUI catalog; unchanged digests keep running. */
+  refreshExtensions: () => Promise<void>
 }
 
 /** Overlay flush interval: coalesces stream deltas into one render per display frame. */
@@ -30,7 +32,7 @@ const refreshMaxWaitMs = 400
 const globalRetryMs = 800
 const globalRetryMaxMs = 15_000
 
-export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged }: SubscriptionOptions) {
+export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged, refreshExtensions }: SubscriptionOptions) {
 
   let streamAbort: AbortController | undefined
   let globalAbort: AbortController | undefined
@@ -46,22 +48,54 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     void refreshProjects().catch(() => undefined)
   }, { wait: refreshWaitMs, maxWait: refreshMaxWaitMs })
 
+  let olderLoading = false
+
   async function refreshMessages(): Promise<void> {
     const selected = store.state.selected
     if (!selected) return
     const ticket = ++readsStarted
-    const rows = await client.listMessages(selected.id)
+    let rows: Awaited<ReturnType<HyaClient["listMessages"]>>
+    let pagination: { hasOlder?: boolean; olderCursor?: string } | undefined
+    if (typeof client.listMessagesTail === "function") {
+      // Initial load fetches only the tail (50 messages); live refreshes preserve any scrolled-in older history.
+      const keepCount = store.state.hasOlderMessages ? Math.max(50, store.state.messages.length) : store.state.messages.length === 0 ? 50 : 0
+      if (keepCount > 0) {
+        const page = await client.listMessagesTail(selected.id, { tail: keepCount })
+        rows = page.messages
+        pagination = { hasOlder: page.hasMore, olderCursor: page.nextCursor }
+      } else {
+        rows = await client.listMessages(selected.id)
+      }
+    } else {
+      rows = await client.listMessages(selected.id)
+    }
     // An older read must not replace a newer one: the newer one may already
     // have pruned the overlay text the older snapshot lacks.
     if (ticket < readApplied) return
     readApplied = ticket
-    if (store.setMessages(selected.id, rows)) {
+    if (store.setMessages(selected.id, rows, pagination)) {
       for (const [part, message] of activeTools) if (store.isProjectedFinished(message)) activeTools.delete(part)
     }
     // A failed turn whose error text was not on the stream: take it from the projection.
     if (store.state.status === "Error · turn failed") {
       const failed = [...store.state.messages].reverse().find((message) => message.error)
       if (failed) status(turnEndStatus({ message: failed.id, role: failed.role, finish: failed.finish }, failed.error))
+    }
+  }
+
+  /** Fetch the next older slice of server-projected messages when the user scrolls to the top. */
+  async function loadOlderMessages(): Promise<void> {
+    const selected = store.state.selected
+    const cursor = store.state.olderMessagesCursor
+    if (!selected || !store.state.hasOlderMessages || !cursor || olderLoading || typeof client.listMessagesTail !== "function") return
+    olderLoading = true
+    try {
+      const page = await client.listMessagesTail(selected.id, { before: cursor, limit: 50 })
+      store.prependMessages(selected.id, page.messages, { hasOlder: page.hasMore, olderCursor: page.nextCursor })
+    } catch {
+      // Transient failure leaves the cursor intact so a later scroll retries.
+    } finally {
+      olderLoading = false
     }
   }
 
@@ -121,10 +155,12 @@ export function createSubscriptions({ client, store, backend, turns, status, not
    * stream and on the open session's own stream, so it is debounced here:
    * one at most every `refreshWaitMs`, coalescing a burst from both streams
    * (or from this client's own Provider View write, which also re-reads the
-   * catalog directly) into a single re-read.
+   * catalog directly) into a single re-read. The scope's bundle TUI catalog
+   * is one of those catalogs: only extensions whose digest changed restart.
    */
   const catalogRefreshLater = createDebounce(() => {
     void refreshCatalogOnly().catch(() => undefined)
+    void refreshExtensions()
   }, { wait: refreshWaitMs, maxWait: refreshMaxWaitMs })
 
   function scheduleCatalogRefresh(): void {
@@ -396,11 +432,12 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   }
 
   /** Subscribe to the global stream for the life of the TUI; reconnect with a backoff. */
-  function startGlobalStream(): void {
+  function startGlobalStream(options?: { skipInitialSync?: boolean }): void {
     globalAbort?.abort()
     const controller = new AbortController()
     globalAbort = controller
     let delay = globalRetryMs
+    let skipInitial = options?.skipInitialSync === true
     void (async () => {
       while (!closing && !controller.signal.aborted) {
         try {
@@ -410,6 +447,10 @@ export function createSubscriptions({ client, store, backend, turns, status, not
             const catalog = backend.refreshStaleCatalog()
             if (catalog) await catalog
             grantsChanged()
+            if (skipInitial) {
+              skipInitial = false
+              return
+            }
             // Asks and extension updates before this subscription are not replayed here.
             await Promise.allSettled([refreshInteractions(), refreshSession()])
           })
@@ -459,7 +500,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   }
 
   return {
-    refreshMessages, scheduleRefresh, startStream, startGlobalStream,
+    refreshMessages, loadOlderMessages, scheduleRefresh, startStream, startGlobalStream,
     stopSessionStream, stopGlobalStream, deleteSession, dispose,
     get closing() { return closing },
     get streamReady() { return streamReady },

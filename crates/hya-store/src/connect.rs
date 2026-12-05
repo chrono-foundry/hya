@@ -389,14 +389,13 @@ impl SessionStore {
             .connect_lazy_with(read_opts.clone());
         let read_pool = read_pool_options.connect_lazy_with(read_opts);
 
-        let checkpointer = WalCheckpointer::open(
+        let checkpointer = WalCheckpointer::lazy(
             SqliteConnectOptions::new()
                 .filename(&paths.database)
                 .synchronous(SqliteSynchronous::Normal),
             progress,
             read_timeout,
-        )
-        .await?;
+        );
         let projections = Arc::new(ProjectionCache::new());
         let placements = Arc::default();
         let write_queue = write_queue::WriteQueue::start(
@@ -767,12 +766,68 @@ impl SessionStore {
     }
 
     async fn migrate(pool: &sqlx::SqlitePool, db_path: &str) -> Result<(), StoreError> {
+        let migrator = embedded_migrator(STORE_MIGRATIONS).await?;
+        let expected_version = migrator
+            .migrations
+            .iter()
+            .map(|migration| migration.version)
+            .max()
+            .unwrap_or(0);
+        if expected_version > 0
+            && Self::migration_fast_path(pool, &migrator, expected_version).await
+        {
+            return Ok(());
+        }
         // Serialize baseline inspection with initialization; SQLite sqlx migration locks are a no-op.
         let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let migrator = embedded_migrator(STORE_MIGRATIONS).await?;
         Self::check_existing_schema(&mut transaction, &migrator, db_path).await?;
         migrator.run_direct(&mut *transaction).await?;
+        if expected_version > 0 {
+            sqlx::query(&format!("PRAGMA user_version = {expected_version}"))
+                .execute(&mut *transaction)
+                .await?;
+        }
         transaction.commit().await?;
         Ok(())
+    }
+
+    /// Warm-DB fast path: when `PRAGMA user_version` already matches the latest
+    /// migration, verify in one read query that `schema_meta.format_version`
+    /// and `_sqlx_migrations` still match without taking a `BEGIN IMMEDIATE`
+    /// write lock or running SQLx's full migrator scan.
+    async fn migration_fast_path(
+        pool: &sqlx::SqlitePool,
+        migrator: &sqlx::migrate::Migrator,
+        expected_version: i64,
+    ) -> bool {
+        let user_version: i64 = match sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(pool)
+            .await
+        {
+            Ok(version) => version,
+            Err(_) => return false,
+        };
+        if user_version != expected_version {
+            return false;
+        }
+        let expected_count = migrator.migrations.len() as i64;
+        let row: Result<(Option<String>, i64, i64, Option<i64>), sqlx::Error> = sqlx::query_as(
+            "SELECT
+                (SELECT value FROM schema_meta WHERE key = 'format_version'),
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END), 0),
+                MAX(version)
+             FROM _sqlx_migrations",
+        )
+        .fetch_one(pool)
+        .await;
+        matches!(
+            row,
+            Ok((Some(format_version), total, succeeded, Some(max_version)))
+                if format_version == "2"
+                    && total == expected_count
+                    && succeeded == expected_count
+                    && max_version == expected_version
+        )
     }
 }

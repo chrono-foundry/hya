@@ -54,11 +54,10 @@ pub const AGENT: &str = "kernel";
 
 /// The message a bare run receives once before it ends (docs/kernel.md).
 pub const COMPLETION_CHECK: &str = "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.
-1. Re-read the request. List what it states literally: paths and file names, exact strings and output formats, commands and flags, values and counts, and anything it says is unknown or must not be assumed.
-2. For each item, look at the result as it is now (the file on disk, the output of the real command) and compare it with the request's wording. Where the wording is exact, print the actual text and read it against the request's text, character for character. A program or pattern you wrote to do the comparison does not count, and neither does a substring or a summary. Where the request says a value is unknown, try the result with a value other than the one you can see.
-3. For any requirement where you computed or considered more than one value, design, or interpretation, check that the delivered result uses the candidate best supported by the task's own materials—not a convention or prior—and that you did not drop or revert a fix for a failure you demonstrated. Do not reopen a verified external action outside its documented workflow, and do not change a verified result on convention alone.
-4. If something differs, fix it and check again. If everything already matches, change nothing.
-Then give your final answer.";
+1. Re-read the request for deliverables, constraints, and exact requirements (paths, interfaces, strings, formats, commands, values, edge cases).
+2. Check final files on disk and real command output against each requirement. Reuse prior checks only if nothing changed since; otherwise inspect or test directly against expectations from the request or task materials, independent of your code. Compare required exact text or format character for character; for variable inputs, test beyond sample values.
+3. Review workspace status and diff: delete temporary files you created, and undo only your changes to existing behavior, interfaces, or defaults not required by the request or a reproduced failure (keep fixes for reproduced failures despite contrary comments).
+4. Fix and re-verify mismatches; leave satisfied results alone. Never repeat or reverse a completed external action—report doubts instead. Answer in the requested format, noting anything unverified only where that format allows.";
 
 /// Whether a logged message is the shared completion check.
 pub fn is_completion_check(text: &str) -> bool {
@@ -68,8 +67,8 @@ pub fn is_completion_check(text: &str) -> bool {
 
 /// The message a bare run receives after a round with neither answer text nor
 /// a tool call (docs/kernel.md). `{n}` is the round's output-token count; that
-/// sentence is left out when the round reported no usage.
-pub(crate) const EMPTY_TURN: &str = "[hya] Your last turn ended with thinking only: it gave no answer and made no tool call, so nothing was done in it. It ended after {n} output tokens. One turn's output is limited, so think in shorter turns. Continue from what you worked out: make the next tool call now, or give your final answer. Write results you will need later to a file or the todo list instead of holding them in thought.";
+/// parenthetical is left out when the round reported no usage.
+pub(crate) const EMPTY_TURN: &str = "[hya] Your last turn ended with thinking only: no answer or tool call was received (after {n} output tokens). Continue from any useful conclusion below with the next tool call or your final answer. Record results you need later in brief visible text or the todo list rather than holding them only in thought.";
 
 /// Empty turns in a row that get [`EMPTY_TURN`]; the next one ends the run.
 pub const EMPTY_TURN_NOTICES: usize = 2;
@@ -83,7 +82,7 @@ pub fn is_empty_turn_notice(text: &str) -> bool {
 pub(crate) fn empty_turn_notice(output_tokens: Option<u64>) -> String {
     match output_tokens {
         Some(n) => EMPTY_TURN.replace("{n}", &n.to_string()),
-        None => EMPTY_TURN.replace(" It ended after {n} output tokens.", ""),
+        None => EMPTY_TURN.replace(" (after {n} output tokens)", ""),
     }
 }
 
@@ -95,7 +94,7 @@ const REASONING_DROPPED_PREFIX: &str = "[hya] Reasoning replay notice:";
 
 /// Sent once per turn in both modes if provider usage shows the endpoint
 /// dropped a prior step's replayed reasoning (docs/kernel.md).
-const REASONING_DROPPED_NOTICE: &str = "[hya] Reasoning replay notice: the model endpoint did not carry your previous step's private reasoning into the next request. Do not rely on private thinking being available in later steps: keep key derivations, findings, decisions, and next steps in brief visible text alongside your tool calls, in a workspace file, or in the todo list.";
+const REASONING_DROPPED_NOTICE: &str = "[hya] Reasoning replay notice: earlier private reasoning may not be carried into later steps. Keep key conclusions, decisions, and evidence needed to resume in brief visible text alongside your tool calls or in the todo list.";
 
 fn is_reasoning_dropped_notice(text: &str) -> bool {
     text.starts_with(REASONING_DROPPED_PREFIX)
@@ -140,8 +139,8 @@ pub fn empty_turn_events(
 
 fn deadline_cut_notice(cut: &DeadlineCut, stage_notice: Option<String>) -> String {
     let explanation = "the run reached a deadline stage while your last step was still thinking, before \
-         any answer or tool call, so that step was stopped. Do not restart the deliberation: \
-         act on what you have worked out, with the next tool call or your final answer.";
+         any answer or tool call, so that step was stopped. Continue from the available evidence \
+         within the remaining time, with the next tool call or your final answer.";
     let mut notice = format!(
         "{} {explanation}",
         hya_domain::context::REASONING_DEADLINE_NOTICE_PREFIX
@@ -305,6 +304,8 @@ pub trait Harness: ToolGate {
     fn served_route(&self, model: &ModelRef) -> Option<(ReasoningReplayPolicy, bool)>;
     /// The offered tool through which the agent delivers its result.
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError>;
+    /// Effective compaction window cap (`0` disables the cap).
+    fn compact_max_context(&self) -> u32;
 }
 
 /// Waits before retrying a round that failed on a transient provider error
@@ -372,6 +373,7 @@ impl SessionLog for Scope<'_> {
 async fn execute_calls(
     scope: &Scope<'_>,
     model: &ModelRef,
+    compact_max_context: u32,
     gate: &mut dyn ToolGate,
     calls: Vec<ToolCall>,
     cancel: &CancellationToken,
@@ -428,7 +430,7 @@ async fn execute_calls(
                 .await?;
         } else if call.name == tools::REWRITE {
             let started = Instant::now();
-            let outcome = model_rewrite(scope, model, &call).await?;
+            let outcome = model_rewrite(scope, model, compact_max_context, &call).await?;
             let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             scope
                 .emit
@@ -666,9 +668,11 @@ pub async fn drive(
             return Ok(round.finish);
         }
         if had_calls {
+            let compact_max_context = harness.compact_max_context();
             let execution = execute_calls(
                 scope,
                 &model,
+                compact_max_context,
                 harness,
                 round.tool_calls,
                 cancel,
@@ -707,6 +711,7 @@ pub async fn drive(
 async fn model_rewrite(
     scope: &Scope<'_>,
     model: &ModelRef,
+    compact_max_context: u32,
     call: &ToolCall,
 ) -> Result<Result<serde_json::Value, String>, CoreError> {
     if let Err(error) = tools::rewrite::check(&call.input) {
@@ -715,10 +720,9 @@ async fn model_rewrite(
     let projection = scope.store.read_projection_shared(scope.session).await?;
     let pressure = rewrite::recorded_pressure(
         &projection,
-        scope
-            .provider
-            .capabilities(model)
-            .map(|caps| caps.max_context),
+        scope.provider.capabilities(model).map(|caps| {
+            hya_tool::rewrite::effective_compact_window(caps.max_context, compact_max_context)
+        }),
     );
     let rewrite = rewrite::rewrite_events(
         &projection,
@@ -841,5 +845,38 @@ mod step_error_tests {
         let mb_summary = step_error_summary(&multibyte);
         assert!(mb_summary.ends_with('…'));
         assert_eq!(mb_summary.chars().count(), STEP_ERROR_MAX_CHARS);
+    }
+
+    #[test]
+    fn kernel_notices_preserve_recognizers_and_drop_stale_steering() {
+        assert!(is_completion_check(COMPLETION_CHECK));
+        assert!(is_completion_check(
+            "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.\nlegacy body"
+        ));
+
+        let with_tokens = empty_turn_notice(Some(4_096));
+        assert!(is_empty_turn_notice(&with_tokens));
+        assert!(with_tokens.contains("(after 4096 output tokens)"));
+        assert!(!with_tokens.contains("think in shorter turns"));
+        assert!(!with_tokens.contains("to a file"));
+
+        let without_tokens = empty_turn_notice(None);
+        assert!(is_empty_turn_notice(&without_tokens));
+        assert!(!without_tokens.contains("{n}"));
+        assert!(!without_tokens.contains("output tokens"));
+
+        assert!(is_reasoning_dropped_notice(REASONING_DROPPED_NOTICE));
+        assert!(!REASONING_DROPPED_NOTICE.contains("in a workspace file"));
+
+        let cut = DeadlineCut {
+            stage: hya_tool::deadline::Stage::WrapUp,
+            reasoning: "partial thought".into(),
+        };
+        let rendered = deadline_cut_notice(&cut, None);
+        assert!(rendered.starts_with(hya_domain::context::REASONING_DEADLINE_NOTICE_PREFIX));
+        assert!(!rendered.contains("Do not restart the deliberation"));
+        assert!(
+            rendered.contains("Continue from the available evidence within the remaining time")
+        );
     }
 }

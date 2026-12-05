@@ -121,7 +121,7 @@ impl ClientShard {
 ///
 /// A client otherwise loads and parses the system root store itself, so each
 /// shard put in use by concurrent streams would hold its own copy.
-fn shared_tls() -> Result<&'static rustls::ClientConfig, String> {
+pub(crate) fn shared_tls() -> Result<&'static rustls::ClientConfig, String> {
     static TLS: OnceLock<Result<rustls::ClientConfig, String>> = OnceLock::new();
     TLS.get_or_init(|| {
         // Mirrors reqwest's own rustls setup for `rustls-tls-native-roots`.

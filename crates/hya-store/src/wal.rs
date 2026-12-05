@@ -162,31 +162,46 @@ unsafe extern "C" fn committed(
 
 pub(super) struct WalCheckpointer {
     progress: Arc<WalProgress>,
-    conn: Mutex<SqliteConnection>,
+    options: SqliteConnectOptions,
+    conn: Mutex<Option<SqliteConnection>>,
     stop: Notify,
     busy_timeout: Duration,
 }
 
 impl WalCheckpointer {
-    pub(super) async fn open(
+    /// Defer opening the dedicated checkpointer connection until the first
+    /// checkpoint actually runs, keeping startup off a second SQLite worker.
+    pub(super) fn lazy(
         options: SqliteConnectOptions,
         progress: Arc<WalProgress>,
         busy_timeout: Duration,
-    ) -> Result<Arc<Self>, StoreError> {
-        let mut conn = options
-            .busy_timeout(busy_timeout)
-            .pragma("wal_autocheckpoint", "0")
-            .connect()
-            .await?;
-        sqlx::query("SELECT 1 FROM sqlite_schema LIMIT 1")
-            .execute(&mut conn)
-            .await?;
-        Ok(Arc::new(Self {
+    ) -> Arc<Self> {
+        Arc::new(Self {
             progress,
-            conn: Mutex::new(conn),
+            options: options
+                .busy_timeout(busy_timeout)
+                .pragma("wal_autocheckpoint", "0"),
+            conn: Mutex::new(None),
             stop: Notify::new(),
             busy_timeout,
-        }))
+        })
+    }
+
+    async fn connect_if_needed<'a>(
+        &self,
+        slot: &'a mut Option<SqliteConnection>,
+    ) -> Result<&'a mut SqliteConnection, StoreError> {
+        if slot.is_none() {
+            let mut conn = self.options.connect().await?;
+            sqlx::query("SELECT 1 FROM sqlite_schema LIMIT 1")
+                .execute(&mut conn)
+                .await?;
+            *slot = Some(conn);
+        }
+        match slot.as_mut() {
+            Some(conn) => Ok(conn),
+            None => unreachable!("checkpointer connection initialized above"),
+        }
     }
 
     // Opening is still exclusive within the store, before the worker starts.
@@ -216,7 +231,8 @@ impl WalCheckpointer {
         if !force && !self.needs_truncate() {
             return Ok(());
         }
-        let mut conn = self.conn.lock().await;
+        let mut slot = self.conn.lock().await;
+        let conn = self.connect_if_needed(&mut slot).await?;
         let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA main.wal_checkpoint(TRUNCATE)")
             .fetch_one(&mut *conn)
             .await?;
@@ -240,12 +256,19 @@ impl WalCheckpointer {
                     _ = wal.stop.notified() => break,
                     _ = wal.progress.wake.notified() => {}
                 }
-                let mut conn = wal.conn.lock().await;
-                if let Err(error) = sqlx::query("PRAGMA main.wal_checkpoint(PASSIVE)")
-                    .execute(&mut *conn)
-                    .await
-                {
-                    tracing::warn!(%error, "WAL checkpoint failed");
+                let mut slot = wal.conn.lock().await;
+                match wal.connect_if_needed(&mut slot).await {
+                    Ok(conn) => {
+                        if let Err(error) = sqlx::query("PRAGMA main.wal_checkpoint(PASSIVE)")
+                            .execute(&mut *conn)
+                            .await
+                        {
+                            tracing::warn!(%error, "WAL checkpoint failed");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "open WAL checkpointer failed");
+                    }
                 }
             }
         });

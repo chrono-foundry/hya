@@ -274,6 +274,14 @@ impl EngineSettings {
         resolve_token_accounting(self.file.context.as_ref())
     }
 
+    /// Effective context window cap (in tokens) for compaction thresholds:
+    /// `config.toml` `context.compact_max_context`, then
+    /// `HYA_COMPACT_MAX_CONTEXT` (env wins; `0` disables the cap and uses each
+    /// model's raw `max_context`). Defaults to `400_000`.
+    pub(crate) fn compact_max_context(&self) -> u32 {
+        resolve_compact_max_context(self.file.context.as_ref())
+    }
+
     pub(crate) fn reasoning(&self) -> Option<ReasoningEffort> {
         self.file
             .reasoning
@@ -425,6 +433,13 @@ struct ContextFile {
     /// How window occupancy is measured; `HYA_TOKEN_ACCOUNTING` wins over it.
     #[serde(default)]
     token_accounting: Option<TokenAccountingMode>,
+    /// Effective window cap in tokens for auto-compaction thresholds (60% Goal
+    /// checkpoint, 80% automatic rewrite); `HYA_COMPACT_MAX_CONTEXT` wins over
+    /// it. Defaults to `400000`; set `0` to disable the cap and use each
+    /// model's raw `max_context`.
+    #[serde(default)]
+    #[schemars(!default)]
+    compact_max_context: Option<u32>,
 }
 
 pub(crate) const DEFAULT_CONFIG_TOML: &str = "\
@@ -759,6 +774,19 @@ fn resolve_token_accounting(context: Option<&ContextFile>) -> TokenAccountingMod
     std::env::var("HYA_TOKEN_ACCOUNTING")
         .ok()
         .and_then(|value| TokenAccountingMode::parse(&value))
+        .unwrap_or(file)
+}
+
+/// `config.toml`'s `context.compact_max_context`, then
+/// `HYA_COMPACT_MAX_CONTEXT` (env wins); an invalid env value keeps the file's
+/// setting. Defaults to [`hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT`].
+fn resolve_compact_max_context(context: Option<&ContextFile>) -> u32 {
+    let file = context
+        .and_then(|f| f.compact_max_context)
+        .unwrap_or(hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT);
+    std::env::var("HYA_COMPACT_MAX_CONTEXT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or(file)
 }
 

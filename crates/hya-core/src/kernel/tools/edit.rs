@@ -42,7 +42,7 @@ impl Tool for Edit {
             "Replace the one exact occurrence of `old` in a file (or `local://` handle) with `new`.",
             json!({
                 "path": {"type": "string", "description": "File path (relative to the working directory or absolute) or `local://<name>` handle"},
-                "old": {"type": "string", "description": "Exact text to replace; must occur exactly once"},
+                "old": {"type": "string", "description": "Exact text to replace; must occur exactly once (include enough surrounding lines to make it unique)"},
                 "new": {"type": "string", "description": "Replacement text"},
             }),
             &["path", "old", "new"],

@@ -3,50 +3,80 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-use serde::Deserialize;
+use serde::ser::{SerializeMap, SerializeStruct};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 pub use crate::compat::{MaxTokensField, ModelCompat, ModelCost, ReasoningField};
 
 /// Token limits supplied by the registry.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct RegistryLimits {
     /// Context window in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<u32>,
     /// Output cap in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<u32>,
 }
 
+impl RegistryLimits {
+    fn is_empty(&self) -> bool {
+        self.context.is_none() && self.output.is_none()
+    }
+}
+
 /// Modalities supplied by the registry.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct RegistryModalities {
     /// Accepted input modalities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Vec<String>>,
     /// Supported output modalities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Vec<String>>,
 }
 
+impl RegistryModalities {
+    fn is_empty(&self) -> bool {
+        self.input.is_none() && self.output.is_none()
+    }
+}
+
+fn compat_is_empty(compat: &ModelCompat) -> bool {
+    *compat == ModelCompat::default()
+}
+
 /// One model's registry metadata, with absent fields left unknown.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct RegistryModel {
     /// Published display name.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Published limits.
+    #[serde(skip_serializing_if = "RegistryLimits::is_empty")]
     pub limit: RegistryLimits,
     /// Pricing in USD per million tokens.
-    #[serde(deserialize_with = "registry_cost")]
+    #[serde(
+        deserialize_with = "registry_cost",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cost: Option<ModelCost>,
     /// Whether this model supports reasoning.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<bool>,
     /// Accepted inputs and outputs.
+    #[serde(skip_serializing_if = "RegistryModalities::is_empty")]
     pub modalities: RegistryModalities,
     /// Whether this model accepts tools.
-    #[serde(rename = "tool_call")]
+    #[serde(rename = "tool_call", skip_serializing_if = "Option::is_none")]
     pub tools: Option<bool>,
     /// Whether this model supports prompt caching.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_caching: Option<bool>,
     /// Optional completion wire settings.
+    #[serde(skip_serializing_if = "compat_is_empty")]
     pub compat: ModelCompat,
 }
 
@@ -120,8 +150,28 @@ impl Family {
     }
 }
 
+struct FamilyModelsSlice<'a>(&'a [(String, RegistryModel)]);
+
+impl Serialize for FamilyModelsSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (id, model) in self.0 {
+            map.serialize_entry(id, model)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for Family {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("Family", 1)?;
+        state.serialize_field("models", &FamilyModelsSlice(&self.models))?;
+        state.end()
+    }
+}
+
 /// Provider families and the models they publish.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct ModelRegistry(HashMap<String, Family>);
 
@@ -219,6 +269,13 @@ pub fn embedded_registry() -> &'static ModelRegistry {
             },
         );
     &REGISTRY
+}
+
+/// Normalize a provider/protocol family alias to its canonical registry key.
+#[doc(hidden)]
+#[must_use]
+pub fn canonical_family_key(family: &str) -> &str {
+    family_key(family)
 }
 
 fn family_key(family: &str) -> &str {

@@ -137,7 +137,7 @@ test.describe(".hyabundle package install and opt-in API pane", () => {
     const term = await tui(hyaTui(backend), { viewport: wideViewport, env: { XDG_CACHE_HOME: join(dirname(backend.dir), "cache") } })
     await term.waitForText("Message, !shell, or @file")
     await openBundles(term)
-    await term.waitForText(/hya\/basic-tui-components\s+1\.0\.0\s+project\s+active\s+VM running/)
+    await term.waitForText(/hya\/basic-tui-components\s+\d+\.\d+\.\d+\s+project\s+active\s+VM running/)
 
     await term.press("i")
     await term.waitForText("Package (.hyabundle) path:")

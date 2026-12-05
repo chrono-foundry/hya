@@ -17,7 +17,7 @@ use hya_tool_loader::{Attachment, CallOptions, EventStager, LoadedV3, Slab, V3Cl
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::AppHostRuntime;
+use super::{AppHostRuntime, LazyLoaded, Peer};
 
 pub(super) mod observe;
 use futures::future::BoxFuture;
@@ -30,9 +30,82 @@ type Input = b::intercept_request::Input;
 type Outcome = b::intercept_response::Outcome;
 type Result<T> = std::result::Result<T, HostError>;
 
+#[derive(Clone, Copy)]
+enum HookSource<'a> {
+    Eager(&'a LoadedV3),
+    Lazy(&'a Arc<LazyLoaded>),
+}
+
+impl<'a> HookSource<'a> {
+    fn description(self) -> &'a w::handshake::DescribeResponse {
+        match self {
+            Self::Eager(loaded) => &loaded.description,
+            Self::Lazy(loaded) => &loaded.description,
+        }
+    }
+
+    fn peer(self) -> Peer {
+        match self {
+            Self::Eager(loaded) => Peer::new(loaded),
+            Self::Lazy(loaded) => Peer::new(loaded),
+        }
+    }
+
+    fn observation_sink(self, conduit_name: &str) -> Result<Arc<ObservationSink>> {
+        match self {
+            Self::Eager(loaded) => {
+                let id = loaded
+                    .conduits
+                    .iter()
+                    .find(|grant| grant.name == conduit_name)
+                    .and_then(|grant| grant.conduit.as_ref())
+                    .ok_or_else(|| bad(format!("missing observe conduit {conduit_name:?}")))?
+                    .id;
+                let conduit = loaded.client().take_conduit(id).map_err(status)?;
+                Ok(Arc::new(ObservationSink::new(
+                    conduit,
+                    loaded.encoding as u32,
+                )))
+            }
+            Self::Lazy(loaded) => {
+                if !loaded
+                    .description
+                    .conduits
+                    .iter()
+                    .any(|conduit| conduit.name == conduit_name)
+                {
+                    return Err(bad(format!("missing observe conduit {conduit_name:?}")));
+                }
+                Ok(Arc::new(ObservationSink::lazy(
+                    Arc::clone(loaded),
+                    conduit_name.to_owned(),
+                )))
+            }
+        }
+    }
+}
+
 pub(crate) fn entries(
     bundle: &hya_bundle::Bundle,
     loaded: &LoadedV3,
+    host: &Arc<AppHostRuntime>,
+    requires_approver: bool,
+) -> std::result::Result<Vec<HookEntry>, hya_core::CoreError> {
+    entries_from(bundle, HookSource::Eager(loaded), host, requires_approver)
+}
+
+pub(crate) fn entries_lazy(
+    bundle: &hya_bundle::Bundle,
+    loaded: &Arc<LazyLoaded>,
+    host: &Arc<AppHostRuntime>,
+    requires_approver: bool,
+) -> std::result::Result<Vec<HookEntry>, hya_core::CoreError> {
+    entries_from(bundle, HookSource::Lazy(loaded), host, requires_approver)
+}
+
+fn entries_from(
+    bundle: &hya_bundle::Bundle,
+    source: HookSource<'_>,
     host: &Arc<AppHostRuntime>,
     requires_approver: bool,
 ) -> std::result::Result<Vec<HookEntry>, hya_core::CoreError> {
@@ -44,7 +117,7 @@ pub(crate) fn entries(
     let mut entries = Vec::new();
     let mut has_approver = false;
     let mut sinks = HashMap::new();
-    for registration in &loaded.description.registrations {
+    for registration in &source.description().registrations {
         let Some(Descriptor::Hook(descriptor)) = &registration.descriptor else {
             continue;
         };
@@ -57,7 +130,7 @@ pub(crate) fn entries(
         }
         let hook = Hook::new(
             id,
-            loaded,
+            source,
             registration.handle,
             descriptor,
             host,
@@ -151,8 +224,7 @@ impl Interest {
 struct Hook {
     id: String,
     handle: u64,
-    client: V3Client,
-    encoding: u32,
+    peer: Peer,
     host: Arc<AppHostRuntime>,
     points: Vec<HookPoint>,
     declared: Vec<String>,
@@ -183,7 +255,7 @@ const CHAT_FIELDS: &[&str] = &[
 impl Hook {
     fn new(
         bundle: &str,
-        loaded: &LoadedV3,
+        source: HookSource<'_>,
         handle: u64,
         descriptor: &b::HookRegistration,
         host: &Arc<AppHostRuntime>,
@@ -192,8 +264,7 @@ impl Hook {
         let mut hook = Self {
             id: format!("{bundle}/hook/{handle}"),
             handle,
-            client: loaded.client(),
-            encoding: loaded.encoding as u32,
+            peer: source.peer(),
             host: host.clone(),
             points: Vec::new(),
             declared: Vec::new(),
@@ -213,7 +284,7 @@ impl Hook {
         for point in descriptor
             .declared_points
             .iter()
-            .chain(&loaded.description.declared_points)
+            .chain(&source.description().declared_points)
         {
             if !point
                 .split_once(':')
@@ -256,17 +327,7 @@ impl Hook {
                     let sink = if let Some(sink) = sinks.get(&row.observe_conduit) {
                         sink.clone()
                     } else {
-                        let id = loaded
-                            .conduits
-                            .iter()
-                            .find(|grant| grant.name == row.observe_conduit)
-                            .and_then(|grant| grant.conduit.as_ref())
-                            .ok_or_else(|| {
-                                bad(format!("missing observe conduit {:?}", row.observe_conduit))
-                            })?
-                            .id;
-                        let conduit = loaded.client().take_conduit(id).map_err(status)?;
-                        let sink = Arc::new(ObservationSink::new(conduit, hook.encoding));
+                        let sink = source.observation_sink(&row.observe_conduit)?;
                         sinks.insert(row.observe_conduit.clone(), sink.clone());
                         sink
                     };
@@ -368,16 +429,17 @@ impl Hook {
         packet: Packet<I, Attachment>,
         stage: Staging<I>,
     ) -> Result<Packet<O, Attachment>> {
+        let (client, encoding) = self.peer.resolve().await?;
         let options = CallOptions {
             interface_id: method.id.interface,
             method_id: method.id.method,
-            encoding: self.encoding,
+            encoding,
             deadline_mono_ns: 0,
             budget_ns: 0,
             context_token: 0,
         };
         let encode = |packet: Packet<I, Attachment>| {
-            let payload = packet.encode(self.encoding).map_err(|error| error.code)?;
+            let payload = packet.encode(encoding).map_err(|error| error.code)?;
             if payload.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
                 return Err(ffi::STATUS_RESOURCE_EXHAUSTED);
             }
@@ -386,21 +448,15 @@ impl Hook {
         let running = match (session, stage) {
             (Some(session), Some((stage, set_token))) => {
                 let mut packet = packet;
-                self.client
-                    .invoke_with_staging_token(session, options, stage, |token| {
-                        set_token(&mut packet.message, token);
-                        encode(packet)
-                    })
+                client.invoke_with_staging_token(session, options, stage, |token| {
+                    set_token(&mut packet.message, token);
+                    encode(packet)
+                })
             }
-            (Some(session), None) => self.client.invoke_for_session(
-                session,
-                options,
-                encode(packet).map_err(status)?,
-                None,
-            ),
-            (None, _) => self
-                .client
-                .invoke(options, encode(packet).map_err(status)?, None),
+            (Some(session), None) => {
+                client.invoke_for_session(session, options, encode(packet).map_err(status)?, None)
+            }
+            (None, _) => client.invoke(options, encode(packet).map_err(status)?, None),
         }
         .map_err(status)?;
 
@@ -412,7 +468,7 @@ impl Hook {
                 }
             }
         }
-        let mut guard = Cancel(&self.client, Some(running.id()));
+        let mut guard = Cancel(&client, Some(running.id()));
         let reply = running.wait().await;
         guard.1 = None;
         let payload = std::result::Result::<Encoded<Attachment>, CallError>::from(reply)
@@ -420,7 +476,7 @@ impl Hook {
         if payload.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
             return Err(status(ffi::STATUS_RESOURCE_EXHAUSTED));
         }
-        payload.decode(self.encoding).map_err(rpc_error)
+        payload.decode(encoding).map_err(rpc_error)
     }
 
     fn intercept(

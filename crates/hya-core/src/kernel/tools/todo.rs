@@ -28,8 +28,7 @@ enum Op {
     },
 }
 
-const OP_HINT: &str =
-    r#"use add, edit, status, or remove; for example {"op":"add","content":"tests pass"}"#;
+const OP_HINT: &str = r#"use add, edit, status, or remove; for example {"op":"add","content":"report.json exists and validates"}"#;
 
 impl<'de> Deserialize<'de> for Op {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -179,7 +178,7 @@ impl Tool for Todo {
         });
         let mut schema = obj_schema(
             super::TODO,
-            "Record checkable completion criteria (such as \"tests pass\") and results needed after earlier context is removed. The list survives rewrites verbatim. Write it when the task is clear, update statuses as they change, and leave correct items as written. Add takes content and optional status (pending by default). Edit and status both take an id and content, status, or both. Remove takes an id. Operations apply atomically in order and return the full list with ids. Pass empty ops to read it. Examples: {\"ops\":[{\"op\":\"add\",\"content\":\"tests pass\"}]}, {\"ops\":[{\"op\":\"status\",\"id\":\"#1\",\"status\":\"completed\"}]}, {\"ops\":[{\"op\":\"remove\",\"id\":\"#1\"}]}.",
+            "Record checkable completion criteria (observable end states, e.g. \"report.json exists and validates\") and verified facts needed after earlier context is folded. Survives rewrites verbatim. Update statuses as they change and leave accurate items as written. Add takes content and optional status (pending by default). Edit and status take id and content, status, or both. Remove takes id. Operations apply atomically in order and return the full list with ids; pass empty ops to read it. Examples: {\"ops\":[{\"op\":\"add\",\"content\":\"report.json exists and validates\"}]}, {\"ops\":[{\"op\":\"status\",\"id\":\"#1\",\"status\":\"completed\"}]}, {\"ops\":[{\"op\":\"remove\",\"id\":\"#1\"}]}.",
             json!({
                 "ops": {
                     "type": "array",

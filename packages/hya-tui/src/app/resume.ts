@@ -30,11 +30,11 @@ export interface ResumerOptions {
 }
 
 export function createResumer({ store, client, openSession, openPicker, refresh }: ResumerOptions) {
-  /** Unarchive `id`, then open it. */
-  async function reopen(id: string): Promise<void> {
+  /** Unarchive `id`, then open it. `skipRefresh` avoids a duplicate 9-RPC catalog read during startup. */
+  async function reopen(id: string, skipRefresh = false): Promise<void> {
     const opened = await openSession(id, () => client.setArchived(id, false))
     if (!opened) return
-    await refresh?.().catch(() => undefined)
+    if (!skipRefresh) await refresh?.().catch(() => undefined)
     store.setStatus(`Resumed ${store.state.selected?.title || id}`)
   }
 
@@ -44,8 +44,8 @@ export function createResumer({ store, client, openSession, openPicker, refresh 
      * runs when it is closed without a choice (the startup picker opens a new
      * session then).
      */
-    async resume(id?: string, onCancel?: () => void): Promise<void> {
-      if (id) return reopen(id)
+    async resume(id?: string, onCancel?: () => void, options?: { skipRefresh?: boolean }): Promise<void> {
+      if (id) return reopen(id, options?.skipRefresh === true)
       // The active Project's sessions (state/projects.ts), like `--continue`.
       const projectId = store.state.activeProjectId
       const sessions = await client.listSessions({ includeArchived: true, ...(projectId ? { projectId } : {}) })

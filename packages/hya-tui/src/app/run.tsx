@@ -39,12 +39,14 @@
  * draft (src/reload.ts) and exits with status 75, leaving the session as a
  * signal does. A supervisor that disappears ends the TUI (SIGHUP's status).
  */
+import { existsSync, readFileSync, watch as watchFs, type FSWatcher } from "node:fs"
+import { basename, dirname } from "node:path"
 import { startupMark } from "../startup"
 import { extensionManager } from "../extensions/manager"
 import { extensionCacheRoot } from "../extensions/install"
 import { createCliRenderer, type CliRenderer } from "@opentui/core"
 import { render } from "@opentui/solid"
-import type { Options } from "../cli"
+import type { Options, WebInfo } from "../cli"
 import { HyaClient } from "../client"
 import type { GrpcHyaClient } from "../grpc_client"
 import { BackendError, connectOrStart, defaultDatabase, findRunningServer, probeHealth, resolveHyaBinary, type Connection } from "../launch"
@@ -54,6 +56,7 @@ import { tuiConfigPath } from "../config/tuiConfig"
 import { editFile } from "../composer/editor"
 import { createStructureController } from "./structure"
 import { colors, setTerminalThemeMode, terminalModeFromEnv } from "../theme"
+import { webNotice } from "../state/format"
 import { createAppStore, type BackendInfo } from "../state/store"
 import { TitleWriter, titleFromState } from "../title"
 import { createEffect, createRoot } from "solid-js"
@@ -66,6 +69,88 @@ import { reloadArguments, reloadExitCode, requestReload, type ReloadState, type 
 const exitSignals = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const
 
 const sameUrl = (a: string, b: string): boolean => a.replace(/\/+$/, "") === b.replace(/\/+$/, "")
+
+interface ServerReadyPayload {
+  url?: string
+  pid?: number
+  version?: string
+  startedAt?: number
+  db?: string
+  started?: boolean
+  error?: string
+}
+
+function tryReadJsonSync<T>(filePath: string): T | undefined {
+  try {
+    const text = readFileSync(filePath, "utf8")
+    if (!text.trim()) return undefined
+    return JSON.parse(text) as T
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Wait until an atomically written JSON readiness file appears and parses,
+ * using `fs.watch` on its parent directory plus a lightweight fallback poll.
+ *
+ * Checks synchronously and attaches the watcher synchronously before returning
+ * so callers can overlap file waiting with `createCliRenderer()` without
+ * missing an atomic rename or incurring a microtask delay.
+ */
+function waitForJsonFile<T>(filePath: string, timeoutMs: number, signal: AbortSignal): Promise<T | undefined> {
+  const immediate = tryReadJsonSync<T>(filePath)
+  if (immediate !== undefined || signal.aborted) return Promise.resolve(immediate)
+  const dir = dirname(filePath)
+  const target = basename(filePath)
+  return new Promise<T | undefined>((resolve) => {
+    let settled = false
+    let watcher: FSWatcher | undefined
+    const finish = (value: T | undefined): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(deadline)
+      clearInterval(poll)
+      signal.removeEventListener("abort", onAbort)
+      try { watcher?.close() } catch { /* ignore */ }
+      resolve(value)
+    }
+    const onAbort = () => finish(undefined)
+    const check = () => {
+      const value = tryReadJsonSync<T>(filePath)
+      if (value !== undefined) finish(value)
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+    const deadline = setTimeout(() => finish(undefined), timeoutMs)
+    deadline.unref?.()
+    let watching = false
+    try {
+      watcher = watchFs(dir, (_event, name) => {
+        if (!name || name === target) check()
+      })
+      watcher.on("error", () => { /* fallback poll continues */ })
+      watching = true
+    } catch { /* parent may not be watchable; fallback poll continues */ }
+    const poll = setInterval(check, watching ? 25 : 5)
+    poll.unref?.()
+    // Re-check once synchronously after attaching the watcher to close the check-then-watch race.
+    check()
+  })
+}
+
+function takeVerifiedServerMeta(env: Record<string, string | undefined>): { verified: boolean; pid?: number; startedAt?: number } {
+  const verified = env.HYA_SERVER_VERIFIED === "1"
+  const rawPid = Number(env.HYA_SERVER_PID)
+  const rawStartedAt = Number(env.HYA_SERVER_STARTED_AT)
+  delete env.HYA_SERVER_VERIFIED
+  delete env.HYA_SERVER_PID
+  delete env.HYA_SERVER_STARTED_AT
+  return {
+    verified,
+    ...(Number.isInteger(rawPid) && rawPid > 0 ? { pid: rawPid } : {}),
+    ...(Number.isFinite(rawStartedAt) && rawStartedAt > 0 ? { startedAt: rawStartedAt } : {}),
+  }
+}
 
 /** How this app process was started (src/main.ts). */
 export interface Launch {
@@ -84,8 +169,11 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   startupMark("tui_modules_loaded")
   // First, before anything can spawn a child. The token belongs to `--server` only.
   const envToken = takeServerToken()
+  const verifiedMeta = takeVerifiedServerMeta(process.env)
   let serverToken = options.server ? envToken : undefined
+  const watchAbort = new AbortController()
   let renderer: CliRenderer | undefined
+  let pendingFocusAttach: ((r: CliRenderer) => void) | undefined
   let controller: Controller | undefined
   let grpcClient: GrpcHyaClient | undefined
   const store = createAppStore()
@@ -96,6 +184,7 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     // Once: `renderer.destroy()` re-enters here synchronously (its "destroy" event).
     if (stopping) return
     stopping = true
+    watchAbort.abort()
     try {
       if (renderer && !renderer.isDestroyed) renderer.destroy()
     } catch {
@@ -125,32 +214,64 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
 
   let server = options.grpc ? `grpc://${options.grpc}` : options.server
   let backend: BackendInfo | undefined
-  try {
-    if (server && db && !(await probeHealth(server, fetch, undefined, serverToken))) {
-      process.stdout.write(`hya-tui: ${server} does not answer; using the hya server daemon of ${db}…\n`)
-      server = undefined
-      serverToken = undefined
-    }
-    if (!server) {
-      process.stdout.write(`hya-tui: connecting to the hya server daemon of ${db}, or starting one…\n`)
-      const connection = await connect()
-      server = connection.url
-      backend = daemonInfo(connection)
-      process.stdout.write(`hya-tui: ${connection.started ? "started" : "using"} the hya server daemon pid ${connection.pid} at ${connection.url}\n`)
-    } else if (db) {
-      // Bare `hya`'s TUIs: name the daemon behind the URL for `/status`.
-      const found = await findRunningServer(db, options.directory)
-      backend = found && sameUrl(found.url, server) ? { pid: found.pid, db, startedAt: found.startedAt } : { db }
+  let concurrentColdStart = !server && !options.grpc && Boolean(options.serverReadyFile)
+  let serverReadyPromise: Promise<ServerReadyPayload | undefined> | undefined
+  if (concurrentColdStart) {
+    const readyNow = tryReadJsonSync<ServerReadyPayload>(options.serverReadyFile!)
+    if (readyNow?.url) {
+      server = readyNow.url
+      backend = {
+        ...(db ? { db } : readyNow.db ? { db: readyNow.db } : {}),
+        ...(typeof readyNow.pid === "number" ? { pid: readyNow.pid } : {}),
+        ...(typeof readyNow.startedAt === "number" ? { startedAt: readyNow.startedAt } : {}),
+      }
+      concurrentColdStart = false
+      startupMark("tui_backend_connected")
+    } else if (readyNow?.error) {
+      process.stderr.write(`hya-tui: could not start the hya server: ${readyNow.error}\n`)
+      process.exit(1)
     } else {
-      backend = { explicit: true }
+      serverReadyPromise = waitForJsonFile<ServerReadyPayload>(options.serverReadyFile!, 60_000, watchAbort.signal)
     }
-  } catch (error) {
-    const detail = error instanceof BackendError && error.detail ? `\n--- hya server start output (last lines) ---\n${error.detail}\n` : ""
-    process.stderr.write(`hya-tui: could not reach or start the hya server: ${error instanceof Error ? error.message : String(error)}${detail}\n`)
-    process.exit(1)
   }
 
-  startupMark("tui_backend_connected")
+  if (!concurrentColdStart && !backend) {
+    try {
+      if (server && verifiedMeta.verified) {
+        // Bare `hya` already verified this server URL via /v2/health just before exec:
+        // skip redundant health probe and discovery file lookup on the hot path.
+        backend = db
+          ? { db, ...(verifiedMeta.pid !== undefined ? { pid: verifiedMeta.pid } : {}), ...(verifiedMeta.startedAt !== undefined ? { startedAt: verifiedMeta.startedAt } : {}) }
+          : { explicit: true }
+      } else {
+        if (server && db && !(await probeHealth(server, fetch, undefined, serverToken))) {
+          process.stdout.write(`hya-tui: ${server} does not answer; using the hya server daemon of ${db}…\n`)
+          server = undefined
+          serverToken = undefined
+        }
+        if (!server) {
+          process.stdout.write(`hya-tui: connecting to the hya server daemon of ${db}, or starting one…\n`)
+          const connection = await connect()
+          server = connection.url
+          backend = daemonInfo(connection)
+          process.stdout.write(`hya-tui: ${connection.started ? "started" : "using"} the hya server daemon pid ${connection.pid} at ${connection.url}\n`)
+        } else if (db) {
+          // Bare `hya`'s TUIs: name the daemon behind the URL for `/status`.
+          const found = await findRunningServer(db, options.directory)
+          backend = found && sameUrl(found.url, server) ? { pid: found.pid, db, startedAt: found.startedAt } : { db }
+        } else {
+          backend = { explicit: true }
+        }
+      }
+    } catch (error) {
+      const detail = error instanceof BackendError && error.detail ? `\n--- hya server start output (last lines) ---\n${error.detail}\n` : ""
+      process.stderr.write(`hya-tui: could not reach or start the hya server: ${error instanceof Error ? error.message : String(error)}${detail}\n`)
+      process.exit(1)
+    }
+    startupMark("tui_backend_connected")
+  } else {
+    backend = db ? { db } : undefined
+  }
   // Preferences first, so the first frame already uses the saved theme.
   const prefsPath = preferencesPath(process.env)
   const loaded = loadPreferences(prefsPath)
@@ -163,8 +284,8 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     const { GrpcHyaClient } = await import("../grpc_client")
     grpcClient = new GrpcHyaClient(options.grpc, options.remote ? "" : options.directory)
   }
-  const client = grpcClient ?? new HyaClient(server, options.remote ? "" : options.directory, fetch, serverToken)
-  store.setServerUrl(server)
+  const client = grpcClient ?? new HyaClient(server ?? "", options.remote ? "" : options.directory, fetch, serverToken)
+  if (server) store.setServerUrl(server)
   if (options.serverLabel) store.setServerLabel(options.serverLabel)
   store.setBackend(backend)
   if (options.web) store.setWeb(options.web)
@@ -176,22 +297,27 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
     onPermissionMode: (mode) => controller?.modes.setPreferredMode(mode),
     editFile: (file) => editFile(file, { env: process.env, suspend: () => renderer?.suspend(), resume: () => renderer?.resume() }),
   })
-  // Bundle TUI extensions of the backend scope (extensions/manager.ts); reloaded whenever the scope changes.
+  // Cheap native confine binary hint (`hya __confine`): only check explicit paths, no PATH scan.
+  const confineCandidate = options.hya ?? process.env.HYA_BIN
+  const confineBin = confineCandidate && existsSync(confineCandidate) ? confineCandidate : undefined
+  // Bundle TUI extensions of the backend scope (extensions/manager.ts); loaded after first frame.
   extensionManager.configure({
     cacheRoot: extensionCacheRoot(process.env),
     sandbox: loaded.preferences.extensionSandbox ?? "best-effort",
+    ...(confineBin ? { confineBin } : {}),
     notice: (text) => store.setStatus(text),
   })
-  void extensionManager.prewarm()
   // Code from a backend on another machine runs only after `/extensions enable <id>`.
   const remoteBackend = (): boolean => {
     let host = ""
     try { host = new URL(client.baseUrl).hostname } catch { /* not a URL: treat as remote */ }
     return store.state.remote || store.state.backend?.remoteBridge === true || Boolean(store.state.serverLabel) || !["127.0.0.1", "localhost", "[::1]", "::1"].includes(host)
   }
-  const refreshExtensions = async (): Promise<void> => {
+  const currentExtensionScope = (): string => `${client.baseUrl}\0${client.directory}`
+  let loadedExtensionScope: string | undefined
+  const applyExtensionCatalog = async (catalog: unknown[], scopeKey: string): Promise<void> => {
+    loadedExtensionScope = scopeKey
     try {
-      const catalog = await client.listTuiExtensions()
       const { extensionEnabled = {}, extensionTrusted = {} } = loadPreferences(prefsPath).preferences
       const rejected = await extensionManager.load(catalog, { enabled: (id) => extensionEnabled[id], remote: remoteBackend(), trusted: (id) => extensionTrusted[id] })
       const states = extensionManager.list()
@@ -204,6 +330,53 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
       store.setStatus(`TUI extensions unavailable: ${reason}`)
     }
   }
+  const refreshExtensions = async (): Promise<void> => {
+    const scopeKey = currentExtensionScope()
+    try {
+      const catalog = await client.listTuiExtensions()
+      await applyExtensionCatalog(catalog, scopeKey)
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      startupMark("tui_extensions_failed", error instanceof Error ? error.stack : reason)
+      extensionManager.catalogFailed(reason)
+      store.setStatus(`TUI extensions unavailable: ${reason}`)
+    }
+  }
+  const loadPreloadedExtensions = (catalog: unknown[]): void => {
+    const scopeKey = currentExtensionScope()
+    loadedExtensionScope = scopeKey
+    // Schedule off the current microtask so first frame & controller ready settle immediately.
+    setTimeout(() => { if (!stopping) void applyExtensionCatalog(catalog, scopeKey) }, 0)
+  }
+  const waitForServer = serverReadyPromise
+    ? async (): Promise<void> => {
+        const ready = await serverReadyPromise
+        if (stopping) return
+        if (ready?.url) {
+          server = ready.url
+          client.setBaseUrl(ready.url, serverToken)
+          store.setServerUrl(ready.url)
+          store.setBackend({
+            ...(db ? { db } : ready.db ? { db: ready.db } : {}),
+            ...(typeof ready.pid === "number" ? { pid: ready.pid } : {}),
+            ...(typeof ready.startedAt === "number" ? { startedAt: ready.startedAt } : {}),
+          })
+          startupMark("tui_backend_connected")
+          return
+        }
+        if (ready?.error) {
+          await shutdown(1, "signal", `could not start the hya server: ${ready.error}`)
+          return
+        }
+        // Fallback if the ready file timed out without writing: use normal connectOrStart.
+        const connection = await connect()
+        server = connection.url
+        client.setBaseUrl(connection.url, serverToken)
+        store.setServerUrl(connection.url)
+        store.setBackend(daemonInfo(connection))
+        startupMark("tui_backend_connected")
+      }
+    : undefined
   // Start this TUI again from its files (src/reload.ts), on the open session with the unsent draft:
   // after `hya server restart` replaced the backend, and on `/reload-tui`.
   const reloadTui = supervision
@@ -291,27 +464,43 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
       notify: (sequence) => { process.stdout.write(sequence) },
       // CliRenderer already tracks the terminal's CSI ?1004h focus reporting
       // (FocusIn/FocusOut) and emits "focus"/"blur"; no hand-rolling needed.
+      // Supports registration before `createCliRenderer` finishes so `controller.start()`
+      // can overlap `POST /v2/tui-hydrate` with renderer initialization.
       onFocusChange: (handler) => {
-        if (!renderer) return () => {}
         const onFocus = () => handler(true)
         const onBlur = () => handler(false)
-        renderer.on("focus", onFocus)
-        renderer.on("blur", onBlur)
+        const attach = (r: CliRenderer) => {
+          r.on("focus", onFocus)
+          r.on("blur", onBlur)
+        }
+        if (renderer) {
+          attach(renderer)
+        } else {
+          pendingFocusAttach = attach
+        }
         return () => {
+          if (pendingFocusAttach === attach) pendingFocusAttach = undefined
           renderer?.off("focus", onFocus)
           renderer?.off("blur", onBlur)
         }
       },
     },
     onScopeChanged: refreshExtensions,
+    ...(waitForServer ? { waitForServer } : {}),
+    loadPreloadedExtensions,
     ...(reloadTui ? { reloadTui } : {}),
     interceptSubmit: (text) => extensionManager.interceptSubmit(text),
     structure,
   })
+  // Start backend hydration immediately so `POST /v2/tui-hydrate` (and cold `--server-ready-file` wait)
+  // overlaps `createCliRenderer()` and initial Solid tree mount.
+  const starting = controller.start()
   // autoFocus off: a click (on the transcript, a Thinking line, the sidebar)
   // must not move focus from the one input to a scrollbox. Ctrl+C is the
   // composer's double-press quit (components/Composer.tsx), not the renderer's.
   renderer = await createCliRenderer({ backgroundColor: colors.bg, exitOnCtrlC: false, targetFps: 30, autoFocus: false })
+  pendingFocusAttach?.(renderer)
+  pendingFocusAttach = undefined
   startupMark("tui_renderer_created")
   // The terminal's background, light or dark (OSC 11 now, DEC 2031 on a change): an `auto` theme follows it.
   renderer.on("theme_mode", (mode: "dark" | "light") => setTerminalThemeMode(mode))
@@ -326,19 +515,36 @@ export async function run(options: Options, launch: Launch = { argv: [] }): Prom
   renderer.once("destroy", () => void shutdown(0, "signal"))
   title.start()
   createRoot(() => createEffect(() => title.update(titleFromState(store.state, options.directory))))
-  const starting = controller.start()
   const active = controller
   if (launch.reloaded?.draft) active.ui.composerInput = launch.reloaded.draft
+  const contextValue = {
+    store,
+    controller: active,
+    get server() { return server ?? client.baseUrl },
+    ui: active.ui,
+  }
   await render(() => (
-    <AppContext.Provider value={{ store, controller: active, server, ui: active.ui }}>
+    <AppContext.Provider value={contextValue}>
       <App />
     </AppContext.Provider>
   ), renderer)
   startupMark("tui_tree_mounted")
+  // Non-blocking WebUI URL handoff: watch asynchronously after the first frame is painted.
+  if (options.webStatusFile && !options.web) {
+    void waitForJsonFile<WebInfo>(options.webStatusFile, 25_000, watchAbort.signal).then((web) => {
+      if (stopping || !web) return
+      if (typeof web.url === "string" || typeof web.error === "string") {
+        const info: WebInfo = web.url ? { url: web.url } : { error: web.error }
+        store.setWeb(info)
+        const notice = webNotice(info)
+        if (notice && store.state.status.startsWith("Connected to hya ")) store.setStatus(notice)
+      }
+    })
+  }
   await starting
   if (stopping || !store.state.ready || (!store.state.remote && !store.state.activeProjectId)) return
   startupMark("tui_controller_ready", store.state.status)
-  void refreshExtensions()
+  if (loadedExtensionScope !== currentExtensionScope()) void refreshExtensions()
   if (launch.reloaded) warnings.unshift(reloadedNotice)
   if (warnings.length) store.setStatus([store.state.status, ...warnings].filter(Boolean).join(" · "))
 }
