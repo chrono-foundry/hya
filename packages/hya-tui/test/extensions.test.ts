@@ -198,16 +198,19 @@ describe("extension processes & security boundaries (real SDK, real bun)", () =>
     expect(extensions.list()).toEqual([])
   }, 20_000)
 
-  test("a tool renderer that watches sessions renders its cards again when they change; others stay pure in their input", async () => {
-    const src = `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerToolRenderer({ id: "live", tools: ["task"], watch: ["sessions"], render: (i, { context }) => ({ summary: "children " + (context.sessions?.items.length ?? 0) }) }); api.registerToolRenderer({ id: "pure", tools: ["bash"], render: (i, { context }) => ({ summary: "seen " + (context.sessions?.items.length ?? 0) }) }) } })`
+  test("a tool renderer renders its cards again when a field it watches changes; others stay pure in their input", async () => {
+    const src = `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerToolRenderer({ id: "live", tools: ["task"], watch: ["sessions"], render: (i, { context }) => ({ summary: "children " + (context.sessions?.items.length ?? 0) }) }); api.registerToolRenderer({ id: "pure", tools: ["bash"], render: (i, { context }) => ({ summary: "seen " + (context.sessions?.items.length ?? 0) }) }); api.registerToolRenderer({ id: "state", tools: ["grep"], watch: ["extension_state"], render: (i, { context }) => ({ summary: "state " + (context.sessions?.items.length ?? 0) }) }) } })`
     const extensions = manager(), sessions = (n: number) => ({ ...context, sessions: { ready: true, items: Array.from({ length: n }, (_, i) => ({ id: `hysec_${i}`, agent: "a", temporary: false, archived: false, busy: false, waiting: false })) } })
     extensions.setContext(sessions(0))
     await extensions.load([catalogRow("acme/live", { "tui/main.ts": src }, ["tui.render", "tui.sessions.read"])], local)
     const summary = (tool: string) => extensions.toolCall({ id: `t-${tool}`, tool, status: "running", summary: "" }).card?.summary
-    await until(() => summary("task") === "children 0" && summary("bash") === "seen 0" || undefined, "first render")
+    await until(() => summary("task") === "children 0" && summary("bash") === "seen 0" && summary("grep") === "state 0" || undefined, "first render")
     extensions.setContext(sessions(2))
     await until(() => summary("task") === "children 2" || undefined, "watched re-render")
-    expect(summary("bash")).toBe("seen 0")
+    // A renderer renders again only for the fields it watches: once a render asked for after them is done, their cards still show the old context.
+    summary("bash"); summary("grep")
+    await until(() => extensions.toolCall({ id: "t-late", tool: "task", status: "running", summary: "" }).card?.summary === "children 2" || undefined, "a later render")
+    expect([summary("bash"), summary("grep")]).toEqual(["seen 0", "state 0"])
     await extensions.stopAll()
   }, 20_000)
 
