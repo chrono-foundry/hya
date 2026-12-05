@@ -19,6 +19,7 @@ import { HyaClient } from "../../src/client"
 import type { WebInfo } from "../../src/cli"
 import { locateSdk } from "../../src/extensions/install"
 import { extensionManager } from "../../src/extensions/manager"
+import type { SandboxPolicy } from "../../src/extensions/sandbox"
 import { setCustomKeybindings } from "../../src/keys/custom"
 import { loadPreferences, type TuiPreferences } from "../../src/prefs"
 import { createAppStore, type AppStore } from "../../src/state/store"
@@ -92,6 +93,8 @@ export interface RenderAppOptions {
   skipStart?: boolean
   /** Wire `client.listTuiExtensions()` -> `extensionManager.load(...)` on startup and scope changes (like `app/run.tsx`), resetting `extensionManager` on `dispose()`. */
   loadExtensions?: boolean
+  /** The extension hosts' OS sandbox (default `"disabled"`; the real TUI defaults to `"best-effort"`). */
+  sandbox?: SandboxPolicy
 }
 
 function rgbaHex(color: RGBA | undefined): string | undefined {
@@ -167,7 +170,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
     extensionManager.configure({
       cacheRoot: join(configDir, "ext-cache"),
       sdk: locateSdk(),
-      sandbox: "disabled",
+      sandbox: options.sandbox ?? "disabled",
       vmDeadlineMs: 1_500,
       restartDelayMs: 25,
       notice: (text) => store.setStatus(text),
