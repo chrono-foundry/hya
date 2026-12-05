@@ -30,7 +30,7 @@
 <body>
 <iframe id="tui" title="TUI"></iframe>
 <aside>
-  <h1>hya TUI dev</h1>
+  <h1>hya TUI dev <a href="/__dev/gallery" target="_blank" style="float:right;font-weight:normal;color:var(--accent)">Gallery ↗</a></h1>
   <section>
     <h2>Scenario</h2>
     <div class="pad">
@@ -116,10 +116,12 @@
       ? item(`${time} ${entry.method} ${entry.path} ${entry.status} ${entry.ms}ms`, entry.status >= 400 ? "bad" : "")
       : entry.kind === "bundle" ? item(`${time} ↻ ${entry.id} ${entry.error ? entry.error : "reloaded"}`, entry.error ? "bad" : "ok")
       : entry.kind === "scenario" ? item(`${time} ⟲ scenario ${entry.id}`, "next")
+      : entry.kind === "gallery" ? item(`${time} ▦ gallery ${entry.state}${entry.ms ? ` in ${(entry.ms / 1000).toFixed(1)} s` : ""}${entry.error ? `: ${entry.error}` : ""}`, entry.state === "failed" ? "bad" : "muted")
       : entry.kind === "error" ? item(`${time} ✗ ${entry.message}`, "bad")
       : item(`${time} ${entry.kind === "action" ? "●" : "⏵"} ${entry.label}`, "next")
     $("log").prepend(line)
     while ($("log").childElementCount > 300) $("log").lastElementChild.remove()
+    if (entry.kind === "gallery") return
     if (entry.kind !== "request" || entry.path.includes("/events/stream") || /^\/v2\/sessions\/[^/?]+$/.test(entry.path)) void refresh()
   }
 

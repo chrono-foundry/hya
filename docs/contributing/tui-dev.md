@@ -16,7 +16,8 @@ bun run dev --scenario tool-cards            # start in a scenario
 The page shows the TUI on the left. On the right are the running
 [scenario](#scenarios) with its actions and timeline, the open session, every
 loaded bundle TUI with its digest or load error, the open session's bundle
-state, and a live log of the TUI's requests and of scenario events. Ctrl+C in the terminal stops everything. With
+state, and a live log of the TUI's requests and of scenario events. The
+[gallery](#gallery) shows every scenario at several widths. Ctrl+C in the terminal stops everything. With
 `--terminal` the TUI runs in the terminal you started it from, the page shows
 only the panel, and quitting the TUI stops everything.
 
@@ -131,6 +132,31 @@ the session the TUI last prompted, or else the newest session; pass
 | `restore()` | Latency, failing routes, and downtime cleared. |
 
 `ctx.backend` is the `FakeBackend` itself, for anything else.
+
+## Gallery
+
+The gallery shows every loaded scenario at 80, 120, and 160 columns, 40 rows
+high. Each scenario appears once when its newest session opens, then again
+after each timeline step. Open it with the **Gallery** link on the page, or
+at `/__dev/gallery`. The first visit renders it, in about 20 seconds for the
+built-in scenarios. After that it renders again whenever a file under
+`packages/hya-tui/src`, `packages/hya-tui/dev`, or a loaded bundle changes,
+and the open page reloads when the new gallery is ready.
+
+Each scenario and width also has a plain-text file, `<scenario>.w<width>.txt`,
+with one block per checkpoint. Read these to check a layout without a browser.
+The dev server serves them at `/__dev/gallery/<file>`. `bun run dev` prints
+the folder they are in. To render without the dev server:
+
+```sh
+bun dev/gallery.ts --out /tmp/gallery --bundle ../../../hya-bundles/bundles --scenario tool-cards
+```
+
+`--scenario` is repeatable; without it, every scenario is rendered. The
+gallery runs the App in memory (`renderApp`), not in a terminal, with every
+loaded bundle TUI. It does not run actions, prompts, or commands, so a pane
+that only a command opens, such as `/subagents`, is not in it. Gallery files
+are never committed.
 
 ## In UI tests
 

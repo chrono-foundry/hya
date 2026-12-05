@@ -14,12 +14,13 @@ import { watchTrees } from "./watch"
 /**
  * One line of the dev log: an HTTP request the TUI made, a bundle TUI
  * rebuilt after its files changed, a scenario started (the TUI restarts),
- * or a scenario action, timeline step, or error.
+ * a gallery run, or a scenario action, timeline step, or error.
  */
 export type LogEntry =
   | { kind: "request"; at: string; method: string; path: string; status: number; ms: number }
   | ({ kind: "bundle"; at: string } & BundleState)
   | { kind: "scenario"; at: string; id: string }
+  | { kind: "gallery"; at: string; state: "started" | "done" | "failed"; ms?: number; error?: string }
   | ({ at: string } & RunnerEvent)
 
 export interface BundleState {
@@ -55,6 +56,8 @@ export interface DevServerOptions {
   scenarios?: ScenarioEntry[]
   /** The scenario to start in (default `empty` when it is among `scenarios`). */
   scenario?: string
+  /** Where dev/gallery.ts writes the gallery served at `/__dev/gallery`. */
+  galleryDir?: string
 }
 
 export interface DevServer {
@@ -143,6 +146,8 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
   const unwatch = options.watch && sources.length ? watchTrees(sources.map((s) => s.dir), () => reloadBundles()) : undefined
   rebuild()
 
+  const gallery = galleryRunner(options.galleryDir, sources, record)
+
   const state = (): DevState => {
     const scenario = runner.state()
     const extensions = runner.backend.sessions.find((s) => s.id === session)?.extensions
@@ -183,6 +188,7 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
       if (url.pathname === "/") return new Response(Bun.file(join(import.meta.dir, "page.html")))
       if (url.pathname === "/__dev/state") return Response.json(state())
       if (url.pathname === "/__dev/log") return logStream(request.signal, url.searchParams.get("replay") !== "0")
+      if (url.pathname === "/__dev/gallery" || url.pathname.startsWith("/__dev/gallery/")) return gallery.serve(request, url.pathname.slice("/__dev/gallery".length))
       const controlPath = /^\/__dev\/(scenario|action|timeline)$/.exec(url.pathname)
       if (controlPath) return control(controlPath[1]!, request)
       if (!url.pathname.startsWith("/v2/")) return new Response("not found", { status: 404 })
@@ -214,11 +220,78 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
     },
     async stop() {
       unwatch?.()
+      await gallery.stop()
       runner.pause()
       runner.backend.closeAllStreams()
       for (const sink of logSinks) sink.close()
       logSinks.clear()
       await server.stop(true)
+    },
+  }
+}
+
+const packageDir = join(import.meta.dir, "..")
+
+/**
+ * Runs dev/gallery.ts into `dir` on the first visit to `/__dev/gallery`, then
+ * again whenever the TUI source, the dev scenarios, or a bundle changes (one
+ * run at a time; changes during a run queue one more).
+ */
+function galleryRunner(dir: string | undefined, sources: BundleSource[], record: (entry: LogEntry) => void) {
+  let running: ReturnType<typeof Bun.spawn> | undefined
+  let again = false
+  let unwatch: (() => void) | undefined
+  let stopped = false
+  const now = () => new Date().toISOString()
+
+  function run(): void {
+    if (running) return void (again = true)
+    const started = performance.now()
+    record({ kind: "gallery", at: now(), state: "started" })
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "gallery.ts"), "--out", dir!, ...sources.flatMap((s) => ["--bundle", s.dir])], { cwd: packageDir, stdout: "ignore", stderr: "pipe" })
+    running = child
+    void Promise.all([child.exited, new Response(child.stderr).text()]).then(([code, stderr]) => {
+      running = undefined
+      if (stopped) return
+      const ms = Math.round(performance.now() - started)
+      if (code === 0) record({ kind: "gallery", at: now(), state: "done", ms })
+      else record({ kind: "gallery", at: now(), state: "failed", ms, error: stderr.trim().split("\n").slice(-5).join("\n") || `exit ${code}` })
+      if (again) {
+        again = false
+        run()
+      }
+    })
+  }
+
+  return {
+    async serve(request: Request, rest: string): Promise<Response> {
+      if (!dir) return new Response("the gallery is off (no galleryDir)", { status: 404 })
+      if (request.method === "POST" && !rest) {
+        run()
+        return new Response(null, { status: 202 })
+      }
+      if (!unwatch) {
+        unwatch = watchTrees([join(packageDir, "src"), join(packageDir, "dev"), ...sources.map((s) => s.dir)], () => run(), 300)
+        run()
+      }
+      if (rest && !/^\/[\w.-]+\.txt$/.test(rest)) return new Response("not found", { status: 404 })
+      const file = Bun.file(join(dir, rest || "/index.html"))
+      if (await file.exists()) return new Response(file, { headers: { "cache-control": "no-store" } })
+      if (rest) return new Response("not found", { status: 404 })
+      return new Response(`<!doctype html><meta charset="utf-8"><title>hya TUI gallery</title>
+<body style="background:#0f1115;color:#8b93a1;font:13px sans-serif;padding:16px">Rendering every scenario; this page reloads when the gallery is ready.
+<pre id="error" style="color:#e5737a"></pre>
+<script>new EventSource("/__dev/log?replay=0").onmessage = (e) => {
+  const entry = JSON.parse(e.data)
+  if (entry.kind === "gallery" && entry.state === "done") location.reload()
+  if (entry.kind === "gallery" && entry.state === "failed") document.getElementById("error").textContent = entry.error
+}</script>`, { headers: { "content-type": "text/html; charset=utf-8" } })
+    },
+    async stop(): Promise<void> {
+      unwatch?.()
+      stopped = true
+      running?.kill()
+      await running?.exited
     },
   }
 }
