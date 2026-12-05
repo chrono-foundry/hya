@@ -89,6 +89,10 @@ jobs:
           test "$manifest_version" = "$VERSION"
           frontend_version="$(awk -F '"' '/export const frontendVersion =/{print $2; exit}' packages/hya-tui/frontend-version.ts)"
           test "$frontend_version" = "$VERSION"
+          minimum_backend="$(awk -F '"' '/^minimum_backend_version[[:space:]]*=/{print $2; exit}' versions.toml)"
+          frontend_minimum="$(awk -F '"' '/export const minimumBackendVersion =/{print $2; exit}' packages/hya-tui/frontend-version.ts)"
+          test -n "$minimum_backend" && test "$frontend_minimum" = "$minimum_backend"
+          python3 -c 'import sys; v = lambda s: tuple(map(int, s.split("-")[0].split("."))); sys.exit(v(sys.argv[1]) < v(sys.argv[2]))' "$VERSION" "$minimum_backend"
           test -s CHANGELOG.md
           first_heading="$(grep -m1 -E '^# ' CHANGELOG.md || true)"
           test "$first_heading" = "# $VERSION"
@@ -101,11 +105,11 @@ jobs:
           # the single-threaded fat-LTO link of `hya`; cargo locks per profile.
           cargo build --locked -p xtask --target "$TARGET" &
           xtask_build=$!
-          cargo build --release --locked -p hya-backend -p hya-migration --bins --target "$TARGET"
+          cargo build --release --locked -p hya-backend --bin hya --target "$TARGET"
           wait "$xtask_build"
       - name: Build target ABI v3 conformance runner and Rust fixture
         if: github.ref_type == 'tag'
-        run: cargo build --release --locked -p hya-tool-loader --bin hya-abi-v3-conformance --example conformance_v3 --target "$TARGET"
+        run: cargo build --release --locked -p hya-backend --bin hya-abi-v3-conformance --example conformance_v3 --target "$TARGET"
       - name: Package release assets
         if: github.ref_type == 'tag'
         shell: bash
@@ -141,7 +145,6 @@ jobs:
           listing="$scratch/listing"; tar -tzf "dist/$archive" > "$listing"
           test ! -d "$scratch/$package_dir/bundles"
           grep -Fx "$package_dir/bin/hya" "$listing"
-          grep -Fx "$package_dir/bin/hya-migration" "$listing"
           grep -Fx "$package_dir/lib/hya/bin/bun" "$listing"
           grep -Fx "$package_dir/lib/hya/bun-adapter/package.json" "$listing"
           grep -Fx "$package_dir/lib/hya/claude-adapter/src/main.ts" "$listing"
@@ -165,7 +168,6 @@ jobs:
           assert interfaces.keys() == revisions.keys()
           assert binary == sdk, f"binary ABI {binary} != SDK ABI {sdk}"
           PY
-          test "$("$scratch/$package_dir/bin/hya-migration" --version)" = "hya-migration $VERSION"
           test "$("$scratch/$package_dir/lib/hya/bin/bun" --version)" = "1.4.2"
           (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET" "ABI-SDK-SHA256SUMS-$TARGET")
           releases="$scratch/releases"
@@ -182,7 +184,6 @@ jobs:
             sh scripts/hya-install.sh --bare --prefix "$installed"
           test ! -d "$installed/bundles"
           test "$("$installed/bin/hya" --version)" = "hya $VERSION"
-          test "$("$installed/bin/hya-migration" --version)" = "hya-migration $VERSION"
           HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
             XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
             HYA_RELEASES_URL="file://$releases" \

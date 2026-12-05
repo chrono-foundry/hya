@@ -1,0 +1,921 @@
+//! Core `/v1` HTTP contract: process/config/catalog/logs, session CRUD and
+//! error model, event-driven turns and busy/cancel, filesystem endpoints,
+//! MCP/project/VCS/workflow/schema surfaces, PTY lifecycle, and pagination.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use futures::future::BoxFuture;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use hya_backend::server::{AppStateBuilder, router};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::FinishReason;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::server::harness::{
+    assert_err, create_session, enc, get_json, id_str, ok_del, ok_get, ok_patch, ok_post, post,
+    run_prompt, send_raw, state_with_provider,
+};
+use crate::server::support;
+
+async fn hello_state() -> AppStateBuilder {
+    state_with_provider(FakeProvider::scripted_turns(vec![vec![
+        FakeStep::Text("hello from the agent".into()),
+        FakeStep::Finish(FinishReason::Stop),
+    ]]))
+    .await
+}
+
+async fn process_config_catalog_and_logs_answer() {
+    let app = router(hello_state().await.build());
+    assert_eq!(ok_get(&app, "/v2/health").await["ok"], json!(true));
+    let _ = ok_get(&app, "/v2/location").await;
+    assert!(ok_get(&app, "/v2/config").await["values"].is_object());
+    assert_eq!(
+        ok_patch(
+            &app,
+            "/v2/config",
+            json!({"patch": {"v1Probe": {"nested": true}}})
+        )
+        .await["values"]["v1Probe"]["nested"],
+        json!(true)
+    );
+    assert!(
+        ok_get(&app, "/v2/models").await["models"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty())
+    );
+    assert!(
+        ok_get(&app, "/v2/tools").await["tools"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["name"] == "read"))
+    );
+    let _ = ok_post(
+        &app,
+        "/v2/logs",
+        json!({"service": "tui", "level": "LOG_LEVEL_INFO", "message": "probe"}),
+    )
+    .await;
+}
+
+async fn session_crud_defaults_and_error_model() {
+    let app = router(hello_state().await.build());
+    let workdir = std::env::temp_dir().to_string_lossy().into_owned();
+
+    // Empty agent falls back to the bound catalog's default agent, empty model
+    // to the server default; an explicit model keeps the default agent.
+    assert_eq!(
+        ok_post(&app, "/v2/sessions", json!({"workdir": workdir})).await["session"]["agent"],
+        json!("hya-main")
+    );
+    let explicit = ok_post(
+        &app,
+        "/v2/sessions",
+        json!({"workdir": workdir, "model": "other/m"}),
+    )
+    .await;
+    assert_eq!(
+        (
+            &explicit["session"]["agent"],
+            &explicit["session"]["model"]["modelId"]
+        ),
+        (&json!("hya-main"), &json!("m"))
+    );
+
+    // Create, get, patch, list, delete, and 404 after delete.
+    let session = create_session(&app, &std::env::temp_dir()).await;
+    let uri = format!("/v2/sessions/{session}");
+    let got = ok_get(&app, &uri).await;
+    assert_eq!(
+        (&got["id"], &got["agent"]),
+        (&json!(session), &json!("build"))
+    );
+    assert_eq!(
+        ok_patch(&app, &uri, json!({"title": "v1 probe"})).await["title"],
+        json!("v1 probe")
+    );
+    assert!(
+        ok_get(&app, "/v2/sessions").await["sessions"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == json!(session)))
+    );
+    assert_eq!(
+        get_json(&app, "/v2/sessions/hysec_00000000000000000000")
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let _ = ok_del(&app, &uri).await;
+    assert_err(
+        get_json(&app, &uri).await,
+        StatusCode::NOT_FOUND,
+        "session_not_found",
+    );
+
+    // Invalid requests render the stable error envelope.
+    assert_err(
+        post(
+            &app,
+            "/v2/sessions/not-a-session/turns",
+            json!({"prompt": {"text": "x"}}),
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert_err(
+        post(&app, "/v2/sessions", json!({"agent": "build"})).await,
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    // Positional JSON arrays and null non-optional fields are rejected.
+    for body in [json!([]), json!(["build"]), json!({"agent": null})] {
+        assert_err(
+            post(&app, "/v2/sessions", body).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+        );
+    }
+    // Unknown field diagnostics list accepted fields rather than "there are no fields".
+    let (unknown_status, unknown_body) = post(&app, "/v2/sessions", json!({"agnt": "build"})).await;
+    assert_err(
+        (unknown_status, unknown_body.clone()),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert!(
+        unknown_body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("agent") && !m.contains("there are no fields")),
+        "{unknown_body}"
+    );
+    // A valid JSON body followed by more data is rejected, not truncated.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v2/sessions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!("{} {{}}", json!({"workdir": workdir}))))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = serde_json::from_slice(
+        &http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_err(
+        (status, body.clone()),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("trailing characters")),
+        "{body}"
+    );
+    let _ = ok_get(&app, "/v2/interactions").await;
+}
+
+async fn turn_lifecycle_busy_cancel_and_replay() {
+    let state = hello_state().await.build();
+    let engine = Arc::clone(&state.engine);
+    let app = router(state);
+    let session = create_session(&app, &std::env::temp_dir()).await;
+
+    let admitted = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/turns"),
+        json!({"prompt": {"text": "say hello"}}),
+    )
+    .await;
+    let turn = id_str(&admitted["turn"]["id"]);
+    assert_eq!(admitted["turn"]["state"], json!("TURN_STATE_RUNNING"));
+
+    let waited = ok_post(
+        &app,
+        &format!("/v2/sessions/{session}/turns/{turn}/wait"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        (&waited["state"], &waited["finish"]),
+        (&json!("TURN_STATE_FINISHED"), &json!("FINISH_REASON_STOP"))
+    );
+
+    let msgs = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await;
+    assert!(msgs["messages"].as_array().unwrap().iter().any(|m| {
+        m["parts"].as_array().is_some_and(|p| {
+            p.iter()
+                .any(|x| x["text"]["text"] == json!("hello from the agent"))
+        })
+    }));
+
+    let ev = ok_get(&app, &format!("/v2/sessions/{session}/events")).await;
+    assert!(ev["events"].as_array().is_some_and(|e| !e.is_empty()));
+    let next_seq = ev["nextSeq"]
+        .as_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| ev["nextSeq"].as_u64())
+        .unwrap_or(0);
+    assert!(next_seq > 0);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/v2/sessions/{session}/events/stream"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("text/event-stream")
+    );
+
+    // SessionInfo.busy reflects any engine turn lease and cancel stops it.
+    let id: hya_native_v3_wire::domain::SessionId = session.parse().unwrap();
+    let uri = format!("/v2/sessions/{session}");
+    assert_ne!(ok_get(&app, &uri).await["busy"], json!(true));
+    let lease = engine.try_begin_turn(id).unwrap();
+    assert_eq!(ok_get(&app, &uri).await["busy"], json!(true));
+    assert_eq!(
+        ok_post(
+            &app,
+            &format!("/v2/sessions/{session}/turns/t/cancel"),
+            Value::Null
+        )
+        .await["state"],
+        json!("TURN_STATE_CANCELLED")
+    );
+    drop(lease);
+    assert_ne!(ok_get(&app, &uri).await["busy"], json!(true));
+}
+
+async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
+    use hya_api::v2::{
+        InvokeGlobalBundleApiRequest, InvokeSessionBundleApiRequest,
+        bundle_api_client::BundleApiClient,
+    };
+
+    let state = hello_state().await.build();
+    let mut grpc = BundleApiClient::new(hya_backend::server::V2Grpc::new(state));
+
+    let global_req = || InvokeGlobalBundleApiRequest {
+        body_json: None,
+        bundle: "hya/workspace-files".into(),
+        method: "GET".into(),
+        path: "/fs/list".into(),
+        query: std::collections::HashMap::new(),
+        body: None,
+    };
+    let session_req = || InvokeSessionBundleApiRequest {
+        body_json: None,
+        session: hya_native_v3_wire::domain::SessionId::new().to_string(),
+        bundle: "hya/workspace-files".into(),
+        method: "GET".into(),
+        path: "/fs/list".into(),
+        query: std::collections::HashMap::new(),
+        body: None,
+    };
+
+    // x-hya-directory metadata is refused identically to HTTP directory_header_guard.
+    let mut g_dir = tonic::Request::new(global_req());
+    g_dir
+        .metadata_mut()
+        .insert("x-hya-directory", "/tmp".parse().unwrap());
+    let err = grpc.invoke_global_bundle_api(g_dir).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("x-hya-directory"));
+
+    let mut s_dir = tonic::Request::new(session_req());
+    s_dir
+        .metadata_mut()
+        .insert("x-hya-directory", "/tmp".parse().unwrap());
+    let err = grpc.invoke_session_bundle_api(s_dir).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(err.message().contains("x-hya-directory"));
+
+    // Disallowed Host metadata is refused with PermissionDenied.
+    let mut g_host = tonic::Request::new(global_req());
+    g_host
+        .metadata_mut()
+        .insert("host", "evil.example:8080".parse().unwrap());
+    let err = grpc.invoke_global_bundle_api(g_host).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    let mut s_host = tonic::Request::new(session_req());
+    s_host
+        .metadata_mut()
+        .insert("host", "evil.example:8080".parse().unwrap());
+    let err = grpc.invoke_session_bundle_api(s_host).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    // Relay-origin browser requests (Origin / Sec-Fetch-*) are refused with PermissionDenied.
+    let mut g_relay = tonic::Request::new(global_req());
+    g_relay
+        .extensions_mut()
+        .insert(hya_backend::server::Origin::Relay);
+    g_relay
+        .metadata_mut()
+        .insert("host", "127.0.0.1:8080".parse().unwrap());
+    g_relay
+        .metadata_mut()
+        .insert("origin", "https://evil.example".parse().unwrap());
+    let err = grpc.invoke_global_bundle_api(g_relay).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    let mut s_relay = tonic::Request::new(session_req());
+    s_relay
+        .extensions_mut()
+        .insert(hya_backend::server::Origin::Relay);
+    s_relay
+        .metadata_mut()
+        .insert("host", "127.0.0.1:8080".parse().unwrap());
+    s_relay
+        .metadata_mut()
+        .insert("sec-fetch-site", "cross-site".parse().unwrap());
+    let err = grpc.invoke_session_bundle_api(s_relay).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+}
+
+#[derive(Default)]
+struct RecordingWorkflowApiHandler {
+    seen: Mutex<Vec<Option<std::path::PathBuf>>>,
+}
+
+impl hya_backend::engine::BundleApiProvider for RecordingWorkflowApiHandler {
+    fn request<'a>(
+        &'a self,
+        request: hya_backend::engine::BundleApiRequest,
+    ) -> BoxFuture<'a, Result<hya_backend::engine::BundleApiReply, String>> {
+        Box::pin(async move {
+            let scope = request
+                .query
+                .get("directory")
+                .filter(|dir| !dir.is_empty())
+                .map(std::path::PathBuf::from);
+            self.seen.lock().unwrap().push(scope);
+            Ok(hya_backend::engine::BundleApiReply {
+                status: 200,
+                body: json!({ "workflows": [] }),
+            })
+        })
+    }
+}
+
+async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
+    let wf_api = Arc::new(RecordingWorkflowApiHandler::default());
+    let mcp_control =
+        crate::server::mcp_fixture::TestMcpControl::new(std::collections::BTreeMap::from([
+            (
+                "disabled".into(),
+                hya_backend::plugin::mcp::McpServerConfig {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "failed".into(),
+                hya_backend::plugin::mcp::McpServerConfig::default(),
+            ),
+        ]))
+        .await;
+    let state = hello_state().await.with_mcp_control(mcp_control).build();
+    let wf_bundle = support::fixture_catalogs::catalog("hya/workflow");
+    let wf_catalog =
+        hya_backend::bundle::BundleCatalog::from_verified_catalogs(&[wf_bundle]).unwrap();
+    let agent_catalog =
+        Arc::new(hya_backend::engine::AgentCatalog::new(Arc::new(wf_catalog)).unwrap());
+    let source = hya_backend::engine::RuntimeSource::new(
+        hya_backend::engine::RuntimeSourceId::bundle("hya/workflow"),
+        [0; 32],
+        Arc::new(()),
+        Vec::new(),
+    )
+    .with_apis(
+        vec![hya_backend::engine::SourceApi {
+            id: "list_workflows".to_owned(),
+            method: hya_backend::engine::ApiMethod::Get,
+            scope: hya_backend::engine::ApiScope::Global,
+            path: hya_backend::engine::ApiPathTemplate::parse("/workflows").unwrap(),
+            description: "List discovered workflow sources for a directory.".to_owned(),
+            request_schema: None,
+            response_schema: None,
+        }],
+        wf_api.clone(),
+    );
+    state
+        .engine
+        .runtime_registry()
+        .refresh(|candidate| {
+            candidate.replace_catalog(agent_catalog);
+            candidate.upsert_sources(vec![source])
+        })
+        .unwrap();
+    let app = router(state);
+
+    // MCP reports disabled & failed preparations.
+    let mcp = ok_get(&app, "/v2/mcp").await;
+    assert_eq!(
+        (&mcp["servers"][0]["name"], &mcp["servers"][0]["state"]),
+        (&json!("disabled"), &json!("MCP_SERVER_STATE_DISCONNECTED"))
+    );
+    assert_eq!(
+        (&mcp["servers"][1]["name"], &mcp["servers"][1]["state"]),
+        (&json!("failed"), &json!("MCP_SERVER_STATE_FAILED"))
+    );
+    assert!(
+        mcp["servers"][1]["error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+
+    // Runtime schemas generation-tagged table.
+    let schemas = ok_get(&app, "/v2/runtime/schemas").await;
+    assert_eq!(schemas["schemas"], json!([]));
+    assert!(schemas["generation"].is_u64());
+
+    // Projects ensure + VCS on non-git directory.
+    let root = support::tempdir("v1-proj");
+    let scope = root.to_string_lossy().into_owned();
+    assert!(
+        ok_get(&app, "/v2/projects").await["projects"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    let _ = ok_post(&app, "/v2/projects/ensure", json!({"path": scope})).await;
+    assert_eq!(
+        ok_get(&app, "/v2/projects").await["projects"][0]["roots"],
+        json!([scope])
+    );
+    let vcs = ok_get(&app, &format!("/v2/vcs?directory={}", enc(&scope))).await;
+    assert!(vcs["branch"].is_null() || vcs["branch"] == json!(""));
+    assert!(vcs["files"].as_array().is_none_or(Vec::is_empty));
+
+    // Workflows scope forwarding + refusal of removed x-hya-directory header.
+    let _ = ok_get(&app, "/v2/bundles/hya%2Fworkflow/api/workflows").await;
+    let field_dir = std::env::temp_dir().join("hya-v2-list-workflows-field");
+    let wf_uri = format!(
+        "/v2/bundles/hya%2Fworkflow/api/workflows?directory={}",
+        enc(&field_dir.to_string_lossy())
+    );
+    let _ = ok_get(&app, &wf_uri).await;
+    assert_eq!(
+        send_raw(
+            &app,
+            Method::GET,
+            &wf_uri,
+            &[("x-hya-directory", "/anywhere")],
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        wf_api.seen.lock().unwrap().as_slice(),
+        &[None, Some(field_dir)]
+    );
+
+    // PTY lifecycle: shells, create, get, connect-token, delete, 404.
+    assert!(
+        ok_get(&app, "/v2/pty/shells").await["shells"]
+            .as_array()
+            .is_none_or(|r| r.iter().all(|x| x.is_string()))
+    );
+    let id =
+        id_str(&ok_post(&app, "/v2/pty", json!({"shell": "/bin/sh", "cwd": scope})).await["id"]);
+    assert_eq!(
+        ok_get(&app, &format!("/v2/pty/{id}")).await["id"],
+        json!(id)
+    );
+    let tok = ok_post(&app, &format!("/v2/pty/{id}/connect-token"), Value::Null).await;
+    assert!(tok["token"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(tok["url"].as_str().is_some_and(|u| u.contains("/connect")));
+    let _ = ok_del(&app, &format!("/v2/pty/{id}")).await;
+    assert_err(
+        get_json(&app, &format!("/v2/pty/{id}")).await,
+        StatusCode::NOT_FOUND,
+        "not_found",
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+async fn pagination_preserves_contents_and_cursors() {
+    let app = router(hello_state().await.build());
+    let mut session = String::new();
+    for _ in 0..5 {
+        session = create_session(&app, &std::env::temp_dir()).await;
+    }
+    for _ in 0..3 {
+        run_prompt(&app, &session, "hello").await;
+    }
+
+    for (path, field) in [
+        ("/v2/sessions".to_owned(), "sessions"),
+        (format!("/v2/sessions/{session}/messages"), "messages"),
+    ] {
+        let rows = ok_get(&app, &path).await[field]
+            .as_array()
+            .cloned()
+            .unwrap();
+        for offset in [0, 2, 4, rows.len()] {
+            let cursor = hya_api::cursor::encode_offset(offset as u64);
+            let page = ok_get(&app, &format!("{path}?page.limit=2&page.cursor={cursor}")).await;
+            let expected: Vec<_> = rows.iter().skip(offset).take(2).cloned().collect();
+            assert_eq!(
+                page[field],
+                if expected.is_empty() {
+                    Value::Null
+                } else {
+                    json!(expected)
+                }
+            );
+            let next = offset + expected.len();
+            let more = next < rows.len();
+            assert_eq!(page["page"]["hasMore"].as_bool().unwrap_or(false), more);
+            assert_eq!(
+                page["page"]["nextCursor"].as_str().unwrap_or(""),
+                if more {
+                    hya_api::cursor::encode_offset(next as u64)
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+
+    let path = format!("/v2/sessions/{session}/events");
+    let all = ok_get(&app, &format!("{path}?includeRaw=true")).await;
+    let raw = all["rawEnvelopes"].as_array().unwrap();
+    let seq_of = |line: &Value| {
+        serde_json::from_str::<Value>(line.as_str().unwrap()).unwrap()["seq"]
+            .as_u64()
+            .unwrap()
+    };
+    for offset in [0, raw.len() / 2, raw.len().saturating_sub(1), raw.len()] {
+        let since = if offset == 0 {
+            0
+        } else {
+            seq_of(&raw[offset - 1])
+        };
+        let page = ok_get(
+            &app,
+            &format!("{path}?includeRaw=true&limit=1&sinceSeq={since}"),
+        )
+        .await;
+        let expected: Vec<_> = raw.iter().skip(offset).take(1).cloned().collect();
+        assert_eq!(
+            page["rawEnvelopes"],
+            if expected.is_empty() {
+                Value::Null
+            } else {
+                json!(expected)
+            }
+        );
+        let next = expected.first().map_or(since, seq_of);
+        let expected_events: Vec<_> = all["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                let s: u64 = e["seq"].as_str().unwrap().parse().unwrap();
+                s > since && s <= next
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            page["events"],
+            if expected_events.is_empty() {
+                Value::Null
+            } else {
+                json!(expected_events)
+            }
+        );
+        assert_eq!(
+            page["nextSeq"].as_str().unwrap().parse::<u64>().unwrap(),
+            next
+        );
+    }
+}
+
+async fn refresh_bundles_activates_only_the_named_session_tree() {
+    use hya_backend::bundle::{BundleCatalog, BundleSource, SourceFile};
+    use hya_backend::engine::AgentCatalog;
+
+    let state = hello_state().await.build();
+    let engine = Arc::clone(&state.engine);
+    let runtime = engine.runtime_registry();
+    let base = runtime.base_catalog();
+    let publish = |version: u8| {
+        let bundle = hya_backend::bundle::prepare::prepare_package(BundleSource::new(
+            "command-bundle",
+            vec![
+                SourceFile::new("bundle.yaml", format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/commands, version: {version}.0.0, publisher: acme }}\nassets: [{{ id: commands, path: commands.yaml }}, {{ id: greet, path: greet.md }}]")),
+                SourceFile::new("commands.yaml", "schema_version: 1\ncommands: [{ name: greet, description: Say hello, template: greet }]"),
+                SourceFile::new("greet.md", format!("Greeting {version} $ARGUMENTS")),
+            ],
+        )).unwrap();
+        let templates = hya_backend::server::commands_from_bundles(bundle.bundles()).unwrap();
+        runtime
+            .refresh(|candidate| {
+                let commands = BundleCatalog::from_verified_catalogs(&[&bundle]).unwrap();
+                let catalog =
+                    BundleCatalog::from_entries(base.bundles().entries().chain(commands.entries()))
+                        .unwrap();
+                candidate.replace_catalog(Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()));
+                candidate.upsert_sources(vec![
+                    hya_backend::engine::RuntimeSource::new(
+                        hya_backend::engine::RuntimeSourceId::bundle("acme/commands"),
+                        [version; 32],
+                        Arc::new(()),
+                        Vec::new(),
+                    )
+                    .with_commands(templates),
+                ])?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    publish(1);
+    let app = router(state);
+    let dir = support::tempdir("session-bundle-pin");
+    let target = create_session(&app, &dir).await;
+    let other = create_session(&app, &dir).await;
+    publish(2);
+
+    let template = |commands: Value| {
+        commands["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == "greet")
+            .unwrap()["template"]
+            .clone()
+    };
+    let target_url = format!("/v2/sessions/{target}");
+    let target_commands = format!("/v2/commands?session={target}");
+    let other_commands = format!("/v2/commands?session={other}");
+    assert_eq!(
+        template(ok_get(&app, "/v2/commands").await),
+        "Greeting 2 $ARGUMENTS"
+    );
+    assert_eq!(
+        template(ok_get(&app, &target_commands).await),
+        "Greeting 1 $ARGUMENTS"
+    );
+    assert_eq!(ok_get(&app, &target_url).await["bundlesOutdated"], true);
+    let listed = ok_get(&app, "/v2/sessions").await;
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["id"] == target && row["bundlesOutdated"] == true })
+    );
+
+    // A refresh without a session publishes the catalog without re-pinning.
+    ok_post(&app, "/v2/bundles:refresh", json!({})).await;
+    assert_eq!(ok_get(&app, &target_url).await["bundlesOutdated"], true);
+    let refreshed = ok_post(&app, "/v2/bundles:refresh", json!({ "session": target })).await;
+    assert!(
+        refreshed["bundles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|bundle| bundle["id"] == "acme/commands" && bundle["version"] == "2.0.0")
+    );
+    assert_eq!(refreshed["sessionIdleSecs"], "3600");
+    assert_ne!(ok_get(&app, &target_url).await["bundlesOutdated"], true);
+    assert_eq!(
+        template(ok_get(&app, &target_commands).await),
+        "Greeting 2 $ARGUMENTS"
+    );
+    assert_eq!(
+        template(ok_get(&app, &other_commands).await),
+        "Greeting 1 $ARGUMENTS"
+    );
+    assert_eq!(
+        ok_get(&app, &format!("/v2/sessions/{other}")).await["bundlesOutdated"],
+        true
+    );
+    let other_id = other.parse().unwrap();
+    let lease = engine.try_begin_session_turn(other_id).await.unwrap();
+    ok_post(&app, "/v2/bundles:refresh", json!({ "session": other })).await;
+    assert_eq!(
+        template(ok_get(&app, &other_commands).await),
+        "Greeting 1 $ARGUMENTS"
+    );
+    drop(lease);
+    assert_eq!(
+        template(ok_get(&app, &other_commands).await),
+        "Greeting 1 $ARGUMENTS"
+    );
+
+    let turn = crate::server::harness::start_turn(
+        &app,
+        &other,
+        json!({"command": {"command": "greet", "arguments": "Sam"}}),
+    )
+    .await;
+    let completed = crate::server::harness::wait_turn(&app, &other, &turn).await;
+    assert_eq!(completed["state"], "TURN_STATE_FINISHED");
+    let messages = ok_get(&app, &format!("/v2/sessions/{other}/messages")).await;
+    assert!(
+        messages.to_string().contains("Greeting 2 Sam"),
+        "{messages}"
+    );
+}
+
+async fn tui_hydrate_and_tail_before_message_pagination() {
+    let provider = FakeProvider::scripted_turns(vec![
+        vec![
+            FakeStep::Text("reply one".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+        vec![
+            FakeStep::Text("reply two".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+        vec![
+            FakeStep::Text("reply three".into()),
+            FakeStep::Finish(FinishReason::Stop),
+        ],
+    ]);
+    let app = router(state_with_provider(provider).await.build());
+    let dir = std::env::temp_dir().join(format!(
+        "hya-hydrate-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_str = dir.to_string_lossy().into_owned();
+
+    // 1. Cold fresh-directory hydration ensures project + creates initial ephemeral session in ONE RPC.
+    let first = ok_post(
+        &app,
+        "/v2/tui-hydrate",
+        json!({
+            "directory": dir_str,
+            "ensureProject": true,
+            "createEphemeralIfNone": true,
+            "tailMessages": 2,
+        }),
+    )
+    .await;
+    assert_eq!(first["trusted"], json!(true));
+    assert_eq!(first["projectCreated"], json!(true));
+    assert_eq!(first["initialSessionCreated"], json!(true));
+    let project_id = id_str(&first["activeProject"]["id"]);
+    let session_id = id_str(&first["initialSession"]["id"]);
+    assert!(!project_id.is_empty());
+    assert!(!session_id.is_empty());
+    assert!(
+        first["bootstrap"]["models"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty())
+    );
+    assert!(
+        first["permissionModes"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty())
+    );
+    assert!(
+        first["projects"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|row| row["id"] == project_id))
+    );
+    assert!(
+        first["sessions"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|row| row["id"] == session_id))
+    );
+
+    // 2. Run 3 turns (6 messages total) so we can verify tailMessages + reverse `before` pagination.
+    run_prompt(&app, &session_id, "first prompt").await;
+    run_prompt(&app, &session_id, "second prompt").await;
+    run_prompt(&app, &session_id, "third prompt").await;
+
+    // 3. Re-hydrate: resumes the now-durable session with only the last 2 messages + older cursor.
+    let second = ok_post(
+        &app,
+        "/v2/tui-hydrate",
+        json!({
+            "directory": dir_str,
+            "ensureProject": true,
+            "createEphemeralIfNone": true,
+            "tailMessages": 2,
+        }),
+    )
+    .await;
+    assert!(!second["projectCreated"].as_bool().unwrap_or(false));
+    assert_eq!(second["initialSessionResumed"], json!(true));
+    assert_eq!(second["initialSession"]["id"], json!(session_id));
+    assert_eq!(second["hasOlderMessages"], json!(true));
+    let tail = second["initialMessages"].as_array().unwrap();
+    assert_eq!(tail.len(), 2);
+    assert!(tail[0].to_string().contains("third prompt"), "{tail:?}");
+    assert!(tail[1].to_string().contains("reply three"), "{tail:?}");
+
+    // 4. Walk backwards with `ListMessages?before=<cursor>&page.limit=2`.
+    let cursor1 = second["olderMessagesCursor"].as_str().unwrap();
+    assert!(!cursor1.is_empty());
+    let older1 = ok_get(
+        &app,
+        &format!(
+            "/v2/sessions/{session_id}/messages?before={}&page.limit=2",
+            enc(cursor1)
+        ),
+    )
+    .await;
+    assert_eq!(older1["page"]["hasMore"], json!(true));
+    let older1_msgs = older1["messages"].as_array().unwrap();
+    assert_eq!(older1_msgs.len(), 2);
+    assert!(
+        older1_msgs[0].to_string().contains("second prompt"),
+        "{older1_msgs:?}"
+    );
+    assert!(
+        older1_msgs[1].to_string().contains("reply two"),
+        "{older1_msgs:?}"
+    );
+
+    let cursor2 = older1["page"]["nextCursor"].as_str().unwrap();
+    let older2 = ok_get(
+        &app,
+        &format!(
+            "/v2/sessions/{session_id}/messages?before={}&page.limit=2",
+            enc(cursor2)
+        ),
+    )
+    .await;
+    assert!(!older2["page"]["hasMore"].as_bool().unwrap_or(false));
+    let older2_msgs = older2["messages"].as_array().unwrap();
+    assert_eq!(older2_msgs.len(), 2);
+    assert!(
+        older2_msgs[0].to_string().contains("first prompt"),
+        "{older2_msgs:?}"
+    );
+    assert!(
+        older2_msgs[1].to_string().contains("reply one"),
+        "{older2_msgs:?}"
+    );
+
+    // 5. Direct `?tail=2` returns the same trailing slice.
+    let direct_tail = ok_get(&app, &format!("/v2/sessions/{session_id}/messages?tail=2")).await;
+    assert_eq!(direct_tail["page"]["hasMore"], json!(true));
+    assert_eq!(direct_tail["messages"].as_array().unwrap().len(), 2);
+    assert!(
+        direct_tail["messages"][0]
+            .to_string()
+            .contains("third prompt")
+    );
+
+    // 6. Remote mode skips local project ensure and session auto-creation.
+    let remote = ok_post(
+        &app,
+        "/v2/tui-hydrate",
+        json!({
+            "directory": dir_str,
+            "remote": true,
+            "ensureProject": true,
+            "createEphemeralIfNone": true,
+        }),
+    )
+    .await;
+    assert_eq!(remote["trusted"], json!(true));
+    assert!(remote.get("activeProject").is_none());
+    assert!(remote.get("initialSession").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn v2_api_core_suite_1() {
+    process_config_catalog_and_logs_answer().await;
+    session_crud_defaults_and_error_model().await;
+    turn_lifecycle_busy_cancel_and_replay().await;
+    grpc_bundle_api_enforces_directory_header_host_and_relay_guards().await;
+}
+
+#[tokio::test]
+async fn v2_api_core_suite_2() {
+    catalog_mcp_vcs_workflows_pty_and_runtime_schemas().await;
+    pagination_preserves_contents_and_cursors().await;
+    refresh_bundles_activates_only_the_named_session_tree().await;
+    tui_hydrate_and_tail_before_message_pagination().await;
+}

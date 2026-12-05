@@ -1,0 +1,713 @@
+use super::Emit;
+use crate::{
+    core_kernel::error::CoreError,
+    provider::{EventStream, ProviderError, router::BatchEventStream},
+    tool::deadline::{RunDeadline, Stage},
+};
+use futures::{FutureExt, StreamExt, future::BoxFuture};
+use hya_native_v3_wire::domain::{
+    Event as E, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
+    UsagePurpose,
+};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, VecDeque},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::time::{Instant, Sleep};
+use tokio_util::sync::CancellationToken;
+const LIVE_INTERVAL: Duration = Duration::from_millis(17);
+pub struct ToolCall {
+    pub part: PartId,
+    pub call: ToolCallId,
+    pub name: String,
+    pub input: Value,
+    pub raw_input: Option<Arc<str>>,
+}
+impl ToolCall {
+    #[must_use]
+    pub fn result_event(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        output: Value,
+        time_ms: u64,
+    ) -> E {
+        E::ToolResult {
+            session,
+            message,
+            part: self.part,
+            call: self.call,
+            output,
+            time_ms,
+            authorization: None,
+        }
+    }
+    #[must_use]
+    pub fn error_event(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        message_text: String,
+        value: Option<Value>,
+    ) -> E {
+        E::ToolError {
+            session,
+            message,
+            part: self.part,
+            call: self.call,
+            message_text,
+            value,
+            authorization: None,
+        }
+    }
+}
+pub struct Round {
+    pub tool_calls: Vec<ToolCall>,
+    pub finish: FinishReason,
+    pub tokens: Option<TokenUsage>,
+    pub deadline_cut: Option<DeadlineCut>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadlineCut {
+    pub stage: Stage,
+    pub reasoning: String,
+}
+pub struct Failure {
+    pub error: CoreError,
+    pub step_started: bool,
+    pub saw_tool_call: bool,
+    pub saw_text: bool,
+}
+pub trait CompleteText: Send + Sync {
+    fn complete<'a>(
+        &'a self,
+        session: SessionId,
+        message: MessageId,
+        part: PartId,
+        text: String,
+    ) -> BoxFuture<'a, Option<String>>;
+}
+#[derive(Default)]
+struct State {
+    calls: Vec<ToolCall>,
+    text: Vec<(PartId, String)>,
+    reasoning: Vec<(PartId, String)>,
+    tool_in: HashMap<PartId, String>,
+    reasoned: Vec<String>,
+    replayable: Vec<PartId>,
+    finish: Option<FinishReason>,
+    tokens: Option<TokenUsage>,
+    saw_text: bool,
+    saw_text_part: bool,
+    saw_tool: bool,
+    saw_reason: bool,
+    cut: Option<DeadlineCut>,
+}
+impl State {
+    fn cut_deadline(&mut self, stage: Stage) {
+        let parts = self
+            .reasoned
+            .iter()
+            .chain(self.reasoning.iter().map(|(_, t)| t));
+        let reasoning = parts
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.cut = Some(DeadlineCut { stage, reasoning });
+        self.finish = Some(FinishReason::Stop);
+    }
+    fn persist_open(&mut self, s: SessionId, m: MessageId, batch: &mut Vec<E>) {
+        for (p, t) in std::mem::take(&mut self.text) {
+            close_text(s, m, p, t, batch);
+        }
+        for (p, t) in std::mem::take(&mut self.reasoning) {
+            close_reason(s, m, p, t, None, batch);
+        }
+    }
+}
+fn close_text(
+    session: SessionId,
+    message: MessageId,
+    part: PartId,
+    text: String,
+    out: &mut Vec<E>,
+) {
+    out.push(E::TextReplace {
+        session,
+        message,
+        part,
+        text,
+    });
+    out.push(E::TextEnd {
+        session,
+        message,
+        part,
+    });
+}
+fn close_reason(
+    session: SessionId,
+    message: MessageId,
+    part: PartId,
+    text: String,
+    provider_data: Option<Value>,
+    out: &mut Vec<E>,
+) {
+    out.push(E::ReasoningReplace {
+        session,
+        message,
+        part,
+        text,
+    });
+    out.push(E::ReasoningEnd {
+        session,
+        message,
+        part,
+        provider_data,
+    });
+}
+fn open_push(list: &mut [(PartId, String)], part: PartId, d: &str) {
+    if let Some((_, b)) = list.iter_mut().find(|(id, _)| *id == part) {
+        b.push_str(d);
+    }
+}
+fn open_take(list: &mut Vec<(PartId, String)>, part: PartId) -> Option<String> {
+    list.iter()
+        .position(|(id, _)| *id == part)
+        .map(|i| list.remove(i).1)
+}
+#[allow(clippy::too_many_arguments)]
+pub async fn collect(
+    emit: &dyn Emit,
+    complete: Option<&dyn CompleteText>,
+    session: SessionId,
+    message: MessageId,
+    step: u32,
+    model: &ModelRef,
+    stream: EventStream,
+    cancel: &CancellationToken,
+) -> Result<Round, Failure> {
+    let st = Box::pin(stream.map(|i| i.map(|e| vec![e])));
+    collect_batches(emit, complete, session, message, step, model, st, cancel).await
+}
+#[allow(clippy::too_many_arguments)]
+pub async fn collect_batches(
+    emit: &dyn Emit,
+    complete: Option<&dyn CompleteText>,
+    session: SessionId,
+    message: MessageId,
+    step: u32,
+    model: &ModelRef,
+    stream: BatchEventStream,
+    cancel: &CancellationToken,
+) -> Result<Round, Failure> {
+    let mut b = State::default();
+    let mut res = drain(emit, complete, (session, message), stream, &mut b, cancel).await;
+    if let Some(tokens) = b.tokens.filter(|u| !u.is_zero()) {
+        let ev = E::UsageRecorded {
+            session,
+            message: Some(message),
+            step: Some(step),
+            model: model.clone(),
+            purpose: UsagePurpose::Turn,
+            tokens,
+        };
+        match (&res, emit.emit(session, vec![ev]).await) {
+            (Ok(()), Err(e)) => res = Err(e),
+            (Err(_), Err(e)) => {
+                tracing::warn!(%session, "usage record for failed round not appended: {e:#}")
+            }
+            (_, Ok(())) => {}
+        }
+    }
+    match res {
+        Ok(()) => Ok(Round {
+            tool_calls: b.calls,
+            finish: b.finish.unwrap_or(FinishReason::Stop),
+            tokens: b.tokens,
+            deadline_cut: b.cut,
+        }),
+        Err(error) => Err(Failure {
+            error,
+            step_started: true,
+            saw_tool_call: !b.calls.is_empty(),
+            saw_text: b.saw_text,
+        }),
+    }
+}
+#[derive(Default)]
+struct Live {
+    next_at: Option<Instant>,
+    pending: VecDeque<(PartId, E)>,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+impl Live {
+    fn fields(ev: &mut E) -> (PartId, &mut String) {
+        match ev {
+            E::TextDelta { part, delta, .. }
+            | E::ReasoningDelta { part, delta, .. }
+            | E::ToolInputDelta { part, delta, .. } => (*part, delta),
+            _ => unreachable!("expected live delta"),
+        }
+    }
+    fn push(&mut self, emit: &dyn Emit, mut ev: E) {
+        let (part, delta) = Self::fields(&mut ev);
+        if delta.is_empty() {
+            return;
+        }
+        if let Some((_, buf)) = self.pending.iter_mut().find(|(id, _)| *id == part) {
+            Self::fields(buf).1.push_str(delta);
+            return;
+        }
+        self.pending.push_back((part, ev));
+        if self.pending.len() == 1 {
+            match self.next_at {
+                Some(at) if Instant::now() < at => self.arm(at),
+                _ => self.emit_next(emit),
+            }
+        }
+    }
+    fn emit_next(&mut self, emit: &dyn Emit) {
+        if let Some((_, ev)) = self.pending.pop_front() {
+            self.publish(emit, ev);
+        }
+    }
+    fn flush_part(&mut self, emit: &dyn Emit, part: PartId) {
+        let pos = self.pending.iter().position(|(id, _)| *id == part);
+        match pos.and_then(|i| self.pending.remove(i)) {
+            Some((_, E::ToolInputDelta { .. })) if self.pending.is_empty() => self.sleep = None,
+            Some((_, E::ToolInputDelta { .. })) | None => {}
+            Some((_, ev)) => self.publish(emit, ev),
+        }
+    }
+    fn flush_all(&mut self, emit: &dyn Emit) {
+        let mut pubbed = false;
+        for (_, ev) in self.pending.drain(..) {
+            if !matches!(ev, E::ToolInputDelta { .. }) {
+                emit.live(ev);
+                pubbed = true;
+            }
+        }
+        if pubbed {
+            self.next_at = Some(Instant::now() + LIVE_INTERVAL);
+        }
+        self.sleep = None;
+    }
+    fn publish(&mut self, emit: &dyn Emit, ev: E) {
+        emit.live(ev);
+        let at = Instant::now() + LIVE_INTERVAL;
+        self.next_at = Some(at);
+        if self.pending.is_empty() {
+            self.sleep = None;
+        } else {
+            self.arm(at);
+        }
+    }
+    fn arm(&mut self, at: Instant) {
+        match &mut self.sleep {
+            Some(s) => s.as_mut().reset(at),
+            None => self.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+        }
+    }
+}
+async fn drain(
+    emit: &dyn Emit,
+    complete: Option<&dyn CompleteText>,
+    (s, m): (SessionId, MessageId),
+    mut stream: BatchEventStream,
+    b: &mut State,
+    cancel: &CancellationToken,
+) -> Result<(), CoreError> {
+    let mut cp: Option<(&RunDeadline, Stage, Pin<Box<Sleep>>)> = None;
+    let (mut expired, mut live, mut batch) = (None, Live::default(), Vec::new());
+    'reads: loop {
+        if b.saw_text_part || b.saw_tool || b.finish.is_some() {
+            (cp, expired) = (None, None);
+        }
+        let item = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                b.finish = Some(FinishReason::Cancelled);
+                break;
+            }
+            Some(stage) = async {
+                let (dl, next, sl) = cp.as_mut()?;
+                sl.await;
+                Some(dl.stage().max(*next).min(Stage::Final))
+            }, if cp.is_some() && expired.is_none() => {
+                expired = Some((stage, 16usize));
+                continue;
+            }
+            Some(()) = async { live.sleep.as_mut()?.await; Some(()) }, if live.sleep.is_some() => {
+                live.emit_next(emit);
+                continue;
+            }
+            ready = async {
+                if let Some((_, left)) = &mut expired {
+                    if *left == 0 { return None; }
+                    *left -= 1;
+                    stream.next().now_or_never()
+                } else {
+                    Some(stream.next().await)
+                }
+            } => match ready {
+                Some(Some(item)) => item,
+                Some(None) => break,
+                None => {
+                    if let Some((stage, _)) = expired { b.cut_deadline(stage); }
+                    break;
+                }
+            }
+        };
+        let events = match item {
+            Ok(evs) => evs,
+            Err(ProviderError::StreamInterrupted(e)) if b.finish.is_some() => {
+                tracing::warn!(session = %s, "stream broke after final frame: {e}");
+                break;
+            }
+            Err(error) => {
+                live.flush_all(emit);
+                b.persist_open(s, m, &mut batch);
+                if !batch.is_empty() {
+                    emit.emit(s, batch).await?;
+                }
+                return Err(error.into());
+            }
+        };
+        for event in events {
+            if cancel.is_cancelled() {
+                b.finish = Some(FinishReason::Cancelled);
+                break 'reads;
+            }
+            match event {
+                E::MessageFinished { finish, tokens, .. } => {
+                    b.finish = Some(finish);
+                    if let Some(u) = tokens {
+                        b.tokens.get_or_insert_with(TokenUsage::default).merge(u);
+                    }
+                }
+                E::TextStart { part, .. } => {
+                    b.saw_text_part = true;
+                    b.text.push((part, String::new()));
+                    emit.live(event.clone());
+                    batch.push(event);
+                }
+                E::TextDelta {
+                    part, ref delta, ..
+                } => {
+                    b.saw_text_part = true;
+                    b.saw_text |= !delta.is_empty();
+                    open_push(&mut b.text, part, delta);
+                    live.push(emit, event);
+                }
+                E::TextEnd { part, .. } => {
+                    live.flush_part(emit, part);
+                    let Some(mut body) = open_take(&mut b.text, part) else {
+                        emit.live(event);
+                        continue;
+                    };
+                    if let Some(c) = complete
+                        && let Some(rep) = c.complete(s, m, part, body.clone()).await
+                    {
+                        b.saw_text |= !rep.is_empty();
+                        let text = rep.clone();
+                        emit.live(E::TextReplace {
+                            session: s,
+                            message: m,
+                            part,
+                            text,
+                        });
+                        body = rep;
+                    }
+                    emit.live(event);
+                    close_text(s, m, part, body, &mut batch);
+                    let ready = |sl: &mut Pin<Box<Sleep>>| sl.as_mut().now_or_never().is_some();
+                    if complete.is_some()
+                        && !cancel.is_cancelled()
+                        && live.sleep.as_mut().is_some_and(ready)
+                    {
+                        live.emit_next(emit);
+                    }
+                }
+                E::ToolInputStart { .. } => {
+                    live.flush_all(emit);
+                    b.saw_tool = true;
+                    emit.live(event.clone());
+                    batch.push(event);
+                }
+                E::ToolInputDelta {
+                    part, ref delta, ..
+                } => {
+                    b.tool_in.entry(part).or_default().push_str(delta);
+                    live.push(emit, event);
+                }
+                E::ReasoningStart { part, .. } => {
+                    live.flush_all(emit);
+                    b.reasoning.push((part, String::new()));
+                    emit.live(event.clone());
+                    batch.push(event);
+                }
+                E::ReasoningDelta {
+                    part, ref delta, ..
+                } => {
+                    if !(delta.is_empty()
+                        || b.finish.is_some()
+                        || b.saw_reason
+                        || b.saw_text_part
+                        || b.saw_tool)
+                    {
+                        b.saw_reason = true;
+                        cp = crate::tool::deadline::current().and_then(|dl| {
+                            let (delay, stage) = dl.next_checkpoint(s)?;
+                            let left = dl.remaining().saturating_sub(dl.final_window()) / 2;
+                            let cap =
+                                (stage == Stage::WrapUp).then(|| left.min(Duration::from_secs(90)));
+                            let wait = delay.max(dl.reasoning_grace()).max(cap.unwrap_or_default());
+                            Some((dl, stage, Box::pin(tokio::time::sleep(wait))))
+                        });
+                    }
+                    open_push(&mut b.reasoning, part, delta);
+                    live.push(emit, event);
+                }
+                E::ReasoningEnd {
+                    part,
+                    provider_data,
+                    ..
+                } => {
+                    live.flush_part(emit, part);
+                    let body = open_take(&mut b.reasoning, part).unwrap_or_default();
+                    b.reasoned.push(body.clone());
+                    if provider_data.is_some() {
+                        b.replayable.push(part);
+                    }
+                    close_reason(s, m, part, body, provider_data, &mut batch);
+                }
+                E::ToolCallRequested {
+                    part,
+                    call,
+                    ref name,
+                    ref input,
+                    ..
+                } => {
+                    b.saw_tool = true;
+                    live.flush_part(emit, part);
+                    let raw = b.tool_in.remove(&part).filter(|r| !r.trim().is_empty());
+                    let (name, input) = (name.to_string(), input.clone());
+                    let raw_input = raw.map(Into::into);
+                    b.calls.push(ToolCall {
+                        part,
+                        call,
+                        name,
+                        input,
+                        raw_input,
+                    });
+                    batch.push(event);
+                }
+                ev => {
+                    live.flush_all(emit);
+                    batch.push(ev);
+                }
+            }
+        }
+    }
+    live.flush_all(emit);
+    b.persist_open(s, m, &mut batch);
+    if b.cut.is_some() && !b.replayable.is_empty() {
+        batch.extend(b.replayable.iter().map(|&part| E::ReasoningEnd {
+            session: s,
+            message: m,
+            part,
+            provider_data: None,
+        }));
+    }
+    if !b.calls.is_empty() && b.finish != Some(FinishReason::Cancelled) {
+        emit.emit_before_tools(s, batch).await?;
+    } else if !batch.is_empty() {
+        emit.emit(s, batch).await?;
+    }
+    Ok(())
+}
+pub fn system_message_events(session: SessionId, message: MessageId, text: String) -> Vec<E> {
+    let part = PartId::new();
+    vec![
+        E::MessageStarted {
+            session,
+            message,
+            role: Role::System,
+            agent: None,
+            model: None,
+        },
+        E::TextStart {
+            session,
+            message,
+            part,
+        },
+        E::TextDelta {
+            session,
+            message,
+            part,
+            delta: text,
+        },
+        E::TextEnd {
+            session,
+            message,
+            part,
+        },
+        E::MessageFinished {
+            session,
+            message,
+            role: Role::System,
+            finish: FinishReason::Stop,
+            tokens: None,
+            cause: None,
+        },
+    ]
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::{E as Event, *};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Sink {
+        durable: Mutex<Vec<Event>>,
+        live: Mutex<Vec<Event>>,
+    }
+    impl Emit for Sink {
+        fn emit<'a>(
+            &'a self,
+            _: SessionId,
+            evs: Vec<Event>,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move {
+                self.durable.lock().unwrap().extend(evs);
+                Ok(())
+            })
+        }
+        fn emit_before_tools<'a>(
+            &'a self,
+            _: SessionId,
+            evs: Vec<Event>,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move {
+                self.durable.lock().unwrap().extend(evs);
+                Ok(())
+            })
+        }
+        fn live(&self, ev: Event) {
+            self.live.lock().unwrap().push(ev);
+        }
+    }
+    struct Upper;
+    impl CompleteText for Upper {
+        fn complete<'a>(
+            &'a self,
+            _: SessionId,
+            _: MessageId,
+            _: PartId,
+            t: String,
+        ) -> BoxFuture<'a, Option<String>> {
+            Box::pin(async move { Some(t.to_uppercase()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_coalesces_live_deltas_runs_complete_hook_and_records_usage() {
+        let (s, m, p, tp, c) = (
+            SessionId::new(),
+            MessageId::new(),
+            PartId::new(),
+            PartId::new(),
+            ToolCallId::new(),
+        );
+        let events = vec![Ok(vec![
+            Event::TextStart {
+                session: s,
+                message: m,
+                part: p,
+            },
+            Event::TextDelta {
+                session: s,
+                message: m,
+                part: p,
+                delta: "he".into(),
+            },
+            Event::TextDelta {
+                session: s,
+                message: m,
+                part: p,
+                delta: "llo".into(),
+            },
+            Event::TextEnd {
+                session: s,
+                message: m,
+                part: p,
+            },
+            Event::ToolInputStart {
+                session: s,
+                message: m,
+                part: tp,
+                call: c,
+                name: "read".into(),
+            },
+            Event::ToolInputDelta {
+                session: s,
+                message: m,
+                part: tp,
+                call: c,
+                name: "read".into(),
+                delta: "{\"a\":1}".into(),
+            },
+            Event::ToolCallRequested {
+                session: s,
+                message: m,
+                part: tp,
+                call: c,
+                name: "read".into(),
+                input: serde_json::json!({"a":1}),
+                provider_data: None,
+            },
+            Event::MessageFinished {
+                session: s,
+                message: m,
+                role: Role::Assistant,
+                finish: FinishReason::ToolCalls,
+                tokens: Some(TokenUsage {
+                    input: 10,
+                    output: 4,
+                    ..Default::default()
+                }),
+                cause: None,
+            },
+        ])];
+        let sink = Sink::default();
+        let Ok(round) = collect_batches(
+            &sink,
+            Some(&Upper),
+            s,
+            m,
+            0,
+            &ModelRef::new("p/m"),
+            Box::pin(futures::stream::iter(events)),
+            &CancellationToken::new(),
+        )
+        .await
+        else {
+            panic!("round failed");
+        };
+        assert_eq!(round.finish, FinishReason::ToolCalls);
+        assert_eq!(round.tool_calls.len(), 1);
+        assert_eq!(round.tool_calls[0].raw_input.as_deref(), Some("{\"a\":1}"));
+        let dur = sink.durable.lock().unwrap();
+        assert!(
+            dur.iter()
+                .any(|e| matches!(e, Event::TextReplace { text, .. } if text == "HELLO"))
+        );
+        assert!(dur.iter().any(|e| matches!(e, Event::UsageRecorded { .. })));
+    }
+}

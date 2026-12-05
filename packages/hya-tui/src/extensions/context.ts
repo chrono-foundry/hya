@@ -1,134 +1,26 @@
-/**
- * The host state extensions read (`ExtensionContext`), before permission
- * scoping (wire.ts `scopeContext`). The sections behind the built-in panes
- * (`sessions`, `projects`, `todos`, `status`) carry what those panes showed
- * when the TUI drew them itself; hya/basic-tui-components draws them now.
- */
 import { contextUsage, modelEffortLabel, modelReference, sessionTokens, todoStatusText, webLabel } from "../state/format"
 import { effectiveMode, modeDisplay } from "../state/modes"
-import { waitingKind } from "../state/prompts"
 import { sessionsInScope } from "../state/projects"
+import { waitingKind } from "../state/prompts"
 import { forkSourceText } from "../state/revert"
 import type { AppState } from "../state/store"
-import { isJson, type ExtensionContext, type JsonValue } from "./wire"
 import { tuiVersion } from "../version"
+import { defined, isJson, type ExtensionContext, type JsonValue } from "./wire"
 
-/** What the context needs from outside the store: the shown server, and the status items extensions contribute. */
-export interface ExtensionStatusFeed {
-  readonly server: string
-  readonly items: readonly { readonly label: string; readonly text: string; readonly priority: number }[]
-}
-
-const hostOf = (url: string): string => url.replace(/^https?:\/\//, "").replace(/\/$/, "")
-type TodoStatus = NonNullable<ExtensionContext["todos"]>[number]["status"]
-const todoStatuses: readonly string[] = ["pending", "in_progress", "blocked", "completed"] satisfies TodoStatus[]
-const isTodoStatus = (status: string): status is TodoStatus => todoStatuses.includes(status)
-
-function sessionsSection(state: AppState): NonNullable<ExtensionContext["sessions"]> {
-  const items = sessionsInScope(state.sessions, state.activeProjectId, false).map((row) => ({
-    id: row.id,
-    ...(row.title ? { title: row.title } : {}),
-    agent: row.agent,
-    temporary: row.kind === "SESSION_KIND_TEMPORARY",
-    archived: row.archived === true,
-    busy: row.busy === true,
-    waiting: Boolean(waitingKind(state.interactions, row.id)),
-    ...(row.parent ? { parent: row.parent } : {}),
-    ...(Number.isFinite(Date.parse(row.timeCreated ?? "")) ? { created: Date.parse(row.timeCreated ?? "") } : {}),
-  }))
-  return { ready: state.ready, ...(state.selected ? { selected: state.selected.id } : {}), items }
-}
-
-function statusSection(state: AppState, feed: ExtensionStatusFeed): NonNullable<ExtensionContext["status"]> {
-  const mode = modeDisplay(effectiveMode(state), state.permissionModes)
-  const session = state.selected
-  const usage = session ? contextUsage(state) : undefined
-  const tokens = session ? sessionTokens(session.usage) : undefined
-  const forked = session ? forkSourceText(session.forkedFrom, state.sessions) : undefined
-  const done = state.todos.filter((item) => todoStatusText(item.status) === "completed").length
-  return {
-    ready: state.ready,
-    ...(state.vim ? { vim: { normal: state.vimMode === "normal", ...(state.vimPending ? { pending: state.vimPending } : {}) } } : {}),
-    mode: { text: mode.text, tone: mode.tone === "error" ? "error" : mode.tone === "accent" ? "accent" : "strong" },
-    ...(session ? {
-      session: {
-        id: session.id,
-        ...(session.title ? { title: session.title } : {}),
-        agent: session.agent,
-        ...(forked ? { forked } : {}),
-        model: modelEffortLabel(session),
-        modelShort: modelEffortLabel(session, true),
-        messages: state.mergedTranscript.length,
-        ...(session.workdir ? { workdir: session.workdir } : {}),
-        ...(usage ? { context: usage } : {}),
-        ...(tokens === undefined ? {} : { tokens }),
-      },
-    } : {}),
-    ...(state.gitBranch ? { branch: state.gitBranch } : {}),
-    ...(state.todos.length ? { todos: { done, total: state.todos.length } } : {}),
-    items: feed.items,
-    server: hostOf(feed.server),
-    ...(state.web ? { web: { ...(state.web.url ? { host: hostOf(state.web.url) } : {}), label: webLabel(state.web) ?? "" } } : {}),
-    versions: { tui: tuiVersion, ...(state.serverVersion ? { backend: state.serverVersion } : {}) },
-    connection: state.backendStopped ? "stopped" : state.connected ? "connected" : "disconnected",
-  }
-}
-
-function extensionStateSection(raw: Record<string, unknown> | undefined): Readonly<Record<string, JsonValue>> | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
-  const out: Record<string, JsonValue> = {}
-  let count = 0
-  for (const [bundleId, value] of Object.entries(raw)) {
-    if (isJson(value)) {
-      out[bundleId] = value
-      count += 1
-    }
-  }
-  return count > 0 ? out : undefined
-}
-
-/** The complete host context; `scopeContext` drops what an extension's permissions do not grant. */
+export interface ExtensionStatusFeed { readonly server: string; readonly items: readonly { readonly label: string; readonly text: string; readonly priority: number }[] }
+const hostOf = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/$/, ""), todoStatuses: readonly string[] = ["pending", "in_progress", "blocked", "completed"]
 export function extensionContext(state: AppState, terminal: { width: number; height: number }, feed: ExtensionStatusFeed): ExtensionContext {
-  const session = state.selected
-  const project = state.projects.find((row) => row.id === state.activeProjectId)
-  const directory = session?.workdir || project?.roots[0] || ""
-  const model = session ? modelReference(session) : undefined
-  const extensionState = extensionStateSection(session?.extensions)
-  return {
+  const s = state.selected, proj = state.projects.find((r) => r.id === state.activeProjectId), dir = s?.workdir || proj?.roots[0] || "", mode = modeDisplay(effectiveMode(state), state.permissionModes), extRaw = s?.extensions && typeof s.extensions === "object" && !Array.isArray(s.extensions) ? Object.entries(s.extensions).filter(([, v]) => isJson(v)) : []
+  return defined({
     terminal: { columns: terminal.width, rows: terminal.height },
-    ...(session ? {
-      session: {
-        id: session.id, busy: state.running, agent: session.agent,
-        ...(session.title ? { title: session.title } : {}),
-        ...(model ? { model } : {}),
-        ...(session.permissionMode ? { mode: session.permissionMode } : {}),
-        ...(session.workdir ? { workdir: session.workdir } : {}),
-      },
-      transcript: state.mergedTranscript.slice(-50).map((message) => ({
-        role: message.role.replace(/^ROLE_/, "").toLowerCase(),
-        text: (message.parts ?? []).map((part) => part.text?.text ?? "").join("").slice(0, 4_000),
-      })),
-    } : {}),
-    ...(directory ? { workspace: { directory, ...(project ? { project: { id: project.id, name: project.name } } : {}) } } : {}),
-    ...(state.vcs ? {
-      git: {
-        ...(state.vcs.branch ? { branch: state.vcs.branch } : {}),
-        ...(state.vcs.head ? { head: state.vcs.head } : {}),
-        dirty: state.vcs.dirty ?? 0, ahead: state.vcs.ahead ?? 0, behind: state.vcs.behind ?? 0,
-      },
-    } : {}),
-    sessions: sessionsSection(state),
-    projects: {
-      ready: state.ready,
-      ...(state.activeProjectId ? { active: state.activeProjectId } : {}),
-      ...(state.projectsError ? { error: state.projectsError } : {}),
-      items: state.projects.map((row) => ({ id: row.id, name: row.name, roots: row.roots, busy: row.busy === true, ...(row.sessionCount === undefined ? {} : { sessionCount: row.sessionCount }) })),
-    },
-    todos: state.todos.flatMap((todo) => {
-      const status = todoStatusText(todo.status)
-      return isTodoStatus(status) ? [{ status, content: todo.content }] : []
-    }),
-    status: statusSection(state, feed),
-    ...(extensionState ? { extension_state: extensionState } : {}),
-  }
+    session: s ? defined({ id: s.id, busy: state.running, agent: s.agent, title: s.title || undefined, model: modelReference(s), mode: s.permissionMode || undefined, workdir: s.workdir || undefined }) : undefined,
+    transcript: s ? state.mergedTranscript.slice(-50).map((m) => ({ role: m.role.replace(/^ROLE_/, "").toLowerCase(), text: (m.parts ?? []).map((p) => p.text?.text ?? "").join("").slice(0, 4_000) })) : undefined,
+    workspace: dir ? defined({ directory: dir, project: proj ? { id: proj.id, name: proj.name } : undefined }) : undefined,
+    git: state.vcs ? defined({ branch: state.vcs.branch || undefined, head: state.vcs.head || undefined, dirty: state.vcs.dirty ?? 0, ahead: state.vcs.ahead ?? 0, behind: state.vcs.behind ?? 0 }) : undefined,
+    sessions: defined({ ready: state.ready, selected: s?.id, items: sessionsInScope(state.sessions, state.activeProjectId, false).map((r) => defined({ id: r.id, title: r.title || undefined, agent: r.agent, temporary: r.kind === "SESSION_KIND_TEMPORARY", archived: r.archived === true, busy: r.busy === true, waiting: Boolean(waitingKind(state.interactions, r.id)), parent: r.parent || undefined, created: Number.isFinite(Date.parse(r.timeCreated ?? "")) ? Date.parse(r.timeCreated ?? "") : undefined })) }),
+    projects: defined({ ready: state.ready, active: state.activeProjectId || undefined, error: state.projectsError || undefined, items: state.projects.map((r) => defined({ id: r.id, name: r.name, roots: r.roots, busy: r.busy === true, sessionCount: r.sessionCount })) }),
+    todos: state.todos.flatMap((t) => { const st = todoStatusText(t.status); return todoStatuses.includes(st) ? [{ status: st as NonNullable<ExtensionContext["todos"]>[number]["status"], content: t.content }] : [] }),
+    status: defined({ ready: state.ready, vim: state.vim ? defined({ normal: state.vimMode === "normal", pending: state.vimPending || undefined }) : undefined, mode: { text: mode.text, tone: (mode.tone === "error" ? "error" : mode.tone === "accent" ? "accent" : "strong") as "strong" | "accent" | "error" }, session: s ? defined({ id: s.id, title: s.title || undefined, agent: s.agent, forked: forkSourceText(s.forkedFrom, state.sessions) || undefined, model: modelEffortLabel(s), modelShort: modelEffortLabel(s, true), messages: state.mergedTranscript.length, workdir: s.workdir || undefined, context: contextUsage(state), tokens: sessionTokens(s.usage) }) : undefined, branch: state.gitBranch || undefined, todos: state.todos.length ? { done: state.todos.filter((t) => todoStatusText(t.status) === "completed").length, total: state.todos.length } : undefined, items: feed.items, server: hostOf(feed.server), web: state.web ? defined({ host: state.web.url ? hostOf(state.web.url) : undefined, label: webLabel(state.web) ?? "" }) : undefined, versions: defined({ tui: tuiVersion, backend: state.serverVersion || undefined }), connection: (state.backendStopped ? "stopped" : state.connected ? "connected" : "disconnected") as "connected" | "disconnected" | "stopped" }),
+    extension_state: extRaw.length ? Object.fromEntries(extRaw) as Record<string, JsonValue> : undefined,
+  })
 }

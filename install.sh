@@ -22,7 +22,6 @@ Options:
 
 Installs the release layout:
   bin/hya                   unified CLI: exec, serve, login, bundles, models, update, ...
-  bin/hya-migration         standalone v1-to-v2 migration and SHA-256 rollback CLI
   lib/hya/bun-adapter       Bun adapter for JavaScript bundle extensions
   lib/hya/claude-adapter    Claude Code plugin import and runtime adapter
   lib/hya/tui-sdk           TUI extension SDK and QuickJS VM host
@@ -121,22 +120,18 @@ lib_bak() {
 
 tmp_programs="$lib_dir/.hya-programs.tmp.$$"
 tmp_backend="$bin_dir/.hya.tmp.$$"
-tmp_migration="$bin_dir/.hya-migration.tmp.$$"
 bak_backend="$bin_dir/.hya.bak.$$"
-bak_migration="$bin_dir/.hya-migration.bak.$$"
 rollback_enabled=0
 install_complete=0
 had_backend=0
 placed_backend=0
-had_migration=0
-placed_migration=0
 
 cleanup_leftovers() {
   local name
-  rm -f "$tmp_backend" "$tmp_migration"
+  rm -f "$tmp_backend"
   rm -rf "${tmp_programs:?}"
   if [[ "$install_complete" -eq 1 ]]; then
-    rm -f "$bak_backend" "$bak_migration"
+    rm -f "$bak_backend"
     for name in "${lib_names[@]}"; do
       rm -rf "$(lib_bak "$name")"
     done
@@ -151,9 +146,6 @@ restore_install() {
   if [[ "$placed_backend" -eq 1 ]]; then
     rm -f "$bin_dir/hya"
   fi
-  if [[ "$placed_migration" -eq 1 ]]; then
-    rm -f "$bin_dir/hya-migration"
-  fi
   local index
   for index in "${!lib_names[@]}"; do
     if [[ "${placed_lib[$index]}" -eq 1 ]]; then
@@ -162,9 +154,6 @@ restore_install() {
   done
   if [[ "$had_backend" -eq 1 && -e "$bak_backend" ]]; then
     mv -f "$bak_backend" "$bin_dir/hya"
-  fi
-  if [[ "$had_migration" -eq 1 && -e "$bak_migration" ]]; then
-    mv -f "$bak_migration" "$bin_dir/hya-migration"
   fi
   for index in "${!lib_names[@]}"; do
     local bak
@@ -207,16 +196,15 @@ preflight_path() {
 trap on_error ERR INT TERM
 say "Installing hya to $bin_dir"
 say "Installing Bun programs to $lib_dir"
-say "Rollback backup paths: $bak_backend $bak_migration $(lib_bak '<program>')"
+say "Rollback backup paths: $bak_backend $(lib_bak '<program>')"
 say "Permission preflight: $bin_dir $lib_dir"
 preflight_path "$bin_dir"
 preflight_path "$lib_dir"
 say "Bun preflight: bun"
 run bun --version
-run cargo build --locked ${profile_args[@]+"${profile_args[@]}"} -p hya-backend -p hya-migration --bins
+run cargo build --locked ${profile_args[@]+"${profile_args[@]}"} -p hya-backend --bin hya
 run mkdir -p "$bin_dir" "$lib_dir"
 run install -m 0755 "$target_dir/hya" "$tmp_backend"
-run install -m 0755 "$target_dir/hya-migration" "$tmp_migration"
 run cargo run --locked -p xtask -- stage-bun-programs --package-root "$tmp_programs"
 if [[ "$dry_run" -eq 0 ]]; then
   for program in "$tmp_programs"/lib/hya/*; do
@@ -232,10 +220,6 @@ if [[ -e "$bin_dir/hya" ]]; then
   had_backend=1
   run mv -f "$bin_dir/hya" "$bak_backend"
 fi
-if [[ -e "$bin_dir/hya-migration" ]]; then
-  had_migration=1
-  run mv -f "$bin_dir/hya-migration" "$bak_migration"
-fi
 for index in "${!lib_names[@]}"; do
   name=${lib_names[$index]}
   if [[ -e "$lib_dir/$name" ]]; then
@@ -245,8 +229,6 @@ for index in "${!lib_names[@]}"; do
 done
 placed_backend=1
 run mv -f "$tmp_backend" "$bin_dir/hya"
-placed_migration=1
-run mv -f "$tmp_migration" "$bin_dir/hya-migration"
 for index in "${!lib_names[@]}"; do
   name=${lib_names[$index]}
   placed_lib[index]=1
@@ -257,7 +239,6 @@ verify_home="${TMPDIR:-/tmp}/hya-install-verify.$$"
 if [[ "$dry_run" -eq 0 ]]; then
   "$bin_dir/hya" --version >/dev/null
   "$bin_dir/hya" --help >/dev/null
-  "$bin_dir/hya-migration" --version >/dev/null
   test -f "$lib_dir/bun-adapter/package.json"
   test -f "$lib_dir/bun-adapter/bun.lock"
   test -f "$lib_dir/bun-adapter/src/main.ts"
@@ -292,7 +273,6 @@ if [[ "$dry_run" -eq 0 ]]; then
 else
   say "+ $bin_dir/hya --version"
   say "+ $bin_dir/hya --help"
-  say "+ $bin_dir/hya-migration --version"
   say "+ test -f $lib_dir/bun-adapter/package.json"
   say "+ test -f $lib_dir/bun-adapter/bun.lock"
   say "+ test -f $lib_dir/bun-adapter/src/main.ts"

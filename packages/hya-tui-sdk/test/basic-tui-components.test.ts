@@ -1,11 +1,7 @@
-// hya/basic-tui-components (offline extension fixture): the
-// panes the TUI no longer builds in, run the way the TUI runs them — bundled
-// with the SDK and driven over the wire inside the QuickJS VM.
 import { beforeAll, expect, test } from "bun:test";
 import { join } from "node:path";
 import { ExtensionVm, bundleExtension } from "../src/host";
-import type { CommandResult, ExtensionContext, HostCommand, KeyEvent, TuiMethod, TuiMethodMap } from "../src/protocol";
-import type { RenderNode } from "../src/render";
+import type { CommandResult, ExtensionContext, HostCommand, KeyEvent, RenderNode, TuiMethod, TuiMethodMap } from "../src/index";
 
 const entry = join(import.meta.dir, "../../hya-tui/test/fixtures/registry-bundles/basic-tui-components/tui/main.ts");
 let script = "";
@@ -26,15 +22,12 @@ const base: ExtensionContext = {
   status,
 };
 
-/** One VM with the bundle activated against `context`, and typed calls into it. */
 async function open(context: ExtensionContext = base) {
-  const vm = await ExtensionVm.create(script);
-  let id = 0;
+  const vm = await ExtensionVm.create(script); let id = 0;
   const call = async <M extends TuiMethod>(method: M, params: TuiMethodMap[M]["params"]): Promise<TuiMethodMap[M]["result"]> => {
-    id += 1;
-    const response: { result?: TuiMethodMap[M]["result"]; error?: { message: string } } = JSON.parse(await vm.handle(JSON.stringify({ jsonrpc: "2.0", id, method, params }), id));
-    if (response.error || response.result === undefined) throw new Error(response.error?.message ?? `${method}: no result`);
-    return response.result;
+    const r: { result?: TuiMethodMap[M]["result"]; error?: { message: string } } = JSON.parse(await vm.handle(JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }), id));
+    if (r.error || r.result === undefined) throw new Error(r.error?.message ?? `${method}: no result`);
+    return r.result;
   };
   await call("tui/initialize", { api_version: 2, sdk_version: "2.0.0", extension_id: "hya/basic-tui-components", permissions: [] });
   await call("tui/activate", { context });
@@ -42,72 +35,40 @@ async function open(context: ExtensionContext = base) {
   return {
     vm,
     context: (next: ExtensionContext) => call("tui/context", { context: next }),
-    render: (panel: string, width = 40, height = 20, now = 0) => call("tui/render", { surface: surface(panel), width, height, now }).then((value) => value.root),
+    render: (panel: string, width = 40, height = 20, now = 0) => call("tui/render", { surface: surface(panel), width, height, now }).then((v) => v.root),
     key: (panel: string, name: string, extra: Partial<KeyEvent> = {}) => call("tui/key", { surface: surface(panel), key: { name, sequence: name.length === 1 ? name : "", ctrl: false, shift: false, meta: false, ...extra } }),
-    type: async (panel: string, input: string) => { for (const character of input) await call("tui/key", { surface: surface(panel), key: { name: character, sequence: character, ctrl: false, shift: false, meta: false } }); },
+    type: async (panel: string, input: string) => { for (const c of input) await call("tui/key", { surface: surface(panel), key: { name: c, sequence: c, ctrl: false, shift: false, meta: false } }); },
     result: (panel: string, result: CommandResult) => call("tui/command_result", { surface: surface(panel), result }),
     action: (panel: string, data: { id: string }, button: "left" | "right" = "left") => call("tui/action", { surface: surface(panel), action: { name: "switch", data, button } }),
   };
 }
+const lines = (n: RenderNode | null | undefined): string[] => !n ? [] : n.kind === "text" ? [n.text] : n.kind === "row" ? [n.children.map((c: RenderNode) => c.kind === "text" ? c.text : "").join("")] : n.kind === "column" || n.kind === "box" ? n.children.flatMap(lines) : [];
+const texts = (n: RenderNode | null | undefined): { text: string; color?: string }[] => !n ? [] : n.kind === "text" ? [{ text: n.text, ...(n.style?.color ? { color: n.style.color } : {}) }] : "children" in n ? n.children.flatMap(texts) : [];
+const tokenOf = (cmds: readonly HostCommand[] | undefined) => { const c = cmds?.find((x) => "token" in x); return c && "token" in c && c.token ? c.token : ""; };
 
-/** The text of every line of a rendered tree: a row's segments joined, one entry per text or row. */
-function lines(node: RenderNode | null | undefined): string[] {
-  if (!node) return [];
-  if (node.kind === "text") return [node.text];
-  if (node.kind === "row") return [node.children.map((child: RenderNode) => child.kind === "text" ? child.text : "").join("")];
-  if (node.kind === "column" || node.kind === "box") return node.children.flatMap(lines);
-  return [];
-}
-
-/** Every text node with its color, depth-first. */
-function texts(node: RenderNode | null | undefined): { text: string; color?: string }[] {
-  if (!node) return [];
-  if (node.kind === "text") return [{ text: node.text, ...(node.style?.color ? { color: node.style.color } : {}) }];
-  return "children" in node ? node.children.flatMap(texts) : [];
-}
-
-const tokenOf = (commands: readonly HostCommand[] | undefined): string => {
-  const command = commands?.find((candidate) => "token" in candidate);
-  return command && "token" in command && command.token ? command.token : "";
-};
-
-test("Sessions: a stable tree with numbering, member handles, markers, rules, and the Temporary heading", async () => {
+test("Sessions panel: numbering, handles, markers, loading state, click/right-click & open error", async () => {
   const panel = await open();
-  expect(lines(await panel.render("sessions", 30))).toEqual([
-    "  1. A",
-    "   build",
-    "▸  ↳ 1.1 hya-scout-skade · ru…",
-    "──────────────────────────────",
-    "  2. C",
-    "   build · ◌ waiting",
-    "— Temporary —",
-    "──────────────────────────────",
-    "  3. T",
-    "   build",
-  ]);
+  expect(lines(await panel.render("sessions", 30))).toEqual(["  1. A", "   build", "▸  ↳ 1.1 hya-scout-skade · ru…", "──────────────────────────────", "  2. C", "   build · ◌ waiting", "— Temporary —", "──────────────────────────────", "  3. T", "   build"]);
+  expect((await panel.action("sessions", { id: "b" })).commands).toEqual([{ command: "session.open", id: "b", token: "open" }]);
+  expect((await panel.action("sessions", { id: "b" }, "right")).commands).toEqual([{ command: "session.menu", id: "b" }]);
+  expect((await panel.result("sessions", { token: "open", ok: false, error: "not_found: gone" })).notice).toBe("Open failed: not_found: gone");
   await panel.context({ ...base, sessions: { ready: false, items: [] } });
   expect(lines(await panel.render("sessions"))).toEqual(["Loading…"]);
   panel.vm.dispose();
 });
 
-test("Sessions: a click opens the session, a right click asks for its menu", async () => {
-  const panel = await open();
-  expect((await panel.action("sessions", { id: "b" })).commands).toEqual([{ command: "session.open", id: "b", token: "open" }]);
-  expect((await panel.action("sessions", { id: "b" }, "right")).commands).toEqual([{ command: "session.menu", id: "b" }]);
-  expect((await panel.result("sessions", { token: "open", ok: false, error: "not_found: gone" })).notice).toBe("Open failed: not_found: gone");
-  panel.vm.dispose();
-});
-
-test("Todos: one line per item with its glyph and color", async () => {
-  const panel = await open();
+test("Todos & Jobs panels: glyphs/colors, empty state, active turn, subagents, waiting sessions", async () => {
+  const panel = await open({ ...base, session: { id: "a", title: "A", agent: "build", busy: true } });
   expect(lines(await panel.render("todos"))).toEqual(["○ plan", "◐ build", "✗ wait", "✓ ship"]);
-  expect(texts(await panel.render("todos")).filter((_, index) => index % 2 === 0).map((node) => node.color)).toEqual(["muted", "activity", "warning", "success"]);
+  expect(texts(await panel.render("todos")).filter((_, i) => i % 2 === 0).map((n) => n.color)).toEqual(["muted", "activity", "warning", "success"]);
+  expect(lines(await panel.render("jobs", 60))).toEqual(["● A · turn running", "↳ hya-scout-skade · running", "◌ C · waiting for input"]);
+  expect((await panel.action("jobs", { id: "c" })).commands).toEqual([{ command: "session.open", id: "c", token: "open" }]);
   await panel.context({ ...base, todos: [] });
   expect(lines(await panel.render("todos"))).toEqual(["No todos yet"]);
   panel.vm.dispose();
 });
 
-test("Projects: rows with highlight, busy marker, and count; keys move, switch, and release", async () => {
+test("Projects panel: rows, highlight, keyboard move/switch/release, right-click menu", async () => {
   const panel = await open();
   expect(lines(await panel.render("projects", 20))).toEqual(["▸   One (2)", "────────────────────", "  ● Two (0)"]);
   expect((await panel.key("projects", "down")).invalidate).toBe(true);
@@ -118,37 +79,31 @@ test("Projects: rows with highlight, busy marker, and count; keys move, switch, 
   panel.vm.dispose();
 });
 
-test("Project view: create asks a name then roots, runs project.create, and shows the result", async () => {
+test("Project view: create with clock spinner, Tab fs.complete, delete/switch errors, refresh error", async () => {
   const panel = await open();
   expect(lines(await panel.render("project-view", 60, 30)).at(-1)).toContain("n new");
-  await panel.key("project-view", "n");
-  await panel.type("project-view", "New");
-  await panel.key("project-view", "return");
-  await panel.type("project-view", "/new/root");
+  await panel.key("project-view", "n"); await panel.type("project-view", "New"); await panel.key("project-view", "return");
+  await panel.type("project-view", "/wo");
+  const complete = (await panel.key("project-view", "tab")).commands;
+  expect(complete).toEqual([{ command: "fs.complete", input: "/wo", token: tokenOf(complete) }]);
+  await panel.result("project-view", { token: tokenOf(complete), ok: true, value: { candidates: ["/work"], completion: "/work" } });
+  expect(lines(await panel.render("project-view", 60, 30)).some((r) => r.startsWith("Root 1 (primary) /work▏"))).toBe(true);
   await panel.key("project-view", "return");
   const create = (await panel.key("project-view", "return")).commands;
-  expect(create).toEqual([{ command: "project.create", name: "New", roots: ["/new/root"], token: tokenOf(create) }]);
-  // Busy: the spinner and the seconds follow the host clock.
+  expect(create).toEqual([{ command: "project.create", name: "New", roots: ["/work"], token: tokenOf(create) }]);
   await panel.render("project-view", 60, 30, 10_000);
   expect(lines(await panel.render("project-view", 60, 30, 13_500))).toContain("⠴ Creating… 3s");
   await panel.result("project-view", { token: tokenOf(create), ok: true, value: { id: "p3", name: "New" } });
-  await panel.context({ ...base, projects: { ...base.projects!, items: [...base.projects!.items, { id: "p3", name: "New", roots: ["/new/root"], busy: false }] } });
-  const shown = lines(await panel.render("project-view", 60, 30));
-  expect(shown).toContain("Created New");
-  expect(shown.find((row) => row.startsWith("▸ "))).toContain("New");
-  panel.vm.dispose();
-});
+  await panel.context({ ...base, projects: { ...base.projects!, items: [...base.projects!.items, { id: "p3", name: "New", roots: ["/work"], busy: false }] } });
+  expect(lines(await panel.render("project-view", 60, 30))).toContain("Created New");
 
-test("Project view: a failure is a notice; a switch closes the view first and reopens it with the error", async () => {
-  const panel = await open();
-  await panel.render("project-view", 60, 30);
   await panel.key("project-view", "d");
   const remove = (await panel.key("project-view", "return")).commands;
-  expect(remove).toEqual([{ command: "project.delete", id: "p1", token: tokenOf(remove) }]);
+  expect(remove).toEqual([{ command: "project.delete", id: "p3", token: tokenOf(remove) }]);
   await panel.result("project-view", { token: tokenOf(remove), ok: false, error: "failed_precondition: a session is live" });
   expect(lines(await panel.render("project-view", 60, 30))).toContain("failed_precondition: a session is live");
   const switching = (await panel.key("project-view", "return")).commands;
-  expect(switching).toEqual([{ command: "ui.close" }, { command: "project.switch", id: "p1", token: tokenOf(switching) }]);
+  expect(switching).toEqual([{ command: "ui.close" }, { command: "project.switch", id: "p3", token: tokenOf(switching) }]);
   expect((await panel.result("project-view", { token: tokenOf(switching), ok: false, error: "unavailable: fetch failed" })).commands).toEqual([{ command: "ui.open" }]);
   expect(lines(await panel.render("project-view", 60, 30))).toContain("Switch failed: unavailable: fetch failed");
   await panel.context({ ...base, projects: { ...base.projects!, error: "unavailable: remote backend is offline" } });
@@ -157,51 +112,17 @@ test("Project view: a failure is a notice; a switch closes the view first and re
   panel.vm.dispose();
 });
 
-test("Project view: Tab completes a root path through fs.complete", async () => {
+test("Context panel & Context line: ordered rows, occupancy tones (79%/80%/95%), priority truncation", async () => {
   const panel = await open();
-  await panel.render("project-view", 60, 30);
-  await panel.key("project-view", "n");
-  await panel.type("project-view", "X");
-  await panel.key("project-view", "return");
-  await panel.type("project-view", "/wo");
-  const complete = (await panel.key("project-view", "tab")).commands;
-  expect(complete).toEqual([{ command: "fs.complete", input: "/wo", token: tokenOf(complete) }]);
-  await panel.result("project-view", { token: tokenOf(complete), ok: true, value: { candidates: ["/work"], completion: "/work" } });
-  expect(lines(await panel.render("project-view", 60, 30)).some((row) => row.startsWith("Root 1 (primary) /work▏"))).toBe(true);
-  panel.vm.dispose();
-});
-
-test("Context: ordered labelled rows; occupancy warns at 80% and alarms at 95%", async () => {
-  const panel = await open();
-  expect(texts(await panel.render("context", 40)).find((node) => node.text === "Work")?.color).toBe("fg");
-  expect(lines(await panel.render("context", 40))).toEqual([
-    "Mode     manual", "Session  Work", "Agent    build", "Model    acme/m1:high", "Messages 3",
-    "Context  42% · 42k/100k", "Tokens   1.2k", "Dir      /home/me/work", "Branch   main",
-    "Server   127.0.0.1:8080", "Version  0.44.6/0.45.3",
-  ]);
+  expect(texts(await panel.render("context", 40)).find((n) => n.text === "Work")?.color).toBe("fg");
+  expect(lines(await panel.render("context", 40))).toEqual(["Mode     manual", "Session  Work", "Agent    build", "Model    acme/m1:high", "Messages 3", "Context  42% · 42k/100k", "Tokens   1.2k", "Dir      /home/me/work", "Branch   main", "Server   127.0.0.1:8080", "Version  0.44.6/0.45.3"]);
   const tone = async (percent: number) => {
     await panel.context({ ...base, status: { ...status, session: { ...status.session!, context: { percent, tokens: percent * 1000, limit: 100_000 } } } });
-    return texts(await panel.render("context", 40)).find((node) => node.text.startsWith(`${percent}%`))?.color;
+    return texts(await panel.render("context", 40)).find((n) => n.text.startsWith(`${percent}%`))?.color;
   };
   expect([await tone(79), await tone(80), await tone(95)]).toEqual(["fg", "warning", "error"]);
-  panel.vm.dispose();
-});
-
-test("Context line: segments by priority while they fit", async () => {
-  const panel = await open();
+  await panel.context(base);
   expect(lines(await panel.render("context-line", 200, 1))).toEqual(["mode manual · Work · 0.44.6/0.45.3 · m1:high · ctx 42% · build · 1.2k tok · /home/me/work · ⎇ main · 3 msgs · 127.0.0.1:8080"]);
-  // `0.44.6/0.45.3` (priority 1) no longer fits; the shorter `m1:high` (priority 2) still does.
   expect(lines(await panel.render("context-line", 30, 1))).toEqual(["mode manual · Work · m1:high"]);
-  panel.vm.dispose();
-});
-
-test("Jobs: active turn, busy/waiting sessions, and running subagents", async () => {
-  const panel = await open({ ...base, session: { id: "a", title: "A", agent: "build", busy: true } });
-  expect(lines(await panel.render("jobs", 60))).toEqual([
-    "● A · turn running",
-    "↳ hya-scout-skade · running",
-    "◌ C · waiting for input",
-  ]);
-  expect((await panel.action("jobs", { id: "c" })).commands).toEqual([{ command: "session.open", id: "c", token: "open" }]);
   panel.vm.dispose();
 });

@@ -1,261 +1,53 @@
-/**
- * Precompile JSX and bundle JS dependencies (including @opentui/core,
- * @opentui/solid, and client solid-js) with Bun CJS bytecode (`.jsc`) once
- * when packaging, keeping native platform packages and lazy gRPC dependencies
- * external.
- *
- * Startup fast-path transforms applied at build time:
- * 1. Resolve `solid-js` and `solid-js/store` to their client builds directly so
- *    runtime startup needs no `compiledRuntime.ts` Bun.plugin / `readFile` hook.
- * 2. Lazy-bind `bun.dlopen` FFI symbols on first access (avoids JIT-compiling
- *    all ~425 FFI trampolines at import time; raw libopentui.so load is <0.5 ms).
- * 3. Defer top-level `new FFIRenderLib()`, eliminate top-level `await` in
- *    @opentui/core so Bun bytecode compilation (`bytecode: true`) succeeds, and
- *    keep all native/asset paths portable via `__dirname`.
- * 4. Strip unused ASCII art font JSONs and `@opentui/core/testing`.
- */
 import solidPlugin from "@opentui/solid/bun-plugin"
 import type { BunPlugin } from "bun"
-import { mkdir, readdir, readFile, rename, rm } from "node:fs/promises"
+import { existsSync } from "node:fs"
+import { copyFile, mkdir, readdir, readFile, rename, rm } from "node:fs/promises"
 import { join } from "node:path"
 
-const root = import.meta.dir
-const outdir = join(root, "dist")
-const coreDir = join(root, "node_modules/@opentui/core")
-const solidClientPath = join(root, "node_modules/solid-js/dist/solid.js")
-const solidStoreClientPath = join(root, "node_modules/solid-js/store/dist/store.js")
-
-const eagerDlopenSnippet = `      const library = bun.dlopen(path, normalizeBunDefinitions(symbols));
-      const callbacks = new Set;
-      let closed = false;
-      return {
-        symbols: library.symbols,
-        createCallback(callback, definition) {
-          if (closed) {
-            throw new Error(LIBRARY_CLOSED);
-          }
-          const raw = new bun.JSCallback(callback, normalizeBunDefinition(definition));
-          return createManagedCallback(raw, callbacks);
-        },
-        close() {
-          if (closed) {
-            return;
-          }
-          closed = true;
-          try {
-            library.close();
-          } finally {
-            for (const callback of [...callbacks]) {
-              callback.close();
-            }
-          }
-        }
-      };`
-
-const lazyDlopenReplacement = `      const handles = [];
-      const callbacks = new Set;
-      let closed = false;
-      const symbolsObj = {};
-      for (const name of Object.keys(symbols)) {
-        const definition = symbols[name];
-        Object.defineProperty(symbolsObj, name, {
-          configurable: true,
-          enumerable: true,
-          get() {
-            if (closed) {
-              throw new Error(LIBRARY_CLOSED);
-            }
-            const handle = bun.dlopen(path, { [name]: normalizeBunDefinition(definition) });
-            handles.push(handle);
-            const fn = handle.symbols[name];
-            Object.defineProperty(symbolsObj, name, {
-              value: fn,
-              enumerable: true,
-              writable: false,
-              configurable: true,
-            });
-            return fn;
-          },
-        });
-      }
-      return {
-        symbols: symbolsObj,
-        createCallback(callback, definition) {
-          if (closed) {
-            throw new Error(LIBRARY_CLOSED);
-          }
-          const raw = new bun.JSCallback(callback, normalizeBunDefinition(definition));
-          return createManagedCallback(raw, callbacks);
-        },
-        close() {
-          if (closed) {
-            return;
-          }
-          closed = true;
-          try {
-            for (const handle of handles) {
-              handle.close();
-            }
-            handles.length = 0;
-          } finally {
-            for (const callback of [...callbacks]) {
-              callback.close();
-            }
-          }
-        }
-      };`
-
-const syncNativeLibExpr = `(() => { const asset = getNativeAssetDescriptor(getCurrentNodeAssetTarget()); const configured = resolveAssetRootPath(asset.key); if (configured !== undefined) return configured; const nodePath = require("node:path"); const local = nodePath.join(__dirname, "../node_modules", asset.packageName, asset.fileName); if (existsSync3(local)) return local; return nodePath.join(nodePath.dirname(require.resolve(asset.packageName + "/package.json")), asset.fileName); })()`
-
-const sharedExternal = [
-  "@grpc/grpc-js",
-  "@grpc/proto-loader",
-  "@opentui/core-darwin-x64",
-  "@opentui/core-darwin-arm64",
-  "@opentui/core-linux-x64",
-  "@opentui/core-linux-x64-musl",
-  "@opentui/core-linux-arm64",
-  "@opentui/core-linux-arm64-musl",
-  "@opentui/core-win32-x64",
-  "@opentui/core-win32-arm64",
-  "@opentui/core/parser.worker",
-  "web-tree-sitter",
-]
+const root = import.meta.dir, outdir = join(root, "dist"), coreDir = join(root, "node_modules/@opentui/core")
+const eagerDlopen = "      const library = bun.dlopen(path, normalizeBunDefinitions(symbols));\n      const callbacks = new Set;\n      let closed = false;\n      return {\n        symbols: library.symbols,\n        createCallback(callback, definition) {\n          if (closed) {\n            throw new Error(LIBRARY_CLOSED);\n          }\n          const raw = new bun.JSCallback(callback, normalizeBunDefinition(definition));\n          return createManagedCallback(raw, callbacks);\n        },\n        close() {\n          if (closed) {\n            return;\n          }\n          closed = true;\n          try {\n            library.close();\n          } finally {\n            for (const callback of [...callbacks]) {\n              callback.close();\n            }\n          }\n        }\n      };"
+const lazyDlopen = `const handles=[],callbacks=new Set,symbolsObj={};let closed=false;for(const name of Object.keys(symbols)){const def=symbols[name];Object.defineProperty(symbolsObj,name,{configurable:true,enumerable:true,get(){if(closed)throw new Error(LIBRARY_CLOSED);const h=bun.dlopen(path,{[name]:normalizeBunDefinition(def)});handles.push(h);const fn=h.symbols[name];Object.defineProperty(symbolsObj,name,{value:fn,enumerable:true,writable:false,configurable:true});return fn;}});}return{symbols:symbolsObj,createCallback(cb,def){if(closed)throw new Error(LIBRARY_CLOSED);return createManagedCallback(new bun.JSCallback(cb,normalizeBunDefinition(def)),callbacks);},close(){if(closed)return;closed=true;try{for(const h of handles)h.close();handles.length=0;}finally{for(const c of[...callbacks])c.close();}}};`
+const syncNative = `(()=>{const a=getNativeAssetDescriptor(getCurrentNodeAssetTarget()),c=resolveAssetRootPath(a.key);if(c!==undefined)return c;const p=require("node:path"),l=p.join(__dirname,"../node_modules",a.packageName,a.fileName);return existsSync3(l)?l:p.join(p.dirname(require.resolve(a.packageName+"/package.json")),a.fileName);})()`
+const external = ["@grpc/grpc-js", "@grpc/proto-loader", "@opentui/core/parser.worker", "web-tree-sitter", ...["darwin-x64", "darwin-arm64", "linux-x64", "linux-x64-musl", "linux-arm64", "linux-arm64-musl", "win32-x64", "win32-arm64"].map((t) => `@opentui/core-${t}`)]
+const patchRoot = (b: Parameters<BunPlugin["setup"]>[0]) => b.onLoad({ filter: /[/\\]src[/\\]packageRoot\.ts$/ }, async ({ path }) => ({ contents: (await readFile(path, "utf8")).replace(/import\.meta\.dir/g, "__dirname"), loader: "ts" }))
 
 let patchedDlopen = false
-
 const fastpathPlugin: BunPlugin = {
   name: "hya-tui-fastpath",
-  setup(build) {
-    // Resolve Solid to its client modules at build time (no runtime compiledRuntime.ts hook needed).
-    build.onResolve({ filter: /^solid-js$/ }, () => ({ path: solidClientPath }))
-    build.onResolve({ filter: /^solid-js\/store$/ }, () => ({ path: solidStoreClientPath }))
-    // Keep lazy gRPC transport out of the hot startup bundle.
-    build.onResolve({ filter: /^\.\.\/grpc_client$/ }, () => ({ path: "./grpc_client.js", external: true }))
-    // Production bundle never calls testRender; avoid pulling in @opentui/core/testing.
-    build.onResolve({ filter: /^@opentui\/core\/testing$/ }, () => ({ path: "opentui-testing-stub", namespace: "hya-stub" }))
-    build.onLoad({ filter: /.*/, namespace: "hya-stub" }, () => ({
-      contents: "export function createTestRenderer() { throw new Error('test renderer unavailable in production bundle') }",
-      loader: "js",
-    }))
-    // Keep OpenTUI's bundled tree-sitter assets pointing at ../node_modules/@opentui/core/assets/.
-    build.onResolve({ filter: /^\.\/assets\/.+\.(wasm|scm)$/ }, (args) => {
-      if (args.importer.startsWith(coreDir)) {
-        return { path: `../node_modules/@opentui/core/${args.path.slice(2)}`, external: true }
-      }
-      return undefined
+  setup(b) {
+    b.onResolve({ filter: /^solid-js$/ }, () => ({ path: join(root, "node_modules/solid-js/dist/solid.js") }))
+    b.onResolve({ filter: /^solid-js\/store$/ }, () => ({ path: join(root, "node_modules/solid-js/store/dist/store.js") }))
+    b.onResolve({ filter: /^\.\.\/grpc_client$/ }, () => ({ path: "./grpc_client.js", external: true }))
+    b.onResolve({ filter: /^@opentui\/core\/testing$/ }, () => ({ path: "opentui-testing-stub", namespace: "hya-stub" }))
+    b.onLoad({ filter: /.*/, namespace: "hya-stub" }, () => ({ contents: "export function createTestRenderer(){throw new Error('unavailable in prod')}", loader: "js" }))
+    b.onResolve({ filter: /^\.\/assets\/.+\.(wasm|scm)$/ }, (a) => a.importer.startsWith(coreDir) ? { path: `../node_modules/@opentui/core/${a.path.slice(2)}`, external: true } : undefined)
+    patchRoot(b)
+    b.onLoad({ filter: /[/\\]@opentui[/\\]core[/\\]chunk-bun-[^/\\]+\.js$/ }, async ({ path }) => {
+      let s = (await readFile(path, "utf8")).replace(/import\.meta\.resolve\(/g, "require.resolve(").replace(/import\.meta\.url/g, 'require("node:url").pathToFileURL(__filename).href')
+      if (s.includes(eagerDlopen)) { s = s.replace(eagerDlopen, lazyDlopen); patchedDlopen = true }
+      return { contents: s.replace(/var bundledTreeSitterWorkerPath = await resolveBundledFilePath2\([^\n]+\);/, 'var bundledTreeSitterWorkerPath = require("node:path").join(__dirname, "../node_modules/@opentui/core/parser.worker.js");').replace("var backend2 = await loadBackend2();", 'var backend2 = createBunBackend2(require("bun:ffi"));').replace("targetLibPath = await resolveNativeLibraryPath();", `targetLibPath = ${syncNative};`).replace(/try \{\s*opentuiLib = new FFIRenderLib\(opentuiLibPath\);\s*\} catch \(error\) \{\}/, "").replace(/var (block|shade|slick|tiny|huge|grid|pallet)_default = \{[\s\S]*?\n\};/g, "var $1_default = { name: '$1', lines: 1, letterspace_size: 1, chars: {} };"), loader: "js" }
     })
-    // Keep packageRoot portable in CJS bundles under dist/ (__dirname/.. === package root).
-    build.onLoad({ filter: /[/\\]src[/\\]packageRoot\.ts$/ }, async ({ path }) => ({
-      contents: (await readFile(path, "utf8")).replace(/import\.meta\.dir/g, "__dirname"),
-      loader: "ts",
-    }))
-    // Apply surgical lazy-FFI and sync-CJS transforms to @opentui/core's Bun chunk.
-    build.onLoad({ filter: /[/\\]@opentui[/\\]core[/\\]chunk-bun-[^/\\]+\.js$/ }, async ({ path }) => {
-      let contents = await readFile(path, "utf8")
-      contents = contents.replace(/import\.meta\.resolve\(/g, "require.resolve(")
-      contents = contents.replace(/import\.meta\.url/g, 'require("node:url").pathToFileURL(__filename).href')
-      if (contents.includes(eagerDlopenSnippet)) {
-        contents = contents.replace(eagerDlopenSnippet, lazyDlopenReplacement)
-        patchedDlopen = true
-      }
-      contents = contents.replace(
-        /var bundledTreeSitterWorkerPath = await resolveBundledFilePath2\([^\n]+\);/,
-        'var bundledTreeSitterWorkerPath = require("node:path").join(__dirname, "../node_modules/@opentui/core/parser.worker.js");',
-      )
-      contents = contents.replace(
-        "var backend2 = await loadBackend2();",
-        'var backend2 = createBunBackend2(require("bun:ffi"));',
-      )
-      contents = contents.replace(
-        "targetLibPath = await resolveNativeLibraryPath();",
-        `targetLibPath = ${syncNativeLibExpr};`,
-      )
-      contents = contents.replace(/try \{\s*opentuiLib = new FFIRenderLib\(opentuiLibPath\);\s*\} catch \(error\) \{\}/, "")
-      // Strip unused 2,700-line ASCII art font JSON blobs (hya-tui never renders <ascii_font>).
-      contents = contents.replace(/var (block|shade|slick|tiny|huge|grid|pallet)_default = \{[\s\S]*?\n\};/g, "var $1_default = { name: '$1', lines: 1, letterspace_size: 1, chars: {} };")
-      return { contents, loader: "js" }
-    })
-  },
-}
-
-const entrySplitPlugin: BunPlugin = {
-  name: "hya-tui-entry-split",
-  setup(build) {
-    build.onResolve({ filter: /^\.\/app\/run$/ }, () => ({ path: "./run.js", external: true }))
   },
 }
 
 await mkdir(outdir, { recursive: true })
-// Remove stale artifacts from earlier builds before writing the new set.
-for (const name of await readdir(outdir).catch(() => [] as string[])) {
-  if (name !== "app.js" && (name.endsWith(".js") || name.endsWith(".jsc") || name.endsWith(".scm"))) {
-    await rm(join(outdir, name), { force: true })
-  }
-}
-
-const [entryBuild, runBuild, grpcBuild] = await Promise.all([
-  Bun.build({
-    entrypoints: [join(root, "src/tui.ts")],
-    target: "bun",
-    format: "cjs",
-    bytecode: true,
-    minify: true,
-    splitting: false,
-    naming: { entry: "app.js" },
-    plugins: [entrySplitPlugin],
-  }),
-  Bun.build({
-    entrypoints: [join(root, "src/app/run.tsx")],
-    target: "bun",
-    format: "cjs",
-    bytecode: true,
-    minify: true,
-    splitting: false,
-    external: sharedExternal,
-    naming: { entry: "run.js" },
-    plugins: [fastpathPlugin, solidPlugin],
-  }),
-  Bun.build({
-    entrypoints: [join(root, "src/grpc_client.ts")],
-    target: "bun",
-    format: "cjs",
-    minify: true,
-    splitting: false,
-    external: ["@grpc/grpc-js", "@grpc/proto-loader"],
-    naming: { entry: "grpc_client.js" },
-    plugins: [{
-      name: "hya-grpc-root",
-      setup(build) {
-        build.onLoad({ filter: /[/\\]src[/\\]packageRoot\.ts$/ }, async ({ path }) => ({
-          contents: (await readFile(path, "utf8")).replace(/import\.meta\.dir/g, "__dirname"),
-          loader: "ts",
-        }))
-      },
-    }],
-  }),
+for (const n of await readdir(outdir).catch(() => [] as string[])) if (n !== "app.js" && /\.(js|jsc|scm)$/.test(n)) await rm(join(outdir, n), { force: true })
+const common = { target: "bun", format: "cjs", minify: true, splitting: false } as const
+const builds = await Promise.all([
+  Bun.build({ ...common, entrypoints: [join(root, "src/tui.ts")], bytecode: true, naming: { entry: "app.js" }, plugins: [{ name: "entry-split", setup: (b) => { b.onResolve({ filter: /^\.\/app\/run$/ }, () => ({ path: "./run.js", external: true })) } }] }),
+  Bun.build({ ...common, entrypoints: [join(root, "src/app/run.tsx")], bytecode: true, external, naming: { entry: "run.js" }, plugins: [fastpathPlugin, solidPlugin] }),
+  Bun.build({ ...common, entrypoints: [join(root, "src/grpc_client.ts")], external: ["@grpc/grpc-js", "@grpc/proto-loader"], naming: { entry: "grpc_client.js" }, plugins: [{ name: "grpc-root", setup: patchRoot }] }),
 ])
-
-for (const [label, res] of [["entry", entryBuild], ["run", runBuild], ["grpc", grpcBuild]] as const) {
-  if (!res.success) throw new AggregateError(res.logs, `TUI ${label} build failed`)
-}
-if (!patchedDlopen) {
-  throw new Error("Expected eager bun.dlopen snippet not found in any @opentui/core Bun chunk")
-}
-
+builds.forEach((res, i) => { if (!res.success) throw new AggregateError(res.logs, `TUI ${["entry", "run", "grpc"][i]} build failed`) })
+if (!patchedDlopen) throw new Error("Expected eager bun.dlopen snippet not found in @opentui/core")
 const pending = join(outdir, `app.js.${process.pid}.tmp`)
 try {
-  for (const res of [grpcBuild, runBuild, entryBuild]) {
-    for (const output of res.outputs) {
-      const target = join(outdir, output.path)
-      if (output.path === "./app.js" || output.path === "app.js") {
-        await Bun.write(pending, output)
-      } else {
-        await Bun.write(target, output)
-      }
-    }
-  }
+  for (const res of [builds[2], builds[1], builds[0]]) for (const o of res.outputs) await Bun.write(o.path === "./app.js" || o.path === "app.js" ? pending : join(outdir, o.path), o)
   await rename(pending, join(outdir, "app.js"))
-} finally {
-  await rm(pending, { force: true })
-}
+} finally { await rm(pending, { force: true }) }
+const protoSrc = [join(root, "proto/hya/v2"), join(root, "../../proto/hya/v2")].find((p) => existsSync(p))
+if (!protoSrc) throw new Error(`hya/v2 proto directory not found relative to ${root}`)
+const protoDst = join(outdir, "proto/hya/v2")
+await rm(protoDst, { recursive: true, force: true })
+await mkdir(protoDst, { recursive: true })
+for (const n of (await readdir(protoSrc)).filter((f) => f.endsWith(".proto"))) await copyFile(join(protoSrc, n), join(protoDst, n))

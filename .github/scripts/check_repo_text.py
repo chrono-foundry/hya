@@ -20,7 +20,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TICK = re.compile(r"`((?:crates|packages|proto|\.github|\.agents)/[A-Za-z0-9_./-]+)")
 LINK = re.compile(r"\]\(([^)#\s:]+)[)#]")
-# Historical notes about removed ABI v2 code, kept as design record.
+# Historical notes about removed code/harnesses, kept as design record.
 STALE = {
     "crates/hya-runtime-abi",
     "crates/hya-runtime-abi/src/host.rs",
@@ -28,6 +28,13 @@ STALE = {
     "crates/hya-runtime-abi/src/abi.rs",
     "crates/hya-proto/build.rs",
     "crates/hya-proto/src/abi_norm.rs",
+    "crates/hya-tool/src/host_runtime/scoped.rs",
+    "crates/hya-backend/src/migration",
+    "crates/hya-backend/tests/it/engine/perf_fanout.rs",
+    "crates/hya-backend/tests/perf_request.rs",
+    "crates/hya-native-v3-wire/src/domain/bench.rs",
+    "crates/hya-store/tests/it/perf_store.rs",
+    "crates/xtask/perf-gate-baseline.json",
 }
 SUBJECT = re.compile(r"^(feat|fix|docs|chore|refactor|test|perf|ci|build|style|revert|release|bench)(\([^)]+\))?!?: \S")
 ATTRIBUTION = re.compile(r"co-authored-by: .*(claude|codex|gpt|copilot|cursor|gemini)|generated with|🤖", re.I)

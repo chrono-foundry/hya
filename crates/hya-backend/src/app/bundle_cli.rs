@@ -1,0 +1,354 @@
+//! Bundle-contributed `hya` CLI commands and offline read-only native API dispatch.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::app::bundle_registry::{BundleCliCacheEntry, BundleRegistry};
+use crate::app::installed_bundle_refresh::{
+    ActiveBundles, bundle_registry_path, resolve_active_bundles, retain_satisfied,
+};
+use crate::app::project_bundles::{
+    bundle_manifests_are_local, contained_bundle_root, prepare_project_bundle_dir,
+};
+use crate::bundle::{
+    ApiScope, Bundle, BundleCatalog, CliCommand, PreparedCatalog, PreparedRuntimeKind,
+};
+use crate::engine::BundleApiReply;
+use crate::tool::host_runtime::{HostError, HostRuntime, ScopeCatalogSnapshot};
+use anyhow::Context as _;
+use futures::future::BoxFuture;
+use hya_native_v3_wire::domain::SessionId;
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+
+#[derive(Clone, Debug)]
+pub(crate) struct CliContribution {
+    pub bundle: String,
+    pub command: CliCommand,
+}
+struct ReadOnlyCliHostRuntime {
+    config_file: PathBuf,
+    snapshot: ScopeCatalogSnapshot,
+}
+
+pub(crate) async fn cli_contributions_for(
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<Vec<CliContribution>> {
+    if bare && bundles.is_some() {
+        return Ok(Vec::new());
+    }
+    let (sel, path) = (
+        crate::app::runtime::builtin_selection_for(bare, bundles)?,
+        bundle_registry_path(),
+    );
+    if pure || sel.is_bare() || !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let reg = BundleRegistry::connect(&path.to_string_lossy())
+        .await
+        .context("open bundle registry")?;
+    let (disabled, all) = (
+        reg.disabled_bundle_ids()
+            .await
+            .context("read disabled bundle ids")?,
+        reg.verified_cli_entries()
+            .await
+            .context("read verified bundle CLI contributions")?,
+    );
+    let mut entries: Vec<&BundleCliCacheEntry> = all
+        .iter()
+        .filter(|e| sel.is_enabled(&e.bundle_id) && !disabled.contains(&e.bundle_id))
+        .collect();
+    loop {
+        let present: BTreeSet<&str> = entries
+            .iter()
+            .flat_map(|e| [Some(e.bundle_id.as_str()), e.overrides.as_deref()])
+            .flatten()
+            .collect();
+        let before = entries.len();
+        entries.retain(|e| e.requires.iter().all(|r| present.contains(r.as_str())));
+        if entries.len() == before {
+            break;
+        }
+    }
+    Ok(entries
+        .into_iter()
+        .flat_map(|e| {
+            e.cli.iter().map(|c| CliContribution {
+                bundle: e.bundle_id.clone(),
+                command: c.clone(),
+            })
+        })
+        .collect())
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn invoke_read_only_bundle_api_for(
+    bid: &str,
+    aid: &str,
+    body: Value,
+    cwd: PathBuf,
+    roots: Vec<PathBuf>,
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<Option<BundleApiReply>> {
+    invoke_offline(bid, aid, body, cwd, roots, bare, bundles, pure, true).await
+}
+pub(crate) async fn invoke_stateless_bundle_api_for(
+    bid: &str,
+    aid: &str,
+    body: Value,
+    cwd: PathBuf,
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+) -> anyhow::Result<Option<BundleApiReply>> {
+    invoke_offline(bid, aid, body, cwd, Vec::new(), bare, bundles, pure, false).await
+}
+#[allow(clippy::too_many_arguments)]
+async fn invoke_offline(
+    bid: &str,
+    aid: &str,
+    body: Value,
+    cwd: PathBuf,
+    roots: Vec<PathBuf>,
+    bare: bool,
+    bundles: Option<&str>,
+    pure: bool,
+    read_only: bool,
+) -> anyhow::Result<Option<BundleApiReply>> {
+    let sel = crate::app::runtime::builtin_selection_for(bare, bundles)?;
+    let active = resolve_active_bundles(&sel, pure)
+        .await
+        .context("resolve active bundles")?;
+    let target = active
+        .installed
+        .iter()
+        .flat_map(PreparedCatalog::bundles)
+        .find(|b| b.identity().id == bid)
+        .with_context(|| format!("bundle `{bid}` is not active"))?;
+    let Some(rt) = target
+        .runtime()
+        .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
+    else {
+        return Ok(None);
+    };
+    crate::bundle::require_native_abi(bid, rt.abi_version)?;
+    let host: Arc<dyn HostRuntime> = Arc::new(ReadOnlyCliHostRuntime {
+        config_file: crate::app::config::active_config_path(),
+        snapshot: build_read_only_scope_snapshot(&active, &cwd, &roots, pure || sel.is_bare())?,
+    });
+    #[cfg(unix)]
+    {
+        let loaded = crate::app::native_v3::load_read_only(target, host)?;
+        let res = invoke_v3_global(target, &loaded, aid, body, !read_only).await;
+        loaded.shutdown().await;
+        res
+    }
+    #[cfg(not(unix))]
+    {
+        crate::tool_loader::load_bundle_v3(target)?;
+        unreachable!("the loader requires Unix")
+    }
+}
+#[cfg(unix)]
+async fn invoke_v3_global(
+    b: &Bundle,
+    loaded: &crate::tool_loader::LoadedV3,
+    aid: &str,
+    body: Value,
+    stateless: bool,
+) -> anyhow::Result<Option<BundleApiReply>> {
+    let (bid, missing) = (&b.identity().id, || {
+        format!(
+            "bundle `{}` serves no API endpoint `{aid}`",
+            b.identity().id
+        )
+    });
+    let (apis, prov) = crate::app::native_v3::apis(b, loaded)?.with_context(missing)?;
+    let src = crate::engine::SourceApis::from_provider(apis, prov);
+    let ep = src
+        .apis()
+        .iter()
+        .find(|e| e.id == aid)
+        .with_context(missing)?;
+    if ep.scope != ApiScope::Global {
+        if stateless {
+            return Ok(None);
+        }
+        anyhow::bail!("database: read route `{bid}` `{aid}` must be Global-scoped");
+    }
+    let reply = src
+        .invoke(crate::engine::BundleApiCall {
+            bundle: bid.clone(),
+            method: ep.method,
+            session: None,
+            path: ep.path.as_str().into(),
+            query: BTreeMap::new(),
+            body,
+        })
+        .await?;
+    Ok(Some(BundleApiReply {
+        status: reply.status,
+        body: reply.body,
+    }))
+}
+
+fn build_read_only_scope_snapshot(
+    active: &ActiveBundles,
+    cwd: &Path,
+    roots: &[PathBuf],
+    pure: bool,
+) -> anyhow::Result<ScopeCatalogSnapshot> {
+    let mut diags: Vec<String> = active
+        .unreadable
+        .iter()
+        .map(|(id, e)| format!("installed bundle {id}: {e}"))
+        .collect();
+    let perms =
+        crate::app::config::PermissionsStore::open(crate::app::config::active_permissions_path()?)?
+            .snapshot();
+    let trust = crate::app::config::permissions_file::runtime_roots_trust(&perms, roots);
+    anyhow::ensure!(
+        !trust.has_blocked && !crate::app::config::permissions_file::path_is_blocked(&perms, cwd)?,
+        "project trust is set to none in permissions.toml; run `hya trust <path> limited|all` to allow opening"
+    );
+    let workdir =
+        crate::engine::catalog_scope::trusted_workdir(cwd, roots, &trust.trusted_all_roots)
+            .then_some(cwd);
+    let trusted_dirs =
+        crate::engine::catalog_scope::inert_catalog_dirs(workdir, &trust.trusted_all_roots);
+    let mut pcats = Vec::new();
+    if !pure {
+        let (mut sids, mut sns) = (BTreeSet::new(), BTreeSet::new());
+        for root in &trust.trusted_all_roots {
+            let Ok(Some(dir)) = contained_bundle_root(root).map_err(|e| {
+                diags.push(format!("project bundle root {}: {e}", root.display()));
+                e
+            }) else {
+                continue;
+            };
+            let mut dirs = Vec::new();
+            match std::fs::read_dir(&dir) {
+                Ok(es) => {
+                    for e in es {
+                        match e {
+                            Ok(e) if e.file_type().is_ok_and(|t| t.is_dir()) => dirs.push(e.path()),
+                            Ok(_) => {}
+                            Err(e) => diags
+                                .push(format!("project bundle {}: read entry: {e}", dir.display())),
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    diags.push(format!(
+                        "project bundle {}: read directory: {e}",
+                        dir.display()
+                    ));
+                    continue;
+                }
+            }
+            dirs.sort();
+            for d in dirs {
+                if bundle_manifests_are_local(&d)
+                    && crate::bundle::prepare::read_bundle_identity(&d)
+                        .ok()
+                        .is_some_and(|(id, _)| active.disabled.contains(&id))
+                {
+                    continue;
+                }
+                match prepare_project_bundle_dir(&d) {
+                    Ok(c) => {
+                        let (id, ns) = (
+                            c.bundles()[0].identity().id.clone(),
+                            c.bundles()[0].namespace().to_string(),
+                        );
+                        if !active.disabled.contains(&id)
+                            && !sids.contains(&id)
+                            && !sns.contains(&ns)
+                        {
+                            sids.insert(id);
+                            sns.insert(ns);
+                            pcats.push(c);
+                        }
+                    }
+                    Err(e) => diags.push(format!("project bundle {}: {e}", d.display())),
+                }
+            }
+        }
+    }
+    let pb: Vec<_> = pcats.iter().map(|c| &c.bundles()[0]).collect();
+    let (refs, unsat) = retain_satisfied(
+        active
+            .installed
+            .iter()
+            .filter(|c| {
+                let b = &c.bundles()[0];
+                !pb.iter()
+                    .any(|p| p.identity().id == b.identity().id || p.namespace() == b.namespace())
+            })
+            .chain(pcats.iter())
+            .collect(),
+    );
+    diags.extend(unsat.into_iter().map(|(_, w)| w));
+    let bcat = BundleCatalog::from_verified_catalogs(&refs)
+        .context("build read-only scope bundle catalog")?;
+    let mut h = Sha256::new();
+    h.update(b"hya.read-only-cli-scope/v1\0");
+    for r in &trusted_dirs {
+        h.update(r.as_os_str().as_encoded_bytes());
+        h.update(b"\0");
+    }
+    let bundles: Vec<Bundle> = bcat
+        .bundles()
+        .iter()
+        .map(|b| {
+            h.update(b.identity().id.as_bytes());
+            h.update(b"=");
+            h.update(b.digest().as_bytes());
+            h.update(b"\0");
+            (**b).clone()
+        })
+        .collect();
+    Ok(ScopeCatalogSnapshot {
+        workdir: cwd.to_path_buf(),
+        project_roots: trusted_dirs.into_iter().map(Path::to_path_buf).collect(),
+        bundles,
+        runtime_fingerprint: hex::encode(h.finalize()),
+        diagnostics: diags,
+    })
+}
+
+impl HostRuntime for ReadOnlyCliHostRuntime {
+    fn get_bundle<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Bundle>, HostError>> {
+        Box::pin(async move {
+            Ok(self
+                .snapshot
+                .bundles
+                .iter()
+                .find(|b| b.identity().id == id)
+                .cloned())
+        })
+    }
+    fn bundle_config<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move {
+            crate::app::bundle_config::BundleConfigResolver::new(
+                self.config_file.clone(),
+                Default::default(),
+            )
+            .read(id)
+            .map_err(|e| HostError::InvalidInput(format!("{e:#}")))
+        })
+    }
+    fn resolve_scope_catalog<'a>(
+        &'a self,
+        _: Option<SessionId>,
+        _: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<ScopeCatalogSnapshot, HostError>> {
+        Box::pin(async move { Ok(self.snapshot.clone()) })
+    }
+}

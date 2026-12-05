@@ -1,0 +1,2065 @@
+//! Static Registry v2 client, config, dependency resolver, mirrors, ABI replacements, and source builds.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::app::bundle_registry::{
+    BundleInstallCandidate, BundleInstallProvenance, BundleRegistryRecord, load_bundle_trusted_root,
+};
+use crate::bundle::{Bundle, NativeV3Metadata, PreparedRuntimeKind, TrustTier};
+use crate::bundle_trust::{AdvisoryList, OfficialPolicy, verify_advisories};
+use anyhow::{Context as _, bail, ensure};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
+use futures::future::BoxFuture;
+use reqwest::{StatusCode, Url, header};
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::OnceCell;
+
+macro_rules! reg_doc {
+    ($($(#[$sm:meta])* $vis:vis struct $name:ident { $($(#[$a:meta])* $fvis:vis $f:ident : $t:ty),* $(,)? })*) => {
+        $( #[derive(Debug, Deserialize, Serialize)] $(#[$sm])* $vis struct $name { $($(#[$a])* $fvis $f: $t,)* } )*
+    };
+}
+
+pub(crate) const OFFICIAL_REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/chrono-foundry/hya-registry/main";
+const METADATA_LIMIT: usize = 8 * 1024 * 1024;
+type Extra = Map<String, Value>;
+#[derive(Clone, Debug)]
+pub(crate) struct RegistryClient {
+    root: Url,
+    name: String,
+    http: reqwest::Client,
+    discovery: Arc<OnceCell<RegistryDiscovery>>,
+    advisories: Arc<OnceCell<Option<Advisories>>>,
+}
+#[derive(Debug)]
+struct Advisories {
+    bytes: Vec<u8>,
+    signature: Option<String>,
+    list: AdvisoryList,
+}
+pub(crate) struct VerifiedArchive {
+    pub bytes: Vec<u8>,
+    pub sigstore: Option<String>,
+    pub provenance: Option<BundleInstallProvenance>,
+}
+enum Fetch {
+    Missing,
+    Unchanged,
+    Data(Vec<u8>, Option<String>),
+}
+#[derive(Clone, Debug)]
+pub(crate) struct BundleSpec {
+    pub id: String,
+    pub version: Option<Version>,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ArtifactTarget {
+    pub target: String,
+    pub allow_v3: bool,
+    pub hya_version: Version,
+}
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RegistryError {
+    #[error("bundle {0} was not found in the selected registries")]
+    BundleNotFound(String),
+    #[error("{0}")]
+    RetiredNativeArtifact(crate::bundle::BundleError),
+    #[error(
+        "no native artifact for {bundle_id}@{version} on {target} with ABI v3 (source recipe: {has_source_recipe})"
+    )]
+    NoMatchingNativeArtifact {
+        bundle_id: String,
+        version: String,
+        target: String,
+        has_source_recipe: bool,
+    },
+}
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedBundle {
+    pub registry: RegistryClient,
+    pub manifest: RegistryBundleManifest,
+    pub version: RegistryBundleVersion,
+    pub artifact: Option<RegistryArtifact>,
+}
+struct ResolveState<'a> {
+    clients: &'a [RegistryClient],
+    target: &'a ArtifactTarget,
+    from_source: bool,
+    pins: BTreeMap<String, Version>,
+    observed: BTreeMap<String, Version>,
+    manifests: BTreeMap<String, (RegistryClient, RegistryBundleManifest)>,
+    nodes: BTreeMap<String, bool>,
+    out: Vec<SelectedBundle>,
+}
+
+reg_doc! {
+    #[derive(Clone)] #[serde(deny_unknown_fields)] pub(crate) struct RegistryEntry { pub name: String, pub url: String }
+    #[derive(Default)] #[serde(deny_unknown_fields)] pub(crate) struct RegistryConfig { #[serde(default)] official_disabled: bool, #[serde(default)] registries: Vec<RegistryEntry> }
+    struct CachedIndex { url: String, etag: String, index: RegistryIndex }
+    struct AdvisoryState { generated_at: DateTime<FixedOffset> }
+    #[derive(Clone)] pub(crate) struct RegistryDiscovery { pub protocol_version: u32, pub name: String, pub index_url: String, pub bundle_url_template: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub profile_url_template: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] pub advisories_url: Option<String>, #[serde(flatten)] pub extra: Extra }
+    #[derive(Clone)] pub(crate) struct RegistryIndex { pub schema_version: u32, pub profiles: Vec<String>, pub bundles: Vec<RegistryIndexEntry>, #[serde(flatten)] pub extra: Extra }
+    #[derive(Clone)] pub(crate) struct RegistryIndexEntry { pub id: String, pub summary: String, pub runtime_kind: String, pub trust_tier: String, pub capabilities: Vec<String>, pub latest_version: String, pub tags: Vec<String>, pub supported_targets: Vec<String>, #[serde(flatten)] pub extra: Extra }
+    #[derive(Clone)] pub(crate) struct RegistryBundleManifest { pub schema_version: u32, pub id: String, pub publisher: String, pub trust_tier: String, pub versions: Vec<RegistryBundleVersion>, #[serde(flatten)] pub extra: Extra }
+    #[derive(Clone)] pub(crate) struct RegistryBundleVersion { pub version: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub hya_version_req: Option<String>, pub requires: Vec<String>, pub runtime_kind: String, pub artifacts: Vec<RegistryArtifact>, #[serde(default, skip_serializing_if = "Option::is_none")] pub source: Option<RegistrySourceRecipe>, #[serde(flatten)] pub extra: Extra }
+    #[derive(Clone)] pub(crate) struct RegistryArtifact { #[serde(default, skip_serializing_if = "Option::is_none")] pub abi_major: Option<u32>, #[serde(default, flatten)] pub native_v3: NativeV3Metadata, pub target: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub abi_digest: Option<String>, pub filename: String, pub download_url: String, pub sha256: String, pub size_bytes: u64, #[serde(default, skip_serializing_if = "Option::is_none")] pub sigstore_bundle_url: Option<String> }
+    #[derive(Clone)] pub(crate) struct RegistrySourceRecipe { #[serde(default, flatten)] pub native_v3: NativeV3Metadata, pub git_url: String, pub commit: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub subdir: Option<String>, pub crate_dir: String, pub abi_version: u32, #[serde(default, skip_serializing_if = "Option::is_none")] pub compatible_abi_sdk: Option<String> }
+    #[derive(Clone)] pub(crate) struct RegistryProfile { pub schema_version: u32, pub name: String, pub bundles: Vec<String>, #[serde(flatten)] pub extra: Extra }
+}
+
+impl RegistryEntry {
+    pub(crate) fn validate(&self) -> anyhow::Result<Url> {
+        segment(&self.name)?;
+        let mut url = Url::parse(&self.url)?;
+        validate_url(&url)?;
+        ensure!(url.query().is_none(), "registry root URL cannot have query");
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("invalid URL"))?
+            .pop_if_empty()
+            .push("");
+        Ok(url)
+    }
+}
+
+impl RegistryConfig {
+    pub(crate) fn load() -> anyhow::Result<Self> {
+        let p = cfg_path();
+        let cfg: Self = match std::fs::read(&p) {
+            Ok(b) => {
+                serde_json::from_slice(&b).with_context(|| format!("decode {}", p.display()))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e.into()),
+        };
+        let mut seen = BTreeSet::new();
+        for e in &cfg.registries {
+            e.validate()?;
+            ensure!(seen.insert(&e.name), "duplicate registry {}", e.name);
+        }
+        Ok(cfg)
+    }
+    pub(crate) fn entries(&self) -> Vec<RegistryEntry> {
+        let mut out = self.registries.clone();
+        if let Some(i) = out.iter().position(|r| r.name == "official") {
+            let off = out.remove(i);
+            out.insert(0, off);
+        } else if !self.official_disabled {
+            let url = std::env::var("HYA_REGISTRY_URL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| OFFICIAL_REGISTRY_URL.into());
+            out.insert(
+                0,
+                RegistryEntry {
+                    name: "official".into(),
+                    url,
+                },
+            );
+        }
+        out
+    }
+    pub(crate) fn upsert(mut self, e: RegistryEntry) -> anyhow::Result<()> {
+        e.validate()?;
+        match self.registries.iter_mut().find(|r| r.name == e.name) {
+            Some(s) => *s = e,
+            None => self.registries.push(e),
+        }
+        atomic_json(&cfg_path(), &self)
+    }
+    pub(crate) fn remove(mut self, name: &str) -> anyhow::Result<()> {
+        ensure!(
+            self.entries().iter().any(|r| r.name == name),
+            "unknown registry {name:?}"
+        );
+        self.registries.retain(|r| r.name != name);
+        self.official_disabled |= name == "official";
+        atomic_json(&cfg_path(), &self)
+    }
+    pub(crate) fn clients(&self, sel: Option<&str>) -> anyhow::Result<Vec<RegistryClient>> {
+        if let Some(u) = sel.filter(|s| s.contains("://")) {
+            let name = if u.trim_end_matches('/') == OFFICIAL_REGISTRY_URL {
+                "official".into()
+            } else {
+                format!(
+                    "direct-{}",
+                    hex::encode(Sha256::digest(Url::parse(u)?.as_str()))
+                )
+            };
+            return Ok(vec![RegistryClient::new(RegistryEntry {
+                name,
+                url: u.into(),
+            })?]);
+        }
+        let entries = self.entries();
+        if let Some(name) = sel {
+            return Ok(vec![RegistryClient::new(
+                entries
+                    .into_iter()
+                    .find(|r| r.name == name)
+                    .context("unknown registry")?,
+            )?]);
+        }
+        entries.into_iter().map(RegistryClient::new).collect()
+    }
+}
+
+impl RegistryClient {
+    pub(crate) fn new(entry: RegistryEntry) -> anyhow::Result<Self> {
+        let root = entry.validate()?;
+        let policy = reqwest::redirect::Policy::custom(|a| {
+            let https = a.previous().last().is_some_and(|u| u.scheme() == "https");
+            if a.previous().len() >= 10
+                || validate_url(a.url()).is_err()
+                || a.url().scheme() == "file"
+                || (https && a.url().scheme() != "https")
+            {
+                a.error("unsafe registry redirect")
+            } else {
+                a.follow()
+            }
+        });
+        Ok(Self {
+            root,
+            name: entry.name,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .redirect(policy)
+                .build()?,
+            discovery: Arc::default(),
+            advisories: Arc::default(),
+        })
+    }
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+    pub(crate) fn is_official(&self) -> bool {
+        self.name == "official"
+    }
+    fn root(&self) -> &Url {
+        &self.root
+    }
+    fn is_https(&self) -> bool {
+        self.root.scheme() == "https"
+    }
+    fn cache_dir(&self) -> anyhow::Result<PathBuf> {
+        Ok(hya_cache_dir()?.join("registry").join(&self.name))
+    }
+    fn url(&self, path: &str) -> anyhow::Result<Url> {
+        let url = self.root.join(path.trim_start_matches('/'))?;
+        validate_url(&url)?;
+        ensure!(
+            url.scheme() != "file" || self.root.scheme() == "file",
+            "network registry forbids file://"
+        );
+        ensure!(
+            !self.is_https() || url.scheme() == "https",
+            "HTTPS registry forbids non-HTTPS: {url}"
+        );
+        Ok(url)
+    }
+    fn record_advisory_ts(&self, ts: DateTime<FixedOffset>) -> anyhow::Result<()> {
+        let dir = self.cache_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let lock = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("advisories.lock"))?;
+        lock.lock()?;
+        let path = dir.join("advisories-state.json");
+        match std::fs::read(&path) {
+            Ok(b) => {
+                let st: AdvisoryState = serde_json::from_slice(&b)?;
+                ensure!(
+                    ts >= st.generated_at,
+                    "advisory rollback for {}: {ts} < {}",
+                    self.name,
+                    st.generated_at
+                );
+                if ts == st.generated_at {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        atomic_json(&path, &AdvisoryState { generated_at: ts })
+    }
+    async fn fetch(&self, url: &Url, etag: Option<&str>, limit: usize) -> anyhow::Result<Fetch> {
+        if url.scheme() == "file" {
+            let path = url
+                .to_file_path()
+                .map_err(|()| anyhow::anyhow!("bad file URL {url}"))?;
+            let canon = match path.canonicalize() {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Fetch::Missing),
+                Err(e) => return Err(e.into()),
+            };
+            let root = self
+                .root
+                .to_file_path()
+                .map_err(|()| anyhow::anyhow!("bad root"))?
+                .canonicalize()?;
+            ensure!(canon.starts_with(root), "registry file escapes root: {url}");
+            let mut b = Vec::new();
+            std::fs::File::open(canon)?
+                .take(limit as u64 + 1)
+                .read_to_end(&mut b)?;
+            ensure!(b.len() <= limit, "response exceeds {limit} bytes: {url}");
+            return Ok(Fetch::Data(b, None));
+        }
+        let mut req = self.http.get(url.clone());
+        if let Some(e) = etag {
+            req = req.header(header::IF_NONE_MATCH, e);
+        }
+        let mut resp = req.send().await.with_context(|| format!("GET {url}"))?;
+        match resp.status() {
+            StatusCode::NOT_FOUND => return Ok(Fetch::Missing),
+            StatusCode::NOT_MODIFIED if etag.is_some() => return Ok(Fetch::Unchanged),
+            st => ensure!(st.is_success(), "GET {url}: HTTP {st}"),
+        }
+        let tag = resp
+            .headers()
+            .get(header::ETAG)
+            .map(|v| v.to_str().map(str::to_owned))
+            .transpose()?;
+        let mut b = Vec::new();
+        while let Some(c) = resp.chunk().await? {
+            ensure!(
+                c.len() <= limit - b.len(),
+                "response exceeds {limit} bytes: {url}"
+            );
+            b.extend_from_slice(&c);
+        }
+        Ok(Fetch::Data(b, tag))
+    }
+    async fn bytes(&self, url: &Url, limit: usize) -> anyhow::Result<Option<Vec<u8>>> {
+        match self.fetch(url, None, limit).await? {
+            Fetch::Data(b, _) => Ok(Some(b)),
+            Fetch::Missing => Ok(None),
+            Fetch::Unchanged => bail!("unexpected 304 for {url}"),
+        }
+    }
+    async fn json<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<Option<T>> {
+        let url = self.url(path)?;
+        self.bytes(&url, METADATA_LIMIT)
+            .await?
+            .map(|b| decode(&url, &b))
+            .transpose()
+    }
+    pub(crate) async fn discovery(&self) -> anyhow::Result<&RegistryDiscovery> {
+        self.discovery
+            .get_or_try_init(|| async {
+                if let Some(d) = self
+                    .json::<RegistryDiscovery>(".well-known/hya-registry-v2.json")
+                    .await?
+                {
+                    check_ver(d.protocol_version, 2)?;
+                    return Ok(d);
+                }
+                ensure!(
+                    self.root.as_str().trim_end_matches('/') != OFFICIAL_REGISTRY_URL,
+                    "official registry requires /.well-known/hya-registry-v2.json"
+                );
+                Ok(default_discovery(self.name.clone()))
+            })
+            .await
+    }
+    pub(crate) async fn index(&self) -> anyhow::Result<RegistryIndex> {
+        let url = self.url(&self.discovery().await?.index_url)?;
+        let cache = (url.scheme() != "file")
+            .then(|| self.cache_dir().map(|d| d.join("index.json")))
+            .transpose()?;
+        let cached = match &cache {
+            Some(p) => match std::fs::read(p) {
+                Ok(b) => Some(serde_json::from_slice::<CachedIndex>(&b)?)
+                    .filter(|e| e.url == url.as_str()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            },
+            None => None,
+        };
+        match self
+            .fetch(
+                &url,
+                cached.as_ref().map(|c| c.etag.as_str()),
+                METADATA_LIMIT,
+            )
+            .await?
+        {
+            Fetch::Unchanged => {
+                let i = cached.context("304 without cache")?.index;
+                check_ver(i.schema_version, 2)?;
+                Ok(i)
+            }
+            Fetch::Missing => bail!("registry index not found: {url}"),
+            Fetch::Data(b, tag) => {
+                let index: RegistryIndex = decode(&url, &b)?;
+                check_ver(index.schema_version, 2)?;
+                if let (Some(p), Some(etag)) = (cache, tag) {
+                    let e = CachedIndex {
+                        url: url.into(),
+                        etag,
+                        index,
+                    };
+                    atomic_json(&p, &e)?;
+                    return Ok(e.index);
+                }
+                Ok(index)
+            }
+        }
+    }
+    pub(crate) async fn bundle(&self, id: &str) -> anyhow::Result<Option<RegistryBundleManifest>> {
+        let (pub_, name) = qualified_id(id)?;
+        let path = self
+            .discovery()
+            .await?
+            .bundle_url_template
+            .replace("{id}", id)
+            .replace("{publisher}", pub_)
+            .replace("{name}", name);
+        let man = self.json::<RegistryBundleManifest>(&path).await?;
+        if let Some(m) = &man {
+            check_ver(m.schema_version, 2)?;
+            ensure!(
+                m.id == id && m.publisher == pub_,
+                "manifest identity mismatch for {id}"
+            );
+        }
+        Ok(man)
+    }
+    pub(crate) async fn profile(&self, name: &str) -> anyhow::Result<Option<RegistryProfile>> {
+        segment(name)?;
+        let Some(t) = &self.discovery().await?.profile_url_template else {
+            return Ok(None);
+        };
+        let prof = self
+            .json::<RegistryProfile>(&t.replace("{name}", name))
+            .await?;
+        if let Some(p) = &prof {
+            check_ver(p.schema_version, 2)?;
+            ensure!(p.name == name, "profile identity mismatch for {name}");
+        }
+        Ok(prof)
+    }
+    async fn advisories(&self, req_signed: bool) -> anyhow::Result<Option<&Advisories>> {
+        let (req, disc) = (req_signed || self.is_official(), self.discovery().await?);
+        ensure!(
+            !req || disc.advisories_url.is_some(),
+            "registry {} must declare advisories_url",
+            self.name
+        );
+        let adv = self
+            .advisories
+            .get_or_try_init(|| async {
+                let url = self.url(
+                    disc.advisories_url
+                        .as_deref()
+                        .unwrap_or("v2/advisories.json"),
+                )?;
+                let Some(bytes) = self.bytes(&url, METADATA_LIMIT).await? else {
+                    ensure!(
+                        disc.advisories_url.is_none(),
+                        "declared advisories are missing: {url}"
+                    );
+                    return Ok(None);
+                };
+                let sig = self
+                    .bytes(&sigstore_sidecar(&url), METADATA_LIMIT)
+                    .await?
+                    .map(String::from_utf8)
+                    .transpose()?;
+                let list = if let Some(s) = &sig {
+                    let list = verify_advisories(
+                        &bytes,
+                        s,
+                        &load_bundle_trusted_root()?,
+                        &OfficialPolicy::hya_official_advisories(),
+                    )?;
+                    let ts = list.generated_at()?;
+                    if self.is_https() {
+                        check_freshness(ts, Utc::now(), max_age()?)?;
+                    }
+                    self.record_advisory_ts(ts)?;
+                    list
+                } else {
+                    ensure!(!req, "advisories at {url} require a Sigstore bundle");
+                    let list: AdvisoryList = decode(&url, &bytes)?;
+                    check_ver(list.schema_version, 1)?;
+                    list.generated_at()?;
+                    for e in &list.advisories {
+                        digest(&e.sha256)?;
+                    }
+                    list
+                };
+                Ok(Some(Advisories {
+                    bytes,
+                    signature: sig,
+                    list,
+                }))
+            })
+            .await?;
+        ensure!(
+            !req || adv.as_ref().is_some_and(|a| a.signature.is_some()),
+            "registry {} requires signed advisories",
+            self.name
+        );
+        Ok(adv.as_ref())
+    }
+    pub(crate) async fn check_artifact(
+        &self,
+        id: &str,
+        art: &RegistryArtifact,
+        req_off: bool,
+    ) -> anyhow::Result<()> {
+        digest(&art.sha256)?;
+        if let Some(a) = self
+            .advisories(req_off || art.sigstore_bundle_url.is_some())
+            .await?
+        {
+            a.list.check_artifact(id, &art.sha256)?;
+        }
+        Ok(())
+    }
+    pub(crate) async fn download(
+        &self,
+        id: &str,
+        tier: &str,
+        art: &RegistryArtifact,
+        req_off: bool,
+    ) -> anyhow::Result<VerifiedArchive> {
+        let req_off = req_off || self.is_official() || tier == "official";
+        self.check_artifact(id, art, req_off).await?;
+        ensure!(
+            !req_off || art.sigstore_bundle_url.is_some(),
+            "official artifact {id} requires a Sigstore bundle"
+        );
+        let (url, size) = (
+            self.url(&art.download_url)?,
+            usize::try_from(art.size_bytes)?,
+        );
+        ensure!(
+            size <= crate::bundle::PUBLIC_PACKAGE_MAX_BYTES,
+            "archive exceeds limit: {url}"
+        );
+        let bytes = self
+            .bytes(&url, size)
+            .await?
+            .with_context(|| format!("archive not found: {url}"))?;
+        ensure!(bytes.len() == size, "archive size mismatch for {id}");
+        ensure!(
+            Sha256::digest(&bytes)[..] == digest(&art.sha256)?,
+            "archive SHA-256 mismatch for {id}"
+        );
+        let (sigstore, provenance) = if let Some(p) = &art.sigstore_bundle_url {
+            let sig = String::from_utf8(
+                self.bytes(&self.url(p)?, METADATA_LIMIT)
+                    .await?
+                    .context("Sigstore not found")?,
+            )?;
+            let proof = BundleInstallProvenance::verify(bytes.clone(), sig.clone())?;
+            (Some(sig), Some(proof))
+        } else {
+            (None, None)
+        };
+        ensure!(
+            !req_off
+                || provenance
+                    .as_ref()
+                    .is_some_and(|p| p.trust_tier() == TrustTier::Official),
+            "official artifact {id} requires verified official provenance"
+        );
+        Ok(VerifiedArchive {
+            bytes,
+            sigstore,
+            provenance,
+        })
+    }
+}
+
+impl FromStr for BundleSpec {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> anyhow::Result<Self> {
+        let (id, version) = match s.split_once('@') {
+            Some((i, v)) => (i, Some(v.parse()?)),
+            None => (s, None),
+        };
+        qualified_id(id)?;
+        Ok(Self {
+            id: id.into(),
+            version,
+        })
+    }
+}
+
+impl ArtifactTarget {
+    pub(crate) fn current() -> anyhow::Result<Self> {
+        Ok(Self {
+            target: crate::version::TARGET.into(),
+            allow_v3: cfg!(unix),
+            hya_version: crate::version::VERSION.parse()?,
+        })
+    }
+}
+
+impl SelectedBundle {
+    pub(crate) fn prebuilt(&self) -> anyhow::Result<&RegistryArtifact> {
+        self.artifact.as_ref().context("expected prebuilt artifact")
+    }
+    pub(crate) fn check_identity(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        let (cat, files) = crate::bundle::read_public_package(bytes)?;
+        let [b] = cat.bundles() else {
+            bail!("package must contain one bundle");
+        };
+        crate::bundle_tooling::package::validate_packaged_native(b, &files)?;
+        self.check_bundle_identity(b)
+    }
+    pub(crate) fn check_bundle_identity(&self, b: &Bundle) -> anyhow::Result<()> {
+        let (art, id) = (self.prebuilt()?, b.identity());
+        ensure!(
+            id.id == self.manifest.id
+                && id.publisher == self.manifest.publisher
+                && id.version == self.version.version,
+            "archive identity mismatch for {}@{}",
+            self.manifest.id,
+            self.version.version
+        );
+        for req in b.requires() {
+            ensure!(
+                self.version
+                    .requires
+                    .iter()
+                    .any(|s| s.split_once('@').map_or(s.as_str(), |(i, _)| i) == req),
+                "registry release for {} omits archive prerequisite {req}",
+                id.id
+            );
+        }
+        let native = b
+            .runtime()
+            .filter(|r| r.kind == PreparedRuntimeKind::Native);
+        if let Some(rt) = native {
+            crate::bundle::require_native_abi(&id.id, rt.abi_version)?;
+        }
+        if self.version.runtime_kind == "native" {
+            let na = native
+                .and_then(|r| r.native_artifact.as_ref())
+                .context("missing native artifact metadata")?;
+            let dig_ok = match art.abi_digest.as_deref() {
+                Some(d) => na.abi_digest.eq_ignore_ascii_case(d),
+                None => {
+                    na.abi_version == crate::tool_loader::ABI_VERSION_V3 && na.abi_digest.is_empty()
+                }
+            };
+            ensure!(
+                na.target == art.target && Some(na.abi_version) == art.abi_major && dig_ok,
+                "native artifact mismatch"
+            );
+            if na.abi_version == crate::tool_loader::ABI_VERSION_V3 {
+                ensure!(
+                    crate::bundle::native_v3_metadata(b)?.unwrap_or_default() == art.native_v3,
+                    "ABI v3 metadata mismatch"
+                );
+            }
+        } else {
+            ensure!(native.is_none(), "native archive listed as portable");
+        }
+        Ok(())
+    }
+    pub(crate) async fn build_source(
+        &self,
+        opts: &source_build::BuildOptions<'_>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let rec = self
+            .version
+            .source
+            .as_ref()
+            .context("missing registry source recipe")?;
+        ensure!(
+            matches!(rec.commit.len(), 40 | 64)
+                && rec.commit.bytes().all(|b| b.is_ascii_hexdigit()),
+            "recipe must pin full commit"
+        );
+        ensure!(
+            rec.abi_version != 0
+                && (rec.abi_version != crate::tool_loader::ABI_VERSION_V3
+                    || self.manifest.schema_version == 2),
+            "ABI v3 requires Registry v2"
+        );
+        let bytes = source_build::build(rec, std::slice::from_ref(&self.registry), opts).await?;
+        let cat = crate::bundle::inspect_public_package(&bytes)?;
+        let [b] = cat.bundles() else {
+            bail!("expected one native bundle");
+        };
+        let id = b.identity();
+        ensure!(
+            id.id == self.manifest.id
+                && id.publisher == self.manifest.publisher
+                && id.version == self.version.version,
+            "source identity mismatch"
+        );
+        Ok(bytes)
+    }
+    pub(crate) async fn acquire(
+        &self,
+        opts: &source_build::BuildOptions<'_>,
+        require_official: bool,
+    ) -> anyhow::Result<(Vec<u8>, Option<BundleInstallProvenance>)> {
+        let strict = require_official
+            || self.registry.is_official()
+            || self.manifest.trust_tier == "official";
+        if let Some(art) = &self.artifact {
+            let arch = self
+                .registry
+                .download(&self.manifest.id, &self.manifest.trust_tier, art, strict)
+                .await?;
+            Ok((arch.bytes, arch.provenance))
+        } else {
+            ensure!(
+                !strict,
+                "official artifact {} requires signed prebuilt",
+                self.manifest.id
+            );
+            Ok((self.build_source(opts).await?, None))
+        }
+    }
+}
+
+impl ResolveState<'_> {
+    fn visit<'a>(&'a mut self, id: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            if let Some(&done) = self.nodes.get(id) {
+                ensure!(done, "cyclic registry dependency at {id}");
+                return Ok(());
+            }
+            self.nodes.insert(id.into(), false);
+            if !self.manifests.contains_key(id) {
+                self.manifests
+                    .insert(id.into(), find_bundle(self.clients, id).await?);
+            }
+            let (reg, man) = self.manifests[id].clone();
+            let (ver, art) = select_for_install(
+                &man,
+                self.observed.get(id).or_else(|| self.pins.get(id)),
+                self.target,
+                self.from_source,
+            )?;
+            let deps: Vec<BundleSpec> = ver
+                .requires
+                .iter()
+                .map(|s| s.parse())
+                .collect::<anyhow::Result<_>>()?;
+            for d in &deps {
+                add_pin(&mut self.observed, d)?;
+            }
+            for d in deps {
+                self.visit(&d.id).await?;
+            }
+            self.nodes.insert(id.into(), true);
+            self.out.push(SelectedBundle {
+                registry: reg,
+                manifest: man,
+                version: ver,
+                artifact: art,
+            });
+            Ok(())
+        })
+    }
+}
+
+pub(crate) fn validate_url(url: &Url) -> anyhow::Result<()> {
+    let lp = |h: &str| {
+        h == "localhost"
+            || h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|a| a.is_loopback())
+    };
+    let ok = match url.scheme() {
+        "https" => url.has_host(),
+        "http" => url.host_str().is_some_and(lp),
+        "file" => url.to_file_path().is_ok(),
+        _ => false,
+    };
+    ensure!(
+        ok && url.username().is_empty() && url.password().is_none() && url.fragment().is_none(),
+        "registry URL must use HTTPS, loopback HTTP, or file://: {url}"
+    );
+    Ok(())
+}
+fn cfg_path() -> PathBuf {
+    crate::app::config::expected_config_path().with_file_name("bundle-registries.json")
+}
+pub(crate) fn segment(v: &str) -> anyhow::Result<()> {
+    ensure!(
+        !v.is_empty()
+            && !matches!(v, "." | "..")
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+        "invalid registry path component {v:?}"
+    );
+    Ok(())
+}
+pub(crate) fn qualified_id(id: &str) -> anyhow::Result<(&str, &str)> {
+    let (p, n) = id
+        .split_once('/')
+        .with_context(|| format!("expected publisher/name: {id:?}"))?;
+    segment(p)?;
+    segment(n)?;
+    Ok((p, n))
+}
+fn digest(v: &str) -> anyhow::Result<[u8; 32]> {
+    let mut out = [0; 32];
+    hex::decode_to_slice(v, &mut out)?;
+    Ok(out)
+}
+fn atomic_json(path: &Path, data: &impl Serialize) -> anyhow::Result<()> {
+    let par = path.parent().context("missing parent")?;
+    std::fs::create_dir_all(par)?;
+    let mut f = tempfile::NamedTempFile::new_in(par)?;
+    serde_json::to_writer_pretty(f.as_file_mut(), data)?;
+    f.persist(path)?;
+    Ok(())
+}
+fn hya_cache_dir() -> anyhow::Result<PathBuf> {
+    let (h, x, home) = (
+        std::env::var_os("HYA_HOME"),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("HOME"),
+    );
+    crate::version::paths::cache_dir_from(h.as_deref(), x.as_deref(), home.as_deref())
+        .context("set HYA_HOME, XDG_CACHE_HOME, or HOME")
+}
+fn sigstore_sidecar(url: &Url) -> Url {
+    let mut s = url.clone();
+    s.set_path(&format!("{}.sigstore.json", url.path()));
+    s
+}
+fn default_discovery(name: String) -> RegistryDiscovery {
+    RegistryDiscovery {
+        protocol_version: 2,
+        name,
+        index_url: "v2/index.json".into(),
+        bundle_url_template: "v2/bundles/{publisher}/{name}.json".into(),
+        profile_url_template: Some("v2/profiles/{name}.json".into()),
+        advisories_url: None,
+        extra: Map::new(),
+    }
+}
+fn check_ver(v: u32, expected: u32) -> anyhow::Result<()> {
+    ensure!(v == expected, "unsupported registry schema version {v}");
+    Ok(())
+}
+fn decode<T: DeserializeOwned>(url: &Url, b: &[u8]) -> anyhow::Result<T> {
+    serde_json::from_slice(b).with_context(|| format!("decode {url}"))
+}
+fn max_age() -> anyhow::Result<TimeDelta> {
+    let days = match std::env::var("HYA_ADVISORY_MAX_AGE_DAYS") {
+        Ok(v) => v.parse().context("parse HYA_ADVISORY_MAX_AGE_DAYS")?,
+        Err(std::env::VarError::NotPresent) => 30,
+        Err(e) => return Err(e.into()),
+    };
+    TimeDelta::try_days(days)
+        .filter(|a| *a >= TimeDelta::zero())
+        .context("negative advisory max age")
+}
+fn check_freshness(
+    ts: DateTime<FixedOffset>,
+    now: DateTime<Utc>,
+    max: TimeDelta,
+) -> anyhow::Result<()> {
+    let age = now.signed_duration_since(ts);
+    ensure!(age <= max, "signed advisories are stale: {ts}");
+    ensure!(
+        age >= -TimeDelta::minutes(10),
+        "signed advisories are in the future: {ts}"
+    );
+    Ok(())
+}
+fn select_artifact<'a>(
+    man: &RegistryBundleManifest,
+    rel: &'a RegistryBundleVersion,
+    target: &ArtifactTarget,
+) -> anyhow::Result<Option<&'a RegistryArtifact>> {
+    let (mut matched, mut incompat) = (BTreeMap::new(), None);
+    for art in &rel.artifacts {
+        if art.abi_major == Some(crate::tool_loader::ABI_VERSION_V3) {
+            ensure!(
+                man.schema_version == 2 && rel.runtime_kind == "native" && art.abi_digest.is_none(),
+                "invalid ABI v3 artifact"
+            );
+            art.native_v3.validate().map_err(anyhow::Error::msg)?;
+        } else {
+            ensure!(
+                art.native_v3.is_empty(),
+                "interface metadata requires ABI v3"
+            );
+        }
+        let pref = match rel.runtime_kind.as_str() {
+            "native" if art.target != target.target => None,
+            "native"
+                if target.allow_v3 && art.abi_major == Some(crate::tool_loader::ABI_VERSION_V3) =>
+            {
+                match art
+                    .native_v3
+                    .check_host(crate::tool_loader::ABI_V3_REVISIONS)
+                {
+                    Ok(()) => Some(crate::tool_loader::ABI_VERSION_V3),
+                    Err(e) => {
+                        incompat = Some(e);
+                        None
+                    }
+                }
+            }
+            "native" => None,
+            "static" | "js" | "process" | "tui" | "bun" => (art.target == "any").then_some(0),
+            k => bail!("unsupported runtime kind {k:?}"),
+        };
+        if let Some(p) = pref {
+            ensure!(matched.insert(p, art).is_none(), "duplicate artifacts");
+        }
+    }
+    match (matched.last_key_value(), incompat) {
+        (None, Some(e)) => Err(e.into()),
+        (m, _) => Ok(m.map(|(_, a)| *a)),
+    }
+}
+pub(crate) fn select(
+    man: &RegistryBundleManifest,
+    pin: Option<&Version>,
+    target: &ArtifactTarget,
+) -> anyhow::Result<(RegistryBundleVersion, RegistryArtifact)> {
+    let mut compat = BTreeMap::new();
+    for rel in &man.versions {
+        let (v, req) = (
+            rel.version.parse::<Version>()?,
+            rel.hya_version_req
+                .as_deref()
+                .map(VersionReq::parse)
+                .transpose()?,
+        );
+        if pin.is_none_or(|p| *p == v) && req.is_none_or(|r| r.matches(&target.hya_version)) {
+            ensure!(
+                compat.insert(v, rel).is_none(),
+                "duplicate release {}@{}",
+                man.id,
+                rel.version
+            );
+        }
+    }
+    let newest = compat
+        .last_key_value()
+        .with_context(|| format!("no compatible release of {}", man.id))?
+        .1;
+    let mut missing = None;
+    for rel in compat.values().rev() {
+        match select_artifact(man, rel, target) {
+            Ok(Some(a)) => {
+                if let Some((sk, e)) = missing {
+                    eprintln!(
+                        "warning: skipping {}@{sk} ({e}); using {}",
+                        man.id, rel.version
+                    );
+                }
+                return Ok(((*rel).clone(), a.clone()));
+            }
+            Ok(None) => {}
+            Err(e) if e.is::<crate::bundle::MissingNativeV3Interface>() => {
+                missing.get_or_insert((&rel.version, e));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some((_, e)) = missing {
+        return Err(e);
+    }
+    if newest.runtime_kind == "native" {
+        if let Some(maj) = newest
+            .artifacts
+            .iter()
+            .find_map(|a| a.abi_major)
+            .filter(|m| matches!(m, 1 | 2))
+            && newest
+                .artifacts
+                .iter()
+                .all(|a| matches!(a.abi_major, Some(1 | 2)))
+            && newest.source.is_none()
+        {
+            crate::bundle::require_native_abi(&man.id, Some(maj))
+                .map_err(RegistryError::RetiredNativeArtifact)?;
+        }
+        return Err(RegistryError::NoMatchingNativeArtifact {
+            bundle_id: man.id.clone(),
+            version: newest.version.clone(),
+            target: target.target.clone(),
+            has_source_recipe: newest.source.is_some(),
+        }
+        .into());
+    }
+    bail!("no portable artifact for {}@{}", man.id, newest.version)
+}
+fn select_for_install(
+    man: &RegistryBundleManifest,
+    pin: Option<&Version>,
+    target: &ArtifactTarget,
+    from_src: bool,
+) -> anyhow::Result<(RegistryBundleVersion, Option<RegistryArtifact>)> {
+    match select(man, pin, target) {
+        Ok((v, a)) => Ok((v, Some(a))),
+        Err(e) => {
+            if from_src
+                && let Some(RegistryError::NoMatchingNativeArtifact {
+                    version,
+                    has_source_recipe: true,
+                    ..
+                }) = e.downcast_ref()
+                && let Some(rel) = man.versions.iter().find(|r| &r.version == version)
+            {
+                let rec = rel.source.as_ref().context("missing source recipe")?;
+                source_build::check_source_abi(rec.abi_version, &rec.native_v3, target)?;
+                return Ok((rel.clone(), None));
+            }
+            Err(e)
+        }
+    }
+}
+fn add_pin(pins: &mut BTreeMap<String, Version>, s: &BundleSpec) -> anyhow::Result<()> {
+    if let Some(v) = &s.version {
+        let p = pins.entry(s.id.clone()).or_insert_with(|| v.clone());
+        ensure!(p == v, "conflicting version pins for {}: {p} vs {v}", s.id);
+    }
+    Ok(())
+}
+fn check_prereqs(
+    id: &str,
+    ver: &str,
+    reqs: &[String],
+    inst: Option<&BTreeMap<String, Version>>,
+    inst_b: &[u8],
+) -> anyhow::Result<()> {
+    if reqs.is_empty() {
+        return Ok(());
+    }
+    let existing: BTreeSet<String> = if inst.is_none() && !inst_b.is_empty() {
+        crate::bundle::PreparedCatalog::decode(
+            inst_b,
+            &crate::bundle::validation::digest_bytes(inst_b),
+        )
+        .ok()
+        .and_then(|c| c.bundles().first().map(|b| b.requires().to_vec()))
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+    } else {
+        BTreeSet::new()
+    };
+    for raw in reqs {
+        let spec: BundleSpec = raw.parse()?;
+        ensure!(
+            spec.id != id,
+            "replacement {id}@{ver} cannot require itself"
+        );
+        if let Some(vers) = inst {
+            let act = vers
+                .get(&spec.id)
+                .with_context(|| format!("missing prerequisite {}", spec.id))?;
+            if let Some(req) = &spec.version {
+                ensure!(act == req, "requires {}@{req}, installed at {act}", spec.id);
+            }
+        } else {
+            ensure!(
+                spec.version.is_none() && existing.contains(&spec.id),
+                "introduces prerequisite {raw}"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn find_bundle(
+    cs: &[RegistryClient],
+    id: &str,
+) -> anyhow::Result<(RegistryClient, RegistryBundleManifest)> {
+    for c in cs {
+        if let Some(m) = c.bundle(id).await? {
+            return Ok((c.clone(), m));
+        }
+    }
+    Err(RegistryError::BundleNotFound(id.into()).into())
+}
+pub(crate) async fn find_profile(
+    cs: &[RegistryClient],
+    name: &str,
+) -> anyhow::Result<(usize, RegistryProfile)> {
+    for (i, c) in cs.iter().enumerate() {
+        if let Some(p) = c.profile(name).await? {
+            return Ok((i, p));
+        }
+    }
+    bail!("profile {name:?} not found")
+}
+pub(crate) async fn resolve_selected(
+    clients: &[RegistryClient],
+    roots: &[BundleSpec],
+    target: &ArtifactTarget,
+    from_source: bool,
+) -> anyhow::Result<Vec<SelectedBundle>> {
+    let mut root_pins = BTreeMap::new();
+    for r in roots {
+        add_pin(&mut root_pins, r)?;
+    }
+    let mut st = ResolveState {
+        clients,
+        target,
+        from_source,
+        pins: root_pins.clone(),
+        observed: BTreeMap::new(),
+        manifests: BTreeMap::new(),
+        nodes: BTreeMap::new(),
+        out: Vec::new(),
+    };
+    let mut seen = BTreeSet::new();
+    loop {
+        ensure!(
+            seen.insert(st.pins.clone()),
+            "registry dependency pins do not converge"
+        );
+        st.nodes.clear();
+        st.out.clear();
+        st.observed.clone_from(&root_pins);
+        let res: anyhow::Result<()> = async {
+            for r in roots {
+                st.visit(&r.id).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if st.pins == st.observed {
+            res?;
+            return Ok(st.out);
+        }
+        std::mem::swap(&mut st.pins, &mut st.observed);
+    }
+}
+pub(crate) async fn mirror_profile(
+    clients: &[RegistryClient],
+    pname: &str,
+    target: &ArtifactTarget,
+    out: &Path,
+) -> anyhow::Result<()> {
+    let (pos, mut prof) = find_profile(clients, pname).await?;
+    let client = &clients[pos];
+    let _ = client.discovery().await?;
+    let roots: Vec<BundleSpec> = prof
+        .bundles
+        .iter()
+        .map(|s| s.parse())
+        .collect::<anyhow::Result<_>>()?;
+    let resolved = resolve_selected(std::slice::from_ref(client), &roots, target, false).await?;
+    let mut index = client.index().await?;
+    let par = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(par)?;
+    let staged = tempfile::tempdir_in(par)?;
+    let root = staged.path();
+    std::fs::create_dir_all(root.join("v2/artifacts"))?;
+    let mut versions = BTreeMap::new();
+    for mut b in resolved {
+        let mut art = b.prebuilt()?.clone();
+        let dl = client
+            .download(&b.manifest.id, &b.manifest.trust_tier, &art, false)
+            .await?;
+        b.check_identity(&dl.bytes)?;
+        let fname = format!("{}.hyabundle", hex::encode(digest(&art.sha256)?));
+        let apath = format!("v2/artifacts/{fname}");
+        std::fs::write(root.join(&apath), dl.bytes)?;
+        art.filename = fname;
+        art.download_url = apath.clone();
+        art.sigstore_bundle_url = dl
+            .sigstore
+            .map(|s| -> anyhow::Result<String> {
+                let p = format!("{apath}.sigstore.json");
+                std::fs::write(root.join(&p), s)?;
+                Ok(p)
+            })
+            .transpose()?;
+        versions.insert(
+            b.manifest.id.clone(),
+            (b.version.version.clone(), art.target.clone()),
+        );
+        b.version.artifacts = vec![art];
+        b.manifest.versions = vec![b.version];
+        atomic_json(
+            &root.join(format!("v2/bundles/{}.json", b.manifest.id)),
+            &b.manifest,
+        )?;
+    }
+    for (spec, req) in prof.bundles.iter_mut().zip(roots) {
+        *spec = format!("{}@{}", req.id, versions[&req.id].0);
+    }
+    index.profiles = vec![prof.name.clone()];
+    index.bundles.retain_mut(|e| {
+        let Some((v, t)) = versions.get(&e.id) else {
+            return false;
+        };
+        e.latest_version.clone_from(v);
+        e.supported_targets = vec![t.clone()];
+        true
+    });
+    atomic_json(&root.join("v2/index.json"), &index)?;
+    atomic_json(&root.join(format!("v2/profiles/{}.json", prof.name)), &prof)?;
+    let mut disc = default_discovery("mirror".into());
+    if let Some(adv) = client.advisories(false).await? {
+        disc.advisories_url = Some("v2/advisories.json".into());
+        std::fs::write(root.join("v2/advisories.json"), &adv.bytes)?;
+        if let Some(s) = &adv.signature {
+            std::fs::write(root.join("v2/advisories.json.sigstore.json"), s)?;
+        }
+    }
+    atomic_json(&root.join(".well-known/hya-registry-v2.json"), &disc)?;
+    std::fs::rename(root, out).with_context(|| format!("publish mirror to {}", out.display()))
+}
+pub(crate) async fn stage_native_replacement(
+    clients: &[RegistryClient],
+    inst: &BundleRegistryRecord,
+    opts: &source_build::BuildOptions<'_>,
+    from_src: bool,
+    path: &Path,
+) -> anyhow::Result<(BundleInstallCandidate, Option<BundleInstallProvenance>)> {
+    let inst_vers = match crate::bundle_tooling::admin::existing_registry().await? {
+        Some(reg) => Some(
+            reg.snapshot()
+                .await?
+                .bundles
+                .into_iter()
+                .filter_map(|r| r.version.parse::<Version>().ok().map(|v| (r.bundle_id, v)))
+                .collect::<BTreeMap<_, _>>(),
+        ),
+        None => None,
+    };
+    let (registry, manifest) = find_bundle(clients, &inst.bundle_id).await?;
+    let (version, artifact) = select_for_install(&manifest, None, opts.target, from_src)?;
+    ensure!(
+        version.runtime_kind == "native"
+            && manifest.publisher == inst.publisher
+            && version.version.parse::<Version>()? >= inst.version.parse()?,
+        "no native ABI replacement >= {} from {}",
+        inst.version,
+        inst.publisher
+    );
+    check_prereqs(
+        &manifest.id,
+        &version.version,
+        &version.requires,
+        inst_vers.as_ref(),
+        &inst.prepared_bytes,
+    )?;
+    let b = SelectedBundle {
+        registry,
+        manifest,
+        version,
+        artifact,
+    };
+    let req_off = inst.trust_tier == TrustTier::Official;
+    let (bytes, prov) = b.acquire(opts, req_off).await?;
+    if b.artifact.is_some() {
+        b.check_identity(&bytes)?;
+    }
+    std::fs::write(path, bytes)?;
+    let public = crate::bundle_tooling::admin::inspect_installable(path)?;
+    let repl = &public.prepared.bundles()[0];
+    crate::tool_loader::check_bundle_v3_compatibility(repl)?;
+    check_prereqs(
+        &repl.identity().id,
+        &repl.identity().version,
+        repl.requires(),
+        inst_vers.as_ref(),
+        &inst.prepared_bytes,
+    )?;
+    Ok((
+        crate::bundle_tooling::admin::install_candidate(&public),
+        prov,
+    ))
+}
+
+pub(crate) mod source_build {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::io::{BufRead as _, Cursor, IsTerminal as _, Write as _};
+    use std::path::{Component, Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+
+    use crate::app::bundle_registry::load_bundle_trusted_root;
+    use crate::bundle::{BundleSource, NativeV3Metadata};
+    use crate::bundle_trust::{OfficialPolicy, verify_artifact_bundle};
+    use anyhow::{Context as _, bail, ensure};
+    use reqwest::Url;
+    use serde::Deserialize;
+    use sha2::{Digest as _, Sha256};
+
+    use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, hya_cache_dir};
+
+    const V3: u32 = crate::tool_loader::ABI_VERSION_V3;
+    const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
+    pub(crate) struct BuildOptions<'a> {
+        pub target: &'a ArtifactTarget,
+        pub rustc: &'a str,
+        pub yes: bool,
+        pub auto_toolchain: bool,
+        pub abi_sdk_override: Option<PathBuf>,
+    }
+    #[derive(Deserialize)]
+    struct Manifest {
+        runtime: Runtime,
+    }
+    #[derive(Deserialize)]
+    struct Runtime {
+        kind: String,
+        abi_version: u32,
+        library: String,
+        crate_dir: Option<String>,
+        #[serde(default, flatten)]
+        native_v3: NativeV3Metadata,
+    }
+    enum SdkSrc<'a> {
+        Dir(PathBuf),
+        Archive(PathBuf),
+        Registry(&'a RegistryClient, Url),
+    }
+    struct Bounded<R> {
+        inner: R,
+        read: u64,
+        limit: u64,
+    }
+    impl<R: std::io::Read> std::io::Read for Bounded<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read = self.read.saturating_add(n as u64);
+            if self.read > self.limit {
+                return Err(std::io::Error::other("decompressed ABI SDK exceeds limit"));
+            }
+            Ok(n)
+        }
+    }
+
+    pub(crate) fn git_recipe(spec: &str) -> anyhow::Result<RegistrySourceRecipe> {
+        let mut url = Url::parse(
+            spec.strip_prefix("git:")
+                .context("expected git:<url>#<ref>")?,
+        )?;
+        let commit = url
+            .fragment()
+            .filter(|v| !v.is_empty())
+            .context("Git source requires #<ref>")?
+            .into();
+        let mut q = url.query_pairs();
+        let subdir = match q.next() {
+            Some((k, v)) if k == "subdir" && !v.is_empty() && q.next().is_none() => {
+                Some(v.into_owned())
+            }
+            None => None,
+            _ => bail!("Git source accepts only ?subdir=<path>"),
+        };
+        url.set_fragment(None);
+        url.set_query(None);
+        Ok(RegistrySourceRecipe {
+            git_url: url.into(),
+            commit,
+            subdir,
+            crate_dir: String::new(),
+            abi_version: 0,
+            compatible_abi_sdk: None,
+            native_v3: Default::default(),
+        })
+    }
+    fn checked(cmd: &mut Command, what: &str) -> anyhow::Result<Output> {
+        let out = cmd.output().with_context(|| format!("run {what}"))?;
+        ensure!(
+            out.status.success(),
+            "{what} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(out)
+    }
+    fn inside(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
+        let r = Path::new(rel);
+        ensure!(
+            r.components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+            "source path must be relative: {rel}"
+        );
+        let p = root.join(r).canonicalize()?;
+        ensure!(
+            p.starts_with(root),
+            "source path leaves checkout: {}",
+            p.display()
+        );
+        Ok(p)
+    }
+    pub(super) fn check_source_abi(
+        major: u32,
+        meta: &NativeV3Metadata,
+        t: &ArtifactTarget,
+    ) -> anyhow::Result<()> {
+        if major == V3 {
+            ensure!(t.allow_v3, "host does not support ABI v3 source builds");
+            meta.validate().map_err(anyhow::Error::msg)?;
+            meta.check_host(crate::tool_loader::ABI_V3_REVISIONS)?;
+        } else {
+            if major != 0 {
+                crate::bundle::require_native_abi("source recipe", Some(major))?;
+            }
+            ensure!(meta.is_empty(), "interface metadata requires ABI v3");
+        }
+        Ok(())
+    }
+    fn tool_cmd(auto_tc: bool, tc: &str, name: &str) -> Command {
+        if auto_tc {
+            let mut c = Command::new("rustup");
+            c.args(["run", tc, name]);
+            c
+        } else {
+            Command::new(name)
+        }
+    }
+    fn resolve_sdk<'a>(
+        rec: &RegistrySourceRecipe,
+        regs: &'a [RegistryClient],
+        opts: &BuildOptions<'_>,
+    ) -> anyhow::Result<(String, SdkSrc<'a>)> {
+        if let Some(p) = opts
+            .abi_sdk_override
+            .clone()
+            .or_else(|| std::env::var_os("HYA_ABI_SDK_DIR").map(PathBuf::from))
+        {
+            let p = p.canonicalize()?;
+            return Ok((p.display().to_string(), SdkSrc::Dir(p)));
+        }
+        if let Some(a) = std::env::var_os("HYA_ABI_SDK_ARCHIVE") {
+            let p = match a.to_str().filter(|v| v.starts_with("file://")) {
+                Some(u) => Url::parse(u)?
+                    .to_file_path()
+                    .map_err(|()| anyhow::anyhow!("invalid SDK URL"))?,
+                None => PathBuf::from(a),
+            }
+            .canonicalize()?;
+            return Ok((p.display().to_string(), SdkSrc::Archive(p)));
+        }
+        if let (Some(reg), Some(u)) = (regs.first(), rec.compatible_abi_sdk.as_deref()) {
+            let url = reg.url(u)?;
+            return Ok((url.to_string(), SdkSrc::Registry(reg, url)));
+        }
+        bail!("no ABI SDK available; set HYA_ABI_SDK_DIR or HYA_ABI_SDK_ARCHIVE")
+    }
+    fn validate_sdk(path: &Path, opts: &BuildOptions<'_>) -> anyhow::Result<()> {
+        let info: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("abi-manifest.json"))?)?;
+        ensure!(
+            info["target"] == opts.target.target && info["abi_major"] == V3,
+            "SDK manifest mismatch"
+        );
+        Ok(())
+    }
+    fn sdk_cache_dir(cache: &Path, reg: &RegistryClient, url: &Url) -> PathBuf {
+        cache.join("abi-sdk/v3").join(
+            &hex::encode(Sha256::digest(format!(
+                "{}\n{}\n{url}",
+                reg.name(),
+                reg.root()
+            )))[..32],
+        )
+    }
+    fn extract_sdk(
+        bytes: &[u8],
+        to: &Path,
+        max_decomp: u64,
+        max_ext: u64,
+        max_entries: usize,
+    ) -> anyhow::Result<()> {
+        let mut arch = tar::Archive::new(Bounded {
+            inner: flate2::read::GzDecoder::new(Cursor::new(bytes)),
+            read: 0,
+            limit: max_decomp,
+        });
+        let (mut size, mut count) = (0u64, 0usize);
+        for entry in arch.entries()? {
+            let mut e = entry?;
+            count += 1;
+            ensure!(
+                count <= max_entries,
+                "ABI SDK archive exceeds max entry count"
+            );
+            ensure!(
+                e.path()?
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+                "invalid SDK path"
+            );
+            ensure!(
+                e.header().entry_type().is_file() || e.header().entry_type().is_dir(),
+                "unexpected SDK archive entry type"
+            );
+            size = size.saturating_add(e.size());
+            ensure!(size <= max_ext, "extracted ABI SDK exceeds limit");
+            ensure!(
+                e.unpack_in(to)?,
+                "SDK archive entry leaves extraction directory"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn build(
+        rec: &RegistrySourceRecipe,
+        regs: &[RegistryClient],
+        opts: &BuildOptions<'_>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let target = opts.target;
+        check_source_abi(rec.abi_version, &rec.native_v3, target)?;
+        super::segment(&target.target)?;
+        let url = Url::parse(&rec.git_url)?;
+        super::validate_url(&url)?;
+        ensure!(
+            matches!(url.scheme(), "https" | "file"),
+            "Git source must use https:// or file://"
+        );
+        ensure!(
+            !rec.commit.is_empty() && !rec.commit.starts_with('-') && !rec.commit.contains(':'),
+            "invalid Git ref"
+        );
+        let checkout = tempfile::tempdir()?;
+        let root = checkout.path().join("source");
+        fs::create_dir(&root)?;
+        let root = root.canonicalize()?;
+        let git_dir = checkout.path().join("git");
+        let git = |args: &[&str]| {
+            let mut c = Command::new("git");
+            c.current_dir(&root)
+                .env("GIT_DIR", &git_dir)
+                .env("GIT_WORK_TREE", &root)
+                .args(args);
+            checked(&mut c, "git")
+        };
+        git(&["init", "--quiet"])?;
+        git(&[
+            "fetch",
+            "--quiet",
+            "--depth=1",
+            "--no-tags",
+            "--",
+            &rec.git_url,
+            &rec.commit,
+        ])?;
+        let commit = String::from_utf8(git(&["rev-parse", "FETCH_HEAD^{commit}"])?.stdout)?;
+        let pinned = matches!(rec.commit.len(), 40 | 64)
+            && rec.commit.bytes().all(|b| b.is_ascii_hexdigit());
+        ensure!(
+            !pinned || commit.trim().eq_ignore_ascii_case(&rec.commit),
+            "fetched commit mismatches recipe"
+        );
+        git(&[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "checkout",
+            "--quiet",
+            "--detach",
+            "FETCH_HEAD",
+        ])?;
+        let bundle = match &rec.subdir {
+            Some(s) => inside(&root, s)?,
+            None => root.clone(),
+        };
+        let rt = serde_norway::from_slice::<Manifest>(&fs::read(inside(&bundle, "bundle.yaml")?)?)?
+            .runtime;
+        ensure!(
+            rt.kind == "native" && rt.abi_version != 0,
+            "expected native ABI in bundle.yaml"
+        );
+        ensure!(
+            rec.abi_version == 0 || rec.abi_version == rt.abi_version,
+            "manifest ABI mismatch"
+        );
+        check_source_abi(rt.abi_version, &rt.native_v3, target)?;
+        ensure!(
+            rec.abi_version != V3 || rec.native_v3 == rt.native_v3,
+            "manifest ABI v3 mismatch"
+        );
+        let (origin, sdk_src) = resolve_sdk(rec, regs, opts)?;
+        let sum = format!(
+            "Build {}@{} for {}\n  rustc: {}\n  ABI SDK: {origin}\n",
+            rec.git_url,
+            commit.trim(),
+            target.target,
+            opts.rustc
+        );
+        if opts.yes {
+            eprint!("{sum}");
+        } else {
+            ensure!(
+                std::io::stdin().is_terminal(),
+                "{sum}source builds require -y"
+            );
+            crate::bundle_tooling::cli::confirm(&sum, "build", false)?;
+        }
+        let (cache, tc) = (
+            hya_cache_dir()?,
+            opts.rustc
+                .split_whitespace()
+                .nth(1)
+                .context("missing Rust toolchain")?,
+        );
+        if opts.auto_toolchain
+            && !Command::new("rustup")
+                .args(["which", "--toolchain", tc, "rustc"])
+                .output()?
+                .status
+                .success()
+        {
+            checked(
+                Command::new("rustup").args(["toolchain", "install", tc, "--profile", "minimal"]),
+                "rustup",
+            )?;
+        }
+        let ver = tool_cmd(opts.auto_toolchain, tc, "rustc")
+            .arg("-V")
+            .output()
+            .context("rustc -V")?;
+        ensure!(
+            ver.status.success() && String::from_utf8_lossy(&ver.stdout).trim() == opts.rustc,
+            "expected {}",
+            opts.rustc
+        );
+        let sdk = acquire_sdk(sdk_src, opts, &cache, checkout.path()).await?;
+        let sdk_lock = fs::read(sdk.join("Cargo.lock.abi"))?;
+        let sdk = if fs::read(sdk.join("Cargo.lock")).ok().as_ref() == Some(&sdk_lock) {
+            sdk
+        } else {
+            let copy = checkout.path().join("sdk-copy");
+            checked(
+                Command::new("cp").arg("-R").arg(&sdk).arg(&copy),
+                "copy SDK",
+            )?;
+            fs::write(copy.join("Cargo.lock"), &sdk_lock)?;
+            copy.canonicalize()?
+        };
+        let cdir = if rec.crate_dir.is_empty() {
+            rt.crate_dir.as_deref().unwrap_or(".")
+        } else {
+            &rec.crate_dir
+        };
+        let (manifest, source) = (
+            inside(&bundle, &format!("{cdir}/Cargo.toml"))?,
+            BundleSource::read_directory(&bundle)?,
+        );
+        let bcache = std::env::var_os("HYA_NATIVE_BUILD_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cache.join("native-build-target/v3"));
+        fs::create_dir_all(&bcache)?;
+        let bcache = bcache.canonicalize()?;
+        let lock_f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(bcache.join(".hya-source-build.lock"))?;
+        lock_f
+            .try_lock()
+            .context("another build is using this native build cache")?;
+        let compiler = Path::new(
+            String::from_utf8(
+                checked(
+                    tool_cmd(opts.auto_toolchain, tc, "rustc").args(["--print", "sysroot"]),
+                    "sysroot",
+                )?
+                .stdout,
+            )?
+            .trim(),
+        )
+        .join("bin/rustc");
+        let mut patches = Vec::new();
+        for n in V3_CRATES {
+            let v = toml::Value::String(
+                sdk.join("crates")
+                    .join(n)
+                    .to_str()
+                    .context("SDK path UTF-8")?
+                    .into(),
+            );
+            patches.extend(["--config".into(), format!("patch.crates-io.{n}.path={v}")]);
+        }
+        let cargo = || {
+            let mut c = tool_cmd(opts.auto_toolchain, tc, "cargo");
+            c.current_dir(&root)
+                .env("CARGO_TARGET_DIR", &bcache)
+                .env("RUSTC", &compiler)
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .args(&patches);
+            c
+        };
+        let ws = PathBuf::from(
+            String::from_utf8(
+                checked(
+                    cargo()
+                        .args([
+                            "locate-project",
+                            "--workspace",
+                            "--message-format",
+                            "plain",
+                            "--manifest-path",
+                        ])
+                        .arg(&manifest),
+                    "locate-project",
+                )?
+                .stdout,
+            )?
+            .trim(),
+        )
+        .canonicalize()?;
+        ensure!(ws.starts_with(&root), "Cargo workspace leaves checkout");
+        fs::write(ws.with_file_name("Cargo.lock"), &sdk_lock)?;
+        checked(
+            cargo()
+                .args([
+                    "metadata",
+                    "--format-version",
+                    "1",
+                    "--filter-platform",
+                    &target.target,
+                    "--manifest-path",
+                ])
+                .arg(&manifest),
+            "metadata",
+        )?;
+        let tree = checked(
+            cargo()
+                .env("CARGO_TERM_COLOR", "never")
+                .args([
+                    "tree",
+                    "--color",
+                    "never",
+                    "--locked",
+                    "--edges",
+                    "normal",
+                    "--prefix",
+                    "none",
+                    "--format",
+                    "{p}|{f}",
+                    "--target",
+                    &target.target,
+                    "--manifest-path",
+                ])
+                .arg(&manifest),
+            "cargo tree",
+        )?;
+        let tree_txt = std::str::from_utf8(&tree.stdout)?;
+        for n in V3_CRATES {
+            let (pfx, needle) = (
+                format!("{n} v"),
+                format!(" ({})|", sdk.join("crates").join(n).display()),
+            );
+            ensure!(
+                tree_txt
+                    .lines()
+                    .any(|l| l.starts_with(&pfx) && l.contains(&needle)),
+                "must use SDK crate {n}"
+            );
+        }
+        let mut child = cargo()
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--target",
+                &target.target,
+                "--message-format=json-render-diagnostics",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut libs = BTreeSet::new();
+        for line in std::io::BufReader::new(child.stdout.take().context("cargo stdout")?).lines() {
+            let line = line?;
+            let Ok(m) = serde_json::from_str::<serde_json::Value>(&line) else {
+                eprintln!("{line}");
+                continue;
+            };
+            if let Some(r) = m["message"]["rendered"].as_str() {
+                eprint!("{r}");
+            }
+            if m["reason"] == "compiler-artifact"
+                && m["manifest_path"]
+                    .as_str()
+                    .is_some_and(|p| Path::new(p) == manifest)
+                && m["target"]["crate_types"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|x| x == "cdylib"))
+                && let Some(files) = m["filenames"].as_array()
+            {
+                for f in files.iter().filter_map(|v| v.as_str()).map(PathBuf::from) {
+                    if matches!(f.extension().and_then(|e| e.to_str()), Some("so" | "dylib")) {
+                        libs.insert(f);
+                    }
+                }
+            }
+        }
+        let st = child.wait()?;
+        ensure!(
+            st.success() && libs.len() == 1,
+            "native Cargo build failed ({st}, cdylibs={})",
+            libs.len()
+        );
+        let src = source.with_file(rt.library, fs::read(libs.first().context("no cdylib")?)?);
+        Ok(
+            crate::bundle_tooling::package::write_public_package_for_target(
+                &src,
+                &target.target,
+                opts.rustc,
+            )?,
+        )
+    }
+    async fn acquire_sdk(
+        src: SdkSrc<'_>,
+        opts: &BuildOptions<'_>,
+        cache: &Path,
+        checkout: &Path,
+    ) -> anyhow::Result<PathBuf> {
+        let (sdk, de, ex, en) = (
+            checkout.join("sdk"),
+            512 * 1024 * 1024,
+            256 * 1024 * 1024,
+            10_000,
+        );
+        match src {
+            SdkSrc::Dir(p) => {
+                validate_sdk(&p, opts)?;
+                return Ok(p);
+            }
+            SdkSrc::Archive(p) => {
+                fs::create_dir(&sdk)?;
+                extract_sdk(&fs::read(p)?, &sdk, de, ex, en)?;
+                validate_sdk(&sdk, opts)?;
+            }
+            SdkSrc::Registry(reg, url) => {
+                let par = sdk_cache_dir(cache, reg, &url);
+                fs::create_dir_all(&par)?;
+                let cached = par.join("archive.tar.gz");
+                let (bytes, dl) = match fs::read(&cached) {
+                    Ok(b) => (b, false),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                        reg.bytes(&url, 128 * 1024 * 1024)
+                            .await?
+                            .context("ABI SDK missing")?,
+                        true,
+                    ),
+                    Err(e) => return Err(e.into()),
+                };
+                verify_registry_sdk(reg, &url, &bytes, |pu| async move {
+                    reg.bytes(&pu, 8 * 1024 * 1024).await
+                })
+                .await?;
+                fs::create_dir(&sdk)?;
+                extract_sdk(&bytes, &sdk, de, ex, en)?;
+                validate_sdk(&sdk, opts)?;
+                if dl {
+                    let mut f = tempfile::NamedTempFile::new_in(&par)?;
+                    f.write_all(&bytes)?;
+                    f.persist(&cached)?;
+                }
+            }
+        }
+        fs::copy(sdk.join("Cargo.lock.abi"), sdk.join("Cargo.lock"))?;
+        Ok(sdk.canonicalize()?)
+    }
+    async fn verify_registry_sdk<F, Fut>(
+        reg: &RegistryClient,
+        url: &Url,
+        bytes: &[u8],
+        fetch: F,
+    ) -> anyhow::Result<[u8; 32]>
+    where
+        F: FnOnce(Url) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<Option<Vec<u8>>>>,
+    {
+        let sha: [u8; 32] = Sha256::digest(bytes).into();
+        if reg.is_official() && reg.is_https() {
+            let purl = super::sigstore_sidecar(url);
+            let proof = fetch(purl.clone())
+                .await?
+                .with_context(|| format!("official ABI SDK requires Sigstore at {purl}"))?;
+            let policy = OfficialPolicy::new(
+                ["https://github.com/chrono-foundry/hya"],
+                "https://github.com/chrono-foundry/hya/.github/workflows/release.yml",
+            );
+            verify_artifact_bundle(
+                sha,
+                std::str::from_utf8(&proof)?,
+                &load_bundle_trusted_root()?,
+                &policy,
+            )?;
+        }
+        Ok(sha)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #![allow(clippy::unwrap_used)]
+        use super::*;
+        use crate::bundle_tooling::registry::RegistryEntry;
+        #[tokio::test]
+        async fn sdk_cache_sigstore_requirement_and_archive_limits() {
+            let reg = |n: &str, u: &str| {
+                RegistryClient::new(RegistryEntry {
+                    name: n.into(),
+                    url: u.into(),
+                })
+                .unwrap()
+            };
+            let (off, comm) = (
+                reg("official", "https://example.org/official"),
+                reg("community", "https://example.org/community"),
+            );
+            let url = Url::parse("https://example.org/abi-sdk.tar.gz").unwrap();
+            assert_ne!(
+                sdk_cache_dir(Path::new("c"), &off, &url),
+                sdk_cache_dir(Path::new("c"), &comm, &url)
+            );
+            assert!(
+                verify_registry_sdk(&off, &url, b"sdk", |_| async { Ok(None) })
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Sigstore")
+            );
+            assert!(
+                verify_registry_sdk(&comm, &url, b"sdk", |_| async { Ok(None) })
+                    .await
+                    .is_ok()
+            );
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            {
+                let mut tar = tar::Builder::new(&mut gz);
+                let mut h = tar::Header::new_gnu();
+                h.set_size(4);
+                h.set_mode(0o644);
+                h.set_cksum();
+                tar.append_data(&mut h, "a.txt", &b"1234"[..]).unwrap();
+                tar.finish().unwrap();
+            }
+            let (arch, dst) = (gz.finish().unwrap(), tempfile::tempdir().unwrap());
+            assert!(
+                extract_sdk(&arch, dst.path(), 64, 1024, 10).is_err()
+                    && extract_sdk(&arch, dst.path(), 4096, 2, 10).is_err()
+                    && extract_sdk(&arch, dst.path(), 4096, 1024, 0).is_err()
+            );
+            extract_sdk(&arch, dst.path(), 4096, 1024, 10).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    #[test]
+    fn registry_v3_selection_security_freshness_and_prereqs() {
+        let mut target = ArtifactTarget::current().unwrap();
+        target.allow_v3 = true;
+        let v2 = RegistryArtifact {
+            target: target.target.clone(),
+            abi_major: Some(2),
+            native_v3: Default::default(),
+            abi_digest: Some("0".repeat(64)),
+            filename: "v2.hyabundle".into(),
+            download_url: "v2.hyabundle".into(),
+            sha256: "0".repeat(64),
+            size_bytes: 1,
+            sigstore_bundle_url: None,
+        };
+        let v3 = RegistryArtifact {
+            abi_major: Some(3),
+            abi_digest: None,
+            filename: "v3.hyabundle".into(),
+            ..v2.clone()
+        };
+        let mut man = RegistryBundleManifest {
+            schema_version: 2,
+            id: "acme/native".into(),
+            publisher: "acme".into(),
+            trust_tier: "local".into(),
+            versions: vec![RegistryBundleVersion {
+                version: "1.0.0".into(),
+                hya_version_req: None,
+                requires: Vec::new(),
+                runtime_kind: "native".into(),
+                artifacts: vec![v2, v3],
+                source: None,
+                extra: Map::new(),
+            }],
+            extra: Map::new(),
+        };
+        assert_eq!(select(&man, None, &target).unwrap().1.abi_major, Some(3));
+        man.versions[0].artifacts.reverse();
+        assert_eq!(select(&man, None, &target).unwrap().1.abi_major, Some(3));
+        target.allow_v3 = false;
+        assert!(select(&man, None, &target).is_err());
+        target.allow_v3 = true;
+        let mut newer = man.versions[0].clone();
+        newer.version = "2.0.0".into();
+        newer.artifacts.truncate(1);
+        newer.artifacts[0].native_v3.required_interfaces = vec![crate::bundle::NativeV3Interface {
+            interface_id: u32::MAX,
+            min_revision: 1,
+        }];
+        man.versions.push(newer);
+        assert_eq!(select(&man, None, &target).unwrap().0.version, "1.0.0");
+        assert!(decode::<RegistryIndex>(&Url::parse("file:///registry/index.json").unwrap(), br#"{"schema_version":2,"generated_at":"","profiles":[],"bundles":[],"extra":true}"#).is_ok());
+        let now = DateTime::parse_from_rfc3339("2026-11-30T01:00:00Z")
+            .unwrap()
+            .to_utc();
+        assert!(
+            check_freshness(
+                DateTime::parse_from_rfc3339("2026-10-31T00:59:59Z").unwrap(),
+                now,
+                TimeDelta::days(30)
+            )
+            .is_err()
+        );
+        assert!(
+            check_freshness(
+                DateTime::parse_from_rfc3339("2026-11-30T02:10:00+01:00").unwrap(),
+                now,
+                TimeDelta::days(30)
+            )
+            .is_ok()
+        );
+        let c = RegistryClient::new(RegistryEntry {
+            name: "community".into(),
+            url: "https://registry.example.com".into(),
+        })
+        .unwrap();
+        assert!(c.url("http://127.0.0.1:8080/x").is_err() && c.url("file:///etc/passwd").is_err());
+        let inst = BTreeMap::from([("acme/dep".into(), Version::new(1, 0, 0))]);
+        check_prereqs(
+            "acme/app",
+            "1.1.0",
+            &["acme/dep@1.0.0".into()],
+            Some(&inst),
+            &[],
+        )
+        .unwrap();
+        assert!(
+            check_prereqs("acme/app", "1.1.0", &["acme/new".into()], Some(&inst), &[]).is_err()
+        );
+    }
+}

@@ -13,12 +13,12 @@ use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
 
-use hya_api::v2 as pb;
-use hya_e2e::{
-    E2eEnvBuilder, HeadlessEnv, default_backend_bin, fake_requests_from, load_raw_events,
-    text_step, tool_step, unique_temp_dir, wait_until,
+use crate::common::{
+    BackendExt as _, E2eEnvBuilder, EnvExt as _, FakeExt as _, HeadlessEnv, default_backend_bin,
+    fake_requests_from, load_raw_events, text_step, tool_step, unique_temp_dir, wait_until,
 };
-use hya_proto::{Envelope, Event, FinishCause, Role};
+use hya_api::v2 as pb;
+use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, Role};
 use serde_json::{Value, json};
 
 const AGENTS_MARKER: &str = "E2E_AGENTS_CONTEXT_MARKER_use_spaces";
@@ -41,8 +41,14 @@ fn collect_text(events: &[Envelope]) -> String {
     text
 }
 
-/// T0.1, T1.2–T1.5, T1.9, T1.11–T1.15, T1.24 on one booted backend.
+/// T0.1, T1.2–T1.5, T1.9, T1.11–T1.15, T2.62 — core session, bare exec, and shell-turn refusal.
 #[tokio::test]
+async fn core_session_tools_skills_context_and_bare_exec() {
+    core_session_tools_skills_and_context().await;
+    bare_exec_todo_stdin_json_and_tail_session().await;
+    core_refuses_shell_turns_without_a_bundle().await;
+}
+
 async fn core_session_tools_skills_and_context() {
     let env = E2eEnvBuilder::new()
         .project_file(
@@ -70,11 +76,7 @@ async fn core_session_tools_skills_and_context() {
         .expect("push turn 1");
     let session_a = env.create_session().await.expect("session a");
     let turn1 = env
-        .prompt_and_wait_for_fake_request(
-            session_a,
-            "say hello about ALPHA_TOPIC",
-            Duration::from_secs(30),
-        )
+        .prompt(session_a, "say hello about ALPHA_TOPIC")
         .await
         .expect("turn 1");
     assert_eq!(turn1.state, pb::TurnState::Finished as i32);
@@ -241,10 +243,16 @@ struct RestartDaemon<'a>(&'a hya_e2e::BackendProcess);
 
 impl Drop for RestartDaemon<'_> {
     fn drop(&mut self) {
-        let db = self.0.db.to_str().unwrap();
-        let _ = self
-            .0
-            .cli(&["server", "stop", "--force", "--timeout", "5", "--db", db]);
+        let db = self.0.db();
+        let _ = self.0.cli(&[
+            "server",
+            "stop",
+            "--force",
+            "--timeout",
+            "5",
+            "--db",
+            db.to_str().unwrap(),
+        ]);
     }
 }
 
@@ -319,7 +327,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
             text_step("RESTORE_COMPLETED"),
         ])
         .unwrap();
-    let db = env.backend.db.to_str().unwrap().to_string();
+    let db = env.backend.db().to_str().unwrap().to_string();
     let stopped = env.backend.cli(&["server", "stop", "--db", &db]).unwrap();
     assert!(
         stopped.status.success(),
@@ -346,7 +354,7 @@ async fn daemon_stop_start_restore_and_db_uri_rejection() {
     );
     let ready: Value = serde_json::from_slice(&started.stdout).unwrap();
     let url = ready["url"].as_str().unwrap();
-    let client = hya_sdk::Client::new(url);
+    let client = hya_api::sdk::Client::new(url);
 
     for (label, session) in [
         ("in-flight tool", session_a),
@@ -508,10 +516,6 @@ async fn run_bare(
     output
 }
 
-/// T1.15 (bare profile) — `exec --bare` writes todos, triggers the completion check
-/// under `--time-budget`, streams valid JSONL matching `tail-session`, supports
-/// in-memory mode, and reads stdin `-`.
-#[tokio::test]
 async fn bare_exec_todo_stdin_json_and_tail_session() {
     let env = E2eEnvBuilder::new()
         .build_headless()
@@ -529,7 +533,7 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
             text_step("BARE_TODO_WRITTEN"),
         ])
         .unwrap();
-    let db = env.project.join("bare.db");
+    let db = env.backend.project().join("bare.db");
     let output = run_bare(
         &env,
         Some(&db),
@@ -621,12 +625,12 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
         .push_scripts([text_step("STDIN_PROMPT_RECEIVED")])
         .unwrap();
     let prompt = "  Summarize café notes.\nKeep the original spacing.\n";
-    let input = env.root.join("prompt.txt");
+    let input = env.backend.root.join("prompt.txt");
     std::fs::write(&input, format!("{prompt}\n")).unwrap();
     let mut stdin_cmd = env.command();
     stdin_cmd
         .args(["--model", "fake/model", "--yolo", "--db"])
-        .arg(env.root.join("stdin.db"))
+        .arg(env.backend.root.join("stdin.db"))
         .args(["exec", "--bare", "-"])
         .stdin(std::fs::File::open(&input).unwrap());
     let stdin_out = tokio::time::timeout(Duration::from_secs(20), stdin_cmd.output())
@@ -653,8 +657,6 @@ async fn bare_exec_todo_stdin_json_and_tail_session() {
     assert_eq!(user_msg["content"], prompt);
 }
 
-/// A shell turn is refused without a bundle that implements it.
-#[tokio::test]
 async fn core_refuses_shell_turns_without_a_bundle() {
     let env = E2eEnvBuilder::new()
         .bare(true)
@@ -671,6 +673,6 @@ async fn core_refuses_shell_turns_without_a_bundle() {
         .unwrap();
     assert!(!response.status().is_success());
     assert!(response.text().await.unwrap().contains("hya/direct-shell"));
-    assert!(!env.backend.project.join("shell.txt").exists());
+    assert!(!env.backend.project().join("shell.txt").exists());
     assert!(env.fake.requests().unwrap().is_empty());
 }

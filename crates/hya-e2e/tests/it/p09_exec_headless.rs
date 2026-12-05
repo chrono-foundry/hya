@@ -11,7 +11,10 @@
 use std::process::Output;
 use std::time::Duration;
 
-use hya_e2e::{E2eEnvBuilder, HeadlessEnv, ScriptStep, text_step, tool_step};
+use crate::common::{
+    BackendExt as _, E2eEnvBuilder, EnvExt as _, FakeExt as _, HeadlessEnv, ScriptStep, text_step,
+    tool_step,
+};
 use serde_json::json;
 
 const NOTICE: &str = "no tool was executed";
@@ -47,9 +50,16 @@ fn route_strings(env: &HeadlessEnv, marker: &str) -> Vec<String> {
 }
 
 /// T2.40–T2.44, T2.46–T2.48, T2.53 — headless continuation, time-budget/grace,
-/// DSML & spurious `<summary>` recovery, ignored-notice cap, structured error
-/// surface, and single-turn kernel Rewrite step folding.
+/// DSML & spurious `<summary>` recovery, step folding, yielded bash reaping, and auto-title suppression.
 #[tokio::test]
+async fn exec_headless_golden_paths() -> Result<(), Box<dyn std::error::Error>> {
+    exec_continuation_budget_grace_recovery_and_step_fold().await;
+    #[cfg(unix)]
+    exec_yielded_bash_join_and_spilled_output().await?;
+    exec_suppresses_auto_title_on_root_session().await;
+    Ok(())
+}
+
 async fn exec_continuation_budget_grace_recovery_and_step_fold() {
     // 1. T2.40, T2.41, T2.42, T2.44: 40s budget names budget in opening, delivers FINAL
     // once across tool results & continuation, quotes announced next step, and exits on
@@ -139,17 +149,18 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
             env.read_project_file("recovered.txt").unwrap(),
             "recovered\n"
         );
-        let events: Vec<hya_proto::Envelope> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+        let events: Vec<hya_native_v3_wire::domain::Envelope> =
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
         assert_eq!(
             events
                 .iter()
                 .filter(|e| matches!(
                     e.event,
-                    hya_proto::Event::MessageStarted {
-                        role: hya_proto::Role::User,
+                    hya_native_v3_wire::domain::Event::MessageStarted {
+                        role: hya_native_v3_wire::domain::Role::User,
                         ..
                     }
                 ))
@@ -159,7 +170,7 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
         let errors: Vec<_> = events
             .iter()
             .filter_map(|e| match &e.event {
-                hya_proto::Event::ToolError {
+                hya_native_v3_wire::domain::Event::ToolError {
                     message_text,
                     value,
                     ..
@@ -208,7 +219,7 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
             .build_headless()
             .await
             .expect("headless env");
-        let models_path = env.xdg_config_home.join("hya/models.toml");
+        let models_path = env.backend.xdg_config_home().join("hya/models.toml");
         let original = std::fs::read_to_string(&models_path).unwrap();
         let updated = original.replacen(
             "id = \"model\"\n",
@@ -241,9 +252,7 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
     }
 }
 
-/// Yielded bash process-group reaping (full + `--bare`) and large bash output spill path.
 #[cfg(unix)]
-#[tokio::test]
 async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Full mode: spilled 60k output preserves full path AND yielded bash is reaped before exit.
     {
@@ -259,14 +268,17 @@ async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::
             .build_headless()
             .await?;
         let output = run_exec(&env, "yield-full.db", &["--time-budget", "180"], "run bash").await;
-        let events: Vec<hya_proto::Envelope> = std::str::from_utf8(&output.stdout)?
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?;
+        let events: Vec<hya_native_v3_wire::domain::Envelope> =
+            std::str::from_utf8(&output.stdout)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?;
         let metas: Vec<_> = events
             .iter()
             .filter_map(|e| match &e.event {
-                hya_proto::Event::ToolResult { output, .. } => Some(&output["metadata"]),
+                hya_native_v3_wire::domain::Event::ToolResult { output, .. } => {
+                    Some(&output["metadata"])
+                }
                 _ => None,
             })
             .collect();
@@ -280,7 +292,7 @@ async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::
         let spilled = std::path::Path::new(metas[0]["outputPath"].as_str().ok_or("outputPath")?);
         assert_eq!(
             spilled.parent(),
-            Some(env.project.join(".hya/tool-output").as_path())
+            Some(env.backend.project().join(".hya/tool-output").as_path())
         );
         assert_eq!(std::fs::read(spilled)?, vec![b'x'; 60000]);
 
@@ -316,14 +328,17 @@ async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::
             "run bare bash",
         )
         .await;
-        let events: Vec<hya_proto::Envelope> = std::str::from_utf8(&output.stdout)?
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?;
+        let events: Vec<hya_native_v3_wire::domain::Envelope> =
+            std::str::from_utf8(&output.stdout)?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?;
         let note = events
             .iter()
             .find_map(|e| match &e.event {
-                hya_proto::Event::ToolResult { output, .. } => output["still_running"].as_str(),
+                hya_native_v3_wire::domain::Event::ToolResult { output, .. } => {
+                    output["still_running"].as_str()
+                }
                 _ => None,
             })
             .ok_or("missing bare still_running result")?;
@@ -348,7 +363,6 @@ async fn exec_yielded_bash_join_and_spilled_output() -> Result<(), Box<dyn std::
     Ok(())
 }
 
-#[tokio::test]
 async fn exec_suppresses_auto_title_on_root_session() {
     let env = E2eEnvBuilder::new()
         .scripts(vec![text_step("UNTITLED_EXEC_OK")])

@@ -1,6 +1,6 @@
 # Kernel & Context Engine
 
-At the heart of Hya (`crates/hya-core`) is a deliberate split between **the irreducible agent loop** (*the Kernel*) and **everything optional layered around it** (*Full Mode*).
+At the heart of Hya (`crates/hya-backend/src/core_kernel`) is a deliberate split between **the irreducible agent loop** (*the Kernel*) and **everything optional layered around it** (*Full Mode*).
 
 ---
 
@@ -55,7 +55,7 @@ watch is available and an empty option otherwise.
 
 ---
 
-## 2. The Three Primitives (`hya-core::kernel`)
+## 2. The Three Primitives (`hya_core::kernel`)
 
 Every turn uses `SessionEngine` to drive `kernel::drive`. The runtime composes
 the enabled bundle registrations with that turn path. Round retries and the
@@ -162,8 +162,7 @@ and apply scalar edits through `patch_scalars(ChatParamsScalarPatch)`. For
 example, a plugin changing only `max_output_tokens` keeps the transcript
 subtotals and SHA-256 checkpoint in use across rounds. The adapter uses
 `replace_messages(scope, Vec<Message>)` and `replace_tools(Vec<ToolSchema>)`
-for scoped replacements. Unrestricted `request_mut` access invalidates
-transcript reuse. Scoped changes apply to
+for scoped replacements. Scoped changes apply to
 the current round and retries. The next round uses the original buffers and
 updates them from the projection. For the current round, a last-message
 replacement can reuse earlier token subtotals and hash state. Entire history
@@ -177,7 +176,7 @@ are counted for the composed request.
 
 | Surface / Capability | Official `default` profile installed (`profile = "full"`) | Empty set (`--bare`, `profile = "bare"`) | `--bare --pure` |
 | --- | --- | --- | --- |
-| Engine & Kernel loop | `SessionEngine` on `hya-core::kernel` | `SessionEngine` on `hya-core::kernel` | `SessionEngine` on `hya-core::kernel` |
+| Engine & Kernel loop | `SessionEngine` on `hya_core::kernel` | `SessionEngine` on `hya_core::kernel` | `SessionEngine` on `hya_core::kernel` |
 | Bundles | Installed bundles selected by `bundles.builtin` and project bundles | None loaded | None loaded |
 | Default agent | `hya-main` (the `default_agent` of `hya/core-agents`) | `hya-bare` (`hya_engine::BARE_AGENT_ID`) | `hya-bare` |
 | Core tools | Built-in native ABI v3 bundles (`hya/hashline`, `hya/coding-extras`, `hya/multi-agent`, `hya/network`, `hya/agent-channels`, `hya/plan`, `hya/workflow`) + core `bash`, `skill`, and kernel `todo`/`rewrite` | 8 standard bare tools: `read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, `skill` | 8 standard bare tools (`skill` catalog empty) |
@@ -187,9 +186,9 @@ are counted for the composed request.
 
 - **CLI usage:** `hya --bare` (interactive TUI/WebUI + auto-started `--bare` daemon), `hya server run --bare` / `hya server start --bare` (HTTP/gRPC server), `hya exec --bare "<prompt>"`, `hya exec --bare --pure "<prompt>"`, `hya --bare agent list`. "Bare plus A" is `profile = "bare"` with `enable = ["A"]` in `config.toml`.
 - **Rust / config interfaces:**
-  - `hya_app::builtin_selection(bare: bool) -> BuiltinBundleSelection` is the one selection a CLI invocation resolves: `BuiltinBundleSelection::bare()` under `--bare`, else `config.toml` `bundles.builtin`. `hya_app::resolve_runtime(model, RuntimeFlags { bare, pure })` applies it: the selection decides the registered provider kinds (`hya_app::provider_kinds::load`) before the providers resolve, and `RuntimeConfig::with_flags` carries it into the engine settings.
+  - `hya_backend::app::builtin_selection_for(bare: bool, bundles: Option<&str>) -> anyhow::Result<BuiltinBundleSelection>` is the one selection a CLI invocation resolves: `BuiltinBundleSelection::bare()` under `--bare`, else `--bundles <SPEC>`, else `HYA_BUILTIN_BUNDLES`, else `config.toml` `bundles.builtin`. `hya_backend::app::resolve_runtime(model, RuntimeFlags { bare, pure })` applies it: the selection decides the registered provider kinds (`hya_backend::app::provider_kinds::load`) before the providers resolve, and `RuntimeConfig::with_flags` carries it into the engine settings.
   - **One roster.** `hya_engine::AgentCatalog::new(bundles)` builds the agent roster from the enabled bundles alone. The default agent is the `default_agent` an enabled bundle declares (at most one may); when none does, the compiled-in `hya-bare` is part of the roster and is the default. `hya/core-agents` is an ordinary catalog bundle that declares `default_agent: hya-main`, so with it enabled `hya-bare` is not listed. All profiles construct the engine with `SessionEngine::new`; the application passes enabled native registrations through `with_rewriters` and the other extension builders.
-  - `hya_server::AppState::with_core_commands(bool)` disables `hya/core-commands` loading in bare servers (`GET /v2/commands` returns only workspace/skill/bundle commands; `GET /v2/agents` returns `hya-bare`; `GET /v2/bundles` reports zero built-in bundles). Session titles come from the `hya/session-title` bundle, not the server.
+  - The server's prompt-template commands come only from enabled bundles (`hya_backend::server::commands_from_bundles` into `AppState::with_bundle_commands`), so bare servers load no `hya/core-commands` (`GET /v2/commands` returns only workspace/skill/bundle commands; `GET /v2/agents` returns `hya-bare`; `GET /v2/bundles` reports zero built-in bundles). Session titles come from the `hya/session-title` bundle, not the server.
 
 ---
 
@@ -207,8 +206,8 @@ turn-ending tool, it names the tool the model can call to deliver its result.
 
 | Tool | Purpose & Boundaries | Permission Action | Result Policy | Overridable? |
 | --- | --- | --- | --- | --- |
-| `read` | Read UTF-8 text files (with optional `offset`/`limit` paging), directories, images (`PNG`/`JPEG`/`GIF`/`WebP`), internal handles (`artifact://`, `skill://`, `local://`), and registered custom `UriSchemaHandler` URIs. Enforces `ProjectScope` on filesystem paths. | `Action::Read` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` (50 KiB cap) | Yes (e.g. `hya/hashline`) |
-| `write` | Create or overwrite workspace files (creating parent directories), `local://` scratch handles, or writable custom `UriSchemaHandler` URIs. `artifact://` and `skill://` are read-only. Enforces `ProjectScope` on filesystem paths. | `Action::Edit` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` | Yes |
+| `read` | Read UTF-8 text files (with optional `offset`/`limit` paging), directories, images (`PNG`/`JPEG`/`GIF`/`WebP`), internal handles (`artifact://`, `skill://`, `local://`), and custom URI schemes registered as `DynamicUriHandler`s. Enforces `ProjectScope` on filesystem paths. | `Action::Read` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` (50 KiB cap) | Yes (e.g. `hya/hashline`) |
+| `write` | Create or overwrite workspace files (creating parent directories), `local://` scratch handles, or writable custom `DynamicUriHandler` URIs. `artifact://` and `skill://` are read-only. Enforces `ProjectScope` on filesystem paths. | `Action::Edit` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` | Yes |
 | `edit` | Replace one exact, unique literal occurrence of `old` with `new` in a workspace file or `local://` handle. Returns bounded diff metadata (`diff`, `filediff`). Contains zero hashline, LSP, or formatter logic. | `Action::Edit` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::CodingWithDiff` | Yes |
 | `bash` | Run shell commands in isolated process groups with timeout/run-budget yielding (`still_running`) and 30 KiB head+tail output capping with spill file. Exempt from `ProjectScope`. | `Action::Bash` | `ToolResultPolicy::Coding` | Yes |
 | `grep` | Pure-Rust regex or literal file search respecting `.gitignore` and `.ignore`, glob filters (`glob`, `!` exclusion), context lines (`0–5`, clamped), lexical match limits (`1–200`, default `50`; values above `200` clamped with a warning, `0` rejected), binary/dotfile/symlink skipping, and `grep_budget` display capping. Standard `{line}:{text}` / `{line}-{text}` output with zero hashline anchors. | `Action::Grep` (+ `Action::ExternalDirectory` outside `ProjectScope`) | `ToolResultPolicy::Coding` (`grep_budget`) | Yes |
@@ -240,13 +239,13 @@ turn-ending tool, it names the tool the model can call to deliver its result.
   than 30,000 bytes, it normally publishes the complete scratch file to
   `.hya/tool-output/` by atomic rename. The result names it in
   `metadata.outputPath`. Scratch output has no crash-durability guarantee.
-- **Dynamic URI scheme dispatch (`HandleRouter` + `UriSchemaHandler`):**
+- **Dynamic URI scheme dispatch (`HandleRouter` + `DynamicUriHandler`):**
   - `ToolCtx::handles()` returns a `hya_tool::handle::HandleRouter` resolving internal `artifact://`, `skill://`, and `local://` handles (with projections `?lines=N[-M]`, `?head=N`, `?tail=N`, `?grep=<pattern>`, `?q=<.path>`) plus any dynamic URI scheme handlers carried on `ToolCtx::schemas` (`hya_tool::handle::UriSchemaPlane`).
 
   - Example:
     ```rust
     let ctx = ctx.with_uri_handler(
-        hya_core::kernel::tools::adapt_uri_schema_handler(custom_handler, None),
+        custom_handler,
     )?;
     // `read` and `write` now delegate `custom://...` URIs through `HandleRouter`.
     ```
@@ -317,7 +316,7 @@ ends or the round retries. The step slot covers its tool batch. Leaf tool
 execution uses a separate pool, leaving orchestration and nested waits free
 to make progress at the next depth. See the [Config v3 admission policy](../reference/configuration.md#admission).
 
-Because both bare mode and full mode share `hya-core::kernel`, every agent gets three tricky edge-case protections automatically:
+Because both bare mode and full mode share `hya_core::kernel`, every agent gets three tricky edge-case protections automatically:
 
 1. **Malformed tool-call JSON guard:** If a model cuts off mid-JSON or appends trailing garbage to tool arguments, the decoder records `{"invalid_json_arguments": ...}` and the kernel returns a clean `ToolError` telling the model to resend valid JSON—without crashing the stream or poisoning future provider requests.
 2. **Dropped-reasoning detection:** Some OpenAI-compatible gateways silently strip replayed private reasoning tokens between tool rounds, causing reasoning models to suffer sudden amnesia. The kernel compares round-over-round prompt token counts (`curr.prompt < prev.prompt + prev.reasoning / 2`) and injects a one-time notice telling the model to write key findings in visible text or `todo` items instead of relying on private thinking.
@@ -371,7 +370,7 @@ flowchart LR
 ```
 
 - **`shake` (`context_evicted`):** Provided by the official native ABI v3 bundle `hya/compaction`. Evicts completed tool outputs outside the last `keep_recent` (default `6`) messages/steps, spilling bodies ≥ 512 bytes to `artifact://...` so the model can still `read` them back if needed. Eviction notices are persisted as `Event::Extension { bundle: "hya/compaction", kind: "context_evicted", payload }` and folded by the bundle's [ABI v3 reducer](../extend/native-v3-reducers.md) into `projection.extensions["hya/compaction"]`; its `tool_output_overrides` set `PartProjection::Tool.eviction_notice`, so prompt prefixes stay byte-stable for provider KV caching. With `hya/compaction` disabled no reducer folds these records, and old evicted outputs are sent in full again (the kernel's 80% `Rewrite` still bounds the window).
-- **`remote` (`ContextCompacted { strategy: native }`):** Calls upstream `/responses/compact` on routes that support native window folding (falling back to `HostModelCaller::compact_window` on `Arc<dyn HostRuntime>`), persisting `HYA_COMPACTED_CONTEXT` plus the active `todo` list.
+- **`remote` (`ContextCompacted { strategy: native }`):** Calls upstream `/responses/compact` on routes that support native window folding (falling back to `host.ModelCaller.CompactWindow`), persisting `HYA_COMPACTED_CONTEXT` plus the active `todo` list.
 - **Kernel `Rewrite` (`ContextCompacted { strategy: rewrite }`):** When no extension brings the prompt below 80% (or in `--bare`), the kernel preserves the current step tail via `StepCut` (falling back to a full cut only when a single step alone exceeds the threshold), runs a fail-open structured summarization call (`ModelHost::summarize_window`, tools disabled, `<think>` omitted, instructions placed after `<history>`), appends mechanically tracked `<modified-files>` / `<read-files>`, and retains prior user prompts and the `todo` list verbatim. On subsequent rewrites, `<previous-summary>` is fed forward so valid findings persist while superseded claims are dropped.
 - **Manual `/compact` & `/summarize`:** Acquires the session turn lease, tries `remote` first, and falls back to Kernel `Rewrite` (`threshold: 0`, marked `manual: true`).
 - **Configuration (`hya/compaction`):**

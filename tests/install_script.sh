@@ -55,7 +55,7 @@ contains "$help" "--bin-dir DIR"
 contains "$help" "--profile release|dev|debug"
 contains "$help" "--dry-run"
 contains "$help" "bin/hya "
-contains "$help" "bin/hya-migration"
+not_contains "$help" "hya-migration"
 not_contains "$help" "hya-backend"
 contains "$help" "lib/hya/bun-adapter"
 contains "$help" "lib/hya/tui "
@@ -64,18 +64,16 @@ not_contains "$help" "compat"
 
 dry_run=$(bash ./install.sh --dry-run --prefix /tmp/hya-install-test --profile debug)
 contains "$dry_run" "Permission preflight: /tmp/hya-install-test/bin /tmp/hya-install-test/lib/hya"
-[[ "$dry_run" == *"Bun preflight: bun"*"cargo build --locked -p hya-backend -p hya-migration --bins"* ]] || fail "Bun preflight must run before cargo build"
-contains "$dry_run" "cargo build --locked -p hya-backend -p hya-migration --bins"
+[[ "$dry_run" == *"Bun preflight: bun"*"cargo build --locked -p hya-backend --bin hya"* ]] || fail "Bun preflight must run before cargo build"
+contains "$dry_run" "cargo build --locked -p hya-backend --bin hya"
 contains "$dry_run" "stage-bun-programs --package-root"
 not_contains "$dry_run" "--profile debug"
 contains "$dry_run" "/tmp/hya-install-test/bin/.hya.tmp"
 contains "$dry_run" "/tmp/hya-install-test/bin/.hya.bak"
-contains "$dry_run" "/tmp/hya-install-test/bin/.hya-migration.tmp"
-contains "$dry_run" "/tmp/hya-install-test/bin/.hya-migration.bak"
+not_contains "$dry_run" "hya-migration"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/.hya-programs.tmp"
 contains "$dry_run" 'lib/hya/.<program>.bak'
 contains "$dry_run" "/tmp/hya-install-test/bin/hya"
-contains "$dry_run" "/tmp/hya-install-test/bin/hya-migration"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/bun-adapter"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/tui/src/main.ts"
 contains "$dry_run" "/tmp/hya-install-test/lib/hya/tui-web/src/main.ts"
@@ -124,7 +122,7 @@ profile=debug
 [[ " $* " == *" --profile release "* ]] && profile=release
 out="${CARGO_TARGET_DIR:?}/$profile"
 mkdir -p "$out"
-[[ " $* " == *" --bins "* ]] || exit 0
+[[ " $* " == *" --bin hya "* ]] || exit 0
 cat >"$out/hya" <<'FAKE_BACKEND'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -135,15 +133,6 @@ esac
 exit 2
 FAKE_BACKEND
 chmod +x "$out/hya"
-cat >"$out/hya-migration" <<'FAKE_MIGRATION'
-#!/usr/bin/env bash
-set -euo pipefail
-case "${1:-}" in
-  --help|--version) exit 0 ;;
-esac
-exit 2
-FAKE_MIGRATION
-chmod +x "$out/hya-migration"
 FAKE_CARGO
 chmod +x "$fake_bin/cargo"
 
@@ -187,7 +176,7 @@ mkdir -p "$install_root/bin"
 printf 'legacy-binary\n' >"$install_root/bin/hya-backend"
 run_install "$install_root" env >/dev/null
 [[ -x "$install_root/bin/hya" ]] || fail "missing installed binary: hya"
-[[ -x "$install_root/bin/hya-migration" ]] || fail "missing installed binary: hya-migration"
+[[ ! -e "$install_root/bin/hya-migration" ]] || fail "installer created retired hya-migration link"
 [[ ! -e "$install_root/bin/hya-backend" ]] || fail "installer kept the legacy hya-backend executable"
 [[ ! -e "$install_root/bundles/hya-core-agents.hyabundle" ]] || fail "source install staged a bundle"
 [[ $(<"$install_root/bundles/other.txt") == unrelated ]] || fail "installer touched an unrelated bundles/ file"
@@ -210,7 +199,6 @@ seed_previous_install() {
   local root=$1
   mkdir -p "$root/bin" "$root/lib/hya/bun-adapter" "$root/lib/hya/claude-adapter" "$root/bundles"
   printf 'old-binary\n' >"$root/bin/hya"
-  printf 'old-migration\n' >"$root/bin/hya-migration"
   printf 'old-adapter\n' >"$root/lib/hya/bun-adapter/marker"
   printf 'old-claude\n' >"$root/lib/hya/claude-adapter/marker"
   printf 'old-core-agents\n' >"$root/bundles/hya-core-agents.hyabundle"
@@ -220,7 +208,6 @@ assert_previous_install() {
   local root=$1
   local reason=$2
   [[ $(<"$root/bin/hya") == old-binary ]] || fail "$reason replaced the previous binary"
-  [[ $(<"$root/bin/hya-migration") == old-migration ]] || fail "$reason replaced the previous migration binary"
   [[ $(<"$root/lib/hya/bun-adapter/marker") == old-adapter ]] || fail "$reason replaced the previous Bun adapter"
   [[ $(<"$root/lib/hya/claude-adapter/marker") == old-claude ]] || fail "$reason replaced the previous Claude adapter"
   [[ $(<"$root/bundles/hya-core-agents.hyabundle") == old-core-agents ]] ||

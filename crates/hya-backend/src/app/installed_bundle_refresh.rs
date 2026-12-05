@@ -1,0 +1,1065 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+
+use crate::app::bundle_config::{BundleConfigLocation, BundleConfigResolver};
+use crate::app::bundle_registry::{
+    BundleRegistry, BundleRegistryError, UnreadableBundleRegistryRecord,
+};
+use crate::app::bundle_runtime::{
+    BundleRuntimeConfig, BundleRuntimeParts, CachedBundleSource, NativeGeneration,
+};
+use crate::app::file_changes::FileIdentity;
+use crate::app::provider_kinds::{BundleKinds, ProviderKinds};
+use crate::app::{ProviderManager, lock_unpoison};
+use crate::bundle::{
+    BuiltinBundleSelection, Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites,
+};
+use crate::core_kernel::CoreError;
+use crate::engine::{
+    RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
+};
+use futures::future::BoxFuture;
+use tokio::sync::Mutex;
+
+pub(crate) struct PreloadedRegistry {
+    pub(crate) path: PathBuf,
+    pub(crate) identity: FileIdentity,
+    pub(crate) registry: BundleRegistry,
+    pub(crate) loaded: Arc<InstalledCatalogs>,
+    pub(crate) disabled: BTreeSet<String>,
+}
+pub(crate) struct ActiveBundles {
+    pub(crate) installed: Vec<PreparedCatalog>,
+    pub(crate) disabled: BTreeSet<String>,
+    pub(crate) unreadable: Vec<(String, String)>,
+    pub(crate) preloaded: Option<PreloadedRegistry>,
+}
+pub(crate) struct InstalledCatalogs {
+    generation: u64,
+    pub(crate) catalogs: Vec<Arc<PreparedCatalog>>,
+    pub(crate) unreadable: Vec<UnreadableBundleRegistryRecord>,
+}
+pub(crate) type Unsatisfied = Vec<(String, String)>;
+pub(crate) type SourceKey = (String, [u8; 32]);
+static INSTALLED: std::sync::Mutex<BTreeMap<PathBuf, (FileIdentity, Arc<InstalledCatalogs>)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+pub(crate) struct SourceCache {
+    state: std::sync::Mutex<SourceCacheState>,
+}
+#[derive(Default)]
+struct SourceCacheState {
+    startup_provider_kinds: Option<Arc<ProviderKinds>>,
+    entries: HashMap<SourceKey, (CachedBundleSource, usize)>,
+    base: BTreeSet<SourceKey>,
+    scopes: HashMap<ScopeKey, BTreeSet<SourceKey>>,
+}
+pub(crate) struct BaseCatalogs {
+    pub(crate) revision: u64,
+    pub(crate) installed: Vec<Arc<PreparedCatalog>>,
+    pub(crate) disabled: BTreeSet<String>,
+    unreadable_errors: Vec<(String, String)>,
+}
+pub(crate) struct Composition {
+    pub(crate) bundles: Arc<BundleCatalog>,
+    pub(crate) sources: BTreeMap<SourceKey, CachedBundleSource>,
+    pub(crate) watched: Vec<(BundleConfigLocation, Option<[u8; 32]>)>,
+}
+pub struct InstalledBundleRefresh {
+    io_tasks: Option<tokio_util::task::TaskTracker>,
+    registry_path: PathBuf,
+    registry: Mutex<Option<(FileIdentity, BundleRegistry)>>,
+    preloaded: Mutex<Option<PreloadedRegistry>>,
+    applied_generation: Mutex<u64>,
+    config_file: PathBuf,
+    watched_configs: Mutex<Vec<(BundleConfigLocation, Option<[u8; 32]>)>>,
+    initialized: AtomicBool,
+    #[cfg(unix)]
+    starting_services: AtomicBool,
+    #[cfg(unix)]
+    defer_cached_services: AtomicBool,
+    #[cfg(unix)]
+    pending_deferred_services:
+        std::sync::Mutex<Vec<(Arc<NativeGeneration>, tokio::sync::watch::Sender<bool>)>>,
+    sources: Arc<SourceCache>,
+    base: std::sync::Mutex<Arc<BaseCatalogs>>,
+    host_reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
+    host_runtime: Option<Arc<crate::app::host_runtime::AppHostRuntime>>,
+    providers: OnceLock<Weak<ProviderManager>>,
+    builtin_selection: BuiltinBundleSelection,
+}
+
+#[cfg(unix)]
+struct StartingServices<'a>(&'a AtomicBool);
+#[cfg(unix)]
+impl Drop for StartingServices<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+macro_rules! opt_builders {
+    ($($vis:vis fn $fn:ident($field:ident: $ty:ty);)*) => {
+        $($vis fn $fn(mut self, v: $ty) -> Self { self.$field = Some(v); self })*
+    };
+}
+macro_rules! ref_getters {
+    ($($vis:vis fn $fn:ident(&$self:ident) -> $ty:ty => $expr:expr;)*) => {
+        $($vis fn $fn(&$self) -> $ty { $expr })*
+    };
+}
+
+pub(crate) fn resolve_active_bundles_from(
+    selection: &BuiltinBundleSelection,
+    all: Vec<PreparedCatalog>,
+    disabled: BTreeSet<String>,
+) -> ActiveBundles {
+    let enabled = all
+        .iter()
+        .filter(|c| {
+            let id = &c.bundles()[0].identity().id;
+            selection.is_enabled(id) && !disabled.contains(id)
+        })
+        .collect();
+    ActiveBundles {
+        installed: retain_satisfied(enabled).0.into_iter().cloned().collect(),
+        disabled,
+        unreadable: Vec::new(),
+        preloaded: None,
+    }
+}
+
+pub(crate) fn known_bundle_tools<'a>(
+    installed: impl IntoIterator<Item = &'a PreparedCatalog>,
+) -> BTreeSet<String> {
+    installed
+        .into_iter()
+        .flat_map(PreparedCatalog::bundles)
+        .flat_map(Bundle::tools)
+        .map(|t| t.local_id.clone())
+        .collect()
+}
+
+pub(crate) fn retain_satisfied(
+    mut catalogs: Vec<&PreparedCatalog>,
+) -> (Vec<&PreparedCatalog>, Unsatisfied) {
+    let mut warnings = Vec::new();
+    loop {
+        let present: BTreeSet<_> = catalogs
+            .iter()
+            .flat_map(|c| {
+                let b = &c.bundles()[0];
+                [Some(b.identity().id.as_str()), b.overrides()]
+            })
+            .flatten()
+            .collect();
+        let before = catalogs.len();
+        catalogs.retain(|c| {
+            let missing = missing_prerequisites(&[&c.bundles()[0]], &present);
+            let Some((id, req)) = missing.first() else {
+                return true;
+            };
+            let msg = format!(
+                "bundle `{id}` requires bundle `{req}`, which is not enabled; `{id}` is not loaded"
+            );
+            warnings.push(((*id).to_string(), msg));
+            false
+        });
+        if catalogs.len() == before {
+            return (catalogs, warnings);
+        }
+    }
+}
+
+pub(crate) fn bundle_registry_path() -> PathBuf {
+    crate::version::paths::data_dir()
+        .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
+        .join("bundles/registry.sqlite3")
+}
+
+pub(crate) async fn resolve_active_bundles(
+    selection: &BuiltinBundleSelection,
+    pure: bool,
+) -> anyhow::Result<ActiveBundles> {
+    resolve_active_bundles_at(selection, pure, &bundle_registry_path()).await
+}
+
+pub(crate) async fn resolve_active_bundles_at(
+    selection: &BuiltinBundleSelection,
+    pure: bool,
+    path: &Path,
+) -> anyhow::Result<ActiveBundles> {
+    let identity = if pure || selection.is_bare() || !path.is_file() {
+        None
+    } else {
+        FileIdentity::read(path)?
+    };
+    let (all_installed, disabled, unreadable, preloaded) = match identity {
+        None => (Vec::new(), BTreeSet::new(), Vec::new(), None),
+        Some(identity) => {
+            let (registry, disabled, loaded) = async {
+                let registry = BundleRegistry::connect(&path.to_string_lossy()).await?;
+                let disabled = registry.disabled_bundle_ids().await?;
+                let loaded = installed_catalogs(&registry, path, identity.clone()).await?;
+                Ok::<_, BundleRegistryError>((registry, disabled, loaded))
+            }
+            .await
+            .map_err(|e| anyhow::anyhow!("read installed bundles: {e}"))?;
+            let unreadable = loaded
+                .unreadable
+                .iter()
+                .filter(|r| !disabled.contains(&r.bundle_id))
+                .map(|r| (r.bundle_id.clone(), r.error.clone()))
+                .collect();
+            let all = loaded
+                .catalogs
+                .iter()
+                .map(|c| PreparedCatalog::clone(c))
+                .collect();
+            let pre = PreloadedRegistry {
+                path: path.to_path_buf(),
+                identity,
+                registry,
+                loaded,
+                disabled: disabled.clone(),
+            };
+            (all, disabled, unreadable, Some(pre))
+        }
+    };
+    let mut resolved = resolve_active_bundles_from(selection, all_installed, disabled);
+    resolved.unreadable = unreadable;
+    resolved.preloaded = preloaded;
+    Ok(resolved)
+}
+
+async fn installed_catalogs(
+    registry: &BundleRegistry,
+    path: &Path,
+    identity: FileIdentity,
+) -> Result<Arc<InstalledCatalogs>, BundleRegistryError> {
+    let generation = registry.generation().await?;
+    if let Some((cached_id, cats)) = lock_unpoison(&INSTALLED).get(path)
+        && *cached_id == identity
+        && cats.generation == generation
+    {
+        return Ok(Arc::clone(cats));
+    }
+    let (generation, catalogs, unreadable) = registry.verified_catalogs().await?;
+    let loaded = Arc::new(InstalledCatalogs {
+        generation,
+        catalogs: catalogs.into_iter().map(Arc::new).collect(),
+        unreadable,
+    });
+    lock_unpoison(&INSTALLED).insert(path.to_path_buf(), (identity, Arc::clone(&loaded)));
+    Ok(loaded)
+}
+
+pub(crate) async fn compose(
+    project: &[&PreparedCatalog],
+    installed: &[&PreparedCatalog],
+    disabled: &BTreeSet<String>,
+    resolver: &BundleConfigResolver,
+    cache: &SourceCache,
+    reads: Option<&Arc<dyn crate::engine::HostSessionReads>>,
+    host_runtime: Option<&Arc<crate::app::host_runtime::AppHostRuntime>>,
+) -> Result<Composition, CoreError> {
+    compose_with_options(
+        project,
+        installed,
+        disabled,
+        resolver,
+        cache,
+        reads,
+        host_runtime,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compose_with_options(
+    project: &[&PreparedCatalog],
+    installed: &[&PreparedCatalog],
+    disabled: &BTreeSet<String>,
+    resolver: &BundleConfigResolver,
+    cache: &SourceCache,
+    reads: Option<&Arc<dyn crate::engine::HostSessionReads>>,
+    host_runtime: Option<&Arc<crate::app::host_runtime::AppHostRuntime>>,
+    defer_cached_services: bool,
+) -> Result<Composition, CoreError> {
+    #[cfg(not(unix))]
+    let _ = defer_cached_services;
+    fn is_en<'a>(c: &'a PreparedCatalog, disabled: &BTreeSet<String>) -> Option<&'a Bundle> {
+        c.bundles()
+            .first()
+            .filter(|b| !disabled.contains(&b.identity().id))
+    }
+    let proj_bundles: Vec<_> = project.iter().filter_map(|c| is_en(c, disabled)).collect();
+    let mut refs: Vec<&PreparedCatalog> = Vec::new();
+    for &c in installed {
+        let Some(b) = is_en(c, disabled) else {
+            continue;
+        };
+        let shadowed = proj_bundles
+            .iter()
+            .any(|p| p.identity().id == b.identity().id || p.namespace() == b.namespace());
+        if shadowed {
+            tracing::warn!(bundle_id = %b.identity().id, "project bundle shadows installed bundle");
+            continue;
+        }
+        refs.push(c);
+    }
+    refs.extend(
+        project
+            .iter()
+            .copied()
+            .filter(|c| is_en(c, disabled).is_some()),
+    );
+    let bundles =
+        Arc::new(BundleCatalog::from_verified_catalogs(&refs).map_err(CoreError::bundle)?);
+    let schema_rows: Vec<_> = refs
+        .iter()
+        .flat_map(|c| c.schemas().iter().cloned())
+        .collect();
+    let mut sources = BTreeMap::new();
+    let mut watched = Vec::new();
+    for bundle in bundles.bundles() {
+        let id = &bundle.identity().id;
+        let attr = |e: CoreError| CoreError::BundleRuntime {
+            bundle_id: id.clone(),
+            source: Box::new(e),
+        };
+        let process = refs.iter().find_map(|c| c.bundle_process(id));
+        let schemas = schema_rows
+            .iter()
+            .find(|r| &r.bundle_id == id)
+            .map_or(&[][..], |r| r.schemas.as_slice());
+        let owner = refs
+            .iter()
+            .find(|c| c.bundles().iter().any(|b| &b.identity().id == id));
+        let apis = owner.map_or(&[][..], |c| c.bundle_apis(id));
+        let permission_modes = owner.map_or(&[][..], |c| c.bundle_permission_modes(id));
+        let loc = resolver.location(id).map_err(|e| {
+            attr(CoreError::Invalid(format!(
+                "resolve the bundle configuration: {e}"
+            )))
+        })?;
+        let config = BundleRuntimeConfig::capture(bundle, process, loc);
+        if config.watched() {
+            watched.push((config.location().clone(), config.digest()));
+        }
+        let official = bundles.is_official(id);
+        let fp =
+            crate::app::bundle_runtime::fingerprint(bundle, &config, official).map_err(attr)?;
+        let key = (id.clone(), fp);
+        let source = match cache.get(&key) {
+            Some(s) => s,
+            None => {
+                #[cfg(unix)]
+                let preload = cache
+                    .lock()
+                    .startup_provider_kinds
+                    .as_ref()
+                    .and_then(|k| k.preloaded(bundle, official));
+                let parts = BundleRuntimeParts {
+                    process,
+                    schemas,
+                    apis,
+                    permission_modes,
+                    reads: reads.cloned(),
+                    host_runtime,
+                    official,
+                    #[cfg(unix)]
+                    preload,
+                    #[cfg(unix)]
+                    defer_cached_services,
+                };
+                crate::app::bundle_runtime::prepare_source(bundle, parts, &config)
+                    .await
+                    .map_err(attr)?
+            }
+        };
+        sources.insert(key, source);
+    }
+    Ok(Composition {
+        bundles,
+        sources,
+        watched,
+    })
+}
+
+impl SourceCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SourceCacheState> {
+        lock_unpoison(&self.state)
+    }
+    pub(crate) fn get(&self, key: &SourceKey) -> Option<CachedBundleSource> {
+        self.lock().entries.get(key).map(|(s, _)| s.clone())
+    }
+    fn commit_slot(
+        &self,
+        scope: Option<ScopeKey>,
+        sources: BTreeMap<SourceKey, CachedBundleSource>,
+        live: &[ScopeKey],
+    ) {
+        let dropped = {
+            let mut s = self.lock();
+            let held = s.retain_sources(sources);
+            let old = match scope {
+                None => std::mem::replace(&mut s.base, held),
+                Some(k) => s.scopes.insert(k, held).unwrap_or_default(),
+            };
+            let mut retired = s.release_sources(old);
+            retired.extend(s.collect(live));
+            retired
+        };
+        drop(dropped);
+    }
+    pub(crate) fn commit_base(
+        &self,
+        sources: BTreeMap<SourceKey, CachedBundleSource>,
+        live: &[ScopeKey],
+    ) {
+        self.commit_slot(None, sources, live);
+    }
+    pub(crate) fn commit_scope(
+        &self,
+        scope: ScopeKey,
+        sources: BTreeMap<SourceKey, CachedBundleSource>,
+        live: &[ScopeKey],
+    ) {
+        self.commit_slot(Some(scope), sources, live);
+    }
+    pub(crate) fn detach_scope(&self, key: &ScopeKey) -> Vec<CachedBundleSource> {
+        let mut s = self.lock();
+        let old = s.scopes.remove(key).unwrap_or_default();
+        s.release_sources(old)
+    }
+    pub(crate) fn collect(&self, live: &[ScopeKey]) {
+        drop(self.lock().collect(live));
+    }
+}
+
+impl SourceCacheState {
+    fn collect(&mut self, live: &[ScopeKey]) -> Vec<CachedBundleSource> {
+        let stale: Vec<_> = self
+            .scopes
+            .keys()
+            .filter(|k| live.binary_search(k).is_err())
+            .cloned()
+            .collect();
+        stale
+            .into_iter()
+            .flat_map(|k| {
+                let old = self.scopes.remove(&k).unwrap_or_default();
+                self.release_sources(old)
+            })
+            .collect()
+    }
+    fn retain_sources(
+        &mut self,
+        sources: BTreeMap<SourceKey, CachedBundleSource>,
+    ) -> BTreeSet<SourceKey> {
+        sources
+            .into_iter()
+            .map(|(k, v)| {
+                self.entries.entry(k.clone()).or_insert((v, 0)).1 += 1;
+                k
+            })
+            .collect()
+    }
+    fn release_sources(&mut self, sources: BTreeSet<SourceKey>) -> Vec<CachedBundleSource> {
+        sources
+            .into_iter()
+            .filter_map(|k| {
+                let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(k)
+                else {
+                    unreachable!("source is retained")
+                };
+                e.get_mut().1 -= 1;
+                (e.get().1 == 0).then(|| e.remove().0)
+            })
+            .collect()
+    }
+}
+
+impl Composition {
+    pub(crate) fn runtime_sources(&self) -> Vec<RuntimeSource> {
+        self.sources.values().map(|c| c.source.clone()).collect()
+    }
+}
+
+impl InstalledBundleRefresh {
+    #[must_use]
+    pub fn new(registry_path: PathBuf) -> Self {
+        Self {
+            registry_path,
+            io_tasks: None,
+            registry: Mutex::new(None),
+            preloaded: Mutex::new(None),
+            applied_generation: Mutex::new(0),
+            config_file: crate::app::config::active_config_path(),
+            watched_configs: Mutex::new(Vec::new()),
+            initialized: AtomicBool::new(false),
+            #[cfg(unix)]
+            starting_services: AtomicBool::new(false),
+            #[cfg(unix)]
+            defer_cached_services: AtomicBool::new(false),
+            #[cfg(unix)]
+            pending_deferred_services: std::sync::Mutex::new(Vec::new()),
+            sources: Arc::new(SourceCache::default()),
+            builtin_selection: BuiltinBundleSelection::full(),
+            base: std::sync::Mutex::new(Arc::new(BaseCatalogs {
+                revision: 0,
+                installed: Vec::new(),
+                disabled: BTreeSet::new(),
+                unreadable_errors: Vec::new(),
+            })),
+            host_reads: None,
+            host_runtime: None,
+            providers: OnceLock::new(),
+        }
+    }
+    opt_builders! {
+        pub(crate) fn with_io_tasks(io_tasks: tokio_util::task::TaskTracker);
+        pub(crate) fn with_host_reads(host_reads: Arc<dyn crate::engine::HostSessionReads>);
+        pub(crate) fn with_host_runtime(host_runtime: Arc<crate::app::host_runtime::AppHostRuntime>);
+    }
+    ref_getters! {
+        pub(crate) fn io_tasks(&self) -> Option<tokio_util::task::TaskTracker> => self.io_tasks.clone();
+        pub(crate) fn builtin_selection(&self) -> &BuiltinBundleSelection => &self.builtin_selection;
+        pub(crate) fn registry_path(&self) -> &Path => &self.registry_path;
+        pub(crate) fn config_file(&self) -> &Path => &self.config_file;
+        pub(crate) fn source_cache(&self) -> &Arc<SourceCache> => &self.sources;
+        pub(crate) fn host_runtime(&self) -> Option<&Arc<crate::app::host_runtime::AppHostRuntime>> => self.host_runtime.as_ref();
+        pub(crate) fn host_reads(&self) -> Option<&Arc<dyn crate::engine::HostSessionReads>> => self.host_reads.as_ref();
+        pub(crate) fn base_catalogs(&self) -> Arc<BaseCatalogs> => Arc::clone(&lock_unpoison(&self.base));
+    }
+    pub(crate) fn with_startup_provider_kinds(self, kinds: Option<Arc<ProviderKinds>>) -> Self {
+        self.sources.lock().startup_provider_kinds = kinds;
+        self
+    }
+    pub(crate) fn with_preloaded_registry(mut self, p: Option<PreloadedRegistry>) -> Self {
+        self.preloaded = Mutex::new(p);
+        self
+    }
+    pub(crate) fn with_defer_cached_services(self, defer: bool) -> Self {
+        #[cfg(unix)]
+        self.defer_cached_services.store(defer, Ordering::Release);
+        #[cfg(not(unix))]
+        let _ = defer;
+        self
+    }
+    #[cfg(unix)]
+    pub(crate) fn take_deferred_services(
+        &self,
+    ) -> Vec<(Arc<NativeGeneration>, tokio::sync::watch::Sender<bool>)> {
+        std::mem::take(&mut *lock_unpoison(&self.pending_deferred_services))
+    }
+    pub(crate) fn attach_providers(&self, providers: &Arc<ProviderManager>) {
+        assert!(self.providers.set(Arc::downgrade(providers)).is_ok());
+    }
+    pub(crate) fn with_builtin_selection(mut self, selection: BuiltinBundleSelection) -> Self {
+        self.builtin_selection = selection;
+        self
+    }
+    pub fn with_config_file(mut self, config_file: PathBuf) -> Self {
+        self.config_file = config_file;
+        self
+    }
+    pub(crate) fn diagnostics(&self) -> Vec<String> {
+        self.base_catalogs()
+            .unreadable_errors
+            .iter()
+            .map(|(id, e)| format!("installed bundle {id}: {e}"))
+            .collect()
+    }
+    pub(crate) async fn refresh_if_changed(
+        &self,
+        runtime: &RuntimeRegistry,
+    ) -> Result<bool, CoreError> {
+        self.refresh(runtime, false, false).await
+    }
+    pub(crate) async fn refresh_watched(
+        &self,
+        runtime: &RuntimeRegistry,
+    ) -> Result<bool, CoreError> {
+        self.refresh(runtime, true, false).await
+    }
+    async fn refresh(
+        &self,
+        runtime: &RuntimeRegistry,
+        inspect_configs: bool,
+        explicit: bool,
+    ) -> Result<bool, CoreError> {
+        #[cfg(unix)]
+        if !explicit && self.starting_services.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        crate::plugin::child_io::io_tasks::scope(
+            self.io_tasks(),
+            self.refresh_scoped(runtime, inspect_configs, explicit),
+        )
+        .await
+    }
+    async fn refresh_scoped(
+        &self,
+        runtime: &RuntimeRegistry,
+        inspect_configs: bool,
+        explicit: bool,
+    ) -> Result<bool, CoreError> {
+        #[cfg(not(unix))]
+        let _ = explicit;
+        let resolver = BundleConfigResolver::new(self.config_file.clone(), BTreeMap::new());
+        let mut watched_configs = self.watched_configs.lock().await;
+        let mut reg_guard = self.registry.lock().await;
+        let preloaded = self.preloaded.lock().await.take();
+        let identity = if self.builtin_selection.is_bare() {
+            None
+        } else {
+            FileIdentity::read(&self.registry_path).map_err(|e| {
+                CoreError::Invalid(format!("inspect installed Bundle registry path: {e}"))
+            })?
+        };
+        let mut preloaded_snap = None;
+        if reg_guard.as_ref().map(|(i, _)| i) != identity.as_ref() {
+            *reg_guard = match identity {
+                Some(id) => match preloaded {
+                    Some(pre) if pre.path == self.registry_path && pre.identity == id => {
+                        preloaded_snap = Some((pre.loaded, pre.disabled));
+                        Some((id, pre.registry))
+                    }
+                    _ => {
+                        let p = self.registry_path.to_str().ok_or_else(|| {
+                            CoreError::Invalid("registry path is not UTF-8".into())
+                        })?;
+                        let reg = BundleRegistry::connect(p)
+                            .await
+                            .map_err(CoreError::bundle)?;
+                        Some((id, reg))
+                    }
+                },
+                None => None,
+            };
+            self.initialized.store(false, Ordering::Release);
+        }
+        let reg_ref = reg_guard.as_ref();
+        let mut applied_gen = self.applied_generation.lock().await;
+        let reg_gen = match (&preloaded_snap, reg_ref) {
+            (Some((l, _)), _) => Some(l.generation),
+            (None, Some((_, r))) => Some(r.generation().await.map_err(CoreError::bundle)?),
+            (None, None) => None,
+        };
+        let cfg_dirty = inspect_configs
+            && watched_configs
+                .iter()
+                .any(|(l, d)| l.content_digest() != *d);
+        if self.initialized.load(Ordering::Acquire)
+            && reg_gen.unwrap_or(0) == *applied_gen
+            && !cfg_dirty
+        {
+            return Ok(false);
+        }
+        let (loaded, disabled) = match preloaded_snap {
+            Some((l, d)) => (Some(l), d),
+            None => match reg_ref {
+                Some((id, r)) => {
+                    let l = installed_catalogs(r, &self.registry_path, id.clone())
+                        .await
+                        .map_err(CoreError::bundle)?;
+                    let d = r.disabled_bundle_ids().await.map_err(CoreError::bundle)?;
+                    (Some(l), d)
+                }
+                None => (None, BTreeSet::new()),
+            },
+        };
+        let mut errors: Vec<(String, String)> = loaded.as_ref().map_or_else(Vec::new, |l| {
+            l.unreadable
+                .iter()
+                .filter(|r| !disabled.contains(&r.bundle_id))
+                .map(|r| (r.bundle_id.clone(), r.error.clone()))
+                .collect()
+        });
+        let installed = loaded.map_or_else(Vec::new, |l| l.catalogs.clone());
+        let known_tools = known_bundle_tools(installed.iter().map(Arc::as_ref));
+        let previous = self.base_catalogs();
+        #[cfg(unix)]
+        let engine = self
+            .host_runtime()
+            .map(|h| h.engine())
+            .transpose()
+            .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        #[cfg(unix)]
+        let _owner_transfer = self.host_runtime().map(|h| {
+            h.governor().stage_owner_transfer(|id| {
+                !disabled.contains(id)
+                    && self.builtin_selection.is_enabled(id)
+                    && installed.iter().any(|c| c.bundles()[0].identity().id == id)
+            })
+        });
+        #[cfg(unix)]
+        let previous_native: BTreeMap<String, Arc<NativeGeneration>> = {
+            let c = self.sources.lock();
+            c.base
+                .iter()
+                .filter_map(|k| Some((k.0.clone(), c.entries[k].0.native.clone()?)))
+                .collect()
+        };
+        #[cfg(unix)]
+        let mut provider_candidates: BTreeMap<String, Arc<BundleKinds>> = installed
+            .iter()
+            .filter_map(|c| {
+                let id = &c.bundles()[0].identity().id;
+                let ok = !disabled.contains(id) && self.builtin_selection.is_enabled(id);
+                ok.then(|| previous_native.get(id)?.providers.clone())
+                    .flatten()
+                    .map(|p| (id.clone(), p))
+            })
+            .collect();
+        let mut watched = Vec::new();
+        let mut slots = Vec::with_capacity(installed.len());
+        for catalog in installed {
+            let b = &catalog.bundles()[0];
+            let id = b.identity().id.clone();
+            if disabled.contains(&id) || !self.builtin_selection.is_enabled(&id) {
+                slots.push((catalog, None));
+                continue;
+            }
+            let loc = resolver
+                .location(&id)
+                .map_err(|e| CoreError::Invalid(e.to_string()))?;
+            let cfg = BundleRuntimeConfig::capture(b, catalog.bundle_process(&id), loc);
+            if cfg.watched() {
+                watched.push((cfg.location().clone(), cfg.digest()));
+            }
+            slots.push((catalog, Some(id)));
+        }
+        #[cfg(unix)]
+        let defer = !explicit && self.defer_cached_services.swap(false, Ordering::AcqRel);
+        #[cfg(not(unix))]
+        let defer = false;
+        let composed = futures::future::join_all(slots.iter().map(|(cat, active)| async {
+            active.as_ref()?;
+            Some(
+                compose_with_options(
+                    &[],
+                    &[cat.as_ref()],
+                    &disabled,
+                    &resolver,
+                    &self.sources,
+                    self.host_reads.as_ref(),
+                    self.host_runtime(),
+                    defer,
+                )
+                .await,
+            )
+        }))
+        .await;
+        enum Slot {
+            Skip(Arc<PreparedCatalog>),
+            Fail(String),
+            Ok(
+                Arc<PreparedCatalog>,
+                String,
+                Composition,
+                #[cfg(unix)] Vec<Arc<NativeGeneration>>,
+            ),
+        }
+        let mut resolved = Vec::with_capacity(slots.len());
+        for ((cat, active), comp) in slots.into_iter().zip(composed) {
+            match (active, comp) {
+                (None, _) => resolved.push(Slot::Skip(cat)),
+                (Some(id), Some(Ok(c))) => {
+                    #[cfg(unix)]
+                    {
+                        let provs = c
+                            .sources
+                            .values()
+                            .find_map(|s| s.native.as_ref()?.providers.as_ref());
+                        let valid = if let Some(next) = provs
+                            && !provider_candidates
+                                .get(&id)
+                                .is_some_and(|o| Arc::ptr_eq(o, next))
+                        {
+                            let mut upd = provider_candidates.clone();
+                            upd.insert(id.clone(), Arc::clone(next));
+                            ProviderKinds::from_bundles(upd.clone())
+                                .map(|_| Some(upd))
+                                .map_err(|e| CoreError::Invalid(e.to_string()))
+                        } else {
+                            Ok(None)
+                        };
+                        match valid {
+                            Ok(upd) => {
+                                let to_start = c
+                                    .sources
+                                    .values()
+                                    .filter_map(|s| {
+                                        let n = s.native.as_ref()?;
+                                        let is_new = !previous_native
+                                            .get(&id)
+                                            .is_some_and(|o| Arc::ptr_eq(o, n));
+                                        (is_new && !n.services.is_empty()).then(|| Arc::clone(n))
+                                    })
+                                    .collect();
+                                if let Some(u) = upd {
+                                    provider_candidates = u;
+                                } else if provs.is_none() {
+                                    provider_candidates.remove(&id);
+                                }
+                                resolved.push(Slot::Ok(cat, id, c, to_start));
+                            }
+                            Err(e) => {
+                                errors.push((id.clone(), e.to_string()));
+                                resolved.push(Slot::Fail(id));
+                            }
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    resolved.push(Slot::Ok(cat, id, c));
+                }
+                (Some(id), Some(Err(e))) => {
+                    errors.push((id.clone(), e.to_string()));
+                    resolved.push(Slot::Fail(id));
+                }
+                (Some(id), None) => resolved.push(Slot::Fail(id)),
+            }
+        }
+        #[cfg(unix)]
+        let mut deferred_services = Vec::new();
+        #[cfg(unix)]
+        let svc_results: Vec<Option<Result<(), CoreError>>> = {
+            if defer {
+                for slot in &mut resolved {
+                    if let Slot::Ok(_, _, _, to_start) = slot {
+                        let mut eager = Vec::new();
+                        for n in std::mem::take(to_start) {
+                            if n.loaded.get_if_loaded().is_none() {
+                                let (tx, rx) = tokio::sync::watch::channel(false);
+                                n.loaded.set_services_ready_rx(rx);
+                                deferred_services.push((n, tx));
+                            } else {
+                                eager.push(n);
+                            }
+                        }
+                        *to_start = eager;
+                    }
+                }
+            }
+            if resolved
+                .iter()
+                .any(|s| matches!(s, Slot::Ok(_, _, _, v) if !v.is_empty()))
+            {
+                self.starting_services.store(true, Ordering::Release);
+                let _guard = StartingServices(&self.starting_services);
+                futures::future::join_all(resolved.iter().map(|s| async move {
+                    let Slot::Ok(_, _, _, to_start) = s else {
+                        return None;
+                    };
+                    if to_start.is_empty() {
+                        return None;
+                    }
+                    for n in to_start {
+                        if let Err(e) = n.start_services().await {
+                            return Some(Err(e));
+                        }
+                    }
+                    Some(Ok(()))
+                }))
+                .await
+            } else {
+                vec![None; resolved.len()]
+            }
+        };
+        #[cfg(not(unix))]
+        let svc_results: Vec<Option<Result<(), CoreError>>> = vec![None; resolved.len()];
+        let mut published = Vec::with_capacity(resolved.len());
+        let mut sources = BTreeMap::new();
+        let fallback =
+            |id: &str,
+             pub_out: &mut Vec<Arc<PreparedCatalog>>,
+             src_out: &mut BTreeMap<SourceKey, CachedBundleSource>| {
+                let Some(old) = previous
+                    .installed
+                    .iter()
+                    .find(|o| o.bundles()[0].identity().id == id)
+                else {
+                    return;
+                };
+                pub_out.push(Arc::clone(old));
+                let c = self.sources.lock();
+                for k in c.base.iter().filter(|k| k.0 == id) {
+                    if let Some((s, _)) = c.entries.get(k) {
+                        src_out.insert(k.clone(), s.clone());
+                    }
+                }
+            };
+        for (slot, sres) in resolved.into_iter().zip(svc_results) {
+            match (slot, sres) {
+                (Slot::Skip(c), _) => published.push(c),
+                (Slot::Fail(id), _) => fallback(&id, &mut published, &mut sources),
+                (Slot::Ok(_, id, ..), Some(Err(e))) => {
+                    errors.push((id.clone(), e.to_string()));
+                    fallback(&id, &mut published, &mut sources);
+                }
+                (Slot::Ok(cat, _, comp, ..), _) => {
+                    sources.extend(comp.sources);
+                    published.push(cat);
+                }
+            }
+        }
+        let candidates = published
+            .iter()
+            .map(Arc::as_ref)
+            .filter(|c| {
+                let id = &c.bundles()[0].identity().id;
+                self.builtin_selection.is_enabled(id) && !disabled.contains(id)
+            })
+            .collect();
+        let (enabled, unsat) = retain_satisfied(candidates);
+        sources.retain(|(id, _), _| enabled.iter().any(|c| c.bundles()[0].identity().id == *id));
+        errors.extend(unsat);
+        let bundles =
+            Arc::new(BundleCatalog::from_verified_catalogs(&enabled).map_err(CoreError::bundle)?);
+        let composition = Composition {
+            bundles,
+            sources,
+            watched,
+        };
+        let static_sources = composition.runtime_sources();
+        let agent_catalog = Arc::new(
+            crate::engine::AgentCatalog::new(Arc::clone(&composition.bundles))
+                .map_err(CoreError::bundle)?,
+        );
+        let providers = self.providers.get().and_then(Weak::upgrade);
+        let provider_pub = match &providers {
+            Some(providers) => {
+                #[cfg(unix)]
+                let bundles: BTreeMap<String, Arc<BundleKinds>> = composition
+                    .sources
+                    .iter()
+                    .filter_map(|((id, _), s)| {
+                        Some((id.clone(), s.native.as_ref()?.providers.clone()?))
+                    })
+                    .collect();
+                #[cfg(not(unix))]
+                let bundles = BTreeMap::new();
+                providers.prepare_bundle_publication(bundles).await?
+            }
+            None => None,
+        };
+        let mut routes_published = false;
+        runtime
+            .refresh_prepared(
+                |cand| {
+                    cand.replace_catalog(Arc::clone(&agent_catalog));
+                    cand.replace_sources_of_kind(RuntimeSourceKind::Bundle, static_sources)
+                },
+                || {
+                    #[cfg(unix)]
+                    if let (Some(engine), Some(host)) = (&engine, self.host_runtime()) {
+                        let gens: Vec<_> = composition
+                            .sources
+                            .values()
+                            .filter_map(|s| s.native.as_ref())
+                            .collect();
+                        let reducers: Vec<_> =
+                            gens.iter().filter_map(|n| n.reducer.clone()).collect();
+                        let old_r: Vec<_> = previous_native
+                            .values()
+                            .filter_map(|n| n.reducer.as_ref())
+                            .collect();
+                        let pub_err = |e: &dyn std::fmt::Display| {
+                            crate::engine::RuntimeRefreshError::InvalidCandidate(e.to_string())
+                        };
+                        let changed = reducers.len() != old_r.len()
+                            || reducers.iter().zip(old_r).any(|(a, b)| !Arc::ptr_eq(a, b));
+                        if changed {
+                            engine
+                                .store()
+                                .set_stateful_reducers(reducers)
+                                .map_err(|e| pub_err(&e))?;
+                        }
+                        for (id, old) in &previous_native {
+                            let kept = composition.sources.iter().any(|(k, s)| {
+                                &k.0 == id && s.native.as_ref().is_some_and(|n| Arc::ptr_eq(old, n))
+                            });
+                            if !kept && let Some(g) = &old.governor {
+                                g.retire();
+                            }
+                        }
+                        host.governor()
+                            .retain_owner(&composition.bundles)
+                            .map_err(|e| pub_err(&e))?;
+                        for g in gens.iter().filter_map(|n| n.governor.as_ref()) {
+                            host.governor().publish(g).map_err(|e| pub_err(&e))?;
+                        }
+                    }
+                    if let Some(p) = &provider_pub {
+                        p.publish();
+                        routes_published = true;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(CoreError::runtime_refresh)?;
+        if !routes_published && let Some(p) = &provider_pub {
+            p.publish();
+        }
+        runtime.set_known_bundle_tools(known_tools);
+        self.sources
+            .commit_base(composition.sources, &runtime.scope_keys());
+        #[cfg(unix)]
+        if !deferred_services.is_empty() {
+            lock_unpoison(&self.pending_deferred_services).extend(deferred_services);
+        }
+        *watched_configs = composition.watched;
+        let mut base = lock_unpoison(&self.base);
+        *base = Arc::new(BaseCatalogs {
+            revision: base.revision + 1,
+            installed: published,
+            disabled,
+            unreadable_errors: errors.clone(),
+        });
+        drop(base);
+        self.sources.lock().startup_provider_kinds.take();
+        self.initialized.store(true, Ordering::Release);
+        *applied_gen = reg_gen.unwrap_or(0);
+        if errors.is_empty() {
+            Ok(true)
+        } else {
+            Err(CoreError::BundleRefresh(errors))
+        }
+    }
+}
+
+impl RuntimeCatalogRefresh for InstalledBundleRefresh {
+    fn refresh_if_changed<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(InstalledBundleRefresh::refresh_if_changed(self, runtime))
+    }
+    fn refresh_explicit<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            if !self.base_catalogs().unreadable_errors.is_empty() {
+                self.initialized.store(false, Ordering::Release);
+            }
+            let changed = self.refresh(runtime, true, true).await?;
+            let base = self.base_catalogs();
+            if base.unreadable_errors.is_empty() {
+                Ok(changed)
+            } else {
+                Err(CoreError::BundleRefresh(base.unreadable_errors.clone()))
+            }
+        })
+    }
+    fn diagnostics<'a>(&'a self, _: &'a crate::engine::CatalogScope) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(async move { InstalledBundleRefresh::diagnostics(self) })
+    }
+}

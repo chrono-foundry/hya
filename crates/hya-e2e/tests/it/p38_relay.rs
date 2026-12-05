@@ -30,10 +30,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::common::{
+    BackendExt as _, E2eEnv, E2eEnvBuilder, EnvExt as _, fake_requests_from, text_step, tool_step,
+};
 use base64::Engine as _;
 use futures::{SinkExt as _, StreamExt as _};
-use hya_e2e::{E2eEnv, E2eEnvBuilder, fake_requests_from, text_step, tool_step};
-use hya_sdk::Client;
+use hya_api::sdk::Client;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -373,7 +375,7 @@ fn link_of(env: &E2eEnv) -> String {
 
 /// `hya --db <db> relay <args>` on the backend's loopback; stdout JSON.
 fn relay_cli(env: &E2eEnv, args: &[&str]) -> Value {
-    let db = env.backend.db.display().to_string();
+    let db = env.backend.db().display().to_string();
     let mut argv = vec!["--db", db.as_str(), "relay"];
     argv.extend_from_slice(args);
     let output = tokio::task::block_in_place(|| env.backend.cli(&argv)).expect("hya relay");
@@ -569,7 +571,7 @@ async fn pty_echo(bridge: &str, cwd: &Path) {
     let input =
         base64::engine::general_purpose::STANDARD.encode(b"printf '%s-%s\\n' RELAYPTY 51f7ac\n");
     socket
-        .send(Message::Text(json!({"input": input}).to_string()))
+        .send(Message::Text(json!({"input": input}).to_string().into()))
         .await
         .expect("send PTY input");
     let seen = tokio::time::timeout(WAIT, async {
@@ -680,7 +682,7 @@ async fn golden_path(binding: &str) {
     let project_id = project["id"].as_str().expect("project id").to_owned();
     let (status, created) = post(
         &format!("{api}/v2/sessions"),
-        json!({"agent": env.agent, "model": env.model, "projectId": project_id}),
+        json!({"agent": "hya-bare", "model": "fake/model", "projectId": project_id}),
     )
     .await;
     assert_eq!(status, 200, "{created}");
@@ -689,7 +691,7 @@ async fn golden_path(binding: &str) {
         json!(root_a.display().to_string()),
         "no workdir → the Project's primary root"
     );
-    let session: hya_proto::SessionId = created["session"]["id"]
+    let session: hya_native_v3_wire::domain::SessionId = created["session"]["id"]
         .as_str()
         .expect("session id")
         .parse()
@@ -769,7 +771,7 @@ async fn golden_path(binding: &str) {
     // A temporary session over the bridge.
     let (status, temporary) = post(
         &format!("{api}/v2/sessions"),
-        json!({"agent": env.agent, "model": env.model, "kind": "SESSION_KIND_TEMPORARY"}),
+        json!({"agent": "hya-bare", "model": "fake/model", "kind": "SESSION_KIND_TEMPORARY"}),
     )
     .await;
     assert_eq!(status, 200, "{temporary}");
@@ -878,17 +880,14 @@ async fn golden_path(binding: &str) {
     }
 }
 
+/// T2.35 (gRPC), T2.36 (WebSocket), and T2.37 (TLS with private CA) relay golden paths.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn t2_35_relay_golden_path_over_grpc() {
+async fn relay_golden_path_grpc_ws_and_tls() {
     golden_path("grpc").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn t2_36_relay_golden_path_over_websocket() {
     golden_path("ws").await;
+    t2_37_relay_over_tls_with_a_private_ca().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t2_37_relay_over_tls_with_a_private_ca() {
     let tls = Tls::new();
     let proxy = Proxy::start(Some(&tls)).await;

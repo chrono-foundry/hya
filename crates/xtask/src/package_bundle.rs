@@ -1,451 +1,289 @@
-//! Deterministic public `.hyabundle` packaging.
+//! Deterministic public `.hyabundle` packaging through `hya bundle pack`.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::process::Command;
 
-use anyhow::{Context as _, bail};
-use hya_bundle::BundleSource;
-use hya_bundle_tooling::write_public_package;
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-
-#[derive(Deserialize)]
-struct NativePolicy {
-    tools: Vec<NativeTool>,
-}
 
 #[derive(Deserialize)]
 struct NativeTool {
     name: String,
 }
-
 #[derive(Deserialize)]
-struct ToolDescriptorHeader {
+struct ToolHeader {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     tools: Vec<NativeTool>,
 }
 
-/// Validate one source directory and atomically write canonical public package bytes.
-pub fn run(args: Vec<String>) -> anyhow::Result<()> {
-    let [source, output] = args.as_slice() else {
+pub fn run(args: Vec<String>) -> Result<()> {
+    let [src, out] = args.as_slice() else {
         bail!("usage: cargo run -p xtask -- package-bundle <source-directory> <output.hyabundle>");
     };
-    let source = BundleSource::read_directory(source)
-        .with_context(|| format!("read bundle source directory {source}"))?;
-    write_package(source, PathBuf::from(output))
+    pack(src.as_ref(), out.as_ref())
 }
 
-/// Add a target-specific Rust dynamic library to a native bundle source.
-pub fn run_native_library(args: Vec<String>) -> anyhow::Result<()> {
-    let [source, library, output] = args.as_slice() else {
+pub fn run_native_library(args: Vec<String>) -> Result<()> {
+    let [src, lib, out] = args.as_slice() else {
         bail!(
             "usage: cargo run -p xtask -- package-native-tool-library <source-directory> <built-library> <output.hyabundle>"
         );
     };
-    package_native_library(source.as_ref(), library.as_ref(), output.as_ref())
+    pack(
+        stage_native_library(src.as_ref(), lib.as_ref())?.path(),
+        out.as_ref(),
+    )
 }
 
-/// Package a native bundle source with its built dynamic library at `output`.
-///
-/// Supports both standardized `runtime: { kind: native }` manifests (with
-/// structured `tools/*.{json,yaml}` descriptors and no `native/src/*.rs`
-/// entries in `bundle.yaml`) and legacy `exposure.yaml` + `extensions:`
-/// manifests.
-pub(crate) fn package_native_library(
-    source: &Path,
-    library: &Path,
-    output: &Path,
-) -> anyhow::Result<()> {
-    let source_root = source;
-    let manifest_path = source_root.join("bundle.yaml");
-    let exposure_path = source_root.join("exposure.yaml");
-    let mut manifest: Value = serde_norway::from_slice(
-        &std::fs::read(&manifest_path)
-            .with_context(|| format!("read {}", manifest_path.display()))?,
+fn pack(source: &Path, output: &Path) -> Result<()> {
+    let sibling = std::env::current_exe()?.with_file_name("hya");
+    let mut cmd = if sibling.is_file() {
+        Command::new(sibling)
+    } else {
+        crate::cargo_run(&["-p", "hya-backend", "--bin", "hya"])
+    };
+    crate::run_status(
+        cmd.args(["bundle", "pack"]).arg(source).arg(output),
+        "hya bundle pack",
     )
-    .context("parse tool-family bundle manifest")?;
-    // A tool family may declare its tools in `exposure.yaml`, in `resources.tools`
-    // via structured `tools/` descriptors, or both; an internal bundle without
-    // tools (e.g. compaction) has none.
-    let exposure_tools = if exposure_path.is_file() {
-        let policy: NativePolicy = serde_norway::from_slice(
-            &std::fs::read(&exposure_path)
-                .with_context(|| format!("read {}", exposure_path.display()))?,
-        )
-        .context("parse tool-family exposure policy")?;
-        if policy.tools.is_empty() {
-            bail!("native tool-family policy has no tools");
-        }
-        policy.tools
+}
+
+fn stage_native_library(source: &Path, library: &Path) -> Result<tempfile::TempDir> {
+    let mut manifest: Value =
+        serde_norway::from_slice(&std::fs::read(source.join("bundle.yaml"))?)?;
+    let exp_path = source.join("exposure.yaml");
+    let exposure = if exp_path.is_file() {
+        let p: ToolHeader = serde_norway::from_slice(&std::fs::read(exp_path)?)?;
+        ensure!(
+            !p.tools.is_empty(),
+            "native tool-family policy has no tools"
+        );
+        p.tools
     } else {
         Vec::new()
     };
     let root = manifest
         .as_object_mut()
         .context("bundle manifest must be a mapping")?;
-    if root.get("kind").and_then(Value::as_str) != Some("Bundle") {
-        bail!("native bundle source must be a Bundle");
-    }
-    let filename = library
+    ensure!(
+        root.get("kind").and_then(Value::as_str) == Some("Bundle"),
+        "native bundle source must be a Bundle"
+    );
+    let lib_name = library
         .file_name()
-        .and_then(|name| name.to_str())
-        .context("native library needs a UTF-8 file name")?;
-    let library_path = format!("native/{filename}");
+        .and_then(|n| n.to_str())
+        .context("UTF-8 library name")?;
+    let lib_path = format!("native/{lib_name}");
 
-    if let Some(runtime_val) = root.get_mut("runtime") {
-        let runtime = runtime_val
+    if let Some(rt) = root.get_mut("runtime") {
+        let rt = rt
             .as_object_mut()
             .context("bundle runtime must be a mapping")?;
-        if runtime.get("kind").and_then(Value::as_str) != Some("native") {
-            bail!("native library packaging requires `runtime.kind: native`");
-        }
-        if runtime.get("library").is_some_and(|value| !value.is_null()) {
-            bail!("native bundle source already declares `runtime.library`");
-        }
-        runtime.insert("library".into(), json!(library_path));
-    } else if root.contains_key("extensions") {
-        bail!(
-            "tool-family source uses legacy `extensions`; migrate to `schema_version: 2` and `runtime`"
+        ensure!(
+            rt.get("kind").and_then(Value::as_str) == Some("native"),
+            "requires `runtime.kind: native`"
         );
+        ensure!(
+            rt.get("library").is_none_or(Value::is_null),
+            "already declares `runtime.library`"
+        );
+        rt.insert("library".into(), json!(lib_path));
+    } else if root.contains_key("extensions") {
+        bail!("legacy `extensions`; migrate to `schema_version: 2` and `runtime`");
     } else {
         root.insert(
             "runtime".into(),
-            json!({"kind": "native", "library": library_path}),
+            json!({"kind": "native", "library": lib_path}),
         );
     }
 
-    let mut source = BundleSource::read_directory(source_root)
-        .with_context(|| format!("read bundle source directory {}", source_root.display()))?;
-
-    let existing_tools = root
+    let staged = tempfile::tempdir()?;
+    crate::copy_tree(source, staged.path(), true)?;
+    let existing = root
         .get("resources")
-        .and_then(|res| res.get("tools"))
+        .and_then(|r| r.get("tools"))
         .and_then(Value::as_array)
-        .filter(|arr| !arr.is_empty());
-
-    if let Some(declared_tools) = existing_tools {
-        if !exposure_tools.is_empty() {
-            let declared_ids: BTreeSet<&str> = declared_tools
+        .filter(|a| !a.is_empty());
+    let mut entries = None;
+    if let Some(declared) = existing {
+        if !exposure.is_empty() {
+            let d: BTreeSet<_> = declared
                 .iter()
-                .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+                .filter_map(|e| e.get("id").and_then(Value::as_str))
                 .collect();
-            let exposure_ids: BTreeSet<&str> = exposure_tools
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect();
-            if declared_ids != exposure_ids {
-                bail!(
-                    "manifest resources.tools ({declared_ids:?}) does not match exposure.yaml ({exposure_ids:?})"
-                );
-            }
+            let e: BTreeSet<_> = exposure.iter().map(|t| t.name.as_str()).collect();
+            ensure!(
+                d == e,
+                "manifest resources.tools ({d:?}) != exposure.yaml ({e:?})"
+            );
         }
-    } else if !exposure_tools.is_empty() {
-        let mut needs_placeholder = false;
-        let mut entries = Vec::with_capacity(exposure_tools.len());
-        for tool in exposure_tools {
-            if let Some(descriptor_path) = find_structured_tool_descriptor(source_root, &tool.name)
-            {
-                entries.push(json!({"id": tool.name, "path": descriptor_path}));
-            } else {
-                needs_placeholder = true;
-                entries.push(json!({"id": tool.name, "path": "declarations/tool.json"}));
-            }
+    } else if !exposure.is_empty() {
+        let mut placeholder = false;
+        let pairs: Vec<_> = exposure
+            .into_iter()
+            .map(|t| {
+                let p = find_descriptor(source, &t.name).unwrap_or_else(|| {
+                    placeholder = true;
+                    "declarations/tool.json".into()
+                });
+                (t.name, p)
+            })
+            .collect();
+        entries = Some(pairs);
+        if placeholder {
+            write_staged(staged.path(), "declarations/tool.json", b"{}")?;
         }
-        let resources = root
+    } else {
+        let found = discover_tools(source)?;
+        if !found.is_empty() {
+            entries = Some(found);
+        }
+    }
+    if let Some(pairs) = entries {
+        let vals = pairs
+            .into_iter()
+            .map(|(id, path)| json!({"id": id, "path": path}))
+            .collect();
+        let res = root
             .entry("resources")
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .context("resources must be a mapping")?;
-        resources.insert("tools".into(), Value::Array(entries));
-        if needs_placeholder {
-            source = source.with_file("declarations/tool.json", b"{}".to_vec());
-        }
-    } else {
-        let discovered = discover_structured_tools(source_root)?;
-        if !discovered.is_empty() {
-            let resources = root
-                .entry("resources")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .context("resources must be a mapping")?;
-            resources.insert(
-                "tools".into(),
-                Value::Array(
-                    discovered
-                        .into_iter()
-                        .map(|(id, path)| json!({"id": id, "path": path}))
-                        .collect(),
-                ),
-            );
-        }
+        res.insert("tools".into(), Value::Array(vals));
     }
-
-    let source = source
-        .with_file(
-            "bundle.yaml",
-            serde_norway::to_string(&manifest)?.into_bytes(),
-        )
-        .with_file(
-            library_path,
-            std::fs::read(library)
-                .with_context(|| format!("read built native library {}", library.display()))?,
-        );
-    write_package(source, output.to_path_buf())
+    write_staged(
+        staged.path(),
+        "bundle.yaml",
+        serde_norway::to_string(&manifest)?.as_bytes(),
+    )?;
+    write_staged(staged.path(), &lib_path, &std::fs::read(library)?)?;
+    Ok(staged)
 }
 
-/// Look for a structured tool descriptor under `tools/` matching `tool_name`.
-fn find_structured_tool_descriptor(source_root: &Path, tool_name: &str) -> Option<String> {
+fn write_staged(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
+    crate::write_file(&root.join(rel), bytes)
+}
+
+fn find_descriptor(root: &Path, name: &str) -> Option<String> {
     for ext in ["json", "yaml", "yml"] {
-        let rel = format!("tools/{tool_name}.{ext}");
-        if source_root.join(&rel).is_file() {
+        let rel = format!("tools/{name}.{ext}");
+        if root.join(&rel).is_file() {
             return Some(rel);
         }
     }
     for rel in ["tools/tools.json", "tools/tools.yaml", "tools/tools.yml"] {
-        let full = source_root.join(rel);
-        if full.is_file()
-            && let Ok(bytes) = std::fs::read(&full)
-            && let Ok(header) = parse_tool_descriptor_header(rel, &bytes)
-            && header.tools.iter().any(|tool| tool.name == tool_name)
+        if let Ok(b) = std::fs::read(root.join(rel))
+            && let Ok(h) = parse_header(rel, &b)
+            && h.tools.iter().any(|t| t.name == name)
         {
-            return Some(rel.to_string());
+            return Some(rel.into());
         }
     }
     None
 }
 
-/// Discover structured tool descriptors under `source_root/tools/` when no
-/// `exposure.yaml` or `resources.tools` is present.
-fn discover_structured_tools(source_root: &Path) -> anyhow::Result<Vec<(String, String)>> {
-    let tools_dir = source_root.join("tools");
-    if !tools_dir.is_dir() {
+fn discover_tools(root: &Path) -> Result<Vec<(String, String)>> {
+    let dir = root.join("tools");
+    if !dir.is_dir() {
         return Ok(Vec::new());
     }
-    let mut entries = std::fs::read_dir(&tools_dir)
-        .with_context(|| format!("read {}", tools_dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .with_context(|| format!("list {}", tools_dir.display()))?;
-    entries.sort_by_key(|entry| entry.file_name());
     let mut found = Vec::new();
-    for entry in entries {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    for path in crate::sorted_entries(&dir)? {
+        let Some(name) = path.is_file().then(|| path.file_name()?.to_str()).flatten() else {
             continue;
         };
-        if !name.ends_with(".json") && !name.ends_with(".yaml") && !name.ends_with(".yml") {
+        if !matches!(
+            Path::new(name).extension().and_then(|e| e.to_str()),
+            Some("json" | "yaml" | "yml")
+        ) {
             continue;
         }
         let rel = format!("tools/{name}");
-        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let header = parse_tool_descriptor_header(&rel, &bytes)
-            .with_context(|| format!("parse tool descriptor {}", path.display()))?;
-        if !header.tools.is_empty() {
-            for tool in header.tools {
-                found.push((tool.name, rel.clone()));
-            }
-        } else if let Some(tool_name) = header.name {
-            found.push((tool_name, rel));
+        let h = parse_header(&rel, &std::fs::read(&path)?)?;
+        if !h.tools.is_empty() {
+            found.extend(h.tools.into_iter().map(|t| (t.name, rel.clone())));
+        } else if let Some(n) = h.name {
+            found.push((n, rel));
         }
     }
-    found.sort_by(|left, right| left.0.cmp(&right.0));
+    found.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
 }
 
-fn parse_tool_descriptor_header(rel: &str, bytes: &[u8]) -> anyhow::Result<ToolDescriptorHeader> {
-    if rel.ends_with(".json") {
-        serde_json::from_slice(bytes).context("parse JSON tool descriptor")
+fn parse_header(rel: &str, bytes: &[u8]) -> Result<ToolHeader> {
+    Ok(if rel.ends_with(".json") {
+        serde_json::from_slice(bytes)?
     } else {
-        serde_norway::from_slice(bytes).context("parse YAML tool descriptor")
-    }
-}
-
-fn write_package(source: BundleSource, output: PathBuf) -> anyhow::Result<()> {
-    let parent = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("create package output directory {}", parent.display()))?;
-
-    let bytes = write_public_package(&source).context("write deterministic public bundle")?;
-    let temporary = parent.join(format!(
-        ".{}.tmp-{}",
-        output
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("bundle.hyabundle"),
-        std::process::id()
-    ));
-    std::fs::write(&temporary, bytes)
-        .with_context(|| format!("write temporary package {}", temporary.display()))?;
-    if let Err(error) = std::fs::rename(&temporary, &output) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("activate package output {}", output.display()));
-    }
-    Ok(())
+        serde_norway::from_slice(bytes)?
+    })
 }
 
 #[cfg(test)]
 mod native_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-    use hya_bundle::{PreparedRuntimeKind, inspect_public_package};
-
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
-    fn library_fixture() -> Vec<u8> {
-        if cfg!(target_os = "macos") {
-            let cpu = if cfg!(target_arch = "aarch64") {
-                0x0100_000cu32
-            } else {
-                0x0100_0007
-            };
-            let mut bytes = vec![0; 32];
-            bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
-            bytes[4..8].copy_from_slice(&cpu.to_le_bytes());
-            bytes[12..16].copy_from_slice(&6u32.to_le_bytes());
-            bytes
-        } else {
-            let mut bytes = vec![0; 64];
-            bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
-            bytes[16] = 3;
-            bytes[18] = if cfg!(target_arch = "aarch64") {
-                0xb7
-            } else {
-                0x3e
-            };
-            bytes
+    fn stage(manifest: &str, files: &[(&str, &str)]) -> Result<(tempfile::TempDir, Value)> {
+        let src = tempfile::tempdir().unwrap();
+        write_staged(src.path(), "bundle.yaml", manifest.as_bytes()).unwrap();
+        for (p, t) in files {
+            write_staged(src.path(), p, t.as_bytes()).unwrap();
         }
+        let lib_dir = tempfile::tempdir().unwrap();
+        let lib = lib_dir.path().join("libfixture.so");
+        std::fs::write(&lib, b"\x7fELF fixture").unwrap();
+        let staged = stage_native_library(src.path(), &lib)?;
+        let m =
+            serde_norway::from_slice(&std::fs::read(staged.path().join("bundle.yaml")).unwrap())
+                .unwrap();
+        Ok((staged, m))
     }
 
     #[test]
-    fn native_tool_library_package_has_no_process_and_keeps_binary_bytes() {
-        let root = std::env::temp_dir().join(format!(
-            "hya-native-library-package-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let source = root.join("source");
-        std::fs::create_dir_all(source.join("tools")).unwrap();
-        std::fs::write(source.join("bundle.yaml"), "schema_version: 2\nkind: Bundle\nidentity: { id: hya/multi-agent, version: 1.0.0, publisher: hya }\nnamespace: multi-agent\nruntime:\n  kind: native\n  abi_version: 3\n  capabilities: [tools]\nresources:\n  tools:\n    - { id: task, path: tools/task.json }\n").unwrap();
-        std::fs::write(source.join("tools/task.json"), r#"{"schema_version":1,"name":"task","description":"Run a delegated task.","permission":"task"}"#).unwrap();
-        let library = root.join(format!(
-            "libhya_multi_agent{}",
-            std::env::consts::DLL_SUFFIX
-        ));
-        let bytes = library_fixture();
-        std::fs::write(&library, &bytes).unwrap();
-        let package = root.join("multi-agent.hyabundle");
-        run_native_library(vec![
-            source.to_string_lossy().into_owned(),
-            library.to_string_lossy().into_owned(),
-            package.to_string_lossy().into_owned(),
-        ])
-        .unwrap();
-        let catalog = inspect_public_package(&std::fs::read(&package).unwrap()).unwrap();
-        assert!(catalog.process_extensions().is_empty());
-        let [bundle] = catalog.bundles() else {
-            panic!("one bundle")
-        };
-        assert_eq!(bundle.tools()[0].local_id, "task");
-        let resource = bundle
-            .extensions()
-            .iter()
-            .find(|item| item.local_id == "runtime")
-            .unwrap();
-        assert!(resource.stable_id.contains("/library/runtime"));
-        assert_eq!(resource.source_bytes().unwrap(), bytes);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn standardized_native_bundle_packages_structured_tools_without_native_sources() {
-        let root =
-            std::env::temp_dir().join(format!("hya-native-v2-package-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let source = root.join("source");
-        std::fs::create_dir_all(source.join("tools")).unwrap();
-        std::fs::create_dir_all(source.join("native/src")).unwrap();
-        std::fs::write(
-            source.join("bundle.yaml"),
-            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/net, version: 1.0.0, publisher: acme }\nruntime:\n  kind: native\n  abi_version: 3\n  crate_dir: native\n  capabilities: [tools]\nresources:\n  tools:\n    - { id: webfetch, path: tools/webfetch.json }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            source.join("tools/webfetch.json"),
-            r#"{"schema_version":1,"name":"webfetch","description":"Fetch a URL.","permission":"tool","entrypoint":{"native":"webfetch"}}"#,
-        )
-        .unwrap();
-        // Rust source files exist on disk, NOT declared in bundle.yaml.
-        std::fs::write(
-            source.join("native/Cargo.toml"),
-            "[package]\nname=\"net\"\n",
-        )
-        .unwrap();
-        std::fs::write(source.join("native/src/lib.rs"), "pub fn register() {}\n").unwrap();
-
-        let library = root.join(format!("libacme_net{}", std::env::consts::DLL_SUFFIX));
-        let bytes = library_fixture();
-        std::fs::write(&library, &bytes).unwrap();
-        let package = root.join("net.hyabundle");
-
-        package_native_library(&source, &library, &package).unwrap();
-        let catalog = inspect_public_package(&std::fs::read(&package).unwrap()).unwrap();
-        let [bundle] = catalog.bundles() else {
-            panic!("one bundle");
-        };
-        assert_eq!(bundle.runtime().unwrap().kind, PreparedRuntimeKind::Native);
-        assert_eq!(bundle.tools().len(), 1);
-        assert_eq!(bundle.tools()[0].source_path, "tools/webfetch.json");
-        assert!(
-            !bundle
-                .extensions()
-                .iter()
-                .any(|item| item.source_path.ends_with(".rs"))
+    fn stages_declared_discovered_and_exposure_native_bundles() {
+        let (s1, m1) = stage(
+            "schema_version: 2\nkind: Bundle\nidentity: { id: hya/a, version: 1.0.0, publisher: hya }\nruntime:\n  kind: native\n  abi_version: 3\nresources:\n  tools:\n    - { id: task, path: tools/task.json }\n",
+            &[("tools/task.json", r#"{"name":"task"}"#)],
+        ).unwrap();
+        assert_eq!(m1["runtime"]["library"], "native/libfixture.so");
+        assert_eq!(
+            std::fs::read(s1.path().join("native/libfixture.so")).unwrap(),
+            b"\x7fELF fixture"
         );
-        let lib = bundle
-            .extensions()
-            .iter()
-            .find(|item| item.stable_id.contains("/library/runtime"))
-            .unwrap();
-        assert_eq!(lib.source_bytes().unwrap(), bytes);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
-    #[test]
-    fn exposure_yaml_is_rejected_by_package_native_library() {
-        let root = std::env::temp_dir().join(format!(
-            "hya-native-hybrid-package-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let source = root.join("source");
-        std::fs::create_dir_all(source.join("tools")).unwrap();
-        std::fs::write(
-            source.join("bundle.yaml"),
-            "schema_version: 2\nkind: Bundle\nidentity: { id: hya/multi-agent, version: 1.0.0, publisher: hya }\nruntime:\n  kind: native\nassets: [{ id: exposure, path: exposure.yaml }]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            source.join("exposure.yaml"),
-            "schema_version: 1\nidentity: hya/multi-agent\nprotected_names: []\ntools:\n  - { name: fetch, schema_version: 1, permission: read_only }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            source.join("tools/fetch.json"),
-            r#"{"schema_version":1,"name":"fetch","description":"Fetch web content.","permission":"read_only"}"#,
-        )
-        .unwrap();
-        let library = root.join(format!("libhya_hybrid{}", std::env::consts::DLL_SUFFIX));
-        std::fs::write(&library, library_fixture()).unwrap();
-        let package = root.join("hybrid.hyabundle");
+        let (_, m2) = stage(
+            "kind: Bundle\nschema_version: 2\nidentity: { id: acme/net, version: 1.0.0, publisher: acme }\nruntime:\n  kind: native\n",
+            &[("tools/webfetch.json", r#"{"name":"webfetch"}"#), ("tools/pair.yaml", "tools: [{ name: b }, { name: a }]\n")],
+        ).unwrap();
+        assert_eq!(
+            m2["resources"]["tools"],
+            json!([{"id":"a","path":"tools/pair.yaml"},{"id":"b","path":"tools/pair.yaml"},{"id":"webfetch","path":"tools/webfetch.json"}])
+        );
 
-        assert!(package_native_library(&source, &library, &package).is_err());
-        std::fs::remove_dir_all(root).unwrap();
+        let (s3, m3) = stage(
+            "schema_version: 2\nkind: Bundle\nidentity: { id: hya/x, version: 1.0.0, publisher: hya }\n",
+            &[("exposure.yaml", "tools: [{ name: fetch }, { name: other }]\n"), ("tools/fetch.json", r#"{"name":"fetch"}"#)],
+        ).unwrap();
+        assert_eq!(
+            m3["resources"]["tools"],
+            json!([{"id":"fetch","path":"tools/fetch.json"},{"id":"other","path":"declarations/tool.json"}])
+        );
+        assert_eq!(
+            std::fs::read(s3.path().join("declarations/tool.json")).unwrap(),
+            b"{}"
+        );
+
+        for bad in [
+            "kind: Bundle\nextensions: []\n",
+            "kind: Bundle\nruntime: { kind: native, library: native/old.so }\n",
+            "kind: Bundle\nruntime: { kind: process }\n",
+            "kind: Profile\n",
+        ] {
+            assert!(stage(bad, &[]).is_err(), "{bad}");
+        }
     }
 }

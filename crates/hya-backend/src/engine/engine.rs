@@ -1,0 +1,1286 @@
+mod admission;
+pub(crate) mod bundle_sessions;
+mod events;
+mod host_runtime;
+mod nested_tools;
+mod permissions;
+#[cfg(test)]
+pub(crate) mod read_in_code_tests;
+mod roots;
+mod scope_binding;
+mod scoped_grants;
+mod session_hooks;
+mod session_state;
+mod shell;
+mod stream_governor;
+mod stream_round;
+mod summary;
+mod tool_completion;
+mod tool_error;
+mod tool_reservation;
+mod turn;
+mod turn_end;
+mod turn_gate;
+
+use crate::core_kernel::{
+    CoreError,
+    kernel::{file_snapshot::BatchBlobBudget, round::CompleteText},
+};
+use crate::engine::{
+    AgentEffortSource, AgentResourcePolicy, CategoryRegistry, EffectiveEffort, HookChain,
+    RuntimeRegistry, TurnBinding, agent_catalog::AgentDefinition, agent_effort, bus::EventBus,
+    hooks::NativeTextCompleteInput, resolve_effort, runtime_registry::CompiledResourceView,
+    sidecar::SidecarEnvironment, tokens::TokenAccounting,
+};
+use crate::provider::{
+    CompletionRequest, ProviderCatalogSnapshot, ProviderError, ProviderRouter, ReasoningEffort,
+};
+use crate::store::SessionStore;
+use crate::tool::{
+    AgentDef, InteractionPlane, PermissionPlane, ResolvedTool, ToolError, handle::ArtifactPlane,
+};
+use arc_swap::ArcSwap;
+use futures::{StreamExt as _, future::BoxFuture};
+use hya_native_v3_wire::domain::{
+    AgentName, Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, Message,
+    MessageId, MessageProjection, ModelRef, OwnerRunId, Part, PartId, PartProjection, Projection,
+    Role, SessionId, ToolCallId,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub(crate) use session_state::projection_workdir;
+use session_state::session_workdir;
+pub use {
+    host_runtime::StoreHostAdapter,
+    permissions::StepApprovalBatch,
+    scope_binding::{BundleRefresh, CatalogScopeCacheConfig, RuntimeCatalogRefresh},
+    scoped_grants::{SessionGrantChange, SessionGrantChangeKind},
+    session_state::CreateSession,
+    shell::{ClaimedUserTool, ShellTurnOutcome},
+    stream_governor::{DepthAdmissionMetrics, StreamGovernorPolicy},
+    turn::{
+        DrivenTurn, DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute,
+        ExplicitModelRouteCandidate, ExplicitTurnRoute, FencedSidecars,
+    },
+    turn_end::{DRAIN_DEADLINE, TurnDrainReport},
+    turn_gate::{AdmittedTurn, TurnLease, TurnOutcome, TurnOutcomeWatch},
+};
+
+async fn authorize_tool_call(
+    r: &ResolvedTool,
+    input: &Value,
+    perm: &permissions::ToolPermission,
+    msg: MessageId,
+    call: ToolCallId,
+    own: bool,
+) -> Result<(PermissionPlane, u64), ToolError> {
+    authorize_invocation(&r.invocation(input)?, perm, msg, call, own).await
+}
+async fn authorize_invocation(
+    inv: &crate::tool::Invocation,
+    perm: &permissions::ToolPermission,
+    msg: MessageId,
+    call: ToolCallId,
+    own: bool,
+) -> Result<(PermissionPlane, u64), ToolError> {
+    loop {
+        let (g, plane) = perm.view();
+        let mut plane = plane.for_tool_call(msg, call);
+        if own {
+            plane = plane.approving_own_call();
+        }
+        let auth = plane.authorize(inv).await?;
+        if perm.generation() == g {
+            return Ok((perm.follow_approval(auth, g), g));
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct CodeTool {
+    pub(crate) name: Arc<str>,
+    pub(crate) exclusive: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub struct SideCallOptions {
+    pub system: Option<String>,
+    pub model: Option<ModelRef>,
+    pub reasoning: Option<ReasoningEffort>,
+}
+#[derive(Clone)]
+pub struct AgentSpec {
+    pub name: AgentName,
+    pub model: ModelRef,
+    pub system_prompt: String,
+    pub workdir: PathBuf,
+    pub reasoning: Option<ReasoningEffort>,
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ModelProbeReply {
+    pub text: String,
+    pub finish: Option<FinishReason>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevertOutcome {
+    pub message: MessageId,
+    pub files: Vec<FileRestore>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkAt {
+    Head,
+    Message(MessageId),
+    UntilSeq(u64),
+}
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ForkError {
+    #[error("message not found: {0}")]
+    MessageNotFound(MessageId),
+    #[error("message {0} is not a user message")]
+    NotUserMessage(MessageId),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevertTarget {
+    LastUserMessage,
+    Message(MessageId),
+}
+#[derive(Debug, thiserror::Error)]
+pub enum RevertError {
+    #[error("session not found")]
+    SessionNotFound,
+    #[error("session busy")]
+    Busy,
+    #[error("nothing to revert: the transcript has no user message")]
+    NothingToRevert,
+    #[error("message not found: {0}")]
+    MessageNotFound(MessageId),
+    #[error("message {0} is not a user message")]
+    NotUserMessage(MessageId),
+    #[error("message {0} is already reverted")]
+    AlreadyReverted(MessageId),
+    #[error("no revert to undo")]
+    NoRevertPending,
+    #[error(transparent)]
+    Core(#[from] CoreError),
+}
+impl From<crate::store::StoreError> for RevertError {
+    fn from(e: crate::store::StoreError) -> Self {
+        Self::Core(CoreError::Store(e))
+    }
+}
+
+pub struct ProviderSnapshot {
+    generation: u64,
+    router: Arc<ProviderRouter>,
+    catalog: Arc<ProviderCatalogSnapshot>,
+}
+impl ProviderSnapshot {
+    pub fn router(&self) -> &ProviderRouter {
+        &self.router
+    }
+    pub fn catalog(&self) -> &ProviderCatalogSnapshot {
+        &self.catalog
+    }
+}
+#[derive(Clone)]
+struct ProviderSnapshots(Arc<ArcSwap<ProviderSnapshot>>);
+impl ProviderSnapshots {
+    fn new(router: Arc<ProviderRouter>) -> Self {
+        let catalog = router.catalog_snapshot_arc().unwrap_or_else(|| {
+            Arc::new(ProviderCatalogSnapshot::build(
+                router.catalog(),
+                Vec::new(),
+                None,
+            ))
+        });
+        Self(Arc::new(ArcSwap::from_pointee(ProviderSnapshot {
+            generation: 0,
+            router,
+            catalog,
+        })))
+    }
+    fn snapshot(&self) -> Arc<ProviderSnapshot> {
+        self.0.load_full()
+    }
+}
+#[derive(Default)]
+struct TurnEffortFallback {
+    agent_list: Option<BTreeMap<String, ReasoningEffort>>,
+    agent_pref: Option<(String, Option<ReasoningEffort>)>,
+    model_prefs: HashMap<String, Option<ReasoningEffort>>,
+    warned: bool,
+}
+
+async fn cached_pref<T: Clone, Fut: Future<Output = Result<T, crate::store::StoreError>>>(
+    timeout: Duration,
+    op: &'static str,
+    turn: Option<(SessionId, &mut TurnEffortFallback)>,
+    read: impl FnOnce() -> Fut,
+    get: impl FnOnce(&TurnEffortFallback) -> Option<&T>,
+    put: impl FnOnce(&mut TurnEffortFallback, &T),
+) -> Result<T, CoreError> {
+    let Some((session, fb)) = turn else {
+        return Ok(read().await?);
+    };
+    match tokio::time::timeout(timeout, read())
+        .await
+        .map_err(|_| crate::store::StoreError::StorageTimeout {
+            operation: op,
+            timeout,
+        })
+        .and_then(|r| r)
+    {
+        Ok(v) => {
+            put(fb, &v);
+            Ok(v)
+        }
+        Err(e) => {
+            let Some(prev) = get(fb).filter(|_| e.is_storage_fault()).cloned() else {
+                return Err(e.into());
+            };
+            if !fb.warned {
+                fb.warned = true;
+                tracing::warn!(%session, op, "effort preference store unavailable; reusing last read value for turn: {e}");
+            }
+            Ok(prev)
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SessionEngine {
+    workspace_watches: crate::core_kernel::kernel::WorkspaceWatches,
+    store: SessionStore,
+    pure_context: bool,
+    providers: ProviderSnapshots,
+    model_fallbacks: HashMap<ModelRef, Vec<ModelRef>>,
+    global_reasoning: Option<ReasoningEffort>,
+    code_tool: Option<CodeTool>,
+    model_categories: Arc<CategoryRegistry>,
+    runtime: Arc<RuntimeRegistry>,
+    catalog_refresh: Option<Arc<dyn RuntimeCatalogRefresh>>,
+    scope_invalidations: Arc<scope_binding::ScopeInvalidations>,
+    permission: PermissionPlane,
+    session_permissions: Arc<permissions::SessionPermissions>,
+    interaction: InteractionPlane,
+    service_leases: Arc<crate::engine::service_activity::ServiceActivity>,
+    artifacts: ArtifactPlane,
+    bus: EventBus,
+    token_accounting: TokenAccounting,
+    compact_max_context: u32,
+    hooks: Arc<HookChain>,
+    session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
+    transient_state: host_runtime::TransientState,
+    staged_events: host_runtime::StagedEvents,
+    tool_completion: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
+    sidecar_environment: Option<Arc<dyn SidecarEnvironment>>,
+    fenced_sidecars: Arc<FencedSidecars>,
+    runtime_owner: OwnerRunId,
+    turn_gate: Arc<turn_gate::TurnGate>,
+    bundle_session_idle: Duration,
+    stream_governor: Arc<stream_governor::StreamGovernor>,
+    permission_mode_revisions: permissions::ModeRevisions,
+    round_retry_waits: &'static [Duration],
+    event_observers: Arc<events::EventObserverDispatcher>,
+}
+
+macro_rules! getters {
+    ($($vis:vis fn $fn:ident(&$self:ident $(, $a:ident: $t:ty)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+        $($vis fn $fn(&$self $(, $a: $t)*) $(-> $ret)? { $($body)* })*
+    };
+}
+
+macro_rules! setters {
+    ($($fn:ident($field:ident: $ty:ty) $(=> $wrap:expr)?;)*) => {$(pub fn $fn(mut self, $field: $ty) -> Self { self.$field = setters!(@v $field $(, $wrap)?); self })*};
+    (@v $v:ident) => { $v }; (@v $v:ident, $wrap:expr) => { ($wrap)($v) };
+}
+
+impl SessionEngine {
+    pub fn new(
+        store: SessionStore,
+        providers: Arc<ProviderRouter>,
+        runtime: Arc<RuntimeRegistry>,
+        permission: PermissionPlane,
+        bus: EventBus,
+    ) -> Self {
+        let ((interaction, _rx), session_permissions) = (
+            InteractionPlane::new(),
+            Arc::<permissions::SessionPermissions>::default(),
+        );
+        let turn_gate = Arc::new(turn_gate::TurnGate::new(
+            store.clone(),
+            Arc::clone(&session_permissions.grants),
+            bus.clone(),
+        ));
+        Self {
+            workspace_watches: Default::default(),
+            store,
+            providers: ProviderSnapshots::new(providers),
+            pure_context: false,
+            global_reasoning: None,
+            code_tool: None,
+            model_fallbacks: HashMap::new(),
+            model_categories: Arc::new(CategoryRegistry::default()),
+            runtime,
+            catalog_refresh: None,
+            scope_invalidations: Arc::new(scope_binding::ScopeInvalidations::new()),
+            permission,
+            session_permissions,
+            interaction,
+            service_leases: Arc::default(),
+            artifacts: ArtifactPlane,
+            bus,
+            token_accounting: TokenAccounting::default(),
+            compact_max_context: crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT,
+            hooks: Arc::new(HookChain::default()),
+            session_bundle_hooks: Arc::default(),
+            transient_state: Arc::default(),
+            staged_events: Arc::default(),
+            tool_completion: Arc::default(),
+            sidecar_environment: None,
+            fenced_sidecars: Arc::default(),
+            runtime_owner: OwnerRunId::new(),
+            turn_gate,
+            bundle_session_idle: Duration::from_secs(bundle_sessions::DEFAULT_IDLE_SECS),
+            stream_governor: Arc::default(),
+            permission_mode_revisions: Default::default(),
+            round_retry_waits: &crate::core_kernel::kernel::ROUND_RETRY_WAITS,
+            event_observers: Arc::new(events::EventObserverDispatcher::new()),
+        }
+    }
+    setters! {
+        with_runtime_owner(runtime_owner: OwnerRunId); with_model_categories(model_categories: Arc<CategoryRegistry>); with_pure_context(pure_context: bool);
+        with_global_reasoning(global_reasoning: Option<ReasoningEffort>); with_hook_chain(hooks: HookChain) => Arc::new;
+        with_sidecar_environment(sidecar_environment: Arc<dyn SidecarEnvironment>) => Some; with_fenced_sidecars(fenced_sidecars: Arc<FencedSidecars>);
+        with_catalog_refresh(catalog_refresh: Arc<dyn RuntimeCatalogRefresh>) => Some; with_interaction(interaction: InteractionPlane);
+        with_token_accounting(token_accounting: TokenAccounting); with_compact_max_context(compact_max_context: u32); with_round_retry_waits(round_retry_waits: &'static [Duration]);
+    }
+    getters! {
+        pub fn set_session_mcp_sources(&self, s: SessionId, src: Vec<crate::engine::RuntimeSource>) { self.runtime.set_session_sources(s, src); }
+        pub fn runtime_owner(&self) -> OwnerRunId { self.runtime_owner }
+        pub fn is_pure_context(&self) -> bool { self.pure_context }
+        pub fn process_hooks(&self) -> &Arc<HookChain> { &self.hooks }
+        pub fn bus(&self) -> &EventBus { &self.bus }
+        pub fn store(&self) -> &SessionStore { &self.store }
+        pub fn permission_plane(&self) -> &PermissionPlane { &self.permission }
+        pub fn provider_snapshot(&self) -> Arc<ProviderSnapshot> { self.providers.snapshot() }
+        pub fn provider_catalog_snapshot(&self) -> Arc<ProviderCatalogSnapshot> { Arc::clone(&self.provider_snapshot().catalog) }
+        pub fn provider_router(&self) -> Arc<ProviderRouter> { Arc::clone(&self.provider_snapshot().router) }
+        pub fn get_transient_state(&self, b: &str, s: SessionId, k: &str) -> Option<Value> { host_runtime::get_transient(&self.transient_state, b, s, k) }
+        pub fn set_transient_state(&self, b: &str, s: SessionId, k: &str, v: Option<Value>) { host_runtime::set_transient(&self.transient_state, b, s, k, v); }
+        pub fn subscribe_transient_state(&self, b: &str, s: SessionId, k: &str) -> tokio::sync::watch::Receiver<Option<Value>> { host_runtime::subscribe_transient(&self.transient_state, b, s, k) }
+        pub fn stage_extension_event(&self, d: SessionId, t: SessionId, b: &str, k: &str, p: Value, cb: Option<Box<dyn FnOnce() + Send>>) -> Result<(), crate::tool::host_runtime::HostError> { host_runtime::stage_event(&self.staged_events, d, t, b, k, p, cb) }
+        pub(crate) fn has_native_service_work(&self, s: SessionId) -> bool { self.service_leases.contains(s) }
+        pub fn has_active_service_work(&self, s: SessionId) -> bool { self.admitted_scope_work(s) || self.has_native_service_work(s) }
+        pub fn observe_session_activity(&self, o: &Arc<crate::engine::SessionActivityObserver>) { self.service_leases.observe(o, || self.turn_gate.observe_activity(o)); }
+        pub fn agent_spec_for_binding(&self, b: &TurnBinding, base: &AgentSpec, id: &str) -> Result<AgentSpec, CoreError> { agent_from_definition(base, id, b) }
+        pub fn agent_roster_for_binding(&self, b: &TurnBinding, caller: &str) -> Result<Arc<[AgentDef]>, CoreError> { agent_roster(b, caller) }
+        pub fn agent_resource_policy_for_binding(&self, b: &TurnBinding, id: &str) -> Result<AgentResourcePolicy, CoreError> { b.agent_resource_policy(id).map_err(CoreError::bundle) }
+        pub(crate) fn model_fallback_chain(&self, p: &ModelRef) -> Option<&[ModelRef]> { Some(self.model_fallbacks.get(p)?.as_slice()) }
+    }
+    pub fn with_model_fallbacks(mut self, f: HashMap<ModelRef, Vec<ModelRef>>) -> Self {
+        self.model_fallbacks = f
+            .into_iter()
+            .filter(|(p, c)| c.first() == Some(p))
+            .collect();
+        self
+    }
+    pub fn with_code_tool(mut self, tool: Option<String>, exclusive: bool) -> Self {
+        self.code_tool = tool.map(|n| CodeTool {
+            name: Arc::from(n),
+            exclusive,
+        });
+        self
+    }
+    pub fn with_hooks(mut self, h: Arc<dyn crate::tool::host_runtime::NativeHook>) -> Self {
+        Arc::make_mut(&mut self.hooks).push(crate::engine::hooks::HookEntry::new(h));
+        self
+    }
+    pub fn with_hook_list(self, h: Vec<Arc<dyn crate::tool::host_runtime::NativeHook>>) -> Self {
+        self.with_hook_chain(HookChain::of_hooks(h))
+    }
+    pub fn with_catalog_scope_cache(self, cfg: CatalogScopeCacheConfig) -> Self {
+        self.set_catalog_scope_cache_config(cfg);
+        self
+    }
+    pub fn capture_event_stager(
+        &self,
+        s: SessionId,
+    ) -> Option<
+        impl Fn(
+            Event,
+            crate::tool::tool_host::OnCommit,
+        ) -> Result<(), crate::tool::host_runtime::HostError>
+        + Send
+        + Sync
+        + use<>,
+    > {
+        let (key, staged) = (
+            host_runtime::ACTIVE_STAGED_CALL_KEY
+                .try_with(|&k| k)
+                .ok()
+                .filter(|k| k.0 == s)?,
+            Arc::clone(&self.staged_events),
+        );
+        Some(move |ev, cb| host_runtime::stage_for_call(&staged, key, ev, cb))
+    }
+    pub async fn acquire_service_lease(
+        &self,
+        s: SessionId,
+    ) -> Result<crate::engine::ServiceLease, CoreError> {
+        self.bundle_root(s).await?;
+        Ok(self
+            .service_leases
+            .acquire(self.bus.clone(), s)
+            .with_bundle_work(self.turn_gate.bundle_sessions.start(s, false)))
+    }
+    pub async fn active_sessions(&self) -> (Vec<SessionId>, bool) {
+        let mut active = self.admitted_scope_sessions();
+        active.extend(self.service_leases.sessions());
+        active.extend(self.turn_gate.active_sessions());
+        (active.into_iter().collect(), true)
+    }
+    pub async fn cancel_service_work(&self, s: SessionId) -> bool {
+        let mut c = self.cancel_admitted_scope_work(s);
+        for r in futures::future::join_all(
+            self.runtime
+                .push_services()
+                .into_iter()
+                .map(|svc| async move { svc.cancel_session(s).await }),
+        )
+        .await
+        {
+            match r {
+                Ok(v) => c |= v,
+                Err(error) => {
+                    tracing::warn!(session = %s, %error, "native service cancellation failed")
+                }
+            }
+        }
+        c
+    }
+    pub async fn wait_service_work_idle(&self, s: SessionId) -> Result<(), CoreError> {
+        self.wait_admitted_scope_work(s).await;
+        for svc in self.runtime.push_services() {
+            svc.wait_session_idle(s)
+                .await
+                .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        }
+        self.service_leases.wait_idle(s).await;
+        Ok(())
+    }
+    pub async fn agent_call_options(
+        &self,
+        s: SessionId,
+        agent: &str,
+    ) -> Result<Option<SideCallOptions>, CoreError> {
+        let proj = self.store.read_projection_shared(s).await?;
+        let wd = projection_workdir(&proj)
+            .ok_or_else(|| CoreError::Invalid(format!("session has no workdir: {s}")))?;
+        drop(proj);
+        let router = self.provider_router();
+        let b = match self.active_turn_binding(s) {
+            Some(b) => b,
+            None => {
+                self.bind_session_runtime_with_router(s, &wd, &router)
+                    .await?
+            }
+        };
+        Ok(b.resolve_agent(agent).map(|def| {
+            side_call_options_from_definition(
+                &def,
+                &self.model_categories,
+                b.agent_model_preference(def.stable_id),
+                &|m| router.resolve(m).is_some(),
+            )
+        }))
+    }
+    fn configured_agent_effort(
+        &self,
+        id: &str,
+        b: Option<&TurnBinding>,
+    ) -> Option<ReasoningEffort> {
+        b.and_then(|b| b.project_agent_effort(id).flatten())
+            .or_else(|| self.runtime.agent_effort_configuration().get(id).copied())
+    }
+    pub async fn agent_effort(
+        &self,
+        id: &str,
+        authored: Option<ReasoningEffort>,
+        b: Option<&TurnBinding>,
+    ) -> Result<Option<(ReasoningEffort, AgentEffortSource)>, CoreError> {
+        self.agent_effort_with(id, authored, b, None).await
+    }
+    async fn agent_effort_with(
+        &self,
+        id: &str,
+        authored: Option<ReasoningEffort>,
+        b: Option<&TurnBinding>,
+        turn: Option<(SessionId, &mut TurnEffortFallback)>,
+    ) -> Result<Option<(ReasoningEffort, AgentEffortSource)>, CoreError> {
+        let store = &self.store;
+        let pref = cached_pref(
+            store.read_timeout(),
+            "get_agent_effort_preference",
+            turn,
+            || async {
+                Ok(store
+                    .get_agent_effort_preference(id)
+                    .await?
+                    .and_then(|r| ReasoningEffort::parse(&r.effort)))
+            },
+            |fb| {
+                fb.agent_pref
+                    .as_ref()
+                    .and_then(|(k, v)| (k == id).then_some(v))
+            },
+            |fb, &v| match &mut fb.agent_pref {
+                Some((k, p)) if k == id => *p = v,
+                slot => *slot = Some((id.to_string(), v)),
+            },
+        )
+        .await?;
+        Ok(agent_effort(
+            pref,
+            self.configured_agent_effort(id, b),
+            authored,
+        ))
+    }
+    pub async fn annotate_agent_efforts(
+        &self,
+        agents: Arc<[AgentDef]>,
+        b: Option<&TurnBinding>,
+    ) -> Result<Arc<[AgentDef]>, CoreError> {
+        self.annotate_agent_efforts_with(agents, b, None).await
+    }
+    async fn annotate_agent_efforts_with(
+        &self,
+        agents: Arc<[AgentDef]>,
+        b: Option<&TurnBinding>,
+        turn: Option<(SessionId, &mut TurnEffortFallback)>,
+    ) -> Result<Arc<[AgentDef]>, CoreError> {
+        let store = &self.store;
+        let prefs = cached_pref(
+            store.read_timeout(),
+            "list_agent_effort_preferences",
+            turn,
+            || async {
+                Ok(store
+                    .list_agent_effort_preferences()
+                    .await?
+                    .into_iter()
+                    .filter_map(|r| Some((r.agent_id, ReasoningEffort::parse(&r.effort)?)))
+                    .collect())
+            },
+            |fb| fb.agent_list.as_ref(),
+            |fb, v: &BTreeMap<String, ReasoningEffort>| fb.agent_list = Some(v.clone()),
+        )
+        .await?;
+        let cfg_map = self.runtime.agent_effort_configuration();
+        if prefs.is_empty() && cfg_map.is_empty() && b.is_none() {
+            return Ok(agents);
+        }
+        Ok(agents
+            .iter()
+            .map(|a| {
+                let (mut a, cfg) = (
+                    a.clone(),
+                    b.and_then(|b| b.project_agent_effort(&a.name).flatten())
+                        .or_else(|| cfg_map.get(&a.name).copied()),
+                );
+                if let Some((e, src)) = agent_effort(
+                    prefs.get(&a.name).copied(),
+                    cfg,
+                    a.effort.as_deref().and_then(ReasoningEffort::parse),
+                ) {
+                    a.effort = Some(e.as_str().to_string());
+                    a.effort_source = Some(
+                        match src {
+                            AgentEffortSource::Preference => "preference",
+                            AgentEffortSource::Configured => "configured",
+                            AgentEffortSource::Authored => "authored",
+                        }
+                        .to_string(),
+                    );
+                }
+                a
+            })
+            .collect::<Vec<_>>()
+            .into())
+    }
+    pub async fn effective_effort(
+        &self,
+        model: &ModelRef,
+        id: Option<&str>,
+        authored: Option<ReasoningEffort>,
+        b: Option<&TurnBinding>,
+    ) -> Result<EffectiveEffort, CoreError> {
+        self.effective_effort_with(
+            self.provider_router().reasoning_default(model),
+            model,
+            id,
+            authored,
+            b,
+            None,
+        )
+        .await
+    }
+    pub fn effective_effort_with_preferences(
+        &self,
+        model: &ModelRef,
+        id: Option<&str>,
+        authored: Option<ReasoningEffort>,
+        b: Option<&TurnBinding>,
+        agent_prefs: &BTreeMap<String, ReasoningEffort>,
+        model_prefs: &BTreeMap<(String, String), ReasoningEffort>,
+    ) -> EffectiveEffort {
+        let agent = id.map_or(authored, |id| {
+            agent_effort(
+                agent_prefs.get(id).copied(),
+                self.configured_agent_effort(id, b),
+                authored,
+            )
+            .map(|(e, _)| e)
+        });
+        let base = model
+            .as_str()
+            .rsplit_once('#')
+            .map_or(model.as_str(), |(x, _)| x);
+        let pref = base
+            .split_once('/')
+            .and_then(|(p, m)| model_prefs.get(&(p.to_owned(), m.to_owned())).copied());
+        resolve_effort(
+            model,
+            agent,
+            pref,
+            self.provider_router().reasoning_default(model),
+            self.global_reasoning,
+            None,
+        )
+    }
+    async fn effective_effort_with(
+        &self,
+        default: Option<ReasoningEffort>,
+        model: &ModelRef,
+        id: Option<&str>,
+        authored: Option<ReasoningEffort>,
+        b: Option<&TurnBinding>,
+        mut turn: Option<(SessionId, &mut TurnEffortFallback)>,
+    ) -> Result<EffectiveEffort, CoreError> {
+        let agent = match id {
+            Some(id) => self
+                .agent_effort_with(
+                    id,
+                    authored,
+                    b,
+                    turn.as_mut().map(|(s, fb)| (*s, &mut **fb)),
+                )
+                .await?
+                .map(|(e, _)| e),
+            None => authored,
+        };
+        let base = model
+            .as_str()
+            .rsplit_once('#')
+            .map_or(model.as_str(), |(x, _)| x);
+        let pref = match base.split_once('/') {
+            Some((p, m)) => {
+                let store = &self.store;
+                cached_pref(
+                    store.read_timeout(),
+                    "get_model_effort_preference",
+                    turn,
+                    || async {
+                        Ok(store
+                            .get_model_effort_preference(p, m)
+                            .await?
+                            .and_then(|r| ReasoningEffort::parse(&r.effort)))
+                    },
+                    |fb| fb.model_prefs.get(base),
+                    |fb, &v| {
+                        fb.model_prefs.insert(base.to_string(), v);
+                    },
+                )
+                .await?
+            }
+            None => None,
+        };
+        Ok(resolve_effort(
+            model,
+            agent,
+            pref,
+            default,
+            self.global_reasoning,
+            None,
+        ))
+    }
+    pub fn publish_provider_catalog(
+        &self,
+        providers: Arc<ProviderRouter>,
+        catalog: Arc<ProviderCatalogSnapshot>,
+    ) {
+        self.providers.0.rcu(|cur| {
+            Arc::new(ProviderSnapshot {
+                generation: cur.generation + 1,
+                router: Arc::clone(&providers),
+                catalog: Arc::clone(&catalog),
+            })
+        });
+    }
+    pub async fn probe_model(
+        &self,
+        model: &ModelRef,
+        max_output_tokens: u32,
+    ) -> Result<ModelProbeReply, ProviderError> {
+        let req = CompletionRequest {
+            model: model.clone(),
+            system: None,
+            messages: vec![Message::User {
+                id: MessageId::new(),
+                parts: vec![Part::Text {
+                    id: PartId::new(),
+                    text: "hi".into(),
+                }],
+            }],
+            tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: Some(max_output_tokens.max(1)),
+            reasoning: None,
+            headers: Default::default(),
+        };
+        let _permit = self
+            .admit_unbound_stream(&tokio_util::sync::CancellationToken::new())
+            .await
+            .map_err(|e| ProviderError::Http(e.to_string()))?;
+        let (mut stream, mut reply) = (
+            self.provider_router()
+                .stream(req, SessionId::new(), MessageId::new())
+                .await?,
+            ModelProbeReply::default(),
+        );
+        while let Some(item) = stream.next().await {
+            match item? {
+                Event::TextDelta { delta, .. } => reply.text.push_str(&delta),
+                Event::MessageFinished { finish, .. } => reply.finish = Some(finish),
+                _ => {}
+            }
+        }
+        if reply.finish == Some(FinishReason::Error) {
+            return Err(ProviderError::Http(
+                "provider finished the probe with an error".into(),
+            ));
+        }
+        Ok(reply)
+    }
+    pub async fn inject_restart_prompt(
+        &self,
+        s: SessionId,
+    ) -> Result<Option<MessageId>, CoreError> {
+        let suffix: String = match self.session_hook_dispatcher(s) {
+            Some(h) => h
+                .session_restore(s)
+                .await
+                .iter()
+                .map(|t| format!("\n\n{t}"))
+                .collect(),
+            None => String::new(),
+        };
+        let Some((prompt, envs)) = self
+            .store
+            .take_restart_resume_with_suffix(
+                s,
+                self.runtime_owner,
+                (!suffix.is_empty()).then_some(suffix.as_str()),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.emit_committed(envs).await;
+        Ok(Some(prompt))
+    }
+    pub async fn notify_runtime_restored(&self) -> Result<(), CoreError> {
+        let (g, n) = (self.global_hooks(), self.runtime.native_hook_chain(false));
+        HookChain::concat([Some(&g), n.as_deref()].into_iter().flatten())
+            .runtime_restored()
+            .await
+            .map_err(|e| CoreError::Tool(Arc::new(e.into())))
+    }
+    pub async fn stop_for_restart(&self, deadline: Duration) -> Result<TurnDrainReport, CoreError> {
+        Ok(self.drain_turns(FinishCause::Shutdown, deadline).await)
+    }
+    pub async fn record_session_forked(
+        &self,
+        target: SessionId,
+        source: SessionId,
+        before: Option<MessageId>,
+    ) -> Result<(), CoreError> {
+        self.emit(
+            target,
+            Event::SessionForked {
+                session: target,
+                source,
+                before_message: before,
+            },
+        )
+        .await
+    }
+    pub async fn copy_messages_to_session(
+        &self,
+        target: SessionId,
+        source: &Projection,
+        before: Option<MessageId>,
+    ) -> Result<(), CoreError> {
+        if let Some(text) = &source.session.initial_context {
+            self.emit(
+                target,
+                Event::InitialContextRecorded {
+                    session: target,
+                    text: text.clone(),
+                },
+            )
+            .await?;
+        }
+        for msg in &source.session.messages {
+            if before == Some(msg.id) {
+                break;
+            }
+            self.copy_message(target, source.session.id, msg).await?;
+        }
+        Ok(())
+    }
+    async fn copy_message(
+        &self,
+        session: SessionId,
+        from: Option<SessionId>,
+        src: &MessageProjection,
+    ) -> Result<(), CoreError> {
+        if let Some(from) = from {
+            for att in crate::engine::attachments::recorded_attachments(&src.files) {
+                if let Some(b) = self.store.file_blob(from, &att.blob).await? {
+                    self.store.put_file_blob(session, &att.blob, &b).await?;
+                }
+            }
+        }
+        let message = MessageId::new();
+        let mut events = vec![Event::MessageStarted {
+            session,
+            message,
+            role: src.role,
+            agent: src.agent.clone(),
+            model: src.served_model().cloned(),
+        }];
+        if let Some(generation) = src.config_generation {
+            events.push(Event::TurnBindingRecorded {
+                session,
+                message,
+                generation,
+                system_sha256: String::new(),
+                tools_sha256: String::new(),
+            });
+        }
+        if !src.files.is_empty() || !src.agents.is_empty() {
+            events.push(Event::UserPromptContextRecorded {
+                session,
+                message,
+                files: src.files.clone(),
+                agents: src.agents.clone(),
+            });
+        }
+        for p in &src.parts {
+            let part = PartId::new();
+            match p {
+                PartProjection::Text { text, .. } => events.extend([
+                    Event::TextStart {
+                        session,
+                        message,
+                        part,
+                    },
+                    Event::TextDelta {
+                        session,
+                        message,
+                        part,
+                        delta: text.clone(),
+                    },
+                    Event::TextEnd {
+                        session,
+                        message,
+                        part,
+                    },
+                ]),
+                PartProjection::Reasoning {
+                    text,
+                    reason,
+                    provider_data,
+                    ..
+                } => events.extend([
+                    Event::ReasoningStart {
+                        session,
+                        message,
+                        part,
+                        reason: reason.clone(),
+                    },
+                    Event::ReasoningDelta {
+                        session,
+                        message,
+                        part,
+                        delta: text.clone(),
+                    },
+                    Event::ReasoningEnd {
+                        session,
+                        message,
+                        part,
+                        provider_data: provider_data.clone(),
+                    },
+                ]),
+                PartProjection::Tool {
+                    call, name, state, ..
+                } => events.extend([
+                    Event::ToolInputStart {
+                        session,
+                        message,
+                        part,
+                        call: *call,
+                        name: name.clone(),
+                    },
+                    Event::ToolPartUpdated {
+                        session,
+                        message,
+                        part,
+                        state: state.clone(),
+                    },
+                ]),
+            }
+        }
+        if let Some(finish) = src.finish {
+            events.push(Event::MessageFinished {
+                session,
+                message,
+                role: src.role,
+                finish,
+                tokens: src.tokens,
+                cause: None,
+            });
+        }
+        self.emit_batch_for_actor(None, session, events).await
+    }
+    async fn prepare_revert(
+        &self,
+        session: SessionId,
+    ) -> Result<(TurnLease, Arc<Projection>), RevertError> {
+        self.ensure_external_turn_allowed(session).await?;
+        let lease = self.turn_gate.try_acquire(session).map_err(|e| match e {
+            CoreError::TurnAlreadyActive { .. } | CoreError::Cancelled => RevertError::Busy,
+            other => RevertError::Core(other),
+        })?;
+        let proj = self.store.read_projection_shared(session).await?;
+        if proj.session.id.is_none() {
+            return Err(RevertError::SessionNotFound);
+        }
+        Ok((lease, proj))
+    }
+    pub async fn revert_session(
+        &self,
+        session: SessionId,
+        target: RevertTarget,
+    ) -> Result<RevertOutcome, RevertError> {
+        let (_lease, proj) = self.prepare_revert(session).await?;
+        let msgs = &proj.session.messages;
+        let idx = match target {
+            RevertTarget::LastUserMessage => msgs
+                .iter()
+                .rposition(|m| m.role == Role::User)
+                .ok_or(RevertError::NothingToRevert)?,
+            RevertTarget::Message(id) => match msgs.iter().position(|m| m.id == id) {
+                Some(i) if msgs[i].role == Role::User => i,
+                Some(_) => return Err(RevertError::NotUserMessage(id)),
+                None => {
+                    return Err(
+                        if proj
+                            .session
+                            .revert
+                            .as_ref()
+                            .is_some_and(|r| r.hidden.iter().any(|m| m.id == id))
+                        {
+                            RevertError::AlreadyReverted(id)
+                        } else {
+                            RevertError::MessageNotFound(id)
+                        },
+                    );
+                }
+            },
+        };
+        let (message, mut seen) = (msgs[idx].id, BTreeSet::new());
+        let targets: Vec<_> = msgs[idx..]
+            .iter()
+            .chain(proj.session.revert.iter().flat_map(|r| &r.hidden))
+            .flat_map(|m| &m.file_changes)
+            .filter(|r| seen.insert(r.path.clone()))
+            .map(|r| (r.path.clone(), r.before.clone(), r.observed))
+            .collect();
+        let mut budget = BatchBlobBudget::load(&self.store, session).await?;
+        let mut files = Vec::with_capacity(targets.len());
+        for (path, restored, observed) in targets {
+            let saved = budget
+                .snapshot_path(&self.store, session, Path::new(&path))
+                .await?;
+            files.push(
+                self.restore_file(session, path, restored, saved, observed, true)
+                    .await,
+            );
+        }
+        self.emit(
+            session,
+            Event::SessionReverted {
+                session,
+                message,
+                files: files.clone(),
+            },
+        )
+        .await?;
+        Ok(RevertOutcome { message, files })
+    }
+    pub async fn unrevert_session(
+        &self,
+        session: SessionId,
+    ) -> Result<Vec<FileRestore>, RevertError> {
+        let (_lease, proj) = self.prepare_revert(session).await?;
+        let revert = proj
+            .session
+            .revert
+            .clone()
+            .ok_or(RevertError::NoRevertPending)?;
+        let mut files = Vec::with_capacity(revert.files.len());
+        for f in revert.files {
+            files.push(
+                self.restore_file(session, f.path, f.saved, f.restored, f.observed, false)
+                    .await,
+            );
+        }
+        self.emit(
+            session,
+            Event::SessionUnreverted {
+                session,
+                files: files.clone(),
+            },
+        )
+        .await?;
+        Ok(files)
+    }
+    async fn restore_file(
+        &self,
+        session: SessionId,
+        path: String,
+        restored: FileState,
+        saved: FileState,
+        observed: bool,
+        skip_same: bool,
+    ) -> FileRestore {
+        let error = if restored.restorable() && (!skip_same || restored != saved) {
+            self.write_state(session, Path::new(&path), &restored)
+                .await
+                .err()
+        } else {
+            None
+        };
+        FileRestore {
+            path,
+            restored,
+            saved,
+            observed,
+            error,
+        }
+    }
+    async fn write_state(
+        &self,
+        s: SessionId,
+        path: &Path,
+        state: &FileState,
+    ) -> Result<(), String> {
+        match state {
+            FileState::Absent => match tokio::fs::metadata(path).await {
+                Ok(m) if m.is_file() => tokio::fs::remove_file(path)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Ok(_) => Err("not a regular file".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            },
+            FileState::Stored { hash, .. } => {
+                let bytes = self
+                    .store
+                    .file_blob(s, hash)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("snapshot content {hash} is missing"))?;
+                if let Some(p) = path.parent() {
+                    tokio::fs::create_dir_all(p)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                tokio::fs::write(path, bytes)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            FileState::Omitted { .. } => Ok(()),
+        }
+    }
+}
+
+impl CompleteText for SessionEngine {
+    fn complete<'a>(
+        &'a self,
+        session: SessionId,
+        message: MessageId,
+        part: PartId,
+        text: String,
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let (hooks, orig) = (self.active_hook_dispatcher(session)?, text.clone());
+            let text = hooks
+                .text_complete(NativeTextCompleteInput {
+                    session,
+                    message,
+                    part,
+                    text,
+                })
+                .await;
+            (text != orig).then_some(text)
+        })
+    }
+}
+pub fn fork_cut(
+    envs: &[Envelope],
+    proj: &Projection,
+    at: ForkAt,
+) -> Result<Option<MessageId>, ForkError> {
+    let msgs = &proj.session.messages;
+    match at {
+        ForkAt::Head => Ok(None),
+        ForkAt::Message(id) => match msgs.iter().find(|m| m.id == id) {
+            Some(m) if m.role == Role::User => Ok(Some(id)),
+            Some(_) => Err(ForkError::NotUserMessage(id)),
+            None => Err(ForkError::MessageNotFound(id)),
+        },
+        ForkAt::UntilSeq(seq) => {
+            let after: BTreeSet<MessageId> = envs
+                .iter()
+                .filter(|e| e.seq.0 > seq)
+                .filter_map(|e| match &e.event {
+                    Event::MessageStarted { message, .. } => Some(*message),
+                    _ => None,
+                })
+                .collect();
+            Ok(msgs.iter().find(|m| after.contains(&m.id)).map(|m| m.id))
+        }
+    }
+}
+pub(crate) fn effective_agent_for_binding_with_sidecar_tools(
+    agent: &AgentSpec,
+    id: &str,
+    b: &TurnBinding,
+    guidance: Option<&str>,
+    sidecar: &[ResolvedTool],
+) -> Result<(AgentSpec, Arc<CompiledResourceView>), CoreError> {
+    let (eff, policy) = (
+        agent_with_guidance_layer(agent_from_definition(agent, id, b)?, guidance),
+        b.agent_resource_policy(id).map_err(CoreError::bundle)?,
+    );
+    let res = if sidecar.is_empty() {
+        b.compile_agent_resources(&policy)
+    } else {
+        b.compile_agent_resources_with_sidecar_tools(&policy, sidecar)
+    }
+    .map_err(CoreError::bundle)?;
+    Ok((agent_with_bound_skills(eff, res.as_ref()), res))
+}
+fn agent_from_definition(
+    agent: &AgentSpec,
+    id: &str,
+    b: &TurnBinding,
+) -> Result<AgentSpec, CoreError> {
+    let def = b
+        .resolve_agent(id)
+        .ok_or_else(|| CoreError::AgentDefinitionMissing {
+            agent_id: id.to_string(),
+        })?;
+    let mut eff = agent.clone();
+    eff.name = AgentName::new(def.stable_id);
+    eff.workdir = b.workdir().to_path_buf();
+    if let Some(p) = def.prompt {
+        eff.system_prompt = p.to_string();
+    }
+    if let Some(r) = def
+        .model_policy
+        .reasoning
+        .as_deref()
+        .and_then(ReasoningEffort::parse)
+    {
+        eff.reasoning = Some(r);
+    }
+    Ok(eff)
+}
+fn append_section(mut agent: AgentSpec, extra: Option<&str>) -> AgentSpec {
+    let Some(extra) = extra.map(str::trim).filter(|t| !t.is_empty()) else {
+        return agent;
+    };
+    let base = agent.system_prompt.trim_end();
+    agent.system_prompt = if base.is_empty() {
+        extra.to_string()
+    } else {
+        format!("{base}\n\n{extra}")
+    };
+    agent
+}
+pub(crate) fn agent_with_guidance_layer(agent: AgentSpec, g: Option<&str>) -> AgentSpec {
+    append_section(agent, g)
+}
+pub(crate) fn agent_with_bound_skills(eff: AgentSpec, res: &CompiledResourceView) -> AgentSpec {
+    append_section(eff, res.skills_prompt_section().as_deref())
+}
+fn agent_roster(b: &TurnBinding, caller: &str) -> Result<Arc<[AgentDef]>, CoreError> {
+    Ok(b.spawnable_agents(caller)
+        .map_err(CoreError::bundle)?
+        .iter()
+        .map(|a| {
+            let authored = a.model_policy.reasoning.clone();
+            AgentDef {
+                name: a.stable_id.to_string(),
+                description: a.description.map(str::to_string),
+                category: a.model_policy.category.clone(),
+                mode: a.selector_mode().to_string(),
+                effort_source: authored.as_ref().map(|_| "authored".to_string()),
+                effort: authored,
+            }
+        })
+        .collect::<Vec<_>>()
+        .into())
+}
+pub(crate) fn side_call_options_from_definition(
+    def: &AgentDefinition<'_>,
+    categories: &CategoryRegistry,
+    pref: Option<&ModelRef>,
+    is_servable: &dyn Fn(&ModelRef) -> bool,
+) -> SideCallOptions {
+    SideCallOptions {
+        system: def.prompt.map(str::to_string),
+        model: crate::engine::category::resolve_configured_agent_model(
+            &def.model_policy,
+            categories,
+            is_servable,
+        )
+        .or_else(|| {
+            crate::engine::category::eligible_agent_model_preference(def, pref, is_servable)
+                .cloned()
+        }),
+        reasoning: def
+            .model_policy
+            .reasoning
+            .as_deref()
+            .and_then(ReasoningEffort::parse),
+    }
+}

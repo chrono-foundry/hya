@@ -8,7 +8,7 @@ members = [
     "crates/hya-backend/tests/fixtures/cli-driver-example/native",
     "crates/hya-e2e/tests/fixtures/mini-agents/native",
 ]
-exclude = ["crates/hya-plugin-bun", "vendor/sevenz-rust2-0.20.2"]
+exclude = ["crates/hya-plugin-bun", "crates/hya-plugin-claude", "vendor/sevenz-rust2-0.20.2"]
 
 [workspace.package]
 version = "0.57.3"
@@ -17,32 +17,10 @@ rust-version = "1.91"
 license = "MIT"
 
 [workspace.dependencies]
-hya-paths = { path = "crates/hya-paths" }
-hya-version = { path = "crates/hya-version" }
 # --- internal crates (path deps) ---
 hya-api = { path = "crates/hya-api" }
-hya-bundle = { path = "crates/hya-bundle" }
-hya-bundle-prepare = { path = "crates/hya-bundle-prepare" }
-hya-bundle-tooling = { path = "crates/hya-bundle-tooling" }
-hya-bundle-trust = { path = "crates/hya-bundle-trust" }
-hya-proto = { path = "crates/hya-proto", version = "=0.0.0" }
-hya-provider = { path = "crates/hya-provider", version = "=0.0.0", default-features = false }
-hya-provider-test-support = { path = "crates/hya-provider-test-support" }
-hya-tool = { path = "crates/hya-tool", version = "=0.0.0" }
-hya-tool-loader = { path = "crates/hya-tool-loader" }
-hya-store = { path = "crates/hya-store" }
-hya-core = { path = "crates/hya-core" }
-hya-code-mode = { path = "crates/hya-code-mode" }
-hya-engine = { path = "crates/hya-engine" }
-hya-server = { path = "crates/hya-server" }
-hya-child-io = { path = "crates/hya-child-io" }
-hya-mcp = { path = "crates/hya-mcp" }
-hya-plugin = { path = "crates/hya-plugin" }
-hya-plugin-claude = { path = "crates/hya-plugin-claude" }
-hya-app = { path = "crates/hya-app" }
-hya-sdk = { path = "crates/hya-sdk" }
-hya-updater = { path = "crates/hya-updater" }
-hya-relay = { path = "crates/hya-relay" }
+hya-backend = { path = "crates/hya-backend" }
+hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
 # --- external (pinned intent; each crate opts in per phase via `{ workspace = true }`) ---
 # `full` minus `parking_lot`: host and native bundle libraries each link their
 # own tokio, and tokio objects cross the Lockstep ABI (bus receivers, watch
@@ -59,12 +37,11 @@ tokio = { version = "1", features = [
     "rt-multi-thread",
     "signal",
     "sync",
-    "test-util",
     "time",
 ] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-tungstenite = "0.24"
+tokio-tungstenite = "0.29"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "http1", "http2", "tokio"] }
 # TLS for the relay proxy (`hya proxy --tls-cert/--tls-key`): ring provider only, no aws-lc.
@@ -86,7 +63,6 @@ oxc_span = "0.116"
 oxc_syntax = "0.116"
 async-trait = "0.1"
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 data-encoding = "2"
 sha2 = "0.10"
 # Relay open tokens (HMAC-SHA256 over the link PSK) and constant-time compares.
@@ -97,30 +73,30 @@ ed25519-dalek = "2"
 snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 zeroize = "1"
 secrecy = "0.8"
-axum = { version = "0.7", features = ["macros", "ws"] }
+axum = { version = "0.8", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "cors"] }
+tower-http = { version = "0.6", features = ["cors"] }
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
 eventsource-stream = "0.2"
 httpdate = "1"
 http-body-util = "0.1"
-schemars = "1"
 serde = { version = "1", features = ["derive", "alloc", "rc"] }
 # Sigstore's canonical JSON also enables float_roundtrip in the host.
 serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value", "float_roundtrip"] }
 # Unifies `indexmap/serde` (enabled by `agent-client-protocol-schema` in `hya-backend`)
-# so `serde_json` and `hya-proto` share a single build hash across `hya-backend`, `xtask`, and bundles.
+# so `serde_json` and the domain share one build hash across `hya-backend`, `xtask`, and bundles.
+# `hya-native-v3-wire` and `xtask` depend on it only for that.
 indexmap = { version = "2", features = ["serde"] }
 serde_norway = "0.9" # maintained serde_yaml fork — YAML config parsing
 regex = "1"
 rand_core = { version = "0.9", features = ["os_rng"] }
 libc = "0.2"
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "json", "uuid", "time", "macros", "migrate"] }
-thiserror = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "json", "migrate"] }
+thiserror = "2"
 anyhow = "1"
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 time = { version = "0.3", features = ["serde", "macros", "parsing", "formatting"] }
-tracing = { version = "0.1", features = ["log"] }
+tracing = "0.1"
 clap = { version = "4", features = ["derive", "env", "string"] }
 toml = "0.8"
 toml_edit = "0.22"
@@ -129,32 +105,26 @@ sevenz-rust2 = { path = "vendor/sevenz-rust2-0.20.2", version = "=0.20.2", defau
 prost = { version = "0.13", features = ["prost-derive"] }
 prost-types = "0.13"
 prost-build = "0.13"
-pbjson = "0.7"
-tonic = "0.13"
-pbjson-types = "0.7"
+tonic = { version = "0.13", default-features = false, features = ["codegen", "prost"] }
 tonic-build = "0.13"
-pbjson-build = "0.7"
 protoc-bin-vendored = "3"
 
 # Library crates deny panic-paths (parse-don't-validate; typed errors). Bins/tests
 # may relax locally with #![allow(...)]. (Per design.md N3 / implement.md gate.)
 [workspace.lints.rust]
-# Documentation coverage gate. Every public item in the workspace carries a doc
-# comment; `deny` keeps it that way.
-missing_docs = "deny"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 
 [profile.dev]
-# Faster incremental/dev builds and smaller debug artifacts; use
-# `--profile dev-full` when full DWARF variable info is needed.
+# No debuginfo: about 12% smaller target/ than line tables, and faster links.
+# Backtraces show function names without line numbers; use
+# `--profile dev-full` for line numbers and full DWARF variable info.
 opt-level = 0
-debug = "line-tables-only"
-split-debuginfo = "unpacked"
+debug = 0
 
-# Strip debuginfo from third-party dependencies in dev/test builds.
+# Strip debuginfo from third-party dependencies under `dev-full`.
 [profile.dev.package."*"]
 debug = 0
 
@@ -236,6 +206,9 @@ strip = "symbols"
 # Code executed at startup is scattered across the binary, and the kernel
 # maps executable pages in 64 KiB fault-around windows, so text size drives
 # resident memory. Whole-program LTO in one unit cuts `.text` ~25% and bare
-# `text-8` peak RSS ~14 MiB, at ~2.3x the cold build time.
+# `text-8` peak RSS ~14 MiB, at ~2.3x the cold build time. Keeping fat LTO
+# but splitting into 16 units only saves ~11% of that build (the LTO step
+# stays serial) and grows `.text` ~15% and `text-8` RSS ~6 MiB; even 2 units
+# on hya-backend grow `.text` ~6%.
 lto = "fat"
 codegen-units = 1

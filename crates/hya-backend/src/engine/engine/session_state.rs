@@ -1,0 +1,271 @@
+use std::path::PathBuf;
+
+use super::{AgentSpec, SessionEngine};
+use crate::core_kernel::CoreError;
+use hya_native_v3_wire::domain::{
+    AgentName, Event, MessageId, ModelRef, PartId, ProjectId, Projection, SessionId, SessionKind,
+};
+
+pub struct CreateSession {
+    pub parent: Option<SessionId>,
+    pub agent: AgentName,
+    pub model: ModelRef,
+    pub workdir: String,
+    pub project: Option<ProjectId>,
+    pub kind: SessionKind,
+}
+
+macro_rules! emit_events {
+    ($(pub async fn $fn:ident(&$self:ident, $s:ident: SessionId $(, $a:ident: $t:ty)*) $([$check:ident])? => $ev:expr;)*) => {
+        $(pub async fn $fn(&$self, $s: SessionId $(, $a: $t)*) -> Result<(), CoreError> {
+            $($self.$check($s).await?;)?
+            $self.emit($s, $ev).await
+        })*
+    };
+}
+
+impl SessionEngine {
+    emit_events! {
+        pub async fn switch_agent(&self, session: SessionId, agent: AgentName) [ensure_external_turn_allowed] => Event::AgentSwitched { session, agent };
+        pub async fn switch_model(&self, session: SessionId, model: ModelRef) [ensure_external_turn_allowed] => Event::ModelSwitched { session, model };
+        pub async fn set_title(&self, session: SessionId, title: String) => Event::SessionTitled { session, title };
+        pub async fn set_metadata(&self, session: SessionId, metadata: serde_json::Value) => Event::SessionMetadataSet { session, metadata };
+        pub async fn delete_part(&self, session: SessionId, message: MessageId, part: PartId) => Event::PartDeleted { session, message, part };
+    }
+    pub async fn sweep_idle_workspace_readers(&self) {
+        self.workspace_watches.sweep_idle_readers().await;
+    }
+    pub async fn refresh_initial_context(&self, session: SessionId) -> Result<bool, CoreError> {
+        let proj = self.read_projection_shared(session).await?;
+        if proj.session.id.is_none() {
+            return Err(CoreError::Invalid("session not found".to_owned()));
+        }
+        if self.turn_active(session) {
+            return Err(CoreError::Invalid("session busy".to_owned()));
+        }
+        if proj.session.initial_context.is_none() {
+            return Ok(false);
+        }
+        self.emit(session, Event::InitialContextInvalidated { session })
+            .await?;
+        Ok(true)
+    }
+    pub async fn archive_session(&self, session: SessionId) -> Result<bool, CoreError> {
+        if !self.set_session_archived(session, true).await? {
+            return Ok(false);
+        }
+        self.workspace_watches.remove_sessions(&[session]).await;
+        self.session_permissions.grants.remove(&[session]);
+        self.fenced_sidecars.close_session(session).await;
+        if self.turn_active(session) {
+            self.notify_session_end_keeping_state(session).await;
+        } else {
+            self.notify_session_lifecycle(session, false).await;
+        }
+        Ok(true)
+    }
+    pub async fn unarchive_session(&self, session: SessionId) -> Result<bool, CoreError> {
+        let changed = self.set_session_archived(session, false).await?;
+        if changed {
+            self.notify_session_lifecycle(session, true).await;
+        }
+        Ok(changed)
+    }
+    pub async fn set_session_ephemeral(
+        &self,
+        session: SessionId,
+        ephemeral: bool,
+    ) -> Result<bool, CoreError> {
+        let proj = self.read_projection_shared(session).await?;
+        if proj.session.id.is_none() {
+            return Err(CoreError::Invalid("session not found".to_owned()));
+        }
+        let s = &proj.session;
+        let used = !s.messages.is_empty()
+            || s.revert.is_some()
+            || s.title.is_some()
+            || s.archived.is_some();
+        if s.ephemeral == ephemeral || (ephemeral && (used || s.parent.is_some())) {
+            return Ok(false);
+        }
+        self.emit(session, Event::SessionEphemeralSet { session, ephemeral })
+            .await?;
+        Ok(true)
+    }
+    async fn set_session_archived(
+        &self,
+        session: SessionId,
+        archived: bool,
+    ) -> Result<bool, CoreError> {
+        let proj = self.read_projection_shared(session).await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let Some(ev) = hya_native_v3_wire::domain::session_archive_event(&proj, archived, now)
+            .map_err(|e| CoreError::Invalid(e.to_string()))?
+        else {
+            return Ok(false);
+        };
+        self.emit(session, ev).await?;
+        Ok(true)
+    }
+    pub(crate) async fn session_lineage(
+        &self,
+        session: SessionId,
+    ) -> Result<(SessionId, u32), CoreError> {
+        let (mut cur, mut depth) = (session, 0u32);
+        for _ in 0..1024 {
+            let Some(p) = self
+                .store
+                .with_projection(cur, |p| p.session.parent)
+                .await?
+            else {
+                break;
+            };
+            cur = p;
+            depth = depth.saturating_add(1);
+        }
+        Ok((cur, depth))
+    }
+    async fn session_project(
+        &self,
+        spec: &CreateSession,
+    ) -> Result<(Option<ProjectId>, SessionKind), CoreError> {
+        let Some(parent) = spec.parent else {
+            if spec.kind == SessionKind::Temporary && spec.project.is_some() {
+                return Err(CoreError::Invalid(
+                    "a temporary session cannot belong to a project".to_string(),
+                ));
+            }
+            return Ok((spec.project, spec.kind));
+        };
+        Ok(self
+            .store
+            .with_projection(parent, |p| (p.session.project, p.session.kind))
+            .await?)
+    }
+    pub async fn create(&self, spec: CreateSession) -> Result<SessionId, CoreError> {
+        self.create_with_options(None, spec, None, false).await
+    }
+    pub async fn create_with_options(
+        &self,
+        id: Option<SessionId>,
+        spec: CreateSession,
+        initial_metadata: Option<serde_json::Value>,
+        ephemeral: bool,
+    ) -> Result<SessionId, CoreError> {
+        let id = id.unwrap_or_default();
+        if !self.replay(id).await?.is_empty() {
+            return Ok(id);
+        }
+        let is_root = spec.parent.is_none();
+        let stable_agent_id = spec.agent.as_str().to_string();
+        let workdir = PathBuf::from(&spec.workdir);
+        let (project, kind) = self.session_project(&spec).await?;
+        if self
+            .catalog_refresh
+            .as_ref()
+            .is_some_and(|r| r.enforces_project_trust())
+        {
+            let roots = match project {
+                Some(p) => self
+                    .store
+                    .get_project(p)
+                    .await?
+                    .map(|p| p.roots.into_iter().map(PathBuf::from).collect())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            self.validate_scope_trust(&workdir, &roots)?;
+        }
+        let mut events = vec![Event::SessionCreated {
+            session: id,
+            parent: spec.parent,
+            agent: spec.agent,
+            model: spec.model,
+            workdir: spec.workdir,
+            project,
+            kind,
+        }];
+        if is_root {
+            if let Some(metadata) = initial_metadata {
+                events.push(Event::SessionMetadataSet {
+                    session: id,
+                    metadata,
+                });
+            }
+            if ephemeral {
+                events.push(Event::SessionEphemeralSet {
+                    session: id,
+                    ephemeral: true,
+                });
+            }
+        }
+        self.emit_batch_for_actor(None, id, events).await?;
+        let root = match spec.parent {
+            Some(p) => self.bundle_root(p).await?,
+            None => id,
+        };
+        self.turn_gate.bundle_sessions.register(id, root);
+        if is_root {
+            match self.bind_session_runtime(id, &workdir).await {
+                Ok(binding) => {
+                    self.turn_gate.bundle_sessions.select(
+                        id,
+                        false,
+                        self.bundle_session_idle,
+                        || binding.bundle_selection(true),
+                    );
+                    self.capture_session_bundle_hooks(id, &binding, &stable_agent_id)
+                        .await;
+                }
+                Err(error) => {
+                    tracing::warn!(session = %id, %error, "session.start bundle hook binding failed")
+                }
+            }
+        }
+        self.idle_hooks(id).session_start(id).await;
+        Ok(id)
+    }
+    pub async fn ensure_session_delete_allowed(&self, session: SessionId) -> Result<(), CoreError> {
+        if self.session_lineage(session).await?.1 == 0 {
+            return Ok(());
+        }
+        self.before_session_close(session).await
+    }
+    async fn before_session_close(&self, session: SessionId) -> Result<(), CoreError> {
+        let Some(h) = self.session_hook_dispatcher(session) else {
+            return Ok(());
+        };
+        h.session_close(crate::engine::hooks::NativeSessionCloseInput { session })
+            .await
+            .map_err(|e| CoreError::Invalid(e.to_string()))
+    }
+    pub async fn delete_session(&self, session: SessionId) -> Result<bool, CoreError> {
+        self.before_session_close(session).await?;
+        let (deleted, removed) = self.store.delete_session_tree(session).await?;
+        for &r in &removed {
+            self.fenced_sidecars.close_session(r).await;
+        }
+        self.forget_deleted_session_scopes(&removed);
+        self.workspace_watches.remove_sessions(&removed).await;
+        self.session_permissions.remove(&removed);
+        super::host_runtime::sweep_transient(&self.transient_state, &removed);
+        super::host_runtime::sweep_staged(&self.staged_events, &removed);
+        self.tool_completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|s, _| !removed.contains(s));
+        if deleted {
+            self.notify_session_lifecycle(session, false).await;
+        }
+        Ok(deleted)
+    }
+}
+
+pub(crate) fn projection_workdir(p: &Projection) -> Option<PathBuf> {
+    p.session.workdir.as_ref().map(PathBuf::from)
+}
+pub(crate) fn session_workdir(agent: &AgentSpec, p: &Projection) -> PathBuf {
+    projection_workdir(p).unwrap_or_else(|| agent.workdir.clone())
+}

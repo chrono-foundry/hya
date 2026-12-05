@@ -29,7 +29,7 @@ Releases are published exclusively by `.github/workflows/release.yml` when a can
 - **Host release** (`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`):
   - **Stable release:** `v0.53.0` → publishes a GitHub Release (`Latest`, picked up by default `install.sh` and `hya update`).
   - **Pre-release:** `v0.53.0-dev.1` or `v0.53.0-rc.1` → publishes a GitHub Pre-release (installed only when pinned with `--version v0.53.0-dev.1`).
-- **Forbidden tags:** Split prefixes (`backend/*`, `frontend/*`), milestone tags (`phase*`), bare versions without `v` (`0.53.0`), and `+` build metadata are rejected by `xtask` and CI and must never exist locally or on `origin`.
+- **Forbidden tags:** Split prefixes (`backend/*`, `frontend/*`), milestone tags (`phase*`), bare versions without `v` (`0.53.0`), and `+` build metadata are rejected by CI and must never exist locally or on `origin`.
 
 ---
 
@@ -37,14 +37,11 @@ Releases are published exclusively by `.github/workflows/release.yml` when a can
 
 1. **Run pre-tag verification:**
    ```sh
-   cargo test -p xtask -p hya-bundle -p hya-bundle-tooling
+   cargo test -p xtask -p hya-backend --features xtask/codegen
    actionlint .github/workflows/release.yml   # if installed
    bash tests/hya_install_script.sh
-   cargo run -p xtask -- release-rehearsal \
-     --version <semver> \
-     --target "$(rustc -vV | sed -n 's/^host: //p')" \
-     --no-publish
    ```
+   The tag build's metadata step rejects a release whose `Cargo.toml`, `versions.toml`, `packages/hya-tui/frontend-version.ts` (`frontendVersion`, `minimumBackendVersion`), or newest `CHANGELOG.md` heading disagree.
 2. **Push the version + `CHANGELOG.md` commit to `main` first, then tag and push:**
    ```sh
    git push origin main
@@ -52,7 +49,7 @@ Releases are published exclusively by `.github/workflows/release.yml` when a can
    git push origin v0.53.0
    ```
 3. **What CI publishes (`.github/workflows/release.yml`):**
-   - **Unified release archives:** `hya-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, containing `bin/hya`, `bin/hya-migration`, pinned Bun (`1.4.2`), `lib/hya/bun-adapter`, `lib/hya/claude-adapter`, `lib/hya/tui`, `lib/hya/tui-web`, and `lib/hya/tui-sdk`. *(No `.hyabundle` packages are embedded in the core archive; `scripts/hya-install.sh` installs the official `default` profile from the registry unless `--bare` or `--profile <name>` is passed.)*
+   - **Unified release archives:** `hya-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`, containing `bin/hya`, `bin/hya-migration` (a hard link to `bin/hya`), pinned Bun (`1.4.2`), `lib/hya/bun-adapter`, `lib/hya/claude-adapter`, `lib/hya/tui`, `lib/hya/tui-web`, and `lib/hya/tui-sdk`. *(No `.hyabundle` packages are embedded in the core archive; `scripts/hya-install.sh` installs the official `default` profile from the registry unless `--bare` or `--profile <name>` is passed.)*
    - **ABI manifests:** Each target publishes `abi-manifest-<target>.json` with its ABI v3 interface IDs and revisions.
    - **Native ABI v3 Kit and Rust SDK** ship as `hya-abi-v3-kit-<abi_semver>-<target>.tar.gz` and `hya-abi-v3-sdk-<sdk_version>-<target>.tar.gz`. Each archive includes a detached Sigstore proof and is recorded in `ABI-SDK-SHA256SUMS`.
    - **Host checksums and attestations:** Host releases publish `SHA256SUMS`. CI generates GitHub build provenance attestations.

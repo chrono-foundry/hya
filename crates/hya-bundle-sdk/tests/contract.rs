@@ -143,7 +143,7 @@ async fn peer_capability_is_exact_and_spent_on_a_validated_attempt() {
 }
 
 #[tokio::test]
-async fn scripted_stream_and_failure_use_the_typed_reverse_client() {
+async fn scripted_conduit_and_service_lifecycle_under_logical_time() {
     let host = TestHost::new("example/test");
     let conduit = host
         .open_conduit(ConduitConfig {
@@ -198,6 +198,33 @@ async fn scripted_stream_and_failure_use_the_typed_reverse_client() {
             .code,
         STATUS_UNAVAILABLE
     );
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let stopped = Arc::new(tokio::sync::Notify::new());
+    let worker = ctx
+        .spawn_service({
+            let (host, started, stopped) = (host.clone(), started.clone(), stopped.clone());
+            move |scope| {
+                Box::pin(async move {
+                    assert_eq!(scope.deadline_mono_ns(), 0);
+                    started.notify_one();
+                    scope.cancellation().cancelled().await;
+                    host.sleep_until(10).await;
+                    stopped.notify_one();
+                    Ok(())
+                })
+            }
+        })
+        .unwrap();
+    started.notified().await;
+    assert!(!worker.is_finished());
+    let stop = worker.stop();
+    let advance = async {
+        host.advance(10);
+        stopped.notified().await;
+    };
+    let (result, ()) = tokio::join!(stop, advance);
+    result.unwrap();
 }
 
 struct Counter;
@@ -221,7 +248,8 @@ impl Reducer for Counter {
 }
 
 #[tokio::test]
-async fn reducer_leases_keep_prior_generation_readable_until_release() {
+async fn reducer_leases_and_attached_event_round_trip() {
+    use hya_bundle_sdk::permission::{PermissionGrant, PermissionGrantScope, PermissionSource};
     use reducer_contract::Handler as _;
     let host = TestHost::new("example/test");
     let ctx = host.context();
@@ -294,6 +322,30 @@ async fn reducer_leases_keep_prior_generation_readable_until_release() {
         .await
         .unwrap();
     assert_eq!(read(start.id).await.unwrap_err().code, STATUS_NOT_FOUND);
+
+    let grant_row = Envelope {
+        seq: EventSeq(99),
+        ts_millis: 7,
+        event: Event::PermissionGrantIssued {
+            session: SessionId::new(),
+            grant: PermissionGrant {
+                id: "approved-once".into(),
+                source: PermissionSource::User,
+                scope: PermissionGrantScope::Call,
+                pattern: "Tool(read)".into(),
+                snapshot_generation: u64::MAX,
+                budget: Some(1),
+                binding: None,
+            },
+        },
+    };
+    let mut packet = Packet::new(w::Empty {});
+    let encoded_grant = encode_envelope(&mut packet, &grant_row).unwrap();
+    assert!(matches!(
+        encoded_grant.event.as_ref().unwrap().payload,
+        Some(w::event::Payload::AttachedEvent(_))
+    ));
+    assert_eq!(decode_envelope(&packet, encoded_grant).unwrap(), grant_row);
 }
 
 #[tokio::test]
@@ -377,68 +429,6 @@ async fn state_cas_and_governor_configuration_follow_host_control_contract() {
             .code,
         STATUS_ALREADY_EXISTS
     );
-}
-
-#[test]
-fn permission_grant_event_round_trips_through_its_wire_attachment() {
-    use hya_bundle_sdk::permission::{PermissionGrant, PermissionGrantScope, PermissionSource};
-
-    let event = Event::PermissionGrantIssued {
-        session: SessionId::new(),
-        grant: PermissionGrant {
-            id: "approved-once".into(),
-            source: PermissionSource::User,
-            scope: PermissionGrantScope::Call,
-            pattern: "Tool(read)".into(),
-            snapshot_generation: u64::MAX,
-            budget: Some(1),
-            binding: None,
-        },
-    };
-    let row = Envelope {
-        seq: EventSeq(99),
-        ts_millis: 7,
-        event,
-    };
-    let mut packet = Packet::new(w::Empty {});
-    let encoded = encode_envelope(&mut packet, &row).unwrap();
-    assert!(matches!(
-        encoded.event.as_ref().unwrap().payload,
-        Some(w::event::Payload::AttachedEvent(_))
-    ));
-    assert_eq!(decode_envelope(&packet, encoded).unwrap(), row);
-}
-
-#[tokio::test]
-async fn service_stops_through_the_same_scoped_api_under_logical_time() {
-    let host = TestHost::new("example/test");
-    let started = Arc::new(tokio::sync::Notify::new());
-    let stopped = Arc::new(tokio::sync::Notify::new());
-    let ctx = host.context();
-    let worker = ctx
-        .spawn_service({
-            let (host, started, stopped) = (host.clone(), started.clone(), stopped.clone());
-            move |scope| {
-                Box::pin(async move {
-                    assert_eq!(scope.deadline_mono_ns(), 0);
-                    started.notify_one();
-                    scope.cancellation().cancelled().await;
-                    host.sleep_until(10).await;
-                    stopped.notify_one();
-                    Ok(())
-                })
-            }
-        })
-        .unwrap();
-    started.notified().await;
-    assert!(!worker.is_finished());
-    let stop = worker.stop();
-    let advance = async {
-        host.advance(10);
-        stopped.notified().await;
-    };
-    let (result, ()) = tokio::join!(stop, advance);
-    result.unwrap();
 }
 
 #[tokio::test]

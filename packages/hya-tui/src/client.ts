@@ -2,1553 +2,184 @@ import { readdir, readFile, stat } from "node:fs/promises"
 import { join } from "node:path"
 import { extensionCacheRoot } from "./extensions/install"
 import { buildBundleApiUrlPath } from "./extensions/wire"
-import type { PermissionModeInfo } from "./state/modes"
-import type { RespondBody } from "./state/prompts"
-/** Small HTTP/JSON client for the shared hya.v2 server contract. */
-export interface SessionInfo {
-  id: string
-  agent: string
-  workdir: string
-  title?: string
-  model?: { providerId?: string; modelId?: string; variant?: string }
-  busy?: boolean
-  /** This session tree can activate newer stateless bundles with /reload. */
-  bundlesOutdated?: boolean
-  lastSeq?: string
-  /** A built-in or `<bundle-id>/<mode-id>` permission mode. Older sessions may report `manual` or `yolo`. */
-  permissionMode?: string
-  /** Parent session id when this is a subagent's session. */
-  parent?: string
-  /** Per-bundle extension state folded from `Event::Extension` events (`hya.v2`). */
-  extensions?: Record<string, unknown>
-  /** When the session was created (RFC 3339); stable ordering for sidebar numbers. */
-  timeCreated?: string
-  /** When the session projection last changed (RFC 3339); the `/sessions` picker's relative time (state/catalog.ts). */
-  timeUpdated?: string
-  /** Server-resolved reasoning effort and the precedence source. */
-  effectiveEffort?: string
-  effortSource?: string
-  /** Everything billed for the session (turn rounds and side calls); the status bar's token total. */
-  usage?: TokenUsage
-  /** Where a forked session came from (`ForkSession`); unset for sessions that are not forks. */
-  forkedFrom?: ForkSource
-  /** A pending revert (`RevertSession`, `/undo`): set until `/redo` undoes it or the next prompt or shell turn commits it. */
-  revert?: SessionRevert
-  /** The session's Project (ADR-0024); unset for a temporary session or one created before Projects existed. */
-  projectId?: string
-  /** `SESSION_KIND_PROJECT` or `SESSION_KIND_TEMPORARY`. */
-  kind?: SessionKind
-  /** Archived (docs/protocol/README.md "Archived sessions"): hidden from the default list; a graceful TUI exit archives, `--resume`/`/resume` unarchives. */
-  archived?: boolean
-  /** When it was archived (RFC 3339); unset when not archived. */
-  archivedAt?: string
-  /** Created ephemeral and still unused: the daemon deletes it once no client watches it (docs/protocol/README.md "Ephemeral sessions"). */
-  ephemeral?: boolean
-}
+import type { PermissionModeInfo, RespondBody } from "./state/store"
 
-/** `hya.v2.SessionKind`. */
 export type SessionKind = "SESSION_KIND_PROJECT" | "SESSION_KIND_TEMPORARY"
-
-/**
- * `ProjectInfo` (ADR-0024, docs/protocol/README.md "Projects and session
- * placement"): a named, ordered, non-empty list of absolute roots on the
- * backend machine; `roots[0]` is the primary root.
- */
-export interface ProjectInfo {
-  id: string
-  name: string
-  roots: string[]
-  createdAt?: string
-  updatedAt?: string
-  /** Root sessions of the Project that still exist (archived ones included). */
-  sessionCount?: number
-  /** A non-archived session of the Project runs a turn now; live changes arrive as `projectsUpdated`. */
-  busy?: boolean
-}
-
-/**
- * Where `CreateSession` places a new root session: a temporary session (no
- * Project; the server makes a scratch workdir), or a Project session —
- * `projectId` with an optional `workdir` inside its roots (unset: the
- * primary root), or only `workdir` (the server finds or creates the Project
- * containing it, as `EnsureProjectForPath`).
- */
-export type SessionPlacement = { temporary: true } | { temporary?: false; projectId?: string; workdir?: string }
-
-/** `ForkSource`: the source session and the user message the fork was cut before (empty for a head fork). */
-export interface ForkSource {
-  session: string
-  messageId?: string
-}
-
-/** `SessionRevert` (docs/protocol/README.md "Revert and redo"). */
-export interface SessionRevert {
-  /** The reverted user message (the first hidden message). */
-  messageId: string
-  /** Its text: `/undo` puts it back in the composer. */
-  text?: string
-  /** The reverted message and every later one. */
-  hiddenMessages?: number
-  files?: RevertedFile[]
-}
-
-/** One file a revert or redo wrote (or could not restore). */
-export interface RevertedFile {
-  /** Absolute path. */
-  path: string
-  /** `restored`, `deleted`, `unchanged`, `skipped`, or `failed`. */
-  action?: string
-  /** Why it was `skipped` (`too_large`, `session_cap`, `snapshot_budget`, `unreadable`) or the error of a `failed` write. */
-  reason?: string
-}
-
-/**
- * `TokenUsage` (docs/protocol/README.md "Usage and context occupancy"):
- * uint64 counts as decimal strings, zero fields omitted. `input` excludes the
- * cache, so the prompt is `input + cacheRead + cacheWrite`; `output`
- * includes `reasoning`.
- */
-export interface TokenUsage {
-  input?: string
-  output?: string
-  reasoning?: string
-  cacheRead?: string
-  cacheWrite?: string
-  reasoningUnknown?: boolean
-}
-
-/** `ToolCallPart` (docs/protocol/README.md "Tool calls"). */
-export interface ToolCallPart {
-  tool: string
-  /** `TOOL_EXECUTION_STATE_PENDING` (arguments streaming), `_RUNNING`, `_OK`, `_ERROR`. */
-  state?: string
-  callId?: string
-  /** Arguments as JSON text; empty while they still stream. */
-  inputJson?: string
-  /** Stored output as JSON text (`OK`). */
-  outputJson?: string
-  /** Wall time in ms (`OK`), a decimal string; omitted when zero. */
-  durationMs?: string
-  /** `ERROR`: the structured `error.type` (`unknown` when absent). */
-  errorCode?: string
-  errorMessage?: string
-}
-
-export interface TurnInfo {
-  id: string
-  state: string
-  finish?: string
-  errorCode?: string
-  errorMessage?: string
-}
-
-export interface PageInfo {
-  nextCursor?: string
-  hasMore?: boolean
-}
-
-/** `AttachmentPart` (docs/protocol/README.md "Prompt attachments (images)"); listings never carry `data`. */
-export interface AttachmentPart {
-  name: string
-  mime?: string
-  path?: string
-  /** Bytes, a decimal string (uint64 on the wire). */
-  size?: string
-}
-
-export interface MessagePart {
-  id: string
-  // protojson omits empty strings: an empty text or thinking block has no `text`.
-  text?: { text?: string }
-  reasoning?: { text?: string }
-  toolCall?: ToolCallPart
-  toolResult?: { output: string; errorMessage?: string }
-  attachment?: AttachmentPart
-}
-
-/** `PromptAttachment` sent on `CreateTurn`; `data` is standard base64 of the file bytes (no `data:` prefix). */
-export interface PromptAttachment {
-  name: string
-  mime?: string
-  data: string
-  path?: string
-}
-
-export interface MessageError {
-  code: string
-  message: string
-}
-
-export interface MessageInfo {
-  id: string
-  role: string
-  /** Agent attributed to the message; empty when the server leaves it unset. */
-  agent?: string
-  /** `provider/model` that produced the message; empty when unset. */
-  model?: string
-  parts?: MessagePart[]
-  finish?: string
-  finishCause?: string
-  /** Why the turn that drove this assistant message failed. */
-  error?: MessageError
-  /** Billed usage of an assistant message (all its rounds). */
-  usage?: TokenUsage
-  /** Its latest provider round alone, served by `model`: the context occupancy source. */
-  roundUsage?: TokenUsage
-}
-
-export interface Interaction {
-  id: string
-  session?: string
-  type: string
-  title: string
-  detail?: string
-  options?: string[]
-  /** Permission requests: `{action, resource, always, messageId, callId, tool, input}`; `callId` matches the waiting tool card. */
-  payload?: { callId?: string; [key: string]: unknown }
-  group?: PermissionGroupInfo
-}
-
-export type ApprovalScope = "APPROVAL_SCOPE_CALL" | "APPROVAL_SCOPE_STEP" | "APPROVAL_SCOPE_TURN" | "APPROVAL_SCOPE_SESSION" | "APPROVAL_SCOPE_ALWAYS"
-
-export interface PermissionGroupMember {
-  id: string
-  messageId?: string
-  callId?: string
-  action: string
-  resource?: string
-  tool?: string
-  input?: Record<string, unknown>
-}
-
-export interface PermissionGroupInfo {
-  groupKey: string
-  groupPattern?: string
-  effectClass: string
-  memberCount: number
-  sampleMembers: PermissionGroupMember[]
-  availableScopes: ApprovalScope[]
-}
-
-export interface SessionGrant {
-  id: string
-  session: string
-  toolOrEffect: string
-  pattern?: string
-  remainingBudget?: number
-  scope?: ApprovalScope
-}
-
-export interface ModelSummary {
-  id: string
-  displayName?: string
-  auth?: string
-  /** Provider id (`/model` picker's provider tag/group, state/catalog.ts `modelRows`). */
-  providerId?: string
-  /** Provider-local model id. */
-  modelId?: string
-  /** Context window in tokens, a decimal string; "0" or omitted when unknown. */
-  contextLimit?: string
-  /** Output ceiling in tokens, a decimal string; "0" or omitted when unknown. */
-  outputLimit?: string
-  /** Whether the model accepts reasoning efforts; omitted when unknown. */
-  reasoning?: boolean
-  /** Effort labels accepted by this model, in provider order. */
-  reasoningVariants?: string[]
-  /** Explicit configured effort default; absent means no request effort by default. */
-  reasoningDefault?: string
-  /** `false`: the model refuses image attachments (`ModelSummary.imageInput`); absent/unset means unknown, which is allowed. */
-  imageInput?: boolean
-  /** Where the row comes from: `remote` (model cache), `config` (config.yaml only), `override` (both; config wins per field), `offline`. */
-  source?: string
-}
-
-/** `ProviderSummary` (docs/protocol/README.md "Providers and keys"); never carries a secret. */
-export interface ProviderSummary {
-  id: string
-  name?: string
-  /** `AUTH_STATUS_CREDENTIALED`, `_UNAUTHENTICATED`, `_AUTH_REJECTED`, `_AUTH_REQUIRED`, `_NOT_APPLICABLE` (offline). */
-  auth?: string
-  /** Last model-list outcome: `models`, `empty`, `unavailable`, `invalid`. */
-  result?: string
-  /** Config protocol (a registered kind such as `openai` or `anthropic`); empty for the offline `hya` row. */
-  kind?: string
-  baseUrl?: string
-  /** `saved` (auth/<id>.yaml), `oauth`, `config` (inline api_key), or `none`. */
-  keySource?: string
-  modelCount?: number
-}
-/** `BundleComponents`: what a bundle contributes, by id (proto3 JSON omits empty lists and `false`). */
-export interface BundleComponents {
-  agents?: string[]
-  skills?: string[]
-  tools?: string[]
-  mcpServers?: string[]
-  permissionModes?: string[]
-  apis?: string[]
-  hooks?: number
-  /** The bundle declares a TUI extension. */
-  tui?: boolean
-  tuiPermissions?: string[]
-}
-
-/** `BundleSummary` (`ListBundles`): one bundle as installed or shipped. */
-export interface BundleSummary {
-  id: string
-  version?: string
-  publisher?: string
-  /** `user`, `project`, or `first_party`. */
-  scope?: string
-  kind?: string
-  /** `active`, `shadowed`, `disabled`, or `unreadable`. */
-  state?: string
-  enabled?: boolean
-  /** `UninstallBundle` can remove it (not first-party). */
-  removable?: boolean
-  description?: string
-  preparedDigest?: string
-  error?: string
-  components?: BundleComponents
-}
-
-/** `ProviderProtocol`: a provider kind the core or an enabled bundle registered (proto3 JSON omits `false`). */
-export interface ProviderProtocol {
-  kind: string
-  description?: string
-  supportsOauth?: boolean
-}
-
-/** `ProviderInfo`: a provider with its effective models. */
-export interface ProviderInfo {
-  summary?: ProviderSummary
-  models?: ModelSummary[]
-  supportsApiKey?: boolean
-  supportsOauth?: boolean
-}
-
-/** A remote model-list fetch (`ProviderUpdate.discovery`); a failed fetch never fails the call. */
-export interface DiscoveryOutcome {
-  ok?: boolean
-  /** `models`, `empty`, `auth_required`, `auth_rejected`, `unavailable`, `invalid`, `unsupported`. */
-  result?: string
-  /** Bounded, non-secret reason when `ok` is false. */
-  errorMessage?: string
-  modelCount?: number
-}
-
-/** Answer of every provider write (`UpsertProvider`, `RefreshProvider`, `SetProviderModel`, `RemoveProviderModel`). */
-export interface ProviderUpdate {
-  provider?: ProviderInfo
-  /** Only when the call fetched the remote list. */
-  discovery?: DiscoveryOutcome
-}
-
-/**
- * `SetProviderModel` body: one `models:` entry of config.yaml. The server
- * replaces `name`, `limit.context`, `limit.output`, and a boolean
- * `reasoning` with what is sent; an absent, empty, or `0` field is removed.
- */
-export interface ProviderModelPatch {
-  modelId: string
-  displayName?: string
-  /** Tokens (uint32); absent or `0` removes the limit. */
-  contextLimit?: number
-  outputLimit?: number
-  /** Omitted: remove a boolean `reasoning`. */
-  reasoning?: boolean
-}
-
-/** `TestProviderModelResponse`: `ok` false (omitted) with `errorCode` when the provider failed. */
-export interface ProviderTestResponse {
-  ok?: boolean
-  text?: string
-  /** `stop`, `length`, `tool_calls`, `cancelled`, `error`. */
-  finishReason?: string
-  /** `http_<status>`, `transport`, `timeout`, `unknown_model`, `incompatible`, `decode`, `auth_expired`, `provider_error`. */
-  errorCode?: string
-  errorMessage?: string
-  latencyMs?: number | string
-}
-
-/** `SavedRule` (`GET /v2/permissions/rules`): a persisted allow/deny/ask decision. */
-export interface SavedRule {
-  id: string
-  /** `RULE_PERMISSION_ALLOW`, `_ASK`, `_DENY`. */
-  permission: string
-  /** Empty matches every tool. */
-  tool?: string
-  pattern?: string
-  timeCreated?: string
-  /** Project the rule is scoped to, or the literal `"global"` for a rule that applies everywhere (ADR-0026). */
-  projectId?: string
-  rule?: string
-  bucket?: string
-  projectPath?: string
-}
-
 export type ProjectTrust = "none" | "limited" | "all"
+export type ApprovalScope = "APPROVAL_SCOPE_CALL" | "APPROVAL_SCOPE_STEP" | "APPROVAL_SCOPE_TURN" | "APPROVAL_SCOPE_SESSION" | "APPROVAL_SCOPE_ALWAYS"
+export type SessionPlacement = { temporary: true } | { temporary?: false; projectId?: string; workdir?: string }
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
+export type TokenUsage = { input?: string; output?: string; reasoning?: string; cacheRead?: string; cacheWrite?: string; reasoningUnknown?: boolean }
+export type ForkSource = { session: string; messageId?: string }
+export type RevertedFile = { path: string; action?: string; reason?: string }
+export type SessionRevert = { messageId: string; text?: string; hiddenMessages?: number; files?: RevertedFile[] }
+export type SessionInfo = { id: string; agent: string; workdir: string; title?: string; model?: { providerId?: string; modelId?: string; variant?: string }; busy?: boolean; bundlesOutdated?: boolean; lastSeq?: string; permissionMode?: string; parent?: string; extensions?: Record<string, unknown>; timeCreated?: string; timeUpdated?: string; effectiveEffort?: string; effortSource?: string; usage?: TokenUsage; forkedFrom?: ForkSource; revert?: SessionRevert; projectId?: string; kind?: SessionKind; archived?: boolean; archivedAt?: string; ephemeral?: boolean }
+export type ProjectInfo = { id: string; name: string; roots: string[]; createdAt?: string; updatedAt?: string; sessionCount?: number; busy?: boolean }
+export type ToolCallPart = { tool: string; state?: string; callId?: string; inputJson?: string; outputJson?: string; durationMs?: string; errorCode?: string; errorMessage?: string }
+export type TurnInfo = { id: string; state: string; finish?: string; errorCode?: string; errorMessage?: string }
+export type PageInfo = { nextCursor?: string; hasMore?: boolean }
+export type AttachmentPart = { name: string; mime?: string; path?: string; size?: string }
+export type MessagePart = { id: string; text?: { text?: string }; reasoning?: { text?: string }; toolCall?: ToolCallPart; attachment?: AttachmentPart }
+export type PromptAttachment = { name: string; mime?: string; data: string; path?: string }
+export type MessageError = { code: string; message: string }
+export type MessageInfo = { id: string; role: string; agent?: string; model?: string; parts?: MessagePart[]; finish?: string; finishCause?: string; error?: MessageError; usage?: TokenUsage; roundUsage?: TokenUsage }
+export type PermissionGroupMember = { id: string; messageId?: string; callId?: string; action: string; resource?: string; tool?: string; input?: Record<string, unknown> }
+export type Interaction = { id: string; session?: string; type: string; title: string; detail?: string; options?: string[]; payload?: { callId?: string; [k: string]: unknown }; group?: { groupKey: string; groupPattern?: string; effectClass: string; memberCount: number; sampleMembers: PermissionGroupMember[]; availableScopes: ApprovalScope[] } }
+export type SessionGrant = { id: string; session: string; toolOrEffect: string; pattern?: string; remainingBudget?: number; scope?: ApprovalScope }
+export type ModelSummary = { id: string; displayName?: string; auth?: string; providerId?: string; modelId?: string; contextLimit?: string; outputLimit?: string; reasoning?: boolean; reasoningVariants?: string[]; reasoningDefault?: string; imageInput?: boolean; source?: string }
+export type ProviderSummary = { id: string; name?: string; auth?: string; result?: string; kind?: string; baseUrl?: string; keySource?: string; modelCount?: number }
+export type BundleSummary = { id: string; version?: string; publisher?: string; scope?: string; kind?: string; state?: string; enabled?: boolean; removable?: boolean; description?: string; preparedDigest?: string; error?: string; components?: { agents?: string[]; skills?: string[]; tools?: string[]; mcpServers?: string[]; permissionModes?: string[]; apis?: string[]; hooks?: number; tui?: boolean; tuiPermissions?: string[] } }
+export type ProviderProtocol = { kind: string; description?: string; supportsOauth?: boolean }
+export type DiscoveryOutcome = { ok?: boolean; result?: string; errorMessage?: string; modelCount?: number }
+export type ProviderInfo = { summary?: ProviderSummary; models?: ModelSummary[]; supportsApiKey?: boolean; supportsOauth?: boolean }
+export type ProviderUpdate = { provider?: ProviderInfo; discovery?: DiscoveryOutcome }
+export type ProviderModelPatch = { modelId: string; displayName?: string; contextLimit?: number; outputLimit?: number; reasoning?: boolean }
+export type ProviderTestResponse = { ok?: boolean; text?: string; finishReason?: string; errorCode?: string; errorMessage?: string; latencyMs?: number | string }
+export type SavedRule = { id: string; permission: string; tool?: string; pattern?: string; timeCreated?: string; projectId?: string; rule?: string; bucket?: string; projectPath?: string }
+export type ProjectTrustInfo = { canonicalPath: string; trust?: ProjectTrust | ""; detectedArtifacts?: string[] }
+export type McpServerStatus = { name: string; state?: string; tools?: string[]; error?: string; authRequired?: boolean }
+export type ModelEffortPreference = { providerId: string; modelId: string; effort?: string; updatedAt?: string }
+export type AgentModelSelection = { providerId?: string; modelId?: string }
+export type AgentModelState = { agentId: string; description?: string; mode?: string; hidden?: boolean; configured?: boolean; settable?: boolean; preference?: AgentModelSelection; preferenceAvailable?: boolean; effective?: AgentModelSelection; source?: string; configuration?: AgentModelSelection; configurationPath?: string; sessionOverride?: AgentModelSelection; effort?: string; effortSource?: string }
+export type SkillSummary = { name: string; description?: string; source?: string; location?: string; content?: string; disableModelInvocation?: boolean; bundleId?: string }
+export type CatalogDiagnostic = { path?: string; kind?: string; message: string }
+export type SkillDiagnostic = CatalogDiagnostic
+export type SkillListing = { skills: SkillSummary[]; diagnostics: CatalogDiagnostic[] }
+export type CommandSummary = { name: string; description?: string; argumentHint?: string; source?: string; scope?: string }
+export type CommandListing = { commands: CommandSummary[]; diagnostics: CatalogDiagnostic[] }
+export type TodoItem = { id: string; content: string; status: string }
+export type AgentSummary = { name: string; model?: { providerId?: string; modelId?: string; variant?: string }; description?: string; hidden?: boolean }
+export type VcsStatus = { branch?: string; head?: string; dirty?: number; ahead?: number; behind?: number }
+export type Bootstrap = { location?: { version?: string; directory?: string; pid?: number; hostname?: string }; agents?: AgentSummary[]; models?: ModelSummary[]; providers?: ProviderSummary[]; interactions?: Interaction[]; skills?: SkillSummary[]; commands?: CommandSummary[]; contextFiles?: { path: string; scope?: string; bytes?: string | number }[] }
+export type HydrateTuiRequest = { directory?: string; remote?: boolean; session?: string; resumeSession?: string; resumePicker?: boolean; continueSession?: boolean; tailMessages?: number; knownExtensions?: string[]; ensureProject?: boolean; createEphemeralIfNone?: boolean; unarchiveInitial?: boolean }
+export type HydrateTuiResponse = { location?: { version?: string; directory?: string; pid?: number; hostname?: string }; trusted?: boolean; activeProject?: ProjectInfo; projectCreated?: boolean; trust?: ProjectTrustInfo[]; bootstrap?: Bootstrap; projects?: ProjectInfo[]; protocols?: ProviderProtocol[]; permissionModes?: PermissionModeInfo[]; commandDiagnostics?: CatalogDiagnostic[]; skillDiagnostics?: CatalogDiagnostic[]; sessions?: SessionInfo[]; initialSession?: SessionInfo; initialSessionCreated?: boolean; initialSessionResumed?: boolean; initialSessionMissing?: string; initialMessages?: MessageInfo[]; hasOlderMessages?: boolean; olderMessagesCursor?: string; initialTodos?: { items?: TodoItem[] }; tuiExtensions?: unknown[]; bundles?: BundleSummary[] }
+export type StreamEvent = { seq?: string; session?: string; messageStarted?: { message: string; role?: string }; messageFinished?: { message: string; finish?: string; cause?: string }; partStarted?: { message: string; part: string; kind?: string; tool?: string; callId?: string }; partAppended?: { message: string; part: string; textDelta?: string }; partDeleted?: { message: string; part: string }; partReplaced?: { message: string; part: string; text?: string }; partCompleted?: { message: string; part: string }; partsAdded?: { message: string; parts: MessagePart[] }; errorReported?: { message?: string; code?: string; errorMessage?: string }; toolStateChanged?: { message: string; part: string } & Partial<ToolCallPart>; extensionEvent?: { sessionId?: string; bundle?: string; kind?: string; payload?: unknown }; permissionRequested?: { interaction?: Interaction }; questionRequested?: { interaction?: Interaction }; interactionResolved?: { request?: string }; sessionGrantChanged?: { grant?: SessionGrant; change?: string }; sessionUpdated?: { title?: string; model?: string; agent?: string; background?: boolean; permissionMode?: string; archived?: boolean; busy?: boolean }; sessionStarted?: { agent?: string; model?: string; workdir?: string }; sessionDeleted?: Record<string, never>; compactionApplied?: { untilSeq?: string; strategy?: string; message?: string; foldedCount?: number | string; manual?: boolean }; tokensRecorded?: { message?: string; model?: string; usage?: TokenUsage }; todoUpdated?: { items?: TodoItem[] }; sessionReverted?: { messageId?: string; undone?: boolean; files?: RevertedFile[] }; catalogUpdated?: { projectId?: string }; projectsUpdated?: Record<string, never>; serverStopping?: { reason?: string } }
+export type StreamFrame = { event?: StreamEvent; resync?: { lastSeq?: string } }
+export type ReadFileResult = { data: string; size: number; text: boolean; mime?: string }
 
-export interface ProjectTrustInfo {
-  canonicalPath: string
-  trust?: ProjectTrust | ""
-  detectedArtifacts?: string[]
-}
+export const bridgeTokenHeader = "x-hya-bridge-token", serverTokenEnv = "HYA_SERVER_TOKEN"
+export const bridgeTokenHeaders = (token?: string): Record<string, string> => (token ? { [bridgeTokenHeader]: token } : {})
+const enc = encodeURIComponent
 
-/** `McpServerStatus` (`GET /v2/mcp`): one configured MCP server. */
-export interface McpServerStatus {
-  name: string
-  /** `MCP_SERVER_STATE_DESIRED`, `_CONNECTED`, `_DISCONNECTED`, `_FAILED`. */
-  state?: string
-  /** Namespaced tools (`mcp__server__tool`) when connected. */
-  tools?: string[]
-  /** Set when `state` is `_FAILED`. */
-  error?: string
-  authRequired?: boolean
-}
-
-/** `ModelEffortPreference`: durable preference for a base provider/model. */
-export interface ModelEffortPreference {
-  providerId: string
-  modelId: string
-  effort?: string
-  updatedAt?: string
-}
-
-/** `AgentModelSelection`: a concrete provider/model pick. */
-export interface AgentModelSelection {
-  providerId?: string
-  modelId?: string
-}
-
-/** `AgentModelState` (`GET /v2/agent-models`): one agent's effective base model. */
-export interface AgentModelState {
-  agentId: string
-  description?: string
-  /** `primary` or `subagent`. */
-  mode?: string
-  hidden?: boolean
-  /** Direct model/category configuration is present; such agents cannot take a remembered preference. */
-  configured?: boolean
-  /** Whether an automatic remembered preference can be set. */
-  settable?: boolean
-  /** Retained preference, including stale or configured rows. */
-  preference?: AgentModelSelection
-  /** Whether the retained preference exactly matches the current catalog. */
-  preferenceAvailable?: boolean
-  effective?: AgentModelSelection
-  /** `AGENT_MODEL_SOURCE_SESSION`, `_CONFIGURED`, `_REMEMBERED`, `_DEFAULT`. */
-  source?: string
-  configuration?: AgentModelSelection
-  /** The owning config file (`config.yaml`, or a bundle's `config.yml`) that `SaveAgentModelConfiguration` writes; absent when none. */
-  configurationPath?: string
-  sessionOverride?: AgentModelSelection
-  /** The agent's own default thinking effort; absent: its model's default applies. */
-  effort?: string
-  /** `AGENT_EFFORT_SOURCE_PREFERENCE` (runtime), `_CONFIGURED` (`agents.<id>.reasoning`), `_AUTHORED` (bundle), `_NONE`. */
-  effortSource?: string
-}
-
-/** `SkillSummary` of `ListSkills` and `Bootstrap.skills`. */
-export interface SkillSummary {
-  /** Run as `/skill:<name>`. */
-  name: string
-  description?: string
-  /** `builtin`, `user`, `project`, or `bundle`; older backends say `builtin` for user skills. */
-  source?: string
-  /** The skill file (`<built-in>` for compiled-in skills). */
-  location?: string
-  /** The body after the frontmatter (the Skills view's details). */
-  content?: string
-  /** `disable-model-invocation: true`: left out of the model's skill index; only `/skill:<name>` runs it. */
-  disableModelInvocation?: boolean
-  /** The bundle (`hya/alpha`) or plugin (`plugin:toolbox`) that contributes it (`source: "bundle"`). */
-  bundleId?: string
-}
-
-/** `CatalogDiagnostic` of `ListSkillsResponse` / `ListCommandsResponse`: a file the catalog skipped or warns about. */
-export interface SkillDiagnostic {
-  /** The file it is about. */
-  path?: string
-  /** Skills: `invalid`, `missing_name`, `missing_description`, `collision`, `name`, `description_length`; commands: `reserved`, `invalid`. */
-  kind?: string
-  message: string
-}
-
-/** `CatalogDiagnostic` (the same shape for commands). */
-export type CatalogDiagnostic = SkillDiagnostic
-
-/** `ListSkills`: the skills of the scope, and the catalog's diagnostics. */
-export interface SkillListing {
-  skills: SkillSummary[]
-  diagnostics: SkillDiagnostic[]
-}
-
-export interface CommandSummary {
-  name: string
-  description?: string
-  argumentHint?: string
-  /** Where the command was discovered: `command` (custom/built-in) or `skill`. */
-  source?: string
-  /** `builtin`, `project`, `user`, or a skill's source (`bundle` too); absent on older backends. */
-  scope?: string
-}
-
-/**
- * A catalog read scoped to a session that the backend answered with 400 (a
- * backend older than the `session` parameter) or 404 (the session is gone,
- * e.g. deleted while the TUI had it open): read the directory's instead.
- */
-function sessionScopeRefused(error: unknown): boolean {
-  return error instanceof HttpError && (error.status === 400 || error.status === 404)
-}
-
-/** `ListCommands`: the commands of the scope, and the command files it skipped. */
-export interface CommandListing {
-  commands: CommandSummary[]
-  diagnostics: CatalogDiagnostic[]
-}
-
-export interface TodoItem {
-  id: string
-  content: string
-  status: string
-}
-
-export interface AgentSummary {
-  name: string
-  /** The agent's default model; `variant` is the configured `#effort` suffix. */
-  model?: { providerId?: string; modelId?: string; variant?: string }
-  /** One-line description shown in the `/agent` picker. */
-  description?: string
-  hidden?: boolean
-}
-
-/** `VcsStatus` (`GET /v2/vcs`): the status bar reads only `branch`. */
-export interface VcsStatus {
-  branch?: string
-  head?: string
-  dirty?: number
-  ahead?: number
-  behind?: number
-}
-
-export interface Bootstrap {
-  location?: { version?: string; directory?: string; pid?: number; hostname?: string }
-  agents?: AgentSummary[]
-  models?: ModelSummary[]
-  providers?: ProviderSummary[]
-  interactions?: Interaction[]
-  /** The startup list's `[Skills]` (state/startup.ts). */
-  skills?: SkillSummary[]
-  /** The startup list's `[Slash commands]` (`source: command`). */
-  commands?: CommandSummary[]
-  /** The startup list's `[Context]`: the `AGENTS.md` files a session here reads (absent on older backends). */
-  contextFiles?: { path: string; scope?: string; bytes?: string | number }[]
-}
-
-/** `HydrateTuiRequest` (`POST /v2/tui-hydrate`): single-round-trip TUI startup hydration. */
-export interface HydrateTuiRequest {
-  directory?: string
-  remote?: boolean
-  session?: string
-  resumeSession?: string
-  resumePicker?: boolean
-  continueSession?: boolean
-  tailMessages?: number
-  knownExtensions?: string[]
-  ensureProject?: boolean
-  createEphemeralIfNone?: boolean
-  unarchiveInitial?: boolean
-}
-
-/** `HydrateTuiResponse` (`POST /v2/tui-hydrate`). */
-export interface HydrateTuiResponse {
-  location?: { version?: string; directory?: string; pid?: number; hostname?: string }
-  trusted?: boolean
-  activeProject?: ProjectInfo
-  projectCreated?: boolean
-  trust?: ProjectTrustInfo[]
-  bootstrap?: Bootstrap
-  projects?: ProjectInfo[]
-  protocols?: ProviderProtocol[]
-  permissionModes?: PermissionModeInfo[]
-  commandDiagnostics?: CatalogDiagnostic[]
-  skillDiagnostics?: SkillDiagnostic[]
-  sessions?: SessionInfo[]
-  initialSession?: SessionInfo
-  initialSessionCreated?: boolean
-  initialSessionResumed?: boolean
-  initialSessionMissing?: string
-  initialMessages?: MessageInfo[]
-  hasOlderMessages?: boolean
-  olderMessagesCursor?: string
-  initialTodos?: { items?: TodoItem[] }
-  tuiExtensions?: unknown[]
-  bundles?: BundleSummary[]
-}
-
-/** One page of tail/reverse-paginated messages (`ListMessages` with `tail` or `before`). */
-export interface MessagePage {
-  messages: MessageInfo[]
-  hasMore: boolean
-  nextCursor?: string
-}
-
-export interface StreamEvent {
-  seq?: string
-  session?: string
-  messageStarted?: { message: string; role?: string }
-  messageFinished?: { message: string; finish?: string; cause?: string }
-  /** `tool` and `callId` are set for `kind: "tool_call"`. */
-  partStarted?: { message: string; part: string; kind?: string; tool?: string; callId?: string }
-  partAppended?: { message: string; part: string; textDelta?: string }
-  partDeleted?: { message: string; part: string }
-  partReplaced?: { message: string; part: string; text?: string }
-  partCompleted?: { message: string; part: string }
-  /** Attachment parts appended after the user's text (`docs/protocol/README.md` "Prompt attachments (images)"); fold by appending parts whose id is not already on the message. */
-  partsAdded?: { message: string; parts: MessagePart[] }
-  errorReported?: { message?: string; code?: string; errorMessage?: string }
-  /** A tool part's state; fields it does not carry are empty (fold without clearing). An empty `callId` marks a direct part overwrite. */
-  toolStateChanged?: { message: string; part: string } & Partial<ToolCallPart>
-  /** Bundle-owned extension event emitted on a session stream (`hya.v2`). */
-  extensionEvent?: { sessionId?: string; bundle?: string; kind?: string; payload?: unknown }
-  permissionRequested?: { interaction?: Interaction }
-  questionRequested?: { interaction?: Interaction }
-  interactionResolved?: { request?: string }
-  sessionGrantChanged?: { grant?: SessionGrant; change?: "SESSION_GRANT_CHANGE_CREATED" | "SESSION_GRANT_CHANGE_REVOKED" | "SESSION_GRANT_CHANGE_EXHAUSTED" | "SESSION_GRANT_CHANGE_UPDATED" }
-  /** Session metadata changed; `permissionMode` is set (root session only) when the tree's mode changed. `busy` (live-only, seq 0) mirrors `SessionInfo.busy` and is carried on root sessions' global-stream frames only (`docs/protocol/README.md` "Session list push"). */
-  sessionUpdated?: { title?: string; model?: string; agent?: string; background?: boolean; permissionMode?: string; archived?: boolean; busy?: boolean }
-  /** A root session was created (also a fork); global-stream only, durable (`docs/protocol/README.md` "Session list push"). */
-  sessionStarted?: { agent?: string; model?: string; workdir?: string }
-  /** A root session was deleted; global-stream only, live-only (the log is gone, so it is never replayed). `event.session` names the deleted session. */
-  sessionDeleted?: Record<string, never>
-  /**
-   * Part of the context was folded behind a summary (`docs/tui.md` "Notices"):
-   * `message` is the summary system message (the divider sits right before
-   * it), `foldedCount` the messages folded, `manual` a `/compact` (or
-   * `/summarize`) rather than a mid-turn threshold.
-   */
-  compactionApplied?: { untilSeq?: string; strategy?: string; message?: string; foldedCount?: number | string; manual?: boolean }
-  /** One provider call was billed (durable); `message` is empty for side calls (titles, summaries). */
-  tokensRecorded?: { message?: string; model?: string; usage?: TokenUsage }
-  /** The session's whole todo list after a todo tool changed it (durable). */
-  todoUpdated?: { items?: TodoItem[] }
-  /** A revert (`messageId` set) or its undo (`undone`, `messageId` empty) of the session (durable); re-read the session and its messages. */
-  sessionReverted?: { messageId?: string; undone?: boolean; files?: RevertedFile[] }
-  /**
-   * Live-only, empty `session`: a catalog changed — the provider/model
-   * catalog (a provider added/edited/refreshed, a key set/removed, or
-   * startup discovery finished; `projectId` empty or absent), or one
-   * Project's catalog tier (its roots changed or it was deleted; `projectId`
-   * names it). Arrives on the global stream and every session stream;
-   * re-read `GET /v2/models` / `GET /v2/providers` and the affected scope's
-   * catalogs (`docs/protocol/README.md` "Live and durable frames").
-   */
-  catalogUpdated?: { projectId?: string }
-  /**
-   * Live-only, empty `session`, global stream only: the Project list changed
-   * (a Project created/updated/deleted, a session added or removed, or a
-   * Project's `busy` flag flipped). Re-read `GET /v2/projects`.
-   */
-  projectsUpdated?: Record<string, never>
-  /**
-   * Live-only, empty `session`: the server is shutting down; the last frame
-   * of every stream. `reason` is `stop` (`hya server stop`: do not start
-   * another), `restart` (wait for the next one), or `signal` (treat like
-   * stop). A stream that ends without it lost its server unexpectedly
-   * (`docs/protocol/README.md` "Server shutdown").
-   */
-  serverStopping?: { reason?: string }
-}
-
-export interface StreamFrame {
-  event?: StreamEvent
-  resync?: { lastSeq?: string }
-}
-
-/** Decode SSE data blocks without assuming network chunks end on line boundaries. */
 export class SseDecoder {
-  private pending = ""
-  private data: string[] = []
-
+  private pending = ""; private data: string[] = []
   push(chunk: string): StreamFrame[] {
-    this.pending += chunk
-    const frames: StreamFrame[] = []
-    let end = this.pending.indexOf("\n")
-    while (end >= 0) {
-      const line = this.pending.slice(0, end).replace(/\r$/, "")
-      this.pending = this.pending.slice(end + 1)
-      if (line === "") {
-        if (this.data.length > 0) {
-          frames.push(JSON.parse(this.data.join("\n")) as StreamFrame)
-          this.data = []
-        }
-      } else if (line.startsWith("data:")) {
-        this.data.push(line.slice(5).replace(/^ /, ""))
-      }
-      end = this.pending.indexOf("\n")
+    this.pending += chunk; const frames: StreamFrame[] = []
+    for (let end = this.pending.indexOf("\n"); end >= 0; end = this.pending.indexOf("\n")) {
+      const line = this.pending.slice(0, end).replace(/\r$/, ""); this.pending = this.pending.slice(end + 1)
+      if (line === "") { if (this.data.length) { frames.push(JSON.parse(this.data.join("\n")) as StreamFrame); this.data = [] } }
+      else if (line.startsWith("data:")) this.data.push(line.slice(5).replace(/^ /, ""))
     }
     return frames
   }
 }
-
-export interface ApiCommand {
-  method: string
-  path: string
-  body?: unknown
-}
-
-export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
-
-/**
- * The header carrying a relay bridge's per-bridge token (`hya bridge`'s
- * readiness `token`; docs/relay.md). The bridge refuses a connection whose
- * first request lacks it (401 `unauthenticated`); a server ignores it.
- */
-export const bridgeTokenHeader = "x-hya-bridge-token"
-
-/**
- * The environment variable bare `hya --connect` passes its bridge's token
- * in (never argv). app/run.tsx reads it and removes it at startup.
- */
-export const serverTokenEnv = "HYA_SERVER_TOKEN"
-
-/** `{ x-hya-bridge-token }` when `token` is set, else nothing. */
-export function bridgeTokenHeaders(token: string | undefined): Record<string, string> {
-  return token ? { [bridgeTokenHeader]: token } : {}
-}
-
-/** An HTTP failure with its status preserved for optional v2 capabilities. */
-export class HttpError extends Error {
-  /** `detail` is the server's `code: message` (or `HTTP <status>`), without the method and path. */
-  constructor(readonly status: number, method: string, path: string, readonly detail: string) {
-    super(`${method} ${path}: ${detail}`)
-    this.name = "HttpError"
-  }
-}
-
-/** Parse one command-view request; never allow a remote URL or non-v2 path. */
-export function parseApiCommand(input: string): ApiCommand {
-  const match = /^\/api\s+(GET|POST|PUT|PATCH|DELETE)\s+(\/v2\/\S+)(?:\s+([\s\S]+))?$/i.exec(input.trim())
-  if (!match) throw new Error("Usage: /api METHOD /v2/path [JSON object]")
-  const method = match[1]?.toUpperCase() ?? ""
-  const path = match[2] ?? ""
-  if (method === "GET" && match[3]) throw new Error("GET requests cannot have a JSON body")
-  const body = match[3] ? JSON.parse(match[3]) as unknown : undefined
-  return { method, path, ...(body === undefined ? {} : { body }) }
-}
-
-/** `ReadFile`'s answer as the TUI uses it. */
-export interface ReadFileResult {
-  /** Standard base64 of the bytes read. */
-  data: string
-  /** Bytes read (at most the request's `maxBytes`). */
-  size: number
-  /** Whether the bytes decode as UTF-8. */
-  text: boolean
-  /** The server's guessed MIME type. */
-  mime?: string
+export class HttpError extends Error { constructor(readonly status: number, method: string, path: string, readonly detail: string) { super(`${method} ${path}: ${detail}`); this.name = "HttpError" } }
+export function parseApiCommand(input: string): { method: string; path: string; body?: unknown } {
+  const m = /^\/api\s+(GET|POST|PUT|PATCH|DELETE)\s+(\/v2\/\S+)(?:\s+([\s\S]+))?$/i.exec(input.trim())
+  if (!m) throw new Error("Usage: /api METHOD /v2/path [JSON object]")
+  const method = m[1]!.toUpperCase(), path = m[2]!; if (method === "GET" && m[3]) throw new Error("GET requests cannot have a JSON body")
+  return { method, path, ...(m[3] ? { body: JSON.parse(m[3]) as unknown } : {}) }
 }
 
 export class HyaClient {
-  private base: string
-  private scope: string
-  private bridgeToken: string | undefined
-  private workspaceFilesMissing = false
+  private base: string; private scope: string; private bridgeToken: string | undefined; private workspaceFilesMissing = false
+  constructor(baseUrl: string, directory: string, private readonly fetcher: FetchLike = fetch, token?: string) { this.base = baseUrl.replace(/\/+$/, ""); this.scope = directory; this.bridgeToken = token || undefined }
+  get directory() { return this.scope }; setDirectory(d: string) { this.scope = d }
+  get baseUrl() { return this.base }; get token() { return this.bridgeToken }
+  setBaseUrl(baseUrl: string, token?: string) { this.base = baseUrl.replace(/\/+$/, ""); this.bridgeToken = token || undefined; this.workspaceFilesMissing = false }
+  private scoped = (p: string, s = this.scope) => s ? `${p}${p.includes("?") ? "&" : "?"}directory=${enc(s)}` : p
+  private dirBody = () => this.scope ? { directory: this.scope } : {}
+  private get = <T>(p: string, s?: AbortSignal) => this.request<T>("GET", p, undefined, s)
+  private post = <T>(p: string, b: unknown = {}, s?: AbortSignal) => this.request<T>("POST", p, b, s)
+  private put = <T>(p: string, b: unknown, s?: AbortSignal) => this.request<T>("PUT", p, b, s)
+  private patch = <T>(p: string, b: unknown) => this.request<T>("PATCH", p, b)
+  private del = <T = void>(p: string, s?: AbortSignal) => this.request<T>("DELETE", p, undefined, s)
 
-  /** `token`: the relay bridge's token when `baseUrl` is a bridge (sent as `x-hya-bridge-token`). */
-  constructor(
-    baseUrl: string,
-    directory: string,
-    private readonly fetcher: FetchLike = fetch,
-    token?: string,
-  ) {
-    this.base = baseUrl.replace(/\/+$/, "")
-    this.scope = directory
-    this.bridgeToken = token || undefined
-  }
-
-  /**
-   * The directory scope: the `directory` field of every scoped call (a query
-   * parameter on GETs, a body field otherwise: files, VCS, catalogs,
-   * bootstrap, agent models). Empty sends no scope (a remote start before a
-   * Project is chosen: the local `--dir` means nothing on the remote
-   * backend). It follows the active Project (app/controller.ts
-   * `switchProject`). The server refuses the removed `x-hya-directory`
-   * header, so no call sends it.
-   */
-  get directory(): string { return this.scope }
-
-  /** Change the directory scope of every later scoped call. */
-  setDirectory(directory: string): void { this.scope = directory }
-
-  /** The server's base URL (`/status`). */
-  get baseUrl(): string { return this.base }
-
-  /** The relay bridge token sent with every call, if any. */
-  get token(): string | undefined { return this.bridgeToken }
-
-  /**
-   * Move every later call to another server (the database's next daemon,
-   * app/reconnect.ts; a relay bridge, `/connect-remote`). The token belongs
-   * to one bridge URL: it is replaced, and cleared when not given.
-   */
-  setBaseUrl(baseUrl: string, token?: string): void {
-    this.base = baseUrl.replace(/\/+$/, "")
-    this.bridgeToken = token || undefined
-    this.workspaceFilesMissing = false
-  }
-
-  /**
-   * `path` with the `directory` query parameter of a scoped GET: `scope`
-   * (default: the client's scope); unchanged for an empty scope.
-   */
-  private scoped(path: string, scope: string = this.directory): string {
-    if (!scope) return path
-    return `${path}${path.includes("?") ? "&" : "?"}directory=${encodeURIComponent(scope)}`
-  }
-
-  /**
-   * One v2 call; `signal` aborts it (the Provider View's Esc on a running
-   * call). A scoped rpc names its scope in `path` or `body` (`directory`).
-   */
   async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-    if (!path.startsWith("/v2/") || path.startsWith("//")) {
-      throw new Error("API path must start with /v2/")
-    }
-    const response = await this.fetcher(`${this.base}${path}`, {
-      method,
-      headers: {
-        ...bridgeTokenHeaders(this.bridgeToken),
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
-      },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      ...(signal ? { signal } : {}),
-    })
-    if (response.headers.get("content-type")?.includes("text/event-stream")) {
-      await response.body?.cancel()
-      throw new Error("This endpoint streams events; open a session to view its live updates")
-    }
-    const bodyText = await response.text()
-    let payload: unknown = null
-    if (bodyText) {
-      try {
-        payload = JSON.parse(bodyText) as unknown
-      } catch {
-        if (response.ok) throw new Error(`${method} ${path}: invalid JSON response`)
-      }
-    }
-    if (!response.ok) {
-      const envelope = payload && typeof payload === "object"
-        ? payload as { error?: { code?: string; message?: string } }
-        : null
-      const error = envelope?.error
-      const detail = error?.code
-        ? `${error.code}: ${error.message ?? response.statusText}`
-        : `HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ""}`
-      throw new HttpError(response.status, method, path, detail)
-    }
+    if (!path.startsWith("/v2/") || path.startsWith("//")) throw new Error("API path must start with /v2/")
+    const res = await this.fetcher(`${this.base}${path}`, { method, headers: { ...bridgeTokenHeaders(this.bridgeToken), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), ...(signal ? { signal } : {}) })
+    if (res.headers.get("content-type")?.includes("text/event-stream")) { await res.body?.cancel(); throw new Error("This endpoint streams events; open a session to view its live updates") }
+    const text = await res.text(); let payload: unknown = null
+    if (text) { try { payload = JSON.parse(text) } catch { if (res.ok) throw new Error(`${method} ${path}: invalid JSON response`) } }
+    if (!res.ok) { const err = payload && typeof payload === "object" ? (payload as { error?: { code?: string; message?: string } }).error : undefined; throw new HttpError(res.status, method, path, err?.code ? `${err.code}: ${err.message ?? res.statusText}` : `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`) }
     return payload as T
   }
-
-  /**
-   * `CreateSession` for a new root session placed as `placement` says
-   * (`SessionPlacement`). `ephemeral`: the daemon deletes the session while
-   * it is still unused once no client watches it (the TUI's sessions on
-   * connect and `/new`; docs/protocol/README.md "Ephemeral sessions").
-   */
-  async createSession(agent: string, model: string, placement: SessionPlacement, options: { ephemeral?: boolean } = {}): Promise<SessionInfo> {
-    const where = placement.temporary
-      ? { kind: "SESSION_KIND_TEMPORARY" }
-      : {
-          kind: "SESSION_KIND_PROJECT",
-          ...(placement.projectId ? { projectId: placement.projectId } : {}),
-          ...(placement.workdir ? { workdir: placement.workdir } : {}),
-        }
-    const result = await this.request<{ session: SessionInfo }>("POST", "/v2/sessions", {
-      agent,
-      model,
-      ...where,
-      ...(options.ephemeral ? { ephemeral: true } : {}),
-    })
-    return result.session
+  private async paginate<T>(path: string, field: string, extra = "", scoped = false): Promise<{ rows: T[]; diagnostics: CatalogDiagnostic[] }> {
+    const rows: T[] = []; let diagnostics: CatalogDiagnostic[] | undefined
+    for (let cursor = "", i = 0; i < 100; i++) {
+      const q = `page.limit=500${cursor ? `&page.cursor=${enc(cursor)}` : ""}${extra}`
+      const res = await this.get<Record<string, unknown> & { diagnostics?: CatalogDiagnostic[]; page?: PageInfo }>(scoped ? this.scoped(`${path}?${q}`) : `${path}?${q}`)
+      if (Array.isArray(res[field])) rows.push(...res[field] as T[]); diagnostics ??= res.diagnostics ?? []
+      if (!res.page?.hasMore) return { rows, diagnostics }; if (!res.page.nextCursor || res.page.nextCursor === cursor) throw new Error("Server returned an invalid page cursor"); cursor = res.page.nextCursor
+    }
+    throw new Error("Too many result pages")
   }
-
-  async createTurn(session: string, text: string, attachments?: PromptAttachment[]): Promise<TurnInfo> {
-    const result = await this.request<{ turn: TurnInfo }>(
-      "POST",
-      `/v2/sessions/${encodeURIComponent(session)}/turns`,
-      { prompt: { text, ...(attachments?.length ? { attachments } : {}) } },
-    )
-    return result.turn
-  }
-
-  /**
-   * Run `command` as a shell turn (`ShellTurn`: the builtin shell tool, no
-   * model round). The call returns when the command has finished; the
-   * returned id is the shell turn's assistant message.
-   */
-  async createShellTurn(session: string, command: string, agent: string, model?: { providerId?: string; modelId?: string }): Promise<TurnInfo> {
-    const result = await this.request<{ turn: TurnInfo }>(
-      "POST",
-      `/v2/sessions/${encodeURIComponent(session)}/turns`,
-      { shell: { command, agent, ...(model?.providerId && model.modelId ? { model: { providerId: model.providerId, modelId: model.modelId } } : {}) } },
-    )
-    return result.turn
-  }
-
-  private async workspaceFileRequest<T>(path: string, query: Record<string, string>, scope: string, signal?: AbortSignal): Promise<T | undefined> {
+  private listAll = <T>(p: string, f: string, ex = "", sc = false) => this.paginate<T>(p, f, ex, sc).then((r) => r.rows)
+  private catalogPages = async <T>(p: string, f: string, s?: string) => { try { return await this.paginate<T>(p, f, s ? `&session=${enc(s)}` : "", true) } catch (e) { if (!s || !(e instanceof HttpError && (e.status === 400 || e.status === 404))) throw e; return this.paginate<T>(p, f, "", true) } }
+  private async wsFile<T>(path: string, query: Record<string, string>, scope: string, signal?: AbortSignal): Promise<T | undefined> {
     if (this.workspaceFilesMissing) return undefined
-    const target = buildBundleApiUrlPath("hya/workspace-files", path, {
-      query: { ...query, ...(scope ? { directory: scope } : {}) },
-    })
-    if (!target.ok) throw new Error(target.error)
-    const backend = this.base
-    try {
-      return await this.request<T>("GET", target.urlPath, undefined, signal)
-    } catch (error) {
-      if (error instanceof HttpError && error.status === 404 && error.detail.startsWith("bundle_api_not_found:")) {
-        if (backend === this.base) this.workspaceFilesMissing = true
-        return undefined
-      }
-      throw error
-    }
-  }
-
-  /** Relative paths under the `--dir` scope matching a glob. */
-  async findFiles(pattern: string, limit: number): Promise<string[]> {
-    const result = await this.workspaceFileRequest<{ paths?: string[] }>(
-      "/fs/find", { pattern, limit: String(limit) }, this.directory,
-    )
-    return result?.paths ?? []
-  }
-
-  /**
-   * One file on the backend, `path` relative
-   * to `directory` (default: the client's scope) or absolute inside it; the
-   * server refuses a path that escapes the scope. `maxBytes` caps what is
-   * read. `data` is standard base64. An absent workspace-files bundle
-   * returns undefined.
-   */
-  async readFile(path: string, options: { directory?: string; maxBytes?: number; signal?: AbortSignal } = {}): Promise<ReadFileResult | undefined> {
-    const scope = options.directory ?? this.directory
-    const query = { path, ...(options.maxBytes ? { maxBytes: String(options.maxBytes) } : {}) }
-    const result = await this.workspaceFileRequest<{ content?: string; text?: boolean; mime?: string }>("/fs/read", query, scope, options.signal)
-    if (!result) return undefined
-    const data = result.content ?? ""
-    return { data, size: Buffer.from(data, "base64").byteLength, text: result.text === true, ...(result.mime ? { mime: result.mime } : {}) }
-  }
-
-  async createCommandTurn(session: string, command: string, argumentsText: string): Promise<TurnInfo> {
-    const result = await this.request<{ turn: TurnInfo }>(
-      "POST",
-      `/v2/sessions/${encodeURIComponent(session)}/turns`,
-      { command: { command, arguments: argumentsText } },
-    )
-    return result.turn
-  }
-
-  bootstrap(): Promise<Bootstrap> {
-    return this.request("GET", this.scoped("/v2/bootstrap"))
-  }
-
-  /**
-   * `Process.HydrateTui` (`POST /v2/tui-hydrate`): single-round-trip startup
-   * snapshot (trust, project, catalogs, sessions, initial session + tail
-   * messages, todos, extensions, bundles). Returns `undefined` when an older
-   * backend does not implement the route (404/405/501) so startup falls back.
-   */
-  async hydrateTui(request: HydrateTuiRequest): Promise<HydrateTuiResponse | undefined> {
-    try {
-      return await this.request<HydrateTuiResponse>("POST", "/v2/tui-hydrate", request)
-    } catch (error) {
-      if (error instanceof HttpError && (error.status === 404 || error.status === 405 || error.status === 501)) return undefined
-      throw error
-    }
-  }
-
-  /** Every page of a list rpc; `scoped`: name the client's scope (`directory`). */
-  private async listAll<T>(path: string, field: string, extraQuery = "", scoped = false): Promise<T[]> {
-    const rows: T[] = []
-    let cursor = ""
-    for (let pageNumber = 0; pageNumber < 100; pageNumber++) {
-      const query = `page.limit=500${cursor ? `&page.cursor=${encodeURIComponent(cursor)}` : ""}${extraQuery}`
-      const result = await this.request<Record<string, unknown> & { page?: PageInfo }>("GET", scoped ? this.scoped(`${path}?${query}`) : `${path}?${query}`)
-      const pageRows = result[field]
-      if (Array.isArray(pageRows)) rows.push(...pageRows as T[])
-      if (!result.page?.hasMore) return rows
-      if (!result.page.nextCursor || result.page.nextCursor === cursor) throw new Error("Server returned an invalid page cursor")
-      cursor = result.page.nextCursor
-    }
-    throw new Error("Too many result pages")
-  }
-
-  /**
-   * `ListSessions`; `projectId` restricts it to that Project's sessions (root
-   * and subagent); archived root sessions only with `includeArchived` (the
-   * server leaves them out by default).
-   */
-  async listSessions(filter: { projectId?: string; includeArchived?: boolean } = {}): Promise<SessionInfo[]> {
-    const query = (filter.projectId ? `&projectId=${encodeURIComponent(filter.projectId)}` : "") + (filter.includeArchived ? "&includeArchived=true" : "")
-    return this.listAll("/v2/sessions", "sessions", query)
-  }
-
-  /** `ListProjects` (`GET /v2/projects`): every non-archived Project, most recently updated first. */
-  async listProjects(): Promise<ProjectInfo[]> {
-    return this.listAll("/v2/projects", "projects")
-  }
-
-  /** `GetProject` (`GET /v2/projects/{id}`). */
-  async getProject(id: string): Promise<ProjectInfo> {
-    return this.request("GET", `/v2/projects/${encodeURIComponent(id)}`)
-  }
-
-  /** `CreateProject` (`POST /v2/projects`): absolute roots, primary first. */
-  async createProject(body: { name: string; roots: string[] }): Promise<ProjectInfo> {
-    return this.request("POST", "/v2/projects", body)
-  }
-
-  /** `UpdateProject` (`PATCH /v2/projects/{id}`): rename and/or replace the whole root list. */
-  async updateProject(id: string, patch: { name?: string; roots?: string[] }): Promise<ProjectInfo> {
-    return this.request("PATCH", `/v2/projects/${encodeURIComponent(id)}`, patch)
-  }
-
-  /** `DeleteProject` (`DELETE /v2/projects/{id}`); `failed_precondition` while a live root session belongs to it. */
-  async deleteProject(id: string): Promise<void> {
-    await this.request("DELETE", `/v2/projects/${encodeURIComponent(id)}`)
-  }
-
-  /** `ResolveProject` (`GET /v2/projects/resolve?path=`): the Project containing `path` (longest root wins), else `undefined`. */
-  async resolveProject(path: string): Promise<ProjectInfo | undefined> {
-    const result = await this.request<{ project?: ProjectInfo }>("GET", `/v2/projects/resolve?path=${encodeURIComponent(path)}`)
-    return result?.project ?? undefined
-  }
-
-  getProjectTrust(path: string): Promise<ProjectTrustInfo> {
-    return this.request("GET", `/v2/projects/trust?path=${encodeURIComponent(path)}`)
-  }
-
-  setProjectTrust(path: string, trust: ProjectTrust): Promise<{ canonicalPath: string; trust: ProjectTrust }> {
-    return this.request("PUT", "/v2/projects/trust", { path, trust })
-  }
-
-  /** `EnsureProjectForPath`: the Project containing `path`, else a new one rooted at it. */
-  async ensureProjectForPath(path: string): Promise<{ project: ProjectInfo; created: boolean }> {
-    const result = await this.request<{ project: ProjectInfo; created?: boolean }>("POST", "/v2/projects/ensure", { path })
-    return { project: result.project, created: result.created === true }
-  }
-
-  async listMessages(session: string): Promise<MessageInfo[]> {
-    return this.listAll(`/v2/sessions/${encodeURIComponent(session)}/messages`, "messages")
-  }
-
-  /**
-   * Tail or reverse-paginated `ListMessages`:
-   * - `{ tail }`: last `tail` messages in append order, with `hasMore` + `nextCursor` pointing to older history.
-   * - `{ before, limit }`: up to `limit` messages strictly before `before`, in append order.
-   */
-  async listMessagesTail(session: string, options: { tail?: number; before?: string; limit?: number } = {}): Promise<MessagePage> {
-    const params: string[] = []
-    if (options.before) {
-      params.push(`before=${encodeURIComponent(options.before)}`)
-      params.push(`page.limit=${options.limit ?? 50}`)
-    } else if (options.tail && options.tail > 0) {
-      params.push(`tail=${Math.floor(options.tail)}`)
-    } else {
-      params.push(`page.limit=${options.limit ?? 500}`)
-    }
-    const result = await this.request<{ messages?: MessageInfo[]; page?: PageInfo }>(
-      "GET",
-      `/v2/sessions/${encodeURIComponent(session)}/messages?${params.join("&")}`,
-    )
-    return {
-      messages: result.messages ?? [],
-      hasMore: result.page?.hasMore === true,
-      ...(result.page?.nextCursor ? { nextCursor: result.page.nextCursor } : {}),
-    }
-  }
-
-  async listInteractions(): Promise<Interaction[]> {
-    return this.listAll("/v2/interactions", "interactions")
-  }
-
-  async listModels(): Promise<ModelSummary[]> {
-    return this.listAll("/v2/models", "models")
-  }
-
-  /** `ListAgents` (`GET /v2/agents`): the `/agent` picker's rows (state/catalog.ts `agentRows`). */
-  async listAgents(): Promise<AgentSummary[]> {
-    return this.listAll("/v2/agents", "agents", "", true)
-  }
-
-  async listProviders(): Promise<ProviderSummary[]> {
-    return this.listAll("/v2/providers", "providers")
-  }
-
-  /** `ListProvidersResponse.protocols`: the kinds the add-provider wizard offers (every page carries them, so one row is read). */
-  async listProviderProtocols(): Promise<ProviderProtocol[]> {
-    const result = await this.request<{ protocols?: ProviderProtocol[] }>("GET", "/v2/providers?page.limit=1")
-    return result.protocols ?? []
-  }
-  /** `ListBundles`: the scope's bundles (user, the directory's project bundles, first-party). */
-  async listBundles(): Promise<BundleSummary[]> {
-    const result = await this.request<{ bundles?: BundleSummary[] }>("GET", this.scoped("/v2/bundles"))
-    if (result.bundles?.some((bundle) => bundle.id === "hya/workspace-files" && bundle.enabled)) {
-      this.workspaceFilesMissing = false
-    }
-    return result.bundles ?? []
-  }
-
-  /** `RefreshBundles`: publish disk edits before reloading catalogs. Shared by HTTP and gRPC. */
-  async refreshBundles(signal?: AbortSignal, session?: string): Promise<void> {
-    const result = await this.request<{ errors?: Array<{ bundleId: string; message: string }> }>("POST", "/v2/bundles:refresh", { directory: this.directory, session }, signal)
-    if (result.errors?.length) throw new Error(result.errors.map((error) => `${error.bundleId}: ${error.message}`).join("; "))
-  }
-
-  /** `InstallBundle`: a `.hyabundle` at an absolute path on the backend's machine; `project` installs into the scope directory's `.hya/bundles`. */
-  async installBundle(path: string, project: boolean, signal?: AbortSignal): Promise<void> {
-    await this.request("POST", "/v2/bundles:install", { directory: this.directory, path, project }, signal)
-  }
-
-  /** `UninstallBundle`: from the user registry, or (`project`) the scope directory's `.hya/bundles`. */
-  async uninstallBundle(bundleId: string, project: boolean, signal?: AbortSignal): Promise<void> {
-    await this.request("POST", "/v2/bundles:uninstall", { directory: this.directory, bundleId, project }, signal)
-  }
-
-  /** `SetBundleEnabled`: enable or disable a bundle id in every scope. */
-  async setBundleEnabled(bundleId: string, enabled: boolean, signal?: AbortSignal): Promise<void> {
-    await this.request("POST", "/v2/bundles:set-enabled", { directory: this.directory, bundleId, enabled }, signal)
-  }
-
-  async listCommands(session?: string): Promise<CommandSummary[]> {
-    return (await this.listCommandCatalog(session)).commands
-  }
-
-  /**
-   * `ListCommands` of the client's scope with the diagnostics. `session`
-   * lists what that session's command turns expand against (its agent's
-   * bundle skills included); a backend that refuses the parameter (400,
-   * older than it) or no longer has the session (404, deleted meanwhile)
-   * answers for the directory instead.
-   */
-  async listCommandCatalog(session?: string): Promise<CommandListing> {
-    try {
-      const { rows, diagnostics } = await this.catalogPages<CommandSummary>("/v2/commands", "commands", session)
-      return { commands: rows, diagnostics }
-    } catch (error) {
-      if (!session || !sessionScopeRefused(error)) throw error
-      const { rows, diagnostics } = await this.catalogPages<CommandSummary>("/v2/commands", "commands")
-      return { commands: rows, diagnostics }
-    }
-  }
-
-  /** Every page of a scoped catalog list (`commands` or `skills`), with the diagnostics of its first page. */
-  private async catalogPages<T>(path: string, field: string, session?: string): Promise<{ rows: T[]; diagnostics: CatalogDiagnostic[] }> {
-    const rows: T[] = []
-    let diagnostics: CatalogDiagnostic[] | undefined
-    let cursor = ""
-    for (let pageNumber = 0; pageNumber < 100; pageNumber++) {
-      const query = `page.limit=500${cursor ? `&page.cursor=${encodeURIComponent(cursor)}` : ""}${session ? `&session=${encodeURIComponent(session)}` : ""}`
-      const result = await this.request<Record<string, unknown> & { diagnostics?: CatalogDiagnostic[]; page?: PageInfo }>("GET", this.scoped(`${path}?${query}`))
-      const pageRows = result[field]
-      if (Array.isArray(pageRows)) rows.push(...pageRows as T[])
-      diagnostics ??= result.diagnostics ?? []
-      if (!result.page?.hasMore) return { rows, diagnostics }
-      if (!result.page.nextCursor || result.page.nextCursor === cursor) throw new Error("Server returned an invalid page cursor")
-      cursor = result.page.nextCursor
-    }
-    throw new Error("Too many result pages")
-  }
-
-  /**
-   * `ListSkills` (`GET /v2/skills`) of the client's scope: every page of
-   * skills and the diagnostics (repeated on each page; the first one is
-   * kept). `session` lists what that session's agent can load instead
-   * (bundle and plugin skills included); a backend that refuses the
-   * parameter (400) or no longer has the session (404) answers for the
-   * directory.
-   */
-  async listSkills(session?: string): Promise<SkillListing> {
-    try {
-      const { rows, diagnostics } = await this.catalogPages<SkillSummary>("/v2/skills", "skills", session)
-      return { skills: rows, diagnostics }
-    } catch (error) {
-      if (!session || !sessionScopeRefused(error)) throw error
-      const { rows, diagnostics } = await this.catalogPages<SkillSummary>("/v2/skills", "skills")
-      return { skills: rows, diagnostics }
-    }
-  }
-
-  /** `SetProviderAuth` (`PUT /v2/auth/{id}`): save a key (applies live); `discovery` when the model list was fetched too. */
-  async setProviderKey(provider: string, key: string, signal?: AbortSignal): Promise<{ status?: string; provider?: ProviderInfo; discovery?: DiscoveryOutcome }> {
-    return this.request("PUT", `/v2/auth/${encodeURIComponent(provider)}`, { apiKey: key }, signal)
-  }
-
-  /** `RemoveProviderAuth` (`DELETE /v2/auth/{id}`): delete the saved key (applies live). */
-  async removeProviderKey(provider: string, signal?: AbortSignal): Promise<void> {
-    await this.request("DELETE", `/v2/auth/${encodeURIComponent(provider)}`, undefined, signal)
-  }
-
-  /** `UpsertProvider` (`PUT /v2/providers/{id}`): write kind / base URL to config.yaml, save a non-empty key, fetch the models. */
-  async upsertProvider(provider: string, body: { kind: string; baseUrl: string; apiKey?: string }, signal?: AbortSignal): Promise<ProviderUpdate> {
-    return this.request("PUT", `/v2/providers/${encodeURIComponent(provider)}`, body, signal)
-  }
-
-  /** `RefreshProvider` (`POST /v2/providers/{id}/refresh`): fetch the remote model list into the model cache. */
-  async refreshProvider(provider: string, signal?: AbortSignal): Promise<ProviderUpdate> {
-    return this.request("POST", `/v2/providers/${encodeURIComponent(provider)}/refresh`, {}, signal)
-  }
-
-  /** `SetProviderModel` (`PUT /v2/providers/{id}/models`): write one model entry into config.yaml. */
-  async setProviderModel(provider: string, model: ProviderModelPatch, signal?: AbortSignal): Promise<ProviderUpdate> {
-    return this.request("PUT", `/v2/providers/${encodeURIComponent(provider)}/models`, model, signal)
-  }
-
-  /** `RemoveProviderModel` (`DELETE /v2/providers/{id}/models?modelId=`): delete a model's config.yaml entry. */
-  async removeProviderModel(provider: string, modelId: string, signal?: AbortSignal): Promise<ProviderUpdate> {
-    return this.request("DELETE", `/v2/providers/${encodeURIComponent(provider)}/models?modelId=${encodeURIComponent(modelId)}`, undefined, signal)
-  }
-
-  /** `TestProviderModel` (`POST /v2/providers/{id}/test`): one `hi` with 1 output token (16 on Responses routes), up to 60 s. */
-  async testProviderModel(provider: string, modelId: string, signal?: AbortSignal): Promise<ProviderTestResponse> {
-    return this.request("POST", `/v2/providers/${encodeURIComponent(provider)}/test`, { modelId }, signal)
-  }
-
-  /** `GetVcsDiff` (`GET /v2/vcs/diff`): `git diff HEAD` plus untracked files, as one unified-diff text; `""` outside a git repo. */
-  async getVcsDiff(): Promise<string> {
-    const result = await this.request<{ diff?: string }>("GET", this.scoped("/v2/vcs/diff"))
-    return result.diff ?? ""
-  }
-
-  /** `GetMcpStatus` (`GET /v2/mcp`): every configured MCP server's status. */
-  async getMcpStatus(): Promise<McpServerStatus[]> {
-    const result = await this.request<{ servers?: McpServerStatus[] }>("GET", `/v2/mcp?directory=${encodeURIComponent(this.directory)}`)
-    return result.servers ?? []
-  }
-
-  /** `ConnectMcp` (`POST /v2/mcp/{name}/connect`). */
-  async connectMcp(name: string, signal?: AbortSignal): Promise<McpServerStatus> {
-    return this.request("POST", `/v2/mcp/${encodeURIComponent(name)}/connect`, { directory: this.directory, name }, signal)
-  }
-
-  /** `DisconnectMcp` (`POST /v2/mcp/{name}/disconnect`). */
-  async disconnectMcp(name: string, signal?: AbortSignal): Promise<McpServerStatus> {
-    return this.request("POST", `/v2/mcp/${encodeURIComponent(name)}/disconnect`, { directory: this.directory, name }, signal)
-  }
-
-  /** `StartMcpAuth` (`POST /v2/mcp/{name}/auth`): the URL to open in a browser. */
-  async startMcpAuth(name: string, signal?: AbortSignal): Promise<{ authorizationUrl?: string }> {
-    return this.request("POST", `/v2/mcp/${encodeURIComponent(name)}/auth`, { directory: this.directory, name }, signal)
-  }
-
-  /** `CompleteMcpAuth` (`POST /v2/mcp/{name}/auth/complete`) with the callback code. */
-  async completeMcpAuth(name: string, code: string, signal?: AbortSignal): Promise<McpServerStatus> {
-    return this.request("POST", `/v2/mcp/${encodeURIComponent(name)}/auth/complete`, { directory: this.directory, name, code }, signal)
-  }
-
-  /** `RemoveMcpAuth` (`DELETE /v2/mcp/{name}/auth`): delete stored credentials. */
-  async removeMcpAuth(name: string, signal?: AbortSignal): Promise<void> {
-    await this.request("DELETE", `/v2/mcp/${encodeURIComponent(name)}/auth?directory=${encodeURIComponent(this.directory)}`, undefined, signal)
-  }
-
-  /** `ListSavedRules` (`GET /v2/permissions/rules`): saved permission decisions, stable id order. */
-  async listSavedRules(): Promise<SavedRule[]> {
-    return this.listAll("/v2/permissions/rules", "rules", `&directory=${encodeURIComponent(this.directory)}`)
-  }
-
-  async listSessionGrants(session: string): Promise<SessionGrant[]> {
-    return this.listAll("/v2/permissions/grants", "grants", `&session=${encodeURIComponent(session)}`)
-  }
-
-  async revokeSessionGrant(session: string, id: string, signal?: AbortSignal): Promise<{ revoked?: boolean }> {
-    return this.request("DELETE", `/v2/permissions/grants/${encodeURIComponent(id)}?session=${encodeURIComponent(session)}`, undefined, signal)
-  }
-
-  /** `DeleteSavedRule` (`DELETE /v2/permissions/rules/{rule}`). */
-  async deleteSavedRule(id: string, signal?: AbortSignal): Promise<void> {
-    await this.request("DELETE", `/v2/permissions/rules/${encodeURIComponent(id)}?directory=${encodeURIComponent(this.directory)}`, undefined, signal)
-  }
-
-  /** `ListAgentModels` (`GET /v2/agent-models`): effective base model of every catalog agent. */
-  async listAgentModels(session?: string): Promise<AgentModelState[]> {
-    const query = session ? `?session=${encodeURIComponent(session)}` : ""
-    const result = await this.request<{ agents?: AgentModelState[] }>("GET", this.scoped(`/v2/agent-models${query}`))
-    return result.agents ?? []
-  }
-
-  /** `SetAgentModel` (`PUT /v2/agent-models/{agentId}`); an absent `preference` clears it. */
-  async setAgentModel(agentId: string, preference: AgentModelSelection | undefined, session?: string, signal?: AbortSignal): Promise<AgentModelState> {
-    return this.request("PUT", `/v2/agent-models/${encodeURIComponent(agentId)}`, {
-      ...(this.directory ? { directory: this.directory } : {}),
-      ...(session ? { session } : {}),
-      ...(preference ? { preference } : {}),
-    }, signal)
-  }
-
-  /** `SaveAgentModelConfiguration` (`PUT /v2/agent-models/{agentId}/configuration`): write the agent's model into its owning config file; absent `model` clears it. */
-  async saveAgentModelConfiguration(agentId: string, model: AgentModelSelection | undefined, signal?: AbortSignal): Promise<AgentModelState> {
-    return this.request("PUT", `/v2/agent-models/${encodeURIComponent(agentId)}/configuration`, {
-      ...(this.directory ? { directory: this.directory } : {}),
-      ...(model ? { model } : {}),
-    }, signal)
-  }
-
-  /** `ListModelEffortPreferences` (`GET /v2/model-effort-preferences`). */
-  async listModelEffortPreferences(): Promise<ModelEffortPreference[]> {
-    const result = await this.request<{ preferences?: ModelEffortPreference[] }>("GET", this.scoped("/v2/model-effort-preferences"))
-    return result.preferences ?? []
-  }
-
-  /** `SetModelEffortPreference`; an empty effort clears the durable preference. */
-  async setModelEffortPreference(providerId: string, modelId: string, effort: string, signal?: AbortSignal): Promise<ModelEffortPreference> {
-    return this.request("PUT", `/v2/model-effort-preferences/${encodeURIComponent(providerId)}/${encodeURIComponent(modelId)}`, { effort }, signal)
-  }
-
-  /** `SetAgentEffort` (`PUT /v2/agent-efforts/{agentId}`); an empty effort clears the agent's runtime choice. */
-  async setAgentEffort(agentId: string, effort: string, signal?: AbortSignal): Promise<{ agentId: string; effort?: string }> {
-    return this.request("PUT", `/v2/agent-efforts/${encodeURIComponent(agentId)}`, { effort, ...(this.directory ? { directory: this.directory } : {}) }, signal)
-  }
-
-  async updateSessionModel(session: string, model: string): Promise<SessionInfo> {
-    return this.request("PATCH", `/v2/sessions/${encodeURIComponent(session)}`, { model })
-  }
-
-  /**
-   * `UpdateSession` (`PATCH /v2/sessions/:id`) for the fields `/rename`,
-   * `/agent`, and the permission mode switch change (one field per call).
-   * An unknown or unavailable `permissionMode` fails with `invalid_argument`.
-   */
-  async updateSession(session: string, patch: { title?: string; agent?: string; permissionMode?: string }): Promise<SessionInfo> {
-    return this.request("PATCH", `/v2/sessions/${encodeURIComponent(session)}`, patch)
-  }
-
-  /** `DeleteSession` (`DELETE /v2/sessions/:id`): the `/sessions` picker's delete row action (Ctrl+D). */
-  /** Archive or unarchive a root session (`PATCH {archived}`; idempotent; a subagent session cannot be archived). */
-  async setArchived(session: string, archived: boolean): Promise<SessionInfo> {
-    return this.request("PATCH", `/v2/sessions/${encodeURIComponent(session)}`, { archived })
-  }
-
-  async deleteSession(session: string): Promise<void> {
-    await this.request("DELETE", `/v2/sessions/${encodeURIComponent(session)}`)
-  }
-
-  /** Digests of locally cached TUI extensions (`.complete` markers under the cache root). */
-  async knownExtensionDigests(): Promise<string[]> {
-    const root = extensionCacheRoot(process.env)
-    try {
-      const dirs = await readdir(root, { withFileTypes: true })
-      return (await Promise.all(dirs.filter((dir) => dir.isDirectory() && /^[0-9a-f]{64}$/.test(dir.name)).map(async (dir) => {
-        try {
-          const marker = join(root, dir.name, ".complete")
-          const value = (await readFile(marker, "utf8")).trim()
-          const markerStat = await stat(marker)
-          return markerStat.isFile() && value === dir.name ? dir.name : undefined
-        } catch { return undefined }
-      }))).filter((digest): digest is string => digest !== undefined).slice(0, 64)
-    } catch {
-      return []
-    }
-  }
-
-  /**
-   * `ListTuiExtensions` (`GET /v2/tui-extensions`): the scope's bundle TUI
-   * extensions with their files. Rows are untrusted until
-   * extensions/install.ts `parseCatalogEntry` checks them; `[]` on a backend without the route.
-   */
-  async listTuiExtensions(): Promise<unknown[]> {
-    try {
-      const known = await this.knownExtensionDigests()
-      const query = known.length ? `?known=${encodeURIComponent(known.join(","))}` : ""
-      const result = await this.request<{ extensions?: unknown }>("GET", this.scoped(`/v2/tui-extensions${query}`))
-      return Array.isArray(result.extensions) ? result.extensions : []
-    } catch (error) {
-      if (error instanceof HttpError && error.status === 404) return []
-      throw error
-    }
-  }
-
-  /** `ListPermissionModes` (`GET /v2/permission-modes`): built-ins first, then bundle modes; `[]` on a backend without the route. */
-  async listPermissionModes(): Promise<PermissionModeInfo[]> {
-    try {
-      const result = await this.request<{ modes?: PermissionModeInfo[] }>("GET", this.scoped("/v2/permission-modes"))
-      return result.modes ?? []
-    } catch (error) {
-      if (error instanceof HttpError && error.status === 404) return []
-      throw error
-    }
-  }
-
-  /**
-   * `RevertSession` (`POST /v2/sessions/{id}/revert`): `{}` reverts the last
-   * visible user message (`/undo`; again = further back), `{messageId}`
-   * reverts to that user message, `{undo: true}` undoes the pending revert
-   * (`/redo`). `409 session_busy` while a turn runs; `400 invalid_argument`
-   * when there is nothing to revert or undo.
-   */
-  async revertSession(session: string, body: { messageId?: string; undo?: boolean }): Promise<{ session: SessionInfo; files?: RevertedFile[] }> {
-    return this.request("POST", `/v2/sessions/${encodeURIComponent(session)}/revert`, body)
-  }
-
-  /**
-   * `ForkSession` (`POST /v2/sessions/{id}/fork`): a new root session with
-   * the messages strictly before user message `messageId` (its text comes
-   * back as `promptText`), or every message when `messageId` is unset.
-   */
-  async forkSession(session: string, messageId?: string): Promise<{ session: SessionInfo; promptText?: string }> {
-    return this.request("POST", `/v2/sessions/${encodeURIComponent(session)}/fork`, messageId ? { messageId } : {})
-  }
-
-  /** `CompactSession`: compact the session's context now (`/compact`). */
-  async compactSession(session: string): Promise<{ compactedUntilSeq?: string; strategy?: string }> {
-    return this.request("POST", `/v2/sessions/${encodeURIComponent(session)}/compact`, {})
-  }
-
-  /**
-   * `RefreshSessionContext` (`/reload-context`): the session's next turn
-   * records its environment, `AGENTS.md` files, and skill index anew;
-   * `pending: false` when it had not recorded them yet. `session_busy`
-   * while a turn runs.
-   */
-  async refreshSessionContext(session: string): Promise<{ pending: boolean }> {
-    const result = await this.request<{ pending?: boolean }>("POST", `/v2/sessions/${encodeURIComponent(session)}/refresh-context`, {})
-    return { pending: result.pending === true }
-  }
-
-  /** `SummarizeSession`: generate a summary message for the session (`/summarize`). */
-  async summarizeSession(session: string): Promise<{ summaryMessage?: string }> {
-    return this.request("POST", `/v2/sessions/${encodeURIComponent(session)}/summarize`, {})
-  }
-
-  /** `GetSessionTodo` (`/todos`). */
-  async getSessionTodo(session: string): Promise<TodoItem[]> {
-    const result = await this.request<{ items?: TodoItem[] }>("GET", `/v2/sessions/${encodeURIComponent(session)}/todo`)
-    return result.items ?? []
-  }
-
-  /** `GetVcsStatus` (`GET /v2/vcs`) scoped to the client's `--dir`; status bar git branch. */
-  async getVcsStatus(): Promise<VcsStatus> {
-    return this.request("GET", this.scoped("/v2/vcs"))
-  }
-
-  async cancelTurn(session: string, turn: string): Promise<unknown> {
-    return this.request("POST", `/v2/sessions/${encodeURIComponent(session)}/turns/${encodeURIComponent(turn)}/cancel`, {})
-  }
-
-  /** `RespondInteraction` with one response kind (state/prompts.ts `respondBody`). */
-  async respondInteraction(id: string, body: RespondBody): Promise<{ applied?: boolean }> {
-    return this.request("POST", `/v2/interactions/${encodeURIComponent(id)}/respond`, body)
-  }
-
-  async listInteractionMembers(id: string, limit: number, cursor?: string): Promise<{ members?: PermissionGroupMember[]; page?: PageInfo }> {
-    const at = cursor ? `&page.cursor=${encodeURIComponent(cursor)}` : ""
-    return this.request("GET", `/v2/interactions/${encodeURIComponent(id)}/members?page.limit=${limit}${at}`)
-  }
-
-  async respondPermission(id: string, allowed: boolean): Promise<unknown> {
-    return this.request("POST", `/v2/interactions/${encodeURIComponent(id)}/respond`, {
-      permission: { allowed, persist: false },
-    })
-  }
-
-  async respondQuestion(id: string, answer: string): Promise<unknown> {
-    return this.request("POST", `/v2/interactions/${encodeURIComponent(id)}/respond`, {
-      question: { answer },
-    })
-  }
-
-  async listEvents(session: string, sinceSeq: string, limit?: number): Promise<{ events?: StreamEvent[]; nextSeq?: string }> {
-    return this.request(
-      "GET",
-      `/v2/sessions/${encodeURIComponent(session)}/events?sinceSeq=${encodeURIComponent(sinceSeq)}${limit ? `&limit=${limit}` : ""}`,
-    )
-  }
-
-  /**
-   * Every durable event after `sinceSeq`, page by page, in sequence order
-   * (`ListEvents` gap-fill after a stream (re)connect or `resync`).
-   */
-  async listEventsSince(session: string, sinceSeq: string, pageSize = 500): Promise<StreamEvent[]> {
-    const events: StreamEvent[] = []
-    let since = sinceSeq
-    for (let pageNumber = 0; pageNumber < 1000; pageNumber++) {
-      const page = await this.listEvents(session, since, pageSize)
-      const rows = page.events ?? []
-      events.push(...rows)
-      const next = page.nextSeq ?? rows.at(-1)?.seq
-      if (rows.length < pageSize || !next || BigInt(next) <= BigInt(since)) return events
-      since = next
-    }
-    throw new Error("Too many event pages")
-  }
-
-  async streamSession(
-    session: string,
-    sinceSeq: string,
-    onFrame: (frame: StreamFrame) => void | Promise<void>,
-    signal: AbortSignal,
-    /** Runs once the stream is subscribed, before any frame is read (gap-fill hook). */
-    onOpen?: () => void | Promise<void>,
-    /**
-     * `includeDescendants=true`: also deliver the permission/question frames
-     * of every session below this one (subagents), with `event.session` set
-     * to the asking session (docs/protocol/README.md "Subagent asks on a
-     * parent's stream"). Durable events stay per session.
-     */
-    includeDescendants = false,
-  ): Promise<void> {
-    const path = `/v2/sessions/${encodeURIComponent(session)}/events/stream?sinceSeq=${encodeURIComponent(sinceSeq)}${includeDescendants ? "&includeDescendants=true" : ""}`
-    await this.readStream(path, onFrame, signal, onOpen)
-  }
-
-  /**
-   * `StreamGlobalEvents` (`GET /v2/events/stream?interactionsOnly=true`):
-   * every session's live interaction frames (the permission/question asks
-   * and their resolves) of sessions this TUI does not have open, plus
-   * `catalogUpdated`. The server leaves out every session's engine events
-   * (text, tools, messages, status) and their `resync` frames
-   * (`docs/protocol/README.md` "Interactions-only global stream"), so unlike
-   * `streamSession` no history is replayed and no `resync` is expected.
-   */
-  async streamGlobal(
-    onFrame: (frame: StreamFrame) => void | Promise<void>,
-    signal: AbortSignal,
-    /** Runs once the stream is subscribed, before any frame is read. */
-    onOpen?: () => void | Promise<void>,
-  ): Promise<void> {
-    await this.readStream("/v2/events/stream?interactionsOnly=true", onFrame, signal, onOpen)
-  }
-
-  /** Open one SSE stream and hand every frame to `onFrame` until it ends or `signal` aborts. */
-  private async readStream(
-    path: string,
-    onFrame: (frame: StreamFrame) => void | Promise<void>,
-    signal: AbortSignal,
-    onOpen?: () => void | Promise<void>,
-  ): Promise<void> {
-    const response = await this.fetcher(`${this.base}${path}`, {
-      headers: { ...bridgeTokenHeaders(this.bridgeToken), accept: "text/event-stream" },
-      signal,
-    })
-    if (!response.ok || !response.body) throw new Error(`Event stream: HTTP ${response.status}`)
-    if (onOpen) {
-      try {
-        await onOpen()
-      } catch (error) {
-        await response.body.cancel().catch(() => undefined)
-        throw error
-      }
-    }
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    const sse = new SseDecoder()
-    try {
-      while (!signal.aborted) {
-        const { value, done } = await reader.read()
-        if (done) break
-        for (const frame of sse.push(decoder.decode(value, { stream: true }))) await onFrame(frame)
-      }
-    } finally {
-      await reader.cancel().catch(() => undefined)
-    }
+    const target = buildBundleApiUrlPath("hya/workspace-files", path, { query: { ...query, ...(scope ? { directory: scope } : {}) } }); if (!target.ok) throw new Error(target.error)
+    const base = this.base; try { return await this.get<T>(target.urlPath, signal) } catch (e) { if (e instanceof HttpError && e.status === 404 && e.detail.startsWith("bundle_api_not_found:")) { if (base === this.base) this.workspaceFilesMissing = true; return undefined }; throw e }
+  }
+
+  bootstrap = () => this.get<Bootstrap>(this.scoped("/v2/bootstrap"))
+  hydrateTui = (req: HydrateTuiRequest) => this.post<HydrateTuiResponse>("/v2/tui-hydrate", req)
+  findFiles = async (pattern: string, limit: number) => (await this.wsFile<{ paths?: string[] }>("/fs/find", { pattern, limit: String(limit) }, this.scope))?.paths ?? []
+  readFile = async (path: string, o: { directory?: string; maxBytes?: number; signal?: AbortSignal } = {}): Promise<ReadFileResult | undefined> => { const r = await this.wsFile<{ content?: string; text?: boolean; mime?: string }>("/fs/read", { path, ...(o.maxBytes ? { maxBytes: String(o.maxBytes) } : {}) }, o.directory ?? this.scope, o.signal); return r ? { data: r.content ?? "", size: Buffer.from(r.content ?? "", "base64").byteLength, text: r.text === true, ...(r.mime ? { mime: r.mime } : {}) } : undefined }
+  createSession = async (agent: string, model: string, p: SessionPlacement, o: { ephemeral?: boolean } = {}) => (await this.post<{ session: SessionInfo }>("/v2/sessions", { agent, model, ...(p.temporary ? { kind: "SESSION_KIND_TEMPORARY" } : { kind: "SESSION_KIND_PROJECT", ...(p.projectId ? { projectId: p.projectId } : {}), ...(p.workdir ? { workdir: p.workdir } : {}) }), ...(o.ephemeral ? { ephemeral: true } : {}) })).session
+  listSessions = (f: { projectId?: string; includeArchived?: boolean } = {}) => this.listAll<SessionInfo>("/v2/sessions", "sessions", (f.projectId ? `&projectId=${enc(f.projectId)}` : "") + (f.includeArchived ? "&includeArchived=true" : ""))
+  updateSession = (s: string, patch: { title?: string; agent?: string; permissionMode?: string; model?: string; archived?: boolean }) => this.patch<SessionInfo>(`/v2/sessions/${enc(s)}`, patch)
+  updateSessionModel = (s: string, model: string) => this.updateSession(s, { model }); setArchived = (s: string, archived: boolean) => this.updateSession(s, { archived }); deleteSession = async (s: string) => { await this.del(`/v2/sessions/${enc(s)}`) }
+  createTurn = async (s: string, text: string, attachments?: PromptAttachment[]) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { prompt: { text, ...(attachments?.length ? { attachments } : {}) } })).turn
+  createShellTurn = async (s: string, command: string, agent: string, model?: { providerId?: string; modelId?: string }) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { shell: { command, agent, ...(model?.providerId && model.modelId ? { model: { providerId: model.providerId, modelId: model.modelId } } : {}) } })).turn
+  createCommandTurn = async (s: string, command: string, argumentsText: string) => (await this.post<{ turn: TurnInfo }>(`/v2/sessions/${enc(s)}/turns`, { command: { command, arguments: argumentsText } })).turn
+  cancelTurn = (s: string, t: string) => this.post(`/v2/sessions/${enc(s)}/turns/${enc(t)}/cancel`); revertSession = (s: string, body: { messageId?: string; undo?: boolean }) => this.post<{ session: SessionInfo; files?: RevertedFile[] }>(`/v2/sessions/${enc(s)}/revert`, body)
+  forkSession = (s: string, messageId?: string) => this.post<{ session: SessionInfo; promptText?: string }>(`/v2/sessions/${enc(s)}/fork`, messageId ? { messageId } : {}); compactSession = (s: string) => this.post<{ compactedUntilSeq?: string; strategy?: string }>(`/v2/sessions/${enc(s)}/compact`)
+  refreshSessionContext = async (s: string) => ({ pending: (await this.post<{ pending?: boolean }>(`/v2/sessions/${enc(s)}/refresh-context`)).pending === true }); summarizeSession = (s: string) => this.post<{ summaryMessage?: string }>(`/v2/sessions/${enc(s)}/summarize`)
+  getSessionTodo = async (s: string) => (await this.get<{ items?: TodoItem[] }>(`/v2/sessions/${enc(s)}/todo`)).items ?? []; listMessages = (s: string) => this.listAll<MessageInfo>(`/v2/sessions/${enc(s)}/messages`, "messages")
+  listMessagesTail = async (s: string, o: { tail?: number; before?: string; limit?: number } = {}) => { const q = o.before ? `before=${enc(o.before)}&page.limit=${o.limit ?? 50}` : o.tail && o.tail > 0 ? `tail=${Math.floor(o.tail)}` : `page.limit=${o.limit ?? 500}`, r = await this.get<{ messages?: MessageInfo[]; page?: PageInfo }>(`/v2/sessions/${enc(s)}/messages?${q}`); return { messages: r.messages ?? [], hasMore: r.page?.hasMore === true, ...(r.page?.nextCursor ? { nextCursor: r.page.nextCursor } : {}) } }
+  listProjects = () => this.listAll<ProjectInfo>("/v2/projects", "projects"); getProject = (id: string) => this.get<ProjectInfo>(`/v2/projects/${enc(id)}`); createProject = (b: { name: string; roots: string[] }) => this.post<ProjectInfo>("/v2/projects", b)
+  updateProject = (id: string, p: { name?: string; roots?: string[] }) => this.patch<ProjectInfo>(`/v2/projects/${enc(id)}`, p); deleteProject = async (id: string) => { await this.del(`/v2/projects/${enc(id)}`) }
+  resolveProject = async (path: string) => (await this.get<{ project?: ProjectInfo }>(`/v2/projects/resolve?path=${enc(path)}`))?.project; getProjectTrust = (path: string) => this.get<ProjectTrustInfo>(`/v2/projects/trust?path=${enc(path)}`)
+  setProjectTrust = (path: string, trust: ProjectTrust) => this.put<{ canonicalPath: string; trust: ProjectTrust }>("/v2/projects/trust", { path, trust }); ensureProjectForPath = async (path: string) => { const r = await this.post<{ project: ProjectInfo; created?: boolean }>("/v2/projects/ensure", { path }); return { project: r.project, created: r.created === true } }
+  listInteractions = () => this.listAll<Interaction>("/v2/interactions", "interactions"); respondInteraction = (id: string, b: RespondBody) => this.post<{ applied?: boolean }>(`/v2/interactions/${enc(id)}/respond`, b)
+  respondPermission = (id: string, allowed: boolean) => this.respondInteraction(id, { permission: { allowed, persist: false } }); respondQuestion = (id: string, answer: string) => this.respondInteraction(id, { question: { answer } })
+  listInteractionMembers = (id: string, limit: number, cursor?: string) => this.get<{ members?: PermissionGroupMember[]; page?: PageInfo }>(`/v2/interactions/${enc(id)}/members?page.limit=${limit}${cursor ? `&page.cursor=${enc(cursor)}` : ""}`)
+  listSavedRules = () => this.listAll<SavedRule>("/v2/permissions/rules", "rules", `&directory=${enc(this.scope)}`); deleteSavedRule = async (id: string, sig?: AbortSignal) => { await this.del(`/v2/permissions/rules/${enc(id)}?directory=${enc(this.scope)}`, sig) }
+  listSessionGrants = (s: string) => this.listAll<SessionGrant>("/v2/permissions/grants", "grants", `&session=${enc(s)}`); revokeSessionGrant = (s: string, id: string, sig?: AbortSignal) => this.del<{ revoked?: boolean }>(`/v2/permissions/grants/${enc(id)}?session=${enc(s)}`, sig)
+  listModels = () => this.listAll<ModelSummary>("/v2/models", "models"); listAgents = () => this.listAll<AgentSummary>("/v2/agents", "agents", "", true); listProviders = () => this.listAll<ProviderSummary>("/v2/providers", "providers")
+  listProviderProtocols = async () => (await this.get<{ protocols?: ProviderProtocol[] }>("/v2/providers?page.limit=1")).protocols ?? []; setProviderKey = (p: string, apiKey: string, sig?: AbortSignal) => this.put<{ status?: string; discovery?: DiscoveryOutcome }>(`/v2/auth/${enc(p)}`, { apiKey }, sig)
+  removeProviderKey = async (p: string, sig?: AbortSignal) => { await this.del(`/v2/auth/${enc(p)}`, sig) }; upsertProvider = (p: string, b: { kind: string; baseUrl: string; apiKey?: string }, sig?: AbortSignal) => this.put<ProviderUpdate>(`/v2/providers/${enc(p)}`, b, sig)
+  refreshProvider = (p: string, sig?: AbortSignal) => this.post<ProviderUpdate>(`/v2/providers/${enc(p)}/refresh`, {}, sig); setProviderModel = (p: string, m: ProviderModelPatch, sig?: AbortSignal) => this.put<ProviderUpdate>(`/v2/providers/${enc(p)}/models`, m, sig)
+  removeProviderModel = (p: string, m: string, sig?: AbortSignal) => this.del<ProviderUpdate>(`/v2/providers/${enc(p)}/models?modelId=${enc(m)}`, sig); testProviderModel = (p: string, modelId: string, sig?: AbortSignal) => this.post<ProviderTestResponse>(`/v2/providers/${enc(p)}/test`, { modelId }, sig)
+  listBundles = async () => { const b = (await this.get<{ bundles?: BundleSummary[] }>(this.scoped("/v2/bundles"))).bundles ?? []; if (b.some((x) => x.id === "hya/workspace-files" && x.enabled)) this.workspaceFilesMissing = false; return b }
+  refreshBundles = async (sig?: AbortSignal, session?: string) => { const r = await this.post<{ errors?: Array<{ bundleId: string; message: string }> }>("/v2/bundles:refresh", { directory: this.scope, session }, sig); if (r.errors?.length) throw new Error(r.errors.map((e) => `${e.bundleId}: ${e.message}`).join("; ")) }
+  installBundle = async (path: string, project: boolean, sig?: AbortSignal) => { await this.post("/v2/bundles:install", { directory: this.scope, path, project }, sig) }; uninstallBundle = async (bundleId: string, project: boolean, sig?: AbortSignal) => { await this.post("/v2/bundles:uninstall", { directory: this.scope, bundleId, project }, sig) }
+  setBundleEnabled = async (bundleId: string, enabled: boolean, sig?: AbortSignal) => { await this.post("/v2/bundles:set-enabled", { directory: this.scope, bundleId, enabled }, sig) }
+  listCommands = async (s?: string) => (await this.listCommandCatalog(s)).commands; listCommandCatalog = async (s?: string): Promise<CommandListing> => { const { rows, diagnostics } = await this.catalogPages<CommandSummary>("/v2/commands", "commands", s); return { commands: rows, diagnostics } }
+  listSkills = async (s?: string): Promise<SkillListing> => { const { rows, diagnostics } = await this.catalogPages<SkillSummary>("/v2/skills", "skills", s); return { skills: rows, diagnostics } }
+  getVcsStatus = () => this.get<VcsStatus>(this.scoped("/v2/vcs")); getVcsDiff = async () => (await this.get<{ diff?: string }>(this.scoped("/v2/vcs/diff"))).diff ?? ""
+  getMcpStatus = async () => (await this.get<{ servers?: McpServerStatus[] }>(`/v2/mcp?directory=${enc(this.scope)}`)).servers ?? []; connectMcp = (name: string, sig?: AbortSignal) => this.post<McpServerStatus>(`/v2/mcp/${enc(name)}/connect`, { directory: this.scope, name }, sig)
+  disconnectMcp = (name: string, sig?: AbortSignal) => this.post<McpServerStatus>(`/v2/mcp/${enc(name)}/disconnect`, { directory: this.scope, name }, sig); startMcpAuth = (name: string, sig?: AbortSignal) => this.post<{ authorizationUrl?: string }>(`/v2/mcp/${enc(name)}/auth`, { directory: this.scope, name }, sig)
+  completeMcpAuth = (name: string, code: string, sig?: AbortSignal) => this.post<McpServerStatus>(`/v2/mcp/${enc(name)}/auth/complete`, { directory: this.scope, name, code }, sig)
+  listAgentModels = async (s?: string) => (await this.get<{ agents?: AgentModelState[] }>(this.scoped(`/v2/agent-models${s ? `?session=${enc(s)}` : ""}`))).agents ?? []
+  setAgentModel = (id: string, preference?: AgentModelSelection, session?: string, sig?: AbortSignal) => this.put<AgentModelState>(`/v2/agent-models/${enc(id)}`, { ...this.dirBody(), ...(session ? { session } : {}), ...(preference ? { preference } : {}) }, sig)
+  saveAgentModelConfiguration = (id: string, model?: AgentModelSelection, sig?: AbortSignal) => this.put<AgentModelState>(`/v2/agent-models/${enc(id)}/configuration`, { ...this.dirBody(), ...(model ? { model } : {}) }, sig)
+  setModelEffortPreference = (pid: string, mid: string, effort: string, sig?: AbortSignal) => this.put<ModelEffortPreference>(`/v2/model-effort-preferences/${enc(pid)}/${enc(mid)}`, { effort }, sig)
+  setAgentEffort = (id: string, effort: string, sig?: AbortSignal) => this.put<{ agentId: string; effort?: string }>(`/v2/agent-efforts/${enc(id)}`, { effort, ...this.dirBody() }, sig)
+  listPermissionModes = async () => { try { return (await this.get<{ modes?: PermissionModeInfo[] }>(this.scoped("/v2/permission-modes"))).modes ?? [] } catch (e) { if (e instanceof HttpError && e.status === 404) return []; throw e } }
+  async knownExtensionDigests(): Promise<string[]> { const root = extensionCacheRoot(process.env); try { return (await Promise.all((await readdir(root, { withFileTypes: true })).filter((d) => d.isDirectory() && /^[0-9a-f]{64}$/.test(d.name)).map(async (d) => { try { const p = join(root, d.name, ".complete"); return (await stat(p)).isFile() && (await readFile(p, "utf8")).trim() === d.name ? d.name : undefined } catch { return undefined } }))).filter((d): d is string => d !== undefined).slice(0, 64) } catch { return [] } }
+  async listTuiExtensions(): Promise<unknown[]> { try { const k = await this.knownExtensionDigests(), r = await this.get<{ extensions?: unknown }>(this.scoped(`/v2/tui-extensions${k.length ? `?known=${enc(k.join(","))}` : ""}`)); return Array.isArray(r.extensions) ? r.extensions : [] } catch (e) { if (e instanceof HttpError && e.status === 404) return []; throw e } }
+  listEvents = (s: string, sinceSeq: string, limit?: number) => this.get<{ events?: StreamEvent[]; nextSeq?: string }>(`/v2/sessions/${enc(s)}/events?sinceSeq=${enc(sinceSeq)}${limit ? `&limit=${limit}` : ""}`)
+  async listEventsSince(s: string, sinceSeq: string, pageSize = 500): Promise<StreamEvent[]> { const events: StreamEvent[] = []; for (let since = sinceSeq, i = 0; i < 1000; i++) { const p = await this.listEvents(s, since, pageSize), rows = p.events ?? []; events.push(...rows); const next = p.nextSeq ?? rows.at(-1)?.seq; if (rows.length < pageSize || !next || BigInt(next) <= BigInt(since)) return events; since = next }; throw new Error("Too many event pages") }
+  streamSession(s: string, sinceSeq: string, onFrame: (f: StreamFrame) => void | Promise<void>, sig: AbortSignal, onOpen?: () => void | Promise<void>, desc = false) { return this.readStream(`/v2/sessions/${enc(s)}/events/stream?sinceSeq=${enc(sinceSeq)}${desc ? "&includeDescendants=true" : ""}`, onFrame, sig, onOpen) }
+  streamGlobal(onFrame: (f: StreamFrame) => void | Promise<void>, sig: AbortSignal, onOpen?: () => void | Promise<void>) { return this.readStream("/v2/events/stream?interactionsOnly=true", onFrame, sig, onOpen) }
+  private async readStream(path: string, onFrame: (f: StreamFrame) => void | Promise<void>, sig: AbortSignal, onOpen?: () => void | Promise<void>) {
+    const res = await this.fetcher(`${this.base}${path}`, { headers: { ...bridgeTokenHeaders(this.bridgeToken), accept: "text/event-stream" }, signal: sig })
+    if (!res.ok || !res.body) throw new Error(`Event stream: HTTP ${res.status}`)
+    if (onOpen) { try { await onOpen() } catch (e) { await res.body.cancel().catch(() => undefined); throw e } }
+    const reader = res.body.getReader(), dec = new TextDecoder(), sse = new SseDecoder()
+    try { while (!sig.aborted) { const { value, done } = await reader.read(); if (done) break; for (const f of sse.push(dec.decode(value, { stream: true }))) await onFrame(f) } }
+    finally { await reader.cancel().catch(() => undefined) }
   }
 }

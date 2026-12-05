@@ -1,278 +1,173 @@
 //! SDK-managed revision 2 tool submission, cancellation, and completion.
-
-use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
 
-use hya_native_v3_wire::{bundle_runtime, ffi, panic::contain_future};
+use hya_native_v3_wire::panic::contain_future;
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
-use crate::conduit::{ConduitBatch, ConduitRecord};
-use crate::entry::{Result, Transport, error};
-use crate::wire::{self as w, bundle as b};
-use crate::{AttachmentData, CallContext, Packet, Router, dispatch, lock};
+use crate::conduit::{ConduitBatch, ConduitRecord, Conduits};
+use crate::wire::{self as w, bundle as b, handshake::InterfaceGrant};
+use crate::*;
 
-/// A revision 2 tool implementation. The SDK runs authorized items using
-/// each item's inherited authority and publishes one terminal result per item.
+/// A revision 2 tool implementation run by the SDK with inherited authority.
 pub trait Tool: Send + Sync + 'static {
     /// Compute effect footprints in the same order as the input arguments.
     fn effects(
         &self,
-        request: Packet<b::EffectsRequest, AttachmentData>,
-    ) -> impl Future<Output = Result<b::EffectsResponse>> + Send;
-
-    /// Execute one authorized tool call. Observe the context's cancellation
-    /// token, stop side effects on cancellation, and return promptly.
+        req: P<b::EffectsRequest>,
+    ) -> impl Future<Output = Res<b::EffectsResponse>> + Send;
+    /// Execute one authorized tool call, stopping side effects on cancellation.
     fn execute(
         &self,
-        context: &CallContext<'_>,
-        handle: u64,
-        request: ToolRequest<'_>,
-    ) -> impl Future<Output = Result<ToolOutput>> + Send;
+        ctx: &C<'_>,
+        h: u64,
+        req: ToolRequest<'_>,
+    ) -> impl Future<Output = Res<ToolOutput>> + Send;
 }
 
-/// One invocation and its original record-local attachment table.
-pub struct ToolRequest<'a> {
-    /// Authorized invocation and its source operation.
-    pub message: b::ToolBatchItem,
-    /// Read-only source data shared by this submission's items.
-    pub attachments: &'a [AttachmentData],
+pub_struct! {
+    ToolRequest<'a> { message: b::ToolBatchItem, attachments: &'a [AttachmentData] };
+    ToolOutput { bytes: Vec<u8>, opaque: bool, notices: w::NoticesPolicy };
 }
 
-/// Terminal success payload. An error uses the `CallError` status and message.
-pub struct ToolOutput {
-    /// JSON output or opaque artifact bytes.
-    pub bytes: Vec<u8>,
-    /// Whether the output should be stored as a host artifact.
-    pub opaque: bool,
-    /// Per-call notices policy. Unspecified inherits the registration default.
-    pub notices: w::NoticesPolicy,
-}
-
-type Operations = Arc<Mutex<HashMap<(u64, u64), CancellationToken>>>;
+type Ops = Arc<Mutex<HashMap<(u64, u64), CancellationToken>>>;
+type Shared<T> = (
+    Arc<T>,
+    Arc<Vec<InterfaceGrant>>,
+    Arc<Vec<AttachmentData>>,
+    Arc<Conduits>,
+);
 
 /// One generation's revision 2 tool handler and active operation registry.
-pub struct Tools<T> {
-    tool: Arc<T>,
-    active: Operations,
-}
+pub struct Tools<T>(Arc<T>, Ops);
 
 impl<T: Tool> Tools<T> {
     /// Construct the tool handler for one loaded bundle generation.
     pub fn new(tool: T) -> Self {
-        Self {
-            tool: Arc::new(tool),
-            active: Arc::default(),
-        }
+        Self(Arc::new(tool), Arc::default())
     }
-
     /// Install the handler for all Tool exports in this generation.
-    pub fn register<B: 'static>(router: &mut Router<B>, tools: fn(&B) -> &Self) {
-        use dispatch::bundle::tool;
-        router.register(tool::ID, move |bundle, context, request, packet| {
-            let method = request.method;
-            let encoding = request.context.encoding;
-            Box::pin(tool::dispatch(
-                tools(bundle),
-                context,
-                tool::REVISION,
-                method,
-                encoding,
-                packet,
-            ))
-        });
+    pub fn register<B: 'static>(router: &mut Router<B>, f: fn(&B) -> &Self) {
+        crate::register_interface!(@field router, dispatch::bundle::tool, f);
     }
 }
 
-struct Batch {
-    conduit: u64,
-    active: Operations,
-    tokens: Vec<u64>,
-}
-
+struct Batch(u64, Ops, Vec<u64>);
 impl Drop for Batch {
     fn drop(&mut self) {
-        let mut active = lock(&self.active);
-        for token in &self.tokens {
-            active.remove(&(self.conduit, *token));
+        let mut a = lock(&self.1);
+        for &t in &self.2 {
+            a.remove(&(self.0, t));
         }
     }
 }
 
-impl<T: Tool> dispatch::bundle::tool::Handler<CallContext<'_>, AttachmentData> for Tools<T> {
-    async fn effects(
-        &self,
-        _: &CallContext<'_>,
-        request: Packet<b::EffectsRequest, AttachmentData>,
-    ) -> Result<Packet<b::EffectsResponse, AttachmentData>> {
-        let count = request.message.arguments.len();
-        let reply = self.tool.effects(request).await?;
-        if count != reply.footprints.len() {
-            return Err(ffi::STATUS_INVALID_ARGUMENT.into());
-        }
-        Ok(Packet::new(reply))
-    }
-
-    async fn submit_batch(
-        &self,
-        context: &CallContext<'_>,
-        request: Packet<b::SubmitBatchRequest, AttachmentData>,
-    ) -> Result<Packet<b::SubmitBatchResponse, AttachmentData>> {
-        let header = context.header;
-        let Transport::Native { host, conduits } = context.transport else {
-            return Err(ffi::STATUS_UNIMPLEMENTED.into());
+rpc_impl!(dispatch::bundle::tool, Tools<T>, T: Tool {
+    effects(self, _, r: b::EffectsRequest, o: b::EffectsResponse) => {
+        let n = r.message.arguments.len();
+        o.message = self.0.effects(r).await?;
+        ok(n == o.message.footprints.len(), INVALID)?;
+    };
+    submit_batch(self, ctx, r: b::SubmitBatchRequest, _o: b::SubmitBatchResponse) => {
+        let Transport::Native(host, conduits) = ctx.1 else { return Err(UNIMPL.into()); };
+        let b::SubmitBatchRequest { handle, calls, completion_conduit: cid } = r.message;
+        let mut uniq = HashSet::new();
+        let all_ok = calls.iter().all(|c| c.context_token != 0 && uniq.insert(c.context_token));
+        ok(cid != 0 && calls.len() <= 128 && all_ok, INVALID)?;
+        let cancels: Vec<_> = {
+            let mut a = lock(&self.1);
+            ok(!uniq.iter().any(|&t| a.contains_key(&(cid, t))), EXISTS)?;
+            calls.iter().map(|c| {
+                let tok = CancellationToken::new();
+                a.insert((cid, c.context_token), tok.clone());
+                tok
+            }).collect()
         };
-        let b::SubmitBatchRequest {
-            handle,
-            calls,
-            completion_conduit,
-        } = request.message;
-        if completion_conduit == 0 || calls.len() > 128 {
-            return Err(ffi::STATUS_INVALID_ARGUMENT.into());
+        let guard = Batch(cid, Arc::clone(&self.1), uniq.into_iter().collect());
+        let (g, atts) = (Arc::new(ctx.2.to_vec()), Arc::new(r.attachments));
+        let sh = (Arc::clone(&self.0), g, atts, Arc::clone(conduits));
+        tokio::spawn(run_batch(guard, cid, (host, ctx.0.encoding, handle), calls, cancels, sh));
+    };
+    cancel_batch(self, _, r: b::CancelBatchRequest, _o: w::Empty) => {
+        let a = lock(&self.1);
+        for c in &r.message.calls {
+            if let Some(t) = a.get(&(r.message.completion_conduit, c.context_token)) { t.cancel(); }
         }
-        let mut unique = HashSet::new();
-        if calls
-            .iter()
-            .any(|item| item.context_token == 0 || !unique.insert(item.context_token))
-        {
-            return Err(ffi::STATUS_INVALID_ARGUMENT.into());
-        }
-        let attachments = Arc::new(request.attachments);
-        let grants = Arc::new(context.grants.to_vec());
-        let conduits = Arc::clone(conduits);
-        let tool = Arc::clone(&self.tool);
-        let active = Arc::clone(&self.active);
-        let cancellations = {
-            let mut active = lock(&active);
-            if unique
-                .iter()
-                .any(|token| active.contains_key(&(completion_conduit, *token)))
-            {
-                return Err(ffi::STATUS_ALREADY_EXISTS.into());
-            }
-            calls
-                .iter()
-                .map(|item| {
-                    let cancel = CancellationToken::new();
-                    active.insert((completion_conduit, item.context_token), cancel.clone());
-                    cancel
-                })
-                .collect::<Vec<_>>()
-        };
-        let guard = Batch {
-            conduit: completion_conduit,
-            active,
-            tokens: unique.into_iter().collect(),
-        };
-        tokio::spawn(async move {
-            let _guard = guard;
-            let mut work = JoinSet::new();
-            for (item, cancellation) in calls.into_iter().zip(cancellations) {
-                let token = item.context_token;
-                let header = bundle_runtime::Context {
-                    context_token: token,
-                    deadline_mono_ns: item.deadline_mono_ns,
-                    budget_ns: item.budget_ns,
-                    ..header
-                };
-                let staging_token = item.staging_token;
-                let tool = Arc::clone(&tool);
-                let grants = Arc::clone(&grants);
-                let attachments = Arc::clone(&attachments);
-                let conduits = Arc::clone(&conduits);
-                work.spawn(async move {
-                    let context = CallContext {
-                        header,
-                        transport: Transport::Native {
-                            host,
-                            conduits: &conduits,
-                        },
-                        grants: &grants,
-                        cancellation,
-                        staging_token,
-                        may_start_service: false,
-                    };
-                    let result = contain_future("native tool", async {
-                        if context.cancellation.is_cancelled() {
-                            return Err(ffi::STATUS_CANCELLED.into());
-                        }
-                        // Each item retains the submit packet's reference table.
-                        let request = ToolRequest {
-                            message: item,
-                            attachments: &attachments,
-                        };
-                        tool.execute(&context, handle, request).await
-                    })
-                    .await
-                    .unwrap_or_else(|message| Err(error(ffi::STATUS_INTERNAL, message)));
-                    let result = if context.cancellation.is_cancelled() {
-                        Err(ffi::STATUS_CANCELLED.into())
-                    } else {
-                        result
-                    };
-                    terminal(token, result)
-                });
-            }
-            let conduit = conduits.bind(completion_conduit);
-            while let Some(result) = work.join_next().await {
-                let Ok(record) = result else {
-                    let _ = conduit.close();
-                    break;
-                };
-                let mut batch = ConduitBatch::from([record]);
-                while let Some(result) = work.try_join_next() {
-                    let Ok(record) = result else {
-                        let _ = conduit.close();
-                        return;
-                    };
-                    batch.push_back(record);
-                }
-                if conduit.push(&mut batch).await.is_err() {
-                    let _ = conduit.close();
-                    break;
-                }
-            }
-        });
-        Ok(Packet::default())
-    }
+    };
+});
 
-    async fn cancel_batch(
-        &self,
-        _: &CallContext<'_>,
-        request: Packet<b::CancelBatchRequest, AttachmentData>,
-    ) -> Result<Packet<w::Empty, AttachmentData>> {
-        let active = lock(&self.active);
-        for item in &request.message.calls {
-            if let Some(cancel) =
-                active.get(&(request.message.completion_conduit, item.context_token))
-            {
-                cancel.cancel();
-            }
-        }
-        Ok(Packet::default())
-    }
-}
-
-fn terminal(token: u64, result: Result<ToolOutput>) -> ConduitRecord {
-    let (flags, seq, conflation_key, payload) = match result {
-        Ok(output) => (
-            ffi::STATUS_OK,
-            output.notices as u64,
-            if output.opaque {
-                ffi::MEDIA_OPAQUE
+async fn run_batch<T: Tool>(
+    _guard: Batch,
+    cid: u64,
+    (host, enc, handle): (rt::Host, u32, u64),
+    calls: Vec<b::ToolBatchItem>,
+    cancels: Vec<CancellationToken>,
+    (tool, grants, atts, conduits): Shared<T>,
+) {
+    let mut work = JoinSet::new();
+    for (item, cancel) in calls.into_iter().zip(cancels) {
+        let (tok, stg) = (item.context_token, item.staging_token);
+        let hdr = mk_ctx(enc, item.deadline_mono_ns, item.budget_ns, tok);
+        let (tool, grants) = (Arc::clone(&tool), Arc::clone(&grants));
+        let (atts, cs) = (Arc::clone(&atts), Arc::clone(&conduits));
+        work.spawn(async move {
+            let c = CallContext(
+                hdr,
+                Transport::Native(host, &cs),
+                &grants,
+                cancel,
+                stg,
+                false,
+            );
+            let req = ToolRequest {
+                message: item,
+                attachments: &atts,
+            };
+            let fut = contain_future("native tool", async {
+                ok(!c.3.is_cancelled(), CANCELLED)?;
+                tool.execute(&c, handle, req).await
+            });
+            let res = fut.await.unwrap_or_else(|m| Err(err(INTERNAL, m)));
+            let res = if c.3.is_cancelled() {
+                Err(CANCELLED.into())
             } else {
-                ffi::MEDIA_JSON
-            } as u64,
-            output.bytes,
-        ),
-        Err(error) => (error.code, 0, 0, error.message.into_bytes()),
+                res
+            };
+            terminal(tok, res)
+        });
+    }
+    let conduit = conduits.bind(cid);
+    while let Some(res) = work.join_next().await {
+        let mut batch = ConduitBatch::new();
+        let mut next = Some(res);
+        while let Some(r) = next {
+            let Ok(rec) = r else {
+                let _ = conduit.close();
+                return;
+            };
+            batch.push_back(rec);
+            next = work.try_join_next();
+        }
+        if conduit.push(&mut batch).await.is_err() {
+            let _ = conduit.close();
+            break;
+        }
+    }
+}
+
+fn terminal(stream_id: u64, res: Res<ToolOutput>) -> ConduitRecord {
+    use ffi::{MEDIA_JSON, MEDIA_OPAQUE};
+    let (flags, seq, conflation_key, payload) = match res {
+        Ok(o) => {
+            let m = if o.opaque { MEDIA_OPAQUE } else { MEDIA_JSON };
+            (OK, o.notices as u64, m as u64, o.bytes)
+        }
+        Err(e) => (e.code, 0, 0, e.message.into_bytes()),
     };
     ConduitRecord {
         kind: b::ToolCompletionRecord::Terminal as u32,
         flags,
         session_id: 1,
-        stream_id: token,
+        stream_id,
         seq,
         conflation_key,
         payload,

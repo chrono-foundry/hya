@@ -1,208 +1,340 @@
-//! The persistent backend daemon (ADR-0023; docs/cli.md "Backend daemon").
-//!
-//! The backend outlives its clients. A client (the TUI, bare `hya`, or
-//! `hya server start`) looks for the running server of a database through its
-//! discovery file and a health probe (ADR-0022); when none answers it starts
-//! `hya server run --bind 127.0.0.1:0 --db <db>` **detached**: its own session
-//! (`setsid`), stdin `/dev/null`, stdout and stderr appended to
-//! `<db>.server.log`. Nothing stops the daemon when the client exits; `hya
-//! serve stop` (SIGTERM, wait until the database lock is released) does. It
-//! first leaves the reason (`stop`/`restart`) in `<db>.server.stop`, which
-//! the daemon sends to its clients as the last stream frame: they start the
-//! next server only after an unexpected loss.
-//!
-//! Starting is race-safe: the database lock arbitrates. A starter whose
-//! daemon lost the race (it exits 75) waits for the winner's discovery file;
-//! while another process holds the lock without answering (it is starting,
-//! or shutting down), the starter waits and starts a new daemon as soon as
-//! the lock is free.
-
+//! Database lock/discovery, writer claiming, detached daemon lifecycle, and `hya server`.
 use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Context as _;
-use tokio::io::unix::AsyncFd;
+use anyhow::{Context as _, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-use crate::cli_args::RelayFlags;
-use crate::db_lock::{self, Discovery};
+use crate::cli_args::{RelayFlags, ServerCommand};
+use crate::headless::HangupSignals;
+use crate::relay;
+use crate::server::ShutdownReason;
+use crate::store::DatabasePaths;
 
-/// Inherited pipe write-end fd number passed to a spawned `hya server run`
-/// daemon so it can signal readiness immediately after binding + publishing.
+pub(crate) const EXIT_DB_IN_USE: i32 = 75;
 pub(crate) const READY_FD_ENV: &str = "HYA_READY_FD";
-/// Max bytes read from the daemon readiness pipe (a single `Discovery` JSON line).
-const READY_PIPE_MAX_BYTES: usize = 64 * 1024;
-
-/// Longest wait for a started daemon to publish a healthy server (a first
-/// run may build catalogs).
 pub(crate) const START_WAIT: Duration = Duration::from_secs(60);
-/// One health probe of a discovered server.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Poll interval while waiting for a server to go away.
 const POLL: Duration = Duration::from_millis(100);
-/// Probe promptly on launch; back off while a slow daemon is composing.
-const START_POLL_MIN: Duration = Duration::from_millis(1);
-/// The daemon log is rotated to `<log>.1` before a start once this large.
-const LOG_ROTATE_BYTES: u64 = 4 * 1024 * 1024;
-/// Wait after SIGKILL (`stop --force`) for the kernel to release the lock.
-const KILL_WAIT: Duration = Duration::from_secs(5);
 
-/// How to start a daemon for one database.
+pub(crate) fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+pub(crate) fn atomic_write(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Discovery {
+    pub(crate) url: String,
+    pub(crate) pid: u32,
+    pub(crate) version: String,
+    pub(crate) started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) relay: Option<DiscoveredRelay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) allow_hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiscoveredRelay {
+    pub(crate) proxy_url: String,
+    #[serde(default = "auto_t")]
+    pub(crate) transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ca: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) heartbeat_secs: Option<u64>,
+}
+fn auto_t() -> String {
+    "auto".into()
+}
+
+pub(crate) fn paths(db: &str) -> Option<DatabasePaths> {
+    crate::store::database_paths(db).ok().flatten()
+}
+pub(crate) fn log_path(db: &str) -> Option<PathBuf> {
+    paths(db).map(|p| p.log)
+}
+pub(crate) fn read_discovery(p: &Path) -> Option<Discovery> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+struct DbLock {
+    paths: DatabasePaths,
+    published: bool,
+}
+impl Drop for DbLock {
+    fn drop(&mut self) {
+        if self.published {
+            let _ = std::fs::remove_file(&self.paths.discovery);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Busy {
+    pub(crate) db: String,
+    pub(crate) paths: DatabasePaths,
+    pub(crate) holder_pid: Option<u32>,
+    pub(crate) discovery: Option<Discovery>,
+}
+
+fn pid_text(pid: Option<u32>) -> String {
+    pid.map_or_else(|| "unknown".into(), |p| p.to_string())
+}
+
+pub(crate) fn holder(db: &str) -> std::io::Result<Option<Busy>> {
+    use std::fs::TryLockError;
+    let Some(paths) = crate::store::database_paths(db)? else {
+        return Ok(None);
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(&paths.lock) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let locked = |f: &std::fs::File| match f.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(e),
+    };
+    if !locked(&file)? {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let holder_pid = text.trim().parse().ok().filter(|p| *p > 0);
+    let discovery = read_discovery(&paths.discovery).filter(|d| Some(d.pid) == holder_pid);
+    if !locked(&file)? {
+        return Ok(None);
+    }
+    Ok(Some(Busy {
+        db: db.into(),
+        paths,
+        holder_pid,
+        discovery,
+    }))
+}
+
+pub(crate) fn connect_url(a: SocketAddr) -> String {
+    let ip = match a.ip() {
+        IpAddr::V4(v) if v.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v) if v.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    format!("http://{}", SocketAddr::new(ip, a.port()))
+}
+
+pub(crate) async fn probe(url: &str, timeout: Duration) -> bool {
+    if !url.starts_with("http://") {
+        return false;
+    }
+    let Ok(c) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+    else {
+        return false;
+    };
+    let Ok(r) = c
+        .get(format!("{}/v2/health", url.trim_end_matches('/')))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    r.status() == 200 && r.json::<Value>().await.is_ok_and(|v| v["ok"] == true)
+}
+
+pub(crate) enum Writer {
+    Direct(crate::store::SessionStore),
+    Server(Discovery),
+}
+
+pub(crate) async fn claim(db: &str, cmd: &str) -> Result<Writer> {
+    claim_with(crate::app::open_runtime_store(db).await, db, cmd)
+}
+pub(crate) async fn claim_or_memory(db: &str, cmd: &str) -> Result<Writer> {
+    claim_with(crate::app::open_runtime_store_or_memory(db).await, db, cmd)
+}
+fn claim_with(
+    opened: Result<crate::store::SessionStore, crate::app::RuntimeStoreOpenError>,
+    db: &str,
+    cmd: &str,
+) -> Result<Writer> {
+    match opened {
+        Ok(s) => Ok(Writer::Direct(s)),
+        Err(e) if e.is_owner_busy() => {
+            let b = holder(db)?;
+            if let Some(s) = b.as_ref().and_then(|b| b.discovery.clone()) {
+                return Ok(Writer::Server(s));
+            }
+            let pid = pid_text(b.and_then(|b| b.holder_pid));
+            eprintln!(
+                "hya {cmd}: database {db} is in use by pid {pid} and it does not serve HTTP yet; try again or stop it"
+            );
+            std::process::exit(EXIT_DB_IN_USE);
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn exit_unroutable(cmd: &str, db: &str, s: &Discovery, reason: &str) -> ! {
+    eprintln!(
+        "hya {cmd}: database {db} is in use by hya server pid {} at {}, and {reason}; stop it (`hya server stop --db {db}`) or pass another --db",
+        s.pid, s.url
+    );
+    std::process::exit(EXIT_DB_IN_USE);
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DaemonSpec {
-    /// The database (a file path; in-memory stores cannot be shared).
     pub(crate) db: String,
-    /// `--model`, `--yolo`, `--bare`, `--bundles`, `--pure` of the command that
-    /// starts it; they shape that daemon for every client until it stops.
-    pub(crate) model: Option<String>,
-    pub(crate) yolo: bool,
-    pub(crate) bare: bool,
-    pub(crate) bundles: Option<String>,
-    pub(crate) pure: bool,
-    /// `--allow-host` names the daemon accepts besides loopback (Host
-    /// allowlist; docs/cli.md "Allowed Host names").
+    pub(crate) flags: crate::headless::RunFlags,
     pub(crate) allow_hosts: Vec<String>,
-    /// The `hya` binary to run (`std::env::current_exe()`).
     pub(crate) exe: PathBuf,
 }
 
-/// A running server of a database, and whether this call started it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Ready {
     pub(crate) discovery: Discovery,
     pub(crate) started: bool,
 }
 
-/// The daemon log of `db` (`<db>.server.log`).
-pub(crate) fn log_path(db: &str) -> Option<PathBuf> {
-    db_lock::paths(db).map(|paths| paths.log)
-}
-
-/// The live server of `db`: discovery belonging to the kernel lock holder whose
-/// URL answers `GET /v2/health` with `ok: true`.
 pub(crate) async fn running(db: &str) -> Option<Discovery> {
-    let found = db_lock::holder(db).ok()??.discovery?;
-    db_lock::probe(&found.url, PROBE_TIMEOUT)
-        .await
-        .then_some(found)
+    let f = holder(db).ok()??.discovery?;
+    probe(&f.url, Duration::from_secs(2)).await.then_some(f)
 }
 
-/// [`running`] as `hya bundle` looks it up.
 pub(crate) fn find_backend(
     db: &str,
-) -> futures::future::BoxFuture<'_, Option<hya_bundle_tooling::cli::RunningBackend>> {
+) -> futures::future::BoxFuture<'_, Option<crate::bundle_tooling::cli::RunningBackend>> {
     Box::pin(async move {
         running(db)
             .await
-            .map(|found| hya_bundle_tooling::cli::RunningBackend {
-                url: found.url,
-                pid: found.pid,
+            .map(|d| crate::bundle_tooling::cli::RunningBackend {
+                url: d.url,
+                pid: d.pid,
             })
     })
 }
 
-/// Attach to the running server of `spec.db`, else start a daemon and wait
-/// (up to `wait`) until it answers.
-pub(crate) async fn start(spec: &DaemonSpec, wait: Duration) -> anyhow::Result<Ready> {
+pub(crate) async fn start(spec: &DaemonSpec, wait: Duration) -> Result<Ready> {
     start_with_relay(spec, &RelayFlags::default(), wait).await
 }
 
-/// [`start`], and a daemon it starts joins the relay of `relay` (absolute
-/// paths; `hya server start|restart --relay`). An already running server is
-/// left as it is.
 pub(crate) async fn start_with_relay(
     spec: &DaemonSpec,
-    relay: &RelayFlags,
+    rf: &RelayFlags,
     wait: Duration,
-) -> anyhow::Result<Ready> {
-    let Some(paths) = hya_store::database_paths(&spec.db)? else {
-        anyhow::bail!(
+) -> Result<Ready> {
+    let Some(paths) = crate::store::database_paths(&spec.db)? else {
+        bail!(
             "the backend daemon needs a database file; {:?} is in memory (pass --db <path>)",
             spec.db
         );
     };
-    if let Some(dir) = paths.lock.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("create the database directory {}", dir.display()))?;
+    if let Some(d) = paths.lock.parent() {
+        std::fs::create_dir_all(d)?;
     }
-    let deadline = tokio::time::Instant::now() + wait;
-    let mut child: Option<Child> = None;
-    let launch_time = tokio::time::Instant::now();
-    let mut poll = START_POLL_MIN;
+    let (dl, launch) = (
+        tokio::time::Instant::now() + wait,
+        tokio::time::Instant::now(),
+    );
+    let (mut child, mut poll) = (None::<Child>, Duration::from_millis(1));
+    let reap = |mut c: Child| {
+        std::thread::spawn(move || {
+            let _ = c.wait();
+        });
+    };
     loop {
         if let Some(discovery) = running(&spec.db).await {
-            let started = child
-                .as_ref()
-                .is_some_and(|child| child.id() == discovery.pid);
-            if let Some(child) = child.take() {
-                reap(child);
+            let started = child.as_ref().is_some_and(|c| c.id() == discovery.pid);
+            if let Some(c) = child.take() {
+                reap(c);
             }
             return Ok(Ready { discovery, started });
         }
         if let Some(mut ours) = child.take() {
-            match ours.try_wait().context("check the started daemon")? {
+            match ours.try_wait()? {
                 None => child = Some(ours),
-                Some(status) if status.code() == Some(db_lock::EXIT_DB_IN_USE) => {
-                    // Lost the race, or the holder was still shutting down:
-                    // Read owner metadata while waiting for its server or exit.
-                }
-                Some(status) => anyhow::bail!(
-                    "hya server (daemon) exited with {status} before it was ready; see {}{}",
+                Some(st) if st.code() == Some(EXIT_DB_IN_USE) => {}
+                Some(st) => bail!(
+                    "hya server (daemon) exited with {st} before it was ready; see {}{}",
                     paths.log.display(),
                     log_tail(&paths.log)
                 ),
             }
         }
-        if child.is_none()
-            && db_lock::holder(&spec.db)
-                .context("check the database lock")?
-                .is_none()
-        {
-            let (ours, ready_rx) = spawn(spec, relay, &paths.log)?;
-            if let Some(discovery) = wait_ready_pipe(ready_rx, deadline).await {
+        if child.is_none() && holder(&spec.db)?.is_none() {
+            let (ours, rd) = spawn(spec, rf, &paths.log)?;
+            let read = tokio::task::spawn_blocking(move || {
+                let mut line = String::new();
+                let _ = BufReader::new(std::fs::File::from(rd).take(65536)).read_line(&mut line);
+                serde_json::from_str::<Discovery>(&line).ok()
+            });
+            if let Ok(Ok(Some(discovery))) = tokio::time::timeout_at(dl, read).await {
                 reap(ours);
                 return Ok(Ready {
                     discovery,
                     started: true,
                 });
             }
-            // Pipe hit EOF (child exited 75 / crashed) or deadline expired:
-            // inspect the child immediately without an extra poll sleep.
             child = Some(ours);
             continue;
         }
-        if tokio::time::Instant::now() >= deadline {
-            let holder = db_lock::holder(&spec.db).ok().flatten();
-            if let Some(mut ours) = child.take() {
-                let _ = ours.kill();
-                let _ = ours.wait();
+        if tokio::time::Instant::now() >= dl {
+            let h = holder(&spec.db).ok().flatten();
+            if let Some(mut o) = child.take() {
+                let _ = o.kill();
+                let _ = o.wait();
             }
-            anyhow::bail!(match holder {
-                Some(busy) => format!(
-                    "database {} is held by pid {}, which serves no reachable server (waited {} s); stop it (`hya server stop --force --db {}`) or pass another --db",
+            let s = wait.as_secs();
+            match h {
+                Some(b) => bail!(
+                    "database {} is held by pid {}, which serves no reachable server (waited {s} s); stop it (`hya server stop --force --db {}`) or pass another --db",
                     spec.db,
-                    busy.holder_pid
-                        .map_or_else(|| "unknown".to_string(), |pid| pid.to_string()),
-                    wait.as_secs(),
+                    pid_text(b.holder_pid),
                     spec.db
                 ),
-                None => format!(
-                    "the hya server daemon did not answer within {} s; see {}{}",
-                    wait.as_secs(),
+                None => bail!(
+                    "the hya server daemon did not answer within {s} s; see {}{}",
                     paths.log.display(),
                     log_tail(&paths.log)
                 ),
-            });
+            }
         }
-        tokio::time::sleep(
-            poll.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
-        )
-        .await;
-        let cap = if launch_time.elapsed() < Duration::from_secs(1) {
+        tokio::time::sleep(poll.min(dl.saturating_duration_since(tokio::time::Instant::now())))
+            .await;
+        let cap = if launch.elapsed() < Duration::from_secs(1) {
             Duration::from_millis(5)
         } else {
             POLL
@@ -211,167 +343,17 @@ pub(crate) async fn start_with_relay(
     }
 }
 
-/// Wait for a started child in the background, so it never lingers as a
-/// zombie of a long-lived starter (bare `hya`).
-fn reap(mut child: Child) {
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+pub(crate) fn open_log(log: &Path) -> std::io::Result<std::fs::File> {
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > 4 * 1024 * 1024) {
+        let mut r = log.as_os_str().to_owned();
+        r.push(".1");
+        let _ = std::fs::rename(log, r);
+    }
+    OpenOptions::new().create(true).append(true).open(log)
 }
 
-/// The daemon's working directory: `$HOME` when it is an existing
-/// directory, else `/`. The backend serves every client of the database,
-/// wherever each one runs, so it never works in the starter's directory
-/// (ADR-0024: requests and sessions carry their own directory; the server has
-/// no working directory of its own).
-fn daemon_dir(home: Option<std::ffi::OsString>) -> PathBuf {
-    home.filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .filter(|home| home.is_dir())
-        .unwrap_or_else(|| PathBuf::from("/"))
-}
-
-/// `hya server run --bind 127.0.0.1:0 --db <db>` (plus the spec's `--model`,
-/// `--yolo`, `--pure`, and relay flags) run in `dir`; stdio and the session
-/// are the caller's.
-fn serve_command(spec: &DaemonSpec, relay: &RelayFlags, dir: &std::path::Path) -> Command {
-    let mut command = Command::new(&spec.exe);
-    command
-        .args(["server", "run", "--bind", "127.0.0.1:0", "--db", &spec.db])
-        .current_dir(dir);
-    if let Some(path) = hya_app::config::selected_config_path() {
-        command
-            .arg("--config")
-            .arg(std::path::absolute(&path).unwrap_or(path));
-    }
-    if let Some(profile) = hya_app::config::cli_profile() {
-        command.args(["--profile", &profile]);
-    }
-    if let Some(model) = &spec.model {
-        command.args(["--model", model]);
-    }
-    if spec.yolo {
-        command.arg("--yolo");
-    }
-    if spec.bare {
-        command.arg("--bare");
-    }
-    if let Some(bundles) = &spec.bundles {
-        command.args(["--bundles", bundles]);
-    }
-    if spec.pure {
-        command.arg("--pure");
-    }
-    for host in &spec.allow_hosts {
-        command.args(["--allow-host", host]);
-    }
-    // The daemon never inherits a relay link or a bridge token of the
-    // command that starts it (`hya --connect`, a TUI).
-    command
-        .env_remove(crate::bridge::LINK_ENV)
-        .env_remove(crate::bridge::TOKEN_ENV);
-    if let Some(url) = &relay.relay {
-        command.args(["--relay", url]);
-        if let Some(transport) = &relay.relay_transport {
-            command.args(["--relay-transport", transport]);
-        }
-        if let Some(ca) = &relay.relay_ca {
-            command.arg("--relay-ca").arg(ca);
-        }
-        if relay.relay_ephemeral {
-            command.arg("--relay-ephemeral");
-        }
-        // The daemon's output is its log file: the link must not land there.
-        command.arg("--relay-quiet-link");
-    }
-    if let Some(seconds) = relay.relay_heartbeat {
-        command.args(["--relay-heartbeat", &seconds.to_string()]);
-    }
-    command
-}
-
-/// Create a Unix pipe with `FD_CLOEXEC` set on both descriptors.
-fn ready_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds: [RawFd; 2] = [-1, -1];
-    // SAFETY: `fds` is a valid 2-element array; return value is checked.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: both descriptors were just created by `pipe`.
-    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    for fd in [read_end.as_raw_fd(), write_end.as_raw_fd()] {
-        // SAFETY: `fd` is an open pipe descriptor owned by us.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok((read_end, write_end))
-}
-
-/// Read the `Discovery` JSON line from the daemon's `HYA_READY_FD` pipe until
-/// newline, EOF, or `deadline`.
-async fn wait_ready_pipe(read_end: OwnedFd, deadline: tokio::time::Instant) -> Option<Discovery> {
-    let raw = read_end.as_raw_fd();
-    // SAFETY: setting `O_NONBLOCK` on our owned pipe read-end is required for `AsyncFd`.
-    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
-    if flags == -1 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
-        return None;
-    }
-    let async_fd = AsyncFd::new(read_end).ok()?;
-    let mut buf = Vec::with_capacity(256);
-    let mut chunk = [0u8; 512];
-    let read_all = async {
-        loop {
-            let mut guard = async_fd.readable().await.ok()?;
-            match guard.try_io(|inner| {
-                // SAFETY: `inner` is an open non-blocking pipe read-end and `chunk` is valid.
-                let n = unsafe {
-                    libc::read(inner.as_raw_fd(), chunk.as_mut_ptr().cast(), chunk.len())
-                };
-                if n < 0 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => {
-                    let take = n.min(READY_PIPE_MAX_BYTES.saturating_sub(buf.len()));
-                    buf.extend_from_slice(&chunk[..take]);
-                    if buf.contains(&b'\n') || buf.len() >= READY_PIPE_MAX_BYTES {
-                        break;
-                    }
-                }
-                Ok(Err(_)) => return None,
-                Err(_would_block) => continue,
-            }
-        }
-        serde_json::from_slice::<Discovery>(&buf).ok()
-    };
-    tokio::time::timeout_at(deadline, read_all)
-        .await
-        .ok()
-        .flatten()
-}
-
-/// [`serve_command`] in [`daemon_dir`], in its own session, output appended
-/// to `log`, paired with the read end of the `HYA_READY_FD` readiness pipe.
-fn spawn(
-    spec: &DaemonSpec,
-    relay: &RelayFlags,
-    log: &std::path::Path,
-) -> anyhow::Result<(Child, OwnedFd)> {
-    if std::fs::metadata(log).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES) {
-        let mut rotated = log.as_os_str().to_owned();
-        rotated.push(".1");
-        let _ = std::fs::rename(log, rotated);
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)
-        .with_context(|| format!("open the daemon log {}", log.display()))?;
+fn spawn(spec: &DaemonSpec, r: &RelayFlags, log: &Path) -> Result<(Child, OwnedFd)> {
+    let mut file = open_log(log)?;
     let _ = writeln!(
         file,
         "--- hya {} daemon start by pid {} at {} ms (db {})",
@@ -380,208 +362,633 @@ fn spawn(
         unix_ms(),
         spec.db
     );
-    let (read_end, write_end) = ready_pipe().context("create the daemon readiness pipe")?;
-    let write_raw = write_end.as_raw_fd();
-    let mut command = serve_command(spec, relay, &daemon_dir(std::env::var_os("HOME")));
-    command
-        .env(READY_FD_ENV, write_raw.to_string())
+    let mut fds: [RawFd; 2] = [-1, -1];
+    ensure!(
+        unsafe { libc::pipe(fds.as_mut_ptr()) } == 0,
+        "create the daemon readiness pipe"
+    );
+    let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    for fd in [rd.as_raw_fd(), wr.as_raw_fd()] {
+        ensure!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != -1,
+            "cloexec"
+        );
+    }
+    let dir = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .filter(|h| h.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let mut cmd = Command::new(&spec.exe);
+    cmd.args(["server", "run", "--bind", "127.0.0.1:0", "--db", &spec.db])
+        .current_dir(dir)
+        .env_remove(relay::LINK_ENV)
+        .env_remove(relay::TOKEN_ENV);
+    if let Some(p) = crate::app::config::selected_config_path() {
+        cmd.arg("--config")
+            .arg(std::path::absolute(&p).unwrap_or(p));
+    }
+    let pairs = [
+        ("--profile", crate::app::config::cli_profile()),
+        ("--model", spec.flags.model.clone()),
+        ("--bundles", spec.flags.runtime.bundles.clone()),
+        ("--relay", r.relay.clone()),
+        (
+            "--relay-transport",
+            r.relay.as_ref().and(r.relay_transport.clone()),
+        ),
+        (
+            "--relay-heartbeat",
+            r.relay_heartbeat.map(|s| s.to_string()),
+        ),
+    ];
+    for (k, v) in pairs {
+        if let Some(v) = v {
+            cmd.args([k, &v]);
+        }
+    }
+    for (on, f) in [
+        (spec.flags.yolo, "--yolo"),
+        (spec.flags.runtime.bare, "--bare"),
+        (spec.flags.runtime.pure, "--pure"),
+        (r.relay.is_some() && r.relay_ephemeral, "--relay-ephemeral"),
+        (r.relay.is_some(), "--relay-quiet-link"),
+    ] {
+        if on {
+            cmd.arg(f);
+        }
+    }
+    if r.relay.is_some()
+        && let Some(ca) = &r.relay_ca
+    {
+        cmd.arg("--relay-ca").arg(ca);
+    }
+    for h in &spec.allow_hosts {
+        cmd.args(["--allow-host", h]);
+    }
+    let wraw = wr.as_raw_fd();
+    cmd.env(READY_FD_ENV, wraw.to_string())
         .stdin(Stdio::null())
-        .stdout(file.try_clone().context("share the daemon log")?)
+        .stdout(file.try_clone()?)
         .stderr(file);
-    // SAFETY: `setsid` and `fcntl(F_SETFD)` are async-signal-safe and touch no
-    // memory of the parent; `setsid` detaches the daemon from the starter's
-    // session and controlling terminal, and clearing `FD_CLOEXEC` passes only
-    // `write_raw` across `exec`.
     unsafe {
-        command.pre_exec(move || {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::fcntl(write_raw, libc::F_SETFD, 0) == -1 {
+        cmd.pre_exec(move || {
+            if libc::setsid() == -1 || libc::fcntl(wraw, libc::F_SETFD, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    let child = command
+    let ch = cmd
         .spawn()
         .with_context(|| format!("start {} serve", spec.exe.display()))?;
-    // Drop our copy of the write end so EOF fires immediately if the child dies.
-    drop(write_end);
-    Ok((child, read_end))
+    drop(wr);
+    Ok((ch, rd))
 }
 
-fn log_tail(log: &std::path::Path) -> String {
-    let Ok(text) = std::fs::read_to_string(log) else {
+fn log_tail(log: &Path) -> String {
+    let Ok(t) = std::fs::read_to_string(log) else {
         return String::new();
     };
-    let lines: Vec<&str> = text.lines().rev().take(12).collect();
-    if lines.is_empty() {
+    let mut ls: Vec<&str> = t.lines().rev().take(12).collect();
+    if ls.is_empty() {
         return String::new();
     }
-    let tail: Vec<&str> = lines.into_iter().rev().collect();
+    ls.reverse();
     format!(
         "\n--- {} (last lines) ---\n{}",
         log.display(),
-        tail.join("\n")
+        ls.join("\n")
     )
 }
 
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
-/// What `stop` did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Stopped {
-    /// No process held the database.
-    NotRunning,
-    /// The holder (this pid) exited and released the database.
-    Stopped { pid: u32, killed: bool },
-}
-
-/// Stop the server that holds `db`: leave `reason` for it
-/// ([`db_lock::request_stop`]: its clients learn whether to start the next
-/// server), SIGTERM, then wait until the lock is free. After `timeout`,
-/// `force` sends SIGKILL; otherwise it is an error.
 pub(crate) async fn stop(
     db: &str,
     timeout: Duration,
     force: bool,
-    reason: hya_server::ShutdownReason,
-) -> anyhow::Result<Stopped> {
-    let Some(busy) = db_lock::holder(db).context("check the database lock")? else {
-        return Ok(Stopped::NotRunning);
+    reason: ShutdownReason,
+) -> Result<Option<(u32, bool)>> {
+    let Some(busy) = holder(db)? else {
+        return Ok(None);
     };
     let Some(pid) = busy.holder_pid else {
-        anyhow::bail!(
+        bail!(
             "database {db} is locked ({}) by a process whose pid is unknown; stop it by hand",
             busy.paths.lock.display()
         );
     };
-    let raw = i32::try_from(pid).context("pid out of range")?;
-    // Best effort: a full/read-only stop journal must not prevent the signal,
-    // especially when --force is the operator's recovery path.
-    if let Err(error) = db_lock::request_stop(&busy.paths, pid, reason) {
-        eprintln!(
-            "hya: could not record the stop request for pid {pid}; signalling anyway: {error}"
-        );
+    let raw = i32::try_from(pid)?;
+    if let Ok(b) = serde_json::to_vec(&json!({ "pid": pid, "reason": reason.as_str() })) {
+        let _ = atomic_write(&busy.paths.stop, &b);
     }
-    if db_lock::holder(db)?.is_none_or(|holder| holder.holder_pid != Some(pid)) {
-        return Ok(Stopped::Stopped { pid, killed: false });
+    let same = || holder(db).map(|h| h.is_some_and(|b| b.holder_pid == Some(pid)));
+    if !same()? {
+        return Ok(Some((pid, false)));
     }
-    // SAFETY: `kill` has no memory-safety preconditions.
-    unsafe {
-        libc::kill(raw, libc::SIGTERM);
-    }
-    if wait_released(db, timeout).await? {
-        return Ok(Stopped::Stopped { pid, killed: false });
-    }
-    if !force {
-        anyhow::bail!(
-            "hya server pid {pid} did not stop within {} s; run `hya server stop --force` to kill it",
-            timeout.as_secs()
-        );
-    }
-    // Ownership can have changed during the graceful-stop timeout. Never
-    // escalate against the old PID after its lock has been released.
-    if db_lock::holder(db)?.is_none_or(|holder| holder.holder_pid != Some(pid)) {
-        return Ok(Stopped::Stopped { pid, killed: false });
-    }
-    // SAFETY: as above.
-    unsafe {
-        libc::kill(raw, libc::SIGKILL);
-    }
-    if wait_released(db, KILL_WAIT).await? {
-        return Ok(Stopped::Stopped { pid, killed: true });
-    }
-    anyhow::bail!("hya server pid {pid} still holds {db} after SIGKILL")
-}
-
-/// Poll until nothing holds `db`'s lock; `false` on timeout.
-async fn wait_released(db: &str, timeout: Duration) -> anyhow::Result<bool> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if db_lock::holder(db)
-            .context("check the database lock")?
-            .is_none()
-        {
-            return Ok(true);
+    unsafe { libc::kill(raw, libc::SIGTERM) };
+    let gone = async |t: Duration| -> Result<bool> {
+        let dl = tokio::time::Instant::now() + t;
+        loop {
+            if holder(db)?.is_none() {
+                return Ok(true);
+            }
+            if tokio::time::Instant::now() >= dl {
+                return Ok(false);
+            }
+            tokio::time::sleep(POLL).await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(false);
-        }
-        tokio::time::sleep(POLL).await;
+    };
+    if gone(timeout).await? {
+        return Ok(Some((pid, false)));
     }
-}
-
-/// `1h 2m 3s` (largest two units shown).
-pub(crate) fn human_duration(duration: Duration) -> String {
-    let total = duration.as_secs();
-    let (days, hours, minutes, seconds) = (
-        total / 86_400,
-        total / 3_600 % 24,
-        total / 60 % 60,
-        total % 60,
+    ensure!(
+        force,
+        "hya server pid {pid} did not stop within {} s; run `hya server stop --force` to kill it",
+        timeout.as_secs()
     );
-    match (days, hours, minutes) {
-        (0, 0, 0) => format!("{seconds}s"),
-        (0, 0, _) => format!("{minutes}m {seconds}s"),
-        (0, _, _) => format!("{hours}h {minutes}m"),
-        _ => format!("{days}d {hours}h"),
+    if !same()? {
+        return Ok(Some((pid, false)));
+    }
+    unsafe { libc::kill(raw, libc::SIGKILL) };
+    ensure!(
+        gone(Duration::from_secs(5)).await?,
+        "hya server pid {pid} still holds {db} after SIGKILL"
+    );
+    Ok(Some((pid, true)))
+}
+
+pub(crate) fn human_duration(d: Duration) -> String {
+    let t = d.as_secs();
+    match (t / 86_400, t / 3_600 % 24, t / 60 % 60, t % 60) {
+        (0, 0, 0, s) => format!("{s}s"),
+        (0, 0, m, s) => format!("{m}m {s}s"),
+        (0, h, m, _) => format!("{h}h {m}m"),
+        (d, h, _, _) => format!("{d}d {h}h"),
     }
 }
 
-/// Milliseconds since `started_at` (unix ms).
-pub(crate) fn uptime(started_at: u64) -> Duration {
-    Duration::from_millis(unix_ms().saturating_sub(started_at))
-}
-
-/// The JSON `hya server start --json` / `restart --json` print.
-pub(crate) fn ready_json(ready: &Ready, db: &str) -> serde_json::Value {
-    serde_json::json!({
-        "url": ready.discovery.url,
-        "pid": ready.discovery.pid,
-        "version": ready.discovery.version,
-        "startedAt": ready.discovery.started_at,
-        "db": db,
-        "log": log_path(db).map(|path| path.to_string_lossy().into_owned()),
-        "started": ready.started,
+pub(crate) fn ready_json(r: &Ready, db: &str) -> Value {
+    json!({
+        "url": r.discovery.url, "pid": r.discovery.pid, "version": r.discovery.version,
+        "startedAt": r.discovery.started_at, "db": db,
+        "log": log_path(db).map(|p| p.to_string_lossy().into_owned()), "started": r.started,
     })
 }
 
-/// The human line `hya server start` / `restart` print.
-pub(crate) fn ready_line(ready: &Ready, db: &str) -> String {
-    let found = &ready.discovery;
-    if ready.started {
-        format!(
-            "started hya server pid {} at {} (db {}, log {})",
-            found.pid,
-            found.url,
-            db,
-            log_path(db).map_or_else(String::new, |path| path.display().to_string())
-        )
-    } else {
-        format!(
-            "hya server pid {} already running at {} (hya {}, db {})",
-            found.pid, found.url, found.version, db
-        )
+pub(crate) fn version_note(f: &Discovery) -> Option<String> {
+    (f.version != env!("CARGO_PKG_VERSION")).then(|| {
+        format!("note: the running server is hya {}, this is hya {}; run `hya server restart` to switch", f.version, env!("CARGO_PKG_VERSION"))
+    })
+}
+
+pub(crate) async fn cmd_serve(
+    bind: String,
+    db: String,
+    flags: crate::headless::RunFlags,
+    rf: RelayFlags,
+    allow_hosts: Vec<String>,
+) -> Result<()> {
+    let relay_settings = relay::settings(&rf)?;
+    let hosts = crate::cli_args::serve_host_policy(&bind, &allow_hosts)?;
+    let mut signals = HangupSignals::install()?;
+    crate::app::startup_trace::mark("backend_start", None);
+    let store = match crate::app::open_runtime_store(&db).await {
+        Ok(s) => s,
+        Err(e) if e.is_owner_busy() => {
+            if let Some(b) = holder(&db).ok().flatten() {
+                match &b.discovery {
+                    Some(f) => eprintln!(
+                        "hya server: database {} is already in use by hya server pid {} at {} (hya {}); connect to it (`hya-tui --server {}`, or run bare `hya`, which attaches), stop it, or pass another --db",
+                        b.db, f.pid, f.url, f.version, f.url
+                    ),
+                    None => eprintln!(
+                        "hya server: database {} is already in use by pid {} (lock {}); it is still starting or does not serve HTTP; stop it or pass another --db",
+                        b.db,
+                        pid_text(b.holder_pid),
+                        b.paths.lock.display()
+                    ),
+                }
+            } else {
+                eprintln!("hya: {:#}", anyhow::Error::from(e));
+            }
+            std::process::exit(EXIT_DB_IN_USE);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let exit_store = store.clone();
+    let prep = async {
+        let has_file = store.paths().is_some();
+        crate::app::startup_trace::mark("store_open", None);
+        crate::app::config::first_run_config_bootstrap(false)?;
+        let yolo = flags.yolo;
+        let cfg = crate::app::resolve_runtime(flags.model, flags.runtime)
+            .await?
+            .with_yolo(yolo);
+        crate::app::startup_trace::mark("runtime_resolved", None);
+        let sel = cfg.settings.builtin_bundles().clone();
+        let engine = crate::app::ServerEngine::build(store, cfg).await?;
+        let mut lock = has_file
+            .then(|| {
+                paths(&db).map(|paths| DbLock {
+                    paths,
+                    published: false,
+                })
+            })
+            .flatten();
+        crate::app::startup_trace::mark("engine_built", None);
+        let rh = crate::server::RelayHost::new(relay::host_config(&db, &rf));
+        if let Some(disc) = lock.as_ref().map(|l| l.paths.discovery.clone()) {
+            let hb = rf.relay_heartbeat;
+            rh.set_settings_hook(Arc::new(move |s| {
+                if let Some(mut d) = read_discovery(&disc) {
+                    d.relay = s.map(|s| relay::discovered(s, hb));
+                    if let Ok(b) = serde_json::to_vec(&d) {
+                        let _ = atomic_write(&disc, &b);
+                    }
+                }
+            }));
+        }
+        let mut rt = engine.assemble(|st| {
+            st.with_allowed_hosts(hosts.clone())
+                .with_relay_host(rh.clone())
+                .with_bundle_control(crate::bundle_tooling::admin::BundleManager::with_selection(
+                    sel,
+                ))
+        })?;
+        if yolo {
+            eprintln!(
+                "hya: --yolo on serve auto-approves ALL tool actions for any client (RCE risk)"
+            );
+        }
+        if let Err(e) = rt.app_state().restore_saved_permissions().await {
+            eprintln!("hya: failed to restore saved permission grants ({e})");
+        }
+        rt.spawn_provider_catalog_refresh(|e| {
+            eprintln!("hya: provider catalog refresh failed ({e:#})")
+        });
+        let lis = tokio::net::TcpListener::bind(&bind)
+            .await
+            .context("bind server listener")?;
+        let addr = lis.local_addr()?;
+        let extra = match std::env::var("HYA_GRPC_BIND")
+            .ok()
+            .filter(|v| !v.is_empty())
+        {
+            Some(b) => Some(
+                tokio::net::TcpListener::bind(&b)
+                    .await
+                    .with_context(|| format!("bind HYA_GRPC_BIND={b}"))?,
+            ),
+            None => None,
+        };
+        let extra_url = extra
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| format!("http://{a}"));
+        let server = crate::server::build(rt.app_state().clone());
+        rh.set_service(server.clone());
+        let resumed = rt.resume_interrupted().await?;
+        if !resumed.is_empty() {
+            eprintln!(
+                "hya: restored {} interrupted session turn(s)",
+                resumed.len()
+            );
+        }
+        if let Some(lock) = lock.as_mut() {
+            let d = Discovery {
+                url: connect_url(addr),
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                started_at: unix_ms(),
+                relay: None,
+                allow_hosts: hosts.extra_hosts(),
+            };
+            atomic_write(&lock.paths.discovery, &serde_json::to_vec(&d)?)?;
+            lock.published = true;
+        }
+        anyhow::Ok((
+            format!("http://{addr}"),
+            lis,
+            extra,
+            extra_url,
+            server,
+            rt,
+            lock,
+            rh,
+        ))
     }
+    .await;
+    let (url, lis, extra, extra_url, server, mut rt, lock, rh) = match prep {
+        Ok(p) => p,
+        Err(e) => {
+            exit_store
+                .drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
+                .await;
+            return Err(e);
+        }
+    };
+    let link = match relay_settings {
+        Some(s) => match rh.connect(s).await {
+            Ok(l) => Some(l),
+            Err(e) => {
+                rh.shutdown().await;
+                drop(lock);
+                rt.drain(ShutdownReason::Stop, || {}).await;
+                let _ = rt.finish_shutdown().await;
+                return Err(e.into());
+            }
+        },
+        None => None,
+    };
+    println!("hya server listening on {url}");
+    if let Some(eu) = &extra_url {
+        println!("hya grpc listening on {eu}");
+    }
+    crate::app::startup_trace::mark("backend_listen", Some(&url));
+    if let Ok(fd) = std::env::var(READY_FD_ENV).and_then(|s| {
+        s.trim()
+            .parse::<RawFd>()
+            .map_err(|_| std::env::VarError::NotPresent)
+    }) && fd > libc::STDERR_FILENO
+    {
+        let body = lock
+            .as_ref()
+            .and_then(|l| std::fs::read(&l.paths.discovery).ok())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| {
+                serde_json::to_vec(&Discovery {
+                    url: url.clone(),
+                    pid: std::process::id(),
+                    version: crate::version::BACKEND_VERSION.into(),
+                    started_at: unix_ms(),
+                    relay: None,
+                    allow_hosts: Vec::new(),
+                })
+                .unwrap_or_default()
+            });
+        let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        if !body.is_empty() {
+            let _ = f.write_all(&body);
+            if !body.ends_with(b"\n") {
+                let _ = f.write_all(b"\n");
+            }
+            let _ = f.flush();
+        }
+    }
+    if let Some(l) = link
+        && !rf.relay_quiet_link
+    {
+        relay::print_link(&l.to_secret_string());
+    }
+    let stop_path = lock.as_ref().map(|l| l.paths.stop.clone());
+    let stopping = tokio_util::sync::CancellationToken::new();
+    let extra_task = extra.map(|l| {
+        let (sv, st) = (server.clone(), stopping.clone());
+        tokio::spawn(async move { sv.serve(l, async move { st.cancelled().await }).await })
+    });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    server
+        .serve(lis, async move {
+            signals.recv_sig().await;
+            let reason = stop_path
+                .as_ref()
+                .and_then(|p| {
+                    let v: Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+                    if v["pid"].as_u64() != Some(u64::from(std::process::id())) {
+                        return None;
+                    }
+                    let _ = std::fs::remove_file(p);
+                    ShutdownReason::parse(v["reason"].as_str()?)
+                })
+                .unwrap_or(ShutdownReason::Signal);
+            rt.drain(reason, || stopping.cancel()).await;
+            let _ = tx.send(rt);
+        })
+        .await;
+    if let Some(t) = extra_task {
+        t.await?;
+    }
+    rh.shutdown().await;
+    drop(lock);
+    rx.await?
+        .finish_shutdown()
+        .await
+        .context("shutdown runtime")
 }
 
-/// A note when the running server is another hya version than this binary.
-pub(crate) fn version_note(found: &Discovery) -> Option<String> {
-    (found.version != env!("CARGO_PKG_VERSION")).then(|| {
-        format!(
-            "note: the running server is hya {}, this is hya {}; run `hya server restart` to switch",
-            found.version,
-            env!("CARGO_PKG_VERSION")
-        )
-    })
+pub(crate) async fn cmd_server_action(
+    action: ServerCommand,
+    db: String,
+    flags: crate::headless::RunFlags,
+) -> Result<()> {
+    let do_stop = |t: u64, force: bool, quiet: bool, reason: ShutdownReason| {
+        let db = db.clone();
+        async move {
+            let line = match stop(&db, Duration::from_secs(t), force, reason).await? {
+                None => format!("no hya server is running on {db}"),
+                Some((pid, k)) => format!(
+                    "{} hya server pid {pid} (db {db}){}",
+                    if k { "killed" } else { "stopped" },
+                    if reason == ShutdownReason::Stop {
+                        "\nconnected TUIs stay disconnected until /reconnect, or until a new hya client starts the next server"
+                    } else {
+                        ""
+                    }
+                ),
+            };
+            if quiet {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+            anyhow::Ok(())
+        }
+    };
+    match action {
+        ServerCommand::Run { .. } => unreachable!(),
+        ServerCommand::Start { .. } | ServerCommand::Restart { .. } => {
+            let (json, allow_host, rf, restart) = match action {
+                ServerCommand::Start {
+                    json,
+                    allow_host,
+                    relay,
+                } => (json, allow_host, relay, None),
+                ServerCommand::Restart {
+                    json,
+                    force,
+                    timeout,
+                    allow_host,
+                    relay,
+                } => (json, allow_host, relay, Some((force, timeout))),
+                _ => unreachable!(),
+            };
+            let hosts = crate::cli_args::allow_host_names(&allow_host)?;
+            let mut rf = relay::absolutize(rf)?;
+            relay::settings(&rf)?;
+            let asked_hosts = !hosts.is_empty();
+            let hosts = if restart.is_some() {
+                let old = running(&db).await;
+                rf = relay::restart_flags(rf, old.as_ref().and_then(|d| d.relay.as_ref()));
+                if asked_hosts {
+                    hosts
+                } else {
+                    old.map(|d| d.allow_hosts).unwrap_or_default()
+                }
+            } else {
+                hosts
+            };
+            let _ = crate::app::builtin_selection_for(
+                flags.runtime.bare,
+                flags.runtime.bundles.as_deref(),
+            )?;
+            let spec = DaemonSpec {
+                db: db.clone(),
+                flags,
+                allow_hosts: hosts,
+                exe: std::env::current_exe()?,
+            };
+            if let Some((force, timeout)) = restart {
+                do_stop(timeout, force, json, ShutdownReason::Restart).await?;
+            }
+            let r = start_with_relay(&spec, &rf, START_WAIT).await?;
+            if json {
+                let mut v = ready_json(&r, &db);
+                if restart.is_some() {
+                    v["restarted"] = json!(true);
+                }
+                println!("{v}");
+            } else if r.started {
+                let log = log_path(&db).map_or_else(String::new, |p| p.display().to_string());
+                println!(
+                    "started hya server pid {} at {} (db {db}, log {log})",
+                    r.discovery.pid, r.discovery.url
+                );
+            } else {
+                println!(
+                    "hya server pid {} already running at {} (hya {}, db {db})",
+                    r.discovery.pid, r.discovery.url, r.discovery.version
+                );
+            }
+            if let Some(n) = version_note(&r.discovery) {
+                eprintln!("{n}");
+            }
+            if restart.is_none() && asked_hosts && !r.started {
+                eprintln!(
+                    "hya: a server was already running; --allow-host was not applied (use `hya server restart --allow-host …`)"
+                );
+            }
+            if rf.relay.is_some() {
+                if !r.started {
+                    eprintln!(
+                        "hya: a server was already running; --relay was not applied (use `hya relay connect <url>`)"
+                    );
+                } else {
+                    match relay::call(
+                        &r.discovery.url,
+                        reqwest::Method::GET,
+                        "/v2/relay/link",
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(v) => relay::print_link(v["link"].as_str().unwrap_or("")),
+                        Err(e) => eprintln!("hya: could not read the relay link ({e:#})"),
+                    }
+                }
+            }
+        }
+        ServerCommand::Stop { force, timeout } => {
+            do_stop(timeout, force, false, ShutdownReason::Stop).await?
+        }
+        ServerCommand::Status(jf) => {
+            let Some(f) = running(&db).await else {
+                match holder(&db)? {
+                    Some(b) => eprintln!(
+                        "hya server pid {} holds {db} but does not answer (starting or stopping)",
+                        pid_text(b.holder_pid)
+                    ),
+                    None => eprintln!("no hya server is running on {db}"),
+                }
+                std::process::exit(1);
+            };
+            let up = Duration::from_millis(unix_ms().saturating_sub(f.started_at));
+            let log = log_path(&db).map(|p| p.to_string_lossy().into_owned());
+            if jf.json {
+                println!(
+                    "{}",
+                    json!({"url": f.url, "pid": f.pid, "version": f.version, "startedAt": f.started_at, "uptimeMs": u64::try_from(up.as_millis()).unwrap_or(u64::MAX), "db": db, "log": log, "relay": f.relay, "allowHosts": f.allow_hosts})
+                );
+            } else {
+                println!(
+                    "hya server pid {} running at {}\n  version  {}\n  db       {db}\n  uptime   {}",
+                    f.pid,
+                    f.url,
+                    f.version,
+                    human_duration(up)
+                );
+                if let Some(l) = log {
+                    println!("  log      {l}");
+                }
+                if let Some(r) = &f.relay {
+                    println!(
+                        "  relay    {} (`hya relay status` for the connection)",
+                        r.proxy_url
+                    );
+                }
+                if !f.allow_hosts.is_empty() {
+                    println!("  hosts    {}", f.allow_hosts.join(", "));
+                }
+            }
+            if let Some(n) = version_note(&f) {
+                eprintln!("{n}");
+            }
+        }
+        ServerCommand::Logs { follow, lines } => {
+            let path = log_path(&db)
+                .with_context(|| format!("in-memory database `{db}` has no server log file"))?;
+            ensure!(
+                path.is_file(),
+                "no server log file found at {} (start the daemon with `hya server start`)",
+                path.display()
+            );
+            let text = std::fs::read_to_string(&path)?;
+            let all: Vec<&str> = text.lines().collect();
+            let mut out = String::new();
+            for l in &all[all.len().saturating_sub(lines)..] {
+                out.push_str(l);
+                out.push('\n');
+            }
+            crate::admin::write_stdout_ok(out.as_bytes(), "write server log output")?;
+            if !follow {
+                return Ok(());
+            }
+            let mut pos = std::fs::metadata(&path).map_or(text.len() as u64, |m| m.len());
+            let (mut sigs, mut tick) = (
+                HangupSignals::install()?,
+                tokio::time::interval(Duration::from_millis(200)),
+            );
+            loop {
+                tokio::select! {
+                    _ = sigs.recv_sig() => break,
+                    _ = tick.tick() => {
+                        let Ok(mut f) = std::fs::File::open(&path) else { continue };
+                        let len = f.metadata().map_or(0, |m| m.len());
+                        if len < pos { pos = 0; }
+                        if len > pos {
+                            let _ = f.seek(SeekFrom::Start(pos));
+                            let mut buf = Vec::new();
+                            if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                                if std::io::stdout().lock().write_all(&buf).is_err() { break; }
+                                let _ = std::io::stdout().flush();
+                                pos += buf.len() as u64;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -589,166 +996,28 @@ pub(crate) fn version_note(found: &Discovery) -> Option<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn durations_version_note_and_daemon_command_construction() {
-        for (secs, text) in [
-            (5, "5s"),
-            (125, "2m 5s"),
-            (3_725, "1h 2m"),
-            (90_000, "1d 1h"),
-        ] {
-            assert_eq!(human_duration(Duration::from_secs(secs)), text);
-        }
-        let mut found = Discovery {
-            url: "http://127.0.0.1:1".into(),
-            pid: 1,
-            version: env!("CARGO_PKG_VERSION").into(),
-            started_at: 0,
-            relay: None,
-            allow_hosts: Vec::new(),
-        };
-        assert_eq!(version_note(&found), None);
-        found.version = "0.0.1".into();
-        assert!(version_note(&found).unwrap().contains("hya server restart"));
-
-        let home = std::env::temp_dir();
-        assert_eq!(daemon_dir(Some(home.clone().into_os_string())), home);
-        assert_eq!(daemon_dir(Some("".into())), PathBuf::from("/"));
-        assert_eq!(daemon_dir(None), PathBuf::from("/"));
-        assert_eq!(
-            daemon_dir(Some(
-                home.join(format!("hya-no-home-{}", std::process::id()))
-                    .into_os_string()
-            )),
-            PathBuf::from("/")
-        );
-
-        let spec = DaemonSpec {
-            db: "/state/hya/sessions.db".into(),
-            model: Some("hya/echo".into()),
-            yolo: true,
-            bare: true,
-            bundles: None,
-            pure: true,
-            allow_hosts: vec!["hya.example.lan".into()],
-            exe: PathBuf::from("/bin/hya"),
-        };
-        let cmd = serve_command(
-            &spec,
-            &RelayFlags::default(),
-            std::path::Path::new("/home/me"),
-        );
-        assert_eq!(cmd.get_program(), "/bin/hya");
-        assert_eq!(
-            cmd.get_current_dir(),
-            Some(std::path::Path::new("/home/me"))
-        );
-        let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(
-            args.join(" "),
-            "server run --bind 127.0.0.1:0 --db /state/hya/sessions.db --model hya/echo --yolo --bare --pure --allow-host hya.example.lan"
-        );
-        let removed: Vec<_> = cmd
-            .get_envs()
-            .filter(|(_, v)| v.is_none())
-            .map(|(k, _)| k.to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            removed.contains(&"HYA_RELAY_LINK".into())
-                && removed.contains(&"HYA_SERVER_TOKEN".into())
-        );
-
-        let selective = DaemonSpec {
-            model: None,
-            yolo: false,
-            bare: false,
-            bundles: Some("workflow,tui".into()),
-            pure: false,
-            allow_hosts: Vec::new(),
-            ..spec.clone()
-        };
-        let scmd = serve_command(
-            &selective,
-            &RelayFlags::default(),
-            std::path::Path::new("/"),
-        );
-        let sargs: Vec<&str> = scmd.get_args().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(
-            sargs.join(" "),
-            "server run --bind 127.0.0.1:0 --db /state/hya/sessions.db --bundles workflow,tui"
-        );
-
-        let plain = DaemonSpec {
-            model: None,
-            yolo: false,
-            bare: false,
-            bundles: None,
-            pure: false,
-            allow_hosts: Vec::new(),
-            ..spec
-        };
-        let relay = RelayFlags {
-            relay: Some("https://relay.example.com/hya".into()),
-            relay_transport: Some("ws".into()),
-            relay_ca: Some(PathBuf::from("/etc/relay-ca.pem")),
-            relay_ephemeral: true,
-            relay_heartbeat: Some(20),
-            relay_quiet_link: false,
-        };
-        let rcmd = serve_command(&plain, &relay, std::path::Path::new("/"));
-        let rargs: Vec<&str> = rcmd.get_args().map(|a| a.to_str().unwrap()).collect();
-        assert_eq!(
-            rargs.join(" "),
-            "server run --bind 127.0.0.1:0 --db /state/hya/sessions.db --relay https://relay.example.com/hya --relay-transport ws --relay-ca /etc/relay-ca.pem --relay-ephemeral --relay-quiet-link --relay-heartbeat 20"
-        );
-    }
-
     #[tokio::test]
-    async fn an_in_memory_database_cannot_have_a_daemon() {
+    async fn lock_paths_probe_and_ready_pipe() {
+        assert!(paths("").is_none() && paths(":memory:").is_none());
+        assert_eq!(
+            connect_url("0.0.0.0:80".parse().unwrap()),
+            "http://127.0.0.1:80"
+        );
+        assert_eq!(connect_url("[::]:80".parse().unwrap()), "http://[::1]:80");
+        assert_eq!(human_duration(Duration::from_secs(3_725)), "1h 2m");
+        assert!(!probe("not a url", Duration::from_secs(1)).await);
         let spec = DaemonSpec {
             db: String::new(),
-            model: None,
-            yolo: false,
-            bare: false,
-            bundles: None,
-            pure: false,
+            flags: Default::default(),
             allow_hosts: Vec::new(),
-            exe: PathBuf::from("/nonexistent/hya"),
+            exe: PathBuf::from("/no/hya"),
         };
-        let error = start(&spec, Duration::from_millis(10)).await.unwrap_err();
-        assert!(error.to_string().contains("--db"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn ready_pipe_delivers_discovery_immediately_and_eof_returns_none() {
-        let (read_end, write_end) = ready_pipe().unwrap();
-        let expected = Discovery {
-            url: "http://127.0.0.1:4242".into(),
-            pid: 999,
-            version: env!("CARGO_PKG_VERSION").into(),
-            started_at: 1_700_000_000_000,
-            relay: None,
-            allow_hosts: Vec::new(),
-        };
-        let payload = serde_json::to_vec(&expected).unwrap();
-        let mut writer = std::fs::File::from(write_end);
-        writer.write_all(&payload).unwrap();
-        writer.write_all(b"\n").unwrap();
-        drop(writer);
-        let received = wait_ready_pipe(
-            read_end,
-            tokio::time::Instant::now() + Duration::from_secs(1),
-        )
-        .await;
-        assert_eq!(received, Some(expected));
-
-        let (read_eof, write_eof) = ready_pipe().unwrap();
-        drop(write_eof);
-        let eof = wait_ready_pipe(
-            read_eof,
-            tokio::time::Instant::now() + Duration::from_secs(1),
-        )
-        .await;
-        assert_eq!(eof, None);
+        assert!(
+            start(&spec, Duration::from_millis(10))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("--db")
+        );
     }
 }

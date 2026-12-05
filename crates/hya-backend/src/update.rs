@@ -1,0 +1,506 @@
+//! `hya update` & `hya update-preflight`: release staging, atomic swap/rollback, and ABI preflight.
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::Command;
+
+use crate::app::bundle_registry::{BundleRegistry, LoadedBundleRegistrySnapshot, StagedNativeAbi};
+use crate::bundle::PreparedRuntimeKind;
+use crate::bundle_tooling::admin;
+use crate::bundle_tooling::registry::{
+    ArtifactTarget, RegistryConfig, source_build::BuildOptions, stage_native_replacement,
+};
+use crate::cli_args::ReleaseInstallArgs;
+
+const INSTALLER: &str = include_str!("../../../scripts/hya-install.sh");
+const PROCEED: u8 = 1;
+
+fn exists_kind(p: &Path, dir: bool) -> Result<bool> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() == dir => Ok(true),
+        Ok(_) => bail!(
+            "expected a {} at {}",
+            if dir { "directory" } else { "file" },
+            p.display()
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn resolve_install_prefix(exe: &Path) -> Result<PathBuf> {
+    let real = exe.canonicalize()?;
+    match real
+        .parent()
+        .filter(|d| d.file_name() == Some("bin".as_ref()))
+        .and_then(Path::parent)
+    {
+        Some(p) if p.join("lib/hya").is_dir() => Ok(p.to_path_buf()),
+        _ => bail!(
+            "{} is not an installed hya (<prefix>/bin/hya beside <prefix>/lib/hya); \
+             pass --prefix to install a release, or rebuild a source checkout",
+            real.display()
+        ),
+    }
+}
+
+struct ReleaseSwap {
+    prefix: PathBuf,
+    dir: PathBuf,
+    _lock: File,
+    swaps: Vec<(PathBuf, bool, bool)>,
+    clean_up: bool,
+}
+
+impl Drop for ReleaseSwap {
+    fn drop(&mut self) {
+        if let Err(e) = self.restore() {
+            eprintln!("hya update: {e:#}");
+        }
+        if self.clean_up
+            && let Err(e) = fs::remove_dir_all(&self.dir)
+        {
+            eprintln!("hya update: remove {}: {e}", self.dir.display());
+        }
+    }
+}
+
+impl ReleaseSwap {
+    fn clean_up(&mut self) -> Result<()> {
+        self.clean_up = false;
+        Ok(fs::remove_dir_all(&self.dir)?)
+    }
+    fn swap_one(&mut self, rel: PathBuf, has: bool) -> Result<()> {
+        let (live, inc, bak) = (
+            self.prefix.join(&rel),
+            self.dir.join(&rel),
+            self.dir.join("previous").join(&rel),
+        );
+        if let Some(p) = bak.parent() {
+            fs::create_dir_all(p)?;
+        }
+        self.swaps.push((rel, false, false));
+        let i = self.swaps.len() - 1;
+        if has {
+            fs::rename(&live, &bak)?;
+            self.swaps[i].1 = true;
+        }
+        fs::rename(&inc, &live)?;
+        self.swaps[i].2 = true;
+        Ok(())
+    }
+    fn swap(&mut self) -> Result<()> {
+        let (prefix, stage) = (self.prefix.clone(), self.dir.clone());
+        if !exists_kind(&prefix.join("bin"), true)? {
+            fs::create_dir_all(prefix.join("bin"))?;
+        }
+        let mut names = Vec::new();
+        for ent in fs::read_dir(stage.join("bin"))? {
+            let ent = ent?;
+            ensure!(
+                !fs::symlink_metadata(ent.path())?.is_dir(),
+                "unexpected directory in staged bin"
+            );
+            names.push(ent.file_name());
+        }
+        names.sort();
+        for name in names {
+            let rel = PathBuf::from("bin").join(name);
+            let has = exists_kind(&prefix.join(&rel), false)?;
+            self.swap_one(rel, has)?;
+        }
+        for tree in ["lib/hya", "bundles"] {
+            let (live, inc) = (prefix.join(tree), stage.join(tree));
+            let has = exists_kind(&live, true)?;
+            if tree == "bundles" && !has && !inc.is_dir() {
+                continue;
+            }
+            fs::create_dir_all(&inc)?;
+            if has {
+                for ent in fs::read_dir(&live)? {
+                    let ent = ent?;
+                    let n = ent.file_name();
+                    if tree == "bundles"
+                        && n.to_str()
+                            .is_some_and(|s| s.starts_with("hya-") && s.ends_with(".hyabundle"))
+                    {
+                        continue;
+                    }
+                    let dst = inc.join(n);
+                    if fs::symlink_metadata(&dst).is_ok() {
+                        continue;
+                    }
+                    let st = StdCommand::new("cp")
+                        .arg("-a")
+                        .arg(ent.path())
+                        .arg(&dst)
+                        .status()?;
+                    ensure!(
+                        st.success(),
+                        "copy {}: cp failed ({st})",
+                        ent.path().display()
+                    );
+                }
+            }
+            if tree == "lib/hya" {
+                fs::create_dir_all(prefix.join("lib"))?;
+            }
+            self.swap_one(PathBuf::from(tree), has)?;
+        }
+        Ok(())
+    }
+    fn restore(&mut self) -> Result<()> {
+        let mut errs = Vec::new();
+        for (rel, bak, act) in self.swaps.drain(..).rev() {
+            let live = self.prefix.join(&rel);
+            if act && let Err(e) = fs::rename(&live, self.dir.join(&rel)) {
+                errs.push(e.to_string());
+                continue;
+            }
+            if bak && let Err(e) = fs::rename(self.dir.join("previous").join(&rel), &live) {
+                errs.push(e.to_string());
+            }
+        }
+        if errs.is_empty() {
+            return Ok(());
+        }
+        self.clean_up = false;
+        bail!(
+            "{}; backup retained at {}",
+            errs.join("; "),
+            self.dir.display()
+        );
+    }
+    fn rollback(mut self) -> Result<()> {
+        self.restore()?;
+        self.clean_up()
+    }
+}
+
+fn stage_release(args: &ReleaseInstallArgs) -> Result<Option<ReleaseSwap>> {
+    let prefix = match &args.prefix {
+        Some(p) => p.clone(),
+        None => resolve_install_prefix(&std::env::current_exe()?)?,
+    };
+    fs::create_dir_all(&prefix)?;
+    let prefix = prefix.canonicalize()?;
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(prefix.join(".hya-update.lock"))?;
+    lock.try_lock().context("lock .hya-update.lock")?;
+    let dir = prefix.join(format!(".hya-update-stage.{}", std::process::id()));
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        b.mode(0o700);
+    }
+    b.create(&dir)?;
+    let staged = ReleaseSwap {
+        prefix,
+        dir,
+        _lock: lock,
+        swaps: Vec::new(),
+        clean_up: true,
+    };
+    let mut cmd = StdCommand::new("sh");
+    cmd.env("HYA_INSTALL_SKIP_PROFILE", "1")
+        .env("HYA_INSTALL_CURRENT_PREFIX", &staged.prefix)
+        .args(["-s", "--", "--prefix"])
+        .arg(&staged.dir);
+    if let Some(v) = &args.version {
+        cmd.args(["--version", v]);
+    }
+    if args.force {
+        cmd.arg("--force");
+    }
+    let mut ch = cmd.stdin(Stdio::piped()).spawn().context("cannot run sh")?;
+    let wr = ch
+        .stdin
+        .take()
+        .context("sh has no stdin")?
+        .write_all(INSTALLER.as_bytes());
+    let st = ch.wait()?;
+    wr?;
+    ensure!(st.success(), "the installer failed ({st})");
+    Ok(staged.dir.join("bin/hya").is_file().then_some(staged))
+}
+
+async fn recv_ok(sock: &mut UnixStream, phase: &str) -> Result<()> {
+    let v = sock
+        .read_u8()
+        .await
+        .with_context(|| format!("staged hya failed during {phase}"))?;
+    ensure!(v == PROCEED, "invalid reply from staged hya during {phase}");
+    Ok(())
+}
+
+async fn finish_ho(
+    mut sock: UnixStream,
+    mut child: tokio::process::Child,
+    keep: bool,
+) -> Result<()> {
+    let sent = if keep {
+        sock.write_u8(PROCEED).await
+    } else {
+        Ok(())
+    };
+    drop(sock);
+    let st = child.wait().await?;
+    sent?;
+    ensure!(st.success(), "staged hya update preflight exited with {st}");
+    Ok(())
+}
+
+async fn restart(exe: &Path, db: &str) -> Result<()> {
+    let st = Command::new(exe)
+        .args(["--db", db, "server", "restart"])
+        .status()
+        .await?;
+    ensure!(st.success(), "backend could not restart the daemon ({st})");
+    Ok(())
+}
+
+pub(crate) async fn run(args: &ReleaseInstallArgs, db: &str) -> Result<()> {
+    let Some(mut act) = stage_release(args)? else {
+        return Ok(());
+    };
+    let tmp = tempfile::tempdir()?;
+    let spath = tmp.path().join("update.sock");
+    let lis = UnixListener::bind(&spath)?;
+    let mut cmd = Command::new(act.dir.join("bin/hya"));
+    cmd.arg("update-preflight").arg(&spath);
+    if let Some(r) = &args.registry {
+        cmd.args(["--registry", r]);
+    }
+    for (on, f) in [
+        (args.from_source, "--from-source"),
+        (args.auto_toolchain, "--auto-toolchain"),
+        (args.yes, "--yes"),
+    ] {
+        if on {
+            cmd.arg(f);
+        }
+    }
+    let mut child = cmd.spawn().context("start staged hya preflight")?;
+    let (mut sock, _) = tokio::select! {
+        r = lis.accept() => r?,
+        s = child.wait() => bail!("staged hya could not start update preflight ({})", s?),
+    };
+    if let Err(e) = recv_ok(&mut sock, "preflight").await {
+        let _ = finish_ho(sock, child, false).await;
+        return Err(e);
+    }
+    let running = crate::daemon::running(db).await;
+    if let Err(e) = act.swap() {
+        let rb = act
+            .rollback()
+            .err()
+            .map(|r| format!("; rollback failed: {r:#}"))
+            .unwrap_or_default();
+        finish_ho(sock, child, false).await?;
+        bail!("{e:#}{rb}");
+    }
+    let commit = async {
+        sock.write_u8(PROCEED).await?;
+        recv_ok(&mut sock, "bundle registry commit").await
+    }
+    .await;
+    if let Err(e) = commit {
+        let _ = finish_ho(sock, child, false).await;
+        return Err(match act.rollback() {
+            Ok(()) => e.context("restored previous hya release"),
+            Err(rb) => e.context(format!("restore previous hya release: {rb:#}")),
+        });
+    }
+    let exe = act.prefix.join("bin/hya");
+    let rr = if running.is_some() {
+        restart(&exe, db).await
+    } else {
+        Ok(())
+    };
+    let reg = finish_ho(sock, child, rr.is_ok()).await;
+    let (err, mut fails) = match (rr, reg) {
+        (Ok(()), Ok(())) => {
+            act.swaps.clear();
+            return act.clean_up();
+        }
+        (Err(e), Ok(())) => (e, Vec::new()),
+        (Err(e), Err(rb)) => (e, vec![format!("restore bundle registry: {rb:#}")]),
+        (Ok(()), Err(e)) => (e.context("finalize bundle registry handover"), Vec::new()),
+    };
+    if let Err(e) = act.rollback() {
+        fails.push(format!("restore release prefix: {e:#}"));
+    }
+    if fails.is_empty() {
+        if let Some(old) = running
+            && crate::daemon::running(db)
+                .await
+                .is_none_or(|f| f.pid != old.pid)
+        {
+            let prev = if exe.is_file() {
+                exe
+            } else {
+                std::env::current_exe()?
+            };
+            restart(&prev, db).await.context("restored previous release and bundle registry, but could not restart the previous daemon")?;
+        }
+        return Err(err.context("restored previous hya release and bundle registry"));
+    }
+    Err(err.context(fails.join("; ")))
+}
+
+/// Exact 1-byte Unix socket protocol kept backward-compatible across releases.
+pub(crate) async fn preflight(socket: &Path, args: &ReleaseInstallArgs) -> Result<()> {
+    let mut sock = UnixStream::connect(socket).await?;
+    let reg = admin::existing_registry().await?;
+    let reps = match &reg {
+        Some(r) => prepare_native(args, r, r.snapshot_with_catalogs().await?).await?,
+        None => None,
+    };
+    sock.write_u8(PROCEED).await?;
+    if sock.read_u8().await.ok() != Some(PROCEED) {
+        return Ok(());
+    }
+    let rb = match reps {
+        Some(r) => Some(r.commit().await?),
+        None => None,
+    };
+    let keep = sock.write_u8(PROCEED).await.is_ok() && sock.read_u8().await.ok() == Some(PROCEED);
+    if !keep && let (Some(r), Some(rb)) = (reg, rb) {
+        rb.restore(&r).await?;
+    }
+    Ok(())
+}
+
+async fn prepare_native(
+    args: &ReleaseInstallArgs,
+    reg: &BundleRegistry,
+    snap: LoadedBundleRegistrySnapshot,
+) -> Result<Option<StagedNativeAbi>> {
+    let (target, v3) = (
+        ArtifactTarget::current()?,
+        crate::tool_loader::ABI_VERSION_V3,
+    );
+    let native: Vec<_> = snap
+        .bundles
+        .iter()
+        .filter(|l| {
+            let b = &l.prepared.bundles()[0];
+            b.runtime().is_some_and(|rt| {
+                rt.kind == PreparedRuntimeKind::Native
+                    && (rt.abi_version != Some(v3)
+                        || rt.native_artifact.as_ref().is_none_or(|a| {
+                            a.target != target.target
+                                || a.abi_version != v3
+                                || crate::tool_loader::check_bundle_v3_compatibility(b).is_err()
+                        }))
+            })
+        })
+        .collect();
+    if native.is_empty() && snap.unreadable.is_empty() {
+        return Ok(None);
+    }
+    let opts = BuildOptions {
+        target: &target,
+        rustc: crate::version::RUSTC,
+        yes: args.yes,
+        auto_toolchain: args.auto_toolchain,
+        abi_sdk_override: None,
+    };
+    let clients = RegistryConfig::load()?.clients(args.registry.as_deref())?;
+    let staging = tempfile::tempdir()?;
+    let mut reps = Vec::new();
+    let mut bad: Vec<_> = snap
+        .unreadable
+        .iter()
+        .map(|e| {
+            format!(
+                "{}: installed archive is unreadable; reinstall or remove this bundle",
+                e.bundle_id
+            )
+        })
+        .collect();
+    for (i, l) in native.into_iter().enumerate() {
+        match stage_native_replacement(
+            &clients,
+            &l.record,
+            &opts,
+            args.from_source,
+            &staging.path().join(format!("{i}.hyabundle")),
+        )
+        .await
+        {
+            Ok(c) => reps.push(c),
+            Err(e) => bad.push(format!("{}: {e:#}", l.record.bundle_id)),
+        }
+    }
+    ensure!(
+        bad.is_empty(),
+        "native bundles incompatible with ABI v3 on {}:\n{}\nSelect a registry with compatible artifacts, retry with --from-source for available recipes, or remove the incompatible bundles.",
+        target.target,
+        bad.join("\n")
+    );
+    Ok(Some(
+        reg.stage_native_for_abi(snap.generation, &admin::reserved_agent_ids(), reps)
+            .await?,
+    ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_resolution_and_swap_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (prefix, stage) = (root.join("prefix"), root.join("prefix/.hya-update-stage.t"));
+        for (p, c) in [
+            (prefix.join("bin/hya"), "v1"),
+            (prefix.join("bin/other"), "keep"),
+            (prefix.join("lib/hya/v"), "1"),
+            (stage.join("bin/hya"), "v2"),
+            (stage.join("bin/extra"), "new"),
+            (stage.join("lib/hya/v"), "2"),
+        ] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, c).unwrap();
+        }
+        assert_eq!(
+            resolve_install_prefix(&prefix.join("bin/hya")).unwrap(),
+            prefix
+        );
+        assert!(resolve_install_prefix(&root.join("prefix/lib/hya/v")).is_err());
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(prefix.join(".hya-update.lock"))
+            .unwrap();
+        let mut act = ReleaseSwap {
+            prefix: prefix.clone(),
+            dir: stage,
+            _lock: lock,
+            swaps: Vec::new(),
+            clean_up: true,
+        };
+        act.swap().unwrap();
+        assert_eq!(fs::read_to_string(prefix.join("bin/hya")).unwrap(), "v2");
+        act.rollback().unwrap();
+        assert_eq!(fs::read_to_string(prefix.join("bin/hya")).unwrap(), "v1");
+        assert_eq!(
+            fs::read_to_string(prefix.join("bin/other")).unwrap(),
+            "keep"
+        );
+        assert!(!prefix.join("bin/extra").exists());
+    }
+}

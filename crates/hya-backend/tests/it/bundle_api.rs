@@ -91,18 +91,21 @@ async fn bundles_api_lifecycle_and_project_root_inventory_refresh() -> TestResul
         url: info["url"].as_str().ok_or("no url")?.into(),
     };
 
-    let src = hya_bundle::BundleSource::new(
+    let src = hya_backend::bundle::BundleSource::new(
         "tui-panel",
         vec![
-            hya_bundle::SourceFile::new(
+            hya_backend::bundle::SourceFile::new(
                 "bundle.yaml",
                 b"schema_version: 2\nkind: Bundle\nidentity: { id: e2e/tui-panel, version: 1.0.0, publisher: e2e }\nassets: [{ id: panel, path: tui/main.ts }]\ntui: { api_version: 2, entry: tui/main.ts, sdk: 2.0.0, permissions: [tui.panel] }\n".to_vec(),
             ),
-            hya_bundle::SourceFile::new("tui/main.ts", b"export default {}\n".to_vec()),
+            hya_backend::bundle::SourceFile::new("tui/main.ts", b"export default {}\n".to_vec()),
         ],
     );
     let pkg = root.join("tui-panel.hyabundle");
-    std::fs::write(&pkg, hya_bundle_tooling::write_public_package(&src)?)?;
+    std::fs::write(
+        &pkg,
+        hya_backend::bundle_tooling::write_public_package(&src)?,
+    )?;
 
     assert_eq!(
         api.status(

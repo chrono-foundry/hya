@@ -1,611 +1,172 @@
-/**
- * Shared extension wire declarations. Edit packages/hya-tui-sdk/src/wire.ts
- * and run `bun packages/hya-tui-sdk/scripts/copy-wire.ts` from the repo root.
- *
- * Pure ECMAScript only (no Bun/Node/DOM globals): this file is bundled into
- * QuickJS-WASM extension VMs as well as imported by the Bun TUI host.
- */
+export const MAX_FRAME_BYTES = 2 * 1024 * 1024, TUI_EXTENSION_SDK_VERSION = "2.1.0" as const, TUI_EXTENSION_API_VERSION = 2 as const, JSONRPC_VERSION = "2.0" as const, VM_STOPPED_ERROR_CODE = -32001, TUI_EXTENSION_SDK_MAJOR = 2, VM_DEADLINE_MS = 2_000, MAX_CONTRIBUTIONS = 32, RENDER_LIMITS = { maxDepth: 32, maxNodes: 2_000, maxStringBytes: 32 * 1024 } as const, renderLimits = { ...RENDER_LIMITS, maxContributions: MAX_CONTRIBUTIONS } as const;
+export const TUI_EXTENSION_PERMISSIONS = ["tui.panel", "tui.render", "tui.status_item", "tui.session.read", "tui.transcript.read", "tui.transcript.embed", "tui.workspace.read", "workspace.git.read", "tui.action", "tui.sessions.read", "tui.projects.read", "tui.todos.read", "tui.status.read", "tui.keys", "tui.session.control", "tui.project.control", "fs.read", "tui.bundle_api", "tui.extension_state.read"] as const, REPLACEABLE_PANES = ["projects", "sessions", "todos", "context", "jobs", "status", "models", "workflows", "interactions", "api"] as const, REPLACEABLE_SURFACES = [...REPLACEABLE_PANES, "context_line", "project_view"] as const, PANE_SLOTS = ["left", "right", "top", "bottom", "main", "overlay"] as const, BUNDLE_API_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
+export { BUNDLE_API_METHODS as bundleApiMethods, PANE_SLOTS as paneSlots, TUI_EXTENSION_API_VERSION as extensionApiVersion, TUI_EXTENSION_SDK_MAJOR as extensionSdkMajor, VM_STOPPED_ERROR_CODE as extensionStoppedCode, TUI_EXTENSION_PERMISSIONS as extensionPermissions, REPLACEABLE_PANES as replaceablePanes, REPLACEABLE_SURFACES as replaceableSurfaces };
 
-/** Hard upper bound for one newline-delimited RPC frame (UTF-8 bytes). */
-export const MAX_FRAME_BYTES = 2 * 1024 * 1024;
-
-/** Version of this authoring SDK, independent of backend/frontend releases. */
-export const TUI_EXTENSION_SDK_VERSION = "2.1.0" as const;
-/** Incompatible wire changes advance this integer. */
-export const TUI_EXTENSION_API_VERSION = 2 as const;
-export const JSONRPC_VERSION = "2.0" as const;
-/**
- * JSON-RPC error code: the extension's VM stopped serving (a handler ran past
- * its deadline, or a trusted extension's thread died). Every later request
- * gets it too, until the extension is loaded again.
- */
-export const VM_STOPPED_ERROR_CODE = -32001;
-
-/** SDK contract major the host speaks. */
-export const TUI_EXTENSION_SDK_MAJOR = 2;
-
-export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
-/** String or safe integer; null is reserved for uncorrelated error responses. */
-export type RpcId = string | number;
-
-export const TUI_EXTENSION_PERMISSIONS = [
-  "tui.panel", "tui.render", "tui.status_item", "tui.session.read",
-  "tui.transcript.read", "tui.transcript.embed", "tui.workspace.read", "workspace.git.read",
-  "tui.action", "tui.sessions.read", "tui.projects.read", "tui.todos.read", "tui.status.read",
-  "tui.keys", "tui.session.control", "tui.project.control", "fs.read",
-  "tui.bundle_api", "tui.extension_state.read",
-] as const;
-export type TuiExtensionPermission = (typeof TUI_EXTENSION_PERMISSIONS)[number];
-
-/** Built-in panes a bundle panel may replace (`replaces`). The conversation pane is never replaceable. */
-export const REPLACEABLE_PANES = ["projects", "sessions", "todos", "context", "jobs", "status", "models", "workflows", "interactions", "api"] as const;
-export type ReplaceablePane = (typeof REPLACEABLE_PANES)[number];
-/** Replaceable panes plus the conversation summary and full-screen Projects view. */
-export const REPLACEABLE_SURFACES = [...REPLACEABLE_PANES, "context_line", "project_view"] as const;
-export type ReplaceableSurface = (typeof REPLACEABLE_SURFACES)[number];
-
-/** Layout slots where a dynamic named pane may open by default. */
-export const PANE_SLOTS = ["left", "right", "top", "bottom", "main", "overlay"] as const;
-export type PaneSlot = (typeof PANE_SLOTS)[number];
-
-/** HTTP methods accepted by `bundle.api` and `api.bundleApi`. */
-export const BUNDLE_API_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
-export type BundleApiMethod = (typeof BUNDLE_API_METHODS)[number];
-
-/** Capabilities subject to strict bundle-ID confinement. */
-export type BundleScopedCapability = "bundle_api" | "extension_state";
-
-/** Preferred dimensions for a dynamic named pane. */
-export interface PaneSize {
-  /** Default width in columns (`1..1000`) or percentage string (e.g. `"35%"`). */
-  readonly width?: number | string;
-  /** Default height in rows (`1..1000`) or percentage string (e.g. `"40%"`). */
-  readonly height?: number | string;
-  /** Minimum width in columns (`1..1000`). */
-  readonly min_width?: number;
-  /** Minimum height in rows (`1..1000`). */
-  readonly min_height?: number;
-}
-
-/**
- * Host state an extension may read. Each section is present only when its
- * permission was declared: `session` (`tui.session.read`), `transcript`
- * (`tui.transcript.read`), `workspace` (`tui.workspace.read`), `git`
- * (`workspace.git.read`), `sessions` (`tui.sessions.read`), `projects`
- * (`tui.projects.read`), `todos` (`tui.todos.read`), `status`
- * (`tui.status.read`), and `extension_state` (`tui.extension_state.read`,
- * confined to the caller's own `bundleId` unless explicitly authorized).
- * `terminal` is always present.
- */
+export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue }; export type RpcId = string | number;
+export type TuiExtensionPermission = (typeof TUI_EXTENSION_PERMISSIONS)[number]; export type ExtensionPermission = TuiExtensionPermission; export type ReplaceablePane = (typeof REPLACEABLE_PANES)[number]; export type ReplaceableSurface = (typeof REPLACEABLE_SURFACES)[number]; export type PaneSlot = (typeof PANE_SLOTS)[number]; export type BundleApiMethod = (typeof BUNDLE_API_METHODS)[number]; export type BundleScopedCapability = "bundle_api" | "extension_state"; export type PanelPlacement = "sidebar" | "pane"; export type SlotRule = "forbid" | "require";
+export interface PaneSize { readonly width?: number | string; readonly height?: number | string; readonly min_width?: number; readonly min_height?: number }
 export interface ExtensionContext {
-  readonly terminal: { readonly columns: number; readonly rows: number };
-  readonly session?: {
-    readonly id?: string; readonly title?: string; readonly agent?: string; readonly model?: string;
-    readonly mode?: string; readonly workdir?: string; readonly busy: boolean;
-  };
-  /** The open session's latest messages (at most 50), oldest first. */
-  readonly transcript?: readonly { readonly role: string; readonly text: string }[];
-  readonly workspace?: { readonly directory: string; readonly project?: { readonly id: string; readonly name?: string } };
-  readonly git?: { readonly branch?: string; readonly head?: string; readonly dirty: number; readonly ahead: number; readonly behind: number };
-  readonly sessions?: {
-    readonly ready: boolean;
-    readonly selected?: string;
-    /** Sessions in the sidebar's project scope, in host order. */
-    readonly items: readonly {
-      readonly id: string; readonly title?: string; readonly agent: string;
-      readonly temporary: boolean; readonly archived: boolean; readonly busy: boolean;
-      readonly waiting: boolean; readonly parent?: string; readonly created?: number;
-      readonly members?: readonly { readonly child: string; readonly handle?: string; readonly description?: string; readonly agent?: string }[];
-    }[];
-  };
-  readonly projects?: {
-    readonly ready: boolean;
-    readonly active?: string;
-    /** Why the last read of the Project list failed (`<code>: <message>`), until one succeeds. */
-    readonly error?: string;
-    readonly items: readonly { readonly id: string; readonly name: string; readonly roots: readonly string[]; readonly busy: boolean; readonly sessionCount?: number }[];
-  };
-  /** The open session's todo list, in order. */
-  readonly todos?: readonly { readonly status: "pending" | "in_progress" | "blocked" | "completed"; readonly content: string }[];
-  /**
-   * The facts behind the Context box, already resolved by the host (labels it
-   * derives from its own state: mode, fork source, model, WebUI). The
-   * extension chooses fields, order, colors, and truncation.
-   */
-  readonly status?: {
-    /** The session list has loaded (before that the Session field reads `connecting…`). */
-    readonly ready: boolean;
-    /** Present while Vim mode is on. */
-    readonly vim?: { readonly normal: boolean; readonly pending?: string };
-    readonly mode: { readonly text: string; readonly tone: "strong" | "accent" | "error" };
-    readonly session?: {
-      readonly id: string; readonly title?: string; readonly agent: string;
-      /** `forked from <title or id>`. */
-      readonly forked?: string;
-      /** `provider/model:effort` and `model:effort`; empty when the server chose no model. */
-      readonly model: string; readonly modelShort: string;
-      readonly messages: number; readonly workdir?: string;
-      /** Occupancy of the model's context window by the latest round. */
-      readonly context?: { readonly percent: number; readonly tokens: number; readonly limit: number };
-      /** Everything billed for the session. */
-      readonly tokens?: number;
-    };
-    readonly branch?: string;
-    readonly todos?: { readonly done: number; readonly total: number };
-    /** Status items contributed by every running extension, rendered by the host. */
-    readonly items: readonly { readonly label: string; readonly text: string; readonly priority: number }[];
-    /** Server host (`127.0.0.1:8080`, or its label). */
-    readonly server: string;
-    /** The WebUI: its host when it runs, and the status line label (`WebUI unavailable`, …). */
-    readonly web?: { readonly host?: string; readonly label: string };
-    readonly versions: { readonly tui: string; readonly backend?: string };
-    readonly connection: "connected" | "disconnected" | "stopped";
-  };
-  /**
-   * Folded per-bundle session state (`Projection::extensions`), gated by
-   * `tui.extension_state.read`. Strictly confined to the caller's `bundleId`
-   * unless explicitly authorized by the host.
-   */
+  readonly terminal: { readonly columns: number; readonly rows: number }; readonly session?: { readonly id?: string; readonly title?: string; readonly agent?: string; readonly model?: string; readonly mode?: string; readonly workdir?: string; readonly busy: boolean }; readonly transcript?: readonly { readonly role: string; readonly text: string }[]; readonly workspace?: { readonly directory: string; readonly project?: { readonly id: string; readonly name?: string } }; readonly git?: { readonly branch?: string; readonly head?: string; readonly dirty: number; readonly ahead: number; readonly behind: number };
+  readonly sessions?: { readonly ready: boolean; readonly selected?: string; readonly items: readonly { readonly id: string; readonly title?: string; readonly agent: string; readonly temporary: boolean; readonly archived: boolean; readonly busy: boolean; readonly waiting: boolean; readonly parent?: string; readonly created?: number; readonly members?: readonly { readonly child: string; readonly handle?: string; readonly description?: string; readonly agent?: string }[] }[] };
+  readonly projects?: { readonly ready: boolean; readonly active?: string; readonly error?: string; readonly items: readonly { readonly id: string; readonly name: string; readonly roots: readonly string[]; readonly busy: boolean; readonly sessionCount?: number }[] }; readonly todos?: readonly { readonly status: "pending" | "in_progress" | "blocked" | "completed"; readonly content: string }[];
+  readonly status?: { readonly ready: boolean; readonly vim?: { readonly normal: boolean; readonly pending?: string }; readonly mode: { readonly text: string; readonly tone: "strong" | "accent" | "error" }; readonly session?: { readonly id: string; readonly title?: string; readonly agent: string; readonly forked?: string; readonly model: string; readonly modelShort: string; readonly messages: number; readonly workdir?: string; readonly context?: { readonly percent: number; readonly tokens: number; readonly limit: number }; readonly tokens?: number }; readonly branch?: string; readonly todos?: { readonly done: number; readonly total: number }; readonly items: readonly { readonly label: string; readonly text: string; readonly priority: number }[]; readonly server: string; readonly web?: { readonly host?: string; readonly label: string }; readonly versions: { readonly tui: string; readonly backend?: string }; readonly connection: "connected" | "disconnected" | "stopped" };
   readonly extension_state?: Readonly<Record<string, JsonValue>>;
 }
-
-/** Where a surface is shown. `sidebar` panels appear automatically; `pane` panels only through `/layout`. */
-export type PanelPlacement = "sidebar" | "pane";
-
-/** Wire descriptor for a dynamic named pane contributed via `api.registerPane`. */
-export interface PaneDescriptor {
-  readonly id: string;
-  readonly title: string;
-  readonly default_slot?: PaneSlot;
-  readonly default_size?: PaneSize;
-  readonly pinnable?: boolean;
-  readonly closable?: boolean;
-  readonly refresh_ms?: number;
-  readonly keys?: true;
-}
-
-/** Wire descriptor for a slash command contributed via `api.registerCommand`. */
-export interface SlashCommandDescriptor {
-  /** Command name without the leading `/` (cannot start with `skill:`). */
-  readonly name: string;
-  readonly description: string;
-  /** Optional argument hint shown in completion UI (e.g. `<id>` or `[filter]`). */
-  readonly argument_hint?: string;
-}
-
-/** Everything one extension contributes, reported by `tui/activate`. */
-export interface Contributions {
-  readonly panels: readonly {
-    readonly id: string;
-    readonly title: string;
-    readonly placement: PanelPlacement;
-    readonly replaces?: ReplaceableSurface;
-    readonly default_slot?: PaneSlot;
-    readonly default_size?: PaneSize;
-    readonly refresh_ms?: number;
-    readonly keys?: true;
-  }[];
-  /** Dynamic named panes opened/pinned/closed/focused via `pane.*` commands or slash commands. */
-  readonly panes: readonly PaneDescriptor[];
-  /** Slash commands registered by this extension (invoked via `tui/command`). */
-  readonly commands: readonly SlashCommandDescriptor[];
-  readonly status_items: readonly { readonly id: string; readonly label: string; readonly priority: number }[];
-  readonly renderers: readonly { readonly id: string; readonly target: "tool_call" | "composer"; readonly mode: "replace" | "decorate"; readonly priority: number; readonly tools?: readonly string[] }[];
-  readonly formatters: readonly { readonly id: string; readonly priority: number }[];
-  readonly interceptors: readonly { readonly id: string; readonly target: "submit"; readonly priority: number }[];
-}
-
-/** A renderable or command contribution addressed by `tui/render`, `tui/action`, `tui/key`, and `tui/command_result`. */
-export interface SurfaceRef {
-  readonly kind: "panel" | "pane" | "status" | "renderer" | "command";
-  readonly id: string;
-  /** Optional instance identifier for multi-instance dynamic panes (e.g. a subsession id). */
-  readonly instance?: string;
-}
-
-/** `tui/render` input of a `tool_call` renderer. `input`/`output`/`error` need `tui.transcript.read`. */
-export interface ToolCallInput {
-  readonly id: string;
-  readonly tool: string;
-  readonly status: "pending" | "running" | "completed" | "error";
-  readonly summary: string;
-  readonly input?: JsonValue;
-  readonly output?: JsonValue;
-  readonly error?: string;
-}
-
-/** Presentation of a named tool call. The host owns expansion and status layout. */
-export interface ToolCardPresentation {
-  readonly summary: string;
-  readonly body?: RenderNode;
-  readonly statusChip?: string;
-  readonly expandedByDefault?: boolean;
-}
-
-/** `tui/format` input: the tool output value and the text the host (or a lower-priority formatter) produced. */
-export interface FormatInput {
-  readonly value: JsonValue;
-  readonly text: string;
-}
-
-export type InterceptDecision =
-  | { readonly decision: "continue" }
-  | { readonly decision: "replace"; readonly text: string }
-  | { readonly decision: "block"; readonly message: string };
-
-export interface ExtensionAction {
-  readonly name: string;
-  readonly data: JsonValue;
-  readonly button: "left" | "right";
-}
-
-export interface KeyEvent {
-  readonly name: string; readonly sequence: string; readonly ctrl: boolean; readonly shift: boolean; readonly meta: boolean;
-}
-
-/** Bundle API command payload (strictly confined to the caller's `bundleId` unless explicitly authorized). */
-export interface BundleApiCommand {
-  readonly command: "bundle.api";
-  readonly method: BundleApiMethod;
-  /** Path below `/v2/bundles/<bundleId>/api` (must start with `/`, no `..`). */
-  readonly path: string;
-  readonly body?: JsonValue;
-  readonly query?: Readonly<Record<string, string>>;
-  /** Optional session ID to invoke `/v2/sessions/<sessionId>/bundles/<bundleId><path>` instead of global scope. */
-  readonly sessionId?: string;
-  /** Optional explicit target bundle ID; rejected if different from caller's `bundleId` unless explicitly authorized. */
-  readonly bundleId?: string;
-  readonly token?: string;
-}
-
-/** Dynamic named pane lifecycle commands. */
+export interface PaneDescriptor { readonly id: string; readonly title: string; readonly default_slot?: PaneSlot; readonly default_size?: PaneSize; readonly pinnable?: boolean; readonly closable?: boolean; readonly refresh_ms?: number; readonly keys?: true }
+export interface SlashCommandDescriptor { readonly name: string; readonly description: string; readonly argument_hint?: string }
+export interface Contributions { readonly panels: readonly { readonly id: string; readonly title: string; readonly placement: PanelPlacement; readonly replaces?: ReplaceableSurface; readonly default_slot?: PaneSlot; readonly default_size?: PaneSize; readonly refresh_ms?: number; readonly keys?: true }[]; readonly panes: readonly PaneDescriptor[]; readonly commands: readonly SlashCommandDescriptor[]; readonly status_items: readonly { readonly id: string; readonly label: string; readonly priority: number }[]; readonly renderers: readonly { readonly id: string; readonly target: "tool_call" | "composer"; readonly mode: "replace" | "decorate"; readonly priority: number; readonly tools?: readonly string[] }[]; readonly formatters: readonly { readonly id: string; readonly priority: number }[]; readonly interceptors: readonly { readonly id: string; readonly target: "submit"; readonly priority: number }[] }
+export type PanelContribution = Omit<Contributions["panels"][number], "refresh_ms" | "default_slot" | "default_size"> & { readonly defaultSlot?: PaneSlot; readonly defaultSize?: PaneSize; readonly refreshMs?: number }; export type PaneContribution = Omit<Contributions["panes"][number], "refresh_ms" | "default_slot" | "default_size"> & { readonly defaultSlot?: PaneSlot; readonly defaultSize?: PaneSize; readonly refreshMs?: number }; export type SlashCommandContribution = Omit<Contributions["commands"][number], "argument_hint"> & { readonly argumentHint?: string };
+export type StatusContribution = Contributions["status_items"][number]; export type RendererContribution = Contributions["renderers"][number]; export type InterceptorContribution = Contributions["interceptors"][number];
+export interface HostContributions { readonly panels: readonly PanelContribution[]; readonly panes: readonly PaneContribution[]; readonly commands: readonly SlashCommandContribution[]; readonly statusItems: readonly StatusContribution[]; readonly renderers: readonly RendererContribution[]; readonly formatters: readonly { readonly id: string; readonly priority: number }[]; readonly interceptors: readonly InterceptorContribution[] }
+export interface CheckedContributions { readonly contributions: HostContributions; readonly warnings: string[] }
+export interface SurfaceRef { readonly kind: "panel" | "pane" | "status" | "renderer" | "command"; readonly id: string; readonly instance?: string }
+export interface ToolCallInput { readonly id: string; readonly tool: string; readonly status: "pending" | "running" | "completed" | "error"; readonly summary: string; readonly input?: JsonValue; readonly output?: JsonValue; readonly error?: string }
+export interface ToolCardPresentation { readonly summary: string; readonly body?: RenderNode; readonly statusChip?: string; readonly expandedByDefault?: boolean }
+export interface FormatInput { readonly value: JsonValue; readonly text: string }
+export type InterceptDecision = { readonly decision: "continue" } | { readonly decision: "replace"; readonly text: string } | { readonly decision: "block"; readonly message: string }; export interface ExtensionAction { readonly name: string; readonly data: JsonValue; readonly button: "left" | "right" } export interface KeyEvent { readonly name: string; readonly sequence: string; readonly ctrl: boolean; readonly shift: boolean; readonly meta: boolean }
+export interface BundleApiCommand { readonly command: "bundle.api"; readonly method: BundleApiMethod; readonly path: string; readonly body?: JsonValue; readonly query?: Readonly<Record<string, string>>; readonly sessionId?: string; readonly bundleId?: string; readonly token?: string }
 export type PaneHostCommand =
-  | {
-      readonly command: "pane.open";
-      readonly pane: string;
-      readonly instance?: string;
-      readonly title?: string;
-      readonly slot?: PaneSlot;
-      readonly size?: PaneSize;
-      readonly params?: JsonValue;
-      readonly focus?: boolean;
-      readonly token?: string;
-    }
-  | {
-      readonly command: "pane.pin";
-      readonly pane: string;
-      readonly instance?: string;
-      readonly pinned?: boolean;
-      readonly token?: string;
-    }
-  | {
-      readonly command: "pane.close";
-      readonly pane: string;
-      readonly instance?: string;
-      readonly token?: string;
-    }
-  | {
-      readonly command: "pane.focus";
-      readonly pane: string;
-      readonly instance?: string;
-      readonly token?: string;
-    };
-
+  | { readonly command: "pane.open"; readonly pane: string; readonly instance?: string; readonly title?: string; readonly slot?: PaneSlot; readonly size?: PaneSize; readonly params?: JsonValue; readonly focus?: boolean; readonly token?: string }
+  | { readonly command: "pane.pin"; readonly pane: string; readonly instance?: string; readonly pinned?: boolean; readonly token?: string }
+  | { readonly command: "pane.close"; readonly pane: string; readonly instance?: string; readonly token?: string }
+  | { readonly command: "pane.focus"; readonly pane: string; readonly instance?: string; readonly token?: string };
 export type HostCommand =
   | { readonly command: "session.open"; readonly id: string; readonly exact?: boolean; readonly token?: string }
   | { readonly command: "session.menu"; readonly id: string }
   | { readonly command: "session.new_temporary"; readonly token?: string }
   | { readonly command: "project.switch"; readonly id: string; readonly token?: string }
   | { readonly command: "project.menu"; readonly id: string }
+  | { readonly command: "project.delete"; readonly id: string; readonly token?: string }
   | { readonly command: "project.create"; readonly name: string; readonly roots: readonly string[]; readonly token?: string }
   | { readonly command: "project.rename"; readonly id: string; readonly name: string; readonly token?: string }
   | { readonly command: "project.set_roots"; readonly id: string; readonly roots: readonly string[]; readonly token?: string }
-  | { readonly command: "project.delete"; readonly id: string; readonly token?: string }
   | { readonly command: "fs.complete"; readonly input: string; readonly token: string }
   | BundleApiCommand
   | PaneHostCommand
   | { readonly command: "ui.release" }
   | { readonly command: "ui.close" }
-  /** Show this panel as the overlay again; only the `project_view` replacement may (it closes before switching, and reopens on failure). */
   | { readonly command: "ui.open" };
-
-export interface CommandResult {
-  readonly token: string; readonly ok: boolean; readonly error?: string; readonly value?: JsonValue;
-}
-
-export interface FsEvent { readonly path: string; readonly kind: "change" | "rename" | "closed" }
-
-/** Host-to-extension calls. Every payload is JSON data, never executable code. */
+export interface CommandResult { readonly token: string; readonly ok: boolean; readonly error?: string; readonly value?: JsonValue } export interface FsEvent { readonly path: string; readonly kind: "change" | "rename" | "closed" } export type HandlerResult = string | void | { readonly notice?: string; readonly commands?: readonly HostCommand[]; readonly invalidate?: boolean };
 export interface TuiMethodMap {
-  "tui/initialize": {
-    params: {
-      readonly api_version: typeof TUI_EXTENSION_API_VERSION;
-      readonly sdk_version: string;
-      readonly extension_id: string;
-      readonly permissions: readonly TuiExtensionPermission[];
-      /** Optional list of additional bundle IDs explicitly authorized for cross-bundle `bundle_api` / `extension_state`. */
-      readonly authorized_bundles?: readonly string[];
-    };
-    result: { readonly api_version: typeof TUI_EXTENSION_API_VERSION; readonly sdk_version: string };
-  };
-  "tui/activate": {
-    params: { readonly context: ExtensionContext };
-    result: { readonly contributions: Contributions };
-  };
-  "tui/render": {
-    params: { readonly surface: SurfaceRef; readonly width: number; readonly height: number; readonly now: number; readonly input?: JsonValue };
-    /** `null` root: hide (panel, pane, status) or fall back to the built-in rendering (renderer). */
-    result: { readonly root: RenderNode | null; readonly card?: Omit<ToolCardPresentation, "body"> };
-  };
-  "tui/format": {
-    params: { readonly formatter: string; readonly input: FormatInput; readonly width: number };
-    result: { readonly text: string | null };
-  };
-  "tui/intercept": {
-    params: { readonly interceptor: string; readonly input: { readonly text: string } };
-    result: InterceptDecision;
-  };
-  "tui/command": {
-    params: { readonly name: string; readonly args: string; readonly raw: string };
-    result: TuiMethodMap["tui/action"]["result"];
-  };
-  "tui/context": {
-    params: { readonly context: ExtensionContext };
-    /** `invalidate: false` keeps the extension's rendered surfaces. */
-    result: { readonly invalidate: boolean };
-  };
-  "tui/action": {
-    params: { readonly surface: SurfaceRef; readonly action: ExtensionAction };
-    result: { readonly invalidate: boolean; readonly notice?: string; readonly commands?: readonly HostCommand[] };
-  };
-  "tui/key": {
-    params: { readonly surface: SurfaceRef; readonly key: KeyEvent };
-    result: TuiMethodMap["tui/action"]["result"];
-  };
-  "tui/command_result": {
-    params: { readonly surface: SurfaceRef; readonly result: CommandResult };
-    result: TuiMethodMap["tui/action"]["result"];
-  };
-  "tui/shutdown": {
-    params: Record<string, never>;
-    result: null;
-  };
-  "tui/fs_event": {
-    params: { readonly watch: number; readonly events: readonly FsEvent[] };
-    result: TuiMethodMap["tui/action"]["result"];
-  };
+  "tui/initialize": { params: { readonly api_version: typeof TUI_EXTENSION_API_VERSION; readonly sdk_version: string; readonly extension_id: string; readonly permissions: readonly TuiExtensionPermission[]; readonly authorized_bundles?: readonly string[] }; result: { readonly api_version: typeof TUI_EXTENSION_API_VERSION; readonly sdk_version: string } }; "tui/activate": { params: { readonly context: ExtensionContext }; result: { readonly contributions: Contributions } };
+  "tui/render": { params: { readonly surface: SurfaceRef; readonly width: number; readonly height: number; readonly now: number; readonly input?: JsonValue }; result: { readonly root: RenderNode | null; readonly card?: Omit<ToolCardPresentation, "body"> } }; "tui/format": { params: { readonly formatter: string; readonly input: FormatInput; readonly width: number }; result: { readonly text: string | null } };
+  "tui/intercept": { params: { readonly interceptor: string; readonly input: { readonly text: string } }; result: InterceptDecision }; "tui/command": { params: { readonly name: string; readonly args: string; readonly raw: string }; result: TuiMethodMap["tui/action"]["result"] }; "tui/context": { params: { readonly context: ExtensionContext }; result: { readonly invalidate: boolean } };
+  "tui/action": { params: { readonly surface: SurfaceRef; readonly action: ExtensionAction }; result: { readonly invalidate: boolean; readonly notice?: string; readonly commands?: readonly HostCommand[] } }; "tui/key": { params: { readonly surface: SurfaceRef; readonly key: KeyEvent }; result: TuiMethodMap["tui/action"]["result"] }; "tui/command_result": { params: { readonly surface: SurfaceRef; readonly result: CommandResult }; result: TuiMethodMap["tui/action"]["result"] };
+  "tui/shutdown": { params: Record<string, never>; result: null }; "tui/fs_event": { params: { readonly watch: number; readonly events: readonly FsEvent[] }; result: TuiMethodMap["tui/action"]["result"] };
 }
+export type TuiMethod = keyof TuiMethodMap; export type TuiRequest<M extends TuiMethod = TuiMethod> = { [K in M]: { readonly jsonrpc: typeof JSONRPC_VERSION; readonly id: RpcId; readonly method: K; readonly params: TuiMethodMap[K]["params"] } }[M]; export interface RpcError { readonly code: number; readonly message: string; readonly data?: JsonValue }
+export type TuiResponse<M extends TuiMethod = TuiMethod> = { readonly jsonrpc: typeof JSONRPC_VERSION; readonly id: RpcId; readonly result: TuiMethodMap[M]["result"]; readonly error?: never } | { readonly jsonrpc: typeof JSONRPC_VERSION; readonly id: RpcId | null; readonly error: RpcError; readonly result?: never }; export type TuiFrame = TuiRequest | TuiResponse; export type RpcEnvelope = { readonly jsonrpc: "2.0"; readonly id: RpcId; readonly method: string; readonly params: JsonValue } | { readonly jsonrpc: "2.0"; readonly id: RpcId; readonly result: JsonValue } | { readonly jsonrpc: "2.0"; readonly id: RpcId | null; readonly error: RpcError }; export type ParseFrameResult = { readonly ok: true; readonly frame: RpcEnvelope } | { readonly ok: false; readonly message: string };
+export interface TextStyle { readonly color?: string; readonly background?: string; readonly bold?: boolean; readonly italic?: boolean; readonly underline?: boolean } export interface NodeAction { readonly name: string; readonly data?: JsonValue } export interface TranscriptNodeProps { readonly sessionId: string; readonly follow?: boolean; readonly scrollOffset?: number; readonly maxMessages?: number; readonly compact?: boolean }
+export type TranscriptRenderNode = ({ readonly type: "transcript"; readonly kind?: "transcript" } & TranscriptNodeProps) | ({ readonly kind: "transcript"; readonly type?: "transcript" } & TranscriptNodeProps);
+export type RenderNode = { readonly kind: "text"; readonly text: string; readonly style?: TextStyle; readonly action?: NodeAction } | { readonly kind: "row" | "column"; readonly children: readonly RenderNode[]; readonly gap?: number } | { readonly kind: "box"; readonly children: readonly RenderNode[]; readonly title?: string; readonly border?: boolean; readonly padding?: number } | { readonly kind: "table"; readonly columns: readonly string[]; readonly rows: readonly (readonly string[])[] } | { readonly kind: "progress"; readonly value: number; readonly total: number; readonly label?: string } | { readonly kind: "slot" } | TranscriptRenderNode;
+export interface ScopeContextOptions { readonly bundleId?: string; readonly authorizedBundles?: readonly string[] } export interface ResolvedBundleApiRequest { readonly bundleId: string; readonly method: BundleApiMethod; readonly path: string; readonly urlPath: string; readonly body?: JsonValue; readonly query?: Readonly<Record<string, string>>; readonly sessionId?: string }
 
-export type TuiMethod = keyof TuiMethodMap;
-export type TuiRequest<M extends TuiMethod = TuiMethod> = {
-  [K in M]: {
-    readonly jsonrpc: typeof JSONRPC_VERSION;
-    readonly id: RpcId;
-    readonly method: K;
-    readonly params: TuiMethodMap[K]["params"];
+const bundleIdRe = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/, sessionIdRe = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/, idRe = /^[a-z0-9][a-z0-9._-]{0,63}$/, cmdNameRe = /^[a-z0-9][a-z0-9._:-]{0,63}$/, paneIdRe = /^(?:[A-Za-z0-9][A-Za-z0-9._/-]{0,127}#)?[a-z0-9][a-z0-9._-]{0,63}$/, pctRe = /^([1-9][0-9]?|100)%$/, colorRe = /^(#[0-9a-fA-F]{6}|fg|focus|heading|link|activity|muted|error|warning|success|border)$/, ctrlRe = /[\u0000-\u001F\u007F-\u009F]/, escRe = /[\u001B\u009B][[\]()#;?]*(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*)?\u0007|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-T-Zcf-nq-uy=><~]))|[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g;
+const utf8Len = (s: string) => typeof TextEncoder === "function" ? new TextEncoder().encode(s).byteLength : encodeURIComponent(s).replace(/%[0-9A-F]{2}/g, "_").length, isRec = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v), isId = (v: unknown): v is RpcId => typeof v === "string" || (typeof v === "number" && Number.isSafeInteger(v)), only = (o: object, keys: readonly string[]) => Object.keys(o).every((k) => keys.includes(k)), intIn = (v: unknown, lo: number, hi: number) => Number.isSafeInteger(v) && (v as number) >= lo && (v as number) <= hi, firstErr = (rules: readonly [unknown, string][]) => rules.find(([bad]) => bad)?.[1];
+type Defined<T> = { [K in keyof T as undefined extends T[K] ? never : K]: T[K] } & { [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined> };
+export const defined = <T extends Record<string, unknown>>(o: T): Defined<T> => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Defined<T>;
+export const isValidSessionId = (v: unknown): v is string => typeof v === "string" && sessionIdRe.test(v), isTranscriptNode = (n: RenderNode): n is TranscriptRenderNode => ("type" in n && n.type === "transcript") || n.kind === "transcript", safeText = (v: unknown): string | undefined => typeof v === "string" && utf8Len(v) <= RENDER_LIMITS.maxStringBytes ? v.replace(escRe, "") : undefined;
+export const transcriptNode = (sessionId: string, o?: Omit<TranscriptNodeProps, "sessionId">): TranscriptRenderNode => defined({ type: "transcript", sessionId, follow: o?.follow, scrollOffset: o?.scrollOffset, maxMessages: o?.maxMessages, compact: o?.compact }) as TranscriptRenderNode;
+export function isJson(value: unknown): value is JsonValue {
+  const seen = new Set<object>(), stack: { v: unknown; leave?: object }[] = [{ v: value }];
+  while (stack.length) {
+    const item = stack.pop()!;
+    if (item.leave) { seen.delete(item.leave); continue; }
+    const v = item.v;
+    if (v === null || typeof v === "string" || typeof v === "boolean") continue;
+    if (typeof v === "number") { if (!Number.isFinite(v) || (Number.isInteger(v) && !Number.isSafeInteger(v))) return false; continue; }
+    if (typeof v !== "object" || seen.has(v)) return false;
+    seen.add(v); stack.push({ v: null, leave: v });
+    if (Array.isArray(v)) { for (const x of v) stack.push({ v: x }); }
+    else { for (const x of Object.values(v)) stack.push({ v: x }); }
   }
-}[M];
-
-export interface RpcError {
-  readonly code: number;
-  readonly message: string;
-  readonly data?: JsonValue;
+  return true;
 }
-
-export type TuiResponse<M extends TuiMethod = TuiMethod> =
-  | { readonly jsonrpc: typeof JSONRPC_VERSION; readonly id: RpcId; readonly result: TuiMethodMap[M]["result"]; readonly error?: never }
-  | { readonly jsonrpc: typeof JSONRPC_VERSION; readonly id: RpcId | null; readonly error: RpcError; readonly result?: never };
-
-export type TuiFrame = TuiRequest | TuiResponse;
-
-/** Parsed envelope only; payload validation/dispatch belongs to the consumer. */
-export type RpcEnvelope =
-  | { readonly jsonrpc: "2.0"; readonly id: RpcId; readonly method: string; readonly params: JsonValue }
-  | { readonly jsonrpc: "2.0"; readonly id: RpcId; readonly result: JsonValue }
-  | { readonly jsonrpc: "2.0"; readonly id: RpcId | null; readonly error: RpcError };
-
-/**
- * Declarative content only: no callbacks, terminal escapes, or OpenTUI objects.
- * The host validates every tree (kinds, fields, depth, size) and strips terminal
- * escapes; an invalid tree is shown as an error instead of the surface.
- */
-export interface TextStyle {
-  /** `#rrggbb` or a theme token: `fg`, `muted`, `focus`, `heading`, `link`, `activity`, `success`, `warning`, `error`, `border`. `accent` is a legacy alias for `focus`. */
-  readonly color?: string;
-  readonly background?: string;
-  readonly bold?: boolean;
-  readonly italic?: boolean;
-  readonly underline?: boolean;
+export function parseFrame(line: string): ParseFrameResult {
+  if (utf8Len(line) > MAX_FRAME_BYTES) return { ok: false, message: `frame exceeds ${MAX_FRAME_BYTES} bytes` };
+  try { const f: unknown = JSON.parse(line); if (!isRec(f) || f.jsonrpc !== JSONRPC_VERSION || !isJson(f)) return { ok: false, message: "expected a JSON-safe JSON-RPC 2.0 object" }; return (typeof f.method === "string" && f.method && isId(f.id) && "params" in f && only(f, ["jsonrpc", "id", "method", "params"])) || (isId(f.id) && "result" in f && only(f, ["jsonrpc", "id", "result"])) || ((f.id === null || isId(f.id)) && isRec(f.error) && Number.isSafeInteger(f.error.code) && typeof f.error.message === "string" && only(f.error, ["code", "message", "data"]) && only(f, ["jsonrpc", "id", "error"])) ? { ok: true, frame: f as RpcEnvelope } : { ok: false, message: "invalid request or response envelope" }; } catch { return { ok: false, message: "invalid JSON frame" }; }
 }
-
-/** A click on the node sends `tui/action` with this name and data (needs `tui.action`). */
-export interface NodeAction {
-  readonly name: string;
-  readonly data?: JsonValue;
+export function encodeFrame(frame: TuiFrame | RpcEnvelope): string { if (!isJson(frame)) throw new TypeError("frame must contain only JSON-safe values"); const json = JSON.stringify(frame), parsed = parseFrame(json); if (!parsed.ok) throw new TypeError(parsed.message); return `${json}\n`; }
+export function checkBundleConfinement(caller: string, target: string | undefined, cap: BundleScopedCapability, auth?: readonly string[] | ((t: string) => boolean)) {
+  if (!caller || !bundleIdRe.test(caller)) return { ok: false, error: `${cap}: caller bundleId is unavailable or invalid` } as const;
+  const resolved = target || caller; if (!bundleIdRe.test(resolved)) return { ok: false, error: `${cap}: invalid target bundleId ${JSON.stringify(target)}` } as const;
+  return resolved === caller || (typeof auth === "function" ? auth(resolved) : Array.isArray(auth) && auth.includes(resolved)) ? { ok: true, bundleId: resolved } as const : { ok: false, error: `${cap} confined to bundle ${caller}; cannot access ${resolved}` } as const;
 }
-
-/**
- * Host-virtualized streaming transcript node (requires `tui.transcript.embed`).
- * Rendered directly by the host from the session's live projection/overlay
- * without cloning transcript trees over IPC.
- */
-export interface TranscriptNodeProps {
-  readonly sessionId: string;
-  /** Keep scrolled to the latest message as the session streams (default `true`). */
-  readonly follow?: boolean;
-  /** Explicit scroll offset in lines from the top (used when `follow` is `false`). */
-  readonly scrollOffset?: number;
-  /** Optional cap on recent messages rendered (`1..1000`). */
-  readonly maxMessages?: number;
-  /** Compact rendering mode (e.g. condensed tool cards) for narrow side panes. */
-  readonly compact?: boolean;
+export function validateBundleApiPath(path: unknown): { readonly ok: true; readonly path: string } | { readonly ok: false; readonly error: string } {
+  const err = firstErr([[typeof path !== "string" || !path || path.length > 512, "bundle.api path must be a non-empty string (<= 512 chars)"], [typeof path === "string" && !path.startsWith("/"), "bundle.api path must start with '/'"], [typeof path === "string" && (ctrlRe.test(path) || /[\\?#\s]/.test(path)), "bundle.api path contains forbidden characters"]]);
+  if (err) return { ok: false, error: err };
+  for (const seg of (path as string).slice(1).split("/")) {
+    if ((seg === "" && path !== "/") || seg === "." || seg === "..") return { ok: false, error: seg === "" ? "bundle.api path must not contain empty segments or trailing slash" : "bundle.api path must not contain traversal segments" };
+    let dec: string; try { dec = decodeURIComponent(seg); } catch { return { ok: false, error: "bundle.api path contains malformed percent-encoding" }; }
+    if (dec === "." || dec === ".." || dec.includes("/") || dec.includes("\\") || ctrlRe.test(dec)) return { ok: false, error: "bundle.api path contains encoded traversal or control characters" };
+  }
+  return { ok: true, path: path as string };
 }
-
-export type TranscriptRenderNode =
-  | ({ readonly type: "transcript"; readonly kind?: "transcript" } & TranscriptNodeProps)
-  | ({ readonly kind: "transcript"; readonly type?: "transcript" } & TranscriptNodeProps);
-
-export type RenderNode =
-  | { readonly kind: "text"; readonly text: string; readonly style?: TextStyle; readonly action?: NodeAction }
-  | { readonly kind: "row" | "column"; readonly children: readonly RenderNode[]; readonly gap?: number }
-  | { readonly kind: "box"; readonly children: readonly RenderNode[]; readonly title?: string; readonly border?: boolean; readonly padding?: number }
-  | { readonly kind: "table"; readonly columns: readonly string[]; readonly rows: readonly (readonly string[])[] }
-  | { readonly kind: "progress"; readonly value: number; readonly total: number; readonly label?: string }
-  /** Decorating renderers only: where the built-in (or lower-priority) rendering goes. Exactly one per tree. */
-  | { readonly kind: "slot" }
-  /** Host-virtualized streaming transcript view (requires `tui.transcript.embed`). */
-  | TranscriptRenderNode;
-
-/** Host limits for one tree; larger trees are rejected. */
-export const RENDER_LIMITS = { maxDepth: 32, maxNodes: 2_000, maxStringBytes: 32 * 1024 } as const;
-
-/** Maximum number of contributions of each kind in one activation. */
-export const MAX_CONTRIBUTIONS = 32;
-
-// Shared pure-ES validation & confinement helpers -------------------------
-
-const bundleIdPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
-const sessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const controlChars = /[\u0000-\u001F\u007F-\u009F]/;
-
-/** Type guard for host-virtualized transcript render nodes (`{ type: "transcript", sessionId }` or `{ kind: "transcript", sessionId }`). */
-export function isTranscriptNode(node: RenderNode): node is TranscriptRenderNode {
-  return ("type" in node && node.type === "transcript") || node.kind === "transcript";
-}
-
-/**
- * Enforce strict bundle-ID confinement for `bundle.api` and `extension_state`.
- * Defaults to the caller's own `bundleId` when `targetBundleId` is omitted, and
- * rejects any cross-bundle target unless explicitly authorized.
- */
-export function checkBundleConfinement(
-  callerBundleId: string,
-  targetBundleId: string | undefined,
-  capability: BundleScopedCapability,
-  authorized?: readonly string[] | ((target: string) => boolean),
-): { readonly ok: true; readonly bundleId: string } | { readonly ok: false; readonly error: string } {
-  if (!callerBundleId || !bundleIdPattern.test(callerBundleId)) {
-    return { ok: false, error: `${capability}: caller bundleId is unavailable or invalid` };
-  }
-  const target = targetBundleId === undefined || targetBundleId === "" ? callerBundleId : targetBundleId;
-  if (!bundleIdPattern.test(target)) {
-    return { ok: false, error: `${capability}: invalid target bundleId ${JSON.stringify(targetBundleId)}` };
-  }
-  if (target === callerBundleId) return { ok: true, bundleId: target };
-  const allowed = typeof authorized === "function"
-    ? authorized(target)
-    : Array.isArray(authorized) && authorized.includes(target);
-  if (!allowed) {
-    return { ok: false, error: `${capability} confined to bundle ${callerBundleId}; cannot access ${target}` };
-  }
-  return { ok: true, bundleId: target };
-}
-
-/** Validate a relative API path below `/v2/bundles/<bundleId>/api` (prevents traversal and smuggling). */
-export function validateBundleApiPath(
-  path: unknown,
-): { readonly ok: true; readonly path: string } | { readonly ok: false; readonly error: string } {
-  if (typeof path !== "string" || !path || path.length > 512) {
-    return { ok: false, error: "bundle.api path must be a non-empty string (<= 512 chars)" };
-  }
-  if (!path.startsWith("/")) {
-    return { ok: false, error: "bundle.api path must start with '/'" };
-  }
-  if (controlChars.test(path) || path.includes("\\") || path.includes("?") || path.includes("#") || /\s/.test(path)) {
-    return { ok: false, error: "bundle.api path contains forbidden characters" };
-  }
-  const segments = path.slice(1).split("/");
-  for (const segment of segments) {
-    if (segment === "" && path !== "/") {
-      return { ok: false, error: "bundle.api path must not contain empty segments or trailing slash" };
-    }
-    if (segment === "." || segment === "..") {
-      return { ok: false, error: "bundle.api path must not contain traversal segments" };
-    }
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(segment);
-    } catch {
-      return { ok: false, error: "bundle.api path contains malformed percent-encoding" };
-    }
-    if (decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\") || controlChars.test(decoded)) {
-      return { ok: false, error: "bundle.api path contains encoded traversal or control characters" };
-    }
-  }
-  return { ok: true, path };
-}
-
-/** Validate a session ID used in `bundle.api`, `extension_state`, or `transcript` nodes. */
-export function isValidSessionId(value: unknown): value is string {
-  return typeof value === "string" && sessionIdPattern.test(value);
-}
-
-/**
- * Construct the confined HTTP path for a `bundle.api` invocation:
- * - Global: `/v2/bundles/<encodeURIComponent(bundleId)>/api<path>`
- * - Session-scoped: `/v2/sessions/<encodeURIComponent(sessionId)>/bundles/<encodeURIComponent(bundleId)><path>`
- */
-export function buildBundleApiUrlPath(
-  bundleId: string,
-  path: unknown,
-  options?: { readonly sessionId?: string; readonly query?: Readonly<Record<string, string>> },
-): { readonly ok: true; readonly urlPath: string; readonly normalizedPath: string } | { readonly ok: false; readonly error: string } {
-  if (!bundleId || !bundleIdPattern.test(bundleId)) {
-    return { ok: false, error: `invalid bundleId ${JSON.stringify(bundleId)}` };
-  }
-  const checkedPath = validateBundleApiPath(path);
-  if (!checkedPath.ok) return checkedPath;
-  if (options?.sessionId !== undefined && !isValidSessionId(options.sessionId)) {
-    return { ok: false, error: "bundle.api sessionId is invalid" };
-  }
+export function buildBundleApiUrlPath(bundleId: string, path: unknown, o?: { readonly sessionId?: string; readonly query?: Readonly<Record<string, string>> }) {
+  if (!bundleId || !bundleIdRe.test(bundleId)) return { ok: false, error: `invalid bundleId ${JSON.stringify(bundleId)}` } as const;
+  const checked = validateBundleApiPath(path); if (!checked.ok) return checked; if (o?.sessionId !== undefined && !isValidSessionId(o.sessionId)) return { ok: false, error: "bundle.api sessionId is invalid" } as const;
   let suffix = "";
-  if (options?.query !== undefined) {
-    if (!options.query || typeof options.query !== "object" || Array.isArray(options.query)) {
-      return { ok: false, error: "bundle.api query must be a string record" };
-    }
-    const entries = Object.entries(options.query);
-    if (entries.length > 64) return { ok: false, error: "bundle.api query has too many parameters" };
-    const pairs: string[] = [];
-    for (const [key, value] of entries) {
-      if (typeof value !== "string" || !key || controlChars.test(key) || controlChars.test(value)) {
-        return { ok: false, error: "bundle.api query keys and values must be safe strings" };
-      }
-      pairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
-    }
-    if (pairs.length > 0) suffix = `?${pairs.join("&")}`;
-  }
-  const encodedBundle = encodeURIComponent(bundleId);
-  const base = options?.sessionId
-    ? `/v2/sessions/${encodeURIComponent(options.sessionId)}/bundles/${encodedBundle}${checkedPath.path}`
-    : `/v2/bundles/${encodedBundle}/api${checkedPath.path}`;
-  return { ok: true, urlPath: `${base}${suffix}`, normalizedPath: checkedPath.path };
+  if (o?.query !== undefined) { const es = isRec(o.query) ? Object.entries(o.query) : undefined, qErr = firstErr([[!es, "bundle.api query must be a string record"], [es && es.length > 64, "bundle.api query has too many parameters"], [es?.some(([k, v]) => typeof v !== "string" || !k || ctrlRe.test(k) || ctrlRe.test(v)), "bundle.api query keys and values must be safe strings"]]); if (qErr) return { ok: false, error: qErr } as const; if (es!.length) suffix = `?${es!.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&")}`; }
+  const b = encodeURIComponent(bundleId), base = o?.sessionId ? `/v2/sessions/${encodeURIComponent(o.sessionId)}/bundles/${b}${checked.path}` : `/v2/bundles/${b}/api${checked.path}`;
+  return { ok: true, urlPath: `${base}${suffix}`, normalizedPath: checked.path } as const;
 }
-
-/** Validate a host-virtualized transcript node (`{ type: "transcript", sessionId, ... }`). */
-export function validateTranscriptNode(
-  raw: Readonly<Record<string, unknown>>,
-  options: { readonly allowed: boolean },
-): TranscriptRenderNode | string {
-  if (!options.allowed) return "transcript node requires permission tui.transcript.embed";
-  const allowedKeys = ["type", "kind", "sessionId", "follow", "scrollOffset", "maxMessages", "compact"];
-  if (!Object.keys(raw).every((key) => allowedKeys.includes(key))) return "transcript: unknown field";
-  if (raw.type !== undefined && raw.type !== "transcript") return "transcript.type must be 'transcript'";
-  if (raw.kind !== undefined && raw.kind !== "transcript") return "transcript.kind must be 'transcript'";
-  if (!isValidSessionId(raw.sessionId)) return "transcript.sessionId must be a valid session id";
-  if (raw.follow !== undefined && typeof raw.follow !== "boolean") return "transcript.follow must be boolean";
-  if (raw.scrollOffset !== undefined && (!Number.isSafeInteger(raw.scrollOffset) || (raw.scrollOffset as number) < 0)) {
-    return "transcript.scrollOffset must be a non-negative integer";
-  }
-  if (raw.maxMessages !== undefined && (!Number.isSafeInteger(raw.maxMessages) || (raw.maxMessages as number) < 1 || (raw.maxMessages as number) > 1000)) {
-    return "transcript.maxMessages must be an integer in 1..1000";
-  }
-  if (raw.compact !== undefined && typeof raw.compact !== "boolean") return "transcript.compact must be boolean";
-  return {
-    type: "transcript",
-    sessionId: raw.sessionId,
-    ...(raw.follow !== undefined ? { follow: raw.follow as boolean } : {}),
-    ...(raw.scrollOffset !== undefined ? { scrollOffset: raw.scrollOffset as number } : {}),
-    ...(raw.maxMessages !== undefined ? { maxMessages: raw.maxMessages as number } : {}),
-    ...(raw.compact !== undefined ? { compact: raw.compact as boolean } : {}),
+export function resolveBundleApiRequest(caller: string, raw: Readonly<Record<string, unknown>>, authorize?: (t: string) => boolean): ResolvedBundleApiRequest | string {
+  const err = firstErr([[typeof raw.method !== "string" || !BUNDLE_API_METHODS.includes(raw.method as BundleApiMethod), `bundle.api method must be one of ${BUNDLE_API_METHODS.join(", ")}`], [raw.bundleId !== undefined && typeof raw.bundleId !== "string", "bundle.api bundleId must be a string"], [raw.sessionId !== undefined && !isValidSessionId(raw.sessionId), "bundle.api sessionId is invalid"], [raw.body !== undefined && !isJson(raw.body), "bundle.api body must be JSON-safe"]]); if (err) return err;
+  const c = checkBundleConfinement(caller, raw.bundleId as string | undefined, "bundle_api", authorize); if (!c.ok) return c.error;
+  const query = raw.query as Readonly<Record<string, string>> | undefined, built = buildBundleApiUrlPath(c.bundleId, raw.path, defined({ sessionId: raw.sessionId as string | undefined, query }));
+  return built.ok ? defined({ bundleId: c.bundleId, method: raw.method as BundleApiMethod, path: built.normalizedPath, urlPath: built.urlPath, body: raw.body as JsonValue | undefined, query, sessionId: raw.sessionId as string | undefined }) : built.error;
+}
+export const validatePaneSize = (v: unknown): PaneSize | string => !isRec(v) ? "size must be an object" : firstErr([[!only(v, ["width", "height", "min_width", "min_height"]), "size: unknown field"], ...(["width", "height"] as const).map((k): [boolean, string] => [v[k] !== undefined && !intIn(v[k], 1, 1000) && (typeof v[k] !== "string" || !pctRe.test(v[k] as string)), `size.${k} must be an integer 1..1000 or percentage string`]), ...(["min_width", "min_height"] as const).map((k): [boolean, string] => [v[k] !== undefined && !intIn(v[k], 1, 1000), `size.${k} must be an integer 1..1000`])]) ?? defined({ width: v.width as number | string | undefined, height: v.height as number | string | undefined, min_width: v.min_width as number | undefined, min_height: v.min_height as number | undefined });
+export const validateTranscriptNode = (raw: Readonly<Record<string, unknown>>, options: { readonly allowed: boolean }): TranscriptRenderNode | string => firstErr([[!options.allowed, "transcript node requires permission tui.transcript.embed"], [!only(raw, ["type", "kind", "sessionId", "follow", "scrollOffset", "maxMessages", "compact"]), "transcript: unknown field"], [(raw.type !== undefined && raw.type !== "transcript") || (raw.kind !== undefined && raw.kind !== "transcript"), "transcript.type must be 'transcript'"], [!isValidSessionId(raw.sessionId), "transcript.sessionId must be a valid session id"], [raw.follow !== undefined && typeof raw.follow !== "boolean", "transcript.follow must be boolean"], [raw.scrollOffset !== undefined && !intIn(raw.scrollOffset, 0, Number.MAX_SAFE_INTEGER), "transcript.scrollOffset must be a non-negative integer"], [raw.maxMessages !== undefined && !intIn(raw.maxMessages, 1, 1000), "transcript.maxMessages must be an integer in 1..1000"], [raw.compact !== undefined && typeof raw.compact !== "boolean", "transcript.compact must be boolean"]]) ?? transcriptNode(raw.sessionId as string, raw as Omit<TranscriptNodeProps, "sessionId">);
+export function validateRenderNode(value: unknown, options: { slot: SlotRule; actions: boolean; transcriptEmbed?: boolean }): RenderNode | string {
+  let nodes = 0, slots = 0;
+  const visit = (raw: unknown, d: number): RenderNode | string => {
+    if (d > RENDER_LIMITS.maxDepth) return `render tree deeper than ${RENDER_LIMITS.maxDepth}`; if (++nodes > RENDER_LIMITS.maxNodes) return `render tree larger than ${RENDER_LIMITS.maxNodes} nodes`; if (!isRec(raw)) return "render node must be an object";
+    if (raw.type === "transcript" || raw.kind === "transcript") return validateTranscriptNode(raw, { allowed: options.transcriptEmbed === true });
+    const kids = (): RenderNode[] | string => { if (!Array.isArray(raw.children)) return `${String(raw.kind)}.children must be an array`; const out: RenderNode[] = []; for (const c of raw.children) { const r = visit(c, d + 1); if (typeof r === "string") return r; out.push(r); } return out; };
+    if (raw.kind === "slot") return only(raw, ["kind"]) ? (slots += 1, { kind: "slot" }) : "slot takes no fields";
+    if (raw.kind === "text") { const text = safeText(raw.text), st = raw.style, ac = raw.action; return firstErr([[!only(raw, ["kind", "text", "style", "action"]), "text: unknown field"], [text === undefined, "text.text must be a string within limits"], [st !== undefined && (!isRec(st) || !only(st, ["color", "background", "bold", "italic", "underline"])), "text.style: unknown field"], ...(["color", "background"] as const).map((k): [boolean, string] => [isRec(st) && st[k] !== undefined && (typeof st[k] !== "string" || !colorRe.test(st[k] as string)), `text.style.${k} must be #rrggbb or a theme token`]), ...(["bold", "italic", "underline"] as const).map((k): [boolean, string] => [isRec(st) && st[k] !== undefined && typeof st[k] !== "boolean", `text.style.${k} must be boolean`]), [ac !== undefined && (!isRec(ac) || !only(ac, ["name", "data"]) || typeof ac.name !== "string" || !idRe.test(ac.name) || (ac.data !== undefined && !isJson(ac.data))), "text.action must be { name, data? } with a lowercase name"]]) ?? defined({ kind: "text" as const, text: text!, style: st as TextStyle | undefined, action: ac && options.actions ? { name: (ac as Record<string, unknown>).name as string, data: ((ac as Record<string, unknown>).data ?? null) as JsonValue } : undefined }); }
+    if (raw.kind === "row" || raw.kind === "column") { const c = !only(raw, ["kind", "children", "gap"]) || (raw.gap !== undefined && !intIn(raw.gap, 0, 100)) ? `${raw.kind}: invalid field` : kids(); return typeof c === "string" ? c : defined({ kind: raw.kind as "row" | "column", children: c, gap: raw.gap as number | undefined }); }
+    if (raw.kind === "box") { const title = raw.title === undefined ? undefined : safeText(raw.title), c = !only(raw, ["kind", "children", "title", "border", "padding"]) || (raw.padding !== undefined && !intIn(raw.padding, 0, 100)) || (raw.border !== undefined && typeof raw.border !== "boolean") ? "box: invalid field" : raw.title !== undefined && title === undefined ? "box.title must be a string" : kids(); return typeof c === "string" ? c : defined({ kind: "box" as const, children: c, title, border: raw.border as boolean | undefined, padding: raw.padding as number | undefined }); }
+    if (raw.kind === "table") { if (!only(raw, ["kind", "columns", "rows"]) || !Array.isArray(raw.columns) || !Array.isArray(raw.rows)) return "table needs columns and rows arrays"; const columns = raw.columns.map(safeText), rows: string[][] = []; if (columns.some((x) => x === undefined)) return "table.columns must be strings"; for (const r of raw.rows) { if (!Array.isArray(r) || r.length !== columns.length) return "table rows must match the column count"; const cells = r.map(safeText); if (cells.some((x) => x === undefined)) return "table cells must be strings"; rows.push(cells as string[]); if (++nodes > RENDER_LIMITS.maxNodes) return `render tree larger than ${RENDER_LIMITS.maxNodes} nodes`; } return { kind: "table", columns: columns as string[], rows }; }
+    if (raw.kind === "progress") { const label = raw.label === undefined ? undefined : safeText(raw.label); return !only(raw, ["kind", "value", "total", "label"]) || typeof raw.value !== "number" || !Number.isFinite(raw.value) || typeof raw.total !== "number" || !Number.isFinite(raw.total) || raw.total < 0 ? "progress needs finite value and total >= 0" : raw.label !== undefined && label === undefined ? "progress.label must be a string" : defined({ kind: "progress" as const, value: raw.value, total: raw.total, label }); }
+    return `unknown render node kind ${JSON.stringify(raw.kind)}`;
   };
+  const root = visit(value, 0); return typeof root === "string" ? root : options.slot === "require" && slots !== 1 ? "a decorating render tree needs exactly one slot" : options.slot === "forbid" && slots !== 0 ? "slot is only allowed in decorating renderers" : root;
+}
+export const nodeText = (n: RenderNode): string => isTranscriptNode(n) ? `[transcript:${n.sessionId}]` : n.kind === "text" ? n.text : n.kind === "row" ? n.children.map(nodeText).join(" ") : n.kind === "column" || n.kind === "box" ? n.children.map(nodeText).join("\n") : n.kind === "table" ? [n.columns.join(" | "), ...n.rows.map((r) => r.join(" | "))].join("\n") : n.kind === "progress" ? `${n.label ? `${n.label} ` : ""}${n.value}/${n.total}` : "";
+export function validateContributions(value: unknown, perms: readonly ExtensionPermission[]): CheckedContributions | string {
+  if (!isRec(value)) return "contributions must be an object";
+  const warnings: string[] = [], gate = <T>(items: T[], p: ExtensionPermission, what: string) => items.length && !perms.includes(p) ? (warnings.push(`${what} ignored: permission ${p} not declared`), [] as T[]) : items;
+  const list = (key: string, f = "id", re = idRe): Record<string, unknown>[] | string => { const items = value[key] ?? [], seen = new Set<string>(); if (!Array.isArray(items) || items.length > MAX_CONTRIBUTIONS || items.some((x) => !isRec(x))) return `contributions.${key} must be at most ${MAX_CONTRIBUTIONS} objects`; for (const it of items as Record<string, unknown>[]) { if (typeof it[f] !== "string" || !re.test(it[f] as string) || seen.has(it[f] as string)) return `contributions.${key}: invalid or duplicate ${f} ${JSON.stringify(it[f])}`; seen.add(it[f] as string); if (f === "id" && it.priority !== undefined && !Number.isSafeInteger(it.priority)) return `contributions.${key}.${String(it.id)}: priority must be an integer`; } return items as Record<string, unknown>[]; };
+  const checkSurf = (k: "panel" | "pane", r: Record<string, unknown>) => { const id = r.id as string, title = safeText(r.title), sz = r.default_size === undefined ? undefined : validatePaneSize(r.default_size), err = firstErr([[!title || title.length > 64, `${k} ${id}: title must be 1-64 characters`], [r.default_slot !== undefined && !PANE_SLOTS.includes(r.default_slot as PaneSlot), `${k} ${id}: invalid default_slot ${String(r.default_slot)}`], [typeof sz === "string", `${k} ${id}: ${String(sz)}`], [r.keys !== undefined && r.keys !== true, `${k} ${id}: keys must be true`], [r.refresh_ms !== undefined && (!Number.isSafeInteger(r.refresh_ms) || (r.refresh_ms as number) < 1000), `${k} ${id}: refresh_ms must be >= 1000`]]); if (err) return err; if (r.keys === true && !perms.includes("tui.keys")) warnings.push(`${k} ${id} keys ignored: permission tui.keys not declared`); return defined({ id, title: title!, defaultSlot: r.default_slot as PaneSlot | undefined, defaultSize: sz as PaneSize | undefined, refreshMs: r.refresh_ms as number | undefined, keys: r.keys === true && perms.includes("tui.keys") ? (true as const) : undefined }); };
+  const [rp, rpa, rc, rs, rr, rf, ri] = [list("panels"), list("panes"), list("commands", "name", cmdNameRe), list("status_items"), list("renderers"), list("formatters"), list("interceptors")];
+  for (const x of [rp, rpa, rc, rs, rr, rf, ri]) if (typeof x === "string") return x;
+  const panels: PanelContribution[] = [], panes: PaneContribution[] = [], commands: SlashCommandContribution[] = [], statusItems: StatusContribution[] = [], renderers: RendererContribution[] = [];
+  for (const p of rp as Record<string, unknown>[]) { const b = checkSurf("panel", p); if (typeof b === "string") return b; const err = firstErr([[p.placement !== "sidebar" && p.placement !== "pane", `panel ${b.id}: placement must be sidebar or pane`], [p.replaces !== undefined && !REPLACEABLE_SURFACES.includes(p.replaces as ReplaceableSurface), `panel ${b.id}: cannot replace ${String(p.replaces)}`]]); if (err) return err; panels.push(defined({ ...b, placement: p.placement as PanelPlacement, replaces: p.replaces as ReplaceableSurface | undefined })); }
+  for (const p of rpa as Record<string, unknown>[]) { const b = checkSurf("pane", p); if (typeof b === "string") return b; const err = firstErr([[p.pinnable !== undefined && typeof p.pinnable !== "boolean", `pane ${b.id}: pinnable must be boolean`], [p.closable !== undefined && typeof p.closable !== "boolean", `pane ${b.id}: closable must be boolean`]]); if (err) return err; panes.push(defined({ ...b, pinnable: p.pinnable as boolean | undefined, closable: p.closable as boolean | undefined })); }
+  for (const c of rc as Record<string, unknown>[]) { const name = c.name as string, desc = safeText(c.description), hint = c.argument_hint === undefined ? undefined : safeText(c.argument_hint), err = firstErr([[name.startsWith("skill:"), `command ${name}: skill: prefix is reserved`], [!desc || !desc.trim() || desc.length > 160, `command ${name}: description must be 1-160 characters`], [c.argument_hint !== undefined && (hint === undefined || hint.length > 80), `command ${name}: argument_hint must be at most 80 characters`]]); if (err) return err; commands.push(defined({ name, description: desc!, argumentHint: hint })); }
+  for (const s of rs as Record<string, unknown>[]) { const label = safeText(s.label), pr = (s.priority ?? 7) as number, err = firstErr([[!label || label.length > 24, `status item ${String(s.id)}: label must be 1-24 characters`], [!intIn(pr, 1, 9), `status item ${String(s.id)}: priority must be 1..9`]]); if (err) return err; statusItems.push({ id: s.id as string, label: label!, priority: pr }); }
+  for (const r of rr as Record<string, unknown>[]) { const err = firstErr([[r.target !== "tool_call" && r.target !== "composer", `renderer ${String(r.id)}: unknown target ${String(r.target)}`], [r.mode !== "replace" && r.mode !== "decorate", `renderer ${String(r.id)}: mode must be replace or decorate`], [r.target === "composer" && r.mode === "replace", `renderer ${String(r.id)}: the composer can only be decorated`], [r.tools !== undefined && (r.target !== "tool_call" || r.mode !== "replace" || !Array.isArray(r.tools) || !r.tools.length || r.tools.length > MAX_CONTRIBUTIONS || r.tools.some((t) => typeof t !== "string" || !t || t.length > 128)), `renderer ${String(r.id)}: invalid tool names`]]); if (err) return err; renderers.push(defined({ id: r.id as string, target: r.target as "tool_call" | "composer", mode: r.mode as "replace" | "decorate", priority: (r.priority as number | undefined) ?? 0, tools: r.tools as readonly string[] | undefined })); }
+  for (const i of ri as Record<string, unknown>[]) if (i.target !== "submit") return `interceptor ${String(i.id)}: unknown target ${String(i.target)}`;
+  return { contributions: { panels: gate(panels, "tui.panel", "panels"), panes: gate(panes, "tui.panel", "panes"), commands: gate(commands, "tui.action", "commands"), statusItems: gate(statusItems, "tui.status_item", "status items"), renderers: gate(renderers, "tui.render", "renderers"), formatters: gate((rf as Record<string, unknown>[]).map((x) => ({ id: x.id as string, priority: (x.priority as number | undefined) ?? 0 })), "tui.render", "formatters"), interceptors: gate((ri as Record<string, unknown>[]).map((x) => ({ id: x.id as string, target: "submit" as const, priority: (x.priority as number | undefined) ?? 0 })), "tui.action", "interceptors") }, warnings };
+}
+export const validateDecision = (v: unknown): InterceptDecision => { const r = isRec(v) ? v : {}, t = r.decision === "replace" ? safeText(r.text) : undefined; return t?.trim() ? { decision: "replace", text: t } : r.decision === "block" ? { decision: "block", message: safeText(r.message)?.slice(0, 200) || "blocked by an extension" } : { decision: "continue" }; };
+const CTX_SECTIONS: readonly [keyof ExtensionContext, ExtensionPermission][] = [["session", "tui.session.read"], ["transcript", "tui.transcript.read"], ["workspace", "tui.workspace.read"], ["git", "workspace.git.read"], ["sessions", "tui.sessions.read"], ["projects", "tui.projects.read"], ["todos", "tui.todos.read"], ["status", "tui.status.read"]];
+export function scopeContext(ctx: ExtensionContext, perms: readonly ExtensionPermission[], o?: ScopeContextOptions): ExtensionContext {
+  const out: Record<string, unknown> = { terminal: ctx.terminal }; for (const [k, p] of CTX_SECTIONS) if (ctx[k] && perms.includes(p)) out[k] = ctx[k];
+  if (ctx.extension_state && perms.includes("tui.extension_state.read")) { const allow = new Set(o?.authorizedBundles ?? []); if (o?.bundleId) allow.add(o.bundleId); out.extension_state = Object.fromEntries(Object.entries(ctx.extension_state).filter(([id]) => allow.has(id))); }
+  return out as unknown as ExtensionContext;
+}
+const CMD_SPEC: Readonly<Record<string, { perm?: ExtensionPermission; id?: 1; name?: 1; roots?: 1 }>> = Object.assign(Object.create(null), { "session.open": { perm: "tui.session.control", id: 1 }, "session.menu": { perm: "tui.session.control", id: 1 }, "session.new_temporary": { perm: "tui.session.control" }, "project.switch": { perm: "tui.project.control", id: 1 }, "project.menu": { perm: "tui.project.control", id: 1 }, "project.delete": { perm: "tui.project.control", id: 1 }, "project.create": { perm: "tui.project.control", name: 1, roots: 1 }, "project.rename": { perm: "tui.project.control", id: 1, name: 1 }, "project.set_roots": { perm: "tui.project.control", id: 1, roots: 1 }, "fs.complete": { perm: "tui.project.control" }, "bundle.api": { perm: "tui.bundle_api" }, "pane.open": { perm: "tui.panel" }, "pane.pin": { perm: "tui.panel" }, "pane.close": { perm: "tui.panel" }, "pane.focus": { perm: "tui.panel" }, "ui.release": {}, "ui.close": {}, "ui.open": {} });
+export const commandPermission = (cmd: HostCommand): ExtensionPermission | undefined => Object.hasOwn(CMD_SPEC, cmd.command) ? CMD_SPEC[cmd.command]?.perm : undefined;
+export function validateHostCommand(v: unknown): HostCommand | string {
+  if (!isRec(v) || typeof v.command !== "string") return "malformed command";
+  const c = v.command, s = Object.hasOwn(CMD_SPEC, c) ? CMD_SPEC[c] : undefined; if (!s) return `unknown command ${c}`;
+  const openSz = c === "pane.open" && v.size !== undefined ? validatePaneSize(v.size) : undefined, openTitle = c === "pane.open" && v.title !== undefined ? safeText(v.title) : undefined;
+  return firstErr([
+    [s.id && typeof v.id !== "string", `${c} requires id`], [c === "session.open" && v.exact !== undefined && typeof v.exact !== "boolean", "session.open exact must be a boolean"], [s.name && typeof v.name !== "string", `${c} requires name`], [s.roots && (!Array.isArray(v.roots) || v.roots.some((r) => typeof r !== "string")), `${c} requires roots`], [c === "fs.complete" && (typeof v.input !== "string" || typeof v.token !== "string"), "fs.complete requires input and token"],
+    ...(c === "bundle.api" ? [[typeof v.method !== "string" || !BUNDLE_API_METHODS.includes(v.method as BundleApiMethod), `bundle.api requires method (${BUNDLE_API_METHODS.join("|")})`], [typeof v.path !== "string" || !v.path, "bundle.api requires path"], [v.body !== undefined && !isJson(v.body), "bundle.api body must be JSON-safe"], [v.query !== undefined && (!isRec(v.query) || Object.values(v.query).some((x) => typeof x !== "string")), "bundle.api query must be a string record"], [v.sessionId !== undefined && !isValidSessionId(v.sessionId), "bundle.api sessionId is invalid"], [v.bundleId !== undefined && typeof v.bundleId !== "string", "bundle.api bundleId must be a string"], [v.token !== undefined && typeof v.token !== "string", "bundle.api token must be a string"]] as [boolean, string][] : []),
+    ...(c.startsWith("pane.") ? [[typeof v.pane !== "string" || !paneIdRe.test(v.pane), `${c} requires a valid pane id`], [v.instance !== undefined && !isValidSessionId(v.instance), `${c} instance is invalid`], [v.token !== undefined && typeof v.token !== "string", `${c} token must be a string`], [c === "pane.open" && v.title !== undefined && (!openTitle || openTitle.length > 64), "pane.open title must be 1-64 characters"], [c === "pane.open" && v.slot !== undefined && !PANE_SLOTS.includes(v.slot as PaneSlot), `pane.open invalid slot ${String(v.slot)}`], [typeof openSz === "string", `pane.open ${String(openSz)}`], [c === "pane.open" && v.params !== undefined && !isJson(v.params), "pane.open params must be JSON-safe"], [c === "pane.open" && v.focus !== undefined && typeof v.focus !== "boolean", "pane.open focus must be boolean"], [c === "pane.pin" && v.pinned !== undefined && typeof v.pinned !== "boolean", "pane.pin pinned must be boolean"]] as [boolean, string][] : []),
+  ]) ?? (v as unknown as HostCommand);
 }

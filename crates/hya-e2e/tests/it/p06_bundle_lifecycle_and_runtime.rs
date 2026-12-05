@@ -7,13 +7,14 @@
 
 use std::path::{Path, PathBuf};
 
-use hya_bundle::{BundleSource, SourceFile};
-use hya_bundle_tooling::write_public_package;
-use hya_e2e::{
-    E2eEnv, E2eEnvBuilder, default_backend_bin, fake_requests_from, materialize_public_bundle,
-    mcp_echo_script, text_step, tool_step, unique_temp_dir,
+use crate::common::{
+    BackendExt as _, E2eEnv, E2eEnvBuilder, EnvExt as _, FakeExt as _, default_backend_bin,
+    fake_requests_from, materialize_public_bundle, mcp_echo_script, text_step, tool_step,
+    unique_temp_dir,
 };
-use hya_proto::Event;
+use hya_backend::bundle::{BundleSource, SourceFile};
+use hya_backend::bundle_tooling::write_public_package;
+use hya_native_v3_wire::domain::Event;
 use serde_json::{Value, json};
 
 struct TempDir(PathBuf);
@@ -36,11 +37,12 @@ impl Drop for TempDir {
 fn write_and_install(env: &E2eEnv, dir: &Path, filename: &str, source: &BundleSource) -> String {
     let package = dir.join(filename);
     std::fs::write(&package, write_public_package(source).unwrap()).unwrap();
+    let db = env.backend.db();
     let install = env
         .backend
         .bundle_cli(&[
             "--db",
-            env.backend.db.to_str().unwrap(),
+            db.to_str().unwrap(),
             "bundle",
             "install",
             "-y",
@@ -57,16 +59,10 @@ fn write_and_install(env: &E2eEnv, dir: &Path, filename: &str, source: &BundleSo
 }
 
 fn uninstall(env: &E2eEnv, id: &str) {
+    let db = env.backend.db();
     let out = env
         .backend
-        .bundle_cli(&[
-            "--db",
-            env.backend.db.to_str().unwrap(),
-            "bundle",
-            "remove",
-            "-y",
-            id,
-        ])
+        .bundle_cli(&["--db", db.to_str().unwrap(), "bundle", "remove", "-y", id])
         .unwrap();
     assert!(
         out.status.success(),
@@ -75,8 +71,14 @@ fn uninstall(env: &E2eEnv, id: &str) {
     );
 }
 
-/// T2.7, T2.8, T2.19, T2.21, T2.24 on one booted backend.
+/// T2.7, T2.8, T2.19, T2.21, T2.22, T2.24, T2.29 — bundle lifecycle, runtime processes/MCP/hooks/JS, and HTTP APIs.
 #[tokio::test]
+async fn bundle_lifecycle_runtime_and_apis() {
+    bundle_cli_agent_plugin_schemas_and_claude().await;
+    bundle_process_mcp_hooks_js_and_live_config().await;
+    bundle_apis_session_usage_and_global_state().await;
+}
+
 async fn bundle_cli_agent_plugin_schemas_and_claude() {
     let tmp = TempDir::new("bundle-lifecycle");
     let env = E2eEnvBuilder::new().build().await.expect("e2e env");
@@ -368,17 +370,13 @@ for line in sys.stdin:
     );
 }
 
-/// T2.22 — native bundle process + MCP, owner-scoped private tools/hooks, agentless JS
-/// plugin, `chat.params` request lineage, `model.fallback` recovery, and live `config.toml`
-/// plugin reload — all on one running backend PID.
-#[tokio::test]
 async fn bundle_process_mcp_hooks_js_and_live_config() {
     let tmp = TempDir::new("bundle-process");
     let env = E2eEnvBuilder::new().build().await.unwrap();
     let original_pid = env.backend.pid();
     let running_pid = || {
         let discovery: Value = serde_json::from_slice(
-            &std::fs::read(format!("{}.server.json", env.backend.db.display())).unwrap(),
+            &std::fs::read(format!("{}.server.json", env.backend.db().display())).unwrap(),
         )
         .unwrap();
         discovery["pid"].as_u64().unwrap() as u32
@@ -693,9 +691,9 @@ for line in sys.stdin:
     uninstall(&env, "acme/fallback");
 
     // Phase F: live `config.toml` plugin edit publishes tools + hooks without restarting backend.
-    let config_path = env.backend.xdg_config_home.join("hya/config.toml");
+    let config_path = env.backend.xdg_config_home().join("hya/config.toml");
     let original_config = std::fs::read_to_string(&config_path).unwrap();
-    let plugin_path = env.backend.project.join("live-plugin.py");
+    let plugin_path = env.backend.project().join("live-plugin.py");
     let live_script = proc_script
         .replace("process-fixture", "live-config")
         .replace("'hooks':[]", "'hooks':[{'name':'message.user.before'}]")
@@ -756,10 +754,6 @@ for line in sys.stdin:
     assert_eq!(running_pid(), original_pid);
 }
 
-/// T2.29 — bundle-declared HTTP APIs (`apis:`): session-scoped `session.usage` tree &
-/// single-session reads, global `POST`/`PUT`/`GET`/`DELETE`, `kind: bun` tool capability,
-/// `/v2/bundle-apis` schema discovery, and stable `bundle_api_*` host error codes.
-#[tokio::test]
 async fn bundle_apis_session_usage_and_global_state() {
     const CHILD_PROMPT: &str = "do the child work for the usage API";
     const PROMPT: u64 = 100;
@@ -895,7 +889,7 @@ apis:
     env.fake
         .route_session(CHILD_PROMPT, [text_step("CHILD_APIS_OK")])
         .unwrap();
-    let child = env.create_child_session(session, &env.agent).await.unwrap();
+    let child = env.create_child_session(session, "hya-bare").await.unwrap();
     let child_turn = env.prompt(child, CHILD_PROMPT).await.unwrap();
     assert_eq!(child_turn.state, hya_api::v2::TurnState::Finished as i32);
 
@@ -1004,7 +998,7 @@ apis:
             reqwest::Method::GET,
             format!(
                 "/v2/sessions/{}/bundles/{BUNDLE_SEGMENT}/usage",
-                hya_proto::SessionId::new()
+                hya_native_v3_wire::domain::SessionId::new()
             ),
             404,
             "session_not_found",
@@ -1133,17 +1127,20 @@ fn offered_tools(request: &Value) -> Vec<String> {
     names
 }
 
-/// T2.61 — `example/mini-agents`, built only against `hya-bundle-sdk` and
-/// `@hya/tui-sdk` and installed as a package, replaces `hya/multi-agent`'s
-/// `task` tool and child session under `--bare`, which disables every builtin.
+/// T2.61 — `example/mini-agents` replaces `hya/multi-agent`'s `task` tool and works via Code Mode `agent()`.
 #[tokio::test]
-async fn example_mini_agents_replaces_builtin_task() {
+async fn example_mini_agents_task_and_code_mode() {
     let tmp = TempDir::new("mini-agents");
     let package = pack_mini_agents(tmp.path(), &mini_agents_library());
+    example_mini_agents_replaces_builtin_task(&package).await;
+    example_mini_agents_works_with_code_mode_agent_call(&package).await;
+}
+
+async fn example_mini_agents_replaces_builtin_task(package: &Path) {
     let env = E2eEnvBuilder::new()
         .builtin_bundles(&["example/mini-agents"])
         .agent("hya-bare")
-        .preinstall_bundle(package)
+        .preinstall_bundle(package.to_path_buf())
         .scripts(vec![
             tool_step(
                 "task",
@@ -1205,18 +1202,12 @@ async fn example_mini_agents_replaces_builtin_task() {
     assert_eq!(child_result["child_session_id"], child.id, "{child_result}");
 }
 
-/// Code Mode `agent({ agent: "hya-bare", prompt: "..." })` works end to end
-/// with `hya/multi-agent` disabled (`--bare`) and `example/mini-agents`
-/// installed, using the host's generic `agent.run` contract.
-#[tokio::test]
-async fn example_mini_agents_works_with_code_mode_agent_call() {
-    let tmp = TempDir::new("mini-agents-code-mode");
-    let package = pack_mini_agents(tmp.path(), &mini_agents_library());
+async fn example_mini_agents_works_with_code_mode_agent_call(package: &Path) {
     let env = E2eEnvBuilder::new()
         .builtin_bundles(&["example/mini-agents"])
         .agent("hya-bare")
         .code_mode("with_tools")
-        .preinstall_bundle(package)
+        .preinstall_bundle(package.to_path_buf())
         .scripts(vec![
             tool_step(
                 "code-mode__run",
@@ -1245,7 +1236,7 @@ async fn example_mini_agents_works_with_code_mode_agent_call() {
     assert_eq!(requests.len(), 3, "{}", fake_requests_from(&requests, 0));
     let tools = offered_tools(&requests[0]);
     assert!(
-        tools.contains(&"code-mode__run".to_string()) && tools.contains(&"task".to_string()),
+        tools.iter().any(|i| i == "code-mode__run") && tools.iter().any(|i| i == "task"),
         "bare+code-mode+mini-agents tools: {tools:?}"
     );
     let child_messages = requests[1]["messages"].as_array().unwrap();

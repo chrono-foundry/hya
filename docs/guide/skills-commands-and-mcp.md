@@ -114,7 +114,7 @@ Type **`/mcp`** in the TUI to see every configured server:
 ## 4. Optional: Code Mode (`tools.code.mode`)
 
 **Code Mode** lets an agent call several Hya tools in parallel, filter their
-outputs, and return a summary in a single round. `hya-app` exposes the native
+outputs, and return a summary in a single round. `hya_backend::app` exposes the native
 `crates/hya-code-mode` runtime through `code-mode__run`. Scripts are
 TypeScript, run in-process in a QuickJS-NG sandbox via `rquickjs`. Before
 execution, an AST checker built on `oxc_parser` checks syntax, tool names,

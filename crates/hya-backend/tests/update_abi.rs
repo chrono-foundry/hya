@@ -1,7 +1,13 @@
-//! Exercise the update CLI against local release and bundle mirrors.
+//! Exercise the update CLI against local release and bundle mirrors. A
+//! separate binary: it needs a process where no test installed the bundle
+//! source preparer.
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
+#[path = "it/common.rs"]
+mod common;
+
+use common::hya_bin;
 use std::{
     fs,
     io::Cursor,
@@ -10,8 +16,8 @@ use std::{
     process::{Command, Output},
 };
 
-use hya_app::bundle_registry::BundleRegistry;
-use hya_bundle::{
+use hya_backend::app::bundle_registry::BundleRegistry;
+use hya_backend::bundle::{
     BundleSource, PREPARED_ARCHIVE_ENTRY, SourceFile,
     validation::{digest_bytes, set_bundle_digest},
 };
@@ -38,7 +44,7 @@ fn succeeded(output: Output) {
 }
 
 fn release(root: &Path, version: &str, restart_fails: bool) {
-    let target = hya_version::TARGET;
+    let target = hya_backend::version::TARGET;
     let name = format!("hya-{version}-{target}");
     let package = root.join(&name);
     let restart = if restart_fails {
@@ -108,7 +114,8 @@ fn library_fixture() -> Vec<u8> {
     }
 }
 
-fn native_package(id: &str, major: u32) -> Vec<u8> {
+/// The prepared payload and source manifest of a native ABI v3 bundle for `target`.
+fn native_parts(id: &str, target: &str) -> (Vec<u8>, String) {
     let source = BundleSource::new(
         id,
         vec![
@@ -122,13 +129,14 @@ fn native_package(id: &str, major: u32) -> Vec<u8> {
             SourceFile::new("libfixture.so", library_fixture()),
         ],
     );
-    let (catalog, files) = hya_bundle_tooling::package_closure_with_prepared(&source).unwrap();
+    let (catalog, files) =
+        hya_backend::bundle::prepare::package_closure_with_prepared(&source).unwrap();
     let catalog = catalog
-        .with_native_artifact(hya_proto::bundle::PreparedNativeArtifact {
-            target: hya_version::TARGET.into(),
+        .with_native_artifact(hya_native_v3_wire::domain::bundle::PreparedNativeArtifact {
+            target: target.into(),
             abi_version: 3,
             abi_digest: String::new(),
-            rustc: hya_version::RUSTC.into(),
+            rustc: hya_backend::version::RUSTC.into(),
             library_sha256: digest_bytes(
                 files
                     .iter()
@@ -139,13 +147,6 @@ fn native_package(id: &str, major: u32) -> Vec<u8> {
         })
         .unwrap();
     let mut bundle = catalog.bundles()[0].clone();
-    let runtime = bundle.runtime.as_mut().unwrap();
-    runtime.abi_version = Some(major);
-    let metadata = runtime.native_artifact.as_mut().unwrap();
-    metadata.abi_version = major;
-    if major < 3 {
-        metadata.abi_digest = "1".repeat(64);
-    }
     set_bundle_digest(&mut bundle).unwrap();
     let prepared = serde_json::to_vec(&bundle).unwrap();
     let manifest = String::from_utf8(
@@ -156,8 +157,12 @@ fn native_package(id: &str, major: u32) -> Vec<u8> {
             .bytes()
             .to_vec(),
     )
-    .unwrap()
-    .replace("abi_version: 3", &format!("abi_version: {major}"));
+    .unwrap();
+    (prepared, manifest)
+}
+
+fn native_package(id: &str) -> Vec<u8> {
+    let (prepared, manifest) = native_parts(id, hya_backend::version::TARGET);
     let library = library_fixture();
     let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
     writer.set_encrypt_header(false);
@@ -172,6 +177,28 @@ fn native_package(id: &str, major: u32) -> Vec<u8> {
             .unwrap();
     }
     writer.finish().unwrap().into_inner()
+}
+
+async fn seed_incompatible(path: &Path, id: &str) {
+    let (bytes, _) = native_parts(id, "other-target");
+    let prepared =
+        hya_backend::bundle::PreparedCatalog::decode(&bytes, &digest_bytes(&bytes)).unwrap();
+    let sql = sqlx::SqlitePool::connect(path.to_str().unwrap())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO installed_bundle
+         (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at)
+         VALUES (?, '1.0.0', 'test', ?, ?, ?, 1)",
+    )
+    .bind(id)
+    .bind(vec![1u8; 32])
+    .bind(prepared.digest())
+    .bind(prepared.bytes())
+    .execute(&sql)
+    .await
+    .unwrap();
+    sql.close().await;
 }
 
 fn publish(registry: &Path, name: &str, bytes: &[u8]) {
@@ -192,7 +219,7 @@ fn publish(registry: &Path, name: &str, bytes: &[u8]) {
             "version": "1.0.0", "published_at": "2026-01-01T00:00:00Z", "requires": [],
             "runtime_kind": "native",
             "artifacts": [{
-                "target": hya_version::TARGET, "abi_major": 3,
+                "target": hya_backend::version::TARGET, "abi_major": 3,
                 "filename": format!("{name}.hyabundle"), "download_url": path,
                 "sha256": digest_bytes(bytes), "size_bytes": bytes.len(),
             }],
@@ -202,13 +229,6 @@ fn publish(registry: &Path, name: &str, bytes: &[u8]) {
         &registry.join(format!("v2/bundles/test/{name}.json")),
         manifest.to_string(),
     );
-}
-
-/// Archived nextest runs move the binary; prefer the runtime path.
-fn hya_bin() -> String {
-    std::env::var("NEXTEST_BIN_EXE_hya")
-        .or_else(|_| std::env::var("CARGO_BIN_EXE_hya"))
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_hya").to_owned())
 }
 
 #[tokio::test]
@@ -231,7 +251,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
             .env("HYA_TEST_RESTART_MARKER", &restart_marker)
             .env("HYA_TEST_REAL_HYA", &hya_bin)
             .env("HYA_BUILTIN_BUNDLES", "bare")
-            .env("HYA_TARGET", hya_version::TARGET)
+            .env("HYA_TARGET", hya_backend::version::TARGET)
             .env("HYA_RELEASES_URL", release_url.as_str())
             .env_remove("HYA_HOME")
             .env("XDG_CONFIG_HOME", root.join("config"))
@@ -262,8 +282,8 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
         .await
         .unwrap();
-    seed_retired(&registry_path, "test/first", 2).await;
-    seed_retired(&registry_path, "test/second", 2).await;
+    seed_incompatible(&registry_path, "test/first").await;
+    seed_incompatible(&registry_path, "test/second").await;
     registry
         .set_bundle_enabled("test/second", false)
         .await
@@ -280,7 +300,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
     assert_eq!(fs::metadata(&executable).unwrap().ino(), original_inode);
 
     release(&releases, "9.9.2", false);
-    publish(&mirror, "first", &native_package("test/first", 3));
+    publish(&mirror, "first", &native_package("test/first"));
     let rejected = update("9.9.2");
     assert!(!rejected.status.success());
     let error = String::from_utf8_lossy(&rejected.stderr);
@@ -303,7 +323,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
         before.generation
     );
 
-    publish(&mirror, "second", &native_package("test/second", 3));
+    publish(&mirror, "second", &native_package("test/second"));
     // Preserve the stored official tier even if the original proof cannot be reverified.
     let sql = sqlx::SqlitePool::connect(registry_path.to_str().unwrap())
         .await
@@ -420,129 +440,5 @@ impl Drop for DaemonGuard {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-    }
-}
-
-async fn seed_retired(path: &Path, id: &str, major: u32) {
-    // Simulate a row written before this host retired the ABI, bypassing today's
-    // installer and using the on-disk schema and canonical prepared payload.
-    let bytes = native_package(id, major);
-    let prepared = hya_bundle::inspect_public_package(&bytes).unwrap();
-    let sql = sqlx::SqlitePool::connect(path.to_str().unwrap())
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO installed_bundle
-         (bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at)
-         VALUES (?, '1.0.0', 'test', ?, ?, ?, 1)",
-    )
-    .bind(id)
-    .bind(vec![major as u8; 32])
-    .bind(prepared.digest())
-    .bind(prepared.bytes())
-    .execute(&sql)
-    .await
-    .unwrap();
-    sql.close().await;
-}
-
-#[tokio::test]
-async fn legacy_registry_rows_list_remove_and_upgrade_at_equal_semver() {
-    let scratch = tempfile::tempdir().unwrap();
-    let home = scratch.path().join("hya");
-    let registry_path = home.join("data/bundles/registry.sqlite3");
-    fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
-    let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
-        .await
-        .unwrap();
-    let mirror = scratch.path().join("mirror");
-    let mirror_url = reqwest::Url::from_directory_path(&mirror).unwrap();
-    let hya = |args: &[&str]| {
-        Command::new(hya_bin())
-            .env("HYA_HOME", &home)
-            .env_remove("HYA_BUILTIN_BUNDLES")
-            .current_dir(scratch.path())
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    for (id, major) in [
-        ("test/legacy-one", 1),
-        ("test/legacy-two", 2),
-        ("test/remove", 2),
-    ] {
-        seed_retired(&registry_path, id, major).await;
-    }
-    for (name, major) in [("legacy-one", 1), ("legacy-two", 2)] {
-        let id = format!("test/{name}");
-        let path = scratch.path().join(format!("{name}.hyabundle"));
-        write(&path, native_package(&id, major));
-        for output in [
-            hya(&["bundle", "install", path.to_str().unwrap(), "-y"]),
-            hya(&["--bundles", &id, "--model", "hya/offline", "exec", "hello"]),
-        ] {
-            let error = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                !output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            assert!(
-                error.contains(&format!("native ABI {major} is retired")),
-                "{error}"
-            );
-            assert!(error.contains("hya bundle upgrade --all -y"), "{error}");
-            assert!(
-                error.contains("docs/extend/native-abi-migration.md"),
-                "{error}"
-            );
-        }
-        publish(&mirror, name, &native_package(&id, 3));
-    }
-    let list = hya(&["bundle", "list", "--scope", "user", "--json"]);
-    assert!(
-        list.status.success(),
-        "{}",
-        String::from_utf8_lossy(&list.stderr)
-    );
-    let listing = String::from_utf8(list.stdout).unwrap();
-    for id in ["test/legacy-one", "test/legacy-two", "test/remove"] {
-        assert!(listing.contains(id), "{listing}");
-    }
-    succeeded(hya(&[
-        "bundle",
-        "remove",
-        "test/remove",
-        "--scope",
-        "user",
-        "-y",
-    ]));
-    assert!(
-        registry
-            .snapshot()
-            .await
-            .unwrap()
-            .bundles
-            .iter()
-            .all(|record| record.bundle_id != "test/remove")
-    );
-
-    succeeded(hya(&[
-        "bundle",
-        "upgrade",
-        "--all",
-        "-y",
-        "--registry",
-        mirror_url.as_str(),
-    ]));
-    let installed = registry.snapshot_with_catalogs().await.unwrap();
-    assert!(installed.unreadable.is_empty());
-    assert_eq!(installed.bundles.len(), 2);
-    for loaded in installed.bundles {
-        assert_eq!(loaded.record.version, "1.0.0");
-        assert_eq!(
-            loaded.prepared.bundles()[0].runtime().unwrap().abi_version,
-            Some(3)
-        );
     }
 }

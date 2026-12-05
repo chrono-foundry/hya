@@ -188,7 +188,7 @@ fn direct_writers_clear_metadata_after_run_and_hold_lock_while_active() -> TestR
             .output()?;
         assert_eq!(srv.status.code(), Some(EXIT_DB_IN_USE));
         assert!(String::from_utf8(srv.stderr)?.contains(&pid));
-        let sid = hya_proto::SessionId::new().to_string();
+        let sid = hya_native_v3_wire::domain::SessionId::new().to_string();
         for args in [&["exec", "second"][..], &["session", "archive", &sid][..]] {
             let out = s.run(args)?;
             let err = String::from_utf8(out.stderr)?;

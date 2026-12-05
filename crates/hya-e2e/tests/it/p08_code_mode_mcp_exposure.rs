@@ -5,7 +5,10 @@
 
 use std::time::Duration;
 
-use hya_e2e::{E2eEnv, E2eEnvBuilder, ScriptStep, fake_requests_from, text_step, tool_step};
+use crate::common::{
+    BackendExt as _, E2eEnv, E2eEnvBuilder, EnvExt as _, FakeExt as _, ScriptStep,
+    fake_requests_from, text_step, tool_step,
+};
 use serde_json::{Value, json};
 
 const TOOL: &str = "code-mode__run";
@@ -28,7 +31,7 @@ fn offered(request: &Value) -> (Vec<String>, Option<String>) {
 
 /// Rewrite the config with `edit`, restart, and wait for the echo server.
 async fn reconfigure(env: &mut E2eEnv, edit: impl FnOnce(String) -> String) {
-    let path = env.backend.xdg_config_home.join("hya/config.toml");
+    let path = env.backend.xdg_config_home().join("hya/config.toml");
     let config = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, edit(config)).unwrap();
     env.reopen().expect("reopen");

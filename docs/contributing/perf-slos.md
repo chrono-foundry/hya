@@ -1,8 +1,10 @@
 # Performance SLOs and regression gates
 
-`xtask perf-gate` catches regressions during the high-throughput milestones.
-PR CI checks deterministic operation counts in a small offline fixture.
-Release checks use optimized builds and repeated whole-process measurements.
+Performance gates catch regressions during the high-throughput milestones.
+PR CI checks deterministic operation counts in a small offline fixture
+(the `hya_backend::app` test `structural_counters_stay_within_the_baseline`).
+Release checks (`xtask perf-gate --release`) use optimized builds and
+repeated whole-process measurements.
 The HT-0 budgets describe the measured starting point. The experience SLOs
 describe acceptance at target load.
 
@@ -22,26 +24,14 @@ describe acceptance at target load.
 
 ## Usage
 
-From the repository root:
+From the repository root, run the active isolated performance probes documented in [Performance Bottleneck Harness](perf-harness.md) (the earlier `counters` structural test, `xtask perf-gate`, `hub_cost_per_event`, and `round_emit_cpu_at_5000_tokens_per_second` probes were retired after the milestone baselines were recorded):
 
 ```sh
-# Deterministic PR fixture (also run by Rust CI).
-cargo run -p xtask -- perf-gate --structural
-
-# Compare the default release profiles against HT-0.
-cargo run -p xtask -- perf-gate --release
-
-# Record a valid five-run distribution against a new milestone.
-cargo run --release -p xtask -- perf-gate --release \
-  --milestone ht-1 --profile text-8 --record
-
-# Replay the selected milestone check against the recorded budgets.
-cargo run --release -p xtask -- perf-gate --release \
-  --milestone ht-1 --profile text-8
-
-# Validate HT-19.1 target and overload evidence after recording that baseline.
-cargo run --release -p xtask -- perf-gate --release \
-  --milestone ht-19.1 --enforce-slos --slo-evidence measurements.json
+# SSE frame decoder and loopback transport probes (E5a / E5b)
+CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --test it \
+  perf_decoder_per_frame -- --ignored --nocapture --test-threads=1
+CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --test it \
+  perf_sse_loopback -- --ignored --nocapture --test-threads=1
 ```
 
 The same executable can use a prebuilt release backend with
@@ -79,16 +69,9 @@ The shared host exposed 32 logical CPUs with a soft descriptor limit of
 host's observed spread and should be calibrated before using another host
 for milestone acceptance.
 
-### Round consumer CPU (HT-9.3)
+### Round consumer CPU (HT-9.3, historical baseline)
 
-Run the Linux release probe serially from the repository root:
-
-```sh
-CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-engine --lib \
-  round_emit_cpu_at_5000_tokens_per_second -- --ignored --nocapture --test-threads=1
-```
-
-The fixture feeds one round 500 canonical reads with 10 logical tokens each
+The Linux release probe `round_emit_cpu_at_5000_tokens_per_second` (retired after the HT-9.3 baseline was recorded) fed one round 500 canonical reads with 10 logical tokens each
 at 2 ms intervals. Eight subscribers drain the client event bus and a
 registered in-process global plugin observes live and durable frames. Each sample
 checks complete text delivery, plugin delivery, and zero observer drops.
@@ -142,14 +125,15 @@ observed commit progress while work is active after warm-up.
 
 ## Interface
 
-Exactly one of `--structural` or `--release` is required. Both accept
-`--milestone KEY`, defaulting to `ht-0`. Release accepts `--reps N`
+`perf-gate` requires `--release` and accepts `--milestone KEY`,
+defaulting to `ht-0`, `--reps N`
 (integer, minimum and default 5), `--profile NAME`, `--hya-bin PATH`,
 `--record`, and `--enforce-slos` (aliases `--check-slo` and
 `--strict-slo`). Pass `--slo-evidence PATH` together with enforcement. `--record` and SLO enforcement are mutually exclusive.
 The command exits 1 on invalid evidence or a failed budget.
 
-The structural table compares integer operation counts with ceilings.
+The structural test compares integer operation counts with the
+`structural.ht-0` ceilings and prints the table.
 Current checks cover SQLite statements, committed event transactions,
 projection clones, emitted live text deltas at the engine bus, and peak
 allocations for an individual decoder frame. The SSE probe counts live

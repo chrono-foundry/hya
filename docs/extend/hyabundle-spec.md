@@ -167,7 +167,7 @@ agents:
   #   hook_refs: [tool.execute.before]
 
 # Advanced capabilities
-schemas: []                     # Custom URI schemes (e.g. db:// -> bundle tool, or native UriSchemaHandler)
+schemas: []                     # Custom URI schemes (e.g. db:// -> bundle tool, or native bundle.UriHandler)
 apis: []                        # Custom HTTP/gRPC endpoint resources for JS process mode
 permission_modes: []            # Custom permission modes paired with hook/permission.approve
 cli: []                         # `hya` commands this bundle contributes (see "CLI commands" below)
@@ -429,7 +429,7 @@ A hook may also implement a **bundle-declared hook point**, named
 `<bundle-id>:<point>` (for example `hya/goal:evaluate` or `hya/loop:verifier`).
 The declaring bundle registers the local point name in
 `NativeRegistrations::hook_points`, owns the JSON payload shapes, and
-dispatches the point through `HostExtensionRegistry::invoke_hook`. The first
+dispatches the point through `host.ExtensionRegistry.InvokeHook`. The first
 implementer that answers wins (`null` defers), and a failing implementer is
 skipped. A JSON-RPC process registers the full name in `hooks:` and receives
 `hook/<bundle-id>:<point>`. The core hook names of earlier releases for these
@@ -567,7 +567,7 @@ Existing installed records can be listed, removed or upgraded in place.
 ### 6.1 Deterministic Archive Specification
 
 - **Container:** Deterministic 7z archive (`PUBLIC_MAGIC = 0x37 0x7a 0xbc 0xaf 0x27 0x1c`), entries sorted lexicographically with normalized timestamps and permissions so identical inputs yield byte-for-byte identical SHA-256 digests.
-- **Pre-prepared metadata (`.hya-prepared.json`):** `hya bundle pack` (via `hya-bundle-tooling`) pre-emits `.hya-prepared.json` inside every `.hyabundle` archive alongside the declared source closure. At runtime, R1 `crates/hya-bundle` decodes `.hya-prepared.json` directly and verifies the archive's raw file closure and digests without parsing YAML or invoking authoring preparation (`crates/hya-bundle-prepare`).
+- **Pre-prepared metadata (`.hya-prepared.json`):** `hya bundle pack` (via `hya_backend::bundle_tooling`) pre-emits `.hya-prepared.json` inside every `.hyabundle` archive alongside the declared source closure. At runtime, R1 `crates/hya-bundle` decodes `.hya-prepared.json` directly and verifies the archive's raw file closure and digests without parsing YAML or invoking authoring preparation (`crates/hya-bundle/src/prepare`).
 - **Safety bounds:** Archive ≤ 128 MiB (checked before reading into memory); uncompressed total ≤ 256 MiB; compression ratio ≤ 1000×; rejects symlinks, absolute paths, `..` traversal segments, special device nodes, and unreferenced/orphan files outside the manifest closure.
 - **Self-check execution safety:** When installing interactively (without `-y`), `hya bundle install` prompts for user confirmation *before* executing any package-declared `check.command`. Self-checks run inside `0o700` temporary directories with `0o600` files and bounded rolling stdout/stderr capture.
 - **Artifact naming:**

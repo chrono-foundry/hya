@@ -6,26 +6,21 @@ Workspace automation lives in `crates/xtask` (dev-only, never shipped in release
 
 ## 1. Developer Tasks (`cargo run -p xtask -- ...`)
 
-Run `cargo run -p xtask -- --help` to list all available tasks:
+Run `cargo run -p xtask -- --help` to list all available tasks. A plain `cargo build -p xtask` holds only the release, packaging and check tasks. The code generators and ABI gates (`gen-*`, `check-native`, `check-abi-v3`) need the `codegen` feature and `load-driver`/`perf-gate` the `perf` feature; an xtask built without the feature re-runs the task through `cargo run -p xtask --features <name>` in the same profile. `cargo test -p xtask --all-features` runs every xtask test.
 
 | Command | When to run it & what it does |
 | --- | --- |
-| `cargo run -p xtask -- gen-api` | **After editing `proto/hya/v2/*.proto`.** Uses vendored `protoc` to regenerate Rust `hya-api` types, `hya-server` gRPC adapters, `docs/protocol/api-reference.md`, `docs/protocol/openapi.json`, and `packages/hya-tui`'s operation catalog + proto copies. Commit all generated files; CI checks for drift. |
-| `cargo run -p xtask -- gen-relay` | **After editing `proto/hya/relay/v1/*.proto`.** Regenerates `crates/hya-relay` bindings. |
-| `cargo run -p xtask -- gen-schemas [--check]` | **After editing Config v3 schemas in `crates/hya-app`.** Regenerates (or verifies with `--check`) the published JSON schemas under `public/schema/v3/`. |
-| `cargo run -p xtask -- gen-plugin` | **After editing plugin hook types in `crates/hya-plugin/src/messages.rs`.** Regenerates TypeScript `wire.gen.ts` guards and syncs shared stdio runtime files across Bun and Claude adapters. |
-| `cargo run -p xtask -- boundary-check [--print-findings]` | **When touching crate dependencies or core identifiers.** Runs the core/bundle and ring boundary guard from `crates/xtask/boundary.toml` (also run by `cargo test -p xtask`): no core crate may depend on an outer ring or bundle crate, and core identifiers may not name a denied bundle domain word. The allowlist is empty, so any finding fails; fix the code instead of adding an entry. `--print-findings` prints current violations in TOML form. |
-| `cargo run -p xtask -- ring-report` | Prints production line counts across the architectural rings (`r0`, `r1`, `r2`, `entry`, `clients`, `bundle_tooling`, `repo_tooling`) defined in `crates/xtask/boundary.toml`. |
+| `cargo run -p xtask -- gen-api` | **After editing `proto/hya/v2/*.proto`.** Uses vendored `protoc` to regenerate Rust `hya-api` types, `hya_backend::server` gRPC adapters, `docs/protocol/api-reference.md`, `docs/protocol/openapi.json`, and `packages/hya-tui`'s operation catalog + proto copies. Commit all generated files; CI checks for drift. |
+| `cargo run -p xtask -- gen-relay` | **After editing `proto/hya/relay/v1/*.proto`.** Regenerates `crates/hya-backend/src/relay_net` bindings. |
+| `cargo run -p xtask -- gen-plugin` | **After editing plugin hook types in `crates/hya-backend/src/plugin/messages.rs`.** Regenerates TypeScript `wire.gen.ts` guards and syncs shared stdio runtime files across Bun and Claude adapters. |
+| `cargo test -p xtask --bin xtask boundary` | **When touching crate dependencies or core identifiers.** Runs the core/bundle and ring boundary guard from `crates/xtask/boundary.toml`: no crate may depend on an outer ring, and core identifiers may not name a denied bundle domain word. There is no allowlist; fix the code instead. |
 | `cargo run -p xtask -- matrix-check` | **After editing `crates/hya-e2e` tests or `matrix.toml`.** Verifies 1:1 Track P scenario registration with zero orphan files or numbering holes. |
 | `bash .github/scripts/check-retired-native-abi.sh` | Rejects retired entry symbols and lockfile references in active code and CI configuration. |
-| `cargo run -p xtask -- package-bundle <src-dir> <out.hyabundle>` | Validates a `schema_version: 2` bundle source directory and writes a deterministic `.hyabundle` archive. |
-| `cargo run -p xtask -- package-native-tool-library <bundle-dir> <lib.so\|.dylib> <out.hyabundle>` | Packages a compiled Native ABI v3 dynamic library into its deterministic `.hyabundle` archive. |
+| `cargo run -p xtask -- package-bundle <src-dir> <out.hyabundle>` | Validates a `schema_version: 2` bundle source directory and writes a deterministic `.hyabundle` archive with `hya bundle pack`, using the `hya` built next to `xtask` or else `cargo run -p hya-backend --bin hya`. |
+| `cargo run -p xtask -- package-native-tool-library <bundle-dir> <lib.so\|.dylib> <out.hyabundle>` | Adds a compiled Native ABI v3 dynamic library under `native/` to a copy of the bundle source, names it in `runtime.library` (declaring structured `tools/` descriptors when the manifest has none), and packs the copy like `package-bundle`. |
 | `cargo run -p xtask -- generate-profiles ...` | Generates official static registry profile JSON manifests (`default`, `minimal`, `tui`, `providers`). |
-| `cargo run -p xtask -- stage-release --bin-dir <dir> --package-root <dir>` | Stages the unified release directory layout (`bin/hya`, `bin/hya-migration`, pinned Bun, adapters, TUI, WebUI, and `@hya/tui-sdk`). Used by `.github/workflows/release.yml` and `release-rehearsal`. |
+| `cargo run -p xtask -- stage-release --bin-dir <dir> --package-root <dir>` | Stages the unified release directory layout (`bin/hya`, `bin/hya-migration` hard-linked to it, pinned Bun, adapters, TUI, WebUI, and `@hya/tui-sdk`). Used by `.github/workflows/release.yml`. |
 | `cargo run -p xtask -- stage-bun-programs ...` | Stages the Bun runtime programs (`bun-adapter`, `claude-adapter`, `tui`, `tui-web`, `tui-sdk`) for source installs. |
-| `cargo run -p xtask -- startup-bench [--db <seed.db>]` | Measures cold `hya server` startup latency and prints the `HYA_STARTUP_TRACE` phase waterfall. |
-| `cargo run -p xtask -- lifecycle-bench [--json] [--check crates/xtask/lifecycle-baseline.json]` | Benchmarks 1/16/64-subagent spawn, work, report/archive, and mail revival SQL/event counts offline, through `hya/multi-agent` and `hya/agent-channels` driven by scripted `task`, `report`, and `send` calls. Install both compatible packages into the user registry before measuring. |
-| `cargo run -p xtask -- release-rehearsal --version <semver> --target <triple> --no-publish` | Full end-to-end local release staging, checksum, installer, and smoke verification for the host target. |
 
 ---
 

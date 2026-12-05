@@ -1,0 +1,325 @@
+//! Standard `read` tool for `hya-core`.
+
+use super::{
+    MAX_CODING_OUTPUT_BYTES as MAX_OUT, args, assert_external_directory, cap, check_cancel, ensure,
+    map_handle_error, relative_title, resolve,
+};
+use crate::core_kernel::output_cap::{
+    json_char_len, serialized_string_len, serialized_string_len_within,
+};
+use crate::tool::handle::HandleError;
+use crate::tool::path::display_path;
+use crate::tool::{Action, MAX_CODING_ATTACHMENT_BYTES as MAX_ATT, Resource, ToolCtx, ToolError};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use memchr::memchr_iter;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Cursor, Read as _};
+use std::path::Path;
+use tokio_util::sync::CancellationToken;
+use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
+
+const MAX_DECODED: usize = 512 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
+    check_cancel(ctx)?;
+    if let Some(o) = input.as_object() {
+        for f in ["offset", "limit"] {
+            ensure!(
+                !o.get(f).is_some_and(Value::is_null),
+                "{f} must not be null"
+            );
+        }
+    }
+    let Args {
+        path,
+        offset,
+        limit,
+    } = args(input)?;
+    ensure!(!path.is_empty(), "read requires a non-empty `path` string");
+    ensure!(
+        offset != Some(0),
+        "offset must be a positive 1-based integer"
+    );
+    ensure!(limit != Some(0), "limit must be a positive integer");
+    match ctx.handles().resolve_uri(ctx.session, &path).await {
+        Ok(r) => {
+            check_cancel(ctx)?;
+            ctx.permission
+                .assert(Action::Read, Resource::Path(path.clone()))
+                .await?;
+            check_cancel(ctx)?;
+            let b = r.body.as_bytes();
+            let total =
+                memchr_iter(b'\n', b).count() + usize::from(!b.is_empty() && !b.ends_with(b"\n"));
+            let s = offset.filter(|&o| o > 1).map_or(0, |o| {
+                memchr_iter(b'\n', b).nth(o - 2).map_or(b.len(), |i| i + 1)
+            });
+            return format_text(&path, &path, &r.body[s..], total, offset, limit);
+        }
+        Err(HandleError::NotAHandle(_)) => {}
+        Err(e) => return Err(map_handle_error(e)),
+    }
+    let resolved = resolve(&ctx.workdir, &path);
+    assert_external_directory(ctx, &resolved, false).await?;
+    check_cancel(ctx)?;
+    ctx.permission
+        .assert(Action::Read, Resource::Path(display_path(&resolved)))
+        .await?;
+    check_cancel(ctx)?;
+    let (title, cancel) = (relative_title(&resolved, &ctx.workdir), ctx.cancel.clone());
+    let res =
+        tokio::task::spawn_blocking(move || read_path(&resolved, &title, offset, limit, &cancel))
+            .await
+            .map_err(io::Error::other)?;
+    check_cancel(ctx)?;
+    res
+}
+
+fn decode_image(mime: &str, bytes: &[u8]) -> Result<(), String> {
+    let chk = |sz: Option<usize>| {
+        sz.filter(|&n| n <= MAX_DECODED)
+            .ok_or_else(|| format!("decoded image is larger than {MAX_DECODED} bytes"))
+    };
+    let se = |e: &dyn std::fmt::Display| e.to_string();
+    match mime {
+        "image/png" => {
+            let mut d = png::Decoder::new_with_limits(
+                Cursor::new(bytes),
+                png::Limits { bytes: MAX_DECODED },
+            );
+            d.set_transformations(png::Transformations::EXPAND);
+            let mut r = d.read_info().map_err(|e| se(&e))?;
+            r.next_frame(&mut vec![0; chk(r.output_buffer_size())?])
+                .map_err(|e| se(&e))?;
+        }
+        "image/jpeg" => {
+            let opts = DecoderOptions::default()
+                .set_strict_mode(false)
+                .set_max_width(usize::MAX)
+                .set_max_height(usize::MAX);
+            let mut d = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), opts);
+            d.decode_headers().map_err(|e| se(&e))?;
+            if let Some(
+                sp @ (ColorSpace::RGB | ColorSpace::RGBA | ColorSpace::Luma | ColorSpace::LumaA),
+            ) = d.input_colorspace()
+            {
+                d.set_options(opts.jpeg_set_out_colorspace(sp));
+            }
+            d.decode_into(&mut vec![0; chk(d.output_buffer_size())?])
+                .map_err(|e| se(&e))?;
+        }
+        "image/gif" => {
+            let mut opts = gif::DecodeOptions::new();
+            opts.set_color_output(gif::ColorOutput::RGBA);
+            let mut d = opts.read_info(bytes).map_err(|e| se(&e))?;
+            chk(Some(usize::from(d.width()) * usize::from(d.height()) * 4))?;
+            if d.read_next_frame().map_err(|e| se(&e))?.is_none() {
+                return Err("no image frame".into());
+            }
+        }
+        "image/webp" => {
+            let mut d = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| se(&e))?;
+            d.read_image(&mut vec![0; chk(d.output_buffer_size())?])
+                .map_err(|e| se(&e))?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn read_path(
+    path: &Path,
+    title: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    cancel: &CancellationToken,
+) -> Result<Value, ToolError> {
+    let meta = fs::metadata(path)?;
+    if meta.is_dir() {
+        return read_dir(path, title, offset, limit, cancel);
+    }
+    let mut rdr = BufReader::with_capacity(64 * 1024, File::open(path)?);
+    let b = rdr.fill_buf()?;
+    if cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
+    let s = &b[..b.len().min(8 * 1024)];
+    let mime = if s.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if s.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if s.starts_with(b"GIF87a") || s.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if s.starts_with(b"RIFF") && s.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    };
+    if let Some(mime) = mime {
+        let empty = json!([{"type": "file", "mime": mime, "url": format!("data:{mime};base64,")}]);
+        let max = MAX_ATT.saturating_sub(empty.to_string().len()) / 4 * 3;
+        let (mut size, mut bytes) = (meta.len(), Vec::new());
+        if size <= max as u64 {
+            rdr.take(max as u64 + 1).read_to_end(&mut bytes)?;
+            size = bytes.len() as u64;
+        }
+        let disp = display_path(path);
+        return cap(if size > max as u64 {
+            json!({"title": title, "output": format!("Image file ({mime}, {size} bytes). It is larger than the limit of {max} bytes for an image in a tool result, so it is not attached. Downscale or crop it with a program and read the smaller file."), "metadata": {"path": disp, "truncated": false}})
+        } else if let Err(err) = decode_image(mime, &bytes) {
+            json!({"title": title, "output": format!("Image file ({mime}, {size} bytes). It does not decode as {mime} ({err}), so it is not attached. The file may be malformed or incomplete. Check the program that wrote it."), "metadata": {"path": disp, "truncated": false}})
+        } else {
+            json!({"title": title, "output": format!("Image file ({mime}, {size} bytes)."), "metadata": {"path": disp, "truncated": false}, "attachments": [{"type": "file", "mime": mime, "url": format!("data:{mime};base64,{}", STANDARD.encode(&bytes))}]})
+        });
+    }
+    let start = offset.unwrap_or(1) - 1;
+    let end = start.saturating_add(limit.unwrap_or(usize::MAX));
+    let (mut kept, mut total, mut line) = (String::new(), 0usize, String::new());
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        line.clear();
+        if rdr.read_line(&mut line)? == 0 {
+            break;
+        }
+        if total >= start && total < end && kept.len() < MAX_OUT + 4 {
+            let rem = (MAX_OUT + 4) - kept.len();
+            kept.push_str(&line[..line.floor_char_boundary(rem.min(line.len()))]);
+        }
+        total += 1;
+    }
+    format_text(title, &display_path(path), &kept, total, offset, limit)
+}
+
+fn read_dir(
+    dir: &Path,
+    title: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    cancel: &CancellationToken,
+) -> Result<Value, ToolError> {
+    let (start, page) = (offset.unwrap_or(1), limit.unwrap_or(200));
+    let mut all = Vec::new();
+    for (i, entry) in fs::read_dir(dir)?.enumerate() {
+        if i % 256 == 0 && cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let e = entry?;
+        let mut name = e
+            .file_name()
+            .into_string()
+            .unwrap_or_else(|n| n.to_string_lossy().into_owned());
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            name.push('/');
+        }
+        all.push(name);
+    }
+    let total = all.len();
+    ensure!(
+        total == 0 || start <= total,
+        "offset {start} is out of range for directory ({total} entries)"
+    );
+    all.sort_unstable();
+    let selected: Vec<String> = all.into_iter().skip(start - 1).take(page).collect();
+    let end = if selected.is_empty() {
+        0
+    } else {
+        start + selected.len() - 1
+    };
+    let (truncated, next) = (end < total, (end < total).then_some(end + 1));
+    let mut output = selected.join("\n");
+    if truncated {
+        if !output.is_empty() {
+            output.push_str("\n\n");
+        }
+        output.push_str(&format!(
+            "[Showing entries {start}-{end} of {total}. Use offset={} to continue.]",
+            end + 1
+        ));
+    }
+    cap(
+        json!({"title": title, "output": output, "metadata": {"path": display_path(dir), "type": "directory", "entries": selected, "totalEntries": total, "offset": start, "truncated": truncated, "nextOffset": next}}),
+    )
+}
+
+fn format_text(
+    title: &str,
+    target: &str,
+    content: &str,
+    total: usize,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Value, ToolError> {
+    let start = offset.unwrap_or(1);
+    ensure!(
+        total == 0 || start <= total,
+        "offset {start} is out of range for this file ({total} lines)"
+    );
+    if total == 0
+        || (offset.is_none() && limit.is_none() && serialized_string_len_within(content, MAX_OUT))
+    {
+        return cap(
+            json!({"title": title, "output": if total == 0 { "" } else { content }, "metadata": {"path": target, "lineStart": usize::from(total > 0), "lineEnd": total, "totalLines": total, "truncated": false, "nextOffset": Value::Null}}),
+        );
+    }
+    let worst = format!(
+        "\n\n[Showing lines {start}-{total} of {total} ({MAX_OUT} byte limit). Use offset={} to continue.]",
+        total.saturating_add(1)
+    );
+    let budget = MAX_OUT.saturating_sub(serialized_string_len(&worst));
+    let (mut kept, mut used, mut byte_lim, mut output) = (0usize, 0usize, false, String::new());
+    for line in content.split_terminator('\n').take(limit.unwrap_or(total)) {
+        let (sep, lb) = (usize::from(kept > 0) * 2, serialized_string_len(line) - 2);
+        if used.saturating_add(sep + lb) > budget {
+            byte_lim = true;
+            if kept == 0 {
+                let (mut b, mut e) = (0, 0);
+                for ch in line.chars() {
+                    b += json_char_len(ch);
+                    if b > budget {
+                        break;
+                    }
+                    e += ch.len_utf8();
+                }
+                output.push_str(&line[..e]);
+                kept = 1;
+            }
+            break;
+        }
+        if sep > 0 {
+            output.push('\n');
+        }
+        output.push_str(line);
+        (used, kept) = (used + sep + lb, kept + 1);
+    }
+    let end = start + kept - 1;
+    let (truncated, next) = (byte_lim || end < total, (end < total).then_some(end + 1));
+    if truncated {
+        let why = if byte_lim {
+            format!(" ({MAX_OUT} byte limit)")
+        } else {
+            String::new()
+        };
+        let cont = next.map_or_else(String::new, |n| format!(" Use offset={n} to continue."));
+        if !output.is_empty() {
+            output.push_str("\n\n");
+        }
+        output.push_str(&format!(
+            "[Showing lines {start}-{end} of {total}{why}.{cont}]"
+        ));
+    }
+    cap(
+        json!({"title": title, "output": output, "metadata": {"path": target, "lineStart": start, "lineEnd": end, "totalLines": total, "truncated": truncated, "nextOffset": next}}),
+    )
+}

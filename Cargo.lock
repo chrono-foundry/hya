@@ -214,15 +214,14 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "axum"
-version = "0.7.9"
+version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edca88bc138befd0323b20752846e6587272d3b03b0343c8ea28a6f819e6e71f"
+checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
- "async-trait",
- "axum-core 0.4.5",
- "axum-macros",
+ "axum-core",
  "base64 0.22.1",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
@@ -230,13 +229,12 @@ dependencies = [
  "hyper",
  "hyper-util",
  "itoa",
- "matchit 0.7.3",
+ "matchit",
  "memchr",
  "mime",
  "percent-encoding",
  "pin-project-lite",
- "rustversion",
- "serde",
+ "serde_core",
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
@@ -245,52 +243,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tower",
- "tower-layer",
- "tower-service",
- "tracing",
-]
-
-[[package]]
-name = "axum"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
-dependencies = [
- "axum-core 0.5.6",
- "bytes",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "itoa",
- "matchit 0.8.4",
- "memchr",
- "mime",
- "percent-encoding",
- "pin-project-lite",
- "serde_core",
- "sync_wrapper",
- "tower",
- "tower-layer",
- "tower-service",
-]
-
-[[package]]
-name = "axum-core"
-version = "0.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09f2bd6146b97ae3359fa0cc6d6b376d9539582c7b4220f041a33ec24c226199"
-dependencies = [
- "async-trait",
- "bytes",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "mime",
- "pin-project-lite",
- "rustversion",
- "sync_wrapper",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -312,17 +264,7 @@ dependencies = [
  "sync_wrapper",
  "tower-layer",
  "tower-service",
-]
-
-[[package]]
-name = "axum-macros"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57d123550fa8d071b7255cb0cc04dc302baa6c8c4a79f55701552684d8399bce"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "tracing",
 ]
 
 [[package]]
@@ -330,12 +272,6 @@ name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
-
-[[package]]
-name = "base64"
-version = "0.21.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
 
 [[package]]
 name = "base64"
@@ -409,12 +345,6 @@ name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
-
-[[package]]
-name = "bytemuck"
-version = "1.25.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "byteorder"
@@ -576,26 +506,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "color_quant"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
-
-[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
-
-[[package]]
-name = "combine"
-version = "4.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
-dependencies = [
- "bytes",
- "memchr",
-]
 
 [[package]]
 name = "compact_str"
@@ -883,27 +797,6 @@ dependencies = [
  "const-oid",
  "crypto-common",
  "subtle",
-]
-
-[[package]]
-name = "directories"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16f5094c54661b38d03bd7e50df373292118db60b585c08a411c6d840017fe7d"
-dependencies = [
- "dirs-sys",
-]
-
-[[package]]
-name = "dirs-sys"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e01a3366d27ee9890022452ee61b2b63a67e6f13f58900b651ff5665f0bb1fab"
-dependencies = [
- "libc",
- "option-ext",
- "redox_users",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1354,15 +1247,8 @@ version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
 dependencies = [
- "color_quant",
  "weezl",
 ]
-
-[[package]]
-name = "glob"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "group"
@@ -1528,71 +1414,24 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 name = "hya-api"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
- "pbjson",
- "pbjson-types",
- "prost",
- "serde",
- "tonic",
-]
-
-[[package]]
-name = "hya-app"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "arc-swap",
  "async-trait",
- "axum 0.7.9",
+ "axum",
  "base64 0.22.1",
- "bytes",
+ "chrono",
+ "eventsource-stream",
  "futures",
  "http-body-util",
- "hya-api",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-bundle-trust",
- "hya-child-io",
- "hya-code-mode",
- "hya-core",
- "hya-engine",
- "hya-mcp",
+ "hya-backend",
+ "hya-e2e",
  "hya-native-v3-wire",
- "hya-paths",
- "hya-plugin",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-server",
- "hya-store",
- "hya-tool",
- "hya-tool-loader",
- "hya-version",
- "libc",
- "libsqlite3-sys",
- "notify",
- "rand_core 0.9.5",
- "reqwest 0.12.28",
- "schemars 1.2.3",
- "secrecy",
- "semver",
+ "prost",
+ "reqwest",
  "serde",
  "serde_json",
- "serde_norway",
- "sha2",
- "sqlx",
- "tempfile",
- "thiserror 1.0.69",
- "time",
+ "thiserror",
  "tokio",
- "tokio-util",
- "toml",
- "toml_edit",
  "tonic",
  "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]
@@ -1601,177 +1440,104 @@ version = "0.57.3"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
+ "arc-swap",
  "async-trait",
- "axum 0.7.9",
+ "axum",
  "base64 0.22.1",
+ "bytes",
+ "chrono",
  "clap",
+ "data-encoding",
  "ed25519-dalek",
+ "eventsource-stream",
+ "flate2",
  "futures",
+ "gif",
+ "hashlink",
+ "hex",
+ "hmac",
  "http-body-util",
+ "httpdate",
  "hya-api",
- "hya-app",
- "hya-bundle",
- "hya-bundle-tooling",
  "hya-cli-driver-example",
- "hya-engine",
+ "hya-e2e",
  "hya-native-v3-wire",
- "hya-paths",
- "hya-proto",
- "hya-provider",
- "hya-relay",
- "hya-sdk",
- "hya-server",
- "hya-store",
- "hya-tool",
- "hya-tool-loader",
- "hya-updater",
- "hya-version",
  "hyper",
  "hyper-util",
+ "image-webp",
  "libc",
- "reqwest 0.12.28",
+ "libsqlite3-sys",
+ "memchr",
+ "notify",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_syntax",
+ "p256",
+ "p384",
+ "png",
+ "prost",
+ "rand_core 0.9.5",
+ "rcgen",
+ "regex",
+ "reqwest",
+ "ring",
+ "rquickjs",
+ "rsa",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "secrecy",
  "semver",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
  "serde_norway",
  "sevenz-rust2",
+ "sha2",
+ "sigstore-trust-root",
+ "sigstore-types",
+ "sigstore-verify",
+ "smallvec",
+ "snow",
  "sqlx",
+ "subtle",
+ "tar",
  "tempfile",
+ "thiserror",
+ "time",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
+ "tokio-tungstenite",
  "tokio-util",
+ "toml",
+ "toml_edit",
  "tonic",
-]
-
-[[package]]
-name = "hya-bundle"
-version = "0.0.0"
-dependencies = [
- "hya-bundle-prepare",
- "hya-bundle-trust",
- "hya-paths",
- "hya-proto",
- "hya-version",
- "serde",
- "serde_json",
- "serde_norway",
- "sevenz-rust2",
- "sha2",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "hya-bundle-prepare"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "hya-bundle",
- "hya-proto",
- "hya-tool",
- "hya-version",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "webpki-roots",
+ "x509-cert",
+ "zeroize",
+ "zune-jpeg",
 ]
 
 [[package]]
 name = "hya-bundle-sdk"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "hya-native-v3-wire",
- "rand_core 0.9.5",
- "serde",
  "serde_json",
- "thiserror 1.0.69",
- "time",
  "tokio",
  "tokio-util",
  "uuid",
-]
-
-[[package]]
-name = "hya-bundle-tooling"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "axum 0.7.9",
- "base64 0.22.1",
- "chrono",
- "clap",
- "flate2",
- "futures",
- "hex",
- "hya-api",
- "hya-app",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-bundle-trust",
- "hya-engine",
- "hya-paths",
- "hya-plugin-claude",
- "hya-proto",
- "hya-server",
- "hya-tool",
- "hya-tool-loader",
- "hya-version",
- "libc",
- "rcgen",
- "reqwest 0.12.28",
- "ring",
- "semver",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "serde_norway",
- "sevenz-rust2",
- "sha2",
- "sqlx",
- "tar",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "toml",
- "x509-cert",
-]
-
-[[package]]
-name = "hya-bundle-trust"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "ed25519-dalek",
- "hex",
- "p256",
- "p384",
- "rcgen",
- "ring",
- "rsa",
- "rustls",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "sha2",
- "sigstore-trust-root",
- "sigstore-types",
- "sigstore-verify",
- "tempfile",
- "thiserror 1.0.69",
- "x509-cert",
-]
-
-[[package]]
-name = "hya-child-io"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -1782,163 +1548,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "hya-code-mode"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "futures",
- "hya-core",
- "hya-proto",
- "hya-tool",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_syntax",
- "reqwest 0.12.28",
- "rquickjs",
- "secrecy",
- "serde",
- "serde_json",
- "serde_norway",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "hya-core"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "futures",
- "hashlink",
- "hya-proto",
- "hya-provider",
- "hya-store",
- "hya-tool",
- "image",
- "libc",
- "memchr",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
 name = "hya-e2e"
 version = "0.0.0"
 dependencies = [
- "axum 0.7.9",
+ "async-trait",
+ "axum",
  "base64 0.22.1",
  "futures",
  "hya-api",
- "hya-bundle",
- "hya-bundle-tooling",
- "hya-proto",
- "hya-sdk",
- "hya-store",
+ "hya-backend",
+ "hya-native-v3-wire",
  "libc",
  "rcgen",
- "reqwest 0.12.28",
- "serde",
+ "reqwest",
  "serde_json",
  "sqlx",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
  "tokio-tungstenite",
- "tokio-util",
-]
-
-[[package]]
-name = "hya-engine"
-version = "0.0.0"
-dependencies = [
- "arc-swap",
- "async-trait",
- "base64 0.22.1",
- "futures",
- "hashlink",
- "hya-api",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-code-mode",
- "hya-core",
- "hya-paths",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-sdk",
- "hya-store",
- "hya-tool",
- "libc",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2",
- "sqlx",
- "tempfile",
- "thiserror 1.0.69",
- "time",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "hya-mcp"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "eventsource-stream",
- "futures",
- "hya-child-io",
- "hya-proto",
- "hya-tool",
- "hya-version",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "hya-migration"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "hya-app",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-paths",
- "hya-proto",
- "hya-store",
- "hya-version",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2",
- "sqlx",
- "thiserror 1.0.69",
- "time",
- "tokio",
- "toml",
- "uuid",
 ]
 
 [[package]]
@@ -1952,295 +1579,21 @@ dependencies = [
 name = "hya-native-v3-wire"
 version = "0.0.0"
 dependencies = [
- "async-trait",
- "hya-proto",
- "hya-provider",
- "hya-tool",
+ "base64 0.22.1",
+ "futures",
+ "indexmap 2.14.2",
  "libc",
- "pbjson",
  "prost",
  "prost-types",
+ "rand_core 0.9.5",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror",
  "tokio",
  "tokio-util",
-]
-
-[[package]]
-name = "hya-paths"
-version = "0.0.0"
-
-[[package]]
-name = "hya-plugin"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-child-io",
- "hya-proto",
- "hya-tool",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "toml",
- "tracing",
-]
-
-[[package]]
-name = "hya-plugin-claude"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "hya-proto"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "indexmap 2.14.2",
- "rand_core 0.9.5",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "time",
  "uuid",
 ]
-
-[[package]]
-name = "hya-provider"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "futures",
- "http-body-util",
- "httpdate",
- "hya-proto",
- "hya-provider-test-support",
- "hyper",
- "hyper-util",
- "rcgen",
- "reqwest 0.12.28",
- "rustls",
- "rustls-native-certs",
- "secrecy",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tower",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "hya-provider-test-support"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "futures",
- "hya-proto",
- "hya-provider",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "hya-relay"
-version = "0.0.0"
-dependencies = [
- "axum 0.7.9",
- "base64 0.22.1",
- "data-encoding",
- "ed25519-dalek",
- "futures",
- "hmac",
- "http-body-util",
- "hyper",
- "hyper-util",
- "prost",
- "rand_core 0.9.5",
- "rcgen",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
- "sha2",
- "snow",
- "subtle",
- "thiserror 1.0.69",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tokio-tungstenite",
- "tokio-util",
- "tonic",
- "tower",
- "webpki-roots",
- "zeroize",
-]
-
-[[package]]
-name = "hya-sdk"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "axum 0.7.9",
- "eventsource-stream",
- "futures",
- "http-body-util",
- "hya-api",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-engine",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-server",
- "hya-store",
- "hya-tool",
- "pbjson-types",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tower",
-]
-
-[[package]]
-name = "hya-server"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "axum 0.7.9",
- "base64 0.22.1",
- "ed25519-dalek",
- "futures",
- "http-body-util",
- "hya-api",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-engine",
- "hya-mcp",
- "hya-paths",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-relay",
- "hya-sdk",
- "hya-store",
- "hya-tool",
- "hya-tool-loader",
- "hya-version",
- "hyper",
- "hyper-util",
- "libc",
- "pbjson-types",
- "prost",
- "rand_core 0.9.5",
- "regex",
- "serde",
- "serde_json",
- "serde_norway",
- "tokio",
- "tokio-stream",
- "tokio-tungstenite",
- "tokio-util",
- "tonic",
- "tower",
- "tower-http",
- "tracing",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "hya-store"
-version = "0.0.0"
-dependencies = [
- "futures",
- "hashlink",
- "hya-paths",
- "hya-proto",
- "libc",
- "libsqlite3-sys",
- "serde_json",
- "sqlx",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "hya-tool"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "hya-proto",
- "libc",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "smallvec",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "url",
-]
-
-[[package]]
-name = "hya-tool-loader"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "futures",
- "hashlink",
- "hya-bundle",
- "hya-bundle-prepare",
- "hya-native-v3-wire",
- "hya-paths",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-store",
- "hya-tool",
- "hya-version",
- "libc",
- "prost",
- "serde",
- "serde_json",
- "serde_norway",
- "sha2",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "hya-updater"
-version = "0.0.0"
-dependencies = [
- "clap",
- "hya-version",
-]
-
-[[package]]
-name = "hya-version"
-version = "0.0.0"
 
 [[package]]
 name = "hyper"
@@ -2311,7 +1664,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.5",
+ "socket2",
  "tokio",
  "tower-service",
  "tracing",
@@ -2498,24 +1851,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "image"
-version = "0.25.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
-dependencies = [
- "bytemuck",
- "byteorder-lite",
- "color_quant",
- "gif",
- "image-webp",
- "moxcms",
- "num-traits",
- "png",
- "zune-core",
- "zune-jpeg",
-]
-
-[[package]]
 name = "image-webp"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2588,15 +1923,6 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
-
-[[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
 
 [[package]]
 name = "itertools"
@@ -2718,55 +2044,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jni"
-version = "0.22.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5efd9a482cf3a427f00d6b35f14332adc7902ce91efb778580e180ff90fa3498"
-dependencies = [
- "cfg-if",
- "combine",
- "jni-macros",
- "jni-sys",
- "log",
- "simd_cesu8",
- "thiserror 2.0.20",
- "walkdir",
- "windows-link",
-]
-
-[[package]]
-name = "jni-macros"
-version = "0.22.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a00109accc170f0bdb141fed3e393c565b6f5e072365c3bd58f5b062591560a3"
-dependencies = [
- "proc-macro2",
- "quote",
- "rustc_version",
- "simd_cesu8",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "jni-sys"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6377a88cb3910bee9b0fa88d4f42e1d2da8e79915598f65fb0c7ee14c878af2"
-dependencies = [
- "jni-sys-macros",
-]
-
-[[package]]
-name = "jni-sys-macros"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264"
-dependencies = [
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2882,12 +2159,6 @@ checksum = "ca93e534d1142d1d0dcca6d25fe302508a5dfb40b302802904577725ea0b695b"
 
 [[package]]
 name = "matchit"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
-
-[[package]]
-name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
@@ -2950,16 +2221,6 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "moxcms"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
-dependencies = [
- "num-traits",
- "pxfm",
 ]
 
 [[package]]
@@ -3117,12 +2378,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
-name = "option-ext"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
-
-[[package]]
 name = "owo-colors"
 version = "4.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3138,7 +2393,7 @@ dependencies = [
  "owo-colors",
  "oxc-miette-derive",
  "textwrap",
- "thiserror 2.0.20",
+ "thiserror",
  "unicode-segmentation",
  "unicode-width",
 ]
@@ -3301,7 +2556,7 @@ version = "0.116.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c5ab63f46cfbf4ef58b5a78439202593fe4a8511281ba1de32303e2c28b0e5e8"
 dependencies = [
- "itertools 0.14.0",
+ "itertools",
  "memchr",
  "oxc_allocator",
  "oxc_ast",
@@ -3413,43 +2668,6 @@ dependencies = [
  "redox_syscall 0.5.18",
  "smallvec",
  "windows-link",
-]
-
-[[package]]
-name = "pbjson"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e6349fa080353f4a597daffd05cb81572a9c031a6d4fff7e504947496fcc68"
-dependencies = [
- "base64 0.21.7",
- "serde",
-]
-
-[[package]]
-name = "pbjson-build"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6eea3058763d6e656105d1403cb04e0a41b7bbac6362d413e7c33be0c32279c9"
-dependencies = [
- "heck",
- "itertools 0.13.0",
- "prost",
- "prost-types",
-]
-
-[[package]]
-name = "pbjson-types"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e54e5e7bfb1652f95bc361d76f3c780d8e526b134b85417e774166ee941f0887"
-dependencies = [
- "bytes",
- "chrono",
- "pbjson",
- "pbjson-build",
- "prost",
- "prost-build",
- "serde",
 ]
 
 [[package]]
@@ -3720,7 +2938,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools",
  "log",
  "multimap",
  "once_cell",
@@ -3740,7 +2958,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -3820,12 +3038,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95067976aca6421a523e491fce939a3e65249bac4b977adee0ee9771568e8aa3"
 
 [[package]]
-name = "pxfm"
-version = "0.1.30"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
-
-[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3844,8 +3056,8 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
- "thiserror 2.0.20",
+ "socket2",
+ "thiserror",
  "tokio",
  "tracing",
  "web-time",
@@ -3867,7 +3079,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.20",
+ "thiserror",
  "tinyvec",
  "tracing",
  "web-time",
@@ -3882,7 +3094,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -3915,8 +3127,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
  "libc",
- "rand_chacha",
+ "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
+dependencies = [
+ "rand_chacha 0.9.0",
+ "rand_core 0.9.5",
 ]
 
 [[package]]
@@ -3938,6 +3160,16 @@ checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
 dependencies = [
  "ppv-lite86",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rand_chacha"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.9.5",
 ]
 
 [[package]]
@@ -4002,16 +3234,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "737970939a87c6fa31e7acad13307bccbb017a073b695b6089a2c484f929e20e"
 dependencies = [
  "bitflags",
-]
-
-[[package]]
-name = "redox_users"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
-dependencies = [
- "libredox",
- "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -4113,43 +3335,6 @@ dependencies = [
  "wasm-streams",
  "web-sys",
  "webpki-roots",
-]
-
-[[package]]
-name = "reqwest"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
-dependencies = [
- "base64 0.23.1",
- "bytes",
- "futures-core",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "js-sys",
- "log",
- "percent-encoding",
- "pin-project-lite",
- "rustls",
- "rustls-pki-types",
- "rustls-platform-verifier",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "tokio",
- "tokio-rustls",
- "tower",
- "tower-http",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]
@@ -4292,33 +3477,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustls-platform-verifier"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
-dependencies = [
- "core-foundation",
- "core-foundation-sys",
- "jni",
- "log",
- "once_cell",
- "rustls",
- "rustls-native-certs",
- "rustls-platform-verifier-android",
- "rustls-webpki",
- "security-framework",
- "security-framework-sys",
- "webpki-root-certs",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rustls-platform-verifier-android"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
-
-[[package]]
 name = "rustls-webpki"
 version = "0.103.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4385,21 +3543,8 @@ checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
  "dyn-clone",
  "ref-cast",
- "schemars_derive",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "schemars_derive"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1c3a92094fa7d61aa124645844facb6b554dfc797136d0f5fd1f890e2bffc69"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde_derive_internals",
- "syn 3.0.6",
 ]
 
 [[package]]
@@ -4495,17 +3640,6 @@ name = "serde_derive"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.6",
-]
-
-[[package]]
-name = "serde_derive_internals"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4697,7 +3831,7 @@ checksum = "2ecfbb7645777e68567ddfc81a07d57071c36246ff57cd52613224e34ed82e65"
 dependencies = [
  "jiff 0.2.46",
  "sigstore-types",
- "thiserror 2.0.20",
+ "thiserror",
 ]
 
 [[package]]
@@ -4714,7 +3848,7 @@ dependencies = [
  "rustls-pki-types",
  "sigstore-types",
  "spki",
- "thiserror 2.0.20",
+ "thiserror",
  "x509-cert",
 ]
 
@@ -4726,7 +3860,7 @@ checksum = "966b4f6e66a447826e8afef42fccd645032aee1a152c4751f2651335221d091d"
 dependencies = [
  "sigstore-crypto",
  "sigstore-types",
- "thiserror 2.0.20",
+ "thiserror",
 ]
 
 [[package]]
@@ -4742,7 +3876,7 @@ dependencies = [
  "serde_json",
  "sigstore-merkle",
  "sigstore-types",
- "thiserror 2.0.20",
+ "thiserror",
 ]
 
 [[package]]
@@ -4751,15 +3885,12 @@ version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2be7d164a8d5137fce8915e76d2b5d67d1db0e2308ad4555f0a9921bc5479b67"
 dependencies = [
- "directories",
  "jiff 0.2.46",
  "serde",
  "serde_json",
  "sigstore-crypto",
- "sigstore-tuf",
  "sigstore-types",
- "thiserror 2.0.20",
- "tokio",
+ "thiserror",
 ]
 
 [[package]]
@@ -4777,29 +3908,9 @@ dependencies = [
  "rustls-webpki",
  "sigstore-crypto",
  "sigstore-types",
- "thiserror 2.0.20",
+ "thiserror",
  "tracing",
  "x509-cert",
-]
-
-[[package]]
-name = "sigstore-tuf"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55fcdb90054c5ab76f4122d72406127780dbb595adab417382efb7721ebf5990"
-dependencies = [
- "glob",
- "hex",
- "jiff 0.2.46",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sigstore-crypto",
- "sigstore-types",
- "tempfile",
- "thiserror 2.0.20",
- "tracing",
- "url",
 ]
 
 [[package]]
@@ -4814,7 +3925,7 @@ dependencies = [
  "pem 4.0.0",
  "serde",
  "serde_json",
- "thiserror 2.0.20",
+ "thiserror",
 ]
 
 [[package]]
@@ -4840,7 +3951,7 @@ dependencies = [
  "sigstore-trust-root",
  "sigstore-tsa",
  "sigstore-types",
- "thiserror 2.0.20",
+ "thiserror",
  "tls_codec",
  "tracing",
  "x509-cert",
@@ -4851,22 +3962,6 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
-
-[[package]]
-name = "simd_cesu8"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11031e251abf8611c80f460e19dbdeb54a66db918e49c65a7065b46ac7aec520"
-dependencies = [
- "rustc_version",
- "simdutf8",
-]
-
-[[package]]
-name = "simdutf8"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "siphasher"
@@ -4907,16 +4002,6 @@ dependencies = [
  "getrandom 0.3.4",
  "rustc_version",
  "subtle",
-]
-
-[[package]]
-name = "socket2"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4988,13 +4073,11 @@ dependencies = [
  "serde_json",
  "sha2",
  "smallvec",
- "thiserror 2.0.20",
- "time",
+ "thiserror",
  "tokio",
  "tokio-stream",
  "tracing",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -5072,10 +4155,8 @@ dependencies = [
  "smallvec",
  "sqlx-core",
  "stringprep",
- "thiserror 2.0.20",
- "time",
+ "thiserror",
  "tracing",
- "uuid",
  "whoami",
 ]
 
@@ -5111,10 +4192,8 @@ dependencies = [
  "smallvec",
  "sqlx-core",
  "stringprep",
- "thiserror 2.0.20",
- "time",
+ "thiserror",
  "tracing",
- "uuid",
  "whoami",
 ]
 
@@ -5137,11 +4216,9 @@ dependencies = [
  "serde",
  "serde_urlencoded",
  "sqlx-core",
- "thiserror 2.0.20",
- "time",
+ "thiserror",
  "tracing",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -5278,31 +4355,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
-dependencies = [
- "thiserror-impl 1.0.69",
-]
-
-[[package]]
-name = "thiserror"
 version = "2.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec86235f5fcc2a73650310756d2ac5b138a5780bbbdfae3eeccec992c435ba4f"
 dependencies = [
- "thiserror-impl 2.0.20",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "thiserror-impl",
 ]
 
 [[package]]
@@ -5404,7 +4461,7 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.6.5",
+ "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]
@@ -5444,9 +4501,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-tungstenite"
-version = "0.24.0"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edc5f74e248dc973e0dbb7b74c7e0d6fcc301c694ff50049504004ef4d0cdcd9"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
@@ -5517,10 +4574,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e581ba15a835f4d9ea06c55ab1bd4dce26fc53752c69a04aac00703bfb49ba9"
 dependencies = [
  "async-trait",
- "axum 0.8.9",
  "base64 0.22.1",
  "bytes",
- "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -5530,7 +4585,6 @@ dependencies = [
  "percent-encoding",
  "pin-project",
  "prost",
- "socket2 0.5.10",
  "tokio",
  "tokio-stream",
  "tower",
@@ -5587,7 +4641,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 
@@ -5654,20 +4707,18 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tungstenite"
-version = "0.24.0"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18e5b8366ee7a95b16d32197d0b2604b43a0be89dc5fac9f8e96ccafbaedda8a"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
 dependencies = [
- "byteorder",
  "bytes",
  "data-encoding",
  "http",
  "httparse",
  "log",
- "rand 0.8.8",
+ "rand 0.9.5",
  "sha1",
- "thiserror 1.0.69",
- "utf-8",
+ "thiserror",
 ]
 
 [[package]]
@@ -5760,12 +4811,6 @@ dependencies = [
  "percent-encoding",
  "serde",
 ]
-
-[[package]]
-name = "utf-8"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 
 [[package]]
 name = "utf8_iter"
@@ -5930,15 +4975,6 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webpki-root-certs"
-version = "1.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]
@@ -6229,48 +5265,24 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "async-trait",
- "axum 0.7.9",
- "clap",
- "eventsource-stream",
  "flate2",
- "futures",
  "heck",
- "hya-api",
- "hya-app",
- "hya-bundle",
- "hya-bundle-tooling",
- "hya-engine",
  "hya-native-v3-wire",
- "hya-proto",
- "hya-provider",
- "hya-provider-test-support",
- "hya-server",
- "hya-store",
- "hya-tool",
- "hya-version",
- "libc",
- "pbjson-build",
+ "indexmap 2.14.2",
  "proc-macro2",
  "prost",
  "prost-build",
  "prost-types",
  "protoc-bin-vendored",
  "regex",
- "reqwest 0.12.28",
  "semver",
  "serde",
  "serde_json",
  "serde_norway",
- "sha2",
- "sqlx",
  "syn 2.0.119",
  "tar",
  "tempfile",
- "tokio",
- "tokio-util",
  "toml",
- "tonic",
  "tonic-build",
 ]
 

@@ -1,10 +1,10 @@
 # Event Model & SQLite Storage
 
-`crates/hya-proto` defines Hya's wire/domain event vocabulary, and `crates/hya-store` persists it in SQLite WAL mode. Together they guarantee that crashes, restarts, and concurrent clients never corrupt or fork session state.
+`crates/hya-native-v3-wire/src/domain` defines Hya's wire/domain event vocabulary, and `crates/hya-backend/src/store` persists it in SQLite WAL mode. Together they guarantee that crashes, restarts, and concurrent clients never corrupt or fork session state.
 
 ---
 
-## 1. Envelopes, Sequence Numbers & `Projection` (`hya-proto`)
+## 1. Envelopes, Sequence Numbers & `Projection` (`hya_native_v3_wire::domain`)
 
 Every event travels inside an `Envelope`:
 
@@ -52,8 +52,8 @@ is pending. The tracker subscribes before its startup snapshot.
 merges acknowledged RAM writes. Archive sequence numbers guard against
 older events overlapping the snapshot.
 
-The engine feeds the same tracker `SessionActivity::Turn(session, bool)`
-and `ServiceProbe(session)`, and the server feeds it run edges. These
+The engine feeds the same tracker `SessionActivity::Turn(session, bool)`,
+and the server feeds it run edges. These
 inputs use a FIFO independent of the bounded client event ring. The tracker
 keeps one count per busy Project and updates the affected session and
 Project without folding projections or periodically sweeping sessions.
@@ -69,9 +69,9 @@ unarchived sessions holds a busy reference. See the
 
 ### Deterministic `Projection` Reducer & `Event::Extension`
 
-`hya_proto::Projection` folds an ordered stream of durable `Envelope`s into read-ready session state:
+`hya_native_v3_wire::domain::Projection` folds an ordered stream of durable `Envelope`s into read-ready session state:
 - Core kernel events fold messages, parts (`Text`, `Reasoning`, `Tool` with status/output/eviction notice), per-round & total `TokenUsage`, active `todo` items ($g$), and `revert` overlay state.
-- Bundle-owned domain events arrive as `Event::Extension { session, bundle, kind, payload }` and are folded deterministically by each bundle's registered ABI v2 `ProjectionReducer` into `Projection::extensions: BTreeMap<String, Value>` (keyed by bundle ID, such as `"hya/multi-agent"`, `"hya/agent-channels"`, `"hya/workflow"`, `"hya/compaction"`).
+- Bundle-owned domain events arrive as `Event::Extension { session, bundle, kind, payload }` and are folded deterministically by each bundle's registered ABI v3 stateful reducer (`hya_store::StatefulReducer`) into `Projection::extensions: BTreeMap<String, Value>` (keyed by bundle ID, such as `"hya/multi-agent"`, `"hya/agent-channels"`, `"hya/workflow"`, `"hya/compaction"`).
 - `Projection::apply` is idempotent on `seq <= last_seq`, allowing `hya-store` to cache serialized `projection_snapshot` checkpoints in SQLite and replay only the tail of new events on read.
 
 ### Permission decisions and grant audit
@@ -230,7 +230,7 @@ reducer with unrestricted access to the projection requires a fresh estimate.
 | `event_log` | Append-only `(seq INTEGER PRIMARY KEY, session_id, ts_millis, payload JSON)` truth (kernel events + `Event::Extension`). |
 | `projection_snapshot` | Versioned cached `Projection` blobs + `last_seq` for fast cold reads on long sessions. |
 | `project` / `project_root` | Client-managed Projects (`prj_...`) and their ordered canonical root paths. |
-| `bundle_state` | Generic `(bundle, scope, key)` JSON key-value store with optimistic-concurrency `version` CAS, exposed to native bundles via `HostBundleStorage`. |
+| `bundle_state` | Generic `(bundle, scope, key)` JSON key-value store with optimistic-concurrency `version` CAS, exposed to native bundles via the `host.BundleStorage` RPCs. |
 | `bundle_claim` | Generic `(bundle, resource_key)` fenced leases (`owner_id`, monotonic `epoch`, `expires_at_millis`, `metadata`) replacing v1's domain-specific `resident_actor_claim` table. |
 | `pending_resume` | Root sessions interrupted by a graceful daemon `stop`/`restart` awaiting a restore prompt on next start. |
 | `saved_permission` | Always grants for a standalone server and legacy grant rows. The configured runtime writes new grants to user-local `permissions.toml`. |
@@ -493,7 +493,7 @@ claim key, owner, optional TTL in milliseconds, and JSON metadata. The
 returned claims follow acquisition order and envelopes follow event order.
 
 ```rust
-use hya_proto::Event;
+use hya_native_v3_wire::domain::Event;
 use hya_store::GuardedAppend;
 
 let (envelopes, _) = store.append_guarded(GuardedAppend {
@@ -507,5 +507,5 @@ let (envelopes, _) = store.append_guarded(GuardedAppend {
 }).await?;
 ```
 
-Native bundles continue to use the existing `HostSessionStore::append_batch`
+Native bundles continue to use the existing `host.SessionStore.AppendBatch`
 contract. The host publishes the returned envelopes after the store commits.

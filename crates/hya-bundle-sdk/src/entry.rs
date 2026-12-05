@@ -3,29 +3,32 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use hya_native_v3_wire::bundle_runtime::{self as runtime, Callbacks, Config, Request, Response};
+use hya_native_v3_wire::bundle_runtime::{self as rt, Callbacks, Config, Request, Response};
 use hya_native_v3_wire::ffi;
 use hya_native_v3_wire::rpc::{Encoded, MethodId};
 use tokio_util::sync::CancellationToken;
 
 use crate::conduit::{Conduit, ConduitConfig, Conduits};
-use crate::wire::handshake::{Concurrency, DescribeResponse, NegotiateRequest};
-use crate::{AttachmentData, CallError, Method, Packet, WireMessage, dispatch, wire};
+use crate::status::*;
+use crate::wire::handshake::{Concurrency, DescribeResponse, InterfaceGrant, NegotiateRequest};
+use crate::{
+    AttachmentData, CallError, Method, P, Packet, R, Res, WireMessage, dispatch, lock, ok, wire,
+};
 
-pub(crate) type Result<T> = std::result::Result<T, CallError>;
-pub(crate) type FutureReply<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-type DispatchReply = Encoded<AttachmentData>;
+pub(crate) type FutureReply<'a, T> = Pin<Box<dyn Future<Output = Res<T>> + Send + 'a>>;
+type Disp = Encoded<AttachmentData>;
+type Ctx<'a> = CallContext<'a>;
+type Req<'a> = Request<'a>;
 
-pub(crate) fn error(code: u32, message: impl Into<String>) -> CallError {
+pub(crate) fn error(code: u32, msg: impl Into<String>) -> CallError {
     CallError {
         code,
-        message: message.into(),
+        message: msg.into(),
         detail: Vec::new(),
     }
 }
 
-/// A generation's authoring entry point. Implement generated handler traits for
-/// the interfaces registered in the router.
+/// A generation's authoring entry point; implement generated handler traits for routed interfaces.
 pub trait BundleAuthor: Send + Sync + 'static {
     /// Construct the generation's implementation.
     fn new() -> Self;
@@ -36,7 +39,7 @@ pub trait BundleAuthor: Send + Sync + 'static {
     where
         Self: Sized;
     /// Receive the negotiated interface and observation grants before service start.
-    fn negotiate(&self, _context: &NegotiateContext) -> Result<()> {
+    fn negotiate(&self, _context: &NegotiateContext) -> Res<()> {
         Ok(())
     }
     /// Notification that the host released one or more exported handles.
@@ -48,73 +51,76 @@ pub type NegotiateContext = NegotiateRequest;
 
 /// A typed client whose authority is bounded by the enclosing bundle call.
 #[derive(Clone, Copy)]
-pub struct HostRuntime<'a> {
-    pub(crate) context: &'a CallContext<'a>,
-}
+pub struct HostRuntime<'a>(&'a CallContext<'a>);
 
 impl HostRuntime<'_> {
     /// Invoke any generated host RPC using the current call's authority.
-    pub async fn call<I: WireMessage, O: WireMessage>(
-        &self,
-        method: Method<I, O>,
-        request: Packet<I, AttachmentData>,
-    ) -> Result<Packet<O, AttachmentData>> {
-        let call = self.context;
-        let encoding = call.header.encoding;
-        let reply = method
-            .call(encoding, request, |id, packet| call.reverse(id, packet))
-            .await?;
-        Ok(reply)
+    pub async fn call<I: WireMessage, O: WireMessage>(&self, m: Method<I, O>, req: P<I>) -> R<O> {
+        let c = self.0;
+        m.call(c.header.encoding, req, |id, p| c.reverse(id, p))
+            .await
     }
-
     /// Configure the host-native stream governor's depth-tier policy.
-    pub async fn configure_stream_governor(
-        &self,
-        policy: wire::host::ConfigureRequest,
-    ) -> Result<()> {
-        self.call(
-            dispatch::host::stream_governor::CONFIGURE,
-            Packet::new(policy),
-        )
-        .await?;
+    pub async fn configure_stream_governor(&self, policy: wire::host::ConfigureRequest) -> Res<()> {
+        let m = dispatch::host::stream_governor::CONFIGURE;
+        self.call(m, Packet::new(policy)).await?;
         Ok(())
     }
-
     /// Release one or more unused prepared event grants and other host handles.
     pub fn release_handles(&self, handles: &[u64]) {
-        match self.context.transport {
-            Transport::Native { conduits, .. } => conduits.release_handles(handles),
-            Transport::Test(host) => host.release_handles(handles),
+        match self.0.transport {
+            Transport::Native(_, c) => c.release_handles(handles),
+            Transport::Test(h) => h.release_handles(handles),
         }
     }
 }
 
 pub(crate) enum Transport<'a> {
-    Native {
-        host: runtime::Host,
-        conduits: &'a Arc<Conduits>,
-    },
+    Native(rt::Host, &'a Arc<Conduits>),
     Test(&'a crate::test_host::TestHost),
+}
+
+enum Owned {
+    Native(rt::Host, Arc<Conduits>),
+    Test(crate::test_host::TestHost),
 }
 
 /// Call lifetime, cancellation, inherited budget, and typed reverse client.
 pub struct CallContext<'a> {
-    pub(crate) header: runtime::Context,
+    pub(crate) header: rt::Context,
     pub(crate) transport: Transport<'a>,
-    pub(crate) grants: &'a [wire::handshake::InterfaceGrant],
+    pub(crate) grants: &'a [InterfaceGrant],
     pub(crate) cancellation: CancellationToken,
     pub(crate) staging_token: u64,
     pub(crate) may_start_service: bool,
 }
 
 impl<'a> CallContext<'a> {
+    pub(crate) fn new(
+        header: rt::Context,
+        transport: Transport<'a>,
+        grants: &'a [InterfaceGrant],
+        cancellation: CancellationToken,
+        staging_token: u64,
+        may_start_service: bool,
+    ) -> Self {
+        Self {
+            header,
+            transport,
+            grants,
+            cancellation,
+            staging_token,
+            may_start_service,
+        }
+    }
     /// Host reverse interfaces.
     pub fn host(&'a self) -> HostRuntime<'a> {
-        HostRuntime { context: self }
+        HostRuntime(self)
     }
     /// Encoding selected for this call and its conduit records.
     pub fn encoding(&self) -> wire::Encoding {
-        if self.header.encoding == ffi::ENCODING_PROTOBUF {
+        let pb = self.header.encoding == ffi::ENCODING_PROTOBUF;
+        if pb {
             wire::Encoding::Protobuf
         } else {
             wire::Encoding::Protojson
@@ -140,115 +146,76 @@ impl<'a> CallContext<'a> {
     pub fn has_interface(&self, interface: u32, revision: u32) -> bool {
         self.grants
             .iter()
-            .any(|grant| grant.interface_id == interface && grant.revision >= revision)
+            .any(|g| g.interface_id == interface && g.revision >= revision)
     }
     /// Open a scoped conduit. Hand its ID to the peer over a control RPC.
-    pub fn open_conduit(&self, config: ConduitConfig) -> Result<Conduit<'_>> {
+    pub fn open_conduit(&self, config: ConduitConfig) -> Res<Conduit<'_>> {
         match self.transport {
-            Transport::Native { conduits, .. } => conduits.open(self.header.context_token, config),
-            Transport::Test(host) => host.open_conduit(config),
+            Transport::Native(_, c) => c.open(self.header.context_token, config),
+            Transport::Test(h) => h.open_conduit(config),
         }
     }
     /// Bind a conduit returned by the peer or supplied by negotiation.
-    pub fn conduit(&self, id: u64) -> Result<Conduit<'_>> {
+    pub fn conduit(&self, id: u64) -> Res<Conduit<'_>> {
         match self.transport {
-            Transport::Native { conduits, .. } => Ok(conduits.bind(id)),
-            Transport::Test(host) => host.conduit(id),
+            Transport::Native(_, c) => Ok(c.bind(id)),
+            Transport::Test(h) => h.conduit(id),
         }
     }
-
-    /// Start generation-owned work from `Service.Start`. Save the returned
-    /// task and stop it from `Service.Stop`. The worker receives fresh
-    /// cancellation and generation-level reverse authority.
+    /// Start generation-owned work from `Service.Start` and stop it from `Service.Stop`.
     pub fn spawn_service(
         &self,
-        work: impl for<'task> FnOnce(&'task CallContext<'task>) -> FutureReply<'task, ()>
-        + Send
-        + 'static,
-    ) -> Result<ServiceTask> {
-        if !self.may_start_service {
-            return Err(ffi::STATUS_FAILED_PRECONDITION.into());
-        }
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|err| error(ffi::STATUS_FAILED_PRECONDITION, err.to_string()))?;
-        let cancellation = CancellationToken::new();
-        let worker_cancel = cancellation.clone();
-        let grants = self.grants.to_vec();
-        let header = runtime::Context {
+        work: impl for<'t> FnOnce(&'t Ctx<'t>) -> FutureReply<'t, ()> + Send + 'static,
+    ) -> Res<ServiceTask> {
+        ok(self.may_start_service, STATUS_FAILED_PRECONDITION)?;
+        let h = tokio::runtime::Handle::try_current()
+            .map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))?;
+        let (cancellation, grants) = (CancellationToken::new(), self.grants.to_vec());
+        let cancel = cancellation.clone();
+        let hdr = rt::Context {
             encoding: self.header.encoding,
             deadline_mono_ns: 0,
             budget_ns: 0,
             context_token: 0,
         };
-        let worker = match self.transport {
-            Transport::Native { host, conduits } => {
-                let conduits = Arc::clone(conduits);
-                runtime.spawn(async move {
-                    let ctx = CallContext {
-                        header,
-                        transport: Transport::Native {
-                            host,
-                            conduits: &conduits,
-                        },
-                        grants: &grants,
-                        cancellation: worker_cancel,
-                        staging_token: 0,
-                        may_start_service: false,
-                    };
-                    service_work(&ctx, work).await
-                })
-            }
-            Transport::Test(host) => {
-                let host = host.clone();
-                runtime.spawn(async move {
-                    let ctx = CallContext {
-                        header,
-                        transport: Transport::Test(&host),
-                        grants: &grants,
-                        cancellation: worker_cancel,
-                        staging_token: 0,
-                        may_start_service: false,
-                    };
-                    service_work(&ctx, work).await
-                })
-            }
+        let owned = match self.transport {
+            Transport::Native(host, c) => Owned::Native(host, Arc::clone(c)),
+            Transport::Test(h) => Owned::Test(h.clone()),
         };
+        let worker = h.spawn(async move {
+            let tr = match &owned {
+                Owned::Native(host, c) => Transport::Native(*host, c),
+                Owned::Test(h) => Transport::Test(h),
+            };
+            let ctx = CallContext::new(hdr, tr, &grants, cancel, 0, false);
+            hya_native_v3_wire::panic::contain_future("native service", async { work(&ctx).await })
+                .await
+                .map_err(|m| error(STATUS_INTERNAL, m))?
+        });
         Ok(ServiceTask {
             cancellation,
             worker,
         })
     }
-
-    async fn reverse(&self, id: MethodId, packet: DispatchReply) -> Result<DispatchReply> {
-        if !self.has_interface(id.interface, id.since) {
-            return Err(ffi::STATUS_UNIMPLEMENTED.into());
-        }
+    async fn reverse(&self, id: MethodId, pkt: Disp) -> Res<Disp> {
+        let granted = self.has_interface(id.interface, id.since);
+        ok(granted, STATUS_UNIMPLEMENTED)?;
         match self.transport {
-            // SAFETY: the call context cannot escape dispatch; tool contexts are
-            // kept live by their host until a terminal conduit record arrives.
-            Transport::Native { host, .. } => unsafe {
-                host.call_packet(self.header, id.interface, id.method, packet)
+            // SAFETY: call context cannot escape dispatch; tool contexts live until terminal record.
+            Transport::Native(h, _) => unsafe {
+                h.call_packet(self.header, id.interface, id.method, pkt)
                     .await
                     .into()
             },
-            Transport::Test(host) => host.dispatch(self, id, packet).await,
+            Transport::Test(h) => h.dispatch(self, id, pkt).await,
         }
     }
-}
-
-async fn service_work<'a>(
-    ctx: &'a CallContext<'a>,
-    work: impl FnOnce(&'a CallContext<'a>) -> FutureReply<'a, ()>,
-) -> Result<()> {
-    hya_native_v3_wire::panic::contain_future("native service", async { work(ctx).await })
-        .await
-        .map_err(|message| error(ffi::STATUS_INTERNAL, message))?
 }
 
 /// A service worker scoped to its SDK executor. Dropping the owner aborts it.
 pub struct ServiceTask {
     cancellation: CancellationToken,
-    worker: tokio::task::JoinHandle<Result<()>>,
+    worker: tokio::task::JoinHandle<Res<()>>,
 }
 
 impl ServiceTask {
@@ -256,13 +223,12 @@ impl ServiceTask {
     pub fn is_finished(&self) -> bool {
         self.worker.is_finished()
     }
-
     /// Request cancellation and wait for the worker to relinquish its host calls.
-    pub async fn stop(mut self) -> Result<()> {
+    pub async fn stop(mut self) -> Res<()> {
         self.cancellation.cancel();
         (&mut self.worker)
             .await
-            .map_err(|err| error(ffi::STATUS_INTERNAL, err.to_string()))?
+            .map_err(|e| error(STATUS_INTERNAL, e.to_string()))?
     }
 }
 
@@ -272,19 +238,12 @@ impl Drop for ServiceTask {
     }
 }
 
-type Route<B> = dyn for<'a, 'call> Fn(
-        &'a B,
-        &'a CallContext<'a>,
-        &'a mut Request<'call>,
-        DispatchReply,
-    ) -> FutureReply<'a, DispatchReply>
+type Route<B> = dyn for<'a, 'c> Fn(&'a B, &'a Ctx<'a>, &'a mut Req<'c>, Disp) -> FutureReply<'a, Disp>
     + Send
     + Sync;
 
 /// Map generated interfaces to their bundle handlers.
-pub struct Router<B> {
-    routes: HashMap<u32, Box<Route<B>>>,
-}
+pub struct Router<B>(HashMap<u32, Box<Route<B>>>);
 
 impl<B> Router<B> {
     /// Register a generated service or a bundle-private interface.
@@ -292,50 +251,35 @@ impl<B> Router<B> {
     pub fn register(
         &mut self,
         id: u32,
-        dispatch: impl for<'a, 'call> Fn(
-            &'a B,
-            &'a CallContext<'a>,
-            &'a mut Request<'call>,
-            DispatchReply,
-        ) -> FutureReply<'a, DispatchReply>
+        f: impl for<'a, 'c> Fn(&'a B, &'a Ctx<'a>, &'a mut Req<'c>, Disp) -> FutureReply<'a, Disp>
         + Send
         + Sync
         + 'static,
     ) {
         assert!(
-            self.routes.insert(id, Box::new(dispatch)).is_none(),
+            self.0.insert(id, Box::new(f)).is_none(),
             "duplicate interface {id}"
         );
     }
 }
 
-/// Register a generated handler trait implemented by the bundle.
-///
-/// `contract` is a generated service module in [crate::dispatch].
+/// Register a generated handler trait implemented by the bundle from [crate::dispatch].
 #[macro_export]
 macro_rules! register_interface {
     ($router:expr, $contract:path) => {{
         use $contract as contract;
-        $router.register(contract::ID, |bundle, context, request, packet| {
-            let method = request.method;
-            let encoding = request.context.encoding;
-            Box::pin(contract::dispatch(
-                bundle,
-                context,
-                contract::REVISION,
-                method,
-                encoding,
-                packet,
-            ))
+        $router.register(contract::ID, |b, c, r, p| {
+            let (m, e) = (r.method, r.context.encoding);
+            Box::pin(contract::dispatch(b, c, contract::REVISION, m, e, p))
         });
     }};
 }
 
 struct Generation<B> {
     bundle: B,
-    description: DescribeResponse,
-    negotiation: OnceLock<NegotiateRequest>,
-    negotiating: Mutex<()>,
+    desc: DescribeResponse,
+    neg: OnceLock<NegotiateRequest>,
+    neg_mu: Mutex<()>,
     released: Mutex<HashSet<u64>>,
     exports: HashMap<u32, HashSet<u64>>,
     router: Router<B>,
@@ -343,164 +287,146 @@ struct Generation<B> {
 }
 
 impl<B: BundleAuthor> Generation<B> {
-    async fn dispatch(&self, mut request: Request<'_>) -> Result<DispatchReply> {
-        let encoding = request.context.encoding;
-        let packet = request.take_packet();
-        if request.interface == dispatch::INTERFACE_HANDSHAKE {
-            return match request.method {
+    async fn dispatch(&self, mut req: Request<'_>) -> Res<Disp> {
+        let (enc, pkt) = (req.context.encoding, req.take_packet());
+        if req.interface == dispatch::INTERFACE_HANDSHAKE {
+            return match req.method {
                 dispatch::HANDSHAKE_DESCRIBE => {
-                    packet.decode::<wire::Empty>(encoding)?;
-                    Packet::new(self.description.clone()).encode(encoding)
+                    pkt.decode::<wire::Empty>(enc)?;
+                    Packet::new(self.desc.clone()).encode(enc)
                 }
                 dispatch::HANDSHAKE_NEGOTIATE => {
-                    let negotiation = packet.decode::<NegotiateRequest>(encoding)?.message;
-                    let _guard = crate::lock(&self.negotiating);
-                    self.negotiate(negotiation)?;
-                    Packet::new(wire::Empty {}).encode(encoding)
+                    let n = pkt.decode::<NegotiateRequest>(enc)?.message;
+                    let _g = lock(&self.neg_mu);
+                    self.negotiate(n)?;
+                    Packet::new(wire::Empty {}).encode(enc)
                 }
-                _ => Err(ffi::STATUS_UNIMPLEMENTED.into()),
+                _ => Err(STATUS_UNIMPLEMENTED.into()),
             };
         }
-        let negotiation = self
-            .negotiation
-            .get()
-            .ok_or(ffi::STATUS_FAILED_PRECONDITION)?;
-        if !negotiation.encodings.contains(&(encoding as i32)) {
-            return Err(ffi::STATUS_INVALID_ARGUMENT.into());
-        }
+        let neg = self.neg.get().ok_or(STATUS_FAILED_PRECONDITION)?;
+        ok(
+            neg.encodings.contains(&(enc as i32)),
+            STATUS_INVALID_ARGUMENT,
+        )?;
         let route = self
             .router
-            .routes
-            .get(&request.interface)
-            .ok_or(ffi::STATUS_UNIMPLEMENTED)?;
-        if let Some(handles) = self.exports.get(&request.interface)
-            && let Some(handle) =
-                export_handle(request.interface, request.method, encoding, &packet.message)?
-            && (!handles.contains(&handle) || crate::lock(&self.released).contains(&handle))
+            .0
+            .get(&req.interface)
+            .ok_or(STATUS_UNIMPLEMENTED)?;
+        if let Some(hs) = self.exports.get(&req.interface)
+            && let Some(h) = export_handle(req.interface, req.method, enc, &pkt.message)?
         {
-            return Err(ffi::STATUS_NOT_FOUND.into());
+            let live = hs.contains(&h) && !lock(&self.released).contains(&h);
+            ok(live, STATUS_NOT_FOUND)?;
         }
-        let context = CallContext {
-            header: request.context,
-            transport: Transport::Native {
-                host: request.host(),
-                conduits: &self.conduits,
-            },
-            grants: &negotiation.granted,
-            cancellation: request.cancellation().clone(),
-            staging_token: 0,
-            may_start_service: request.interface == dispatch::INTERFACE_SERVICE
-                && request.method == dispatch::SERVICE_START,
-        };
-        route(&self.bundle, &context, &mut request, packet).await
+        let tr = Transport::Native(req.host(), &self.conduits);
+        let may =
+            req.interface == dispatch::INTERFACE_SERVICE && req.method == dispatch::SERVICE_START;
+        let ctx = CallContext::new(
+            req.context,
+            tr,
+            &neg.granted,
+            req.cancellation().clone(),
+            0,
+            may,
+        );
+        route(&self.bundle, &ctx, &mut req, pkt).await
     }
-
-    fn negotiate(&self, request: NegotiateRequest) -> Result<()> {
-        if self.negotiation.get().is_some() {
-            return Err(ffi::STATUS_ALREADY_EXISTS.into());
-        }
-        if !request.encodings.contains(&request.encoding)
-            || request
+    fn negotiate(&self, req: NegotiateRequest) -> Res<()> {
+        ok(self.neg.get().is_none(), STATUS_ALREADY_EXISTS)?;
+        let ok_e = req.encodings.contains(&req.encoding)
+            && req
                 .encodings
                 .iter()
-                .any(|encoding| !self.description.encodings.contains(encoding))
-        {
-            return Err(ffi::STATUS_FAILED_PRECONDITION.into());
-        }
-        for requirement in &self.description.requires {
-            if !request.granted.iter().any(|grant| {
-                grant.interface == requirement.interface
-                    && grant.revision >= requirement.min_revision
-            }) {
+                .all(|e| self.desc.encodings.contains(e));
+        ok(ok_e, STATUS_FAILED_PRECONDITION)?;
+        for r in &self.desc.requires {
+            let has = req
+                .granted
+                .iter()
+                .any(|g| g.interface == r.interface && g.revision >= r.min_revision);
+            if !has {
                 return Err(error(
-                    ffi::STATUS_FAILED_PRECONDITION,
-                    format!("missing {}", requirement.interface),
+                    STATUS_FAILED_PRECONDITION,
+                    format!("missing {}", r.interface),
                 ));
             }
         }
-        self.bundle.negotiate(&request)?;
-        self.negotiation
-            .set(request)
-            .map_err(|_| ffi::STATUS_ALREADY_EXISTS.into())
+        self.bundle.negotiate(&req)?;
+        self.neg.set(req).map_err(|_| STATUS_ALREADY_EXISTS.into())
     }
 }
 
-fn exported_handles(description: &DescribeResponse) -> HashMap<u32, HashSet<u64>> {
+fn exported_handles(d: &DescribeResponse) -> HashMap<u32, HashSet<u64>> {
     use dispatch::*;
-    use wire::handshake::registration::Descriptor;
-    let mut handles = HashMap::<_, HashSet<_>>::new();
-    for export in &description.exports {
-        let id = if export.interface_id == 0 {
+    use wire::handshake::registration::Descriptor as D;
+    let mut hs = HashMap::<_, HashSet<_>>::new();
+    for e in &d.exports {
+        let find = || {
             INTERFACES
                 .iter()
-                .find_map(|(name, id)| (*name == export.interface).then_some(*id))
+                .find_map(|&(n, id)| (n == e.interface).then_some(id))
                 .unwrap_or(0)
-        } else {
-            export.interface_id
         };
-        handles.entry(id).or_default().insert(export.handle);
+        let id = if e.interface_id != 0 {
+            e.interface_id
+        } else {
+            find()
+        };
+        hs.entry(id).or_default().insert(e.handle);
     }
-    for registration in &description.registrations {
-        let id = if registration.interface_id == 0 {
-            match registration.descriptor {
-                Some(Descriptor::Hook(_)) => INTERFACE_HOOK,
-                Some(Descriptor::Api(_)) => INTERFACE_BUNDLE_API,
-                Some(Descriptor::Uri(_)) => INTERFACE_URI_HANDLER,
-                Some(Descriptor::Reducer(_)) => INTERFACE_REDUCER,
-                Some(Descriptor::Tool(_)) => INTERFACE_TOOL,
-                Some(Descriptor::Protocol(_)) => INTERFACE_PROTOCOL,
-                Some(Descriptor::Oauth(_)) => INTERFACE_OAUTH,
+    for r in &d.registrations {
+        let id = if r.interface_id != 0 {
+            r.interface_id
+        } else {
+            match r.descriptor {
+                Some(D::Hook(_)) => INTERFACE_HOOK,
+                Some(D::Api(_)) => INTERFACE_BUNDLE_API,
+                Some(D::Uri(_)) => INTERFACE_URI_HANDLER,
+                Some(D::Reducer(_)) => INTERFACE_REDUCER,
+                Some(D::Tool(_)) => INTERFACE_TOOL,
+                Some(D::Protocol(_)) => INTERFACE_PROTOCOL,
+                Some(D::Oauth(_)) => INTERFACE_OAUTH,
                 None => 0,
             }
-        } else {
-            registration.interface_id
         };
-        handles.entry(id).or_default().insert(registration.handle);
+        hs.entry(id).or_default().insert(r.handle);
     }
-    handles
+    hs
 }
 
-fn export_handle(
-    interface: u32,
-    method: u32,
-    encoding: u32,
-    message: &[u8],
-) -> Result<Option<u64>> {
+fn export_handle(iface: u32, method: u32, enc: u32, msg: &[u8]) -> Res<Option<u64>> {
     use dispatch::*;
-    use hya_native_v3_wire::rpc::decode_message;
-    if !INTERFACES.iter().any(|(_, id)| *id == interface) {
+    use hya_native_v3_wire::rpc::decode_message as dec;
+    if !INTERFACES.iter().any(|&(_, id)| id == iface) {
         return Ok(None);
     }
-    let handle = match (interface, method) {
+    Ok(match (iface, method) {
         (INTERFACE_COMMIT_OBSERVER, _)
         | (
             INTERFACE_PROTOCOL,
             PROTOCOL_DECODE_READ | PROTOCOL_RELEASE_DECODER | PROTOCOL_RELEASE_ENCODER,
         )
         | (INTERFACE_OAUTH, OAUTH_ADVANCE | OAUTH_RELEASE) => None,
-        (INTERFACE_PROTOCOL, PROTOCOL_ENCODE) => {
-            decode_message::<wire::provider::EncodeRequest>(message, encoding)?
-                .input
-                .map(|input| input.handle)
-        }
+        (INTERFACE_PROTOCOL, PROTOCOL_ENCODE) => dec::<wire::provider::EncodeRequest>(msg, enc)?
+            .input
+            .map(|i| i.handle),
         (INTERFACE_PROTOCOL, PROTOCOL_COMPACT_REQUEST) => {
-            decode_message::<wire::provider::CompactEncodeRequest>(message, encoding)?
+            dec::<wire::provider::CompactEncodeRequest>(msg, enc)?
                 .input
-                .map(|input| input.handle)
+                .map(|i| i.handle)
         }
-        _ => Some(decode_message::<wire::bundle::ExportRef>(message, encoding)?.handle),
-    };
-    Ok(handle)
+        _ => Some(dec::<wire::bundle::ExportRef>(msg, enc)?.handle),
+    })
 }
 
 /// Export the ABI v3 entry for one `BundleAuthor` implementation.
-/// The bundle ID and version are the values in the prepared manifest.
 #[macro_export]
 macro_rules! export_native_bundle_v3 {
     ($bundle:ty, id = $id:literal, version = $version:expr $(,)?) => {
         #[cfg(panic = "abort")]
         compile_error!("native Rust bundles require panic unwinding for FFI isolation");
-
         #[unsafe(no_mangle)]
         unsafe extern "C" fn hya_v3_entry(
             host: *const $crate::__private::HostTable,
@@ -521,50 +447,46 @@ pub unsafe fn enter<B: BundleAuthor>(
     output: *mut ffi::BundleTable,
 ) -> ffi::StatusCode {
     unsafe {
-        runtime::enter_managed(id, host, output, || {
+        rt::enter_managed(id, host, output, || {
             let bundle = B::new();
-            let mut description = bundle.describe();
-            description.bundle_id = id.into();
-            description.bundle_version = version.into();
-            description.sdk = crate::SDK_VERSION.into();
-            description.encodings = vec![
+            let mut desc = bundle.describe();
+            desc.bundle_id = id.into();
+            desc.bundle_version = version.into();
+            desc.sdk = crate::SDK_VERSION.into();
+            desc.encodings = vec![
                 wire::Encoding::Protobuf as i32,
                 wire::Encoding::Protojson as i32,
             ];
-            if description.concurrency == Concurrency::Unspecified as i32 {
-                description.concurrency = Concurrency::Serial as i32;
+            if desc.concurrency == Concurrency::Unspecified as i32 {
+                desc.concurrency = Concurrency::Serial as i32;
             }
-            let concurrency = description.concurrency();
-            let mut router = Router {
-                routes: HashMap::new(),
-            };
+            let (concurrency, mut router) = (desc.concurrency(), Router(HashMap::new()));
             B::route(&mut router);
-            let state = Arc::new(Generation {
+            let s = Arc::new(Generation {
+                exports: exported_handles(&desc),
                 bundle,
-                exports: exported_handles(&description),
-                description,
+                desc,
                 router,
-                negotiation: OnceLock::new(),
-                negotiating: Mutex::default(),
+                neg: OnceLock::new(),
+                neg_mu: Mutex::default(),
                 released: Mutex::default(),
                 conduits: Arc::new(Conduits::from_host(host)),
             });
-            let dispatch = Arc::clone(&state);
-            let notify = Arc::clone(&state);
+            let (d, n) = (Arc::clone(&s), Arc::clone(&s));
             (
                 Config {
                     concurrency,
                     bootstrap_encoding: ffi::ENCODING_PROTOJSON,
-                    dispatch: Box::new(move |request| {
-                        let state = Arc::clone(&dispatch);
-                        Box::pin(async move { Response::from(state.dispatch(request).await) })
+                    dispatch: Box::new(move |req| {
+                        let s = Arc::clone(&d);
+                        Box::pin(async move { Response::from(s.dispatch(req).await) })
                     }),
                 },
                 Some(Callbacks {
-                    conduit_notify: Box::new(move |id, edge| notify.conduits.notify(id, edge)),
-                    release_handles: Box::new(move |handles| {
-                        crate::lock(&state.released).extend(handles);
-                        state.bundle.release_handles(handles);
+                    conduit_notify: Box::new(move |id, edge| n.conduits.notify(id, edge)),
+                    release_handles: Box::new(move |hs| {
+                        lock(&s.released).extend(hs);
+                        s.bundle.release_handles(hs);
                     }),
                     transfer_response_slabs: true,
                 }),

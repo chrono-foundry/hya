@@ -1,6 +1,6 @@
 # Providers, Tool Plane & Scoping
 
-This page covers how Hya talks to different LLM APIs (`crates/hya-provider`), loads and sandboxes tool paths (`crates/hya-tool`, `crates/hya-tool-loader`), and scopes bundles/plugins per Project (`crates/hya-app`).
+This page covers how Hya talks to different LLM APIs (`crates/hya-backend/src/provider`), loads and sandboxes tool paths (`crates/hya-backend/src/tool`, `crates/hya-backend/src/tool_loader`), and scopes bundles/plugins per Project (`crates/hya-backend/src/app`).
 
 ---
 
@@ -8,10 +8,10 @@ This page covers how Hya talks to different LLM APIs (`crates/hya-provider`), lo
 
 Models vary wildly on the wire—OpenAI Chat Completions, OpenAI Responses (`/responses`), ChatGPT Codex OAuth, xAI Grok Build, Anthropic Messages, and Google Gemini each encode tool calls, reasoning blocks, prompt caching, and token counts differently.
 
-`hya-provider` (R0) holds the `Provider` and `Protocol` traits, `ProviderRouter`, preflight, the one HTTP+SSE transport (`HttpProvider`), the bounded model-list discovery loop, and two providers: OpenAI-compatible Chat Completions (`kind: openai`) and the offline dev/fake providers. Every other wire is a provider kind a bundle registers through `NativeRegistrations.providers` (a `ProviderKindEntry`: the `Protocol` with its headers, compaction wire, and model-list adapter, plus an optional `ProviderAuthFlow`): `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai` (Responses and Codex, sharing the `hya-provider-openai-core` wire with `hya/provider-grok`), and `hya/provider-grok`. `hya_app::provider_kinds::load` loads the enabled provider bundles once, before the providers resolve; the engine-time native load skips provider-only bundles. The router hides the wire differences:
+`hya-provider` (R0) holds the `Provider` and `Protocol` traits, `ProviderRouter`, preflight, the one HTTP+SSE transport (`HttpProvider`), the bounded model-list discovery loop, and two providers: OpenAI-compatible Chat Completions (`kind: openai`) and the offline dev/fake providers. Every other wire is a provider kind a bundle registers through `NativeRegistrations.providers` (a `ProviderKindEntry`: the `Protocol` with its headers, compaction wire, and model-list adapter, plus an optional `ProviderAuthFlow`): `hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai` (Responses and Codex, sharing the `hya-provider-openai-core` wire with `hya/provider-grok`), and `hya/provider-grok`. `hya_backend::app::provider_kinds::load` loads the enabled provider bundles once, before the providers resolve; the engine-time native load skips provider-only bundles. The router hides the wire differences:
 
 - **Shared HTTP transport:** The first `HttpProvider` request initializes the process-wide HTTP client and its TLS roots. Subsequent routes reuse the client and its connection pool.
-- **One canonical event stream:** Every upstream SSE stream decodes into the exact same `hya_proto::Event` sequence (`StepStarted`, `ReasoningDelta`, `TextDelta`, `ToolCallRequested`, `UsageRecorded`, `MessageFinished`).
+- **One canonical event stream:** Every upstream SSE stream decodes into the exact same `hya_native_v3_wire::domain::Event` sequence (`StepStarted`, `ReasoningDelta`, `TextDelta`, `ToolCallRequested`, `UsageRecorded`, `MessageFinished`).
 - **Normalized token accounting:** Across every vendor, `TokenUsage.input` excludes cached tokens (`prompt_total = input + cache_read + cache_write`) and `output` includes `reasoning` (`thinking + visible + unknown == output`).
 - **Reasoning effort & model overrides:** `HttpProvider::with_model_reasoning_defaults` installs per-model defaults from `models.toml` overrides. `Provider::reasoning_default` and `Provider::supports_reasoning_effort` resolve metadata from the **first match** in the router. Non-Workflow model refs accept `#variant` suffixes (stripped before upstream dispatch), while `Workflow` stage routes validate explicit `reasoning:` fields per candidate during admission.
 - **Tool-result images:** Images read by tools (`png`, `jpeg`, `gif`, `webp`) are attached only on the round immediately following the `read` call (up to 2 MiB per round) and replaced by a compact text note on subsequent rounds so history size doesn't explode.
@@ -34,7 +34,7 @@ coalesces their returned deltas using the same kind and part boundaries.
 Host code registers HTTP routes with `ProviderRouter::with_http` and opens
 them with `HttpProvider::stream_batches(request, session, message)` or
 `ProviderRouter::stream_batches(request, session, message)`. Both yield
-`Result<Vec<hya_proto::Event>, ProviderError>` items. For example, a read
+`Result<Vec<hya_native_v3_wire::domain::Event>, ProviderError>` items. For example, a read
 carrying two text deltas for the same part, `"he"` and `"llo"`, yields one
 `TextDelta` with `"hello"`. The router wraps providers registered with `with`
 into singleton batches. The ABI's `Provider::stream` exposes individual events
@@ -64,7 +64,7 @@ The core keeps the five standard tools (`read`, `write`, `edit`, `bash`, `grep`)
 - **One load path:** `hya-tool-loader` loads every native bundle the same way, first-party or installed (`load_native_bundle`): the library comes from beside the executable (`load_v2`) or from the installed package (`load_v2_from_path`), and its exported tools are registered from the bundle's own `resources.tools` descriptors (`schema_version: 2`): visibility, default permission posture (`read_only`, `task`, `tool`, `command`, `mcp`), aliases, prompt hint, view, protected, file-operations rule, and `overrides:`. A tool registers under its own name; when two enabled bundles export one name, exactly one of them must declare `overrides:` (`hya/hashline`'s file tools declare `overrides: hya/bare`), or the load fails. No bundle id selects a branch.
 - **Core tests load no first-party library:** tests of `hya-core`, `hya-tool`, `hya-tool-loader`, and `hya-engine` use `standard_registry()`, in-test tools, or in-crate fixtures; a bundle's behaviour is tested in its own crate or in Track P (see [Testing](../contributing/testing.md)).
 - **Native ABI handshake** uses the C entry and negotiates interface revisions, encoding, and registrations. The prepared package binds the library bytes to their SHA-256.
-- **Slim single-agent `ToolCtx` (`hya_tool::ToolCtx`):** Tool execution receives only core single-agent planes (`workdir`, `roots`, `cancel`, `session`, `operation`, `permission`, `interaction`, `skills`, `artifacts`, `schemas: UriSchemaPlane`, `nested`) plus `extensions: ExtensionPlanes` (a type-indexed container for optional planes such as the caller's spawn roster `Arc<[AgentDef]>` and `ParentSession`). `project_activity` is a `hya/coding-extras` tool that reads the kernel's `HostSessionStore::project_changes`; the core has no project-activity plane. Core `hya-bare` runs with an empty `ExtensionPlanes` and zero domain fields on `ToolCtx`.
+- **Slim single-agent `ToolCtx` (`hya_tool::ToolCtx`):** Tool execution receives only core single-agent planes (`workdir`, `roots`, `cancel`, `session`, `operation`, `permission`, `interaction`, `skills`, `artifacts`, `schemas: UriSchemaPlane`, `nested`) plus three optional fields: `parent_session`, the caller's spawn roster `agents: Option<Arc<[AgentDef]>>`, and `post_write` normalizers. `project_activity` is a `hya/coding-extras` tool that reads the kernel's `project_changes` host RPC; the core has no project-activity plane. Core `hya-bare` leaves the optional fields empty.
 - **LSP and formatting belong to `hya/coding-extras`:** the bundle builds its LSP and formatter planes from its own `config.toml` and keeps them as private state for its `lsp` and `apply_patch` tools, its `tool.execute.after` post-edit hook, and its `GET /lsp/symbols` BundleApi; the core neither constructs nor injects them. The engine takes a tool call's file capture (stamps and revert snapshot) after the `tool.execute.after` chain, so a file a hook rewrote (formatted) is recorded as that call's own change, not as an external one.
 - **Output caps:** Every tool output passes through host envelope bounds (50 KiB coding text caps, 5,000-char default plugin/bundle caps with automatic spill to `.hya/tool-output/` or `artifact://`) so one noisy command can never blow out a model's context window.
 
@@ -91,7 +91,7 @@ The engine's grant ledger owns temporary lifetimes and budgets. See the
 
 ---
 
-## 4. Lazy Per-Project `CatalogScope` (`hya-app` & `hya-engine`)
+## 4. Lazy Per-Project `CatalogScope` (`hya_backend::app` & `hya-engine`)
 
 Because one persistent daemon serves many Projects on your machine, Hya never loads `.hya/` folders from the directory `hya server` happened to start in.
 

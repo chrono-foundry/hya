@@ -1,227 +1,57 @@
-/**
- * The shared extension host: `bun <sdk>/src/main.ts`, started once by the TUI
- * (packages/hya-tui/src/extensions/manager.ts), never by a bundle. It serves
- * the host channel (newline-delimited JSON-RPC 2.0 in both directions on
- * stdin/stdout; docs/tui-extensions.md "Wire contract"):
- *
- * - TUI → host: `host/load {ext, entry, permissions, jit?}` bundles the entry
- *   and creates its VM; `host/unload {ext}`; `ext/call {ext, request}` runs
- *   one extension request and answers `{response}`.
- * - host → TUI: `fs/read`, `fs/list`, `fs/stat`, `fs/watch`, `fs/unwatch`
- *   `{ext, …}`, issued by an extension's `api.fs`.
- *
- * VMs live in one worker thread (src/worker.ts); this thread bundles and
- * relays, so the channel stays responsive while a VM runs. A `jit` load (an
- * extension the user trusts) runs on JavaScriptCore instead, on its own
- * thread (src/jitThread.ts). Extension console output goes to stderr as
- * `{"ext","line"}` JSON lines.
- */
-import { encodeFrame, JSONRPC_VERSION, MAX_FRAME_BYTES, parseFrame, type JsonValue, type RpcEnvelope, type RpcId } from "./protocol"
-import { bundleExtension } from "./bundle"
-import type { FromWorker, ToWorker } from "./hostMessages"
-import { JitThread } from "./jitThread"
+import { bundleExtension } from "./host";
+import { encodeFrame, JSONRPC_VERSION, MAX_FRAME_BYTES, parseFrame, VM_DEADLINE_MS, VM_STOPPED_ERROR_CODE, type JsonValue, type RpcEnvelope, type RpcId } from "./wire";
+import type { FromWorker, ToWorker } from "./worker";
 
-// One VM thread, created lazily only when a non-JIT (`jit: false`) extension
-// loads so trusted-only sessions never spawn a worker or compile QuickJS WASM.
-// More VM threads start slower, not faster: each extra thread made 20 VMs
-// ready ~25 ms later on macOS and ~120 ms later on Linux (Docker), and a
-// runaway VM is bounded anyway (2 s deadline; the TUI restarts the extension
-// within its budget, then leaves it failed).
-let worker: Worker | undefined
-/** Extensions with a VM in the worker (or one being created). */
-const loaded = new Set<string>()
-/** Trusted extensions, each on its own JIT thread. */
-const jits = new Map<string, JitThread>()
-let nextSeq = 1
-const waiting = new Map<number, PromiseWithResolvers<{ response?: string }>>()
-/** Requests this host sent to the TUI, by id: the call each answer goes to, and the JIT thread that made it (else the VM worker). */
-const asked = new Map<RpcId, { call: number; jit?: JitThread }>()
-let nextId = 1
-/** Loads still bundling or creating their VM, by extension. */
-const loading = new Map<string, Promise<void>>()
-/** Requests being served, answered before the host exits. */
-const inflight = new Set<Promise<void>>()
-
-const writeOut = process.stdout.write.bind(process.stdout)
-function send(frame: RpcEnvelope): void {
-  writeOut(encodeFrame(frame))
-}
-
-function log(ext: string, line: string): void {
-  process.stderr.write(`${JSON.stringify({ ext, line })}\n`)
-}
-
-function askTui(ext: string, method: string, params: Record<string, unknown>, target: { call: number; jit?: JitThread }): void {
-  const id = `h${nextId++}`
-  asked.set(id, target)
-  // Authoritative `ext` comes last so VM-supplied params can never spoof another extension's identity.
-  send({ jsonrpc: JSONRPC_VERSION, id, method, params: { ...params, ext } as JsonValue })
-}
-
-function ensureWorker(): Worker {
-  if (worker) return worker
-  const created = new Worker(new URL("./worker.ts", import.meta.url))
-  created.onmessage = (event: MessageEvent<FromWorker>) => {
-    const message = event.data
-    if (message.type === "log") {
-      log(message.ext, message.line)
-      return
-    }
-    if (message.type === "host") {
-      askTui(message.ext, message.method, message.params, { call: message.call })
-      return
-    }
-    const waiter = waiting.get(message.seq)
-    waiting.delete(message.seq)
-    if (message.error !== undefined) waiter?.reject(new Error(message.error))
-    else waiter?.resolve(message.response === undefined ? {} : { response: message.response })
+class JitThread {
+  private readonly w = new Worker(new URL("./worker.ts", import.meta.url)); private readonly waiting = new Map<number, PromiseWithResolvers<string | undefined>>(); private readonly hostCalls = new Set<number>(); private nextSeq = 1; private chain: Promise<unknown> = Promise.resolve(); private stopped: string | undefined; private active: { seq: number; rem: number; since: number; timer: Timer | undefined } | undefined;
+  constructor(private readonly ext: string, onHost: (call: number, m: string, p: Record<string, unknown>) => void, onLog: (line: string) => void, private readonly deadlineMs = VM_DEADLINE_MS) {
+    this.w.onmessage = ({ data: m }: MessageEvent<FromWorker>) => { if (this.stopped) return; if (m.type === "log") return onLog(m.line); if (m.type === "host") { if (this.active && !this.hostCalls.size) { clearTimeout(this.active.timer); this.active.timer = undefined; this.active.rem -= performance.now() - this.active.since; } if (this.active) this.hostCalls.add(m.call); return onHost(m.call, m.method, m.params); } if (this.active?.seq === m.seq) { clearTimeout(this.active.timer); this.active = undefined; } const wt = this.waiting.get(m.seq); this.waiting.delete(m.seq); if (m.error !== undefined) wt?.reject(new Error(m.error)); else wt?.resolve(m.response); };
+    this.w.onerror = (e) => this.stop(`extension thread crashed: ${e.message}`);
   }
-  worker = created
-  return created
+  load = (script: string) => this.post((seq) => ({ type: "load", seq, ext: this.ext, script, jit: true, deadlineMs: this.deadlineMs }));
+  call(id: RpcId, request: string): Promise<string> { const run = async () => this.stopped ? this.stoppedRes(id) : (await this.post((seq) => ({ type: "call", seq, ext: this.ext, id, request })).catch(() => undefined)) ?? this.stoppedRes(id); return (this.chain = this.chain.then(run, run)) as Promise<string>; }
+  hostResult(call: number, res: { value: unknown } | { error: string }) { if (!this.stopped) { if (this.hostCalls.delete(call) && !this.hostCalls.size) this.resume(); this.w.postMessage({ type: "hostResult", call, ...res } satisfies ToWorker); } }
+  stop(reason = "extension unloaded") { if (this.stopped) return; this.stopped = reason; clearTimeout(this.active?.timer); this.active = undefined; this.w.terminate(); for (const wt of this.waiting.values()) wt.reject(new Error(reason)); this.waiting.clear(); }
+  private post(mk: (seq: number) => ToWorker) { const seq = this.nextSeq++, wt = Promise.withResolvers<string | undefined>(); this.waiting.set(seq, wt); this.active = { seq, rem: this.deadlineMs, since: 0, timer: undefined }; this.hostCalls.clear(); this.resume(); this.w.postMessage(mk(seq)); return wt.promise; }
+  private resume() { if (this.active) { this.active.since = performance.now(); this.active.timer = setTimeout(() => this.stop(`extension exceeded its ${this.deadlineMs} ms limit`), this.active.rem); } }
+  private stoppedRes = (id: RpcId) => JSON.stringify({ jsonrpc: "2.0", id, error: { code: VM_STOPPED_ERROR_CODE, message: this.stopped ?? "extension stopped" } });
 }
-
-/** Post to the worker and wait for its `done`. */
-function ask(message: (seq: number) => ToWorker): Promise<{ response?: string }> {
-  const seq = nextSeq++
-  const waiter = Promise.withResolvers<{ response?: string }>()
-  waiting.set(seq, waiter)
-  ensureWorker().postMessage(message(seq))
-  return waiter.promise
-}
-
-type Params = Readonly<Record<string, JsonValue | undefined>>
-
-function field(params: Params, name: string): string {
-  const value = params[name]
-  if (typeof value !== "string" || !value) throw new Error(`${name} required`)
-  return value
-}
-
-async function serve(method: string, params: Params): Promise<JsonValue> {
-  switch (method) {
-    case "host/load": {
-      const ext = field(params, "ext")
-      await unload(ext)
-      const jit = params.jit === true
-      const deadlineMs = typeof params.deadlineMs === "number" && Number.isFinite(params.deadlineMs) && params.deadlineMs > 0 ? Math.floor(params.deadlineMs) : undefined
-      const bundledPath = typeof params.bundledPath === "string" && params.bundledPath ? params.bundledPath : undefined
-      const returnBundled = params.returnBundled === true
-      if (!jit) loaded.add(ext)
-      let builtScript: string | undefined
-      const resolveScript = async (): Promise<string> => {
-        if (bundledPath) {
-          try {
-            const cached = await Bun.file(bundledPath).text()
-            if (cached) return cached
-          } catch { /* cache miss; fall through to bundling */ }
-        }
-        const script = await bundleExtension(field(params, "entry"))
-        if (returnBundled) builtScript = script
-        return script
-      }
-      // Calls that arrive while the entry is bundled wait for it (the worker sees the load first).
-      const load = resolveScript().then(async (script) => {
-        if (!jit) {
-          await ask((seq) => ({ type: "load", seq, ext, script, ...(deadlineMs !== undefined ? { deadlineMs } : {}) }))
-          return
-        }
-        const thread: JitThread = new JitThread(ext, {
-          host: (call, hostMethod, hostParams) => askTui(ext, hostMethod, hostParams, { call, jit: thread }),
-          log: (line) => log(ext, line),
-        }, deadlineMs)
-        jits.set(ext, thread)
-        await thread.load(script)
-      })
-      loading.set(ext, load)
-      try {
-        await load
-      } catch (error) {
-        if (loading.get(ext) === load) {
-          loaded.delete(ext)
-          jits.get(ext)?.stop()
-          jits.delete(ext)
-        }
-        throw error
-      } finally {
-        if (loading.get(ext) === load) loading.delete(ext)
-      }
-      return builtScript !== undefined ? { bundled: builtScript } : null
-    }
-    case "host/unload": {
-      const ext = field(params, "ext")
-      await loading.get(ext)?.catch(() => undefined)
-      await unload(ext)
-      return null
-    }
-    case "ext/call": {
-      const ext = field(params, "ext")
-      await loading.get(ext)
-      const jit = jits.get(ext)
-      if (!jit && !loaded.has(ext)) throw new Error(`extension not loaded: ${ext}`)
-      const text = JSON.stringify(params.request ?? null)
-      const request = parseFrame(text)
-      if (!request.ok || !("method" in request.frame)) throw new Error(`request required${request.ok ? "" : `: ${request.message}`}`)
-      const id = request.frame.id
-      const response = jit ? await jit.call(id, text) : (await ask((seq) => ({ type: "call", seq, ext, id, request: text }))).response
-      // The VM's answer is untrusted: it must be one valid response frame.
-      const checked = parseFrame(response ?? "")
-      if (!checked.ok || "method" in checked.frame) throw new Error(`invalid extension response: ${checked.ok ? "not a response" : checked.message}`)
-      return { response: checked.frame as JsonValue }
-    }
-    default:
-      throw new Error(`method not found: ${method}`)
+let worker: Worker | undefined, nextSeq = 1, nextId = 1;
+const loaded = new Set<string>(), jits = new Map<string, JitThread>(), waiting = new Map<number, PromiseWithResolvers<{ response?: string }>>(), asked = new Map<RpcId, { call: number; jit?: JitThread }>(), loading = new Map<string, Promise<void>>(), inflight = new Set<Promise<void>>();
+const send = (f: RpcEnvelope): void => { process.stdout.write(encodeFrame(f)); }, log = (ext: string | undefined, line: string) => process.stderr.write(`${JSON.stringify(ext ? { ext, line } : { line })}\n`), askTui = (ext: string, method: string, params: Record<string, unknown>, target: { call: number; jit?: JitThread }) => { const id = `h${nextId++}`; asked.set(id, target); send({ jsonrpc: JSONRPC_VERSION, id, method, params: { ...params, ext } as JsonValue }); };
+const ask = (mk: (seq: number) => ToWorker) => {
+  if (!worker) { worker = new Worker(new URL("./worker.ts", import.meta.url)); worker.onmessage = ({ data: m }: MessageEvent<FromWorker>) => { if (m.type === "log") return log(m.ext, m.line); if (m.type === "host") return askTui(m.ext, m.method, m.params, { call: m.call }); const w = waiting.get(m.seq); waiting.delete(m.seq); if (m.error !== undefined) w?.reject(new Error(m.error)); else w?.resolve(m.response === undefined ? {} : { response: m.response }); }; worker.postMessage({ type: "prewarm" } satisfies ToWorker); }
+  const seq = nextSeq++, w = Promise.withResolvers<{ response?: string }>(); waiting.set(seq, w); worker.postMessage(mk(seq)); return w.promise;
+};
+type Params = Readonly<Record<string, JsonValue | undefined>>;
+const field = (p: Params, k: string) => { const v = p[k]; if (typeof v !== "string" || !v) throw new Error(`${k} required`); return v; }, unload = async (ext: string) => { jits.get(ext)?.stop(); jits.delete(ext); if (loaded.delete(ext)) await ask((seq) => ({ type: "unload", seq, ext })); };
+async function serve(method: string, p: Params): Promise<JsonValue> {
+  if (method === "host/load") {
+    const ext = field(p, "ext"); await unload(ext); const jit = p.jit === true, deadlineMs = typeof p.deadlineMs === "number" && Number.isFinite(p.deadlineMs) && p.deadlineMs > 0 ? Math.floor(p.deadlineMs) : undefined, cached = typeof p.bundledPath === "string" && p.bundledPath ? p.bundledPath : undefined; if (!jit) loaded.add(ext); let built: string | undefined;
+    const load = (async () => { let script = cached ? await Bun.file(cached).text().catch(() => "") : ""; if (!script) { script = await bundleExtension(field(p, "entry")); if (p.returnBundled === true) built = script; } if (!jit) { await ask((seq) => ({ type: "load", seq, ext, script, ...(deadlineMs !== undefined ? { deadlineMs } : {}) })); return; } const t: JitThread = new JitThread(ext, (call, m, ps) => askTui(ext, m, ps, { call, jit: t }), (l) => log(ext, l), deadlineMs); jits.set(ext, t); await t.load(script); })();
+    loading.set(ext, load); try { await load; } catch (e) { if (loading.get(ext) === load) { loaded.delete(ext); jits.get(ext)?.stop(); jits.delete(ext); } throw e; } finally { if (loading.get(ext) === load) loading.delete(ext); }
+    return built !== undefined ? { bundled: built } : null;
   }
-}
-
-async function unload(ext: string): Promise<void> {
-  jits.get(ext)?.stop()
-  jits.delete(ext)
-  if (loaded.delete(ext)) await ask((seq) => ({ type: "unload", seq, ext }))
-}
-
-function receive(frame: RpcEnvelope): void {
-  if (!("method" in frame)) {
-    // An answer to one of this host's fs requests.
-    if (frame.id === null) return
-    const target = asked.get(frame.id)
-    asked.delete(frame.id)
-    if (!target) return
-    const result = "error" in frame ? { error: frame.error.message } : { value: frame.result }
-    if (target.jit) target.jit.hostResult(target.call, result)
-    else worker?.postMessage({ type: "hostResult", call: target.call, ...result } satisfies ToWorker)
-    return
+  if (method === "host/unload") { const ext = field(p, "ext"); await loading.get(ext)?.catch(() => undefined); await unload(ext); return null; }
+  if (method === "ext/call") {
+    const ext = field(p, "ext"); await loading.get(ext); const jit = jits.get(ext); if (!jit && !loaded.has(ext)) throw new Error(`extension not loaded: ${ext}`);
+    const text = JSON.stringify(p.request ?? null), req = parseFrame(text); if (!req.ok || !("method" in req.frame)) throw new Error(`request required${req.ok ? "" : `: ${req.message}`}`);
+    const id = req.frame.id, res = jit ? await jit.call(id, text) : (await ask((seq) => ({ type: "call", seq, ext, id, request: text }))).response, checked = parseFrame(res ?? "");
+    if (!checked.ok || "method" in checked.frame) throw new Error(`invalid extension response: ${checked.ok ? "not a response" : checked.message}`);
+    return { response: checked.frame as JsonValue };
   }
-  // Every host method takes named parameters.
-  const params: Params = typeof frame.params === "object" && frame.params !== null && !Array.isArray(frame.params) ? frame.params as Params : {}
-  const served = serve(frame.method, params).then(
-    (result) => send({ jsonrpc: JSONRPC_VERSION, id: frame.id, result }),
-    (error: unknown) => send({ jsonrpc: JSONRPC_VERSION, id: frame.id, error: { code: -32000, message: error instanceof Error ? error.message : String(error) } }),
-  )
-  inflight.add(served)
-  void served.finally(() => inflight.delete(served))
+  throw new Error(`method not found: ${method}`);
 }
-
-const decoder = new TextDecoder()
-let buffer = ""
+const dec = new TextDecoder(); let buf = "";
 for await (const chunk of Bun.stdin.stream()) {
-  buffer += decoder.decode(chunk, { stream: true })
-  let newline: number
-  while ((newline = buffer.indexOf("\n")) >= 0) {
-    const line = buffer.slice(0, newline).replace(/\r$/, "")
-    buffer = buffer.slice(newline + 1)
-    if (!line) continue
-    const parsed = parseFrame(line)
-    if (!parsed.ok) {
-      process.stderr.write(`${JSON.stringify({ line: `host: dropped a frame: ${parsed.message}` })}\n`)
-      continue
-    }
-    receive(parsed.frame)
+  buf += dec.decode(chunk, { stream: true });
+  for (let nl: number; (nl = buf.indexOf("\n")) >= 0; ) {
+    const line = buf.slice(0, nl).replace(/\r$/, ""); buf = buf.slice(nl + 1); if (!line) continue;
+    const parsed = parseFrame(line); if (!parsed.ok) { log(undefined, `host: dropped a frame: ${parsed.message}`); continue; }
+    const f = parsed.frame;
+    if (!("method" in f)) { if (f.id === null) continue; const t = asked.get(f.id); asked.delete(f.id); if (!t) continue; const r = "error" in f ? { error: f.error.message } : { value: f.result }; if (t.jit) t.jit.hostResult(t.call, r); else worker?.postMessage({ type: "hostResult", call: t.call, ...r } satisfies ToWorker); }
+    else { const done = serve(f.method, typeof f.params === "object" && f.params !== null && !Array.isArray(f.params) ? f.params as Params : {}).then((result) => send({ jsonrpc: JSONRPC_VERSION, id: f.id, result }), (e: unknown) => send({ jsonrpc: JSONRPC_VERSION, id: f.id, error: { code: -32000, message: e instanceof Error ? e.message : String(e) } })); inflight.add(done); void done.finally(() => inflight.delete(done)); }
   }
-  if (buffer.length > MAX_FRAME_BYTES) {
-    process.stderr.write(`${JSON.stringify({ line: `host: frame exceeds ${MAX_FRAME_BYTES} bytes` })}\n`)
-    process.exit(1)
-  }
+  if (buf.length > MAX_FRAME_BYTES) { log(undefined, `host: frame exceeds ${MAX_FRAME_BYTES} bytes`); process.exit(1); }
 }
-// The TUI closed the channel: answer what is still running, then end (the worker would keep the process alive).
-await Promise.all(inflight)
-process.exit(0)
+await Promise.all(inflight); process.exit(0);

@@ -488,7 +488,7 @@ values. Set `[bundles."hya/network".webfetch]` and `enabled = false`
 to override just the external `webfetch.enabled` value.
 
 Native code receives the merged table as JSON through
-`HostCatalogReader::bundle_config(bundle_id)`. Bundle subprocesses receive
+`host.CatalogReader.BundleConfig`. Bundle subprocesses receive
 `HYA_BUNDLE_CONFIG_FILE`, which points to the external file or a private
 copy of the merged TOML when inline values or interpolation are applied.
 `HYA_BUNDLE_CONFIG_DIR` identifies the external file's directory.

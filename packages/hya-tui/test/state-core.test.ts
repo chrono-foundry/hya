@@ -1,0 +1,177 @@
+import { describe, expect, test } from "bun:test"
+import { HttpError, type MessageInfo, type ToolCallPart } from "../src/client"
+import { defaultSegments } from "../src/config/tuiConfig"
+import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageBlockGap, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, workingLineText } from "../src/state/store"
+
+describe("TranscriptOverlay and streaming projection merge", () => {
+  test("merges live deltas over persisted messages and prunes once projection finishes", () => {
+    const ov = new TranscriptOverlay("0")
+    const base: MessageInfo[] = [{ id: "m1", role: "ROLE_USER", parts: [{ id: "p1", text: { text: "hi" } }] }]
+    ov.apply({ seq: "1", messageStarted: { message: "m2", role: "ROLE_ASSISTANT" } })
+    ov.apply({ seq: "2", partStarted: { message: "m2", part: "p2", kind: "text" } })
+    ov.apply({ partAppended: { message: "m2", part: "p2", textDelta: "Hel" } })
+    ov.apply({ partAppended: { message: "m2", part: "p2", textDelta: "lo" } })
+    const merged = ov.messages(base)
+    expect(merged).toHaveLength(2)
+    expect(merged[1]?.parts?.[0]?.text?.text).toBe("Hello")
+
+    const persisted: MessageInfo[] = [
+      ...base,
+      { id: "m2", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_STOP", parts: [{ id: "p2", text: { text: "Hello" } }] },
+    ]
+    ov.prune(persisted)
+    expect(ov.knows("m2")).toBe(false)
+    expect(ov.messages(persisted)).toHaveLength(2)
+  })
+
+  test("handles tool state changes, reasoning deltas, part replacement, and liveLost", () => {
+    const ov = new TranscriptOverlay("0")
+    ov.apply({ seq: "1", messageStarted: { message: "m1", role: "ROLE_USER" } })
+    ov.apply({ seq: "2", messageStarted: { message: "m2", role: "ROLE_ASSISTANT" } })
+    ov.apply({ seq: "3", partStarted: { message: "m2", part: "r1", kind: "reasoning" } })
+    ov.apply({ partAppended: { message: "m2", part: "r1", textDelta: "think..." } })
+    ov.apply({ seq: "4", partStarted: { message: "m2", part: "tc1", kind: "tool_call", tool: "read", callId: "c1" } })
+    ov.apply({ seq: "5", toolStateChanged: { message: "m2", part: "tc1", state: "TOOL_EXECUTION_STATE_OK" } })
+    ov.markLiveLost()
+    ov.apply({ partAppended: { message: "m2", part: "r1", textDelta: "ignored-ephemeral" } })
+    ov.apply({ seq: "6", messageFinished: { message: "m2", finish: "FINISH_REASON_STOP" } })
+    const merged = ov.messages([])
+    expect(merged[1]?.parts?.some((p) => p.reasoning?.text === "think...")).toBe(true)
+    expect(merged[1]?.parts?.some((p) => p.toolCall?.tool === "read")).toBe(true)
+    expect(ov.turnEnd("m1")?.finish).toBe("FINISH_REASON_STOP")
+  })
+})
+
+describe("Tool cards, diffs, skill blocks, and transcript views", () => {
+  test("toolCard renders edit diff, duration, clipping, and toggle helpers", () => {
+    const tc: ToolCallPart = {
+      callId: "c1",
+      tool: "edit",
+      state: "TOOL_EXECUTION_STATE_OK",
+      inputJson: JSON.stringify({ path: "src/a.ts" }),
+      outputJson: JSON.stringify({ diff: "@@ -1 +1 @@\n-old\n+new" }),
+      durationMs: "1200",
+    }
+    const card = toolCard(tc)
+    expect(card.tool).toBe("edit")
+    expect(card.status).toBe("done")
+    expect(card.duration).toBe("1.2s")
+    expect(toolStatus("TOOL_EXECUTION_STATE_RUNNING")).toBe("running")
+    expect(diffLines("-a\n+b\n c").map((l) => l.tone)).toEqual(["remove", "add", "muted"])
+    expect(formatDuration(850)).toBe("850ms")
+    expect(formatDuration(2500)).toBe("2.5s")
+    expect(clipLines([{ text: "1", tone: "fg" }, { text: "2", tone: "fg" }, { text: "3", tone: "fg" }], 2)).toHaveLength(2)
+    expect(partialField('{"command":"ls -la', "command")).toBe("ls -la")
+    expect(toolExpanded({ tools: undefined, toolToggles: new Map([["b1", true]]) }, { kind: "tool", id: "b1", card })).toBe(true)
+    expect(reasoningExpanded({ thinking: true, reasoningToggles: new Map() }, "r1")).toBe(true)
+    expect(reasoningLabel({ kind: "reasoning", id: "r1", text: "a b", words: 2, active: false }, false)).toContain("2 words")
+  })
+
+  test("parseSkillBlock recognizes skill tags and transcriptViews formats messages, queued, and dividers", () => {
+    const skill = parseSkillBlock('<skill name="review" location="/a/SKILL.md">\nbody\n</skill>')
+    expect(skill?.name).toBe("review")
+    expect(skillBlockLabel(skill!, false)).toContain("review")
+
+    const msgs: MessageInfo[] = [
+      { id: "m1", role: "ROLE_USER", parts: [{ id: "p1", text: { text: "Hello" } }] },
+      { id: "m2", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_STOP", parts: [{ id: "p2", text: { text: "Hi there" } }] },
+    ]
+    const v1 = messageView(msgs[0]!, { agent: "build", model: "a/m" })
+    const v2 = messageView(msgs[1]!, { agent: "build", model: "a/m" })
+    expect(v1.role).toBe("user")
+    expect(lastReplyText([v1, v2])).toBe("Hi there")
+    expect(queuedView({ id: 1, session: "s1", text: "next", state: "queued" }).queued).toBe(true)
+    expect(dividerView({ id: "d1", text: "compacted" }).role).toBe("divider")
+    expect(compactedMarker).toBe("HYA_COMPACTED_CONTEXT")
+    expect(finishNotice({ id: "m3", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_LENGTH", parts: [] })?.kind).toBe("length")
+    expect(messageBlockGap(v1.blocks[0], v2.blocks[0]!)).toBe(true)
+
+    const store = createAppStore()
+    store.set("messages", msgs)
+    expect(transcriptViews(store.state).length).toBeGreaterThanOrEqual(2)
+  })
+})
+
+describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => {
+  test("ScrollFollow tracks auto-follow and detaches when user scrolls up", () => {
+    const sf = new ScrollFollow()
+    expect(atBottom({ scrollTop: 90, scrollHeight: 100, viewportHeight: 10 })).toBe(true)
+    expect(sf.observe({ scrollTop: 90, scrollHeight: 100, viewportHeight: 10 })).toEqual({ atBottom: true, unseen: false })
+    expect(sf.observe({ scrollTop: 20, scrollHeight: 100, viewportHeight: 10 }).atBottom).toBe(false)
+    expect(sf.observe({ scrollTop: 20, scrollHeight: 120, viewportHeight: 10 }).unseen).toBe(true)
+    expect(sf.observe({ scrollTop: 110, scrollHeight: 120, viewportHeight: 10 })).toEqual({ atBottom: true, unseen: false })
+    sf.reset()
+  })
+
+  test("formatting, tokens, context bar, statusline elision, and dock rows", () => {
+    expect(stripTerminalControls("a\x1b[31mb\x07c")).toBe("ab c")
+    expect(errorLine(new HttpError(500, "GET", "/v2/x", "fail\nmore"))).toBe("fail")
+    expect(truncate("abcdef", 4)).toBe("abc…")
+    expect(truncateStart("abcdef", 4)).toBe("…def")
+    expect(secretMask(4)).toContain("••••")
+    expect(formatTokens(1500)).toBe("1.5k")
+    expect(promptTokens({ input: "100", cacheRead: "50", cacheWrite: "25" })).toBe(175)
+    expect(sessionTokens({ input: "100", output: "200", reasoning: "50" })).toBe(300)
+    expect(contextBar(50, 5)).toHaveLength(5)
+    expect(modelReference({ id: "s1", agent: "a", workdir: "/w", model: { providerId: "a", modelId: "m" } })).toBe("a/m")
+    expect(modelEffortLabel({ id: "s1", agent: "a", workdir: "/w", model: { providerId: "a", modelId: "m" }, effectiveEffort: "high" })).toBe("a/m:high")
+    expect(relativeTime(new Date(Date.now() - 60_000).toISOString())).toBeTruthy()
+    expect(mainTitle("chat")).toBe("Chat")
+
+    const store = createAppStore()
+    store.set("serverUrl", "http://127.0.0.1:4096")
+    store.set("models", [{ id: "a/m", displayName: "M", contextLimit: "100000" }])
+    store.set("selected", { id: "s1", agent: "a", workdir: "/w", model: { providerId: "a", modelId: "m" } })
+    store.set("todos", [{ id: "1", content: "Write tests", status: "TODO_STATUS_IN_PROGRESS" }])
+    store.set("structure", { ...store.state.structure, todos: { enabled: true, max_rows: 3 } })
+    expect(shownServer(store.state, "fb")).toContain("4096")
+    expect(contextUsage(store.state)).toBeUndefined()
+    const sl = statusLine(store.state, defaultSegments, 120)
+    expect(statusLineText(sl, 120)).toBeTruthy()
+    expect(fitStatusLine(sl.left, 40)).toBeDefined()
+    expect(borderInfoText(store.state, ["model", "mode"], 80)).toBeDefined()
+    expect(statusLineShown(store.state, 120)).toBe(true)
+    expect(bandRule(store.state, 40)).toContain("─")
+    expect(todoDockRows(store.state, 60).length).toBeGreaterThan(0)
+    expect(childDockRows(store.state)).toEqual([])
+    expect(dockRowCount(store.state, 60)).toBeGreaterThan(0)
+  })
+
+  test("activity text, working line, and startupLines formatting", () => {
+    const store = createAppStore()
+    store.set("selected", { id: "s1", agent: "a", workdir: "/w" })
+    store.set("running", true)
+    store.set("turnStartedAt", Date.now() - 5000)
+    expect(formatElapsed(5000)).toBe("0:05")
+    expect(activityText(store.state)).toBeTruthy()
+    expect(workingLineText(store.state, Date.now())).toContain("0:05")
+
+    const lines = startupLines(
+      {
+        contextFiles: [{ path: "/work/AGENTS.md", scope: "project" }],
+        skills: [{ name: "review", source: "workspace" }],
+        commands: [{ name: "help", description: "Help" }],
+        mcp: [{ name: "docs", state: "MCP_SERVER_STATE_CONNECTED" }],
+        bundles: [{ id: "hya/core", state: "active", enabled: true }],
+        extensions: [],
+        notices: ["Tip"],
+      },
+      { resources: "full", quiet: false, sections: ["context", "skills", "commands", "mcp", "bundles", "extensions"] },
+      100,
+    )
+    expect(lines.some((l) => l.text.includes("AGENTS.md"))).toBe(true)
+    expect(lines.some((l) => l.text.includes("review"))).toBe(true)
+  })
+
+  test("createAppStore updates reactive fields, notices, messages, and completionContext", () => {
+    const store = createAppStore()
+    store.set("status", "ready")
+    expect(store.state.status).toBe("ready")
+    store.addTranscriptNotice("hello notice")
+    expect(store.state.dividers.length).toBe(1)
+    store.set("selected", { id: "s1", agent: "a", workdir: "/w" })
+    store.prependMessages("s1", [{ id: "m0", role: "ROLE_USER", parts: [] }], { hasOlder: false })
+    expect(store.state.messages.map((m) => m.id)).toEqual(["m0"])
+    expect(store.completionContext().panes?.length).toBeGreaterThan(0)
+  })
+})

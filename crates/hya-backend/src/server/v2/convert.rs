@@ -1,0 +1,927 @@
+//! Conversions between `hya_domain` and `hya.v2` wire types, plus event replay and SSE/gRPC streaming.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures::{Stream, StreamExt};
+use hya_api::protobuf::{
+    ListValue, Struct as PbStruct, Timestamp, Value as PbValue, value::Kind as PbKind,
+};
+use hya_api::v2::{self as pb, stream_event::Payload as P, stream_frame::Frame as SF};
+use hya_native_v3_wire::domain::projection::{MessageProjection, PartProjection, Projection};
+use hya_native_v3_wire::domain::{
+    Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, MessageId, PartId, Role,
+    SessionId, SessionKind, TokenUsage, ToolPartState,
+};
+use serde_json::Value as J;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
+
+use super::{QMap, V2Error, enum_i32, ep, parse_session, query_request};
+use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
+use crate::server::pending::PendingEvent;
+use crate::server::runtime::{SessionListNotice, WatchGuard, is_temp_chat};
+use crate::server::{ServerState, rlock, wlock};
+
+pub(crate) fn finish_reason(f: FinishReason) -> i32 {
+    use pb::FinishReason as R;
+    enum_i32!(f; FinishReason::Stop => R::Stop, FinishReason::ToolCalls => R::ToolCalls, FinishReason::Length => R::Length, FinishReason::Cancelled => R::Cancelled, FinishReason::Error => R::Error)
+}
+pub(crate) fn finish_cause(c: Option<FinishCause>) -> i32 {
+    use {FinishCause as F, pb::FinishCause as C};
+    enum_i32!(c; None => C::Unspecified, Some(F::UserCancel) => C::UserCancel, Some(F::Shutdown) => C::Shutdown, Some(F::LeaderFailed) => C::LeaderFailed, Some(F::Interrupted) => C::Interrupted, Some(F::ProviderError) => C::ProviderError, Some(F::Archived) => C::Archived, Some(F::Other) => C::Other)
+}
+pub(crate) fn wire_role(r: Role) -> i32 {
+    use pb::Role as R;
+    enum_i32!(r; Role::User => R::User, Role::Assistant => R::Assistant, Role::System => R::System)
+}
+
+fn opt_str<T: ToString>(v: Option<&T>) -> String {
+    v.map(ToString::to_string).unwrap_or_default()
+}
+fn json_text(v: &J) -> String {
+    if v.is_null() {
+        String::new()
+    } else {
+        v.to_string()
+    }
+}
+fn tool_err_code(v: Option<&J>) -> String {
+    v.and_then(|v| v.pointer("/error/type"))
+        .and_then(J::as_str)
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+fn tool_call_part(st: &ToolPartState) -> pb::ToolCallPart {
+    use {ToolPartState as S, pb::ToolExecutionState as E};
+    let state = enum_i32!(st; S::Pending {..} => E::Pending, S::Running {..} => E::Running, S::Completed {..} => E::Ok, S::Error {..} => E::Error);
+    let mut p = pb::ToolCallPart {
+        state,
+        ..Default::default()
+    };
+    match st {
+        S::Pending { input } | S::Running { input } => p.input_json = json_text(input),
+        S::Completed {
+            input,
+            output,
+            time_ms,
+        } => {
+            (p.input_json, p.output_json, p.duration_ms) =
+                (json_text(input), output.to_string(), *time_ms);
+        }
+        S::Error {
+            input,
+            message,
+            value,
+        } => {
+            (p.input_json, p.error_code, p.error_message) = (
+                json_text(input),
+                tool_err_code(value.as_ref()),
+                message.clone(),
+            );
+        }
+    }
+    p
+}
+
+pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) -> pb::SessionInfo {
+    let s = &proj.session;
+    let exts = (!proj.extensions.is_empty()).then(|| {
+        to_struct(J::Object(
+            proj.extensions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ))
+    });
+    let usage = (!s.usage.is_empty()).then(|| {
+        let t = s.usage.total();
+        pb::TokenUsage {
+            input: t.input,
+            output: t.output,
+            reasoning: t.reasoning,
+            cache_read: t.cache_read,
+            cache_write: t.cache_write,
+            reasoning_unknown: t.reasoning_unknown_output > 0,
+        }
+    });
+    let forked_from = s.forked_from.map(|src| pb::ForkSource {
+        session: src.to_string(),
+        message_id: opt_str(s.forked_before.as_ref()),
+    });
+    let revert = s.revert.as_ref().map(|r| pb::SessionRevert {
+        message_id: r.message.to_string(),
+        text: r
+            .hidden
+            .first()
+            .map(|m| message_text(&m.parts))
+            .unwrap_or_default(),
+        hidden_messages: u32::try_from(r.hidden.len()).unwrap_or(u32::MAX),
+        files: r.files.iter().map(reverted_file).collect(),
+    });
+    pb::SessionInfo {
+        id: opt_str(s.id.as_ref()),
+        parent: opt_str(s.parent.as_ref()),
+        title: s.title.clone().unwrap_or_default(),
+        agent: opt_str(s.agent.as_ref()),
+        model: s
+            .model
+            .as_ref()
+            .and_then(|m| super::catalog::model_ref(&m.to_string())),
+        workdir: s.workdir.clone().unwrap_or_default(),
+        time_created: timestamp(started_ms),
+        time_updated: timestamp(updated_ms),
+        last_seq: proj.last_seq,
+        extensions: exts,
+        usage,
+        forked_from,
+        revert,
+        archived: s.is_archived(),
+        archived_at: s.archived_at_millis().and_then(timestamp),
+        ephemeral: s.ephemeral,
+        temp_chat: is_temp_chat(s.metadata.as_ref()),
+        project_id: opt_str(s.project.as_ref()),
+        kind: enum_i32!(s.kind; SessionKind::Project => pb::SessionKind::Project, SessionKind::Temporary => pb::SessionKind::Temporary),
+        effort_source: pb::EffortSource::None as i32,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn message_text(parts: &[PartProjection]) -> String {
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            PartProjection::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+pub(crate) fn reverted_file(f: &FileRestore) -> pb::RevertedFile {
+    let (action, reason) = match (&f.error, &f.restored) {
+        (Some(e), _) => ("failed", e.clone()),
+        (None, FileState::Omitted { reason, .. }) => ("skipped", reason.clone()),
+        (None, r) if *r == f.saved => ("unchanged", String::new()),
+        (None, FileState::Absent) => ("deleted", String::new()),
+        (None, FileState::Stored { .. }) => ("restored", String::new()),
+    };
+    pb::RevertedFile {
+        path: f.path.clone(),
+        action: action.into(),
+        reason,
+    }
+}
+pub(crate) fn timestamp(ms: i64) -> Option<Timestamp> {
+    Some(Timestamp {
+        seconds: ms.div_euclid(1000),
+        nanos: (ms.rem_euclid(1000) * 1_000_000) as i32,
+    })
+}
+pub(crate) fn to_struct(v: J) -> PbStruct {
+    let map = match v {
+        J::Object(m) => m,
+        _ => Default::default(),
+    };
+    PbStruct {
+        fields: map.into_iter().map(|(k, v)| (k, to_pb_value(v))).collect(),
+    }
+}
+pub(crate) fn to_pb_value(v: J) -> PbValue {
+    let kind = match v {
+        J::Null => PbKind::NullValue(0),
+        J::Bool(b) => PbKind::BoolValue(b),
+        J::Number(n) => PbKind::NumberValue(n.as_f64().unwrap_or(0.0)),
+        J::String(s) => PbKind::StringValue(s),
+        J::Array(a) => PbKind::ListValue(ListValue {
+            values: a.into_iter().map(to_pb_value).collect(),
+        }),
+        J::Object(m) => PbKind::StructValue(to_struct(J::Object(m))),
+    };
+    PbValue { kind: Some(kind) }
+}
+pub(crate) fn from_struct(v: &PbStruct) -> J {
+    serde_json::to_value(v).unwrap_or_else(|_| J::Object(Default::default()))
+}
+pub(crate) fn token_usage(t: &TokenUsage) -> pb::TokenUsage {
+    pb::TokenUsage {
+        input: t.input,
+        output: t.output,
+        reasoning: t.reasoning,
+        cache_read: t.cache_read,
+        cache_write: t.cache_write,
+        reasoning_unknown: t.reasoning_unknown,
+    }
+}
+fn attachment_parts(files: &[J]) -> Vec<pb::PartInfo> {
+    attachments::recorded_attachments(files)
+        .into_iter()
+        .map(|a| {
+            let att = pb::AttachmentPart {
+                name: a.name,
+                mime: a.mime,
+                data: Vec::new(),
+                path: a.path.unwrap_or_default(),
+                size: a.size,
+            };
+            pb::PartInfo {
+                id: a.part,
+                kind: Some(pb::part_info::Kind::Attachment(att)),
+            }
+        })
+        .collect()
+}
+pub(crate) fn message(m: &MessageProjection) -> pb::MessageInfo {
+    use pb::part_info::Kind as K;
+    let map_part = |p: &PartProjection| {
+        let (id, kind) = match p {
+            PartProjection::Text { id, text } => {
+                (id.to_string(), K::Text(pb::TextPart { text: text.clone() }))
+            }
+            PartProjection::Reasoning {
+                id, text, reason, ..
+            } => (
+                id.to_string(),
+                K::Reasoning(pb::ReasoningPart {
+                    text: text.clone(),
+                    variant: reason.clone().unwrap_or_default(),
+                }),
+            ),
+            PartProjection::Tool {
+                id,
+                call,
+                name,
+                state,
+                ..
+            } => {
+                let mut t = tool_call_part(state);
+                (t.call_id, t.tool) = (call.to_string(), name.to_string());
+                (id.to_string(), K::ToolCall(t))
+            }
+        };
+        pb::PartInfo {
+            id,
+            kind: Some(kind),
+        }
+    };
+    let parts = m
+        .parts
+        .iter()
+        .map(map_part)
+        .chain(attachment_parts(&m.files))
+        .collect();
+    let error = m.error.as_ref().map(|e| pb::MessageError {
+        code: e.code.clone(),
+        message: e.message.clone(),
+    });
+    pb::MessageInfo {
+        id: m.id.to_string(),
+        session: String::new(),
+        role: wire_role(m.role),
+        agent: opt_str(m.agent.as_ref()),
+        model: opt_str(m.served_model()),
+        finish: m.finish.map(finish_reason).unwrap_or(0),
+        parts,
+        time_created: m.time_created.and_then(timestamp),
+        time_updated: m.time_updated.and_then(timestamp),
+        finish_cause: finish_cause(m.cause),
+        error,
+        usage: m
+            .usage
+            .as_ref()
+            .map(|u| u.tokens)
+            .or(m.tokens)
+            .as_ref()
+            .map(token_usage),
+        round_usage: m.usage.as_ref().map(|u| token_usage(&u.last_round)),
+    }
+}
+
+fn tool_state_ev(
+    m: &MessageId,
+    p: &PartId,
+    call: String,
+    state: pb::ToolExecutionState,
+) -> pb::ToolStateChanged {
+    pb::ToolStateChanged {
+        message: m.to_string(),
+        part: p.to_string(),
+        call_id: call,
+        state: state as i32,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
+    use pb::ToolExecutionState as E;
+    macro_rules! supd {
+        ($f:ident: $v:expr) => {
+            P::SessionUpdated(pb::SessionUpdated {
+                $f: Some($v),
+                ..Default::default()
+            })
+        };
+    }
+    let ps = |m: &MessageId, p: &PartId, k: &str| pb::PartStarted {
+        message: m.to_string(),
+        part: p.to_string(),
+        kind: k.into(),
+        ..Default::default()
+    };
+    let payload = match &env.event {
+        Event::SessionCreated {
+            agent,
+            model,
+            workdir,
+            parent,
+            ..
+        } => P::SessionStarted(pb::SessionStarted {
+            agent: agent.to_string(),
+            model: model.to_string(),
+            workdir: workdir.clone(),
+            parent: opt_str(parent.as_ref()),
+        }),
+        Event::SessionTitled { title, .. } => supd!(title: title.clone()),
+        Event::AgentSwitched { agent, .. } => supd!(agent: agent.to_string()),
+        Event::ModelSwitched { model, .. } => supd!(model: model.to_string()),
+        Event::SessionPermissionModeSet { mode, .. } => supd!(permission_mode: mode.clone()),
+        Event::SessionArchived { .. } | Event::SessionUnarchived { .. } => {
+            supd!(archived: matches!(env.event, Event::SessionArchived { .. }))
+        }
+        Event::MessageStarted {
+            message,
+            role,
+            agent,
+            model,
+            ..
+        } => P::MessageStarted(pb::MessageStarted {
+            message: message.to_string(),
+            role: wire_role(*role),
+            agent: opt_str(agent.as_ref()),
+            model: opt_str(model.as_ref()),
+        }),
+        Event::MessageFinished {
+            message,
+            finish,
+            cause,
+            ..
+        } => P::MessageFinished(pb::MessageFinished {
+            message: message.to_string(),
+            finish: finish_reason(*finish),
+            usage: None,
+            cause: finish_cause(*cause),
+        }),
+        Event::TextStart { message, part, .. } => P::PartStarted(ps(message, part, "text")),
+        Event::ReasoningStart { message, part, .. } => {
+            P::PartStarted(ps(message, part, "reasoning"))
+        }
+        Event::ToolInputStart {
+            message,
+            part,
+            call,
+            name,
+            ..
+        } => P::PartStarted(pb::PartStarted {
+            tool: name.to_string(),
+            call_id: call.to_string(),
+            ..ps(message, part, "tool_call")
+        }),
+        Event::TextDelta {
+            message,
+            part,
+            delta,
+            ..
+        }
+        | Event::ReasoningDelta {
+            message,
+            part,
+            delta,
+            ..
+        }
+        | Event::ToolInputDelta {
+            message,
+            part,
+            delta,
+            ..
+        } => P::PartAppended(pb::PartAppended {
+            message: message.to_string(),
+            part: part.to_string(),
+            text_delta: delta.clone(),
+        }),
+        Event::TextReplace {
+            message,
+            part,
+            text,
+            ..
+        }
+        | Event::ReasoningReplace {
+            message,
+            part,
+            text,
+            ..
+        } => P::PartReplaced(pb::PartReplaced {
+            message: message.to_string(),
+            part: part.to_string(),
+            text: text.clone(),
+        }),
+        Event::TextEnd { message, part, .. } | Event::ReasoningEnd { message, part, .. } => {
+            P::PartCompleted(pb::PartCompleted {
+                message: message.to_string(),
+                part: part.to_string(),
+            })
+        }
+        Event::ToolCallRequested {
+            message,
+            part,
+            call,
+            name,
+            input,
+            ..
+        } => {
+            let mut t = tool_state_ev(message, part, call.to_string(), E::Running);
+            (t.input_json, t.tool) = (input.to_string(), name.to_string());
+            P::ToolStateChanged(t)
+        }
+        Event::ToolPartUpdated {
+            message,
+            part,
+            state,
+            ..
+        } => {
+            let f = tool_call_part(state);
+            P::ToolStateChanged(pb::ToolStateChanged {
+                message: message.to_string(),
+                part: part.to_string(),
+                state: f.state,
+                error_code: f.error_code,
+                error_message: f.error_message,
+                input_json: f.input_json,
+                output_json: f.output_json,
+                duration_ms: f.duration_ms,
+                ..Default::default()
+            })
+        }
+        Event::ToolResult {
+            message,
+            part,
+            call,
+            output,
+            time_ms,
+            ..
+        } => {
+            let mut t = tool_state_ev(message, part, call.to_string(), E::Ok);
+            (t.output_json, t.duration_ms) = (output.to_string(), *time_ms);
+            P::ToolStateChanged(t)
+        }
+        Event::ToolError {
+            message,
+            part,
+            call,
+            message_text,
+            value,
+            ..
+        } => {
+            let mut t = tool_state_ev(message, part, call.to_string(), E::Error);
+            (t.error_code, t.error_message) = (tool_err_code(value.as_ref()), message_text.clone());
+            P::ToolStateChanged(t)
+        }
+        Event::Error {
+            code,
+            message: text,
+            failed_message,
+            ..
+        } => P::ErrorReported(pb::ErrorReported {
+            message: opt_str(failed_message.as_ref()),
+            code: code.clone(),
+            error_message: text.clone(),
+        }),
+        Event::ContextCompacted {
+            strategy,
+            message,
+            folded_count,
+            threshold,
+            ..
+        } => P::CompactionApplied(pb::CompactionApplied {
+            until_seq: env.seq.0,
+            strategy: strategy.as_str().into(),
+            message: message.to_string(),
+            folded_count: *folded_count,
+            manual: *threshold == 0,
+        }),
+        Event::UsageRecorded {
+            message,
+            model,
+            tokens,
+            ..
+        } => P::TokensRecorded(pb::TokensRecorded {
+            message: opt_str(message.as_ref()),
+            usage: Some(token_usage(tokens)),
+            model: model.to_string(),
+        }),
+        Event::TodosUpdated { todos, .. } => P::TodoUpdated(pb::TodoUpdated {
+            items: super::extra::todo_list(todos).items,
+        }),
+        Event::SessionReverted { message, files, .. } => P::SessionReverted(pb::SessionReverted {
+            message_id: message.to_string(),
+            undone: false,
+            files: files.iter().map(reverted_file).collect(),
+        }),
+        Event::SessionUnreverted { files, .. } => P::SessionReverted(pb::SessionReverted {
+            message_id: String::new(),
+            undone: true,
+            files: files.iter().map(reverted_file).collect(),
+        }),
+        Event::PartDeleted { message, part, .. } => P::PartDeleted(pb::PartDeleted {
+            message: message.to_string(),
+            part: part.to_string(),
+        }),
+        Event::UserPromptContextRecorded { message, files, .. } => {
+            let parts = attachment_parts(files);
+            if parts.is_empty() {
+                return None;
+            }
+            P::PartsAdded(pb::PartsAdded {
+                message: message.to_string(),
+                parts,
+            })
+        }
+        Event::Extension {
+            session,
+            bundle,
+            kind,
+            payload,
+        } => P::ExtensionEvent(pb::ExtensionEvent {
+            session_id: session.to_string(),
+            bundle: bundle.clone(),
+            kind: kind.clone(),
+            payload: Some(to_pb_value(payload.clone())),
+        }),
+        _ => return None,
+    };
+    Some(pb::StreamEvent {
+        seq: env.seq.0,
+        session: opt_str(env.event.session().as_ref()),
+        time_recorded: timestamp(env.ts_millis),
+        payload: Some(payload),
+    })
+}
+
+// --- Event Hub, Replay, SSE & gRPC Stream ---
+
+#[derive(Clone, Default)]
+pub(crate) struct FrameHub {
+    parents: Arc<RwLock<HashMap<SessionId, Option<SessionId>>>>,
+}
+impl FrameHub {
+    pub(crate) fn record_parent(&self, s: SessionId, p: Option<SessionId>) {
+        wlock(&self.parents).insert(s, p);
+    }
+    pub(crate) fn forget_sessions(&self, sessions: &[SessionId]) {
+        let mut p = wlock(&self.parents);
+        for s in sessions {
+            p.remove(s);
+        }
+    }
+    async fn resolve_parent(
+        &self,
+        st: &ServerState,
+        session: SessionId,
+    ) -> Option<Option<SessionId>> {
+        if let Some(&p) = rlock(&self.parents).get(&session) {
+            return Some(p);
+        }
+        let p = match st.store().cached_parent(session) {
+            Some(p) => p,
+            None => {
+                let proj = st.engine.read_projection_shared(session).await.ok()?;
+                proj.session.id?;
+                proj.session.parent
+            }
+        };
+        wlock(&self.parents).entry(session).or_insert(p);
+        Some(p)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StreamScope {
+    Global {
+        interactions_only: bool,
+    },
+    Session {
+        session: SessionId,
+        descendants: bool,
+    },
+}
+
+ep!(path_q list_events(st, id, "session" => req: pb::ListEventsRequest) -> pb::ListEventsResponse {
+    let session = parse_session(&req.session)?;
+    st.require_session(session).await?;
+    let envs = st.store().replay_page(session, req.since_seq, req.limit).await?;
+    let (mut events, mut raw_envelopes, mut next_seq) = (Vec::new(), Vec::new(), req.since_seq);
+    for env in envs {
+        next_seq = next_seq.max(env.seq.0);
+        if let Some(ev) = stream_event(&env) { events.push(ev); }
+        if req.include_raw && let Ok(line) = serde_json::to_string(&env) { raw_envelopes.push(line); }
+    }
+    pb::ListEventsResponse { session: session.to_string(), events, next_seq, raw_envelopes }
+});
+
+pub(super) async fn stream_session(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<QMap>,
+) -> Result<Response, V2Error> {
+    let req: pb::StreamSessionEventsRequest = query_request(&[("session", &id)], &q)?;
+    let session = parse_session(&req.session)?;
+    let w = st
+        .watchers
+        .try_watch(session)
+        .ok_or_else(|| V2Error::session_not_found(&req.session))?;
+    st.require_session(session).await?;
+    Ok(sse(
+        st,
+        StreamScope::Session {
+            session,
+            descendants: req.include_descendants,
+        },
+        req.since_seq,
+        Some(w),
+    )
+    .into_response())
+}
+
+pub(super) async fn stream_global(
+    State(st): State<ServerState>,
+    Query(q): Query<QMap>,
+) -> Result<Response, V2Error> {
+    let req: pb::StreamGlobalEventsRequest = query_request(&[], &q)?;
+    Ok(sse(
+        st,
+        StreamScope::Global {
+            interactions_only: req.interactions_only,
+        },
+        req.since_seq,
+        None,
+    )
+    .into_response())
+}
+
+fn sse(
+    st: ServerState,
+    scope: StreamScope,
+    since_seq: u64,
+    watching: Option<WatchGuard>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let stream = frame_stream(st, scope, since_seq, watching).map(|f| {
+        Ok(SseEvent::default()
+            .json_data(&f)
+            .unwrap_or_else(|e| SseEvent::default().event("error").data(e.to_string())))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+struct SubState {
+    st: ServerState,
+    scope: StreamScope,
+    since_seq: u64,
+    _watching: Option<WatchGuard>,
+    closed: Pin<Box<dyn Future<Output = ()> + Send>>,
+    bus: Receiver<Envelope>,
+    perms: Receiver<PendingEvent>,
+    quests: Receiver<PendingEvent>,
+    grants: Receiver<SessionGrantChange>,
+    catalogs: Receiver<J>,
+    projects: Receiver<()>,
+    sessions: Receiver<SessionListNotice>,
+    open: [bool; 7],
+    done: bool,
+}
+
+async fn handle_pending(
+    st: &ServerState,
+    scope: StreamScope,
+    since: u64,
+    open: &mut bool,
+    res: Result<PendingEvent, RecvError>,
+) -> Option<pb::StreamFrame> {
+    match res {
+        Ok(ev) => matches_interaction(st, scope, &ev)
+            .await
+            .then(|| interaction_frame(ev)),
+        Err(RecvError::Lagged(_)) => Some(resync_frame(since)),
+        Err(RecvError::Closed) => {
+            *open = false;
+            None
+        }
+    }
+}
+
+pub(crate) fn frame_stream(
+    st: ServerState,
+    scope: StreamScope,
+    since_seq: u64,
+    watching: Option<WatchGuard>,
+) -> impl Stream<Item = pb::StreamFrame> {
+    let g = matches!(scope, StreamScope::Global { .. });
+    let sub = SubState {
+        closed: Box::pin(st.streams.closed()),
+        bus: st.engine.bus().subscribe_stream(),
+        perms: st.permission_requests.subscribe(),
+        quests: st.question_requests.subscribe(),
+        grants: st.engine.subscribe_session_grants(),
+        catalogs: st.catalog_updates.subscribe(),
+        projects: st.projects_updates.subscribe(),
+        sessions: st.session_list.subscribe(),
+        open: [true, true, true, true, true, g, g],
+        done: false,
+        st,
+        scope,
+        since_seq,
+        _watching: watching,
+    };
+    futures::stream::unfold(sub, |mut s| async move {
+        if s.done {
+            return None;
+        }
+        loop {
+            let out: Option<pb::StreamFrame> = tokio::select! {
+                biased;
+                () = &mut s.closed => {
+                    s.done = true;
+                    return s.st.streams.reason().map(|r| (notice_frame("", P::ServerStopping(pb::ServerStopping { reason: r.as_str().into() })), s));
+                }
+                res = s.catalogs.recv(), if s.open[4] => match res {
+                    Ok(v) => Some(catalog_frame(&v)),
+                    Err(RecvError::Lagged(_)) => Some(catalog_frame(&J::Null)),
+                    Err(RecvError::Closed) => { s.open[4] = false; None }
+                },
+                res = s.projects.recv(), if s.open[5] => match res {
+                    Ok(()) | Err(RecvError::Lagged(_)) => Some(notice_frame("", P::ProjectsUpdated(pb::ProjectsUpdated {}))),
+                    Err(RecvError::Closed) => { s.open[5] = false; None }
+                },
+                res = s.sessions.recv(), if s.open[6] => match res {
+                    Ok(n) => Some(session_list_frame(n)),
+                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                    Err(RecvError::Closed) => { s.open[6] = false; None }
+                },
+                res = s.perms.recv(), if s.open[1] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[1], res).await,
+                res = s.quests.recv(), if s.open[2] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[2], res).await,
+                res = s.grants.recv(), if s.open[3] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[3], res.map(PendingEvent::SessionGrantChanged)).await,
+                res = s.bus.recv(), if s.open[0] => match res {
+                    Ok(env) => {
+                        if let Event::SessionCreated { session, parent, .. } = &env.event {
+                            s.st.frames.record_parent(*session, *parent);
+                        }
+                        let ok = !(env.seq.0 > 0 && env.seq.0 <= s.since_seq) && match s.scope {
+                            StreamScope::Session { session, .. } => env.event.session() == Some(session),
+                            StreamScope::Global { interactions_only: false } => true,
+                            StreamScope::Global { interactions_only: true } => env.seq.0 > 0 && is_root_list_event(&s.st, &env.event).await,
+                        };
+                        if ok { stream_event(&env).map(|ev| pb::StreamFrame { frame: Some(SF::Event(ev)) }) } else { None }
+                    }
+                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                    Err(RecvError::Closed) => { s.open[0] = false; None }
+                },
+                else => return None,
+            };
+            if let Some(frame) = out {
+                return Some((frame, s));
+            }
+        }
+    })
+}
+
+async fn is_root_list_event(st: &ServerState, ev: &Event) -> bool {
+    match ev {
+        Event::SessionCreated { parent, .. } => parent.is_none(),
+        Event::Extension { session, .. }
+        | Event::SessionTitled { session, .. }
+        | Event::AgentSwitched { session, .. }
+        | Event::ModelSwitched { session, .. }
+        | Event::SessionPermissionModeSet { session, .. }
+        | Event::SessionArchived { session, .. }
+        | Event::SessionUnarchived { session, .. } => {
+            st.frames.resolve_parent(st, *session).await == Some(None)
+        }
+        _ => false,
+    }
+}
+async fn matches_interaction(st: &ServerState, scope: StreamScope, ev: &PendingEvent) -> bool {
+    let StreamScope::Session {
+        session: target,
+        descendants,
+    } = scope
+    else {
+        return true;
+    };
+    let ev_s = match ev {
+        PendingEvent::PermissionRequested(v) => v.session,
+        PendingEvent::QuestionRequested(v) => Some(v.session),
+        PendingEvent::Resolved { session, .. } => *session,
+        PendingEvent::SessionGrantChanged(c) => Some(c.session),
+    };
+    let Some(mut cur) = ev_s else { return true };
+    if cur == target {
+        return true;
+    }
+    if !descendants {
+        return false;
+    }
+    for _ in 0..32 {
+        let Some(Some(parent)) = st.frames.resolve_parent(st, cur).await else {
+            return false;
+        };
+        if parent == target {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+fn notice_frame(session: &str, payload: P) -> pb::StreamFrame {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    let ev = pb::StreamEvent {
+        seq: 0,
+        session: session.to_owned(),
+        time_recorded: timestamp(ms),
+        payload: Some(payload),
+    };
+    pb::StreamFrame {
+        frame: Some(SF::Event(ev)),
+    }
+}
+fn resync_frame(last_seq: u64) -> pb::StreamFrame {
+    pb::StreamFrame {
+        frame: Some(SF::Resync(pb::ResyncFrame { last_seq })),
+    }
+}
+fn catalog_frame(v: &J) -> pb::StreamFrame {
+    let project_id = v["properties"]["projectId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    notice_frame("", P::CatalogUpdated(pb::CatalogUpdated { project_id }))
+}
+fn session_list_frame(n: SessionListNotice) -> pb::StreamFrame {
+    match n {
+        SessionListNotice::Busy { session, busy } => notice_frame(
+            &session.to_string(),
+            P::SessionUpdated(pb::SessionUpdated {
+                busy: Some(busy),
+                ..Default::default()
+            }),
+        ),
+        SessionListNotice::Deleted { session } => notice_frame(
+            &session.to_string(),
+            P::SessionDeleted(pb::SessionDeleted {}),
+        ),
+    }
+}
+fn interaction_frame(ev: PendingEvent) -> pb::StreamFrame {
+    let (session, payload) = match ev {
+        PendingEvent::PermissionRequested(v) => {
+            let i = pb::Interaction::from(v);
+            (
+                i.session.clone(),
+                P::PermissionRequested(pb::PermissionRequested {
+                    request: i.id.clone(),
+                    interaction: Some(i),
+                }),
+            )
+        }
+        PendingEvent::QuestionRequested(v) => {
+            let i = pb::Interaction::from(v);
+            (
+                i.session.clone(),
+                P::QuestionRequested(pb::QuestionRequested {
+                    request: i.id.clone(),
+                    interaction: Some(i),
+                }),
+            )
+        }
+        PendingEvent::SessionGrantChanged(e) => {
+            use pb::SessionGrantChange as G;
+            let change = enum_i32!(e.kind; GK::Created => G::Created, GK::Revoked => G::Revoked, GK::Exhausted => G::Exhausted, GK::Updated => G::Updated);
+            let grant = Some(super::extra::session_grant(e.session, e.id, e.grant));
+            (
+                e.session.to_string(),
+                P::SessionGrantChanged(pb::SessionGrantChanged { grant, change }),
+            )
+        }
+        PendingEvent::Resolved { session, id } => (
+            opt_str(session.as_ref()),
+            P::InteractionResolved(pb::InteractionResolved { request: id }),
+        ),
+    };
+    notice_frame(&session, payload)
+}

@@ -1,475 +1,173 @@
-/** Host validation and normalization for the bundle TUI extension protocol. */
-import {
-  BUNDLE_API_METHODS, MAX_CONTRIBUTIONS, PANE_SLOTS, RENDER_LIMITS,
-  REPLACEABLE_SURFACES as replaceableSurfaces,
-  buildBundleApiUrlPath, checkBundleConfinement, isTranscriptNode, isValidSessionId, validateTranscriptNode,
-  type BundleApiCommand, type BundleApiMethod, type BundleScopedCapability,
-  type Contributions as WireContributions, type ExtensionContext, type InterceptDecision,
-  type JsonValue, type NodeAction, type PaneSize, type PaneSlot, type RenderNode,
-  type ReplaceableSurface, type TextStyle, type TranscriptRenderNode,
-  type TuiExtensionPermission as ExtensionPermission,
-} from "./wire.generated"
+export const MAX_FRAME_BYTES = 2 * 1024 * 1024, TUI_EXTENSION_SDK_VERSION = "2.1.0" as const, TUI_EXTENSION_API_VERSION = 2 as const, JSONRPC_VERSION = "2.0" as const, VM_STOPPED_ERROR_CODE = -32001, TUI_EXTENSION_SDK_MAJOR = 2, VM_DEADLINE_MS = 2_000, MAX_CONTRIBUTIONS = 32, RENDER_LIMITS = { maxDepth: 32, maxNodes: 2_000, maxStringBytes: 32 * 1024 } as const, renderLimits = { ...RENDER_LIMITS, maxContributions: MAX_CONTRIBUTIONS } as const;
+export const TUI_EXTENSION_PERMISSIONS = ["tui.panel", "tui.render", "tui.status_item", "tui.session.read", "tui.transcript.read", "tui.transcript.embed", "tui.workspace.read", "workspace.git.read", "tui.action", "tui.sessions.read", "tui.projects.read", "tui.todos.read", "tui.status.read", "tui.keys", "tui.session.control", "tui.project.control", "fs.read", "tui.bundle_api", "tui.extension_state.read"] as const, REPLACEABLE_PANES = ["projects", "sessions", "todos", "context", "jobs", "status", "models", "workflows", "interactions", "api"] as const, REPLACEABLE_SURFACES = [...REPLACEABLE_PANES, "context_line", "project_view"] as const, PANE_SLOTS = ["left", "right", "top", "bottom", "main", "overlay"] as const, BUNDLE_API_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
+export { BUNDLE_API_METHODS as bundleApiMethods, PANE_SLOTS as paneSlots, TUI_EXTENSION_API_VERSION as extensionApiVersion, TUI_EXTENSION_SDK_MAJOR as extensionSdkMajor, VM_STOPPED_ERROR_CODE as extensionStoppedCode, TUI_EXTENSION_PERMISSIONS as extensionPermissions, REPLACEABLE_PANES as replaceablePanes, REPLACEABLE_SURFACES as replaceableSurfaces };
 
-export {
-  BUNDLE_API_METHODS as bundleApiMethods,
-  PANE_SLOTS as paneSlots,
-  TUI_EXTENSION_API_VERSION as extensionApiVersion,
-  TUI_EXTENSION_SDK_MAJOR as extensionSdkMajor,
-  VM_STOPPED_ERROR_CODE as extensionStoppedCode,
-  TUI_EXTENSION_PERMISSIONS as extensionPermissions,
-  REPLACEABLE_PANES as replaceablePanes,
-  REPLACEABLE_SURFACES as replaceableSurfaces,
-  buildBundleApiUrlPath,
-  checkBundleConfinement,
-  isTranscriptNode,
-  isValidSessionId,
-  validateBundleApiPath,
-  validateTranscriptNode,
-} from "./wire.generated"
-export type { ExtensionPermission }
-export type {
-  BundleApiCommand, BundleApiMethod, BundleScopedCapability, CommandResult, ExtensionAction,
-  ExtensionContext, HostCommand, InterceptDecision, JsonValue, KeyEvent, NodeAction,
-  PaneDescriptor, PaneHostCommand, PaneSize, PaneSlot, RenderNode, ReplaceablePane,
-  ReplaceableSurface, SlashCommandDescriptor, TextStyle, TranscriptNodeProps, TranscriptRenderNode,
-} from "./wire.generated"
-
-export type PanelContribution = Omit<WireContributions["panels"][number], "refresh_ms" | "default_slot" | "default_size"> & {
-  readonly defaultSlot?: PaneSlot
-  readonly defaultSize?: PaneSize
-  readonly refreshMs?: number
+export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue }; export type RpcId = string | number;
+export type TuiExtensionPermission = (typeof TUI_EXTENSION_PERMISSIONS)[number]; export type ExtensionPermission = TuiExtensionPermission; export type ReplaceablePane = (typeof REPLACEABLE_PANES)[number]; export type ReplaceableSurface = (typeof REPLACEABLE_SURFACES)[number]; export type PaneSlot = (typeof PANE_SLOTS)[number]; export type BundleApiMethod = (typeof BUNDLE_API_METHODS)[number]; export type BundleScopedCapability = "bundle_api" | "extension_state"; export type PanelPlacement = "sidebar" | "pane"; export type SlotRule = "forbid" | "require";
+export interface PaneSize { readonly width?: number | string; readonly height?: number | string; readonly min_width?: number; readonly min_height?: number }
+export interface ExtensionContext {
+  readonly terminal: { readonly columns: number; readonly rows: number }; readonly session?: { readonly id?: string; readonly title?: string; readonly agent?: string; readonly model?: string; readonly mode?: string; readonly workdir?: string; readonly busy: boolean }; readonly transcript?: readonly { readonly role: string; readonly text: string }[]; readonly workspace?: { readonly directory: string; readonly project?: { readonly id: string; readonly name?: string } }; readonly git?: { readonly branch?: string; readonly head?: string; readonly dirty: number; readonly ahead: number; readonly behind: number };
+  readonly sessions?: { readonly ready: boolean; readonly selected?: string; readonly items: readonly { readonly id: string; readonly title?: string; readonly agent: string; readonly temporary: boolean; readonly archived: boolean; readonly busy: boolean; readonly waiting: boolean; readonly parent?: string; readonly created?: number; readonly members?: readonly { readonly child: string; readonly handle?: string; readonly description?: string; readonly agent?: string }[] }[] };
+  readonly projects?: { readonly ready: boolean; readonly active?: string; readonly error?: string; readonly items: readonly { readonly id: string; readonly name: string; readonly roots: readonly string[]; readonly busy: boolean; readonly sessionCount?: number }[] }; readonly todos?: readonly { readonly status: "pending" | "in_progress" | "blocked" | "completed"; readonly content: string }[];
+  readonly status?: { readonly ready: boolean; readonly vim?: { readonly normal: boolean; readonly pending?: string }; readonly mode: { readonly text: string; readonly tone: "strong" | "accent" | "error" }; readonly session?: { readonly id: string; readonly title?: string; readonly agent: string; readonly forked?: string; readonly model: string; readonly modelShort: string; readonly messages: number; readonly workdir?: string; readonly context?: { readonly percent: number; readonly tokens: number; readonly limit: number }; readonly tokens?: number }; readonly branch?: string; readonly todos?: { readonly done: number; readonly total: number }; readonly items: readonly { readonly label: string; readonly text: string; readonly priority: number }[]; readonly server: string; readonly web?: { readonly host?: string; readonly label: string }; readonly versions: { readonly tui: string; readonly backend?: string }; readonly connection: "connected" | "disconnected" | "stopped" };
+  readonly extension_state?: Readonly<Record<string, JsonValue>>;
 }
-export type PaneContribution = Omit<WireContributions["panes"][number], "refresh_ms" | "default_slot" | "default_size"> & {
-  readonly defaultSlot?: PaneSlot
-  readonly defaultSize?: PaneSize
-  readonly refreshMs?: number
+export interface PaneDescriptor { readonly id: string; readonly title: string; readonly default_slot?: PaneSlot; readonly default_size?: PaneSize; readonly pinnable?: boolean; readonly closable?: boolean; readonly refresh_ms?: number; readonly keys?: true }
+export interface SlashCommandDescriptor { readonly name: string; readonly description: string; readonly argument_hint?: string }
+interface WireContributions { readonly panels: readonly { readonly id: string; readonly title: string; readonly placement: PanelPlacement; readonly replaces?: ReplaceableSurface; readonly default_slot?: PaneSlot; readonly default_size?: PaneSize; readonly refresh_ms?: number; readonly keys?: true }[]; readonly panes: readonly PaneDescriptor[]; readonly commands: readonly SlashCommandDescriptor[]; readonly status_items: readonly { readonly id: string; readonly label: string; readonly priority: number }[]; readonly renderers: readonly { readonly id: string; readonly target: "tool_call" | "composer"; readonly mode: "replace" | "decorate"; readonly priority: number; readonly tools?: readonly string[] }[]; readonly formatters: readonly { readonly id: string; readonly priority: number }[]; readonly interceptors: readonly { readonly id: string; readonly target: "submit"; readonly priority: number }[] }
+export type PanelContribution = Omit<WireContributions["panels"][number], "refresh_ms" | "default_slot" | "default_size"> & { readonly defaultSlot?: PaneSlot; readonly defaultSize?: PaneSize; readonly refreshMs?: number }; export type PaneContribution = Omit<WireContributions["panes"][number], "refresh_ms" | "default_slot" | "default_size"> & { readonly defaultSlot?: PaneSlot; readonly defaultSize?: PaneSize; readonly refreshMs?: number }; export type SlashCommandContribution = Omit<WireContributions["commands"][number], "argument_hint"> & { readonly argumentHint?: string };
+export type StatusContribution = WireContributions["status_items"][number]; export type RendererContribution = WireContributions["renderers"][number]; export type InterceptorContribution = WireContributions["interceptors"][number];
+export interface HostContributions { readonly panels: readonly PanelContribution[]; readonly panes: readonly PaneContribution[]; readonly commands: readonly SlashCommandContribution[]; readonly statusItems: readonly StatusContribution[]; readonly renderers: readonly RendererContribution[]; readonly formatters: readonly { readonly id: string; readonly priority: number }[]; readonly interceptors: readonly InterceptorContribution[] }
+export type Contributions = HostContributions; export type FormatterContribution = HostContributions["formatters"][number];
+export interface CheckedContributions { readonly contributions: HostContributions; readonly warnings: string[] }
+export interface SurfaceRef { readonly kind: "panel" | "pane" | "status" | "renderer" | "command"; readonly id: string; readonly instance?: string }
+export interface ToolCallInput { readonly id: string; readonly tool: string; readonly status: "pending" | "running" | "completed" | "error"; readonly summary: string; readonly input?: JsonValue; readonly output?: JsonValue; readonly error?: string }
+export interface ToolCardPresentation { readonly summary: string; readonly body?: RenderNode; readonly statusChip?: string; readonly expandedByDefault?: boolean }
+export interface FormatInput { readonly value: JsonValue; readonly text: string }
+export type InterceptDecision = { readonly decision: "continue" } | { readonly decision: "replace"; readonly text: string } | { readonly decision: "block"; readonly message: string }; export interface ExtensionAction { readonly name: string; readonly data: JsonValue; readonly button: "left" | "right" } export interface KeyEvent { readonly name: string; readonly sequence: string; readonly ctrl: boolean; readonly shift: boolean; readonly meta: boolean }
+export interface BundleApiCommand { readonly command: "bundle.api"; readonly method: BundleApiMethod; readonly path: string; readonly body?: JsonValue; readonly query?: Readonly<Record<string, string>>; readonly sessionId?: string; readonly bundleId?: string; readonly token?: string }
+export type PaneHostCommand =
+  | { readonly command: "pane.open"; readonly pane: string; readonly instance?: string; readonly title?: string; readonly slot?: PaneSlot; readonly size?: PaneSize; readonly params?: JsonValue; readonly focus?: boolean; readonly token?: string }
+  | { readonly command: "pane.pin"; readonly pane: string; readonly instance?: string; readonly pinned?: boolean; readonly token?: string }
+  | { readonly command: "pane.close"; readonly pane: string; readonly instance?: string; readonly token?: string }
+  | { readonly command: "pane.focus"; readonly pane: string; readonly instance?: string; readonly token?: string };
+export type HostCommand =
+  | { readonly command: "session.open"; readonly id: string; readonly exact?: boolean; readonly token?: string }
+  | { readonly command: "session.menu"; readonly id: string }
+  | { readonly command: "session.new_temporary"; readonly token?: string }
+  | { readonly command: "project.switch"; readonly id: string; readonly token?: string }
+  | { readonly command: "project.menu"; readonly id: string }
+  | { readonly command: "project.delete"; readonly id: string; readonly token?: string }
+  | { readonly command: "project.create"; readonly name: string; readonly roots: readonly string[]; readonly token?: string }
+  | { readonly command: "project.rename"; readonly id: string; readonly name: string; readonly token?: string }
+  | { readonly command: "project.set_roots"; readonly id: string; readonly roots: readonly string[]; readonly token?: string }
+  | { readonly command: "fs.complete"; readonly input: string; readonly token: string }
+  | BundleApiCommand
+  | PaneHostCommand
+  | { readonly command: "ui.release" }
+  | { readonly command: "ui.close" }
+  | { readonly command: "ui.open" };
+export interface CommandResult { readonly token: string; readonly ok: boolean; readonly error?: string; readonly value?: JsonValue } export interface FsEvent { readonly path: string; readonly kind: "change" | "rename" | "closed" } export type HandlerResult = string | void | { readonly notice?: string; readonly commands?: readonly HostCommand[]; readonly invalidate?: boolean };
+export interface TuiMethodMap {
+  "tui/initialize": { params: { readonly api_version: typeof TUI_EXTENSION_API_VERSION; readonly sdk_version: string; readonly extension_id: string; readonly permissions: readonly TuiExtensionPermission[]; readonly authorized_bundles?: readonly string[] }; result: { readonly api_version: typeof TUI_EXTENSION_API_VERSION; readonly sdk_version: string } }; "tui/activate": { params: { readonly context: ExtensionContext }; result: { readonly contributions: WireContributions } };
+  "tui/render": { params: { readonly surface: SurfaceRef; readonly width: number; readonly height: number; readonly now: number; readonly input?: JsonValue }; result: { readonly root: RenderNode | null; readonly card?: Omit<ToolCardPresentation, "body"> } }; "tui/format": { params: { readonly formatter: string; readonly input: FormatInput; readonly width: number }; result: { readonly text: string | null } };
+  "tui/intercept": { params: { readonly interceptor: string; readonly input: { readonly text: string } }; result: InterceptDecision }; "tui/command": { params: { readonly name: string; readonly args: string; readonly raw: string }; result: TuiMethodMap["tui/action"]["result"] }; "tui/context": { params: { readonly context: ExtensionContext }; result: { readonly invalidate: boolean } };
+  "tui/action": { params: { readonly surface: SurfaceRef; readonly action: ExtensionAction }; result: { readonly invalidate: boolean; readonly notice?: string; readonly commands?: readonly HostCommand[] } }; "tui/key": { params: { readonly surface: SurfaceRef; readonly key: KeyEvent }; result: TuiMethodMap["tui/action"]["result"] }; "tui/command_result": { params: { readonly surface: SurfaceRef; readonly result: CommandResult }; result: TuiMethodMap["tui/action"]["result"] };
+  "tui/shutdown": { params: Record<string, never>; result: null }; "tui/fs_event": { params: { readonly watch: number; readonly events: readonly FsEvent[] }; result: TuiMethodMap["tui/action"]["result"] };
 }
-export type SlashCommandContribution = Omit<WireContributions["commands"][number], "argument_hint"> & {
-  readonly argumentHint?: string
+export type TuiMethod = keyof TuiMethodMap; export type TuiRequest<M extends TuiMethod = TuiMethod> = { [K in M]: { readonly jsonrpc: typeof JSONRPC_VERSION; readonly id: RpcId; readonly method: K; readonly params: TuiMethodMap[K]["params"] } }[M]; export interface RpcError { readonly code: number; readonly message: string; readonly data?: JsonValue }
+export type TuiResponse<M extends TuiMethod = TuiMethod> = { readonly jsonrpc: typeof JSONRPC_VERSION; readonly id: RpcId; readonly result: TuiMethodMap[M]["result"]; readonly error?: never } | { readonly jsonrpc: typeof JSONRPC_VERSION; readonly id: RpcId | null; readonly error: RpcError; readonly result?: never }; export type TuiFrame = TuiRequest | TuiResponse; export type RpcEnvelope = { readonly jsonrpc: "2.0"; readonly id: RpcId; readonly method: string; readonly params: JsonValue } | { readonly jsonrpc: "2.0"; readonly id: RpcId; readonly result: JsonValue } | { readonly jsonrpc: "2.0"; readonly id: RpcId | null; readonly error: RpcError }; export type ParseFrameResult = { readonly ok: true; readonly frame: RpcEnvelope } | { readonly ok: false; readonly message: string };
+export interface TextStyle { readonly color?: string; readonly background?: string; readonly bold?: boolean; readonly italic?: boolean; readonly underline?: boolean } export interface NodeAction { readonly name: string; readonly data?: JsonValue } export interface TranscriptNodeProps { readonly sessionId: string; readonly follow?: boolean; readonly scrollOffset?: number; readonly maxMessages?: number; readonly compact?: boolean }
+export type TranscriptRenderNode = ({ readonly type: "transcript"; readonly kind?: "transcript" } & TranscriptNodeProps) | ({ readonly kind: "transcript"; readonly type?: "transcript" } & TranscriptNodeProps);
+export type RenderNode = { readonly kind: "text"; readonly text: string; readonly style?: TextStyle; readonly action?: NodeAction } | { readonly kind: "row" | "column"; readonly children: readonly RenderNode[]; readonly gap?: number } | { readonly kind: "box"; readonly children: readonly RenderNode[]; readonly title?: string; readonly border?: boolean; readonly padding?: number } | { readonly kind: "table"; readonly columns: readonly string[]; readonly rows: readonly (readonly string[])[] } | { readonly kind: "progress"; readonly value: number; readonly total: number; readonly label?: string } | { readonly kind: "slot" } | TranscriptRenderNode;
+export interface ScopeContextOptions { readonly bundleId?: string; readonly authorizedBundles?: readonly string[] } export interface ResolvedBundleApiRequest { readonly bundleId: string; readonly method: BundleApiMethod; readonly path: string; readonly urlPath: string; readonly body?: JsonValue; readonly query?: Readonly<Record<string, string>>; readonly sessionId?: string }
+
+const bundleIdRe = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/, sessionIdRe = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/, idRe = /^[a-z0-9][a-z0-9._-]{0,63}$/, cmdNameRe = /^[a-z0-9][a-z0-9._:-]{0,63}$/, paneIdRe = /^(?:[A-Za-z0-9][A-Za-z0-9._/-]{0,127}#)?[a-z0-9][a-z0-9._-]{0,63}$/, pctRe = /^([1-9][0-9]?|100)%$/, colorRe = /^(#[0-9a-fA-F]{6}|fg|focus|heading|link|activity|muted|error|warning|success|border)$/, ctrlRe = /[\u0000-\u001F\u007F-\u009F]/, escRe = /[\u001B\u009B][[\]()#;?]*(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*)?\u0007|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-T-Zcf-nq-uy=><~]))|[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g;
+const utf8Len = (s: string) => typeof TextEncoder === "function" ? new TextEncoder().encode(s).byteLength : encodeURIComponent(s).replace(/%[0-9A-F]{2}/g, "_").length, isRec = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v), isId = (v: unknown): v is RpcId => typeof v === "string" || (typeof v === "number" && Number.isSafeInteger(v)), only = (o: object, keys: readonly string[]) => Object.keys(o).every((k) => keys.includes(k)), intIn = (v: unknown, lo: number, hi: number) => Number.isSafeInteger(v) && (v as number) >= lo && (v as number) <= hi, firstErr = (rules: readonly [unknown, string][]) => rules.find(([bad]) => bad)?.[1];
+type Defined<T> = { [K in keyof T as undefined extends T[K] ? never : K]: T[K] } & { [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined> };
+export const defined = <T extends Record<string, unknown>>(o: T): Defined<T> => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Defined<T>;
+export const isValidSessionId = (v: unknown): v is string => typeof v === "string" && sessionIdRe.test(v), isTranscriptNode = (n: RenderNode): n is TranscriptRenderNode => ("type" in n && n.type === "transcript") || n.kind === "transcript", safeText = (v: unknown): string | undefined => typeof v === "string" && utf8Len(v) <= RENDER_LIMITS.maxStringBytes ? v.replace(escRe, "") : undefined;
+export const transcriptNode = (sessionId: string, o?: Omit<TranscriptNodeProps, "sessionId">): TranscriptRenderNode => defined({ type: "transcript", sessionId, follow: o?.follow, scrollOffset: o?.scrollOffset, maxMessages: o?.maxMessages, compact: o?.compact }) as TranscriptRenderNode;
+export function isJson(value: unknown): value is JsonValue {
+  const seen = new Set<object>(), stack: { v: unknown; leave?: object }[] = [{ v: value }];
+  while (stack.length) {
+    const item = stack.pop()!;
+    if (item.leave) { seen.delete(item.leave); continue; }
+    const v = item.v;
+    if (v === null || typeof v === "string" || typeof v === "boolean") continue;
+    if (typeof v === "number") { if (!Number.isFinite(v) || (Number.isInteger(v) && !Number.isSafeInteger(v))) return false; continue; }
+    if (typeof v !== "object" || seen.has(v)) return false;
+    seen.add(v); stack.push({ v: null, leave: v });
+    if (Array.isArray(v)) { for (const x of v) stack.push({ v: x }); }
+    else { for (const x of Object.values(v)) stack.push({ v: x }); }
+  }
+  return true;
 }
-export type StatusContribution = WireContributions["status_items"][number]
-export type RendererContribution = WireContributions["renderers"][number]
-export type FormatterContribution = WireContributions["formatters"][number]
-export type InterceptorContribution = WireContributions["interceptors"][number]
-export interface Contributions extends Omit<WireContributions, "panels" | "panes" | "commands" | "status_items"> {
-  readonly panels: readonly PanelContribution[]
-  readonly panes: readonly PaneContribution[]
-  readonly commands: readonly SlashCommandContribution[]
-  readonly statusItems: readonly StatusContribution[]
+export function parseFrame(line: string): ParseFrameResult {
+  if (utf8Len(line) > MAX_FRAME_BYTES) return { ok: false, message: `frame exceeds ${MAX_FRAME_BYTES} bytes` };
+  try { const f: unknown = JSON.parse(line); if (!isRec(f) || f.jsonrpc !== JSONRPC_VERSION || !isJson(f)) return { ok: false, message: "expected a JSON-safe JSON-RPC 2.0 object" }; return (typeof f.method === "string" && f.method && isId(f.id) && "params" in f && only(f, ["jsonrpc", "id", "method", "params"])) || (isId(f.id) && "result" in f && only(f, ["jsonrpc", "id", "result"])) || ((f.id === null || isId(f.id)) && isRec(f.error) && Number.isSafeInteger(f.error.code) && typeof f.error.message === "string" && only(f.error, ["code", "message", "data"]) && only(f, ["jsonrpc", "id", "error"])) ? { ok: true, frame: f as RpcEnvelope } : { ok: false, message: "invalid request or response envelope" }; } catch { return { ok: false, message: "invalid JSON frame" }; }
 }
-
-export const renderLimits = { ...RENDER_LIMITS, maxContributions: MAX_CONTRIBUTIONS } as const
-
-// CSI/OSC/other escape sequences, then remaining C0/C1 controls except tab and newline.
-const escapes = /[\u001B\u009B][[\]()#;?]*(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*)?\u0007|(?:(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-T-Zcf-nq-uy=><~]))|[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g
-const idPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/
-const commandNamePattern = /^[a-z0-9][a-z0-9._:-]{0,63}$/
-const percentPattern = /^([1-9][0-9]?|100)%$/
-const colorPattern = /^(#[0-9a-fA-F]{6}|fg|focus|heading|link|activity|accent|muted|error|warning|success|border)$/
-const encoder = new TextEncoder()
-
-/** Terminal-safe extension text, or `undefined` when it is not a string or too large. */
-export function safeText(value: unknown): string | undefined {
-  return typeof value === "string" && encoder.encode(value).byteLength <= renderLimits.maxStringBytes ? value.replace(escapes, "") : undefined
+export function encodeFrame(frame: TuiFrame | RpcEnvelope): string { if (!isJson(frame)) throw new TypeError("frame must contain only JSON-safe values"); const json = JSON.stringify(frame), parsed = parseFrame(json); if (!parsed.ok) throw new TypeError(parsed.message); return `${json}\n`; }
+export function checkBundleConfinement(caller: string, target: string | undefined, cap: BundleScopedCapability, auth?: readonly string[] | ((t: string) => boolean)) {
+  if (!caller || !bundleIdRe.test(caller)) return { ok: false, error: `${cap}: caller bundleId is unavailable or invalid` } as const;
+  const resolved = target || caller; if (!bundleIdRe.test(resolved)) return { ok: false, error: `${cap}: invalid target bundleId ${JSON.stringify(target)}` } as const;
+  return resolved === caller || (typeof auth === "function" ? auth(resolved) : Array.isArray(auth) && auth.includes(resolved)) ? { ok: true, bundleId: resolved } as const : { ok: false, error: `${cap} confined to bundle ${caller}; cannot access ${resolved}` } as const;
 }
-
-export function isJson(value: unknown, depth = 0): value is JsonValue {
-  if (depth > renderLimits.maxDepth) return false
-  if (value === null || typeof value === "string" || typeof value === "boolean") return true
-  if (typeof value === "number") return Number.isFinite(value)
-  if (Array.isArray(value)) return value.every((item) => isJson(item, depth + 1))
-  return typeof value === "object" && Object.values(value as object).every((item) => isJson(item, depth + 1))
+export function validateBundleApiPath(path: unknown): { readonly ok: true; readonly path: string } | { readonly ok: false; readonly error: string } {
+  const err = firstErr([[typeof path !== "string" || !path || path.length > 512, "bundle.api path must be a non-empty string (<= 512 chars)"], [typeof path === "string" && !path.startsWith("/"), "bundle.api path must start with '/'"], [typeof path === "string" && (ctrlRe.test(path) || /[\\?#\s]/.test(path)), "bundle.api path contains forbidden characters"]]);
+  if (err) return { ok: false, error: err };
+  for (const seg of (path as string).slice(1).split("/")) {
+    if ((seg === "" && path !== "/") || seg === "." || seg === "..") return { ok: false, error: seg === "" ? "bundle.api path must not contain empty segments or trailing slash" : "bundle.api path must not contain traversal segments" };
+    let dec: string; try { dec = decodeURIComponent(seg); } catch { return { ok: false, error: "bundle.api path contains malformed percent-encoding" }; }
+    if (dec === "." || dec === ".." || dec.includes("/") || dec.includes("\\") || ctrlRe.test(dec)) return { ok: false, error: "bundle.api path contains encoded traversal or control characters" };
+  }
+  return { ok: true, path: path as string };
 }
-
-function only(node: object, keys: readonly string[]): boolean {
-  return Object.keys(node).every((key) => keys.includes(key))
+export function buildBundleApiUrlPath(bundleId: string, path: unknown, o?: { readonly sessionId?: string; readonly query?: Readonly<Record<string, string>> }) {
+  if (!bundleId || !bundleIdRe.test(bundleId)) return { ok: false, error: `invalid bundleId ${JSON.stringify(bundleId)}` } as const;
+  const checked = validateBundleApiPath(path); if (!checked.ok) return checked; if (o?.sessionId !== undefined && !isValidSessionId(o.sessionId)) return { ok: false, error: "bundle.api sessionId is invalid" } as const;
+  let suffix = "";
+  if (o?.query !== undefined) { const es = isRec(o.query) ? Object.entries(o.query) : undefined, qErr = firstErr([[!es, "bundle.api query must be a string record"], [es && es.length > 64, "bundle.api query has too many parameters"], [es?.some(([k, v]) => typeof v !== "string" || !k || ctrlRe.test(k) || ctrlRe.test(v)), "bundle.api query keys and values must be safe strings"]]); if (qErr) return { ok: false, error: qErr } as const; if (es!.length) suffix = `?${es!.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&")}`; }
+  const b = encodeURIComponent(bundleId), base = o?.sessionId ? `/v2/sessions/${encodeURIComponent(o.sessionId)}/bundles/${b}${checked.path}` : `/v2/bundles/${b}/api${checked.path}`;
+  return { ok: true, urlPath: `${base}${suffix}`, normalizedPath: checked.path } as const;
 }
-
-function smallInt(value: unknown): value is number | undefined {
-  return value === undefined || (Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) <= 100)
+export function resolveBundleApiRequest(caller: string, raw: Readonly<Record<string, unknown>>, authorize?: (t: string) => boolean): ResolvedBundleApiRequest | string {
+  const err = firstErr([[typeof raw.method !== "string" || !BUNDLE_API_METHODS.includes(raw.method as BundleApiMethod), `bundle.api method must be one of ${BUNDLE_API_METHODS.join(", ")}`], [raw.bundleId !== undefined && typeof raw.bundleId !== "string", "bundle.api bundleId must be a string"], [raw.sessionId !== undefined && !isValidSessionId(raw.sessionId), "bundle.api sessionId is invalid"], [raw.body !== undefined && !isJson(raw.body), "bundle.api body must be JSON-safe"]]); if (err) return err;
+  const c = checkBundleConfinement(caller, raw.bundleId as string | undefined, "bundle_api", authorize); if (!c.ok) return c.error;
+  const query = raw.query as Readonly<Record<string, string>> | undefined, built = buildBundleApiUrlPath(c.bundleId, raw.path, defined({ sessionId: raw.sessionId as string | undefined, query }));
+  return built.ok ? defined({ bundleId: c.bundleId, method: raw.method as BundleApiMethod, path: built.normalizedPath, urlPath: built.urlPath, body: raw.body as JsonValue | undefined, query, sessionId: raw.sessionId as string | undefined }) : built.error;
 }
-
-export function validatePaneSize(value: unknown): PaneSize | string {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return "size must be an object"
-  const raw = value as Record<string, unknown>
-  if (!only(raw, ["width", "height", "min_width", "min_height"])) return "size: unknown field"
-  const dim = (val: unknown): boolean =>
-    val === undefined
-    || (Number.isSafeInteger(val) && (val as number) >= 1 && (val as number) <= 1000)
-    || (typeof val === "string" && percentPattern.test(val))
-  const minDim = (val: unknown): boolean =>
-    val === undefined || (Number.isSafeInteger(val) && (val as number) >= 1 && (val as number) <= 1000)
-  if (!dim(raw.width)) return "size.width must be an integer 1..1000 or percentage string"
-  if (!dim(raw.height)) return "size.height must be an integer 1..1000 or percentage string"
-  if (!minDim(raw.min_width)) return "size.min_width must be an integer 1..1000"
-  if (!minDim(raw.min_height)) return "size.min_height must be an integer 1..1000"
-  return {
-    ...(raw.width !== undefined ? { width: raw.width as number | string } : {}),
-    ...(raw.height !== undefined ? { height: raw.height as number | string } : {}),
-    ...(raw.min_width !== undefined ? { min_width: raw.min_width as number } : {}),
-    ...(raw.min_height !== undefined ? { min_height: raw.min_height as number } : {}),
-  }
+export const validatePaneSize = (v: unknown): PaneSize | string => !isRec(v) ? "size must be an object" : firstErr([[!only(v, ["width", "height", "min_width", "min_height"]), "size: unknown field"], ...(["width", "height"] as const).map((k): [boolean, string] => [v[k] !== undefined && !intIn(v[k], 1, 1000) && (typeof v[k] !== "string" || !pctRe.test(v[k] as string)), `size.${k} must be an integer 1..1000 or percentage string`]), ...(["min_width", "min_height"] as const).map((k): [boolean, string] => [v[k] !== undefined && !intIn(v[k], 1, 1000), `size.${k} must be an integer 1..1000`])]) ?? defined({ width: v.width as number | string | undefined, height: v.height as number | string | undefined, min_width: v.min_width as number | undefined, min_height: v.min_height as number | undefined });
+export const validateTranscriptNode = (raw: Readonly<Record<string, unknown>>, options: { readonly allowed: boolean }): TranscriptRenderNode | string => firstErr([[!options.allowed, "transcript node requires permission tui.transcript.embed"], [!only(raw, ["type", "kind", "sessionId", "follow", "scrollOffset", "maxMessages", "compact"]), "transcript: unknown field"], [(raw.type !== undefined && raw.type !== "transcript") || (raw.kind !== undefined && raw.kind !== "transcript"), "transcript.type must be 'transcript'"], [!isValidSessionId(raw.sessionId), "transcript.sessionId must be a valid session id"], [raw.follow !== undefined && typeof raw.follow !== "boolean", "transcript.follow must be boolean"], [raw.scrollOffset !== undefined && !intIn(raw.scrollOffset, 0, Number.MAX_SAFE_INTEGER), "transcript.scrollOffset must be a non-negative integer"], [raw.maxMessages !== undefined && !intIn(raw.maxMessages, 1, 1000), "transcript.maxMessages must be an integer in 1..1000"], [raw.compact !== undefined && typeof raw.compact !== "boolean", "transcript.compact must be boolean"]]) ?? transcriptNode(raw.sessionId as string, raw as Omit<TranscriptNodeProps, "sessionId">);
+export function validateRenderNode(value: unknown, options: { slot: SlotRule; actions: boolean; transcriptEmbed?: boolean }): RenderNode | string {
+  let nodes = 0, slots = 0;
+  const visit = (raw: unknown, d: number): RenderNode | string => {
+    if (d > RENDER_LIMITS.maxDepth) return `render tree deeper than ${RENDER_LIMITS.maxDepth}`; if (++nodes > RENDER_LIMITS.maxNodes) return `render tree larger than ${RENDER_LIMITS.maxNodes} nodes`; if (!isRec(raw)) return "render node must be an object";
+    if (raw.type === "transcript" || raw.kind === "transcript") return validateTranscriptNode(raw, { allowed: options.transcriptEmbed === true });
+    const kids = (): RenderNode[] | string => { if (!Array.isArray(raw.children)) return `${String(raw.kind)}.children must be an array`; const out: RenderNode[] = []; for (const c of raw.children) { const r = visit(c, d + 1); if (typeof r === "string") return r; out.push(r); } return out; };
+    if (raw.kind === "slot") return only(raw, ["kind"]) ? (slots += 1, { kind: "slot" }) : "slot takes no fields";
+    if (raw.kind === "text") { const text = safeText(raw.text), st = raw.style, ac = raw.action; return firstErr([[!only(raw, ["kind", "text", "style", "action"]), "text: unknown field"], [text === undefined, "text.text must be a string within limits"], [st !== undefined && (!isRec(st) || !only(st, ["color", "background", "bold", "italic", "underline"])), "text.style: unknown field"], ...(["color", "background"] as const).map((k): [boolean, string] => [isRec(st) && st[k] !== undefined && (typeof st[k] !== "string" || !colorRe.test(st[k] as string)), `text.style.${k} must be #rrggbb or a theme token`]), ...(["bold", "italic", "underline"] as const).map((k): [boolean, string] => [isRec(st) && st[k] !== undefined && typeof st[k] !== "boolean", `text.style.${k} must be boolean`]), [ac !== undefined && (!isRec(ac) || !only(ac, ["name", "data"]) || typeof ac.name !== "string" || !idRe.test(ac.name) || (ac.data !== undefined && !isJson(ac.data))), "text.action must be { name, data? } with a lowercase name"]]) ?? defined({ kind: "text" as const, text: text!, style: st as TextStyle | undefined, action: ac && options.actions ? { name: (ac as Record<string, unknown>).name as string, data: ((ac as Record<string, unknown>).data ?? null) as JsonValue } : undefined }); }
+    if (raw.kind === "row" || raw.kind === "column") { const c = !only(raw, ["kind", "children", "gap"]) || (raw.gap !== undefined && !intIn(raw.gap, 0, 100)) ? `${raw.kind}: invalid field` : kids(); return typeof c === "string" ? c : defined({ kind: raw.kind as "row" | "column", children: c, gap: raw.gap as number | undefined }); }
+    if (raw.kind === "box") { const title = raw.title === undefined ? undefined : safeText(raw.title), c = !only(raw, ["kind", "children", "title", "border", "padding"]) || (raw.padding !== undefined && !intIn(raw.padding, 0, 100)) || (raw.border !== undefined && typeof raw.border !== "boolean") ? "box: invalid field" : raw.title !== undefined && title === undefined ? "box.title must be a string" : kids(); return typeof c === "string" ? c : defined({ kind: "box" as const, children: c, title, border: raw.border as boolean | undefined, padding: raw.padding as number | undefined }); }
+    if (raw.kind === "table") { if (!only(raw, ["kind", "columns", "rows"]) || !Array.isArray(raw.columns) || !Array.isArray(raw.rows)) return "table needs columns and rows arrays"; const columns = raw.columns.map(safeText), rows: string[][] = []; if (columns.some((x) => x === undefined)) return "table.columns must be strings"; for (const r of raw.rows) { if (!Array.isArray(r) || r.length !== columns.length) return "table rows must match the column count"; const cells = r.map(safeText); if (cells.some((x) => x === undefined)) return "table cells must be strings"; rows.push(cells as string[]); if (++nodes > RENDER_LIMITS.maxNodes) return `render tree larger than ${RENDER_LIMITS.maxNodes} nodes`; } return { kind: "table", columns: columns as string[], rows }; }
+    if (raw.kind === "progress") { const label = raw.label === undefined ? undefined : safeText(raw.label); return !only(raw, ["kind", "value", "total", "label"]) || typeof raw.value !== "number" || !Number.isFinite(raw.value) || typeof raw.total !== "number" || !Number.isFinite(raw.total) || raw.total < 0 ? "progress needs finite value and total >= 0" : raw.label !== undefined && label === undefined ? "progress.label must be a string" : defined({ kind: "progress" as const, value: raw.value, total: raw.total, label }); }
+    return `unknown render node kind ${JSON.stringify(raw.kind)}`;
+  };
+  const root = visit(value, 0); return typeof root === "string" ? root : options.slot === "require" && slots !== 1 ? "a decorating render tree needs exactly one slot" : options.slot === "forbid" && slots !== 0 ? "slot is only allowed in decorating renderers" : root;
 }
-
-export type SlotRule = "forbid" | "require"
-
-/**
- * Validate an untrusted render tree. `slot`: `require` (decorating renderer)
- * demands exactly one `{ kind: "slot" }`, `forbid` none. Actions survive only
- * with `actions` (the `tui.action` permission); otherwise the text stays, inert.
- * Host-virtualized `{ type: "transcript", sessionId }` nodes require
- * `transcriptEmbed: true` (`tui.transcript.embed`).
- */
-export function validateRenderNode(
-  value: unknown,
-  options: { slot: SlotRule; actions: boolean; transcriptEmbed?: boolean },
-): RenderNode | string {
-  let nodes = 0
-  let slots = 0
-  const visit = (raw: unknown, depth: number): RenderNode | string => {
-    if (depth > renderLimits.maxDepth) return `render tree deeper than ${renderLimits.maxDepth}`
-    if (++nodes > renderLimits.maxNodes) return `render tree larger than ${renderLimits.maxNodes} nodes`
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "render node must be an object"
-    const node = raw as Record<string, unknown>
-    if (node.type === "transcript" || node.kind === "transcript") {
-      return validateTranscriptNode(node, { allowed: options.transcriptEmbed === true })
-    }
-    const children = (): RenderNode[] | string => {
-      if (!Array.isArray(node.children)) return `${String(node.kind)}.children must be an array`
-      const out: RenderNode[] = []
-      for (const child of node.children) {
-        const checked = visit(child, depth + 1)
-        if (typeof checked === "string") return checked
-        out.push(checked)
-      }
-      return out
-    }
-    switch (node.kind) {
-      case "slot":
-        if (!only(node, ["kind"])) return "slot takes no fields"
-        slots += 1
-        return { kind: "slot" }
-      case "text": {
-        if (!only(node, ["kind", "text", "style", "action"])) return "text: unknown field"
-        const text = safeText(node.text)
-        if (text === undefined) return "text.text must be a string within limits"
-        let style: TextStyle | undefined
-        if (node.style !== undefined) {
-          const raw = node.style as Record<string, unknown>
-          if (!raw || typeof raw !== "object" || !only(raw, ["color", "background", "bold", "italic", "underline"])) return "text.style: unknown field"
-          for (const key of ["color", "background"] as const) if (raw[key] !== undefined && (typeof raw[key] !== "string" || !colorPattern.test(raw[key] as string))) return `text.style.${key} must be #rrggbb or a theme token`
-          for (const key of ["bold", "italic", "underline"] as const) if (raw[key] !== undefined && typeof raw[key] !== "boolean") return `text.style.${key} must be boolean`
-          style = raw as TextStyle
-        }
-        let action: NodeAction | undefined
-        if (node.action !== undefined) {
-          const raw = node.action as Record<string, unknown>
-          if (!raw || typeof raw !== "object" || !only(raw, ["name", "data"]) || typeof raw.name !== "string" || !idPattern.test(raw.name) || (raw.data !== undefined && !isJson(raw.data))) return "text.action must be { name, data? } with a lowercase name"
-          if (options.actions) action = { name: raw.name, data: (raw.data ?? null) as JsonValue }
-        }
-        return { kind: "text", text, ...(style ? { style } : {}), ...(action ? { action } : {}) }
-      }
-      case "row": case "column": {
-        if (!only(node, ["kind", "children", "gap"]) || !smallInt(node.gap)) return `${node.kind}: invalid field`
-        const kids = children()
-        return typeof kids === "string" ? kids : { kind: node.kind, children: kids, ...(node.gap === undefined ? {} : { gap: node.gap as number }) }
-      }
-      case "box": {
-        if (!only(node, ["kind", "children", "title", "border", "padding"]) || !smallInt(node.padding) || (node.border !== undefined && typeof node.border !== "boolean")) return "box: invalid field"
-        const title = node.title === undefined ? undefined : safeText(node.title)
-        if (node.title !== undefined && title === undefined) return "box.title must be a string"
-        const kids = children()
-        if (typeof kids === "string") return kids
-        return { kind: "box", children: kids, ...(title === undefined ? {} : { title }), ...(node.border === undefined ? {} : { border: node.border as boolean }), ...(node.padding === undefined ? {} : { padding: node.padding as number }) }
-      }
-      case "table": {
-        if (!only(node, ["kind", "columns", "rows"]) || !Array.isArray(node.columns) || !Array.isArray(node.rows)) return "table needs columns and rows arrays"
-        const columns = node.columns.map(safeText)
-        if (columns.some((cell) => cell === undefined)) return "table.columns must be strings"
-        const rows: string[][] = []
-        for (const row of node.rows) {
-          if (!Array.isArray(row) || row.length !== columns.length) return "table rows must match the column count"
-          const cells = row.map(safeText)
-          if (cells.some((cell) => cell === undefined)) return "table cells must be strings"
-          rows.push(cells as string[])
-          nodes += 1
-          if (nodes > renderLimits.maxNodes) return `render tree larger than ${renderLimits.maxNodes} nodes`
-        }
-        return { kind: "table", columns: columns as string[], rows }
-      }
-      case "progress": {
-        if (!only(node, ["kind", "value", "total", "label"]) || typeof node.value !== "number" || !Number.isFinite(node.value) || typeof node.total !== "number" || !Number.isFinite(node.total) || node.total < 0) return "progress needs finite value and total >= 0"
-        const label = node.label === undefined ? undefined : safeText(node.label)
-        if (node.label !== undefined && label === undefined) return "progress.label must be a string"
-        return { kind: "progress", value: node.value, total: node.total, ...(label === undefined ? {} : { label }) }
-      }
-      default: return `unknown render node kind ${JSON.stringify(node.kind)}`
-    }
-  }
-  const root = visit(value, 0)
-  if (typeof root === "string") return root
-  if (options.slot === "require" && slots !== 1) return "a decorating render tree needs exactly one slot"
-  if (options.slot === "forbid" && slots !== 0) return "slot is only allowed in decorating renderers"
-  return root
+export const nodeText = (n: RenderNode): string => isTranscriptNode(n) ? `[transcript:${n.sessionId}]` : n.kind === "text" ? n.text : n.kind === "row" ? n.children.map(nodeText).join(" ") : n.kind === "column" || n.kind === "box" ? n.children.map(nodeText).join("\n") : n.kind === "table" ? [n.columns.join(" | "), ...n.rows.map((r) => r.join(" | "))].join("\n") : n.kind === "progress" ? `${n.label ? `${n.label} ` : ""}${n.value}/${n.total}` : "";
+export function validateContributions(value: unknown, perms: readonly ExtensionPermission[]): CheckedContributions | string {
+  if (!isRec(value)) return "contributions must be an object";
+  const warnings: string[] = [], gate = <T>(items: T[], p: ExtensionPermission, what: string) => items.length && !perms.includes(p) ? (warnings.push(`${what} ignored: permission ${p} not declared`), [] as T[]) : items;
+  const list = (key: string, f = "id", re = idRe): Record<string, unknown>[] | string => { const items = value[key] ?? [], seen = new Set<string>(); if (!Array.isArray(items) || items.length > MAX_CONTRIBUTIONS || items.some((x) => !isRec(x))) return `contributions.${key} must be at most ${MAX_CONTRIBUTIONS} objects`; for (const it of items as Record<string, unknown>[]) { if (typeof it[f] !== "string" || !re.test(it[f] as string) || seen.has(it[f] as string)) return `contributions.${key}: invalid or duplicate ${f} ${JSON.stringify(it[f])}`; seen.add(it[f] as string); if (f === "id" && it.priority !== undefined && !Number.isSafeInteger(it.priority)) return `contributions.${key}.${String(it.id)}: priority must be an integer`; } return items as Record<string, unknown>[]; };
+  const checkSurf = (k: "panel" | "pane", r: Record<string, unknown>) => { const id = r.id as string, title = safeText(r.title), sz = r.default_size === undefined ? undefined : validatePaneSize(r.default_size), err = firstErr([[!title || title.length > 64, `${k} ${id}: title must be 1-64 characters`], [r.default_slot !== undefined && !PANE_SLOTS.includes(r.default_slot as PaneSlot), `${k} ${id}: invalid default_slot ${String(r.default_slot)}`], [typeof sz === "string", `${k} ${id}: ${String(sz)}`], [r.keys !== undefined && r.keys !== true, `${k} ${id}: keys must be true`], [r.refresh_ms !== undefined && (!Number.isSafeInteger(r.refresh_ms) || (r.refresh_ms as number) < 1000), `${k} ${id}: refresh_ms must be >= 1000`]]); if (err) return err; if (r.keys === true && !perms.includes("tui.keys")) warnings.push(`${k} ${id} keys ignored: permission tui.keys not declared`); return defined({ id, title: title!, defaultSlot: r.default_slot as PaneSlot | undefined, defaultSize: sz as PaneSize | undefined, refreshMs: r.refresh_ms as number | undefined, keys: r.keys === true && perms.includes("tui.keys") ? (true as const) : undefined }); };
+  const [rp, rpa, rc, rs, rr, rf, ri] = [list("panels"), list("panes"), list("commands", "name", cmdNameRe), list("status_items"), list("renderers"), list("formatters"), list("interceptors")];
+  for (const x of [rp, rpa, rc, rs, rr, rf, ri]) if (typeof x === "string") return x;
+  const panels: PanelContribution[] = [], panes: PaneContribution[] = [], commands: SlashCommandContribution[] = [], statusItems: StatusContribution[] = [], renderers: RendererContribution[] = [];
+  for (const p of rp as Record<string, unknown>[]) { const b = checkSurf("panel", p); if (typeof b === "string") return b; const err = firstErr([[p.placement !== "sidebar" && p.placement !== "pane", `panel ${b.id}: placement must be sidebar or pane`], [p.replaces !== undefined && !REPLACEABLE_SURFACES.includes(p.replaces as ReplaceableSurface), `panel ${b.id}: cannot replace ${String(p.replaces)}`]]); if (err) return err; panels.push(defined({ ...b, placement: p.placement as PanelPlacement, replaces: p.replaces as ReplaceableSurface | undefined })); }
+  for (const p of rpa as Record<string, unknown>[]) { const b = checkSurf("pane", p); if (typeof b === "string") return b; const err = firstErr([[p.pinnable !== undefined && typeof p.pinnable !== "boolean", `pane ${b.id}: pinnable must be boolean`], [p.closable !== undefined && typeof p.closable !== "boolean", `pane ${b.id}: closable must be boolean`]]); if (err) return err; panes.push(defined({ ...b, pinnable: p.pinnable as boolean | undefined, closable: p.closable as boolean | undefined })); }
+  for (const c of rc as Record<string, unknown>[]) { const name = c.name as string, desc = safeText(c.description), hint = c.argument_hint === undefined ? undefined : safeText(c.argument_hint), err = firstErr([[name.startsWith("skill:"), `command ${name}: skill: prefix is reserved`], [!desc || !desc.trim() || desc.length > 160, `command ${name}: description must be 1-160 characters`], [c.argument_hint !== undefined && (hint === undefined || hint.length > 80), `command ${name}: argument_hint must be at most 80 characters`]]); if (err) return err; commands.push(defined({ name, description: desc!, argumentHint: hint })); }
+  for (const s of rs as Record<string, unknown>[]) { const label = safeText(s.label), pr = (s.priority ?? 7) as number, err = firstErr([[!label || label.length > 24, `status item ${String(s.id)}: label must be 1-24 characters`], [!intIn(pr, 1, 9), `status item ${String(s.id)}: priority must be 1..9`]]); if (err) return err; statusItems.push({ id: s.id as string, label: label!, priority: pr }); }
+  for (const r of rr as Record<string, unknown>[]) { const err = firstErr([[r.target !== "tool_call" && r.target !== "composer", `renderer ${String(r.id)}: unknown target ${String(r.target)}`], [r.mode !== "replace" && r.mode !== "decorate", `renderer ${String(r.id)}: mode must be replace or decorate`], [r.target === "composer" && r.mode === "replace", `renderer ${String(r.id)}: the composer can only be decorated`], [r.tools !== undefined && (r.target !== "tool_call" || r.mode !== "replace" || !Array.isArray(r.tools) || !r.tools.length || r.tools.length > MAX_CONTRIBUTIONS || r.tools.some((t) => typeof t !== "string" || !t || t.length > 128)), `renderer ${String(r.id)}: invalid tool names`]]); if (err) return err; renderers.push(defined({ id: r.id as string, target: r.target as "tool_call" | "composer", mode: r.mode as "replace" | "decorate", priority: (r.priority as number | undefined) ?? 0, tools: r.tools as readonly string[] | undefined })); }
+  for (const i of ri as Record<string, unknown>[]) if (i.target !== "submit") return `interceptor ${String(i.id)}: unknown target ${String(i.target)}`;
+  return { contributions: { panels: gate(panels, "tui.panel", "panels"), panes: gate(panes, "tui.panel", "panes"), commands: gate(commands, "tui.action", "commands"), statusItems: gate(statusItems, "tui.status_item", "status items"), renderers: gate(renderers, "tui.render", "renderers"), formatters: gate((rf as Record<string, unknown>[]).map((x) => ({ id: x.id as string, priority: (x.priority as number | undefined) ?? 0 })), "tui.render", "formatters"), interceptors: gate((ri as Record<string, unknown>[]).map((x) => ({ id: x.id as string, target: "submit" as const, priority: (x.priority as number | undefined) ?? 0 })), "tui.action", "interceptors") }, warnings };
 }
-
-/** Plain text of a tree (status items, narrow fallbacks). */
-export function nodeText(node: RenderNode): string {
-  if (isTranscriptNode(node)) return `[transcript:${node.sessionId}]`
-  switch (node.kind) {
-    case "text": return node.text
-    case "row": return node.children.map(nodeText).join(" ")
-    case "column": case "box": return node.children.map(nodeText).join("\n")
-    case "table": return [node.columns.join(" | "), ...node.rows.map((row) => row.join(" | "))].join("\n")
-    case "progress": return `${node.label ? `${node.label} ` : ""}${node.value}/${node.total}`
-    case "slot": return ""
-  }
+export const validateDecision = (v: unknown): InterceptDecision => { const r = isRec(v) ? v : {}, t = r.decision === "replace" ? safeText(r.text) : undefined; return t?.trim() ? { decision: "replace", text: t } : r.decision === "block" ? { decision: "block", message: safeText(r.message)?.slice(0, 200) || "blocked by an extension" } : { decision: "continue" }; };
+const CTX_SECTIONS: readonly [keyof ExtensionContext, ExtensionPermission][] = [["session", "tui.session.read"], ["transcript", "tui.transcript.read"], ["workspace", "tui.workspace.read"], ["git", "workspace.git.read"], ["sessions", "tui.sessions.read"], ["projects", "tui.projects.read"], ["todos", "tui.todos.read"], ["status", "tui.status.read"]];
+export function scopeContext(ctx: ExtensionContext, perms: readonly ExtensionPermission[], o?: ScopeContextOptions): ExtensionContext {
+  const out: Record<string, unknown> = { terminal: ctx.terminal }; for (const [k, p] of CTX_SECTIONS) if (ctx[k] && perms.includes(p)) out[k] = ctx[k];
+  if (ctx.extension_state && perms.includes("tui.extension_state.read")) { const allow = new Set(o?.authorizedBundles ?? []); if (o?.bundleId) allow.add(o.bundleId); out.extension_state = Object.fromEntries(Object.entries(ctx.extension_state).filter(([id]) => allow.has(id))); }
+  return out as unknown as ExtensionContext;
 }
-
-export interface CheckedContributions { readonly contributions: Contributions; readonly warnings: string[] }
-
-/**
- * Validate `tui/activate`'s contributions against the declared permissions.
- * Malformed entries fail the whole activation; entries whose permission is
- * missing are dropped with a warning (the extension still runs).
- */
-export function validateContributions(value: unknown, permissions: readonly ExtensionPermission[]): CheckedContributions | string {
-  if (!value || typeof value !== "object") return "contributions must be an object"
-  const raw = value as Record<string, unknown>
-  const warnings: string[] = []
-  const list = (key: Exclude<keyof WireContributions, "commands">): Record<string, unknown>[] | string => {
-    const items = raw[key] ?? []
-    if (!Array.isArray(items) || items.length > renderLimits.maxContributions || items.some((item) => !item || typeof item !== "object")) return `contributions.${key} must be at most ${renderLimits.maxContributions} objects`
-    const ids = new Set<string>()
-    for (const item of items as Record<string, unknown>[]) {
-      if (typeof item.id !== "string" || !idPattern.test(item.id) || ids.has(item.id)) return `contributions.${key}: invalid or duplicate id ${JSON.stringify(item.id)}`
-      ids.add(item.id)
-      if (item.priority !== undefined && !Number.isSafeInteger(item.priority)) return `contributions.${key}.${item.id}: priority must be an integer`
-    }
-    return items as Record<string, unknown>[]
-  }
-  const gate = <T>(items: T[], permission: ExtensionPermission, what: string): T[] => {
-    if (items.length && !permissions.includes(permission)) {
-      warnings.push(`${what} ignored: permission ${permission} not declared`)
-      return []
-    }
-    return items
-  }
-  const panels = list("panels"); if (typeof panels === "string") return panels
-  const panes = list("panes"); if (typeof panes === "string") return panes
-  const statuses = list("status_items"); if (typeof statuses === "string") return statuses
-  const renderers = list("renderers"); if (typeof renderers === "string") return renderers
-  const formatters = list("formatters"); if (typeof formatters === "string") return formatters
-  const interceptors = list("interceptors"); if (typeof interceptors === "string") return interceptors
-
-  const checkedPanels: PanelContribution[] = []
-  for (const panel of panels) {
-    const title = safeText(panel.title)
-    if (!title || title.length > 64) return `panel ${String(panel.id)}: title must be 1-64 characters`
-    if (panel.placement !== "sidebar" && panel.placement !== "pane") return `panel ${String(panel.id)}: placement must be sidebar or pane`
-    if (panel.replaces !== undefined && !replaceableSurfaces.includes(panel.replaces as ReplaceableSurface)) return `panel ${String(panel.id)}: cannot replace ${String(panel.replaces)}`
-    if (panel.default_slot !== undefined && !PANE_SLOTS.includes(panel.default_slot as PaneSlot)) return `panel ${String(panel.id)}: invalid default_slot ${String(panel.default_slot)}`
-    let defaultSize: PaneSize | undefined
-    if (panel.default_size !== undefined) {
-      const checkedSize = validatePaneSize(panel.default_size)
-      if (typeof checkedSize === "string") return `panel ${String(panel.id)}: ${checkedSize}`
-      defaultSize = checkedSize
-    }
-    if (panel.keys !== undefined && panel.keys !== true) return `panel ${String(panel.id)}: keys must be true`
-    if (panel.keys === true && !permissions.includes("tui.keys")) warnings.push(`panel ${String(panel.id)} keys ignored: permission tui.keys not declared`)
-    if (panel.refresh_ms !== undefined && (!Number.isSafeInteger(panel.refresh_ms) || (panel.refresh_ms as number) < 1000)) return `panel ${String(panel.id)}: refresh_ms must be >= 1000`
-    checkedPanels.push({
-      id: panel.id as string, title, placement: panel.placement,
-      ...(panel.replaces ? { replaces: panel.replaces as ReplaceableSurface } : {}),
-      ...(panel.default_slot ? { defaultSlot: panel.default_slot as PaneSlot } : {}),
-      ...(defaultSize ? { defaultSize } : {}),
-      ...(panel.refresh_ms ? { refreshMs: panel.refresh_ms as number } : {}),
-      ...(panel.keys === true && permissions.includes("tui.keys") ? { keys: true as const } : {}),
-    })
-  }
-
-  const checkedPanes: PaneContribution[] = []
-  for (const pane of panes) {
-    const title = safeText(pane.title)
-    if (!title || title.length > 64) return `pane ${String(pane.id)}: title must be 1-64 characters`
-    if (pane.default_slot !== undefined && !PANE_SLOTS.includes(pane.default_slot as PaneSlot)) return `pane ${String(pane.id)}: invalid default_slot ${String(pane.default_slot)}`
-    let defaultSize: PaneSize | undefined
-    if (pane.default_size !== undefined) {
-      const checkedSize = validatePaneSize(pane.default_size)
-      if (typeof checkedSize === "string") return `pane ${String(pane.id)}: ${checkedSize}`
-      defaultSize = checkedSize
-    }
-    if (pane.pinnable !== undefined && typeof pane.pinnable !== "boolean") return `pane ${String(pane.id)}: pinnable must be boolean`
-    if (pane.closable !== undefined && typeof pane.closable !== "boolean") return `pane ${String(pane.id)}: closable must be boolean`
-    if (pane.keys !== undefined && pane.keys !== true) return `pane ${String(pane.id)}: keys must be true`
-    if (pane.keys === true && !permissions.includes("tui.keys")) warnings.push(`pane ${String(pane.id)} keys ignored: permission tui.keys not declared`)
-    if (pane.refresh_ms !== undefined && (!Number.isSafeInteger(pane.refresh_ms) || (pane.refresh_ms as number) < 1000)) return `pane ${String(pane.id)}: refresh_ms must be >= 1000`
-    checkedPanes.push({
-      id: pane.id as string,
-      title,
-      ...(pane.default_slot ? { defaultSlot: pane.default_slot as PaneSlot } : {}),
-      ...(defaultSize ? { defaultSize } : {}),
-      ...(pane.pinnable !== undefined ? { pinnable: pane.pinnable as boolean } : {}),
-      ...(pane.closable !== undefined ? { closable: pane.closable as boolean } : {}),
-      ...(pane.refresh_ms ? { refreshMs: pane.refresh_ms as number } : {}),
-      ...(pane.keys === true && permissions.includes("tui.keys") ? { keys: true as const } : {}),
-    })
-  }
-
-  const rawCommands = raw.commands ?? []
-  if (!Array.isArray(rawCommands) || rawCommands.length > renderLimits.maxContributions || rawCommands.some((item) => !item || typeof item !== "object")) {
-    return `contributions.commands must be at most ${renderLimits.maxContributions} objects`
-  }
-  const seenCommands = new Set<string>()
-  const checkedCommands: SlashCommandContribution[] = []
-  for (const item of rawCommands as Record<string, unknown>[]) {
-    if (typeof item.name !== "string" || !commandNamePattern.test(item.name) || seenCommands.has(item.name)) {
-      return `contributions.commands: invalid or duplicate name ${JSON.stringify(item.name)}`
-    }
-    if (item.name.startsWith("skill:")) return `command ${item.name}: skill: prefix is reserved`
-    seenCommands.add(item.name)
-    const description = safeText(item.description)
-    if (!description || !description.trim() || description.length > 160) return `command ${item.name}: description must be 1-160 characters`
-    const argumentHint = item.argument_hint === undefined ? undefined : safeText(item.argument_hint)
-    if (item.argument_hint !== undefined && (argumentHint === undefined || argumentHint.length > 80)) {
-      return `command ${item.name}: argument_hint must be at most 80 characters`
-    }
-    checkedCommands.push({
-      name: item.name,
-      description,
-      ...(argumentHint !== undefined ? { argumentHint } : {}),
-    })
-  }
-
-  const checkedStatuses: StatusContribution[] = []
-  for (const item of statuses) {
-    const label = safeText(item.label)
-    if (!label || label.length > 24) return `status item ${String(item.id)}: label must be 1-24 characters`
-    const priority = item.priority ?? 7
-    if (typeof priority !== "number" || priority < 1 || priority > 9) return `status item ${String(item.id)}: priority must be 1..9`
-    checkedStatuses.push({ id: item.id as string, label, priority })
-  }
-  const checkedRenderers: RendererContribution[] = []
-  for (const renderer of renderers) {
-    if (renderer.target !== "tool_call" && renderer.target !== "composer") return `renderer ${String(renderer.id)}: unknown target ${String(renderer.target)}`
-    if (renderer.mode !== "replace" && renderer.mode !== "decorate") return `renderer ${String(renderer.id)}: mode must be replace or decorate`
-    if (renderer.target === "composer" && renderer.mode === "replace") return `renderer ${String(renderer.id)}: the composer can only be decorated`
-    const tools = renderer.tools
-    if (tools !== undefined && (renderer.target !== "tool_call" || renderer.mode !== "replace"
-      || !Array.isArray(tools) || tools.length === 0 || tools.length > renderLimits.maxContributions
-      || tools.some((tool) => typeof tool !== "string" || !tool || tool.length > 128))) return `renderer ${String(renderer.id)}: invalid tool names`
-    checkedRenderers.push({ ...(tools === undefined ? {} : { tools: tools as string[] }), id: renderer.id as string, target: renderer.target, mode: renderer.mode, priority: (renderer.priority as number | undefined) ?? 0 })
-  }
-  for (const interceptor of interceptors) if (interceptor.target !== "submit") return `interceptor ${String(interceptor.id)}: unknown target ${String(interceptor.target)}`
-  return {
-    contributions: {
-      panels: gate(checkedPanels, "tui.panel", "panels"),
-      panes: gate(checkedPanes, "tui.panel", "panes"),
-      commands: gate(checkedCommands, "tui.action", "commands"),
-      statusItems: gate(checkedStatuses, "tui.status_item", "status items"),
-      renderers: gate(checkedRenderers, "tui.render", "renderers"),
-      formatters: gate(formatters.map((item) => ({ id: item.id as string, priority: (item.priority as number | undefined) ?? 0 })), "tui.render", "formatters"),
-      interceptors: gate(interceptors.map((item) => ({ id: item.id as string, target: "submit" as const, priority: (item.priority as number | undefined) ?? 0 })), "tui.action", "interceptors"),
-    },
-    warnings,
-  }
-}
-
-/** Validate a `tui/intercept` result; anything malformed continues unchanged. */
-export function validateDecision(value: unknown): InterceptDecision {
-  const raw = (value ?? {}) as Record<string, unknown>
-  if (raw.decision === "replace") {
-    const text = safeText(raw.text)
-    if (text !== undefined && text.trim()) return { decision: "replace", text }
-  }
-  if (raw.decision === "block") return { decision: "block", message: safeText(raw.message)?.slice(0, 200) || "blocked by an extension" }
-  return { decision: "continue" }
-}
-
-/** Confinement options for `scopeContext`. */
-export interface ScopeContextOptions {
-  /** Authoritative bundle ID of the extension receiving the context. */
-  readonly bundleId?: string
-  /** Optional explicit allowlist of additional bundle IDs authorized for `extension_state`. */
-  readonly authorizedBundles?: readonly string[]
-}
-
-/**
- * The context sections a permission set may read.
- * `extension_state` is gated by `tui.extension_state.read` and strictly confined
- * to `options.bundleId` (plus any explicitly authorized bundles); fail-closed if
- * no `bundleId` or `authorizedBundles` is supplied.
- */
-export function scopeContext(
-  context: ExtensionContext,
-  permissions: readonly ExtensionPermission[],
-  options?: ScopeContextOptions,
-): ExtensionContext {
-  let extensionState: Record<string, JsonValue> | undefined
-  if (context.extension_state && permissions.includes("tui.extension_state.read")) {
-    const allowed = new Set<string>(options?.authorizedBundles ?? [])
-    if (options?.bundleId) allowed.add(options.bundleId)
-    const confined: Record<string, JsonValue> = {}
-    for (const [bundleId, value] of Object.entries(context.extension_state)) {
-      if (allowed.has(bundleId)) confined[bundleId] = value
-    }
-    extensionState = confined
-  }
-  return {
-    terminal: context.terminal,
-    ...(context.session && permissions.includes("tui.session.read") ? { session: context.session } : {}),
-    ...(context.transcript && permissions.includes("tui.transcript.read") ? { transcript: context.transcript } : {}),
-    ...(context.workspace && permissions.includes("tui.workspace.read") ? { workspace: context.workspace } : {}),
-    ...(context.git && permissions.includes("workspace.git.read") ? { git: context.git } : {}),
-    ...(context.sessions && permissions.includes("tui.sessions.read") ? { sessions: context.sessions } : {}),
-    ...(context.projects && permissions.includes("tui.projects.read") ? { projects: context.projects } : {}),
-    ...(context.todos && permissions.includes("tui.todos.read") ? { todos: context.todos } : {}),
-    ...(context.status && permissions.includes("tui.status.read") ? { status: context.status } : {}),
-    ...(extensionState !== undefined ? { extension_state: extensionState } : {}),
-  }
-}
-
-/** Validated, bundle-confined `bundle.api` request ready to forward to the backend. */
-export interface ResolvedBundleApiRequest {
-  readonly bundleId: string
-  readonly method: BundleApiMethod
-  readonly path: string
-  /** Canonical backend URL path (`/v2/bundles/<bundleId>/api<path>` or session-scoped variant, plus encoded query). */
-  readonly urlPath: string
-  readonly body?: JsonValue
-  readonly query?: Readonly<Record<string, string>>
-  readonly sessionId?: string
-}
-
-/** Validate and confine a `bundle.api` request to the caller's own `bundleId` (unless explicitly authorized). */
-export function resolveBundleApiRequest(
-  callerBundleId: string,
-  raw: Readonly<Record<string, unknown>>,
-  authorize?: (targetBundleId: string) => boolean,
-): ResolvedBundleApiRequest | string {
-  const method = raw.method
-  if (typeof method !== "string" || !BUNDLE_API_METHODS.includes(method as BundleApiMethod)) {
-    return `bundle.api method must be one of ${BUNDLE_API_METHODS.join(", ")}`
-  }
-  const requestedBundle = raw.bundleId === undefined ? undefined : typeof raw.bundleId === "string" ? raw.bundleId : null
-  if (requestedBundle === null) return "bundle.api bundleId must be a string"
-  const confined = checkBundleConfinement(callerBundleId, requestedBundle, "bundle_api", authorize)
-  if (!confined.ok) return confined.error
-  if (raw.sessionId !== undefined && !isValidSessionId(raw.sessionId)) return "bundle.api sessionId is invalid"
-  if (raw.body !== undefined && !isJson(raw.body)) return "bundle.api body must be JSON-safe"
-  const query = raw.query as Readonly<Record<string, string>> | undefined
-  const built = buildBundleApiUrlPath(confined.bundleId, raw.path, {
-    ...(raw.sessionId !== undefined ? { sessionId: raw.sessionId as string } : {}),
-    ...(query !== undefined ? { query } : {}),
-  })
-  if (!built.ok) return built.error
-  return {
-    bundleId: confined.bundleId,
-    method: method as BundleApiMethod,
-    path: built.normalizedPath,
-    urlPath: built.urlPath,
-    ...(raw.body !== undefined ? { body: raw.body as JsonValue } : {}),
-    ...(query !== undefined ? { query } : {}),
-    ...(raw.sessionId !== undefined ? { sessionId: raw.sessionId as string } : {}),
-  }
+const CMD_SPEC: Readonly<Record<string, { perm?: ExtensionPermission; id?: 1; name?: 1; roots?: 1 }>> = Object.assign(Object.create(null), { "session.open": { perm: "tui.session.control", id: 1 }, "session.menu": { perm: "tui.session.control", id: 1 }, "session.new_temporary": { perm: "tui.session.control" }, "project.switch": { perm: "tui.project.control", id: 1 }, "project.menu": { perm: "tui.project.control", id: 1 }, "project.delete": { perm: "tui.project.control", id: 1 }, "project.create": { perm: "tui.project.control", name: 1, roots: 1 }, "project.rename": { perm: "tui.project.control", id: 1, name: 1 }, "project.set_roots": { perm: "tui.project.control", id: 1, roots: 1 }, "fs.complete": { perm: "tui.project.control" }, "bundle.api": { perm: "tui.bundle_api" }, "pane.open": { perm: "tui.panel" }, "pane.pin": { perm: "tui.panel" }, "pane.close": { perm: "tui.panel" }, "pane.focus": { perm: "tui.panel" }, "ui.release": {}, "ui.close": {}, "ui.open": {} });
+export const commandPermission = (cmd: HostCommand): ExtensionPermission | undefined => Object.hasOwn(CMD_SPEC, cmd.command) ? CMD_SPEC[cmd.command]?.perm : undefined;
+export function validateHostCommand(v: unknown): HostCommand | string {
+  if (!isRec(v) || typeof v.command !== "string") return "malformed command";
+  const c = v.command, s = Object.hasOwn(CMD_SPEC, c) ? CMD_SPEC[c] : undefined; if (!s) return `unknown command ${c}`;
+  const openSz = c === "pane.open" && v.size !== undefined ? validatePaneSize(v.size) : undefined, openTitle = c === "pane.open" && v.title !== undefined ? safeText(v.title) : undefined;
+  return firstErr([
+    [s.id && typeof v.id !== "string", `${c} requires id`], [c === "session.open" && v.exact !== undefined && typeof v.exact !== "boolean", "session.open exact must be a boolean"], [s.name && typeof v.name !== "string", `${c} requires name`], [s.roots && (!Array.isArray(v.roots) || v.roots.some((r) => typeof r !== "string")), `${c} requires roots`], [c === "fs.complete" && (typeof v.input !== "string" || typeof v.token !== "string"), "fs.complete requires input and token"],
+    ...(c === "bundle.api" ? [[typeof v.method !== "string" || !BUNDLE_API_METHODS.includes(v.method as BundleApiMethod), `bundle.api requires method (${BUNDLE_API_METHODS.join("|")})`], [typeof v.path !== "string" || !v.path, "bundle.api requires path"], [v.body !== undefined && !isJson(v.body), "bundle.api body must be JSON-safe"], [v.query !== undefined && (!isRec(v.query) || Object.values(v.query).some((x) => typeof x !== "string")), "bundle.api query must be a string record"], [v.sessionId !== undefined && !isValidSessionId(v.sessionId), "bundle.api sessionId is invalid"], [v.bundleId !== undefined && typeof v.bundleId !== "string", "bundle.api bundleId must be a string"], [v.token !== undefined && typeof v.token !== "string", "bundle.api token must be a string"]] as [boolean, string][] : []),
+    ...(c.startsWith("pane.") ? [[typeof v.pane !== "string" || !paneIdRe.test(v.pane), `${c} requires a valid pane id`], [v.instance !== undefined && !isValidSessionId(v.instance), `${c} instance is invalid`], [v.token !== undefined && typeof v.token !== "string", `${c} token must be a string`], [c === "pane.open" && v.title !== undefined && (!openTitle || openTitle.length > 64), "pane.open title must be 1-64 characters"], [c === "pane.open" && v.slot !== undefined && !PANE_SLOTS.includes(v.slot as PaneSlot), `pane.open invalid slot ${String(v.slot)}`], [typeof openSz === "string", `pane.open ${String(openSz)}`], [c === "pane.open" && v.params !== undefined && !isJson(v.params), "pane.open params must be JSON-safe"], [c === "pane.open" && v.focus !== undefined && typeof v.focus !== "boolean", "pane.open focus must be boolean"], [c === "pane.pin" && v.pinned !== undefined && typeof v.pinned !== "boolean", "pane.pin pinned must be boolean"]] as [boolean, string][] : []),
+  ]) ?? (v as unknown as HostCommand);
 }

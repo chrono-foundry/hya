@@ -1,1371 +1,212 @@
-/**
- * Runs the bundle TUI extensions of the current backend scope and holds what
- * they contribute. app/run.tsx feeds it the `ListTuiExtensions` catalog;
- * app/App.tsx feeds it the host context; views read it through Solid signals
- * (one per concern, so a panel refresh does not re-run tool cards).
- *
- * Every extension runs in one shared host process (extensions/hostChannel.ts;
- * packages/hya-tui-sdk/src/main.ts) from files verified against the catalog's
- * sha256 (extensions/install.ts), each in its own QuickJS-WASM VM; where the
- * OS allows, the host is also confined by the operating system's sandbox
- * (extensions/sandbox.ts, extensions/confine.ts). `api.fs` reads go through
- * extensions/files.ts. Views never wait: a surface shows the built-in
- * rendering until the extension's answer arrives, and any failure (timeout,
- * crash, invalid tree) falls back to it. An extension that times out, or all
- * of them when the host dies, restarts at most `restartBudget` times per
- * `restartWindowMs`.
- */
 import { access, mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { createSignal, type Accessor, type Setter } from "solid-js"
-import { bundledScriptPath, locateSdk, materialize, parseCatalogEntry, sdkCompatible, writeBundledScript, type CatalogExtension, type InstalledSdk } from "./install"
-import { ExtensionFiles, type FsEvent } from "./files"
-import { HostChannel, HostTimeoutError, type Spawn } from "./hostChannel"
-import { planSandbox, type SandboxPolicy } from "./sandbox"
 import { errorLine } from "../state/projectCommands"
-import {
-  bundleApiMethods, checkBundleConfinement, extensionApiVersion, extensionStoppedCode, isJson, isValidSessionId,
-  nodeText, paneSlots, resolveBundleApiRequest, safeText, scopeContext, validateContributions, validateDecision,
-  validatePaneSize, validateRenderNode,
-  type BundleApiMethod, type BundleScopedCapability, type CommandResult, type Contributions, type ExtensionAction,
-  type ExtensionContext, type ExtensionPermission, type HostCommand, type JsonValue, type NodeAction,
-  type PaneContribution, type PaneHostCommand, type PaneSlot, type PanelContribution, type RenderNode,
-  type RendererContribution, type ReplaceableSurface, type ResolvedBundleApiRequest, type SlashCommandContribution,
-} from "./wire"
+import { bundledScriptPath, ExtensionFiles, HostChannel, HostTimeoutError, locateSdk, materialize, parseCatalogEntry, planSandbox, sdkCompatible, writeBundledScript, type CatalogExtension, type FsEvent, type InstalledSdk, type SandboxPolicy, type Spawn } from "./support"
+import { checkBundleConfinement, commandPermission, defined, extensionApiVersion, extensionStoppedCode, isValidSessionId, JSONRPC_VERSION, nodeText, resolveBundleApiRequest, safeText, scopeContext, validateContributions, validateDecision, validateHostCommand, validateRenderNode, type BundleScopedCapability, type CommandResult, type Contributions, type ExtensionAction, type ExtensionContext, type ExtensionPermission, type HostCommand, type JsonValue, type NodeAction, type PaneContribution, type PaneHostCommand, type PanelContribution, type RenderNode, type RendererContribution, type ReplaceableSurface, type ResolvedBundleApiRequest, type SlashCommandContribution, type SurfaceRef, type ToolCallInput, type ToolCardPresentation, type TuiMethod, type TuiMethodMap } from "./wire"
 
-import { JSONRPC_VERSION, type SurfaceRef, type ToolCardPresentation, type ToolCallInput, type TuiMethod, type TuiMethodMap } from "./wire.generated"
+export type { ToolCallInput, ResolvedBundleApiRequest }
 export type ExtensionState = "starting" | "running" | "failed" | "disabled" | "blocked"
+export interface ExtensionInfo { readonly id: string; readonly version: string; readonly state: ExtensionState; readonly reason?: string; readonly isolated: boolean; readonly jit: boolean; readonly permissions: readonly ExtensionPermission[]; readonly contributions?: Contributions; readonly warnings: readonly string[]; readonly log: readonly string[] }
+export interface PanelEntry extends PanelContribution { readonly key: string; readonly extension: string } export interface PaneEntry extends PaneContribution { readonly key: string; readonly extension: string } export interface CommandEntry extends SlashCommandContribution { readonly key: string; readonly extension: string }
+export interface SurfaceView { readonly node?: RenderNode; readonly error?: string; readonly card?: Omit<ToolCardPresentation, "body"> } export interface HookTree { readonly node: RenderNode; readonly extension: string; readonly renderer: string } export interface HookCard extends Omit<ToolCardPresentation, "body"> { readonly body?: HookTree } export interface HookTrees { readonly card?: HookCard; readonly replace?: HookTree; readonly decorators: readonly HookTree[] }
+export interface CommandOrigin { readonly surface: { readonly kind: "panel" | "pane" | "renderer" | "command"; readonly id: string; readonly instance?: string }; readonly extension: string; readonly point?: { readonly x: number; readonly y: number } } export interface LoadOptions { readonly enabled: (id: string) => boolean | undefined; readonly remote: boolean; readonly trusted: (id: string) => boolean | undefined }
+export interface ManagerOptions { readonly cacheRoot: string; readonly sdk?: InstalledSdk; readonly sandbox?: SandboxPolicy; readonly bun?: string; readonly confineBin?: string; readonly spawn?: Spawn; readonly timeoutMs?: number; readonly vmDeadlineMs?: number; readonly maxCachedSurfaces?: number; readonly contextIntervalMs?: number; readonly restartBudget?: number; readonly restartWindowMs?: number; readonly restartDelayMs?: number; readonly notice?: (text: string) => void; readonly release?: () => void; readonly close?: (panelKey: string) => void; readonly open?: (panelKey: string) => void; readonly executeCommand?: (command: HostCommand, origin: CommandOrigin) => Promise<JsonValue | undefined> | JsonValue | undefined; readonly invokeBundleApi?: (request: ResolvedBundleApiRequest, origin: { readonly extension: string }) => Promise<JsonValue | undefined> | JsonValue | undefined; readonly readExtensionState?: (bundleId: string, sessionId?: string) => Promise<JsonValue | undefined> | JsonValue | undefined; readonly paneCommand?: (command: PaneHostCommand, origin: CommandOrigin) => Promise<JsonValue | undefined> | JsonValue | undefined; readonly authorizeBundleAccess?: (caller: string, target: string, capability: BundleScopedCapability) => boolean; readonly authorizedBundles?: (caller: string) => readonly string[] }
+interface Running { readonly catalog: CatalogExtension; state: ExtensionState; reason?: string; isolated: boolean; jit: boolean; warnings: string[]; log: string[]; contributions?: Contributions; starts: number[]; generation: number; toolGeneration: number; surfaces: Map<string, { readonly key: string; readonly view: SurfaceView }>; toolSurfaces: Map<string, { readonly key: string; readonly view: SurfaceView }>; latestKeys: Map<string, string>; inflight: Set<string>; timers: Timer[]; restartTimer?: Timer; ready: Promise<void>; sentContext?: string }
 
-/** One catalog extension as `/extensions` shows it. */
-export interface ExtensionInfo {
-  readonly id: string
-  readonly version: string
-  readonly state: ExtensionState
-  readonly reason?: string
-  /** The OS sandbox confines the extension host. */
-  readonly isolated: boolean
-  /** Trusted: runs on JavaScriptCore's JIT on its own thread instead of in the QuickJS VM. */
-  readonly jit: boolean
-  readonly permissions: readonly ExtensionPermission[]
-  readonly contributions?: Contributions
-  readonly warnings: readonly string[]
-  readonly log: readonly string[]
-}
-
-/** A panel from any running extension; `key` is `<bundle id>#<panel id>`. */
-export interface PanelEntry extends PanelContribution { readonly key: string; readonly extension: string }
-
-/** A dynamic named pane from any running extension; `key` is `<bundle id>#<pane id>`. */
-export interface PaneEntry extends PaneContribution { readonly key: string; readonly extension: string }
-
-/** A slash command from any running extension; `key` is `<bundle id>#<name>`. */
-export interface CommandEntry extends SlashCommandContribution { readonly key: string; readonly extension: string }
-
-/** What a view shows for a surface: a validated tree, an error, or nothing yet. */
-export interface SurfaceView { readonly node?: RenderNode; readonly error?: string; readonly card?: CardPresentation }
-
-export type { ToolCallInput } from "./wire.generated"
-export type { ResolvedBundleApiRequest } from "./wire"
-
-/** One renderer's tree and who answers its actions. */
-export interface HookTree { readonly node: RenderNode; readonly extension: string; readonly renderer: string }
-/** Built-in rendering wrapped by extensions: an optional replacement, then decorators innermost first. */
-type CardPresentation = Omit<ToolCardPresentation, "body">
-export interface HookCard extends CardPresentation { readonly body?: HookTree }
-export interface HookTrees { readonly card?: HookCard; readonly replace?: HookTree; readonly decorators: readonly HookTree[] }
-
-export interface ManagerOptions {
-  readonly cacheRoot: string
-  readonly sdk?: InstalledSdk
-  readonly sandbox?: SandboxPolicy
-  /** The bun binary that runs extensions; defaults to the one running the TUI. */
-  readonly bun?: string
-  /** Optional native `hya` binary for fast `hya __confine` extension sandboxing. */
-  readonly confineBin?: string
-  readonly spawn?: Spawn
-  readonly timeoutMs?: number
-  /** Per-request extension VM/JIT execution deadline (default: SDK `VM_DEADLINE_MS` = 2000 ms). */
-  readonly vmDeadlineMs?: number
-  /** Maximum cached tool-call renderer entries per extension before LRU eviction (default 500). */
-  readonly maxCachedSurfaces?: number
-  /** Minimum interval in ms between `tui/context` pushes (default 200 ms). */
-  readonly contextIntervalMs?: number
-  readonly restartBudget?: number
-  readonly restartWindowMs?: number
-  /** Delay before restarting a failed extension (default 1000 ms). */
-  readonly restartDelayMs?: number
-  /** Status-line notices (action results, failures). */
-  readonly notice?: (text: string) => void
-  /** Host UI callbacks: end keyboard capture (`ui.release`), close the overlay (`ui.close`), show a panel as the overlay again (`ui.open`). */
-  readonly release?: () => void
-  readonly close?: (panelKey: string) => void
-  readonly open?: (panelKey: string) => void
-  /** Run a host command an extension answered with (`ui.*` commands the manager runs itself); a token's result is the returned value or the thrown error. */
-  readonly executeCommand?: (command: HostCommand, origin: CommandOrigin) => Promise<JsonValue | undefined> | JsonValue | undefined
-  /** Optional handler for validated, bundle-confined `bundle.api` commands and `api.bundleApi` host calls. */
-  readonly invokeBundleApi?: (request: ResolvedBundleApiRequest, origin: { readonly extension: string }) => Promise<JsonValue | undefined> | JsonValue | undefined
-  /** Optional handler for `api.extensionState.read` host queries (receives an already-confined `bundleId`). */
-  readonly readExtensionState?: (bundleId: string, sessionId?: string) => Promise<JsonValue | undefined> | JsonValue | undefined
-  /** Optional handler for `pane.open` / `pane.pin` / `pane.close` / `pane.focus` commands (falls back to `executeCommand`). */
-  readonly paneCommand?: (command: PaneHostCommand, origin: CommandOrigin) => Promise<JsonValue | undefined> | JsonValue | undefined
-  /** Explicit authorization hook for cross-bundle `bundle.api` or `extension_state` access (default: deny all cross-bundle access). */
-  readonly authorizeBundleAccess?: (caller: string, target: string, capability: BundleScopedCapability) => boolean
-  /** Optional explicit list of additional bundle IDs a caller is authorized to read/invoke (default: none). */
-  readonly authorizedBundles?: (caller: string) => readonly string[]
-}
-
-/** Where a host command came from: the surface whose handler answered with it, and the click that triggered it. */
-export interface CommandOrigin {
-  readonly surface: { readonly kind: "panel" | "pane" | "renderer" | "command"; readonly id: string; readonly instance?: string }
-  readonly extension: string
-  readonly point?: { readonly x: number; readonly y: number }
-}
-
-export interface LoadOptions {
-  /** User preference: `false` keeps an extension stopped; remote extensions need an explicit `true`. */
-  readonly enabled: (id: string) => boolean | undefined
-  /** The backend is remote (`hya --connect`, `/connect-remote`): its code runs only when enabled explicitly. */
-  readonly remote: boolean
-  /**
-   * User preference (`/extensions trust|untrust`): `true` runs an extension on
-   * the JIT tier, `false` keeps it in the VM. Unset: first-party bundles of a
-   * local backend run on the JIT tier.
-   */
-  readonly trusted: (id: string) => boolean | undefined
-}
-
-interface Running {
-  readonly catalog: CatalogExtension
-  state: ExtensionState
-  reason?: string
-  isolated: boolean
-  /** Runs on the JIT tier (see `LoadOptions.trusted`). */
-  jit: boolean
-  warnings: string[]
-  /** The latest lines of its console output, newest last. */
-  log: string[]
-  contributions?: Contributions
-  starts: number[]
-  /** Bumped when the extension asks for a redraw; context-dependent surfaces of an older generation are stale. */
-  generation: number
-  /** Bumped only on start/restart or when a renderer's own action invalidates; `pushContext` never bumps it. */
-  toolGeneration: number
-  /** Context-dependent surfaces (panels, panes, status items, composer). */
-  surfaces: Map<string, { readonly key: string; readonly view: SurfaceView }>
-  /** Bounded LRU cache of pure tool-call renderer results keyed stably by `renderer:<id>:<toolCallId>`. */
-  toolSurfaces: Map<string, { readonly key: string; readonly view: SurfaceView }>
-  /** Most recent requested cacheKey per slot, so deltas arriving during in-flight renders trigger a follow-up. */
-  latestKeys: Map<string, string>
-  inflight: Set<string>
-  timers: Timer[]
-  restartTimer?: Timer
-  /** Settles when the current start attempt ends (running or failed). */
-  ready: Promise<void>
-  /** JSON of the scoped context the extension last received. */
-  sentContext?: string
-}
-
-const defaultContextIntervalMs = 200
-const maxCached = 500
-const emptyContext: ExtensionContext = { terminal: { columns: 0, rows: 0 } }
-/** The first-party bundle that draws the panes the TUI no longer builds in (Sessions, Todos, Projects, Context). */
-const basicComponentsBundle = "hya/basic-tui-components"
-
-function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
-  const value = map.get(key)
-  if (value === undefined) return undefined
-  map.delete(key)
-  map.set(key, value)
-  return value
-}
-
-function lruSet<K, V>(map: Map<K, V>, key: K, value: V, capacity: number, onEvict?: (evicted: K) => void): void {
-  if (map.has(key)) {
-    map.delete(key)
-  } else {
-    while (map.size >= capacity) {
-      const oldest = map.keys().next().value
-      if (oldest === undefined) break
-      map.delete(oldest)
-      onEvict?.(oldest)
-    }
-  }
-  map.set(key, value)
-}
-
-function signal(): [Accessor<number>, () => void] {
-  const [read, write]: [Accessor<number>, Setter<number>] = createSignal(0)
-  return [read, () => write((value) => value + 1)]
-}
+const emptyCtx: ExtensionContext = { terminal: { columns: 0, rows: 0 } }, basicBundle = "hya/basic-tui-components", splitKey = (k: string): [string, string] => { const i = k.lastIndexOf("#"); return i < 0 ? [k, ""] : [k.slice(0, i), k.slice(i + 1)] }, sig = (): [Accessor<number>, () => void] => { const [r, w]: [Accessor<number>, Setter<number>] = createSignal(0); return [r, () => w((v) => v + 1)] }
+const lruGet = <K, V>(m: Map<K, V>, k: K) => { const v = m.get(k); if (v !== undefined) { m.delete(k); m.set(k, v) } return v }, lruSet = <K, V>(m: Map<K, V>, k: K, v: V, cap: number, onEvict?: (e: K) => void) => { if (m.has(k)) m.delete(k); else while (m.size >= cap) { const o = m.keys().next().value; if (o === undefined) break; m.delete(o); onEvict?.(o) } m.set(k, v) }
 
 export class ExtensionManager {
-  private paneSettings: Readonly<Record<string, { enabled?: boolean }>> = {}
-
-  private options: ManagerOptions
-  private readonly running = new Map<string, Running>()
-  private context: ExtensionContext = emptyContext
-  private contextTimer: Timer | undefined
-  /** The shared extension host, once started; `hostStart` while it is being planned and spawned. */
-  private host: HostChannel | undefined
-  private hostStart: Promise<HostChannel> | undefined
-  /** The host runs inside the OS sandbox (the VM boundary always applies). */
-  private hostIsolated = false
-  private hostWarning: string | undefined
-  private requestId = 0
-  private readonly files = new ExtensionFiles((ext, watch, events) => void this.fsEvent(ext, watch, events))
-  private readonly formatCache = new Map<string, string>()
-  private readonly formatInflight = new Set<string>()
-  private readonly keyQueues = new Map<string, Promise<void>>()
-  private loadSequence = 0
-  /** A catalog has been loaded at least once (until then every surface is still loading). */
-  private loaded = false
-  /** Why the last catalog read failed (cleared by the next successful load). */
-  private catalogError: string | undefined
-  /** `settled()` callers waiting for the first catalog and hya/basic-tui-components to start. */
-  private settledWaiters: (() => void)[] = []
-  /** Extension list, states, and contributions. */
-  readonly listVersion: Accessor<number>
-  private readonly bumpList: () => void
-  /** Panel and status trees. */
-  readonly surfaceVersion: Accessor<number>
-  private readonly bumpSurfaces: () => void
-  /** Composer hook trees (context-dependent). */
-  readonly hookVersion: Accessor<number>
-  private readonly bumpHooks: () => void
-  /** Tool-call renderer registration changes (load/enable/disable/fail/action-invalidate). */
-  readonly toolRegistryVersion: Accessor<number>
-  private readonly bumpToolRegistry: () => void
-  /** Per-tool-call reactive signals so one tool card's IPC reply never re-runs other mounted cards. */
-  private readonly toolSlots = new Map<string, { read: Accessor<number>; bump: () => void; refs: number }>()
-  /** Formatted tool output. */
-  readonly formatVersion: Accessor<number>
-  private readonly bumpFormat: () => void
+  private paneSettings: Readonly<Record<string, { enabled?: boolean }>> = {}; private options: ManagerOptions; private readonly running = new Map<string, Running>(); private context: ExtensionContext = emptyCtx; private contextTimer?: Timer; private host?: HostChannel; private hostStart?: Promise<HostChannel>; private hostIsolated = false; private hostWarning?: string; private requestId = 0; private loadSeq = 0; private loaded = false; private catalogError?: string; private settledWaiters: (() => void)[] = []
+  private readonly files = new ExtensionFiles((ext, w, evs) => void this.fsEvent(ext, w, evs)); private readonly formatCache = new Map<string, string>(); private readonly formatInflight = new Set<string>(); private readonly keyQueues = new Map<string, Promise<void>>(); private readonly toolSlots = new Map<string, { read: Accessor<number>; bump: () => void; refs: number }>()
+  readonly listVersion: Accessor<number>; private readonly bumpList: () => void; readonly surfaceVersion: Accessor<number>; private readonly bumpSurfaces: () => void; readonly hookVersion: Accessor<number>; private readonly bumpHooks: () => void; readonly toolRegistryVersion: Accessor<number>; private readonly bumpToolRegistry: () => void; readonly formatVersion: Accessor<number>; private readonly bumpFormat: () => void
 
   constructor(options: ManagerOptions) {
-    this.options = options
-    const [listVersion, bumpList] = signal()
-    this.listVersion = listVersion
-    this.bumpList = () => {
-      bumpList()
-      if (!this.settledWaiters.length || !this.isSettled()) return
-      for (const resolve of this.settledWaiters.splice(0)) resolve()
-    };
-    [this.surfaceVersion, this.bumpSurfaces] = signal();
-    [this.hookVersion, this.bumpHooks] = signal();
-    [this.toolRegistryVersion, this.bumpToolRegistry] = signal();
-    [this.formatVersion, this.bumpFormat] = signal()
+    this.options = options; const [lv, bl] = sig(); this.listVersion = lv; this.bumpList = () => { bl(); if (this.settledWaiters.length && this.isSettled()) for (const r of this.settledWaiters.splice(0)) r() }
+    ;[this.surfaceVersion, this.bumpSurfaces] = sig(); [this.hookVersion, this.bumpHooks] = sig(); [this.toolRegistryVersion, this.bumpToolRegistry] = sig(); [this.formatVersion, this.bumpFormat] = sig()
   }
+  private maxCached = () => Math.max(1, this.options.maxCachedSurfaces ?? 500); private isSettled = () => this.loaded && this.running.get(basicBundle)?.state !== "starting"
+  private ensureSlot(id: string) { let s = this.toolSlots.get(id); if (!s) { const cap = this.maxCached() * 2; if (this.toolSlots.size >= cap) for (const [k, c] of this.toolSlots) { if (!c.refs) this.toolSlots.delete(k); if (this.toolSlots.size < cap) break } const [read, bump] = sig(); s = { read, bump, refs: 0 }; this.toolSlots.set(id, s) } return s }
+  retainToolSlot(id: string) { this.ensureSlot(id).refs += 1 }; releaseToolSlot(id: string) { const s = this.toolSlots.get(id); if (s && (s.refs = Math.max(0, s.refs - 1)) === 0) this.toolSlots.delete(id) }
+  settled() { if (this.isSettled()) return Promise.resolve(); const { promise, resolve } = Promise.withResolvers<void>(); this.settledWaiters.push(resolve); return promise }
+  bare() { this.listVersion(); return this.loaded && !this.running.size }; hasSurface(s: ReplaceableSurface) { this.listVersion(); return !this.loaded || Boolean(this.replacement(s)) || this.running.get(basicBundle)?.state === "starting" }
+  visiblePaneOptions() { this.listVersion(); return { hasSurface: (k: "projects" | "sessions" | "todos" | "context" | "jobs") => this.hasSurface(k), hasExtensionPanel: (key: string) => { if (!this.paneEnabled(key)) return false; if (!this.loaded) return true; if (!this.running.size) return false; const [ext, id] = splitKey(key), e = this.running.get(ext); return Boolean(e && (e.state === "starting" || (e.state === "running" && (e.contributions?.panels.some((p) => p.id === id) || e.contributions?.panes.some((p) => p.id === id))))) } } }
+  setPaneSettings(s: Readonly<Record<string, { enabled?: boolean }>>) { this.paneSettings = s; this.bumpList() }; paneEnabled = (k: string) => this.paneSettings[k]?.enabled !== false; configure(o: Partial<ManagerOptions>) { this.options = { ...this.options, ...o } }
+  sdkVersion = () => this.options.sdk?.version; sandboxPolicy = (): SandboxPolicy => this.options.sandbox ?? "best-effort"; catalogStatus() { this.listVersion(); return defined({ loaded: this.loaded, error: this.catalogError }) }
+  list(): ExtensionInfo[] { this.listVersion(); return [...this.running.values()].map((e) => defined({ id: e.catalog.bundleId, version: e.catalog.bundleVersion, state: e.state, reason: e.reason, isolated: e.isolated, jit: e.jit, permissions: e.catalog.permissions, contributions: e.contributions, warnings: e.warnings, log: e.log })) }
 
-  private maxCachedSurfaces(): number {
-    return Math.max(1, this.options.maxCachedSurfaces ?? maxCached)
-  }
-
-  /** Retain a mounted `ToolCard`'s per-slot signal until unmount. */
-  retainToolSlot(id: string): void {
-    let slot = this.toolSlots.get(id)
-    if (!slot) {
-      const [read, bump] = signal()
-      slot = { read, bump, refs: 0 }
-      this.toolSlots.set(id, slot)
-    }
-    slot.refs += 1
-  }
-
-  /** Release a `ToolCard`'s per-slot signal when unmounted. */
-  releaseToolSlot(id: string): void {
-    const slot = this.toolSlots.get(id)
-    if (!slot) return
-    slot.refs = Math.max(0, slot.refs - 1)
-    if (slot.refs === 0) this.toolSlots.delete(id)
-  }
-
-  private readToolSlot(id: string): void {
-    let slot = this.toolSlots.get(id)
-    if (!slot) {
-      const cap = this.maxCachedSurfaces() * 2
-      if (this.toolSlots.size >= cap) {
-        for (const [key, candidate] of this.toolSlots) {
-          if (candidate.refs === 0) {
-            this.toolSlots.delete(key)
-            if (this.toolSlots.size < cap) break
-          }
-        }
-      }
-      const [read, bump] = signal()
-      slot = { read, bump, refs: 0 }
-      this.toolSlots.set(id, slot)
-    }
-    slot.read()
-  }
-
-  private bumpToolSlot(id: string): void {
-    this.toolSlots.get(id)?.bump()
-  }
-
-  private isSettled(): boolean {
-    if (!this.loaded) return false
-    const basic = this.running.get(basicComponentsBundle)
-    return !basic || basic.state !== "starting"
-  }
-
-  /**
-   * Resolves once a catalog is loaded and `hya/basic-tui-components` has
-   * finished starting (or is absent / disabled / failed). When the backend
-   * advertises zero TUI bundles (e.g. `hya --bare`), resolves immediately.
-   */
-  settled(): Promise<void> {
-    if (this.isSettled()) return Promise.resolve()
-    const { promise, resolve } = Promise.withResolvers<void>()
-    this.settledWaiters.push(resolve)
-    return promise
-  }
-
-  /** True once a catalog loaded with zero TUI extensions advertised (e.g. `hya --bare`). */
-  bare(): boolean {
-    this.listVersion()
-    return this.loaded && this.running.size === 0
-  }
-
-  /**
-   * Whether a bundled sidebar surface has a backing extension (or the catalog
-   * is still loading / starting `hya/basic-tui-components`). Returns `false`
-   * once the catalog settled with no extension supplying `surface` (such as
-   * `hya --bare` with zero TUI bundles).
-   */
-  hasSurface(surface: ReplaceableSurface): boolean {
-    this.listVersion()
-    if (!this.loaded) return true
-    if (this.replacement(surface)) return true
-    return this.running.get(basicComponentsBundle)?.state === "starting"
-  }
-
-  /** Visibility filter for `visiblePaneRoot` / `visiblePaneLayout`: hides bundled panes unavailable in the loaded catalog. */
-  visiblePaneOptions(): { hasSurface: (kind: "projects" | "sessions" | "todos" | "context" | "jobs") => boolean; hasExtensionPanel: (panel: string) => boolean } {
-    this.listVersion()
-    return {
-      hasSurface: (kind) => this.hasSurface(kind),
-      hasExtensionPanel: (panelKey) => {
-        if (!this.paneEnabled(panelKey)) return false
-        if (!this.loaded) return true
-        if (this.running.size === 0) return false
-        const [extension, id] = splitKey(panelKey)
-        const entry = this.running.get(extension)
-        if (!entry) return false
-        if (entry.state === "starting") return true
-        if (entry.state !== "running") return false
-        return Boolean(
-          entry.contributions?.panels.some((panel) => panel.id === id)
-          || entry.contributions?.panes.some((pane) => pane.id === id),
-        )
-      },
-    }
-  }
-
-  setPaneSettings(settings: Readonly<Record<string, { enabled?: boolean }>>): void {
-    this.paneSettings = settings
-    this.bumpList()
-  }
-
-  paneEnabled(key: string): boolean {
-    return this.paneSettings[key]?.enabled !== false
-  }
-
-  configure(options: Partial<ManagerOptions>): void {
-    this.options = { ...this.options, ...options }
-  }
-
-  /** The SDK version extensions run against (`undefined`: no SDK next to this TUI). */
-  sdkVersion(): string | undefined { return this.options.sdk?.version }
-
-  sandboxPolicy(): SandboxPolicy { return this.options.sandbox ?? "best-effort" }
-
-  /** Whether a catalog was read (or failed), and why it failed (reactive like `list`). */
-  catalogStatus(): { loaded: boolean; error?: string } {
-    this.listVersion()
-    return { loaded: this.loaded, ...(this.catalogError ? { error: this.catalogError } : {}) }
-  }
-
-  /** Every catalog extension of the current scope, sorted by id. */
-  list(): ExtensionInfo[] {
-    this.listVersion()
-    return [...this.running.values()].map((entry) => ({
-      id: entry.catalog.bundleId, version: entry.catalog.bundleVersion, state: entry.state,
-      ...(entry.reason ? { reason: entry.reason } : {}), isolated: entry.isolated, jit: entry.jit,
-      permissions: entry.catalog.permissions, ...(entry.contributions ? { contributions: entry.contributions } : {}),
-      warnings: entry.warnings, log: entry.log,
-    }))
-  }
-
-  /**
-   * Replace the loaded set with `entries` (the raw catalog): unchanged
-   * extensions (same prepared digest) keep running, the rest stop or start.
-   * Returns the catalog rows that were rejected, with why.
-   */
-  async load(entries: readonly unknown[], options: LoadOptions): Promise<string[]> {
-    const sequence = ++this.loadSequence
-    const rejected: string[] = []
-    const wanted = new Map<string, CatalogExtension>()
-    for (const entry of entries) {
-      const parsed = parseCatalogEntry(entry)
-      if (typeof parsed === "string") rejected.push(parsed)
-      else wanted.set(parsed.bundleId, parsed)
-    }
-    for (const [id, entry] of this.running) {
-      const next = wanted.get(id)
-      if (next && next.preparedDigest === entry.catalog.preparedDigest && this.allowed(id, options) === (entry.state !== "disabled" && entry.state !== "blocked") && this.trusted(next, options) === entry.jit) {
-        wanted.delete(id)
-        continue
-      }
-      this.running.delete(id)
-      await this.shutdown(entry)
-    }
-    if (sequence !== this.loadSequence) return rejected
+  async load(entries: readonly unknown[], opts: LoadOptions): Promise<string[]> {
+    const seq = ++this.loadSeq, rejected: string[] = [], wanted = new Map<string, CatalogExtension>()
+    for (const raw of entries) { const p = parseCatalogEntry(raw); if (typeof p === "string") rejected.push(p); else wanted.set(p.bundleId, p) }
+    for (const [id, e] of this.running) { const next = wanted.get(id); if (next && next.preparedDigest === e.catalog.preparedDigest && this.allowed(id, opts) === (e.state !== "disabled" && e.state !== "blocked") && (opts.trusted(next.bundleId) ?? (next.firstParty && !opts.remote)) === e.jit) { wanted.delete(id); continue } this.running.delete(id); await this.shutdown(e) }
+    if (seq !== this.loadSeq) return rejected
     const starts: Promise<void>[] = []
     for (const catalog of [...wanted.values()].sort((a, b) => a.bundleId.localeCompare(b.bundleId))) {
-      const entry: Running = { catalog, state: "starting", isolated: false, jit: this.trusted(catalog, options), warnings: [], log: [], starts: [], generation: 0, toolGeneration: 0, surfaces: new Map(), toolSurfaces: new Map(), latestKeys: new Map(), inflight: new Set(), timers: [], ready: Promise.resolve() }
-      this.running.set(catalog.bundleId, entry)
-      const allowed = this.allowed(catalog.bundleId, options)
-      if (allowed === false) {
-        entry.state = options.remote && options.enabled(catalog.bundleId) === undefined ? "blocked" : "disabled"
-        entry.reason = entry.state === "blocked" ? `from a remote backend: run /extensions enable ${catalog.bundleId} to trust it` : "disabled by preference"
-        continue
-      }
-      starts.push(this.start(entry))
+      const e: Running = { catalog, state: "starting", isolated: false, jit: opts.trusted(catalog.bundleId) ?? (catalog.firstParty && !opts.remote), warnings: [], log: [], starts: [], generation: 0, toolGeneration: 0, surfaces: new Map(), toolSurfaces: new Map(), latestKeys: new Map(), inflight: new Set(), timers: [], ready: Promise.resolve() }
+      this.running.set(catalog.bundleId, e)
+      if (!this.allowed(catalog.bundleId, opts)) { e.state = opts.remote && opts.enabled(catalog.bundleId) === undefined ? "blocked" : "disabled"; e.reason = e.state === "blocked" ? `from a remote backend: run /extensions enable ${catalog.bundleId} to trust it` : "disabled by preference" } else starts.push(this.start(e))
     }
-    this.sortRunning()
-    this.loaded = true
-    this.catalogError = undefined
-    this.bumpAll()
-    await Promise.all(starts)
-    // Prewarmed for a catalog that runs nothing: do not keep idle workers around.
-    if (sequence === this.loadSequence && ![...this.running.values()].some((entry) => entry.state === "running" || entry.state === "starting")) await this.stopHost()
+    const sorted = [...this.running.entries()].sort(([a], [b]) => a.localeCompare(b)); this.running.clear(); for (const [k, v] of sorted) this.running.set(k, v)
+    this.loaded = true; this.catalogError = undefined; this.bumpAll(); await Promise.all(starts)
+    if (seq === this.loadSeq && ![...this.running.values()].some((e) => e.state === "running" || e.state === "starting")) await this.stopHost()
     return rejected
   }
+  async prewarm() { if (this.options.sdk) await this.ensureHost(this.options.sdk).catch(() => undefined) }
+  setContext(ctx: ExtensionContext) { this.context = ctx; if (!this.contextTimer) this.contextTimer = setTimeout(() => { this.contextTimer = undefined; const s = new Map<string, { context: ExtensionContext; json: string }>(); for (const e of this.running.values()) void this.pushContext(e, s) }, this.options.contextIntervalMs ?? 200) }
+  setRoots(roots: readonly string[]) { this.files.setRoots(roots) }
+  async stopAll() { clearTimeout(this.contextTimer); this.contextTimer = undefined; const all = [...this.running.values()]; this.running.clear(); this.toolSlots.clear(); this.bumpAll(); await Promise.all(all.map((e) => this.shutdown(e))); await this.stopHost() }
+  async reset() { await this.stopAll(); this.loaded = false; this.catalogError = undefined; this.paneSettings = {}; this.settledWaiters = []; this.context = emptyCtx; this.formatCache.clear(); this.formatInflight.clear(); this.bumpAll() }
+  async reload(id: string) { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); await this.shutdown(e); e.starts = []; await this.start(e) }
+  async setEnabled(id: string, enabled: boolean) { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); if (!enabled) { await this.shutdown(e); e.state = "disabled"; e.reason = "disabled by preference"; this.bumpAll() } else if (e.state === "disabled" || e.state === "blocked" || e.state === "failed") { e.starts = []; await this.start(e) } }
+  async setTrusted(id: string, trusted: boolean) { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); if (e.jit !== trusted) { e.jit = trusted; this.bumpList(); if (e.state === "running" || e.state === "starting" || e.state === "failed") await this.reload(id) } }
 
-  /**
-   * Start the shared host (sandbox plan, process, worker compile) while the
-   * catalog is still in flight; `load` stops it again when nothing runs.
-   * Settles once the host is up; a failure surfaces at the first start.
-   */
-  async prewarm(): Promise<void> {
-    const sdk = this.options.sdk
-    if (sdk) await this.ensureHost(sdk).catch(() => undefined)
+  private collect<T extends { readonly id?: string; readonly name?: string }>(pick: (c: Contributions) => readonly T[], filterPane = false) { this.listVersion(); const out: (T & { key: string; extension: string })[] = []; for (const e of this.running.values()) if (e.state === "running" && e.contributions) for (const item of pick(e.contributions)) { const key = `${e.catalog.bundleId}#${item.id ?? item.name}`; if (!filterPane || this.paneEnabled(key)) out.push({ ...item, key, extension: e.catalog.bundleId }) } return out }
+  panels = (): PanelEntry[] => this.collect((c) => c.panels, true); panes = (): PaneEntry[] => this.collect((c) => c.panes, true); commands = (): CommandEntry[] => this.collect((c) => c.commands).sort((a, b) => a.name.localeCompare(b.name) || a.extension.localeCompare(b.extension))
+  replacement = (kind: ReplaceableSurface): PanelEntry | undefined => this.panels().filter((p) => p.replaces === kind).sort((a, b) => (this.running.get(a.extension)?.catalog.firstParty ? 1 : 0) - (this.running.get(b.extension)?.catalog.firstParty ? 1 : 0) || a.extension.localeCompare(b.extension))[0]
+  placeholder(surface: ReplaceableSurface) { this.listVersion(); const e = this.running.get(basicBundle); if (!this.loaded || e?.state === "starting") return undefined; const pane = surface === "context_line" ? "Context" : surface === "project_view" ? "Projects" : surface[0]!.toUpperCase() + surface.slice(1); return `${pane} needs ${basicBundle} (${!e ? this.catalogError ?? "not installed" : e.state === "running" ? `it has no ${surface} panel` : `${e.state}${e.reason ? `: ${e.reason}` : ""}`})` }
+  catalogFailed(reason: string) { this.loaded = true; this.catalogError = `extension catalog unavailable: ${reason}`; this.bumpList() }
+
+  private cachedSurface(kind: "panel" | "pane", key: string, w: number, h: number, opts?: { readonly instance?: string; readonly input?: JsonValue }): SurfaceView {
+    this.surfaceVersion(); const [ext, id] = splitKey(key), e = this.running.get(ext), list = kind === "panel" ? e?.contributions?.panels : e?.contributions?.panes
+    if (!e || e.state !== "running" || !list?.some((x) => x.id === id)) return { error: `Extension ${kind} ${key} is not available` }
+    const inst = opts?.instance, hash = opts?.input === undefined ? "" : `:${Bun.hash(JSON.stringify(opts.input))}`, cacheKey = `${e.generation}:${w}x${h}${hash}`, slot = `${kind}:${id}${inst ? `@${inst}` : ""}`, cached = e.surfaces.get(slot)
+    if (cached?.key !== cacheKey && !e.inflight.has(slot)) { e.inflight.add(slot); void this.renderSurface(e, defined({ kind, id, instance: inst }), w, h, opts?.input, "forbid").then((view) => { e.inflight.delete(slot); const prev = e.surfaces.get(slot)?.view, same = prev !== undefined && JSON.stringify(prev) === JSON.stringify(view); e.surfaces.set(slot, { key: cacheKey, view: same ? prev : view }); if (!same || cacheKey !== `${e.generation}:${w}x${h}${hash}`) this.bumpSurfaces() }) }
+    return cached?.view ?? {}
   }
-
-  /**
-   * Feed the latest host context. Running extensions receive it (scoped to
-   * their permissions) at most every `contextIntervalMs`, and only when their
-   * scoped view of it changed.
-   */
-  setContext(context: ExtensionContext): void {
-    this.context = context
-    if (this.contextTimer) return
-    this.contextTimer = setTimeout(() => {
-      this.contextTimer = undefined
-      // Scoped and serialized once per permission set, however many extensions share it.
-      const scoped = new Map<string, { context: ExtensionContext; json: string }>()
-      for (const entry of this.running.values()) void this.pushContext(entry, scoped)
-    }, this.options.contextIntervalMs ?? defaultContextIntervalMs)
-  }
-
-  /** The active Project's roots (the first is primary): what `api.fs` may read. */
-  setRoots(roots: readonly string[]): void {
-    this.files.setRoots(roots)
-  }
-
-  async stopAll(): Promise<void> {
-    clearTimeout(this.contextTimer)
-    this.contextTimer = undefined
-    const entries = [...this.running.values()]
-    this.running.clear()
-    this.toolSlots.clear()
-    this.bumpAll()
-    await Promise.all(entries.map((entry) => this.shutdown(entry)))
-    await this.stopHost()
-  }
-
-  /** Test helper: stop every extension and restore the pre-catalog initial state. */
-  async reset(): Promise<void> {
-    await this.stopAll()
-    this.loaded = false
-    this.catalogError = undefined
-    this.paneSettings = {}
-    this.settledWaiters = []
-    this.context = emptyContext
-    this.formatCache.clear()
-    this.formatInflight.clear()
-    this.bumpAll()
-  }
-
-  private async stopHost(): Promise<void> {
-    const host = this.host ?? await this.hostStart?.catch(() => undefined)
-    this.host = undefined
-    this.hostStart = undefined
-    await host?.stop()
-  }
-
-  /** Restart one extension (resets its restart budget). */
-  async reload(id: string): Promise<void> {
-    const entry = this.running.get(id)
-    if (!entry) throw new Error(`No extension ${id}`)
-    await this.shutdown(entry)
-    entry.starts = []
-    await this.start(entry)
-  }
-
-  /** Start or stop one extension now (the caller persists the preference). */
-  async setEnabled(id: string, enabled: boolean): Promise<void> {
-    const entry = this.running.get(id)
-    if (!entry) throw new Error(`No extension ${id}`)
-    if (!enabled) {
-      await this.shutdown(entry)
-      entry.state = "disabled"
-      entry.reason = "disabled by preference"
-      this.bumpAll()
-      return
-    }
-    if (entry.state === "disabled" || entry.state === "blocked" || entry.state === "failed") {
-      entry.starts = []
-      await this.start(entry)
-    }
-  }
-
-  /** Move one extension to the JIT tier or back to the VM, restarting it if it runs (the caller persists the preference). */
-  async setTrusted(id: string, trusted: boolean): Promise<void> {
-    const entry = this.running.get(id)
-    if (!entry) throw new Error(`No extension ${id}`)
-    if (entry.jit === trusted) return
-    entry.jit = trusted
-    this.bumpList()
-    if (entry.state === "running" || entry.state === "starting" || entry.state === "failed") await this.reload(id)
-  }
-
-  // Views ------------------------------------------------------------------
-
-  /** Panels of running extensions, sorted by key. */
-  panels(): PanelEntry[] {
-    this.listVersion()
-    const out: PanelEntry[] = []
-    for (const entry of this.running.values()) {
-      if (entry.state !== "running") continue
-      for (const panel of entry.contributions?.panels ?? []) {
-        const key = `${entry.catalog.bundleId}#${panel.id}`
-        if (this.paneEnabled(key)) out.push({ ...panel, key, extension: entry.catalog.bundleId })
-      }
+  panelView = (key: string, w: number, h: number) => this.cachedSurface("panel", key, w, h); paneView = (key: string, w: number, h: number, opts?: { readonly instance?: string; readonly input?: JsonValue }) => this.cachedSurface("pane", key, w, h, opts)
+  async runSlashCommand(ext: string, name: string, args: string, raw = args ? `/${name} ${args}` : `/${name}`) { const e = this.running.get(ext); if (!e || e.state !== "running" || !e.catalog.permissions.includes("tui.action") || !e.contributions?.commands.some((c) => c.name === name)) return false; const res = await this.call(e, "tui/command", { name, args, raw }); await this.handled(e, "tui/command", res, { surface: { kind: "command", id: name }, extension: ext }); return res !== undefined }
+  statusFields() {
+    this.surfaceVersion(); const out: { label: string; value: string; priority: number }[] = []
+    for (const e of this.running.values()) if (e.state === "running") for (const item of e.contributions?.statusItems ?? []) {
+      const slot = `status:${item.id}`, cacheKey = String(e.generation), cached = e.surfaces.get(slot)
+      if (cached?.key !== cacheKey && !e.inflight.has(slot)) { e.inflight.add(slot); void this.renderSurface(e, { kind: "status", id: item.id }, 0, 0, undefined, "forbid").then((view) => { e.inflight.delete(slot); e.surfaces.set(slot, { key: cacheKey, view }); this.bumpSurfaces() }) }
+      const text = cached?.view.node ? nodeText(cached.view.node).replace(/\s+/g, " ").trim().slice(0, 80) : ""; if (text) out.push({ label: item.label, value: text, priority: item.priority })
     }
     return out
   }
-
-  /** Dynamic named panes of running extensions, sorted by key. */
-  panes(): PaneEntry[] {
-    this.listVersion()
-    const out: PaneEntry[] = []
-    for (const entry of this.running.values()) {
-      if (entry.state !== "running") continue
-      for (const pane of entry.contributions?.panes ?? []) {
-        const key = `${entry.catalog.bundleId}#${pane.id}`
-        if (this.paneEnabled(key)) out.push({ ...pane, key, extension: entry.catalog.bundleId })
-      }
-    }
-    return out
-  }
-
-  /** Slash commands contributed by running extensions, sorted by name then extension id. */
-  commands(): CommandEntry[] {
-    this.listVersion()
-    const out: CommandEntry[] = []
-    for (const entry of this.running.values()) {
-      if (entry.state !== "running") continue
-      for (const command of entry.contributions?.commands ?? []) out.push({ ...command, key: `${entry.catalog.bundleId}#${command.name}`, extension: entry.catalog.bundleId })
-    }
-    return out.sort((a, b) => a.name.localeCompare(b.name) || a.extension.localeCompare(b.extension))
-  }
-
-  /** The panel replacing a surface; non-first-party wins, then bundle id. */
-  replacement(kind: ReplaceableSurface): PanelEntry | undefined {
-    return this.panels().filter((panel) => panel.replaces === kind).sort((a, b) => {
-      const ae = this.running.get(a.extension)?.catalog.firstParty ? 1 : 0
-      const be = this.running.get(b.extension)?.catalog.firstParty ? 1 : 0
-      return ae - be || a.extension.localeCompare(b.extension)
-    })[0]
-  }
-
-  /**
-   * What a built-in surface shows while no extension replaces it:
-   * `undefined` while the catalog or hya/basic-tui-components is still
-   * starting, else why the panes are missing.
-   */
-  placeholder(surface: ReplaceableSurface): string | undefined {
-    this.listVersion()
-    const entry = this.running.get(basicComponentsBundle)
-    if (!this.loaded || entry?.state === "starting") return undefined
-    const pane = surface === "context_line" ? "Context" : surface === "project_view" ? "Projects" : surface[0]!.toUpperCase() + surface.slice(1)
-    const reason = !entry ? this.catalogError ?? "not installed" : entry.state === "running" ? `it has no ${surface} panel` : `${entry.state}${entry.reason ? `: ${entry.reason}` : ""}`
-    return `${pane} needs ${basicComponentsBundle} (${reason})`
-  }
-
-  /** The catalog could not be read: surfaces stop loading and say why; running extensions keep running. */
-  catalogFailed(reason: string): void {
-    this.loaded = true
-    this.catalogError = `extension catalog unavailable: ${reason}`
-    this.bumpList()
-  }
-
-  /** A panel's current tree at this size; asks the extension when stale. */
-  panelView(key: string, width: number, height: number): SurfaceView {
-    this.surfaceVersion()
-    const [extension, id] = splitKey(key)
-    const entry = this.running.get(extension)
-    if (!entry || entry.state !== "running" || !entry.contributions?.panels.some((panel) => panel.id === id)) return { error: `Extension panel ${key} is not available` }
-    const cacheKey = `${entry.generation}:${width}x${height}`
-    const slot = `panel:${id}`
-    const cached = entry.surfaces.get(slot)
-    if (cached?.key !== cacheKey && !entry.inflight.has(slot)) {
-      entry.inflight.add(slot)
-      void this.renderSurface(entry, { kind: "panel", id }, width, height, undefined, "forbid").then((view) => {
-        entry.inflight.delete(slot)
-        // An identical tree keeps the previous object: the view (and the row under the mouse) is not rebuilt.
-        const previous = entry.surfaces.get(slot)?.view
-        const same = previous !== undefined && JSON.stringify(previous) === JSON.stringify(view)
-        entry.surfaces.set(slot, { key: cacheKey, view: same ? previous : view })
-        // A newer generation arrived while this one rendered: let the view ask again.
-        if (!same || cacheKey !== `${entry.generation}:${width}x${height}`) this.bumpSurfaces()
-      })
-    }
-    return cached?.view ?? {}
-  }
-
-  /** A dynamic named pane's current tree at this size; asks the extension when stale. */
-  paneView(key: string, width: number, height: number, options?: { readonly instance?: string; readonly input?: JsonValue }): SurfaceView {
-    this.surfaceVersion()
-    const [extension, id] = splitKey(key)
-    const entry = this.running.get(extension)
-    if (!entry || entry.state !== "running" || !entry.contributions?.panes.some((pane) => pane.id === id)) {
-      return { error: `Extension pane ${key} is not available` }
-    }
-    const instance = options?.instance
-    const inputHash = options?.input === undefined ? "" : `:${Bun.hash(JSON.stringify(options.input))}`
-    const cacheKey = `${entry.generation}:${width}x${height}${inputHash}`
-    const slot = `pane:${id}${instance ? `@${instance}` : ""}`
-    const cached = entry.surfaces.get(slot)
-    if (cached?.key !== cacheKey && !entry.inflight.has(slot)) {
-      entry.inflight.add(slot)
-      const surface: SurfaceRef = { kind: "pane", id, ...(instance ? { instance } : {}) }
-      void this.renderSurface(entry, surface, width, height, options?.input, "forbid").then((view) => {
-        entry.inflight.delete(slot)
-        const previous = entry.surfaces.get(slot)?.view
-        const same = previous !== undefined && JSON.stringify(previous) === JSON.stringify(view)
-        entry.surfaces.set(slot, { key: cacheKey, view: same ? previous : view })
-        if (!same || cacheKey !== `${entry.generation}:${width}x${height}${inputHash}`) this.bumpSurfaces()
-      })
-    }
-    return cached?.view ?? {}
-  }
-
-  /** Invoke an extension-contributed slash command (`tui/command`), applying notices, invalidation, and host commands. */
-  async runSlashCommand(extension: string, name: string, args: string, raw = args ? `/${name} ${args}` : `/${name}`): Promise<boolean> {
-    const entry = this.running.get(extension)
-    if (!entry || entry.state !== "running" || !entry.catalog.permissions.includes("tui.action")) return false
-    if (!entry.contributions?.commands.some((cmd) => cmd.name === name)) return false
-    const result = await this.call(entry, "tui/command", { name, args, raw })
-    await this.handled(entry, "tui/command", result, { surface: { kind: "command", id: name }, extension })
-    return result !== undefined
-  }
-
-  /** Context fields contributed by running extensions, consumed as `context.status.items`. */
-  statusFields(): { label: string; value: string; priority: number }[] {
-    this.surfaceVersion()
-    const fields: { label: string; value: string; priority: number }[] = []
-    for (const entry of this.running.values()) {
-      if (entry.state !== "running") continue
-      for (const item of entry.contributions?.statusItems ?? []) {
-        const slot = `status:${item.id}`
-        const cacheKey = String(entry.generation)
-        const cached = entry.surfaces.get(slot)
-        if (cached?.key !== cacheKey && !entry.inflight.has(slot)) {
-          entry.inflight.add(slot)
-          void this.renderSurface(entry, { kind: "status", id: item.id }, 0, 0, undefined, "forbid").then((view) => {
-            entry.inflight.delete(slot)
-            entry.surfaces.set(slot, { key: cacheKey, view })
-            this.bumpSurfaces()
-          })
-        }
-        const text = cached?.view.node ? nodeText(cached.view.node).replace(/\s+/g, " ").trim().slice(0, 80) : ""
-        if (text) fields.push({ label: item.label, value: text, priority: item.priority })
-      }
-    }
-    return fields
-  }
-
-  /** Extension trees around one tool card; `undefined` parts keep the built-in card. */
-  toolCall(input: ToolCallInput, resultJson?: string): HookTrees {
-    this.toolRegistryVersion()
-    this.readToolSlot(input.id)
-    return this.hookTrees("tool_call", 0, input, resultJson)
-  }
-
-  /** Decorations around the composer (the composer itself always stays the host's). */
-  composer(width: number): HookTrees {
-    this.hookVersion()
-    return this.hookTrees("composer", width)
-  }
-
-  /** Extension pretty printing of a tool output; `base` until the formatters answer. */
+  toolCall(input: ToolCallInput, resultJson?: string) { this.toolRegistryVersion(); this.ensureSlot(input.id).read(); return this.hookTrees("tool_call", 0, input, resultJson) }
+  composer(width: number) { this.hookVersion(); return this.hookTrees("composer", width) }
   format(value: unknown, base: string): string {
-    this.formatVersion()
-    const formatters = this.ordered((contributions) => contributions.formatters)
-    if (formatters.length === 0 || base.length > 64 * 1024) return base
-    const key = `${formatters.map(({ entry }) => `${entry.catalog.bundleId}@${entry.generation}`).join(",")}:${Bun.hash(JSON.stringify(value) ?? "")}`
-    const cached = lruGet(this.formatCache, key)
-    if (cached !== undefined) return cached
-    if (!this.formatInflight.has(key)) {
-      this.formatInflight.add(key)
-      void (async () => {
-        let text = base
-        for (const { entry, item } of formatters) {
-          const result = await this.call(entry, "tui/format", { formatter: item.id, input: { value: (value ?? null) as JsonValue, text }, width: this.context.terminal.columns })
-          const next = result && result.text !== null ? safeText(result.text) : undefined
-          if (next !== undefined) text = next
-        }
-        this.formatInflight.delete(key)
-        lruSet(this.formatCache, key, text, this.maxCachedSurfaces())
-        this.bumpFormat()
-      })()
-    }
+    this.formatVersion(); const fmts = this.ordered((c) => c.formatters); if (!fmts.length || base.length > 64 * 1024) return base
+    const key = `${fmts.map(({ entry }) => `${entry.catalog.bundleId}@${entry.generation}`).join(",")}:${Bun.hash(JSON.stringify(value) ?? "")}`, cached = lruGet(this.formatCache, key); if (cached !== undefined) return cached
+    if (!this.formatInflight.has(key)) { this.formatInflight.add(key); void (async () => { let text = base; for (const { entry, item } of fmts) { const r = await this.call(entry, "tui/format", { formatter: item.id, input: { value: (value ?? null) as JsonValue, text }, width: this.context.terminal.columns }), next = r && r.text !== null ? safeText(r.text) : undefined; if (next !== undefined) text = next } this.formatInflight.delete(key); lruSet(this.formatCache, key, text, this.maxCached()); this.bumpFormat() })() }
     return base
   }
+  async interceptSubmit(text: string): Promise<{ text: string } | { blocked: string }> { let cur = text; for (const { entry, item } of this.ordered((c) => c.interceptors).reverse()) { const d = validateDecision(await this.call(entry, "tui/intercept", { interceptor: item.id, input: { text: cur } })); if (d.decision === "block") return { blocked: `${entry.catalog.bundleId}: ${d.message}` }; if (d.decision === "replace") cur = d.text } return { text: cur } }
+  async action(ext: string, surface: { kind: "panel" | "pane" | "renderer"; id: string; instance?: string }, action: NodeAction | ExtensionAction, point?: { x: number; y: number }) { const e = this.running.get(ext); if (!e || e.state !== "running" || !e.catalog.permissions.includes("tui.action")) return; await this.handled(e, "tui/action", await this.call(e, "tui/action", { surface, action: { ...action, data: action.data ?? null, button: "button" in action ? action.button : "left" } }), defined({ surface, extension: ext, point })) }
+  key = (panelKey: string, p: { readonly name: string; readonly sequence: string; readonly ctrl: boolean; readonly shift: boolean; readonly meta: boolean }) => this.surfaceKey("panel", panelKey, p); paneKey = (paneKey: string, p: { readonly name: string; readonly sequence: string; readonly ctrl: boolean; readonly shift: boolean; readonly meta: boolean }, instance?: string) => this.surfaceKey("pane", paneKey, p, instance)
+  private surfaceKey(kind: "panel" | "pane", keyId: string, p: { readonly name: string; readonly sequence: string; readonly ctrl: boolean; readonly shift: boolean; readonly meta: boolean }, inst?: string) { const [ext, id] = splitKey(keyId), qk = `${kind}:${keyId}${inst ? `@${inst}` : ""}`, next = (this.keyQueues.get(qk) ?? Promise.resolve()).then(async () => { const e = this.running.get(ext); if (!e || e.state !== "running" || !e.catalog.permissions.includes("tui.keys")) return; const surface = defined({ kind, id, instance: inst }); await this.handled(e, "tui/key", await this.call(e, "tui/key", { surface, key: { name: p.name, sequence: p.sequence, ctrl: p.ctrl, shift: p.shift, meta: p.meta } }), { surface, extension: ext }) }).finally(() => { if (this.keyQueues.get(qk) === next) this.keyQueues.delete(qk) }); this.keyQueues.set(qk, next); return next }
+  release = () => this.options.release?.(); close = (panelKey: string) => this.options.close?.(panelKey)
 
-  /**
-   * Run submit interceptors, highest priority first. A failing or slow
-   * interceptor continues: an extension can never make sending impossible
-   * except by answering `block`.
-   */
-  async interceptSubmit(text: string): Promise<{ text: string } | { blocked: string }> {
-    let current = text
-    for (const { entry, item } of this.ordered((contributions) => contributions.interceptors).reverse()) {
-      const decision = validateDecision(await this.call(entry, "tui/intercept", { interceptor: item.id, input: { text: current } }))
-      if (decision.decision === "block") return { blocked: `${entry.catalog.bundleId}: ${decision.message}` }
-      if (decision.decision === "replace") current = decision.text
-    }
-    return { text: current }
+  private async handled(e: Running, method: string, value: unknown, origin: CommandOrigin) {
+    if (typeof value !== "object" || !value) return
+    const notice = "notice" in value ? safeText(value.notice) : undefined; if (notice) this.options.notice?.(notice.slice(0, 200))
+    if ("invalidate" in value && value.invalidate === true) this.invalidate(e, origin.surface.kind === "renderer")
+    for (const raw of "commands" in value && Array.isArray(value.commands) ? value.commands : []) { const cmd = validateHostCommand(raw); if (typeof cmd === "string") { this.warn(e, `${method}: ${cmd}`); continue } const perm = commandPermission(cmd); if (perm && !e.catalog.permissions.includes(perm)) { this.warn(e, `${method}: command ${cmd.command} ignored: missing permission`); continue } await this.runCommand(e, cmd, origin) }
   }
-
-  /** A click on a node action inside a panel, pane, or renderer tree. */
-  async action(extension: string, surface: { kind: "panel" | "pane" | "renderer"; id: string; instance?: string }, action: NodeAction | ExtensionAction, point?: { x: number; y: number }): Promise<void> {
-    const entry = this.running.get(extension)
-    if (!entry || entry.state !== "running" || !entry.catalog.permissions.includes("tui.action")) return
-    const wireAction: ExtensionAction = { ...action, data: action.data ?? null, button: "button" in action ? action.button : "left" }
-    const result = await this.call(entry, "tui/action", { surface, action: wireAction })
-    await this.handled(entry, "tui/action", result, { surface, extension, ...(point ? { point } : {}) })
-  }
-
-  /** Send a captured key to a panel, serializing requests for each surface (a terminal key event carries more than the wire's five fields). */
-  key(panelKey: string, pressed: { readonly name: string; readonly sequence: string; readonly ctrl: boolean; readonly shift: boolean; readonly meta: boolean }): Promise<void> {
-    return this.surfaceKey("panel", panelKey, pressed)
-  }
-
-  /** Send a captured key to a dynamic named pane (`<bundle>#<pane>`), serializing requests per instance. */
-  paneKey(paneKey: string, pressed: { readonly name: string; readonly sequence: string; readonly ctrl: boolean; readonly shift: boolean; readonly meta: boolean }, instance?: string): Promise<void> {
-    return this.surfaceKey("pane", paneKey, pressed, instance)
-  }
-
-  private surfaceKey(kind: "panel" | "pane", keyId: string, pressed: { readonly name: string; readonly sequence: string; readonly ctrl: boolean; readonly shift: boolean; readonly meta: boolean }, instance?: string): Promise<void> {
-    const [extension, id] = splitKey(keyId)
-    const key = { name: pressed.name, sequence: pressed.sequence, ctrl: pressed.ctrl, shift: pressed.shift, meta: pressed.meta }
-    const queueKey = `${kind}:${keyId}${instance ? `@${instance}` : ""}`
-    const previous = this.keyQueues.get(queueKey) ?? Promise.resolve()
-    const next = previous.then(async () => {
-      const entry = this.running.get(extension)
-      if (!entry || entry.state !== "running" || !entry.catalog.permissions.includes("tui.keys")) return
-      const surface = { kind, id, ...(instance ? { instance } : {}) }
-      await this.handled(entry, "tui/key", await this.call(entry, "tui/key", { surface, key }), { surface, extension })
-    }).finally(() => {
-      if (this.keyQueues.get(queueKey) === next) this.keyQueues.delete(queueKey)
-    })
-    this.keyQueues.set(queueKey, next)
-    return next
-  }
-
-  /** End keyboard capture (Ctrl+C while a panel holds the keyboard). */
-  release(): void { this.options.release?.() }
-
-  /** Close the overlay showing `panelKey` (Ctrl+C in the overlay). */
-  close(panelKey: string): void { this.options.close?.(panelKey) }
-
-  /**
-   * Apply what an action, key, or command-result handler answered: its
-   * notice, a re-render, then its commands in order. Malformed commands and
-   * commands outside the extension's permissions are dropped with a warning.
-   */
-  private async handled(entry: Running, method: string, value: unknown, origin: CommandOrigin): Promise<void> {
-    if (typeof value !== "object" || value === null) return
-    const notice = "notice" in value ? safeText(value.notice) : undefined
-    if (notice) this.options.notice?.(notice.slice(0, 200))
-    if ("invalidate" in value && value.invalidate === true) {
-      this.invalidate(entry, { includeToolRenderers: origin.surface.kind === "renderer" })
-    }
-    const commands = "commands" in value && Array.isArray(value.commands) ? value.commands : []
-    for (const raw of commands) {
-      const command = validateHostCommand(raw)
-      if (typeof command === "string") { this.warn(entry, `${method}: ${command}`); continue }
-      const permission = commandPermission(command)
-      if (permission && !entry.catalog.permissions.includes(permission)) { this.warn(entry, `${method}: command ${command.command} ignored: missing permission`); continue }
-      await this.runCommand(entry, command, origin)
-    }
-  }
-
-  /** Run one command; a command with a token answers with `tui/command_result`, whose handler may answer in turn. */
-  private async runCommand(entry: Running, command: HostCommand, origin: CommandOrigin): Promise<void> {
-    const panelKey = `${origin.extension}#${origin.surface.id}`
-    if (command.command === "ui.release") return this.options.release?.()
-    if (command.command === "ui.open") return this.options.open?.(panelKey)
-    if (command.command === "ui.close") return this.options.close?.(panelKey)
+  private async runCommand(e: Running, cmd: HostCommand, origin: CommandOrigin) {
+    const key = `${origin.extension}#${origin.surface.id}`; if (cmd.command === "ui.release") return this.options.release?.(); if (cmd.command === "ui.open") return this.options.open?.(key); if (cmd.command === "ui.close") return this.options.close?.(key)
     let result: CommandResult | undefined
     try {
       let value: JsonValue | undefined
-      if (command.command === "bundle.api") {
-        const resolved = resolveBundleApiRequest(
-          entry.catalog.bundleId,
-          command as unknown as Record<string, unknown>,
-          (target) => this.isBundleAuthorized(entry.catalog.bundleId, target, "bundle_api"),
-        )
-        if (typeof resolved === "string") {
-          this.warn(entry, `bundle.api: ${resolved}`)
-          if (command.token) result = { token: command.token, ok: false, error: resolved }
-          else return
-        } else if (this.options.invokeBundleApi) {
-          value = await this.options.invokeBundleApi(resolved, { extension: entry.catalog.bundleId })
-        } else {
-          value = await this.options.executeCommand?.({ ...command, bundleId: resolved.bundleId, path: resolved.path }, origin)
-        }
-      } else if (command.command === "pane.open" || command.command === "pane.pin" || command.command === "pane.close" || command.command === "pane.focus") {
-        value = this.options.paneCommand
-          ? await this.options.paneCommand(command, origin)
-          : await this.options.executeCommand?.(command, origin)
-      } else {
-        value = await this.options.executeCommand?.(command, origin)
-      }
-      if (!result && "token" in command && command.token) result = { token: command.token, ok: true, ...(value === undefined ? {} : { value }) }
-    } catch (error) {
-      const message = errorLine(error)
-      if ("token" in command && command.token) result = { token: command.token, ok: false, error: message }
-      else this.options.notice?.(message)
-    }
-    if (!result || entry.state !== "running") return
-    // What the command changed (a created Project, a new session) reaches the extension before its result does.
-    await this.pushContext(entry, new Map())
-    await this.handled(entry, "tui/command_result", await this.call(entry, "tui/command_result", { surface: origin.surface, result }), origin)
+      if (cmd.command === "bundle.api") { const res = resolveBundleApiRequest(e.catalog.bundleId, cmd as unknown as Record<string, unknown>, (t) => this.isAuth(e.catalog.bundleId, t, "bundle_api")); if (typeof res === "string") { this.warn(e, `bundle.api: ${res}`); if (cmd.token) result = { token: cmd.token, ok: false, error: res }; else return } else value = this.options.invokeBundleApi ? await this.options.invokeBundleApi(res, { extension: e.catalog.bundleId }) : await this.options.executeCommand?.({ ...cmd, bundleId: res.bundleId, path: res.path }, origin) }
+      else value = cmd.command.startsWith("pane.") && this.options.paneCommand ? await this.options.paneCommand(cmd as PaneHostCommand, origin) : await this.options.executeCommand?.(cmd, origin)
+      if (!result && "token" in cmd && cmd.token) result = defined({ token: cmd.token, ok: true, value })
+    } catch (err) { const msg = errorLine(err); if ("token" in cmd && cmd.token) result = { token: cmd.token, ok: false, error: msg }; else this.options.notice?.(msg) }
+    if (result && e.state === "running") { await this.pushContext(e, new Map()); await this.handled(e, "tui/command_result", await this.call(e, "tui/command_result", { surface: origin.surface, result }), origin) }
   }
-
-  // Internals --------------------------------------------------------------
-
-  private allowed(id: string, options: LoadOptions): boolean {
-    const entry = this.running.get(id)
-    const preference = options.enabled(id)
-    return options.remote ? entry?.catalog.firstParty === true || preference === true : preference !== false
-  }
-
-  private trusted(catalog: CatalogExtension, options: LoadOptions): boolean {
-    return options.trusted(catalog.bundleId) ?? (catalog.firstParty && !options.remote)
-  }
-
-  private sortRunning(): void {
-    const sorted = [...this.running.entries()].sort(([a], [b]) => a.localeCompare(b))
-    this.running.clear()
-    for (const [id, entry] of sorted) this.running.set(id, entry)
-  }
-
-  private bumpAll(): void {
-    this.bumpList(); this.bumpSurfaces(); this.bumpHooks(); this.bumpToolRegistry(); this.bumpFormat()
-  }
-
-  /**
-   * Mark context-dependent surfaces of `entry` stale; pure tool-call renderers
-   * depend on `(toolCallInput, resultJson, width)` and are NOT invalidated by
-   * `pushContext`, preventing O(T * N) IPC storms every 200 ms.
-   */
-  private invalidate(entry: Running, options?: { readonly includeToolRenderers?: boolean }): void {
-    entry.generation += 1
-    const contributions = entry.contributions
-    if (contributions?.panels.length || contributions?.panes.length || contributions?.statusItems.length) this.bumpSurfaces()
-    if (contributions?.renderers.some((renderer) => renderer.target === "composer")) this.bumpHooks()
-    if (options?.includeToolRenderers && contributions?.renderers.some((renderer) => renderer.target === "tool_call")) {
-      entry.toolGeneration += 1
-      this.bumpToolRegistry()
-    }
-    if (contributions?.formatters.length) this.bumpFormat()
-  }
-
-  /** Contributions of one kind across running extensions, ascending (priority, extension id). */
-  private ordered<T extends { readonly priority: number }>(pick: (contributions: Contributions) => readonly T[]): { entry: Running; item: T }[] {
-    const out: { entry: Running; item: T }[] = []
-    for (const entry of this.running.values()) {
-      if (entry.state === "running" && entry.contributions) for (const item of pick(entry.contributions)) out.push({ entry, item })
-    }
-    return out.sort((a, b) => a.item.priority - b.item.priority || a.entry.catalog.bundleId.localeCompare(b.entry.catalog.bundleId))
-  }
-
+  private allowed = (id: string, o: LoadOptions) => { const p = o.enabled(id); return o.remote ? this.running.get(id)?.catalog.firstParty === true || p === true : p !== false }
+  private bumpAll = () => { this.bumpList(); this.bumpSurfaces(); this.bumpHooks(); this.bumpToolRegistry(); this.bumpFormat() }
+  private invalidate(e: Running, includeTools = false) { e.generation += 1; const c = e.contributions; if (c?.panels.length || c?.panes.length || c?.statusItems.length) this.bumpSurfaces(); if (c?.renderers.some((r) => r.target === "composer")) this.bumpHooks(); if (includeTools && c?.renderers.some((r) => r.target === "tool_call")) { e.toolGeneration += 1; this.bumpToolRegistry() } if (c?.formatters.length) this.bumpFormat() }
+  private ordered<T extends { readonly priority: number }>(pick: (c: Contributions) => readonly T[]) { const out: { entry: Running; item: T }[] = []; for (const entry of this.running.values()) if (entry.state === "running" && entry.contributions) for (const item of pick(entry.contributions)) out.push({ entry, item }); return out.sort((a, b) => a.item.priority - b.item.priority || a.entry.catalog.bundleId.localeCompare(b.entry.catalog.bundleId)) }
   private hookTrees(target: RendererContribution["target"], width: number, input?: ToolCallInput, resultJson?: string): HookTrees {
-    const renderers = this.ordered((contributions) => contributions.renderers.filter((renderer) => renderer.target === target && (!renderer.tools || (input && renderer.tools.includes(input.tool)))))
-    if (renderers.length === 0) return { decorators: [] }
-    const isToolCall = target === "tool_call" && input !== undefined
-    const inputHash = isToolCall ? `w${width}:${Bun.hash(JSON.stringify([input, resultJson]))}` : `w${width}`
-    const decorators: HookTree[] = []
-    let replace: HookTree | undefined
-    let card: HookCard | undefined
-    for (const { entry, item } of renderers) {
-      // Stable slot per (renderer, toolCallId) so streaming deltas keep showing the previous custom card while the next render is in flight.
-      const slot = isToolCall ? `renderer:${item.id}:${input.id}` : `renderer:${item.id}`
-      const cacheKey = isToolCall ? `${entry.toolGeneration}:${inputHash}` : `${entry.generation}:${inputHash}`
-      entry.latestKeys.set(slot, cacheKey)
-      const cache = isToolCall ? entry.toolSurfaces : entry.surfaces
-      const cached = isToolCall ? lruGet(cache, slot) : cache.get(slot)
-      if (cached?.key !== cacheKey && !entry.inflight.has(slot)) {
-        entry.inflight.add(slot)
-        let output: JsonValue | undefined
-        if (item.tools && resultJson !== undefined && entry.catalog.permissions.includes("tui.transcript.read")) {
-          try { output = JSON.parse(resultJson) } catch { output = resultJson }
-        }
-        const scoped = input && !entry.catalog.permissions.includes("tui.transcript.read")
-          ? { id: input.id, tool: input.tool, status: input.status, summary: item.tools ? "" : input.summary }
-          : input && item.tools ? { ...input, ...(output === undefined ? { output: undefined } : { output }) } : input
-        void this.renderSurface(entry, { kind: "renderer", id: item.id }, width, 0, scoped as JsonValue | undefined, item.mode === "decorate" ? "require" : "forbid").then((rendered) => {
-          entry.inflight.delete(slot)
-          if (entry.state !== "running") return
-          // The composer is never re-parented (its input keeps focus): its decoration must be a column with the slot as a direct child.
-          const composerShape = target !== "composer" || !rendered.node || (rendered.node.kind === "column" && rendered.node.children.some((child) => child.kind === "slot"))
-          const view = composerShape ? rendered : { error: `${entry.catalog.bundleId}: a composer decoration must be a column with { kind: "slot" } as a direct child` }
-          if (view.error) this.warn(entry, view.error)
-          const previous = cache.get(slot)?.view
-          const same = previous !== undefined && JSON.stringify(previous) === JSON.stringify(view)
-          const stored = same ? previous : view
-          if (isToolCall) {
-            lruSet(cache, slot, { key: cacheKey, view: stored }, this.maxCachedSurfaces(), (evicted) => {
-              entry.latestKeys.delete(evicted)
-            })
-            if (!same || entry.latestKeys.get(slot) !== cacheKey) this.bumpToolSlot(input.id)
-          } else {
-            cache.set(slot, { key: cacheKey, view: stored })
-            if (!same || entry.latestKeys.get(slot) !== cacheKey) this.bumpHooks()
-          }
+    const rs = this.ordered((c) => c.renderers.filter((r) => r.target === target && (!r.tools || (input && r.tools.includes(input.tool))))); if (!rs.length) return { decorators: [] }
+    const isTool = target === "tool_call" && input !== undefined, hash = isTool ? `w${width}:${Bun.hash(JSON.stringify([input, resultJson]))}` : `w${width}`, decorators: HookTree[] = []; let replace: HookTree | undefined, card: HookCard | undefined
+    for (const { entry: e, item } of rs) {
+      const slot = isTool ? `renderer:${item.id}:${input.id}` : `renderer:${item.id}`, cacheKey = `${isTool ? e.toolGeneration : e.generation}:${hash}`, cache = isTool ? e.toolSurfaces : e.surfaces, cached = isTool ? lruGet(cache, slot) : cache.get(slot); e.latestKeys.set(slot, cacheKey)
+      if (cached?.key !== cacheKey && !e.inflight.has(slot)) {
+        e.inflight.add(slot); let output: JsonValue | undefined; if (item.tools && resultJson !== undefined && e.catalog.permissions.includes("tui.transcript.read")) { try { output = JSON.parse(resultJson) } catch { output = resultJson } }
+        const scoped = input && !e.catalog.permissions.includes("tui.transcript.read") ? { id: input.id, tool: input.tool, status: input.status, summary: item.tools ? "" : input.summary } : input && item.tools ? { ...input, ...(output === undefined ? { output: undefined } : { output }) } : input
+        void this.renderSurface(e, { kind: "renderer", id: item.id }, width, 0, scoped as JsonValue | undefined, item.mode === "decorate" ? "require" : "forbid").then((ren) => {
+          e.inflight.delete(slot); if (e.state !== "running") return
+          const okShape = target !== "composer" || !ren.node || (ren.node.kind === "column" && ren.node.children.some((c) => c.kind === "slot")), view = okShape ? ren : { error: `${e.catalog.bundleId}: a composer decoration must be a column with { kind: "slot" } as a direct child` }; if (view.error) this.warn(e, view.error)
+          const prev = cache.get(slot)?.view, same = prev !== undefined && JSON.stringify(prev) === JSON.stringify(view), stored = same ? prev : view
+          if (isTool) { lruSet(cache, slot, { key: cacheKey, view: stored }, this.maxCached(), (ev) => e.latestKeys.delete(ev)); if (!same || e.latestKeys.get(slot) !== cacheKey) this.toolSlots.get(input.id)?.bump() } else { cache.set(slot, { key: cacheKey, view: stored }); if (!same || e.latestKeys.get(slot) !== cacheKey) this.bumpHooks() }
         })
       }
-      const view = cached?.view
-      const tree = view?.node && { node: view.node, extension: entry.catalog.bundleId, renderer: item.id }
-      if (item.tools && view?.card) {
-        card = { ...view.card, ...(tree ? { body: tree } : {}) }
-        replace = undefined
-      } else if (tree && !item.tools) {
-        if (item.mode === "replace") { replace = tree; card = undefined }
-        else decorators.push(tree)
-      }
+      const view = cached?.view, tree = view?.node && { node: view.node, extension: e.catalog.bundleId, renderer: item.id }
+      if (item.tools && view?.card) { card = { ...view.card, ...(tree ? { body: tree } : {}) }; replace = undefined } else if (tree && !item.tools) { if (item.mode === "replace") { replace = tree; card = undefined } else decorators.push(tree) }
     }
-    return { ...(replace ? { replace } : {}), ...(card ? { card } : {}), decorators }
+    return defined({ replace, card, decorators })
   }
-
-  private async renderSurface(entry: Running, surface: SurfaceRef, width: number, height: number, input: JsonValue | undefined, slot: "forbid" | "require"): Promise<SurfaceView> {
-    const result = await this.call(entry, "tui/render", { surface, width, height, now: Date.now(), ...(input === undefined ? {} : { input }) })
-    if (!result) return {}
-    const summary = safeText(result.card?.summary)
-    const chip = safeText(result.card?.statusChip)
-    const card = summary === undefined ? {} : {
-      card: {
-        summary: summary.replace(/\s+/g, " ").slice(0, 512),
-        ...(result.card?.expandedByDefault === true ? { expandedByDefault: true } : {}),
-        ...(chip ? { statusChip: chip.replace(/\s+/g, " ").slice(0, 64) } : {}),
-      },
-    }
-    if (result.root === null || result.root === undefined) return card
-    const node = validateRenderNode(result.root, {
-      slot,
-      actions: entry.catalog.permissions.includes("tui.action"),
-      transcriptEmbed: entry.catalog.permissions.includes("tui.transcript.embed"),
-    })
-    return typeof node === "string" ? { error: `${entry.catalog.bundleId}: ${node}` } : { node, ...card }
+  private async renderSurface(e: Running, surface: SurfaceRef, width: number, height: number, input: JsonValue | undefined, slot: "forbid" | "require"): Promise<SurfaceView> {
+    const res = await this.call(e, "tui/render", defined({ surface, width, height, now: Date.now(), input })); if (!res) return {}
+    const sum = safeText(res.card?.summary), chip = safeText(res.card?.statusChip), card = sum === undefined ? {} : { card: defined({ summary: sum.replace(/\s+/g, " ").slice(0, 512), expandedByDefault: res.card?.expandedByDefault === true ? true : undefined, statusChip: chip ? chip.replace(/\s+/g, " ").slice(0, 64) : undefined }) }
+    if (res.root === null || res.root === undefined) return card
+    const node = validateRenderNode(res.root, { slot, actions: e.catalog.permissions.includes("tui.action"), transcriptEmbed: e.catalog.permissions.includes("tui.transcript.embed") })
+    return typeof node === "string" ? { error: `${e.catalog.bundleId}: ${node}` } : { node, ...card }
   }
-
-  /** One request; failures resolve `undefined` (the caller falls back) and are recorded as warnings. A timeout fails the extension. */
-  private async call<M extends TuiMethod>(entry: Running, method: M, params: TuiMethodMap[M]["params"]): Promise<TuiMethodMap[M]["result"] | undefined> {
-    const host = this.host
-    if (!host || entry.state !== "running") return undefined
-    try {
-      return await this.extRequest(host, entry.catalog.bundleId, method, params)
-    } catch (error) {
-      if (error instanceof HostTimeoutError) this.timedOut(entry, error.message)
-      else this.warn(entry, `${method}: ${error instanceof Error ? error.message : String(error)}`)
-      return undefined
-    }
+  private async call<M extends TuiMethod>(e: Running, method: M, params: TuiMethodMap[M]["params"]): Promise<TuiMethodMap[M]["result"] | undefined> {
+    if (!this.host || e.state !== "running") return undefined
+    try { return await this.extReq(this.host, e.catalog.bundleId, method, params) } catch (err) { if (err instanceof HostTimeoutError) { if (e.state === "running") { this.fail(e, err.message); void this.host?.request("host/unload", { ext: e.catalog.bundleId }).catch(() => undefined); this.restartLater(e) } } else this.warn(e, `${method}: ${err instanceof Error ? err.message : String(err)}`); return undefined }
   }
-
-  /**
-   * One extension request through the host (`ext/call`); its error response
-   * rejects. A handler past the VM deadline rejects like a timeout: the
-   * extension restarts within its budget, so a runaway cannot keep the VM
-   * thread every other extension shares.
-   */
-  private async extRequest<M extends TuiMethod>(host: HostChannel, ext: string, method: M, params: TuiMethodMap[M]["params"]): Promise<TuiMethodMap[M]["result"]> {
-    const answer = await host.request<{ response?: { result?: unknown; error?: { code?: unknown; message?: unknown } } }>("ext/call", { ext, request: { jsonrpc: JSONRPC_VERSION, id: ++this.requestId, method, params } })
-    const response = answer?.response
-    if (!response) throw new Error("the extension host gave no response")
-    if (response.error) {
-      const message = typeof response.error.message === "string" ? response.error.message : "extension error"
-      throw response.error.code === extensionStoppedCode ? new HostTimeoutError(message) : new Error(message)
-    }
-    return response.result as TuiMethodMap[M]["result"]
+  private async extReq<M extends TuiMethod>(host: HostChannel, ext: string, method: M, params: TuiMethodMap[M]["params"]): Promise<TuiMethodMap[M]["result"]> {
+    const ans = await host.request<{ response?: { result?: unknown; error?: { code?: unknown; message?: unknown } } }>("ext/call", { ext, request: { jsonrpc: JSONRPC_VERSION, id: ++this.requestId, method, params } })
+    if (!ans?.response) throw new Error("the extension host gave no response")
+    if (ans.response.error) { const m = typeof ans.response.error.message === "string" ? ans.response.error.message : "extension error"; throw ans.response.error.code === extensionStoppedCode ? new HostTimeoutError(m) : new Error(m) }
+    return ans.response.result as TuiMethodMap[M]["result"]
   }
-
-  private warn(entry: Running, text: string): void {
-    entry.warnings.push(text)
-    if (entry.warnings.length > 10) entry.warnings.splice(0, entry.warnings.length - 10)
-    this.bumpList()
+  private warn(e: Running, text: string) { e.warnings.push(text); if (e.warnings.length > 10) e.warnings.splice(0, e.warnings.length - 10); this.bumpList() }
+  private authFor = (c: string) => this.options.authorizedBundles?.(c) ?? []; private isAuth = (c: string, t: string, cap: BundleScopedCapability) => this.options.authorizeBundleAccess?.(c, t, cap) === true || this.authFor(c).includes(t)
+  private async pushContext(e: Running, scoped: Map<string, { context: ExtensionContext; json: string }>) {
+    if (e.state !== "running") return
+    const hasExt = e.catalog.permissions.includes("tui.extension_state.read"), key = `${[...e.catalog.permissions].sort().join(" ")}${hasExt ? `::${e.catalog.bundleId}` : ""}`; let view = scoped.get(key)
+    if (!view) { const auth = hasExt ? this.authFor(e.catalog.bundleId) : [], ctx = scopeContext(this.context, e.catalog.permissions, defined({ bundleId: e.catalog.bundleId, authorizedBundles: auth.length ? auth : undefined })); view = { context: ctx, json: JSON.stringify(ctx) }; scoped.set(key, view) }
+    if (view.json === e.sentContext) return; e.sentContext = view.json; if ((await this.call(e, "tui/context", { context: view.context }))?.invalidate !== false) this.invalidate(e)
   }
-
-  private authorizedFor(callerBundleId: string): readonly string[] {
-    return this.options.authorizedBundles?.(callerBundleId) ?? []
-  }
-
-  private isBundleAuthorized(callerBundleId: string, targetBundleId: string, capability: BundleScopedCapability): boolean {
-    if (this.options.authorizeBundleAccess?.(callerBundleId, targetBundleId, capability) === true) return true
-    return this.authorizedFor(callerBundleId).includes(targetBundleId)
-  }
-
-  private async pushContext(entry: Running, scoped: Map<string, { context: ExtensionContext; json: string }>): Promise<void> {
-    if (entry.state !== "running") return
-    const hasExtState = entry.catalog.permissions.includes("tui.extension_state.read")
-    // When `tui.extension_state.read` is present, each extension receives its own bundle-confined slice.
-    const key = `${[...entry.catalog.permissions].sort().join(" ")}${hasExtState ? `::${entry.catalog.bundleId}` : ""}`
-    let view = scoped.get(key)
-    if (!view) {
-      const authorized = hasExtState ? this.authorizedFor(entry.catalog.bundleId) : []
-      const context = scopeContext(this.context, entry.catalog.permissions, {
-        bundleId: entry.catalog.bundleId,
-        ...(authorized.length ? { authorizedBundles: authorized } : {}),
-      })
-      view = { context, json: JSON.stringify(context) }
-      scoped.set(key, view)
-    }
-    if (view.json === entry.sentContext) return
-    entry.sentContext = view.json
-    const result = await this.call(entry, "tui/context", { context: view.context })
-    if (result?.invalidate !== false) this.invalidate(entry)
-  }
-
-  private fail(entry: Running, reason: string): void {
-    entry.state = "failed"
-    entry.reason = reason
-    entry.contributions = undefined
-    entry.surfaces.clear()
-    entry.toolSurfaces.clear()
-    entry.latestKeys.clear()
-    entry.inflight.clear()
-    for (const timer of entry.timers) clearInterval(timer)
-    entry.timers = []
-    this.files.release(entry.catalog.bundleId)
-    this.bumpAll()
-  }
-
-  /**
-   * The shared host, started on first use: planned once for the OS sandbox
-   * (readable: the SDK and the extension cache, so later extensions need no
-   * restart), then spawned.
-   */
+  private clearEntry(e: Running) { for (const t of e.timers) clearInterval(t); e.timers = []; e.contributions = undefined; e.surfaces.clear(); e.toolSurfaces.clear(); e.latestKeys.clear(); e.inflight.clear(); this.files.release(e.catalog.bundleId) }
+  private fail(e: Running, reason: string) { e.state = "failed"; e.reason = reason; this.clearEntry(e); this.bumpAll() }
   private ensureHost(sdk: InstalledSdk): Promise<HostChannel> {
     if (this.host && !this.host.failure) return Promise.resolve(this.host)
-    this.hostStart ??= (async () => {
-      const bun = this.options.bun ?? globalThis.process.execPath
-      // The launcher adds system libraries and the bun install to what the host may read.
-      // It resolves every readable path, so the cache must exist before the first extension is written there.
+    return (this.hostStart ??= (async () => {
       await mkdir(this.options.cacheRoot, { recursive: true })
-      const plan = await planSandbox({
-        argv: [bun, "--config=/dev/null", join(sdk.dir, "src", "main.ts")],
-        policy: this.options.sandbox ?? "best-effort",
-        readable: [sdk.dir, this.options.cacheRoot],
-        cacheRoot: this.options.cacheRoot,
-        ...(this.options.confineBin ? { confineBin: this.options.confineBin } : {}),
-      })
-      this.hostIsolated = plan.isolated
-      this.hostWarning = plan.warning
-      const link: HostChannel = new HostChannel({
-        argv: plan.argv,
-        timeoutMs: this.options.timeoutMs ?? 5_000,
-        ...(this.options.spawn ? { spawn: this.options.spawn } : {}),
-        serve: (method, params) => this.serveHost(method, params),
-        log: (ext, line) => this.hostLog(ext, line),
-        onExit: (reason) => this.hostExited(link, reason),
-      })
-      this.host = link
-      return link
-    })().finally(() => { this.hostStart = undefined })
-    return this.hostStart
+      const plan = await planSandbox(defined({ argv: [this.options.bun ?? globalThis.process.execPath, "--config=/dev/null", join(sdk.dir, "src", "main.ts")], policy: this.options.sandbox ?? "best-effort", readable: [sdk.dir, this.options.cacheRoot], cacheRoot: this.options.cacheRoot, confineBin: this.options.confineBin }))
+      this.hostIsolated = plan.isolated; this.hostWarning = plan.warning
+      const link: HostChannel = new HostChannel({ argv: plan.argv, timeoutMs: this.options.timeoutMs ?? 5_000, ...(this.options.spawn ? { spawn: this.options.spawn } : {}), serve: (m, p) => this.serveHost(m, p), log: (ext, line) => { const target = ext === undefined ? undefined : this.running.get(ext); for (const t of target ? [target] : this.running.values()) { t.log.push(line.slice(0, 1_000)); if (t.log.length > 20) t.log.splice(0, t.log.length - 20) } this.bumpList() }, onExit: (reason) => { if (this.host !== link) return; this.host = undefined; for (const e of this.running.values()) if (e.state === "running") { const log = e.log.at(-1); this.fail(e, `extension host ${reason}${log ? ` · ${log}` : ""}`); this.restartLater(e) } } })
+      return (this.host = link)
+    })().finally(() => { this.hostStart = undefined }))
   }
-
-  private async start(entry: Running): Promise<void> {
-    const { catalog } = entry
-    const ext = catalog.bundleId
-    const now = Date.now()
-    const window = this.options.restartWindowMs ?? 60_000
-    entry.starts = entry.starts.filter((time) => now - time < window)
-    if (entry.starts.length >= (this.options.restartBudget ?? 3)) return this.fail(entry, `restart budget exhausted (${entry.starts.length} starts in ${window / 1000}s)`)
-    entry.starts.push(now)
-    entry.state = "starting"
-    entry.reason = undefined
-    entry.warnings = []
-    const attempt = entry.starts.length
-    const ready = Promise.withResolvers<void>()
-    entry.ready = ready.promise
-    this.bumpList()
-    const sdk = this.options.sdk
-    if (!sdk) return this.fail(entry, "the TUI extension SDK is not installed next to this TUI")
-    if (!sdkCompatible(catalog.sdk, sdk.version)) return this.fail(entry, `needs SDK ${catalog.sdk}; this TUI ships SDK ${sdk.version}`)
-    // Shut down or restarted meanwhile: this start no longer owns the entry.
-    const superseded = () => this.running.get(ext) !== entry || entry.state !== "starting" || entry.starts.length !== attempt
-    let host: HostChannel | undefined
+  private async stopHost() { const h = this.host ?? await this.hostStart?.catch(() => undefined); this.host = this.hostStart = undefined; await h?.stop() }
+  private async start(e: Running) {
+    const { catalog } = e, ext = catalog.bundleId, now = Date.now(), win = this.options.restartWindowMs ?? 60_000
+    e.starts = e.starts.filter((t) => now - t < win); if (e.starts.length >= (this.options.restartBudget ?? 3)) return this.fail(e, `restart budget exhausted (${e.starts.length} starts in ${win / 1000}s)`)
+    e.starts.push(now); e.state = "starting"; e.reason = undefined; e.warnings = []; const attempt = e.starts.length, ready = Promise.withResolvers<void>(); e.ready = ready.promise; this.bumpList()
+    const sdk = this.options.sdk; if (!sdk) return this.fail(e, "the TUI extension SDK is not installed next to this TUI")
+    if (!sdkCompatible(catalog.sdk, sdk.version)) return this.fail(e, `needs SDK ${catalog.sdk}; this TUI ships SDK ${sdk.version}`)
+    const superseded = () => this.running.get(ext) !== e || e.state !== "starting" || e.starts.length !== attempt; let host: HostChannel | undefined
     try {
-      const [dir, started] = await Promise.all([materialize(catalog, this.options.cacheRoot), this.ensureHost(sdk)])
-      host = started
-      entry.isolated = this.hostIsolated
-      if (this.hostWarning) entry.warnings.push(this.hostWarning)
-      const cachedBundle = bundledScriptPath(dir, sdk)
-      const hasBundle = await access(cachedBundle).then(() => true, () => false)
-      const loaded = await host.request<{ bundled?: string } | null>("host/load", {
-        ext,
-        entry: join(dir, catalog.entry),
-        permissions: catalog.permissions,
-        jit: entry.jit,
-        ...(hasBundle ? { bundledPath: cachedBundle } : { returnBundled: true }),
-        ...(this.options.vmDeadlineMs !== undefined ? { deadlineMs: this.options.vmDeadlineMs } : {}),
-      })
-      if (!hasBundle && loaded && typeof loaded.bundled === "string" && loaded.bundled) {
-        void writeBundledScript(cachedBundle, loaded.bundled)
-      }
-      const authorized = this.authorizedFor(ext)
-      await this.extRequest(host, ext, "tui/initialize", {
-        api_version: extensionApiVersion,
-        sdk_version: sdk.version,
-        extension_id: ext,
-        permissions: catalog.permissions,
-        ...(authorized.length ? { authorized_bundles: authorized } : {}),
-      })
-      const context = scopeContext(this.context, catalog.permissions, {
-        bundleId: ext,
-        ...(authorized.length ? { authorizedBundles: authorized } : {}),
-      })
-      entry.sentContext = JSON.stringify(context)
-      const activated = await this.extRequest(host, ext, "tui/activate", { context })
-      const checked = validateContributions(activated?.contributions, catalog.permissions)
-      if (typeof checked === "string") throw new Error(checked)
-      if (superseded()) return
-      entry.contributions = checked.contributions
-      entry.warnings.push(...checked.warnings)
-      entry.state = "running"
-      entry.generation += 1
-      entry.toolGeneration += 1
-      for (const panel of checked.contributions.panels) {
-        if (panel.refreshMs) entry.timers.push(setInterval(() => this.invalidate(entry), panel.refreshMs))
-      }
-      for (const pane of checked.contributions.panes) {
-        if (pane.refreshMs) entry.timers.push(setInterval(() => this.invalidate(entry), pane.refreshMs))
-      }
+      const [dir, started] = await Promise.all([materialize(catalog, this.options.cacheRoot), this.ensureHost(sdk)]); host = started; e.isolated = this.hostIsolated; if (this.hostWarning) e.warnings.push(this.hostWarning)
+      const cachedBundle = bundledScriptPath(dir, sdk), hasBundle = await access(cachedBundle).then(() => true, () => false), loaded = await host.request<{ bundled?: string } | null>("host/load", defined({ ext, entry: join(dir, catalog.entry), permissions: catalog.permissions, jit: e.jit, bundledPath: hasBundle ? cachedBundle : undefined, returnBundled: hasBundle ? undefined : true, deadlineMs: this.options.vmDeadlineMs }))
+      if (!hasBundle && typeof loaded?.bundled === "string" && loaded.bundled) void writeBundledScript(cachedBundle, loaded.bundled)
+      const auth = this.authFor(ext); await this.extReq(host, ext, "tui/initialize", defined({ api_version: extensionApiVersion, sdk_version: sdk.version, extension_id: ext, permissions: catalog.permissions, authorized_bundles: auth.length ? auth : undefined }))
+      const ctx = scopeContext(this.context, catalog.permissions, defined({ bundleId: ext, authorizedBundles: auth.length ? auth : undefined })); e.sentContext = JSON.stringify(ctx)
+      const checked = validateContributions((await this.extReq(host, ext, "tui/activate", { context: ctx }))?.contributions, catalog.permissions); if (typeof checked === "string") throw new Error(checked); if (superseded()) return
+      e.contributions = checked.contributions; e.warnings.push(...checked.warnings); e.state = "running"; e.generation += 1; e.toolGeneration += 1
+      for (const s of [...checked.contributions.panels, ...checked.contributions.panes]) if (s.refreshMs) e.timers.push(setInterval(() => this.invalidate(e), s.refreshMs))
       this.bumpAll()
-    } catch (error) {
-      if (superseded()) return
-      const log = entry.log.at(-1)
-      const reason = `${error instanceof Error ? error.message : String(error)}${log ? ` · ${log}` : ""}`
-      this.fail(entry, reason)
-      if (host && !host.failure) await host.request("host/unload", { ext }).catch(() => undefined)
-      this.options.notice?.(`Extension ${ext} failed: ${reason}`)
-    } finally {
-      ready.resolve()
-    }
+    } catch (err) { if (superseded()) return; const log = e.log.at(-1), reason = `${err instanceof Error ? err.message : String(err)}${log ? ` · ${log}` : ""}`; this.fail(e, reason); if (host && !host.failure) await host.request("host/unload", { ext }).catch(() => undefined); this.options.notice?.(`Extension ${ext} failed: ${reason}`) } finally { ready.resolve() }
   }
-
-  /** A running extension stopped answering: fail it, drop its VM, and restart it within its budget. */
-  private timedOut(entry: Running, reason: string): void {
-    if (entry.state !== "running") return
-    this.fail(entry, reason)
-    void this.host?.request("host/unload", { ext: entry.catalog.bundleId }).catch(() => undefined)
-    this.restartLater(entry)
+  private restartLater(e: Running) { if (this.running.get(e.catalog.bundleId) === e) e.restartTimer = setTimeout(() => { e.restartTimer = undefined; if (this.running.get(e.catalog.bundleId) === e && e.state === "failed") void this.start(e) }, this.options.restartDelayMs ?? 1_000) }
+  private async serveHost(method: string, p: Readonly<Record<string, unknown>>): Promise<unknown> {
+    const ext = typeof p.ext === "string" ? p.ext : "", e = this.running.get(ext); if (!e || (e.state !== "running" && e.state !== "starting")) throw new Error("extension not running")
+    if (method === "bundle/api") { if (!e.catalog.permissions.includes("tui.bundle_api")) throw new Error("missing permission tui.bundle_api"); const res = resolveBundleApiRequest(ext, p, (t) => this.isAuth(ext, t, "bundle_api")); if (typeof res === "string") throw new Error(res); if (!this.options.invokeBundleApi) throw new Error("bundle API host unavailable"); return (await this.options.invokeBundleApi(res, { extension: ext })) ?? null }
+    if (method === "extension_state/read") { if (!e.catalog.permissions.includes("tui.extension_state.read")) throw new Error("missing permission tui.extension_state.read"); if (p.bundleId !== undefined && typeof p.bundleId !== "string") throw new Error("extension_state bundleId must be a string"); const c = checkBundleConfinement(ext, p.bundleId as string | undefined, "extension_state", (t) => this.isAuth(ext, t, "extension_state")); if (!c.ok) throw new Error(c.error); if (p.sessionId !== undefined && !isValidSessionId(p.sessionId)) throw new Error("extension_state sessionId is invalid"); const sid = p.sessionId as string | undefined; return { state: this.options.readExtensionState ? ((await this.options.readExtensionState(c.bundleId, sid)) ?? null) : (!sid || sid === this.context.session?.id) ? (this.context.extension_state?.[c.bundleId] ?? null) : null } }
+    if (!method.startsWith("fs/")) throw new Error(`unknown host request ${method}`); if (!e.catalog.permissions.includes("fs.read")) throw new Error("missing permission fs.read")
+    const path = typeof p.path === "string" ? p.path : "", fsOps: Record<string, () => unknown> = { "fs/read": () => this.files.read(path), "fs/list": () => this.files.list(path), "fs/stat": () => this.files.stat(path), "fs/unwatch": () => this.files.unwatch(ext, Number(p.watch)), "fs/watch": async () => { const w = Number(p.watch); try { return await this.files.watch(ext, w, path, p.recursive === true) } catch (err) { void this.fsEvent(ext, w, [{ path, kind: "closed" }]); throw err } } }
+    if (method in fsOps) return fsOps[method]!(); throw new Error(`unknown host request ${method}`)
   }
-
-  /** The host died: every extension in it failed; the running ones restart (in a new host) within their budget. */
-  private hostExited(link: HostChannel, reason: string): void {
-    if (this.host !== link) return
-    this.host = undefined
-    for (const entry of this.running.values()) {
-      if (entry.state !== "running") continue
-      const log = entry.log.at(-1)
-      this.fail(entry, `extension host ${reason}${log ? ` · ${log}` : ""}`)
-      this.restartLater(entry)
-    }
-  }
-
-  private restartLater(entry: Running): void {
-    if (this.running.get(entry.catalog.bundleId) !== entry) return
-    entry.restartTimer = setTimeout(() => {
-      entry.restartTimer = undefined
-      if (this.running.get(entry.catalog.bundleId) === entry && entry.state === "failed") void this.start(entry)
-    }, this.options.restartDelayMs ?? 1_000)
-  }
-
-  private hostLog(ext: string | undefined, line: string): void {
-    const entry = ext === undefined ? undefined : this.running.get(ext)
-    // The host's own lines (a crash, a sandbox refusal) belong to every extension it runs.
-    for (const target of entry ? [entry] : this.running.values()) {
-      target.log.push(line.slice(0, 1_000))
-      if (target.log.length > 20) target.log.splice(0, target.log.length - 20)
-    }
-    this.bumpList()
-  }
-
-  /**
-   * The host's requests (`api.fs`, `api.bundleApi`, `api.extensionState.read`),
-   * checked authoritatively against permissions and bundle-ID confinement here
-   * (the VM's own check is never trusted).
-   */
-  private async serveHost(method: string, params: Readonly<Record<string, unknown>>): Promise<unknown> {
-    const ext = typeof params.ext === "string" ? params.ext : ""
-    const entry = this.running.get(ext)
-    if (!entry || (entry.state !== "running" && entry.state !== "starting")) throw new Error("extension not running")
-    if (method === "bundle/api") {
-      if (!entry.catalog.permissions.includes("tui.bundle_api")) throw new Error("missing permission tui.bundle_api")
-      const resolved = resolveBundleApiRequest(ext, params, (target) => this.isBundleAuthorized(ext, target, "bundle_api"))
-      if (typeof resolved === "string") throw new Error(resolved)
-      if (!this.options.invokeBundleApi) throw new Error("bundle API host unavailable")
-      return (await this.options.invokeBundleApi(resolved, { extension: ext })) ?? null
-    }
-    if (method === "extension_state/read") {
-      if (!entry.catalog.permissions.includes("tui.extension_state.read")) throw new Error("missing permission tui.extension_state.read")
-      const requestedBundle = params.bundleId === undefined ? undefined : typeof params.bundleId === "string" ? params.bundleId : null
-      if (requestedBundle === null) throw new Error("extension_state bundleId must be a string")
-      const confined = checkBundleConfinement(ext, requestedBundle, "extension_state", (target) => this.isBundleAuthorized(ext, target, "extension_state"))
-      if (!confined.ok) throw new Error(confined.error)
-      const sessionId = params.sessionId === undefined ? undefined : isValidSessionId(params.sessionId) ? params.sessionId : null
-      if (sessionId === null) throw new Error("extension_state sessionId is invalid")
-      if (this.options.readExtensionState) {
-        const state = await this.options.readExtensionState(confined.bundleId, sessionId)
-        return { state: state ?? null }
-      }
-      if (!sessionId || sessionId === this.context.session?.id) {
-        return { state: this.context.extension_state?.[confined.bundleId] ?? null }
-      }
-      return { state: null }
-    }
-    if (!method.startsWith("fs/")) throw new Error(`unknown host request ${method}`)
-    if (!entry.catalog.permissions.includes("fs.read")) throw new Error("missing permission fs.read")
-    const path = typeof params.path === "string" ? params.path : ""
-    switch (method) {
-      case "fs/read": return await this.files.read(path)
-      case "fs/list": return await this.files.list(path)
-      case "fs/stat": return await this.files.stat(path)
-      case "fs/watch": {
-        const watch = Number(params.watch)
-        try {
-          return await this.files.watch(ext, watch, path, params.recursive === true)
-        } catch (error) {
-          // The SDK waits for this `closed` event to end the watch (it may arrive while the extension still activates).
-          void this.fsEvent(ext, watch, [{ path, kind: "closed" }])
-          throw error
-        }
-      }
-      case "fs/unwatch": return this.files.unwatch(ext, Number(params.watch))
-      default: throw new Error(`unknown host request ${method}`)
-    }
-  }
-
-  /** A batch of watch events: the extension's handler may ask for a redraw or a notice (commands need a surface and are ignored). */
-  private async fsEvent(ext: string, watch: number, events: readonly FsEvent[]): Promise<void> {
-    const entry = this.running.get(ext)
-    if (entry?.state === "starting") await entry.ready
-    if (!entry || entry.state !== "running") return
-    const result = await this.call(entry, "tui/fs_event", { watch, events })
-    const notice = safeText(result?.notice)
-    if (notice) this.options.notice?.(notice.slice(0, 200))
-    if (result?.invalidate === true) this.invalidate(entry)
-  }
-
-  private async shutdown(entry: Running): Promise<void> {
-    clearTimeout(entry.restartTimer)
-    for (const timer of entry.timers) clearInterval(timer)
-    entry.timers = []
-    const wasLoaded = entry.state === "running" || entry.state === "starting"
-    entry.contributions = undefined
-    entry.surfaces.clear()
-    entry.toolSurfaces.clear()
-    entry.latestKeys.clear()
-    entry.inflight.clear()
-    entry.state = "disabled"
-    this.files.release(entry.catalog.bundleId)
-    const host = this.host
-    if (!wasLoaded || !host || host.failure) return
-    await this.extRequest(host, entry.catalog.bundleId, "tui/shutdown", {}).catch(() => undefined)
-    await host.request("host/unload", { ext: entry.catalog.bundleId }).catch(() => undefined)
-  }
+  private async fsEvent(ext: string, watch: number, events: readonly FsEvent[]) { const e = this.running.get(ext); if (e?.state === "starting") await e.ready; if (!e || e.state !== "running") return; const res = await this.call(e, "tui/fs_event", { watch, events }), notice = safeText(res?.notice); if (notice) this.options.notice?.(notice.slice(0, 200)); if (res?.invalidate === true) this.invalidate(e) }
+  private async shutdown(e: Running) { clearTimeout(e.restartTimer); const wasLoaded = e.state === "running" || e.state === "starting"; this.clearEntry(e); e.state = "disabled"; if (!wasLoaded || !this.host || this.host.failure) return; await this.extReq(this.host, e.catalog.bundleId, "tui/shutdown", {}).catch(() => undefined); await this.host.request("host/unload", { ext: e.catalog.bundleId }).catch(() => undefined) }
 }
-
-const paneIdPattern = /^(?:[A-Za-z0-9][A-Za-z0-9._/-]{0,127}#)?[a-z0-9][a-z0-9._-]{0,63}$/
-
-function validateHostCommand(value: unknown): HostCommand | string {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return "malformed command"
-  const row = value as Record<string, unknown>
-  if (typeof row.command !== "string") return "malformed command"
-  const command = row.command
-  const known = [
-    "session.open", "session.menu", "session.new_temporary",
-    "project.switch", "project.menu", "project.create", "project.rename", "project.set_roots", "project.delete",
-    "fs.complete",
-    "bundle.api",
-    "pane.open", "pane.pin", "pane.close", "pane.focus",
-    "ui.release", "ui.close", "ui.open",
-  ]
-  if (!known.includes(command)) return `unknown command ${command}`
-  if (["session.open", "session.menu", "project.switch", "project.menu", "project.rename", "project.set_roots", "project.delete"].includes(command) && typeof row.id !== "string") return `${command} requires id`
-  if (command === "session.open" && row.exact !== undefined && typeof row.exact !== "boolean") return "session.open exact must be a boolean"
-  if (["project.create", "project.rename"].includes(command) && typeof row.name !== "string") return `${command} requires name`
-  if (["project.create", "project.set_roots"].includes(command) && (!Array.isArray(row.roots) || row.roots.some((root) => typeof root !== "string"))) return `${command} requires roots`
-  if (command === "fs.complete" && (typeof row.input !== "string" || typeof row.token !== "string")) return "fs.complete requires input and token"
-  if (command === "bundle.api") {
-    if (typeof row.method !== "string" || !bundleApiMethods.includes(row.method as BundleApiMethod)) return `bundle.api requires method (${bundleApiMethods.join("|")})`
-    if (typeof row.path !== "string" || !row.path) return "bundle.api requires path"
-    if (row.body !== undefined && !isJson(row.body)) return "bundle.api body must be JSON-safe"
-    if (row.query !== undefined && (!row.query || typeof row.query !== "object" || Array.isArray(row.query) || Object.values(row.query as Record<string, unknown>).some((v) => typeof v !== "string"))) return "bundle.api query must be a string record"
-    if (row.sessionId !== undefined && !isValidSessionId(row.sessionId)) return "bundle.api sessionId is invalid"
-    if (row.bundleId !== undefined && typeof row.bundleId !== "string") return "bundle.api bundleId must be a string"
-    if (row.token !== undefined && typeof row.token !== "string") return "bundle.api token must be a string"
-  }
-  if (command === "pane.open" || command === "pane.pin" || command === "pane.close" || command === "pane.focus") {
-    if (typeof row.pane !== "string" || !paneIdPattern.test(row.pane)) return `${command} requires a valid pane id`
-    if (row.instance !== undefined && !isValidSessionId(row.instance)) return `${command} instance is invalid`
-    if (row.token !== undefined && typeof row.token !== "string") return `${command} token must be a string`
-    if (command === "pane.open") {
-      if (row.title !== undefined) {
-        const title = safeText(row.title)
-        if (!title || title.length > 64) return "pane.open title must be 1-64 characters"
-      }
-      if (row.slot !== undefined && !paneSlots.includes(row.slot as PaneSlot)) return `pane.open invalid slot ${String(row.slot)}`
-      if (row.size !== undefined) {
-        const checkedSize = validatePaneSize(row.size)
-        if (typeof checkedSize === "string") return `pane.open ${checkedSize}`
-      }
-      if (row.params !== undefined && !isJson(row.params)) return "pane.open params must be JSON-safe"
-      if (row.focus !== undefined && typeof row.focus !== "boolean") return "pane.open focus must be boolean"
-    }
-    if (command === "pane.pin" && row.pinned !== undefined && typeof row.pinned !== "boolean") return "pane.pin pinned must be boolean"
-  }
-  return value as HostCommand
-}
-
-function commandPermission(command: HostCommand): ExtensionPermission | undefined {
-  if (command.command.startsWith("session.")) return "tui.session.control"
-  if (command.command.startsWith("project.") || command.command === "fs.complete") return "tui.project.control"
-  if (command.command === "bundle.api") return "tui.bundle_api"
-  if (command.command.startsWith("pane.")) return "tui.panel"
-  return undefined
-}
-
-function splitKey(key: string): [string, string] {
-  const at = key.lastIndexOf("#")
-  return at < 0 ? [key, ""] : [key.slice(0, at), key.slice(at + 1)]
-}
-
-/** The TUI's one manager; app/run.tsx configures it, views read it. Without a catalog it contributes nothing. */
 export const extensionManager = new ExtensionManager({ cacheRoot: "", sdk: locateSdk() })

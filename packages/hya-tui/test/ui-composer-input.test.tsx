@@ -1,0 +1,119 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { renderApp, type RenderedApp } from "./support/appHarness"
+
+let app: RenderedApp | undefined
+afterEach(async () => { await app?.dispose(); app = undefined })
+
+async function runCmd(rendered: RenderedApp, text: string) {
+  rendered.controller.ui.command?.open(text)
+  await rendered.render()
+  await rendered.press("RETURN")
+  await rendered.waitForGone("Commands")
+}
+
+describe("UI Composer, StatusLine, Dock, Vim, Chips, and Input", () => {
+  test("renders statusline preset with model/mode and dock preset with band style + todos", async () => {
+    app = await renderApp({
+      preset: "dock",
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+        todos: { s1: [{ id: "t1", content: "Ship 5x refactor", status: "TODO_STATUS_IN_PROGRESS" }] },
+      },
+    })
+    const frame = app.frame()
+    expect(frame).toContain("Ship 5x refactor")
+    expect(frame).toContain("model")
+  })
+
+  test("large bracketed paste folds into a paste chip and /paste expand restores it", async () => {
+    app = await renderApp({
+      seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] },
+    })
+    const big = Array.from({ length: 14 }, (_, i) => `line-${i + 1}`).join("\n")
+    await app.paste(big)
+    await app.waitForText("[paste #1")
+    await runCmd(app, "/paste expand")
+    await app.waitForText("line-14")
+  })
+
+  test("vim mode toggles via /vim, switches insert/normal on Esc, and edits draft", async () => {
+    app = await renderApp({
+      seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] },
+    })
+    await runCmd(app, "/vim on")
+    await app.type("hello world")
+    await app.press("ESCAPE")
+    await app.waitFor(() => app!.store.state.vimMode === "normal", "vim normal")
+    await app.press("0")
+    await app.press("d")
+    await app.press("w")
+    await app.render()
+    expect(app.frame()).toContain("world")
+    expect(app.frame()).not.toContain("hello world")
+    await app.press("i")
+    await app.waitFor(() => app!.store.state.vimMode === "insert", "vim insert")
+  })
+
+  test("!shell input submits a shell turn to the backend", async () => {
+    app = await renderApp({
+      seed: {
+        sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+      },
+    })
+    await app.submit("!echo from-shell")
+    await app.waitForText("from-shell")
+  })
+
+  test("Ctrl+C clears non-empty input, then double-press triggers archive quit", async () => {
+    app = await renderApp({
+      seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] },
+    })
+    await app.type("draft text")
+    expect(app.frame()).toContain("draft text")
+    await app.press("c", { ctrl: true })
+    await app.render()
+    expect(app.frame()).not.toContain("draft text")
+    expect(app.quitCalls).toEqual([])
+    await app.press("c", { ctrl: true })
+    expect(app.quitCalls).toEqual(["archive"])
+  })
+
+  test("Ctrl+X / opens the command pane without losing the message draft", async () => {
+    app = await renderApp({
+      seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] },
+    })
+    await app.type("keep my draft")
+    await app.press("x", { ctrl: true })
+    await app.press("/")
+    await app.waitForText("Commands")
+    await app.press("ESCAPE")
+    await app.waitForGone("Commands")
+    expect(app.frame()).toContain("keep my draft")
+  })
+
+  test("refuses to send a bare relay link in chat and opens masked secret entry on /connect-remote", async () => {
+    app = await renderApp({
+      bridge: async () => { throw new Error("bridge not needed") },
+      seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] },
+    })
+    await app.submit("hya://relay.example/room#topsecret")
+    await app.waitFor(() => app!.store.state.status.includes("relay link"), "relay link refused")
+    await runCmd(app, "/connect-remote")
+    await app.waitForText("Relay link")
+    await app.type("hya://relay.example/room#secret")
+    expect(app.frame()).not.toContain("topsecret")
+    expect(app.frame()).toContain("•")
+    await app.press("ESCAPE")
+    await app.waitForGone("Relay link")
+  })
+
+  test("Ctrl+D on empty input calls background quit; in webTab shows tab notice instead", async () => {
+    app = await renderApp({
+      webTab: true,
+      seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] },
+    })
+    await app.press("d", { ctrl: true })
+    await app.waitFor(() => app!.store.state.status.includes("Close the tab"), "webTab notice")
+    expect(app.quitCalls).toEqual([])
+  })
+})

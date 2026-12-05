@@ -1,0 +1,696 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use crate::tool::Action;
+use hya_native_v3_wire::domain::{
+    AgentName, Envelope, Message, MessageId, ModelRef, PartId, SessionId, ToolCallId, ToolSchema,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub use crate::plugin::child_io::rpc::{METHOD_INITIALIZE, METHOD_SHUTDOWN};
+use crate::plugin::error::PluginError;
+pub use hya_native_v3_wire::domain::hook_matcher::HookMode;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const METHOD_EVENT: &str = "event";
+pub const METHOD_TOOL_CALL: &str = "tool/call";
+pub const METHOD_HOST_CAPABILITY: &str = "host/capability";
+pub const METHOD_API_REQUEST: &str = "api/request";
+pub const HOOK_METHOD_PREFIX: &str = "hook/";
+pub const MAX_SKILL_ID_BYTES: usize = 256;
+pub const MAX_SKILL_CONTENT_BYTES: usize = 256 * 1024;
+pub const MAX_SKILL_DIGEST_BYTES: usize = 64;
+pub const FULL_HISTORY_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+macro_rules! plugin_hooks {
+    ($($variant:ident: $wire:literal => $params:ty => $reply:ty,)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum HookName { $(#[serde(rename = $wire)] $variant,)* }
+        impl HookName {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+            #[must_use] pub fn as_str(self) -> &'static str { match self { $(Self::$variant => $wire,)* } }
+            #[must_use] pub fn method(self) -> String { format!("{HOOK_METHOD_PREFIX}{}", self.as_str()) }
+            #[must_use] pub fn from_wire(s: &str) -> Option<Self> { match s { $($wire => Some(Self::$variant),)* _ => None } }
+        }
+    };
+}
+
+plugin_hooks! {
+    Event: "event" => EventNotificationParams => (),
+    CommandExecuteBefore: "command.execute.before" => CommandExecuteBeforeParams => CommandBeforeOutcomeWire,
+    TextComplete: "experimental.text.complete" => TextCompleteParams => TextCompleteOutcomeWire,
+    MessageUserBefore: "message.user.before" => MessageUserBeforeParams => MessageUserBeforeOutcomeWire,
+    ChatParams: "chat.params" => ChatParamsParams => ChatParamsOutcomeWire,
+    ToolExecuteBefore: "tool.execute.before" => ToolExecuteBeforeParams => ToolBeforeOutcomeWire,
+    ToolExecuteAfter: "tool.execute.after" => ToolExecuteAfterParams => ToolAfterOutcomeWire,
+    PermissionAsk: "permission.ask" => PermissionAskParams => PermissionOutcomeWire,
+    PermissionApprove: "permission.approve" => PermissionApproveParams => PermissionOutcomeWire,
+    CompactionBefore: "compaction.before" => CompactionBeforeParams => CompactionBeforeOutcomeWire,
+    CompactionAfter: "compaction.after" => CompactionAfterParams => (),
+    SessionStart: "session.start" => SessionLifecycleParams => (),
+    SessionEnd: "session.end" => SessionLifecycleParams => (),
+    ModelFallback: "model.fallback" => ModelFallbackParams => ModelFallbackOutcomeWire,
+}
+
+macro_rules! wire_items {
+    ($($(#[$m:meta])* struct $name:ident { $($(#[$fm:meta])* $f:ident: $t:ty),* $(,)? })*) => {
+        $(#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] $(#[$m])* pub struct $name { $($(#[$fm])* pub $f: $t,)* })*
+    };
+}
+
+fn default_api_status() -> u16 {
+    200
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationLifecycle {
+    Transient,
+    #[serde(rename = "resident")]
+    Persistent,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginKindWire {
+    #[default]
+    Rust,
+    Bun,
+    Claude,
+    Other,
+}
+
+wire_items! {
+    struct InitializeParams { protocol_version: u32, host: HostInfo }
+    struct ActivationMetadata { activation_id: String, lifecycle: ActivationLifecycle }
+    struct HostInfo { name: String, version: String }
+    #[serde(deny_unknown_fields)] struct SkillContribution { id: String, content: String, digest: String }
+    #[derive(Default)] #[serde(deny_unknown_fields)] struct PluginContributionSet {
+        #[serde(default)] hooks: Vec<HookRegistration>, #[serde(default)] tools: Vec<ToolInfo>,
+        #[serde(default)] skills: Vec<SkillContribution>, #[serde(default, skip_serializing_if = "Vec::is_empty")] apis: Vec<ApiInfo>,
+    }
+    #[serde(deny_unknown_fields)] struct PluginInfo { id: String, version: String, kind: PluginKindWire }
+    #[serde(deny_unknown_fields, rename_all = "camelCase")] struct ToolInfo {
+        name: String, #[serde(default)] description: String, input_schema: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")] effects: Option<crate::tool::effects::EffectSelector>,
+    }
+    #[serde(deny_unknown_fields)] struct ApiInfo { name: String, #[serde(default, skip_serializing_if = "String::is_empty")] description: String }
+    #[serde(deny_unknown_fields)] struct ApiRequestParams {
+        api: String, method: String, path: String, #[serde(default)] path_params: BTreeMap<String, String>,
+        #[serde(default)] query: BTreeMap<String, String>, #[serde(default)] body: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")] session: Option<SessionId>,
+        call: ToolCallId, host_capability: String,
+    }
+    #[serde(deny_unknown_fields)] struct ApiRequestResult { #[serde(default = "default_api_status")] status: u16, #[serde(default)] body: Value }
+    #[serde(deny_unknown_fields)] struct HostCapabilityParams {
+        capability: String, #[serde(default, skip_serializing_if = "Option::is_none")] session: Option<SessionId>,
+        call: ToolCallId, method: String, params: Value,
+    }
+    struct ToolCallReply { ok: bool, #[serde(default)] output: Value, #[serde(default, skip_serializing_if = "Option::is_none")] time_ms: Option<u64> }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InitializeResult {
+    pub protocol_version: u32,
+    pub plugin: PluginInfo,
+    #[serde(flatten)]
+    pub contributions: PluginContributionSet,
+}
+
+impl<'de> Deserialize<'de> for InitializeResult {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut m = serde_json::Map::<String, Value>::deserialize(d)?;
+        if let Some(wa) = m.remove("workspaceAdapters") {
+            let v: Vec<serde::de::IgnoredAny> =
+                serde_json::from_value(wa).map_err(serde::de::Error::custom)?;
+            if !v.is_empty() {
+                return Err(serde::de::Error::custom(
+                    "workspace adapters are unsupported",
+                ));
+            }
+        }
+        let take = |m: &mut serde_json::Map<String, Value>, k| {
+            m.remove(k)
+                .ok_or_else(|| serde::de::Error::missing_field(k))
+        };
+        Ok(Self {
+            protocol_version: serde_json::from_value(take(&mut m, "protocol_version")?)
+                .map_err(serde::de::Error::custom)?,
+            plugin: serde_json::from_value(take(&mut m, "plugin")?)
+                .map_err(serde::de::Error::custom)?,
+            contributions: serde_json::from_value(Value::Object(m))
+                .map_err(serde::de::Error::custom)?,
+        })
+    }
+}
+
+impl PluginContributionSet {
+    pub fn validate(&self, plugin: &str) -> Result<(), PluginError> {
+        let inv = |k: &str, id: &str, detail: String| PluginError::InvalidContribution {
+            plugin: plugin.into(),
+            kind: k.into(),
+            id: id.into(),
+            detail,
+        };
+        let dup = |k: &str, id: &str| PluginError::DuplicateContribution {
+            plugin: plugin.into(),
+            kind: k.into(),
+            id: id.into(),
+        };
+        let txt = |k: &str, id: &str, f: &str, v: &str, max: usize| {
+            (!v.is_empty() && v.len() <= max && !v.as_bytes().contains(&0))
+                .then_some(())
+                .ok_or_else(|| {
+                    inv(
+                        k,
+                        id,
+                        format!("{f} must be non-empty and at most {max} bytes"),
+                    )
+                })
+        };
+        let mut exported = BTreeSet::new();
+        for t in &self.tools {
+            txt("tool", &t.name, "name", &t.name, MAX_SKILL_ID_BYTES)?;
+            if !exported.insert(t.name.as_str()) {
+                return Err(dup("tool", &t.name));
+            }
+            if t.input_schema.get("type").and_then(Value::as_str) != Some("object") {
+                return Err(inv(
+                    "tool",
+                    &t.name,
+                    "inputSchema.type must be `object`".into(),
+                ));
+            }
+        }
+        for s in &self.skills {
+            let id = s.id.as_str();
+            txt("skill", id, "id", id, MAX_SKILL_ID_BYTES)?;
+            txt("skill", id, "content", &s.content, MAX_SKILL_CONTENT_BYTES)?;
+            txt("skill", id, "digest", &s.digest, MAX_SKILL_DIGEST_BYTES)?;
+            if s.digest.len() != MAX_SKILL_DIGEST_BYTES
+                || !s
+                    .digest
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(inv(
+                    "skill",
+                    id,
+                    "digest must be 64 lowercase SHA-256 hex characters".into(),
+                ));
+            }
+            let exp: String = Sha256::digest(s.content.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if s.digest != exp {
+                return Err(inv(
+                    "skill",
+                    id,
+                    format!("digest does not match UTF-8 content (expected {exp})"),
+                ));
+            }
+            if !exported.insert(id) {
+                return Err(dup("skill", id));
+            }
+        }
+        let mut hooks = HashSet::new();
+        for h in &self.hooks {
+            let n = h.name.as_str();
+            if h.scope != ChatParamsScope::ParamsOnly
+                && h.name != HookId::Core(HookName::ChatParams)
+            {
+                return Err(PluginError::Json(format!(
+                    "hook {n} does not accept a chat.params scope"
+                )));
+            }
+            let m = h
+                .tool_matcher()
+                .map_err(|e| PluginError::Json(format!("hook {n}: {e}")))?;
+            if !hooks.insert((&h.name, h.registration_id.as_ref().map_or(Ok(m), Err))) {
+                return Err(dup("hook", n));
+            }
+        }
+        let mut apis = BTreeSet::new();
+        for a in &self.apis {
+            txt("api", &a.name, "name", &a.name, MAX_SKILL_ID_BYTES)?;
+            if !apis.insert(a.name.as_str()) {
+                return Err(dup("api", &a.name));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatParamsScope {
+    #[default]
+    ParamsOnly,
+    LastMessage,
+    FullHistory,
+}
+impl ChatParamsScope {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookRegistration {
+    pub name: HookId,
+    #[serde(default, skip_serializing_if = "ChatParamsScope::is_default")]
+    pub scope: ChatParamsScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<HookMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_grants: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<bool>,
+}
+impl HookRegistration {
+    pub fn tool_matcher(
+        &self,
+    ) -> Result<Option<hya_native_v3_wire::domain::hook_matcher::HookMatcher>, &'static str> {
+        let (b, a) = (
+            self.name == HookName::ToolExecuteBefore.into(),
+            self.name == HookName::ToolExecuteAfter.into(),
+        );
+        if self.registration_id.as_ref().is_some_and(String::is_empty) {
+            return Err("registration_id must not be empty");
+        }
+        if self.parallel.is_some() && (!a || self.mode == Some(HookMode::Observe)) {
+            return Err("parallel requires an after intercept");
+        }
+        if self.cache_grants.is_some() && (!b || self.mode == Some(HookMode::Observe)) {
+            return Err("cache_grants requires a before intercept");
+        }
+        if !(b || a) {
+            return if self.mode.is_some()
+                || self.matcher.is_some()
+                || self.registration_id.is_some()
+            {
+                Err("mode, matcher and registration_id require a tool execution hook")
+            } else {
+                Ok(None)
+            };
+        }
+        hya_native_v3_wire::domain::hook_matcher::HookMatcher::parse(
+            self.matcher.as_deref().unwrap_or("*"),
+            a,
+        )
+        .map(Some)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HookId {
+    Core(HookName),
+    Declared(String),
+}
+impl HookId {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Core(n) => n.as_str(),
+            Self::Declared(n) => n,
+        }
+    }
+    #[must_use]
+    pub fn method(&self) -> String {
+        format!("{HOOK_METHOD_PREFIX}{}", self.as_str())
+    }
+    #[must_use]
+    pub fn from_wire(name: &str) -> Option<Self> {
+        HookName::from_wire(name).map(Self::Core).or_else(|| {
+            name.split_once(':')
+                .is_some_and(|(b, p)| !b.is_empty() && !p.is_empty())
+                .then(|| Self::Declared(name.into()))
+        })
+    }
+}
+impl From<HookName> for HookId {
+    fn from(n: HookName) -> Self {
+        Self::Core(n)
+    }
+}
+impl Serialize for HookId {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+impl<'de> Deserialize<'de> for HookId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let n = String::deserialize(d)?;
+        Self::from_wire(&n).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown hook `{n}`: expected a core hook or `<bundle-id>:<point>`"
+            ))
+        })
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallParams {
+    pub tool: String,
+    pub session: SessionId,
+    pub call: ToolCallId,
+    pub input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_capability: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventNotificationParams {
+    pub envelope: Envelope,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireCompletionRequest<'a> {
+    pub model: ModelRef,
+    #[serde(default)]
+    pub system: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Cow<'a, [Message]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Cow<'a, [ToolSchema]>>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub reasoning_effort: Option<Cow<'a, str>>,
+    #[serde(default)]
+    pub extra: Cow<'a, BTreeMap<String, String>>,
+}
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatParamsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<Vec<Message>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolSchema>>,
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<Option<f32>>,
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<Option<f32>>,
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "present")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<BTreeMap<String, String>>,
+}
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WireToolResult {
+    Ok {
+        output: Value,
+        #[serde(default)]
+        time_ms: u64,
+    },
+    Err {
+        message: String,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireResource {
+    Tool {
+        value: String,
+    },
+    Path {
+        value: String,
+    },
+    Glob {
+        value: String,
+    },
+    Command {
+        value: String,
+    },
+    #[serde(rename = "subagent")]
+    Agent {
+        value: String,
+    },
+    Url {
+        value: String,
+    },
+    WebSearch {
+        value: String,
+    },
+    Skill {
+        value: String,
+    },
+    Any,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MessageUserBeforeParams {
+    pub session: SessionId,
+    pub text: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandExecuteBeforeParams {
+    pub session: SessionId,
+    pub command: String,
+    pub arguments: String,
+    pub text: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextCompleteParams {
+    pub session: SessionId,
+    pub message: MessageId,
+    pub part: PartId,
+    pub text: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatParamsParams<'a> {
+    pub session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_session: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentName>,
+    pub message: MessageId,
+    #[serde(default)]
+    pub scope: ChatParamsScope,
+    pub request: WireCompletionRequest<'a>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolExecuteBeforeParams {
+    pub session: SessionId,
+    pub message: MessageId,
+    pub call: ToolCallId,
+    pub tool: String,
+    pub input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolExecuteAfterParams {
+    pub session: SessionId,
+    pub message: MessageId,
+    pub call: ToolCallId,
+    pub tool: String,
+    pub input: Value,
+    pub result: WireToolResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notices: Option<bool>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionAskParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    pub action: Action,
+    pub resource: WireResource,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionApproveParams {
+    pub session: SessionId,
+    pub root_session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentName>,
+    pub mode: String,
+    pub action: Action,
+    pub resource: WireResource,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum MessageUserBeforeOutcomeWire {
+    Continue { text: String },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CommandBeforeOutcomeWire {
+    Continue { text: String },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TextCompleteOutcomeWire {
+    Continue { text: String },
+}
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ChatParamsOutcomeWire {
+    Continue { patch: ChatParamsPatch },
+}
+impl<'de> Deserialize<'de> for ChatParamsOutcomeWire {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "outcome", rename_all = "snake_case")]
+        enum R {
+            Continue {
+                patch: Option<ChatParamsPatch>,
+                request: Option<serde_json::Map<String, Value>>,
+            },
+        }
+        let R::Continue { patch, request } = R::deserialize(d)?;
+        let patch = match (patch, request) {
+            (Some(p), None) => p,
+            (None, Some(mut r)) => {
+                if let Some(v) = r.remove("reasoning")
+                    && !v.is_null()
+                {
+                    r.insert("reasoning_effort".into(), v);
+                }
+                if let Some(v) = r.remove("headers") {
+                    r.insert("extra".into(), v);
+                }
+                r.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "model"
+                            | "system"
+                            | "messages"
+                            | "tools"
+                            | "temperature"
+                            | "top_p"
+                            | "max_output_tokens"
+                            | "reasoning_effort"
+                            | "extra"
+                    )
+                });
+                serde_json::from_value(Value::Object(r)).map_err(serde::de::Error::custom)?
+            }
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "chat.params reply requires either patch or request",
+                ));
+            }
+        };
+        Ok(Self::Continue { patch })
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ToolBeforeOutcomeWire {
+    Continue {
+        input: Value,
+    },
+    Veto {
+        reason: String,
+    },
+    Grant {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ToolAfterOutcomeWire {
+    Continue { result: WireToolResult },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PermissionOutcomeWire {
+    AllowOnce,
+    AllowAlways,
+    Reject {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
+    Defer,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTriggerWire {
+    Overflow,
+    Proactive,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionBeforeParams {
+    pub session: SessionId,
+    pub trigger: CompactionTriggerWire,
+    pub messages_token_estimate: u64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CompactionBeforeOutcomeWire {
+    Proceed,
+    Skip { reason: String },
+    Replace { instructions: String },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionAfterParams {
+    pub session: SessionId,
+    pub summary_tokens: u64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionLifecycleParams {
+    pub session: SessionId,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFailureClassWire {
+    Retryable,
+    UnknownModel,
+    Auth,
+    InvalidRequest,
+    Other,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFallbackErrorWire {
+    pub class: ModelFailureClassWire,
+    pub message: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFallbackParams {
+    pub session: SessionId,
+    pub root_session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentName>,
+    pub message: MessageId,
+    pub model: ModelRef,
+    pub error: ModelFallbackErrorWire,
+    pub attempt: u32,
+    pub tried: Vec<ModelRef>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ModelFallbackOutcomeWire {
+    Retry { model: ModelRef },
+    GiveUp,
+}

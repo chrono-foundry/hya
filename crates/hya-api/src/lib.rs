@@ -1,59 +1,204 @@
 //! `hya-api` — the hya v2 dual-protocol contract crate.
-//!
-//! This crate is the single source of truth binding shared by the HTTP
-//! (axum, JSON+SSE) and gRPC (tonic) transports. It contains:
-//!
-//! - [`v2`] — generated Rust types, clients, and servers for the `hya.v2`
-//!   protobuf services, plus canonical protojson serde implementations.
-//!   Regenerate with `cargo run -p xtask -- gen-api`; the output is committed so
-//!   normal builds never need `protoc`.
-//! - [`error`] — the stable error-code table mapped to HTTP statuses and
-//!   gRPC status codes.
-//! - [`cursor`] — opaque pagination cursor helpers for list operations.
-//!
-//! The crate intentionally has no runtime dependencies beyond the protobuf
-//! stack: business logic lives behind the engine/app control handles, and
-//! both transport bindings call the same service implementations.
+#![deny(missing_docs)]
 
 pub mod cursor;
 pub mod error;
+pub mod protobuf;
+#[path = "../../hya-native-v3-wire/src/protojson.rs"]
+pub(crate) mod protojson;
+#[cfg(feature = "client")]
+#[allow(missing_docs)]
+pub mod sdk;
 
 /// Generated protobuf code for the `hya.v2` contract.
-///
-/// The `#![allow]` inner attributes keep generated code outside the
-/// hand-written lint contract (doc coverage and pedantic clippy gates
-/// apply to authored code, not codegen output).
 pub mod generated {
     #![allow(missing_docs, clippy::all)]
-
     /// The `hya` proto package.
     pub mod hya {
-        /// The `hya.v2` proto package: all v2 services and messages, plus
-        /// canonical protojson serde implementations. Well-known protobuf
-        /// types resolve to the `pbjson_types` crate.
+        /// The `hya.v2` proto package and canonical protojson serde impls.
         pub mod v2 {
             include!("gen/hya.v2.rs");
             include!("gen/hya.v2.serde.rs");
         }
     }
 }
-
 pub use generated::hya::v2;
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
-    fn generated_contract_types_are_reachable() {
-        // Compile-time reachability check for a representative type from
-        // each generated family; keeps the include tree honest.
-        fn assert_debug<T: std::fmt::Debug>() {}
-        assert_debug::<v2::SessionInfo>();
-        assert_debug::<v2::CreateTurnRequest>();
-        assert_debug::<v2::StreamFrame>();
-        assert_debug::<v2::ExtensionEvent>();
-        assert_debug::<v2::Interaction>();
-        assert_debug::<v2::TurnInfo>();
+    fn v2_protojson_round_trips_messages_enums_bytes_and_oneofs() {
+        // 64-bit string encoding, enum string names, camelCase + snake_case aliases, oneofs, bytes.
+        let ev = v2::StreamEvent {
+            seq: 9_007_199_254_740_993,
+            session: "s1".into(),
+            time_recorded: Some(protobuf::Timestamp {
+                seconds: 0,
+                nanos: 0,
+            }),
+            payload: Some(v2::stream_event::Payload::SessionDeleted(
+                v2::SessionDeleted {},
+            )),
+        };
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["seq"], "9007199254740993");
+        assert_eq!(json["timeRecorded"], "1970-01-01T00:00:00+00:00");
+        assert_eq!(json["sessionDeleted"], serde_json::json!({}));
+        assert_eq!(serde_json::from_value::<v2::StreamEvent>(json).unwrap(), ev);
+
+        // PTY oneof with base64 bytes + unknown field denial on v2.
+        let pty = v2::PtyServerFrame {
+            frame: Some(v2::pty_server_frame::Frame::Output(vec![0xff, 0x00])),
+        };
+        let pty_json = serde_json::to_value(&pty).unwrap();
+        assert_eq!(pty_json, serde_json::json!({"output": "/wA="}));
+        assert_eq!(
+            serde_json::from_value::<v2::PtyServerFrame>(pty_json).unwrap(),
+            pty
+        );
+        assert!(serde_json::from_str::<v2::SessionInfo>(r#"{"unknownField": 1}"#).is_err());
+
+        // Enum round-trip by name and integer + default omission.
+        let req = v2::CreateSessionRequest {
+            kind: v2::SessionKind::Temporary as i32,
+            ..Default::default()
+        };
+        let req_json = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            req_json,
+            serde_json::json!({"kind": "SESSION_KIND_TEMPORARY"})
+        );
+        assert_eq!(
+            serde_json::from_value::<v2::CreateSessionRequest>(req_json).unwrap(),
+            req
+        );
+        assert_eq!(
+            serde_json::from_str::<v2::CreateSessionRequest>(r#"{"kind": 2}"#).unwrap(),
+            req
+        );
+    }
+
+    #[test]
+    fn v2_protojson_matches_pbjson_edge_cases() {
+        // 1. Reject floating-point tokens for integer fields; accept exact int and string forms.
+        assert!(
+            serde_json::from_str::<v2::StreamEvent>(r#"{"seq": 9007199254740993.0}"#).is_err(),
+            "float token must not round into u64"
+        );
+        assert!(
+            serde_json::from_str::<v2::StreamEvent>(r#"{"seq": 1.0}"#).is_err(),
+            "float token must be rejected for integer fields"
+        );
+        assert_eq!(
+            serde_json::from_str::<v2::StreamEvent>(r#"{"seq": 9007199254740993}"#)
+                .unwrap()
+                .seq,
+            9_007_199_254_740_993
+        );
+        assert_eq!(
+            serde_json::from_str::<v2::StreamEvent>(r#"{"seq": "9007199254740993"}"#)
+                .unwrap()
+                .seq,
+            9_007_199_254_740_993
+        );
+
+        // 2. Reject positional JSON arrays for protobuf messages.
+        assert!(serde_json::from_str::<v2::CreateSessionRequest>("[]").is_err());
+        assert!(serde_json::from_str::<v2::CreateSessionRequest>(r#"["agent-name"]"#).is_err());
+        assert!(serde_json::from_str::<v2::SessionDeleted>("[]").is_err());
+        assert!(serde_json::from_str::<v2::PtyServerFrame>("[]").is_err());
+
+        // 3. Exact pbjson null & duplicate-field semantics.
+        assert!(serde_json::from_str::<v2::CreateSessionRequest>(r#"{"agent": null}"#).is_err());
+        assert!(serde_json::from_str::<v2::ListSessionsResponse>(r#"{"sessions": null}"#).is_err());
+        assert!(
+            serde_json::from_str::<v2::SetProviderAuthRequest>(r#"{"directory": null}"#).is_err()
+        );
+        let req = serde_json::from_str::<v2::CreateSessionRequest>(
+            r#"{"workdir": null, "workdir": "/tmp"}"#,
+        )
+        .unwrap();
+        assert_eq!(req.workdir.as_deref(), Some("/tmp"));
+        assert!(
+            serde_json::from_str::<v2::CreateSessionRequest>(
+                r#"{"workdir": "/tmp", "workdir": null}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<v2::PtyServerFrame>(r#"{"exit": 0, "output": null}"#).is_err()
+        );
+        assert_eq!(
+            serde_json::from_str::<v2::PtyServerFrame>(r#"{"output": null, "exit": 0}"#).unwrap(),
+            v2::PtyServerFrame {
+                frame: Some(v2::pty_server_frame::Frame::Exit(0)),
+            }
+        );
+
+        // 4. Indifferent base64 padding on decode; canonical padded standard base64 on encode.
+        let decoded = serde_json::from_str::<v2::PtyServerFrame>(r#"{"output": "Zg="}"#).unwrap();
+        assert_eq!(
+            decoded,
+            v2::PtyServerFrame {
+                frame: Some(v2::pty_server_frame::Frame::Output(vec![0x66])),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            serde_json::json!({"output": "Zg=="})
+        );
+        // URL-safe base64 with indifferent padding also decodes.
+        let url_decoded =
+            serde_json::from_str::<v2::PtyServerFrame>(r#"{"output": "_wA"}"#).unwrap();
+        assert_eq!(
+            url_decoded,
+            v2::PtyServerFrame {
+                frame: Some(v2::pty_server_frame::Frame::Output(vec![0xff, 0x00])),
+            }
+        );
+
+        // 5. Unknown-field and invalid-enum diagnostics name accepted fields / variants.
+        let unknown_err = serde_json::from_str::<v2::CreateSessionRequest>(r#"{"agnt": "build"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(unknown_err.contains("agnt"), "{unknown_err}");
+        assert!(unknown_err.contains("agent"), "{unknown_err}");
+        assert!(unknown_err.contains("projectId"), "{unknown_err}");
+        assert!(
+            !unknown_err.contains("there are no fields"),
+            "{unknown_err}"
+        );
+
+        let oneof_unknown = serde_json::from_str::<v2::PtyServerFrame>(r#"{"bogus": 1}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(oneof_unknown.contains("output"), "{oneof_unknown}");
+        assert!(oneof_unknown.contains("uploadFailed"), "{oneof_unknown}");
+
+        let bad_enum_str =
+            serde_json::from_str::<v2::CreateSessionRequest>(r#"{"kind": "TEMPORARY"}"#)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            bad_enum_str.contains("SESSION_KIND_TEMPORARY"),
+            "{bad_enum_str}"
+        );
+        assert!(
+            bad_enum_str.contains("SESSION_KIND_PROJECT"),
+            "{bad_enum_str}"
+        );
+
+        for raw in [r#"{"kind": 99}"#, r#"{"kind": -1}"#] {
+            let bad_enum_num = serde_json::from_str::<v2::CreateSessionRequest>(raw)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                bad_enum_num.contains("SESSION_KIND_TEMPORARY"),
+                "{bad_enum_num}"
+            );
+        }
     }
 }

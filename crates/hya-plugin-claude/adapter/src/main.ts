@@ -1,173 +1,97 @@
-/**
- * Claude adapter CLI (P7).
- *
- * Modes:
- *
- * - `bun run src/main.ts --plugin-dir <dir> [--plugin-id <id>]`
- *   Run the JSON-RPC stdio adapter for one Claude Code plugin directory.
- *   `--plugin-id` is the hya-configured plugin id echoed on the initialize
- *   reply (the host enforces the match).
- * - `bun run src/main.ts --emit-bundle-manifest --plugin-dir <dir>`
- *   Offline translation for `hya bundle install --claude`: print one
- *   JSON envelope `{manifest, files}` (see `hya-plugin-claude::emit`) on
- *   stdout and exit 0.
- */
-
+import fs from "node:fs"
 import path from "node:path"
+import { claudeHookPayload, claudeToolName, hookRegistrationsFrom, matcherMatches, runClaudeHookCommand, toolDecisionFromClaudeStdout, type ClaudeHookGroup } from "./hooks"
+import { ERROR_CODES, errMsg, errorResponse, isNonEmptyString, isRecord, okResponse, type JsonRpcMessage } from "./protocol"
+import { runStdio, writeWithDrain, type HandledRequest, type TextSink } from "./stdio"
+import { readMarketplace, readPluginJson, TranslateError, translatePlugin, withResolvedMarketplaceEntry, type TranslatedSkill } from "./translate"
+import { HOOK_METHODS, isHookParams } from "./wire.gen"
 
-import { TranslateError, translatePlugin } from "./translate"
-import { runAdapter } from "./runtime"
-import { writeWithDrain } from "./stdio"
-import { readMarketplace, withResolvedMarketplaceEntry } from "./marketplace"
+export const VERSION = "1.0.0", PROTOCOL_VERSION = 1
+export type RuntimeOptions = { readonly input: ReadableStream<Uint8Array>; readonly stdout: TextSink; readonly stderr: TextSink; readonly version: string; readonly pluginId: string; readonly pluginDir?: string; readonly bundleRuntime?: string; readonly env?: Readonly<Record<string, string | undefined>> }
+type Loaded = { readonly skills: readonly TranslatedSkill[]; readonly hookGroups: Readonly<Record<string, readonly ClaudeHookGroup[]>>; readonly hookEventNames?: Readonly<Record<string, string>> }
 
-const VERSION = "1.0.0"
-
-function printHelp(): void {
-  console.log(`hya-claude-adapter ${VERSION}`)
-  console.log(
-    "Usage: bun run src/main.ts (--plugin-dir <dir> [--plugin-id <id>] | --emit-bundle-manifest --plugin-dir <dir>)",
-  )
+function loadSnapshot(file: string): Loaded {
+  const d = JSON.parse(fs.readFileSync(file, "utf8")) as unknown
+  if (!isRecord(d) || d.format_version !== 1 || !Array.isArray(d.skills) || !isRecord(d.hookGroups)) throw new Error(`${file} is not a Claude bundle runtime snapshot`)
+  return { skills: d.skills as readonly TranslatedSkill[], hookGroups: d.hookGroups as Readonly<Record<string, readonly ClaudeHookGroup[]>>, hookEventNames: isRecord(d.hookEventNames) ? (d.hookEventNames as Readonly<Record<string, string>>) : undefined }
 }
 
-type StartupOptions =
-  | { readonly kind: "run"; readonly pluginDir?: string; readonly bundleRuntime?: string; readonly pluginId: string }
-  | { readonly kind: "emit"; readonly pluginDir: string }
-  | { readonly kind: "emit-marketplace"; readonly root: string; readonly entry: string }
-  | { readonly kind: "help" }
-  | { readonly kind: "version" }
-  | { readonly kind: "error"; readonly message: string }
-
-function parseStartupArgs(args: readonly string[]): StartupOptions {
-  const normalized = args[0] === "--" ? args.slice(1) : args
-  if (normalized.length === 1 && normalized[0] === "--version") {
-    return { kind: "version" }
-  }
-  if (normalized.length === 1 && (normalized[0] === "--help" || normalized[0] === "-h")) {
-    return { kind: "help" }
-  }
-  let pluginDir: string | undefined
-  let bundleRuntime: string | undefined
-  let marketplaceRoot: string | undefined
-  let marketplaceEntry: string | undefined
-  let pluginId = "claude"
-  let emit = false
-  let positional = false
-  for (let index = 0; index < normalized.length; index += 1) {
-    const flag = normalized[index]
-    if (flag === "--plugin-dir") {
-      const value = normalized[index + 1]
-      if (value === undefined || value.startsWith("--")) {
-        return { kind: "error", message: "--plugin-dir requires a directory argument" }
+export async function runAdapter(options: RuntimeOptions): Promise<void> {
+  const bundled = options.bundleRuntime ? loadSnapshot(options.bundleRuntime) : undefined
+  const bundleRoot = options.bundleRuntime ? path.join(path.dirname(path.dirname(options.bundleRuntime)), "claude-plugin") : undefined
+  let tr: Loaded | undefined
+  const bad = (id: number, m: string): HandledRequest => ({ response: errorResponse(id, ERROR_CODES.INVALID_PARAMS, m), ok: false })
+  const runGroups = async (name: string, payload: unknown, tool?: string) => { for (const g of tr?.hookGroups[name] ?? []) if (tool === undefined || matcherMatches(g.matcher, tool)) for (const h of g.commands) await runClaudeHookCommand(h, payload, bundleRoot) }
+  const obs = async (m: string, p: unknown) => { const w = m.slice(5) as "session.start" | "session.end"; if (tr && isHookParams(w, p)) await runGroups(w, claudeHookPayload(w, { session: p.session })) }
+  await runStdio(options, async ({ id, method, params }: JsonRpcMessage): Promise<HandledRequest> => {
+    if (id === undefined) { if (method === HOOK_METHODS.SessionStart || method === HOOK_METHODS.SessionEnd) await obs(method, params); return { response: "", ok: false } }
+    if (method === "initialize") {
+      const err = !isRecord(params) ? "params must be an object" : params.protocol_version !== PROTOCOL_VERSION ? `params.protocol_version must be ${PROTOCOL_VERSION}` : !isRecord(params.host) || !isNonEmptyString(params.host.name) || !isNonEmptyString(params.host.version) ? "params.host must carry name and version strings" : undefined
+      if (err) return bad(id, err)
+      let loaded = bundled
+      if (!loaded) try {
+        const src = options.pluginDir ? readPluginJson(options.pluginDir) : undefined
+        if (!src) throw new Error(options.pluginDir ? `${options.pluginDir} is not a Claude Code plugin (missing plugin.json)` : "no --plugin-dir was supplied")
+        loaded = translatePlugin(src.dir)
+      } catch (e) { return bad(id, errMsg(e)) }
+      tr = loaded
+      return { response: okResponse(id, { protocol_version: PROTOCOL_VERSION, plugin: { id: options.pluginId, version: options.version, kind: "claude" }, hooks: hookRegistrationsFrom({ groups: tr.hookGroups }), tools: [], skills: tr.skills.map(({ id: s, content, digest }) => ({ id: s, content, digest })), workspaceAdapters: [] }), ok: true }
+    }
+    if (method === "shutdown") return { response: okResponse(id, {}), ok: true }
+    if (method === "tool/call") return { response: errorResponse(id, ERROR_CODES.METHOD_NOT_FOUND, "the Claude adapter declares no tools in v1; plugin tools arrive through MCP"), ok: false }
+    if (method === HOOK_METHODS.SessionStart || method === HOOK_METHODS.SessionEnd) { await obs(method, params); return { response: okResponse(id, {}), ok: true } }
+    if (method === HOOK_METHODS.ToolExecuteBefore) {
+      if (!isHookParams("tool.execute.before", params)) return bad(id, "invalid tool.execute.before params")
+      if (!tr) return bad(id, "adapter is not initialized")
+      const tool = claudeToolName(params.tool)
+      for (const g of tr.hookGroups["tool.execute.before"] ?? []) if (matcherMatches(g.matcher, tool)) for (const h of g.commands) {
+        let out: string
+        try { out = (await runClaudeHookCommand(h, claudeHookPayload("tool.execute.before", { session: params.session, tool, input: params.input }), bundleRoot)).stdout } catch (e) { return { response: okResponse(id, { outcome: "veto", reason: `Claude guard failed: ${String(e)}` }), ok: true } }
+        const d = toolDecisionFromClaudeStdout(out); if (d?.outcome === "veto") return { response: okResponse(id, d), ok: true }
       }
-      pluginDir = value
-      index += 1
-      continue
+      return { response: okResponse(id, { outcome: "continue", input: params.input }), ok: true }
     }
-    if (flag === "--plugin-id") {
-      const value = normalized[index + 1]
-      if (value === undefined || value.startsWith("--")) {
-        return { kind: "error", message: "--plugin-id requires an id argument" }
+    if (method === HOOK_METHODS.CompactionBefore || method === HOOK_METHODS.ToolExecuteAfter || method === HOOK_METHODS.MessageUserBefore) {
+      const w = method.slice(5) as "compaction.before" | "tool.execute.after" | "message.user.before"
+      if (!tr || !isHookParams(w, params)) return bad(id, w === "compaction.before" ? "params must be an object" : !tr ? "adapter is not initialized" : `invalid ${w} params`)
+      const tool = w === "tool.execute.after" ? claudeToolName((params as { tool: string }).tool) : undefined
+      await runGroups(w, claudeHookPayload(w, { session: params.session, ...(tool !== undefined ? { tool, input: (params as { input: unknown }).input, result: (params as { result: unknown }).result } : {}) }), tool)
+      const reply = w === "compaction.before" ? { outcome: "proceed" } : w === "tool.execute.after" ? { outcome: "continue", result: (params as { result: unknown }).result } : { outcome: "continue", text: (params as { text: string }).text }
+      return { response: okResponse(id, reply), ok: true }
+    }
+    if (method.startsWith("hook/")) {
+      const pt = method.slice(5)
+      if ((tr?.hookGroups[pt]?.length ?? 0) > 0) {
+        const session = isRecord(params) ? (typeof params.parent === "string" ? params.parent : typeof params.session === "string" ? params.session : undefined) : undefined
+        await runGroups(pt, claudeHookPayload(pt, { session, eventName: tr?.hookEventNames?.[pt] ?? pt }))
+        return { response: okResponse(id, null), ok: true }
       }
-      pluginId = value
-      index += 1
-      continue
     }
-    if (flag === "--bundle-runtime") {
-      const value = normalized[index + 1]
-      if (value === undefined || value.startsWith("--")) {
-        return { kind: "error", message: "--bundle-runtime requires a file argument" }
-      }
-      bundleRuntime = path.resolve(process.cwd(), value)
-      index += 1
-      continue
-    }
-    if (flag === "--emit-bundle-manifest") {
-      emit = true
-      continue
-    }
-    if (flag === "--marketplace") {
-      marketplaceRoot = normalized[index + 1]
-      index += 1
-      continue
-    }
-    if (flag === "--entry") {
-      marketplaceEntry = normalized[index + 1]
-      index += 1
-      continue
-    }
-    positional = true
-  }
-  if (emit && marketplaceRoot !== undefined && marketplaceEntry !== undefined && pluginDir === undefined && bundleRuntime === undefined) {
-    return { kind: "emit-marketplace", root: path.resolve(marketplaceRoot), entry: marketplaceEntry }
-  }
-  if (positional || (pluginDir === undefined) === (bundleRuntime === undefined)) {
-    return { kind: "error", message: "expected exactly one of --plugin-dir <dir> or --bundle-runtime <file>" }
-  }
-  if (pluginDir !== undefined && !path.isAbsolute(pluginDir)) {
-    pluginDir = path.resolve(process.cwd(), pluginDir)
-  }
-  if (emit) {
-    return pluginDir === undefined
-      ? { kind: "error", message: "--emit-bundle-manifest requires --plugin-dir <dir>" }
-      : { kind: "emit", pluginDir }
-  }
-  return { kind: "run", pluginDir, bundleRuntime, pluginId }
+    return { response: errorResponse(id, ERROR_CODES.METHOD_NOT_FOUND, `method not found: ${method}`), ok: false }
+  })
 }
 
-/** Print the offline `--emit-bundle-manifest` envelope for one plugin dir. */
-export function emitBundleManifest(pluginDir: string): void {
-  const translation = translatePlugin(pluginDir)
-  const envelope = {
-    manifest: translation.manifestYaml,
-    files: translation.files,
-  }
-  console.log(JSON.stringify(envelope, null, 2))
-}
+export const emitBundleManifest = (pluginDir: string) => { const t = translatePlugin(pluginDir); console.log(JSON.stringify({ manifest: t.manifestYaml, files: t.files }, null, 2)) }
 
-const startup = parseStartupArgs(Bun.argv.slice(2))
-switch (startup.kind) {
-  case "version":
-    console.log(VERSION)
-    process.exit(0)
-  case "help":
-    printHelp()
-    process.exit(0)
-  case "error":
-    console.error(startup.message)
-    process.exit(1)
-  case "emit":
-    try {
-      emitBundleManifest(startup.pluginDir)
-      process.exit(0)
-    } catch (error) {
-      console.error(error instanceof TranslateError ? error.message : String(error))
-      process.exit(1)
-    }
-  case "emit-marketplace": {
-    try {
-      const marketplace = readMarketplace(startup.root)
-      const entry = marketplace.plugins.find((candidate) => candidate.name === startup.entry)
-      if (entry === undefined) {
-        throw new Error(`marketplace entry ${JSON.stringify(startup.entry)} was not found`)
-      }
-      await withResolvedMarketplaceEntry(marketplace, entry, async (pluginDir) => {
-        emitBundleManifest(pluginDir)
-      })
-      process.exit(0)
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error))
-      process.exit(1)
-    }
+if (import.meta.main) {
+  const raw = Bun.argv.slice(2), args = raw[0] === "--" ? raw.slice(1) : raw, fail = (m: string): never => { console.error(m); process.exit(1) }
+  if (args.length === 1 && args[0] === "--version") { console.log(VERSION); process.exit(0) }
+  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) { console.log(`hya-claude-adapter ${VERSION}\nUsage: bun run src/main.ts (--plugin-dir <dir> [--plugin-id <id>] | --emit-bundle-manifest --plugin-dir <dir>)`); process.exit(0) }
+  let pluginDir: string | undefined, bundleRuntime: string | undefined, mRoot: string | undefined, mEntry: string | undefined, pluginId = "claude", emit = false, bad = false
+  const req = (i: number, m: string) => { const v = args[i + 1]; if (!v || v.startsWith("--")) fail(m); return v }
+  for (let i = 0; i < args.length; i++) {
+    const f = args[i]
+    if (f === "--plugin-dir") pluginDir = req(i++, "--plugin-dir requires a directory argument")
+    else if (f === "--plugin-id") pluginId = req(i++, "--plugin-id requires an id argument")
+    else if (f === "--bundle-runtime") bundleRuntime = path.resolve(process.cwd(), req(i++, "--bundle-runtime requires a file argument"))
+    else if (f === "--emit-bundle-manifest") emit = true
+    else if (f === "--marketplace") mRoot = args[++i]; else if (f === "--entry") mEntry = args[++i]; else bad = true
   }
-  case "run":
-    await runAdapter({
-      input: Bun.stdin.stream(),
-      stdout: { write: (data) => writeWithDrain(process.stdout, data) },
-      stderr: { write: (data) => process.stderr.write(data) },
-      version: VERSION,
-      pluginId: startup.pluginId,
-      pluginDir: startup.pluginDir,
-      bundleRuntime: startup.bundleRuntime,
-      env: process.env,
-    })
+  if (emit && mRoot !== undefined && mEntry !== undefined && !pluginDir && !bundleRuntime) {
+    try { const m = readMarketplace(path.resolve(mRoot)), e = m.plugins.find((c) => c.name === mEntry); if (!e) throw new Error(`marketplace entry ${JSON.stringify(mEntry)} was not found`); await withResolvedMarketplaceEntry(m, e, async (d) => emitBundleManifest(d)); process.exit(0) } catch (e) { fail(errMsg(e)) }
+  }
+  if (bad || (pluginDir === undefined) === (bundleRuntime === undefined)) fail("expected exactly one of --plugin-dir <dir> or --bundle-runtime <file>")
+  if (pluginDir && !path.isAbsolute(pluginDir)) pluginDir = path.resolve(process.cwd(), pluginDir)
+  if (emit) { if (!pluginDir) fail("--emit-bundle-manifest requires --plugin-dir <dir>"); try { emitBundleManifest(pluginDir!); process.exit(0) } catch (e) { fail(e instanceof TranslateError ? e.message : String(e)) } }
+  await runAdapter({ input: Bun.stdin.stream(), stdout: { write: (d) => writeWithDrain(process.stdout, d) }, stderr: { write: (d) => process.stderr.write(d) }, version: VERSION, pluginId, pluginDir, bundleRuntime, env: process.env })
 }

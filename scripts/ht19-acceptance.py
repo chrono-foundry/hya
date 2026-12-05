@@ -125,7 +125,7 @@ def sign_registry(registry, archives, scratch, root):
     signer = scratch / "signer"
     (signer / "src").mkdir(parents=True)
     shutil.copyfile(
-        ROOT / "crates/hya-bundle-tooling/src/cli/install/tests/sigstore_fixture.rs",
+        ROOT / "crates/hya-backend/src/bundle_tooling/cli/install/tests/sigstore_fixture.rs",
         signer / "src/sigstore_fixture.rs",
     )
     (signer / "src/main.rs").write_text(SIGNER)

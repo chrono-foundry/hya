@@ -1,130 +1,52 @@
-/**
- * TUI hot update (docs/tui.md "Hot update after `hya server restart`"): the
- * app runs as a child of the Bun supervisor (src/supervisor.ts). After
- * `hya server restart` hands the backend to its successor,
- * the app writes a reload request to the file the supervisor named in
- * `HYA_TUI_RELOAD_FILE`, restores the terminal, and exits with
- * `reloadExitCode`; the supervisor then starts the app again from the files
- * on disk, so it runs the TUI code installed next to the new backend.
- *
- * The request carries the next command line (the open session instead of the
- * first start's `--continue`/`--resume`) and the unsent composer draft; the
- * next app finds the draft in `HYA_TUI_RELOAD`.
- *
- * Only `node:fs` here: the supervisor loads this module and must stay light.
- */
-import { writeFileSync } from "node:fs"
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { constants } from "node:os"
 
-/** Set by an external supervisor (Rust `hya` frontend.rs) to skip the Bun supervisor hop. */
-export const supervisedEnv = "HYA_TUI_SUPERVISED"
-/** The app asks its supervisor to start it again (with a request in the reload file). */
-export const reloadExitCode = 75
-/** Where the app writes its reload request; set by the supervisor, so its presence marks the app process. */
-export const reloadFileEnv = "HYA_TUI_RELOAD_FILE"
-/** The supervisor's pid: the app exits when its parent is no longer it. */
-export const supervisorEnv = "HYA_TUI_SUPERVISOR"
-/** `ReloadState` JSON the supervisor hands to a reloaded app. */
-export const reloadStateEnv = "HYA_TUI_RELOAD"
-
-export interface Draft {
-  text: string
-  cursor: number
+export function startupMark(mark: string, detail?: string): void {
+  const path = process.env.HYA_STARTUP_TRACE_FILE
+  if (!path) return
+  const wall_ms = performance.timeOrigin + performance.now()
+  try { appendFileSync(path, `${JSON.stringify({ hya_startup: true, mark, wall_ms, pid: process.pid, ...(detail ? { detail } : {}) })}\n`) } catch {}
 }
 
-/** What a reloading app asks its supervisor for. */
-export interface ReloadRequest {
-  /** The next app's command line (after the entry script). */
-  argv: string[]
-  draft?: Draft
-}
+export const supervisedEnv = "HYA_TUI_SUPERVISED", reloadExitCode = 75, reloadFileEnv = "HYA_TUI_RELOAD_FILE", supervisorEnv = "HYA_TUI_SUPERVISOR", reloadStateEnv = "HYA_TUI_RELOAD"
+export interface Draft { text: string; cursor: number }
+export interface ReloadRequest { argv: string[]; draft?: Draft }
+export interface ReloadState { draft?: Draft }
+export interface Supervision { file: string; parent: number }
+const isDraft = (v: unknown): v is Draft => typeof v === "object" && v !== null && typeof (v as Draft).text === "string" && typeof (v as Draft).cursor === "number"
 
-/** What a reloaded app starts with. */
-export interface ReloadState {
-  draft?: Draft
-}
-
-export interface Supervision {
-  /** The reload request file. */
-  file: string
-  /** The supervisor's pid. */
-  parent: number
-}
-
-/**
- * The command line of the reloaded app: `argv` without its startup choice
- * (`--continue`, `--session`, `--resume [id]`), plus `--session <session>`
- * when one is open; `--server`, when given, becomes `server`.
- */
 export function reloadArguments(argv: readonly string[], next: { session?: string; server?: string }): string[] {
   const out: string[] = []
-  for (let index = 0; index < argv.length; index++) {
-    const arg = argv[index]!
-    const value = argv[index + 1]
-    if (arg === "--continue" || arg === "-c") continue
-    if (arg === "--session" || arg === "-s") { index++; continue }
-    if (arg === "--resume") {
-      // The id is optional: a following flag is not one (src/cli.ts).
-      if (value !== undefined && !value.startsWith("-")) index++
-      continue
-    }
-    if (arg === "--server-ready-file" && value !== undefined) {
-      if (next.server) out.push("--server", next.server)
-      index++
-      continue
-    }
-    if (arg === "--server" && value !== undefined) {
-      out.push(arg, next.server ?? value)
-      index++
-      continue
-    }
-    out.push(arg)
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!, v = argv[i + 1]
+    if (a === "--continue" || a === "-c") continue
+    if (a === "--session" || a === "-s") { i++; continue }
+    if (a === "--resume") { if (v !== undefined && !v.startsWith("-")) i++; continue }
+    if (a === "--server-ready-file" && v !== undefined) { if (next.server) out.push("--server", next.server); i++; continue }
+    if (a === "--server" && v !== undefined) { out.push(a, next.server ?? v); i++; continue }
+    out.push(a)
   }
   if (next.session) out.push("--session", next.session)
   return out
 }
+export const requestReload = (file: string, req: ReloadRequest) => writeFileSync(file, JSON.stringify(req), { mode: 0o600 })
+export const parseReloadRequest = (text: string): ReloadRequest | undefined => { try { const v = JSON.parse(text) as Partial<ReloadRequest>; return Array.isArray(v.argv) && v.argv.every((a) => typeof a === "string") ? { argv: v.argv, ...(isDraft(v.draft) ? { draft: v.draft } : {}) } : undefined } catch { return undefined } }
+export const takeSupervision = (env: Record<string, string | undefined>): Supervision | undefined => { const file = env[reloadFileEnv], parent = Number(env[supervisorEnv]); delete env[reloadFileEnv]; delete env[supervisorEnv]; delete env[supervisedEnv]; return file && Number.isInteger(parent) && parent > 0 ? { file, parent } : undefined }
+export const takeReloadState = (env: Record<string, string | undefined>): ReloadState | undefined => { const raw = env[reloadStateEnv]; delete env[reloadStateEnv]; if (raw === undefined) return undefined; try { const v = JSON.parse(raw) as ReloadState; return typeof v === "object" && v !== null ? (isDraft(v.draft) ? { draft: v.draft } : {}) : undefined } catch { return undefined } }
 
-/** Write the request the supervisor reads after the app exits with `reloadExitCode`. */
-export function requestReload(file: string, request: ReloadRequest): void {
-  writeFileSync(file, JSON.stringify(request), { mode: 0o600 })
-}
-
-/** Parse a reload request; undefined when it is not one. */
-export function parseReloadRequest(text: string): ReloadRequest | undefined {
-  try {
-    const value = JSON.parse(text) as Partial<ReloadRequest>
-    if (!Array.isArray(value.argv) || !value.argv.every((arg) => typeof arg === "string")) return undefined
-    return { argv: value.argv, ...(isDraft(value.draft) ? { draft: value.draft } : {}) }
-  } catch {
-    return undefined
+type Env = Record<string, string | undefined>
+export interface SupervisedChild { exited: Promise<number>; kill(signal: NodeJS.Signals): void }
+const sigCode = (s: NodeJS.Signals) => 128 + (constants.signals[s] ?? 0)
+const spawnApp = (cmd: string[], env: Env): SupervisedChild => { const c = Bun.spawn(cmd, { env, stdin: "inherit", stdout: "inherit", stderr: "inherit" }); return { exited: c.exited.then(() => c.signalCode ? sigCode(c.signalCode as NodeJS.Signals) : c.exitCode ?? 1), kill: (s) => { c.kill(s) } } }
+const listen = (h: (s: NodeJS.Signals) => void) => { for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as NodeJS.Signals[]) process.on(s, () => h(s)) }
+const takeReq = (file: string) => { let t: string; try { t = readFileSync(file, "utf8") } catch { return undefined }; rmSync(file, { force: true }); return parseReloadRequest(t) }
+export async function supervise({ bun, entry, argv, env, file, spawn = spawnApp, onSignal = listen }: { bun: string; entry: string; argv: string[]; env: Env; file: string; spawn?: (cmd: string[], env: Env) => SupervisedChild; onSignal?: (h: (s: NodeJS.Signals) => void) => void }): Promise<number> {
+  const base: Env = { ...env, [reloadFileEnv]: file, [supervisorEnv]: String(process.pid) }; delete base[reloadStateEnv]
+  let signalled: NodeJS.Signals | undefined, current = spawn([bun, entry, ...argv], base)
+  onSignal((s) => { signalled ??= s; current.kill(s) })
+  for (;;) {
+    const code = await current.exited, req = code === reloadExitCode ? takeReq(file) : undefined
+    if (!req || signalled) { rmSync(file, { force: true }); return signalled ? sigCode(signalled) : code }
+    current = spawn([bun, entry, ...req.argv], { ...base, [reloadStateEnv]: JSON.stringify(req.draft ? { draft: req.draft } : {}) })
   }
-}
-
-/** The supervisor's reload file and pid, removed from `env` (a TUI started from this app's shell is not supervised by it). */
-export function takeSupervision(env: Record<string, string | undefined>): Supervision | undefined {
-  const file = env[reloadFileEnv]
-  const parent = Number(env[supervisorEnv])
-  delete env[reloadFileEnv]
-  delete env[supervisorEnv]
-  delete env[supervisedEnv]
-  if (!file || !Number.isInteger(parent) || parent <= 0) return undefined
-  return { file, parent }
-}
-
-/** The state a reload handed over, removed from `env`; undefined for a first start. */
-export function takeReloadState(env: Record<string, string | undefined>): ReloadState | undefined {
-  const raw = env[reloadStateEnv]
-  delete env[reloadStateEnv]
-  if (raw === undefined) return undefined
-  try {
-    const value = JSON.parse(raw) as ReloadState
-    if (typeof value !== "object" || value === null) return undefined
-    return isDraft(value.draft) ? { draft: value.draft } : {}
-  } catch {
-    return undefined
-  }
-}
-
-function isDraft(value: unknown): value is Draft {
-  const draft = value as Draft | undefined
-  return typeof draft === "object" && draft !== null && typeof draft.text === "string" && typeof draft.cursor === "number"
 }

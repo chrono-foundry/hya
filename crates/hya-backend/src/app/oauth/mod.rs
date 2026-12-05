@@ -1,0 +1,576 @@
+//! Interactive OAuth login, token refresh, and catalog preview.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use crate::app::auth::{AccountLogout, AuthCredential, CachedAuth, JsonFileCredentialStore};
+use crate::app::config::{self};
+use crate::app::provider_kinds::ProviderKinds;
+pub(crate) use crate::provider::OAuthError;
+use crate::provider::{
+    OAuthCredential, OAuthHttpClient, OAuthLoginRequest, ProviderAuthFlow, ReqwestOAuthHttpClient,
+    SecretString,
+};
+
+const DEFAULT_SKEW: time::Duration = time::Duration::minutes(5);
+
+fn default_oauth_http() -> Result<Arc<dyn OAuthHttpClient>, OAuthError> {
+    static CLIENT: OnceLock<Arc<dyn OAuthHttpClient>> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(Arc::clone(c));
+    }
+    let built: Arc<dyn OAuthHttpClient> = Arc::new(ReqwestOAuthHttpClient::new()?);
+    Ok(Arc::clone(CLIENT.get_or_init(|| built)))
+}
+
+pub(crate) fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
+    use base64::Engine as _;
+    let p = token.split('.').nth(1)?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(p)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(p))
+        .ok()?;
+    serde_json::from_slice(&b).ok()
+}
+
+pub(crate) fn id_token_email(id_token: &str) -> Option<String> {
+    Some(
+        decode_jwt_payload(id_token)?
+            .get("email")?
+            .as_str()?
+            .to_owned(),
+    )
+}
+
+pub(crate) fn parse_expires_at(expires_at: &str) -> Result<time::OffsetDateTime, OAuthError> {
+    time::OffsetDateTime::parse(expires_at, &time::format_description::well_known::Rfc3339)
+        .map_err(|e| OAuthError::Protocol(format!("invalid expires_at '{expires_at}': {e}")))
+}
+
+pub(crate) fn is_expired(expires_at: &str, skew: Duration) -> Result<bool, OAuthError> {
+    let exp = parse_expires_at(expires_at)?;
+    let skew = time::Duration::try_from(skew)
+        .map_err(|_| OAuthError::Protocol("invalid refresh skew".into()))?;
+    Ok(time::OffsetDateTime::now_utc() >= exp - skew)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OAuthLoginOptions {
+    pub provider: String,
+    pub oauth_type: String,
+    pub account: Option<u32>,
+    pub loopback: bool,
+    pub browser: Option<bool>,
+    pub model: Option<String>,
+    pub base_url: Option<String>,
+    pub auth_dir: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
+    pub timeout: Duration,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OAuthLoginResult {
+    pub provider: String,
+    pub oauth_type: String,
+    pub kind: String,
+    pub auth_path: PathBuf,
+    pub account: u32,
+    pub config_path: PathBuf,
+    pub base_url: String,
+    pub model: String,
+    pub models: Vec<String>,
+    pub models_from_catalog: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OAuthStatus {
+    pub provider: String,
+    pub account: u32,
+    pub active: bool,
+    pub signed_in: bool,
+    pub kind: String,
+    pub oauth_type: Option<String>,
+    pub expires_at: Option<String>,
+    pub expired: bool,
+    pub account_id: Option<String>,
+    pub email: Option<String>,
+}
+
+pub(crate) async fn login(
+    opts: OAuthLoginOptions,
+    kinds: &ProviderKinds,
+) -> Result<OAuthLoginResult, OAuthError> {
+    let p = opts.provider.trim();
+    if p.is_empty() {
+        return Err(OAuthError::Protocol(
+            "provider name must not be empty".into(),
+        ));
+    }
+    crate::app::auth::validate_provider_id(p).map_err(|e| OAuthError::Protocol(e.to_string()))?;
+    let Some(crate::provider::OAuthKind { protocol, flow }) = kinds.oauth_kind(&opts.oauth_type)
+    else {
+        let sup = kinds.oauth_types().collect::<Vec<_>>().join(", ");
+        let unavail = config::unavailable_provider_bundles(kinds);
+        let tail = if sup.is_empty() {
+            "no OAuth types are registered in the active bundle selection".into()
+        } else {
+            format!("supported: {sup}")
+        };
+        return Err(OAuthError::Protocol(format!(
+            "unknown OAuth type `{}`; {tail}{unavail}",
+            opts.oauth_type
+        )));
+    };
+    if opts.loopback && !flow.supports_loopback() {
+        return Err(OAuthError::Protocol(format!(
+            "--loopback is not supported for --type {}",
+            flow.oauth_type()
+        )));
+    }
+    let auth_path = opts
+        .auth_dir
+        .as_deref()
+        .map(crate::app::auth::auth_file_in)
+        .or_else(crate::app::auth::auth_file_path)
+        .ok_or_else(|| OAuthError::Config(crate::app::auth::MISSING_DATA_DIR.into()))?;
+    let store = JsonFileCredentialStore::new(auth_path.clone());
+    let selected = match opts.account {
+        Some(id) => Some(
+            store
+                .accounts(p)?
+                .into_iter()
+                .find(|a| a.id == id)
+                .ok_or_else(|| {
+                    OAuthError::Config(format!("`{p}` has no account {id} (see `hya auth list`)"))
+                })?,
+        ),
+        None => None,
+    };
+    let (client_id, login_hint, id_token_hint, identity) = match selected.as_ref() {
+        Some(a) => match &a.credential {
+            AuthCredential::OAuth(o) if o.oauth_type == flow.oauth_type() => (
+                o.client_id.clone(),
+                o.id_token.as_deref().and_then(id_token_email),
+                o.id_token.clone().map(SecretString::new),
+                crate::app::auth::account_identity(o),
+            ),
+            AuthCredential::SignedOut(s) if s.oauth_type == flow.oauth_type() => (
+                Some(s.client_id.clone()),
+                s.email.clone(),
+                None,
+                s.account_id.clone().or_else(|| s.email.clone()),
+            ),
+            _ => {
+                return Err(OAuthError::Config(format!(
+                    "account {} of `{p}` is not a {} account",
+                    a.id,
+                    flow.oauth_type()
+                )));
+            }
+        },
+        None => (None, None, None, None),
+    };
+    let req = OAuthLoginRequest {
+        client_id,
+        login_hint,
+        id_token_hint,
+        loopback: opts.loopback,
+        browser: opts.browser,
+        timeout: opts.timeout,
+    };
+    let cred = flow.login(req, default_oauth_http()?).await?;
+    let auth_cred = AuthCredential::OAuth(cred.clone());
+    let account = match selected {
+        Some(a) => {
+            if let Some(was) = identity {
+                let now = crate::app::auth::account_identity(&cred);
+                if now.as_ref() != Some(&was) {
+                    return Err(OAuthError::Protocol(format!(
+                        "signed in as `{}`, but account {} of `{p}` is `{was}`; nothing was saved. Sign in as `{was}`, or omit --account to add an account",
+                        now.unwrap_or_else(|| "an unidentified account".into()),
+                        a.id
+                    )));
+                }
+            }
+            if !store.replace_account(p, a.id, &auth_cred)? {
+                return Err(OAuthError::Protocol(format!(
+                    "account {} of `{p}` was removed during login; nothing was saved",
+                    a.id
+                )));
+            }
+            a.id
+        }
+        None => store.save(p, &auth_cred)?,
+    };
+    let base_url = opts
+        .base_url
+        .unwrap_or_else(|| flow.default_base_url().into());
+    let preferred = opts.model.unwrap_or_else(|| flow.default_model().into());
+    let config_path = opts
+        .config_path
+        .unwrap_or_else(config::expected_config_path);
+    let rc = Some(crate::provider::RouteCredential::new(
+        cred.access_token.clone(),
+        cred.account_id.clone(),
+    ));
+    let (models, models_from_catalog) = match config::discover_raw(
+        kinds,
+        "oauth-preview",
+        Arc::clone(protocol),
+        &base_url,
+        rc,
+        &Default::default(),
+    )
+    .await
+    {
+        crate::provider::ProviderDiscoveryOutcome::Discovered { models, .. }
+            if !models.is_empty() =>
+        {
+            (models.into_iter().map(|m| m.id).collect::<Vec<_>>(), true)
+        }
+        _ => {
+            eprintln!("hya: could not fetch model catalog; startup will retry discovery");
+            (Vec::new(), false)
+        }
+    };
+    let (model, kind) = (
+        models.first().cloned().unwrap_or(preferred),
+        protocol.kind().to_owned(),
+    );
+    config::upsert_oauth_provider(&config_path, p, &kind, &base_url)
+        .map_err(|e| OAuthError::Config(e.to_string()))?;
+    Ok(OAuthLoginResult {
+        provider: p.into(),
+        oauth_type: flow.oauth_type().into(),
+        kind,
+        auth_path,
+        account,
+        config_path,
+        base_url,
+        model,
+        models,
+        models_from_catalog,
+    })
+}
+
+pub(crate) async fn logout(
+    account: AccountLogout<'_>,
+    forget: bool,
+    kinds: Option<&ProviderKinds>,
+) -> std::io::Result<Option<&'static str>> {
+    logout_with_http(account, forget, kinds, default_oauth_http).await
+}
+
+pub(crate) async fn logout_with_http(
+    account: AccountLogout<'_>,
+    forget: bool,
+    kinds: Option<&ProviderKinds>,
+    http: impl FnOnce() -> Result<Arc<dyn OAuthHttpClient>, OAuthError>,
+) -> std::io::Result<Option<&'static str>> {
+    let mut warning = None;
+    if let Some(cred) = account.credential().oauth() {
+        let ok = if let Some(flow) = kinds
+            .and_then(|k| k.auth_flow(&cred.oauth_type))
+            .filter(|f| f.supports_revoke())
+            && let Ok(http) = http()
+        {
+            flow.revoke(cred, http).await.is_ok()
+        } else {
+            false
+        };
+        if !ok {
+            warning = Some(
+                "remote revocation was not confirmed. You can disconnect the app in ChatGPT Settings.",
+            );
+        }
+    }
+    account.finish(forget)?;
+    Ok(warning)
+}
+
+fn verify_type(p: &str, exp: &str, act: &str) -> Result<(), OAuthError> {
+    if act != exp {
+        Err(OAuthError::TypeMismatch {
+            provider: p.into(),
+            expected: exp.into(),
+            actual: act.into(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn needs_login(p: &str, ot: &str) -> OAuthError {
+    OAuthError::NeedsLogin {
+        provider: p.into(),
+        oauth_type: ot.into(),
+        reason: "no saved credentials".into(),
+    }
+}
+
+fn unwrap_usable<'a>(
+    cred: &'a AuthCredential,
+    p: &str,
+    exp: &str,
+) -> Result<Result<SecretString, &'a OAuthCredential>, OAuthError> {
+    match cred {
+        AuthCredential::Api { token } => Ok(Ok(SecretString::new(token.clone()))),
+        AuthCredential::OAuth(o) => {
+            verify_type(p, exp, &o.oauth_type)?;
+            Ok(Err(o))
+        }
+        AuthCredential::SignedOut(_) => unreachable!("cached usable credential"),
+    }
+}
+
+pub(crate) async fn ensure_token(
+    auth: &CachedAuth,
+    p: &str,
+    flow: &dyn ProviderAuthFlow,
+    stale: Option<&str>,
+) -> Result<SecretString, OAuthError> {
+    let exp = flow.oauth_type();
+    if stale.is_none() {
+        let cred = match auth.credential(p, false)? {
+            Some(c) => Some(c),
+            None => auth.credential(p, true)?,
+        }
+        .ok_or_else(|| needs_login(p, exp))?;
+        match unwrap_usable(cred.credential(), p, exp)? {
+            Ok(tok) => return Ok(tok),
+            Err(o) if !cred.expired(DEFAULT_SKEW)? => {
+                return Ok(SecretString::new(o.access_token.clone()));
+            }
+            Err(_) => {}
+        }
+    }
+    let lock = auth.refresh_lock(p);
+    let _guard = lock.lock().await;
+    let latest = auth
+        .credential(p, stale.is_some())?
+        .ok_or_else(|| needs_login(p, exp))?;
+    let oauth = match unwrap_usable(latest.credential(), p, exp)? {
+        Ok(tok) => return Ok(tok),
+        Err(o) => o,
+    };
+    let needs_refresh = match stale {
+        Some(s) => s == oauth.access_token,
+        None => latest.expired(DEFAULT_SKEW)?,
+    };
+    if !needs_refresh {
+        return Ok(SecretString::new(oauth.access_token.clone()));
+    }
+    let outcome = match flow.refresh(oauth, default_oauth_http()?).await {
+        Ok(mut c) => {
+            verify_type(p, exp, &c.oauth_type)?;
+            if c.account_id.is_none() {
+                c.account_id = oauth.account_id.clone();
+            }
+            let access = SecretString::new(c.access_token.clone());
+            if auth.store().save_refresh(p, oauth, c)? {
+                return Ok(access);
+            }
+            needs_login(p, exp)
+        }
+        Err(OAuthError::NeedsLogin {
+            oauth_type, reason, ..
+        }) => OAuthError::NeedsLogin {
+            provider: p.into(),
+            oauth_type,
+            reason,
+        },
+        Err(OAuthError::TypeMismatch {
+            expected, actual, ..
+        }) => {
+            return Err(OAuthError::TypeMismatch {
+                provider: p.into(),
+                expected,
+                actual,
+            });
+        }
+        Err(OAuthError::Entitlement { detail, .. }) => {
+            return Err(OAuthError::Entitlement {
+                provider: p.into(),
+                detail,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    match auth
+        .credential(p, true)?
+        .as_deref()
+        .map(|entry| unwrap_usable(entry.credential(), p, exp))
+        .transpose()?
+    {
+        Some(Ok(tok)) => Ok(tok),
+        Some(Err(cur)) if cur.access_token != oauth.access_token => {
+            Ok(SecretString::new(cur.access_token.clone()))
+        }
+        _ => Err(outcome),
+    }
+}
+
+pub(crate) fn oauth_status_in(
+    dir: &Path,
+    provider: Option<&str>,
+) -> Result<Vec<OAuthStatus>, OAuthError> {
+    let ps = match provider {
+        Some(p) => vec![p.to_owned()],
+        None => crate::app::auth::list_tokens_in(dir)?,
+    };
+    let mut out = Vec::new();
+    for p in ps {
+        for a in crate::app::auth::accounts_in(dir, &p)? {
+            let mut s = OAuthStatus {
+                provider: p.clone(),
+                account: a.id,
+                active: a.active,
+                signed_in: a.credential.signed_in(),
+                kind: "api".into(),
+                oauth_type: None,
+                expires_at: None,
+                expired: false,
+                account_id: None,
+                email: None,
+            };
+            match a.credential {
+                AuthCredential::OAuth(o) => {
+                    s.kind = "oauth".into();
+                    s.expired = is_expired(&o.expires_at, Duration::ZERO).unwrap_or(true);
+                    s.email = o.id_token.as_deref().and_then(id_token_email);
+                    s.oauth_type = Some(o.oauth_type);
+                    s.expires_at = Some(o.expires_at);
+                    s.account_id = o.account_id;
+                }
+                AuthCredential::SignedOut(o) => {
+                    s.kind = "oauth".into();
+                    s.email = o.email;
+                    s.oauth_type = Some(o.oauth_type);
+                    s.account_id = o.account_id;
+                }
+                AuthCredential::Api { .. } => {}
+            }
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiry_skew_and_jwt_email() {
+        let fmt = |d: time::Duration| {
+            (time::OffsetDateTime::now_utc() + d)
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        };
+        let skew = Duration::from_secs(60);
+        assert!(!is_expired(&fmt(time::Duration::hours(1)), skew).unwrap());
+        assert!(is_expired(&fmt(time::Duration::seconds(30)), skew).unwrap());
+        assert!(is_expired("bad", skew).is_err());
+        use base64::Engine as _;
+        let payload =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"email":"a@b.c"}"#);
+        assert_eq!(
+            id_token_email(&format!("h.{payload}.s")).as_deref(),
+            Some("a@b.c")
+        );
+    }
+
+    struct DummyFlow;
+    impl ProviderAuthFlow for DummyFlow {
+        fn oauth_type(&self) -> &'static str {
+            "flow"
+        }
+        fn default_base_url(&self) -> &'static str {
+            "https://example.invalid"
+        }
+        fn default_model(&self) -> &'static str {
+            "model"
+        }
+        fn login(
+            &self,
+            _request: OAuthLoginRequest,
+            _http: Arc<dyn OAuthHttpClient>,
+        ) -> futures::future::BoxFuture<'static, Result<OAuthCredential, OAuthError>> {
+            Box::pin(async { Err(OAuthError::Protocol("unused".into())) })
+        }
+        fn refresh(
+            &self,
+            _cred: &OAuthCredential,
+            _http: Arc<dyn OAuthHttpClient>,
+        ) -> futures::future::BoxFuture<'static, Result<OAuthCredential, OAuthError>> {
+            Box::pin(async { Err(OAuthError::Protocol("unused".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn bearer_cache_uses_no_io_until_external_atomic_replacement() {
+        use crate::app::auth::{auth_file_in, cached_auth};
+        use crate::provider::ExposeSecret as _;
+
+        let save = |dir: &Path, token: &str| {
+            JsonFileCredentialStore::new(auth_file_in(dir))
+                .save(
+                    "api",
+                    &AuthCredential::Api {
+                        token: token.into(),
+                    },
+                )
+                .unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = tempfile::tempdir_in(dir.path()).unwrap();
+        let flow = DummyFlow;
+        let cache = cached_auth(dir.path());
+        save(dir.path(), "first");
+        assert_eq!(
+            ensure_token(&cache, "api", &flow, None)
+                .await
+                .unwrap()
+                .expose_secret(),
+            "first"
+        );
+        let before = cache.slow_paths();
+        for _ in 0..32 {
+            assert_eq!(
+                ensure_token(&cache, "api", &flow, None)
+                    .await
+                    .unwrap()
+                    .expose_secret(),
+                "first"
+            );
+        }
+        if cache.is_watched() {
+            assert_eq!(
+                cache.slow_paths(),
+                before,
+                "steady state skips the reload mutex, stat and read"
+            );
+        }
+
+        save(replacement.path(), "second");
+        std::fs::rename(auth_file_in(replacement.path()), auth_file_in(dir.path())).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let token = ensure_token(&cache, "api", &flow, None).await.unwrap();
+                if token.expose_secret() == "second" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("external atomic rename did not invalidate the credential");
+        let released = Arc::downgrade(&cache);
+        drop(cache);
+        assert!(
+            released.upgrade().is_none(),
+            "the global index must not own the cache"
+        );
+    }
+}

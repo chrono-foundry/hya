@@ -211,7 +211,7 @@ Set `formatter = false` or `lsp = false` to disable either subsystem, or disable
 
 ### `hya/network` (Web Access & Air-Gapped Control)
 
-`hya/network` ([`hya/network`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/network), native ABI v3) owns all internet-access tools (`webfetch`, `websearch`) and their search backend configuration outside `hya-tool` and `hya-app`.
+`hya/network` ([`hya/network`](https://github.com/chrono-foundry/hya-bundles/tree/main/bundles/builtin/network), native ABI v3) owns all internet-access tools (`webfetch`, `websearch`) and their search backend configuration outside `hya-tool` and `hya_backend::app`.
 
 | Tool | Hidden Alias | Default permission | What it does |
 | --- | --- | --- | --- |
@@ -259,12 +259,12 @@ Set `formatter = false` or `lsp = false` to disable either subsystem, or disable
   - Agents read channel history through the standard `read` tool (`read channel://<id>` or `read channel://<id>?last=N`, or `read channel://<member-handle>` for a DM alias). Because `ChannelUriSchemaHandler` registers directly on `HandleRouter`, `channel://` reads work identically whether `hya/hashline` `read` or standard `hya-bare` `read` is active. An agent whose view has no `read` still gets one that serves only the registered URI schemes (no file access); its description lists each scheme with the handler's own description.
   - Example:
     ```json
-    { "tool": "send", "input": { "channel": "main/scout-1", "body": "check crates/hya-engine" } }
+    { "tool": "send", "input": { "channel": "main/scout-1", "body": "check crates/hya-engine/src" } }
     { "tool": "read", "input": { "path": "channel://DM-aB12Cd34?last=5" } }
     ```
 - **Interface definitions:**
   - **Manifest capabilities:** `runtime: { kind: native, abi_version: 3, crate_dir: native, capabilities: [tools, hooks, services, schemas, apis] }` plus the channel templates as `assets:` `channels/unit-default.yaml` and `channels/parent-dm-default.yaml`.
-  - **URI schema (`UriSchemaHandler`):** `channel://<id>[?last=N]` (read-only; clamps `last` to `1..=50`, default `1`; returns `text/plain` messages plus structured metadata `{ type: "channel", channel, count, unreadRemaining, warning }` and commits `mail_consumed`).
+  - **URI schema (`bundle.UriHandler`):** `channel://<id>[?last=N]` (read-only; clamps `last` to `1..=50`, default `1`; returns `text/plain` messages plus structured metadata `{ type: "channel", channel, count, unreadRemaining, warning }` and commits `mail_consumed`).
   - **Native hooks (`NativeHook`):** a contract hook on `turn.admit` and `run.headless` (the unread-root-mail line of `hya exec`), and `unread-mail-steer` on `HookPoint::ToolExecuteAfter`, which splices `[NEW MAIL · answer or acknowledge via dm]` notices into successful non-`wait`/`report` tool results and stages `mail_consumed` for atomic commit with `ToolResult`.
   - **Projection reducer (`ProjectionReducer`):** Folds `hya/agent-channels` `Event::Extension` records (`channel_created`, `channel_joined`, `mail_sent`, `mail_consumed`) into `projection.extensions["hya/agent-channels"]` (`{ mail, inboxes, channels, cursors }`), and observes `hya/multi-agent` roster facts (member registration and archive) for group membership.
   - **`POST /send`** (session scope = the sender): `{ "to", "kind": "message" | "announcement", "body" }` → the mail receipt; the one send path other bundles (multi-agent report delivery, user steer, revive) use.

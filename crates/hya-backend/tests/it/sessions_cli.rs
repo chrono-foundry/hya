@@ -2,8 +2,8 @@
 //! Filtering/ordering formatting lives in `src/sessions_cmd.rs` unit tests, and
 //! live-server routed archive/unarchive is covered in `db_writers.rs`.
 
-use hya_proto::{AgentName, Event, ModelRef, SessionId};
-use hya_store::SessionStore;
+use hya_backend::store::SessionStore;
+use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionId};
 
 use crate::common::{Scratch, TestResult, assert_success};
 
@@ -23,7 +23,7 @@ async fn seed(
                 model: ModelRef::new("fake"),
                 workdir: "/tmp".into(),
                 project: None,
-                kind: hya_proto::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             },
         )
         .await?;

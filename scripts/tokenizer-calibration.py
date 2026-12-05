@@ -14,7 +14,7 @@ how they are re-derived if the table ever needs to change:
 over repository files, then quantizes to sixteenths so the Rust implementation
 is exact integer arithmetic. `evaluate` scores the quantized table on held-out
 files against the `str::len() / 4` baseline it replaces. `fixtures` prints the
-ground-truth counts baked into `crates/hya-engine/tests/token_accounting.rs`.
+ground-truth counts baked into `crates/hya-backend/tests/token_accounting.rs`.
 
 The Python featurizer below must stay a faithful mirror of `count_text` in
 `tokens.rs`; the fixture accuracy test is what catches divergence.
@@ -347,7 +347,7 @@ def report(label, corpus, enc):
     score("calibrated", np.array([predict(t) for t in corpus], dtype=float), truth)
 
 
-# Mirrors the `FIXTURES` table in `crates/hya-engine/tests/token_accounting.rs`.
+# Mirrors the `FIXTURES` table in `crates/hya-backend/tests/token_accounting.rs`.
 TEST_FIXTURES = {
     "rust_code": (
         "pub fn resolved_threshold(cfg: &CompactionConfig, max_context: Option<u32>) -> usize {\n"
@@ -376,7 +376,7 @@ TEST_FIXTURES = {
                 },
             ],
             "paths": [
-                "crates/hya-core/src/compaction.rs",
+                "crates/hya-backend/src/core/compaction.rs",
                 "crates/hya-tool/src/handle/artifact.rs",
             ],
         },

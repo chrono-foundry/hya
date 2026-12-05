@@ -50,7 +50,7 @@ class ClassifyPathsTests(unittest.TestCase):
         self.assertFalse(res.rust)
 
     def test_pure_rust_internal_runs_rust_and_tui_but_skips_frontend(self) -> None:
-        res = classify_paths(["crates/hya-store/src/lib.rs", "crates/hya-engine/src/turn.rs"])
+        res = classify_paths(["crates/hya-e2e/src/lib.rs", "crates/xtask/src/main.rs"])
         self.assertEqual(res, ScopeResult(rust=True))
         self.assertTrue(res.build_bin)
         self.assertTrue(res.tui)
@@ -58,18 +58,18 @@ class ClassifyPathsTests(unittest.TestCase):
 
     def test_backend_contract_crates_trigger_both_rust_and_frontend(self) -> None:
         for path in [
-            "crates/hya-server/src/v1/sessions.rs",
+            "crates/hya-backend/src/server/v2/session.rs",
             "crates/hya-api/src/lib.rs",
-            "crates/hya-proto/src/event.rs",
+            "crates/hya-backend/src/engine/mod.rs",
+            "crates/hya-native-v3-wire/src/domain/event.rs",
             "crates/hya-backend/src/main.rs",
-            "crates/hya-plugin/src/messages.rs",
+            "crates/hya-backend/src/plugin/messages.rs",
             "crates/hya-plugin-bun/adapter/src/main.ts",
             "crates/hya-plugin-claude/adapter/src/main.ts",
             "versions.toml",
             "packages/hya-tui/frontend-version.ts",
             "packages/hya-tui/package.json",
             "packages/hya-tui/src/operations.json",
-            "packages/hya-tui/src/proto/hya/v1/session.proto",
         ]:
             with self.subTest(path=path):
                 res = classify_paths([path])
@@ -94,10 +94,10 @@ class ClassifyPathsTests(unittest.TestCase):
 
     def test_native_abi_matrix_paths(self) -> None:
         for path in [
-            "crates/hya-tool-loader/src/v3/conduit/abi.rs",
+            "crates/hya-backend/src/tool_loader/v3/conduit/abi.rs",
             "crates/hya-bundle-sdk/src/test_host/conduits.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
-            "crates/hya-app/src/native_v3.rs",
+            "crates/hya-backend/src/app/native_v3.rs",
             ".github/scripts/abi-v3-matrix.sh",
             ".github/scripts/abi-v3-release-matrix.py",
             ".github/workflows/release.yml",
@@ -108,11 +108,11 @@ class ClassifyPathsTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(classify_paths([path]).abi_v3)
         self.assertFalse(classify_paths(["docs/extend/native-abi-compatibility.md"]).abi_v3)
-        self.assertFalse(classify_paths(["crates/hya-store/src/lib.rs"]).abi_v3)
+        self.assertFalse(classify_paths(["crates/hya-backend/src/store/mod.rs"]).abi_v3)
 
     def test_native_code_mode_triggers_rust_scope(self) -> None:
-        res = classify_paths(["crates/hya-code-mode/src/lib.rs"])
-        self.assertEqual(res, ScopeResult(rust=True))
+        res = classify_paths(["crates/hya-backend/src/code_mode/mod.rs"])
+        self.assertTrue(res.rust)
 
     def test_generated_protocol_docs_trigger_rust_and_docs(self) -> None:
         res = classify_paths(["docs/protocol/openapi.json"])
@@ -146,17 +146,6 @@ class ClassifyPathsTests(unittest.TestCase):
         self.assertFalse(res.rust)
         self.assertFalse(res.frontend)
         self.assertFalse(res.build_bin)
-
-    def test_independent_builtin_bundle_ci_skips_main_ci(self) -> None:
-        res = classify_paths([
-            "scripts/bundle-ci/verify.mjs",
-        ])
-        self.assertEqual(res, ScopeResult())
-        self.assertFalse(res.rust)
-        self.assertFalse(res.frontend)
-        self.assertFalse(res.build_bin)
-        self.assertFalse(res.tui)
-        self.assertFalse(res.docs)
 
 
 class CheckWebHelpersTests(unittest.TestCase):
