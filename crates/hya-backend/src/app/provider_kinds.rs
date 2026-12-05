@@ -3,8 +3,10 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use hya_bundle::{BuiltinBundleSelection, Bundle, PreparedNativeCapability, PreparedRuntimeKind};
-use hya_provider::{
+use crate::bundle::{
+    BuiltinBundleSelection, Bundle, PreparedNativeCapability, PreparedRuntimeKind,
+};
+use crate::provider::{
     KindConflict, Protocol, ProviderKindEntry, ProviderKinds as AbiProviderKinds,
     http::host_codec::HostProtocol,
 };
@@ -190,7 +192,7 @@ impl BundleKinds {
         #[cfg(not(unix))]
         {
             let _ = official;
-            hya_tool_loader::load_bundle_v3(bundle)?;
+            crate::tool_loader::load_bundle_v3(bundle)?;
             Ok(Self {})
         }
     }
@@ -269,11 +271,11 @@ pub(crate) async fn load_from_active(
                 .runtime()
                 .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
             {
-                hya_bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
+                crate::bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
             }
             if provides_kinds(bundle) {
                 let id = bundle.identity().id.clone();
-                let verified = hya_bundle::BundleCatalog::from_verified_catalogs(&[catalog])?;
+                let verified = crate::bundle::BundleCatalog::from_verified_catalogs(&[catalog])?;
                 let official = verified.is_official(&id);
                 provider_specs.push((id, bundle.clone(), official));
             }
@@ -364,7 +366,7 @@ pub(crate) async fn load_for_selection(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_bundle::PreparedCatalog;
+    use crate::bundle::PreparedCatalog;
 
     const CORE: [&str; 3] = ["openai", "openai-compatible", "openai-completion"];
 
@@ -372,11 +374,11 @@ mod tests {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/provider-demo\n  version: 1.0.0\n  publisher: acme\nruntime:\n  kind: native\n  abi_version: 3\n  crate_dir: native\n  capabilities: [{capabilities}]\n"
         );
-        hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
+        crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
             "provider-demo",
             vec![
-                hya_bundle::SourceFile::new("bundle.yaml", manifest.into_bytes()),
-                hya_bundle::SourceFile::new(
+                crate::bundle::SourceFile::new("bundle.yaml", manifest.into_bytes()),
+                crate::bundle::SourceFile::new(
                     "native/Cargo.toml",
                     b"[package]\nname = \"p\"\n".as_slice(),
                 ),

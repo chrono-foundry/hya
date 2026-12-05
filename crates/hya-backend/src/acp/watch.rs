@@ -1,8 +1,8 @@
 //! Follow session-level updates between prompts and keep the daemon's tab watch alive.
 use agent_client_protocol::{Result, v1::schema as acp};
 use futures::StreamExt;
+use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
-use hya_sdk::{Sdk, SdkError};
 use std::{
     sync::{Weak, atomic::Ordering},
     time::Duration,

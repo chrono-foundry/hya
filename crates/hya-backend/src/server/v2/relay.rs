@@ -136,7 +136,7 @@ fn settings_of(request: pb::ConnectRelayRequest) -> Result<RelaySettings, V2Erro
         return Err(V2Error::invalid_argument("proxy_url is required"));
     }
     let transport = match request.transport.trim() {
-        "" => hya_relay::link::Transport::Auto,
+        "" => crate::relay_net::link::Transport::Auto,
         other => other.parse().map_err(|_| {
             V2Error::invalid_argument(format!(
                 "unknown relay transport `{other}` (expected auto, grpc, or ws)"

@@ -1,6 +1,8 @@
-use std::{fs, path::Path};
+#[cfg(test)]
+use std::fs;
+use std::path::Path;
 
-use anyhow::{Context as _, bail};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -14,68 +16,59 @@ struct RegistryProfile {
 }
 
 const DEFAULT: &[&str] = &[
-    "hya/hashline",
-    "hya/coding-extras",
-    "hya/multi-agent",
-    "hya/network",
+    "hya/core-agents",
     "hya/core-skills",
     "hya/core-commands",
-    "hya/core-agents",
+    "hya/basic-tui-components",
+    "hya/provider-anthropic",
+    "hya/provider-google",
+    "hya/provider-openai",
+    "hya/provider-grok",
+    "hya/hashline",
+    "hya/coding-extras",
+    "hya/workspace-files",
+    "hya/multi-agent",
+    "hya/network",
     "hya/agent-channels",
     "hya/goal",
     "hya/loop",
     "hya/workflow",
     "hya/plan",
-    "hya/basic-tui-components",
     "hya/compaction",
-    "hya/workspace-files",
     "hya/session-title",
-    "hya/provider-anthropic",
-    "hya/provider-google",
-    "hya/provider-openai",
-    "hya/provider-grok",
     "hya/direct-shell",
 ];
-const TUI: &[&str] = &[
-    "hya/core-agents",
-    "hya/core-skills",
-    "hya/core-commands",
-    "hya/basic-tui-components",
-];
-const PROVIDERS: &[&str] = &[
-    "hya/provider-anthropic",
-    "hya/provider-google",
-    "hya/provider-openai",
-    "hya/provider-grok",
-];
-const CODING: &[&str] = &["hya/hashline", "hya/coding-extras", "hya/workspace-files"];
 
-pub fn run(args: Vec<String>) -> anyhow::Result<()> {
+pub fn run(args: Vec<String>) -> Result<()> {
     let [flag, out] = args.as_slice() else {
-        bail!("usage: generate-profiles --out <DIR>");
+        anyhow::bail!("usage: generate-profiles --out <DIR>");
     };
-    if flag != "--out" || out.is_empty() {
-        bail!("usage: generate-profiles --out <DIR>");
-    }
+    ensure!(
+        flag == "--out" && !out.is_empty(),
+        "usage: generate-profiles --out <DIR>"
+    );
     let out = Path::new(out);
-    fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
-    let minimal = [TUI, PROVIDERS, CODING].concat();
     for (name, desc, bundles) in [
         ("default", "All first-party bundles", DEFAULT),
-        ("minimal", "Lightweight coding setup", minimal.as_slice()),
-        ("providers", "Model providers", PROVIDERS),
-        ("tui", "Terminal UI components and static presets", TUI),
+        ("minimal", "Lightweight coding setup", &DEFAULT[..11]),
+        ("providers", "Model providers", &DEFAULT[4..8]),
+        (
+            "tui",
+            "Terminal UI components and static presets",
+            &DEFAULT[..4],
+        ),
     ] {
-        let profile = RegistryProfile {
+        let p = RegistryProfile {
             schema_version: 1,
             name: name.into(),
             version: "1.0.0".into(),
             description: desc.into(),
-            bundles: bundles.iter().map(|id| (*id).into()).collect(),
+            bundles: bundles.iter().map(|&s| s.into()).collect(),
         };
-        let path = out.join(format!("{name}.json"));
-        fs::write(&path, serde_json::to_string_pretty(&profile)? + "\n")
-            .with_context(|| format!("write {}", path.display()))?;
+        crate::write_file(
+            &out.join(format!("{name}.json")),
+            serde_json::to_string_pretty(&p)? + "\n",
+        )?;
     }
     Ok(())
 }

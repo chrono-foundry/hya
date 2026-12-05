@@ -11,10 +11,10 @@ use serde_json::{Value, json};
 
 use crate::server::ServerState;
 use crate::server::pending::{PermissionRequestView, QuestionRequestView};
+use crate::tool::permission_batch::{GrantId, ScopedGrant};
 use hya_api::v2 as pb;
 use hya_api::v2::respond_interaction_request::Response;
-use hya_domain::SessionId;
-use hya_tool::permission_batch::{GrantId, ScopedGrant};
+use hya_native_v3_wire::domain::SessionId;
 
 use super::V2Error;
 
@@ -310,10 +310,10 @@ pub(super) fn session_grant(
         pattern: grant.pattern,
         remaining_budget: grant.remaining_budget,
         scope: match grant.scope {
-            hya_tool::permission_batch::ApprovalScope::Call => pb::ApprovalScope::Call,
-            hya_tool::permission_batch::ApprovalScope::Step => pb::ApprovalScope::Step,
-            hya_tool::permission_batch::ApprovalScope::Turn => pb::ApprovalScope::Turn,
-            hya_tool::permission_batch::ApprovalScope::Session => pb::ApprovalScope::Session,
+            crate::tool::permission_batch::ApprovalScope::Call => pb::ApprovalScope::Call,
+            crate::tool::permission_batch::ApprovalScope::Step => pb::ApprovalScope::Step,
+            crate::tool::permission_batch::ApprovalScope::Turn => pb::ApprovalScope::Turn,
+            crate::tool::permission_batch::ApprovalScope::Session => pb::ApprovalScope::Session,
         } as i32,
     }
 }

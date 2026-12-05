@@ -1,6 +1,6 @@
 # Kernel & Context Engine
 
-At the heart of Hya (`crates/hya-core/src`) is a deliberate split between **the irreducible agent loop** (*the Kernel*) and **everything optional layered around it** (*Full Mode*).
+At the heart of Hya (`crates/hya-backend/src/core_kernel`) is a deliberate split between **the irreducible agent loop** (*the Kernel*) and **everything optional layered around it** (*Full Mode*).
 
 ---
 

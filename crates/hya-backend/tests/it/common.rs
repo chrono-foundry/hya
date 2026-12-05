@@ -92,7 +92,7 @@ pub fn create_db(db: &Path) -> TestResult {
                 .build()
                 .map_err(|err| err.to_string())
         };
-        let store = runtime()?.block_on(hya_store::SessionStore::connect(&path));
+        let store = runtime()?.block_on(hya_backend::store::SessionStore::connect(&path));
         // Dropping the runtime ends the store's tasks; their connections then
         // close concurrently. The last close checkpoints under a database lock
         // and removes the WAL, and the next open must not wait on it, so close

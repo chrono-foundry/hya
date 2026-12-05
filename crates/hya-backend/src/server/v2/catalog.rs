@@ -11,9 +11,9 @@ use axum::routing::{delete, get, post, put};
 use super::Json;
 
 use crate::app::provider_control::ProviderKeySource;
+use crate::provider::ProviderCatalogSnapshot;
 use crate::server::ServerState;
 use hya_api::v2 as pb;
-use hya_provider::ProviderCatalogSnapshot;
 use serde_json::{Value, json};
 
 use super::{V2Error, catalog_scope};
@@ -100,7 +100,7 @@ async fn refresh_bundles(
 async fn refresh_scope(
     st: &ServerState,
     directory: &str,
-    session: Option<hya_domain::SessionId>,
+    session: Option<hya_native_v3_wire::domain::SessionId>,
 ) -> Result<pb::RefreshBundlesResponse, V2Error> {
     let refreshed = match session {
         Some(session) => st.engine.refresh_session_bundles(session).await?,
@@ -137,9 +137,9 @@ async fn refresh_scope(
     }
     Ok(pb::RefreshBundlesResponse {
         scope: match binding.scope() {
-            hya_engine::CatalogScope::Global => "global",
-            hya_engine::CatalogScope::Directory(_) => "directory",
-            hya_engine::CatalogScope::Project { .. } => "project",
+            crate::engine::CatalogScope::Global => "global",
+            crate::engine::CatalogScope::Directory(_) => "directory",
+            crate::engine::CatalogScope::Project { .. } => "project",
         }
         .to_string(),
         generation: binding.generation().get(),
@@ -149,14 +149,14 @@ async fn refresh_scope(
             .errors
             .iter()
             .flat_map(|error| match error {
-                hya_core::CoreError::BundleRefresh(errors) => errors
+                crate::core_kernel::CoreError::BundleRefresh(errors) => errors
                     .iter()
                     .map(|(id, message)| pb::BundleRefreshError {
                         bundle_id: id.clone(),
                         message: message.clone(),
                     })
                     .collect(),
-                hya_core::CoreError::BundleRuntime { bundle_id, source } => {
+                crate::core_kernel::CoreError::BundleRuntime { bundle_id, source } => {
                     vec![pb::BundleRefreshError {
                         bundle_id: bundle_id.clone(),
                         message: source.to_string(),
@@ -572,8 +572,8 @@ pub(crate) fn model_rows(snapshot: &ProviderCatalogSnapshot) -> Vec<pb::ModelSum
 }
 
 /// Map the provider auth state onto the wire enum.
-fn auth_status(auth: hya_provider::ProviderAuthState) -> i32 {
-    use hya_provider::ProviderAuthState as A;
+fn auth_status(auth: crate::provider::ProviderAuthState) -> i32 {
+    use crate::provider::ProviderAuthState as A;
     match auth {
         A::Credentialed => pb::AuthStatus::Credentialed as i32,
         A::Unauthenticated => pb::AuthStatus::Unauthenticated as i32,
@@ -584,8 +584,8 @@ fn auth_status(auth: hya_provider::ProviderAuthState) -> i32 {
 }
 
 /// Map the provider discovery outcome onto its wire string.
-fn catalog_result(result: hya_provider::ProviderCatalogResult) -> String {
-    use hya_provider::ProviderCatalogResult as R;
+fn catalog_result(result: crate::provider::ProviderCatalogResult) -> String {
+    use crate::provider::ProviderCatalogResult as R;
     match result {
         R::Models => "models",
         R::Empty => "empty",
@@ -640,12 +640,12 @@ pub(crate) async fn provider_rows(
     let mut rows = BTreeMap::new();
     for state in snapshot.providers() {
         let settings = settings.get(&state.provider_id);
-        let offline = state.source == hya_provider::ProviderCatalogSource::Offline;
+        let offline = state.source == crate::provider::ProviderCatalogSource::Offline;
         let auth = match (state.auth, settings.map(|settings| settings.key_source)) {
             (
-                hya_provider::ProviderAuthState::AuthRejected
-                | hya_provider::ProviderAuthState::AuthRequired
-                | hya_provider::ProviderAuthState::NotApplicable,
+                crate::provider::ProviderAuthState::AuthRejected
+                | crate::provider::ProviderAuthState::AuthRequired
+                | crate::provider::ProviderAuthState::NotApplicable,
                 _,
             )
             | (_, None) => auth_status(state.auth),
@@ -753,7 +753,7 @@ async fn get_provider(
 pub(crate) async fn command_listing(
     st: &ServerState,
     place: &CatalogPlace,
-    session: Option<hya_domain::SessionId>,
+    session: Option<hya_native_v3_wire::domain::SessionId>,
 ) -> Result<(Vec<pb::CommandSummary>, Vec<pb::CatalogDiagnostic>), V2Error> {
     let listing = crate::server::support::command_catalog::listing(st, place, session).await?;
     let diagnostics = listing
@@ -919,16 +919,16 @@ async fn list_tools(
 pub(crate) async fn permission_mode_rows(
     st: &ServerState,
     place: &CatalogPlace,
-    session: Option<hya_domain::SessionId>,
+    session: Option<hya_native_v3_wire::domain::SessionId>,
 ) -> Result<Vec<pb::PermissionModeSummary>, V2Error> {
     let modes = match session {
         Some(session) => st.engine.session_permission_modes(session).await?,
         None => {
-            if matches!(place.scope(), hya_engine::CatalogScope::Global) {
+            if matches!(place.scope(), crate::engine::CatalogScope::Global) {
                 // Q7: the global view is the base catalog only.
                 st.engine.permission_modes().await
             } else {
-                let mut modes = hya_engine::permission_mode::builtin_permission_modes();
+                let mut modes = crate::engine::permission_mode::builtin_permission_modes();
                 modes.extend(place.bind(st).await?.published_permission_modes());
                 modes
             }
@@ -940,7 +940,7 @@ pub(crate) async fn permission_mode_rows(
             st.permissions_control.is_none()
                 || !matches!(
                     mode.id.as_str(),
-                    hya_engine::permission_mode::MANUAL | hya_engine::permission_mode::YOLO
+                    crate::engine::permission_mode::MANUAL | crate::engine::permission_mode::YOLO
                 )
         })
         .map(|mode| pb::PermissionModeSummary {
@@ -1082,7 +1082,7 @@ fn toml_rule(row: crate::server::StoredRuleView) -> pb::SavedRule {
     }
 }
 
-fn saved_rule(row: hya_store::SavedPermission) -> pb::SavedRule {
+fn saved_rule(row: crate::store::SavedPermission) -> pb::SavedRule {
     let exact = row.resource != "*";
     let group = row.id.starts_with("psv_selector_");
     let project_id = row.project_id;

@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hya_domain::{Envelope, Event};
 use hya_e2e::{E2eEnv, E2eEnvBuilder, fake_requests_from, text_step, tool_step};
+use hya_native_v3_wire::domain::{Envelope, Event};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -243,7 +243,11 @@ fn command_request(command: &str, arguments: &str, text: Option<&str>) -> Value 
     json!({ "command": inner })
 }
 
-async fn command_turn(env: &E2eEnv, session: hya_domain::SessionId, body: Value) -> String {
+async fn command_turn(
+    env: &E2eEnv,
+    session: hya_native_v3_wire::domain::SessionId,
+    body: Value,
+) -> String {
     let (status, value) = request_json(
         env,
         Method::POST,

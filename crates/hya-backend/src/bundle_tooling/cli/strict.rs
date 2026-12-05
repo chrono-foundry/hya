@@ -4,8 +4,8 @@
 use std::fs;
 use std::path::Path;
 
+use crate::bundle::{Bundle, SourceFile};
 use anyhow::Context as _;
-use hya_bundle::{Bundle, SourceFile};
 
 /// Strict static checks: SemVer, non-empty publisher, structured v2 descriptors,
 /// MCP placeholder whitelist, skill/command bounds, and secret hygiene scan.

@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use hya_domain::{ProjectId, SessionId};
-use hya_engine::{SessionActivity, SessionActivityObserver};
-use hya_store::{SessionPlacementChange, SessionPlacementObserver};
+use crate::engine::{SessionActivity, SessionActivityObserver};
+use crate::store::{SessionPlacementChange, SessionPlacementObserver};
+use hya_native_v3_wire::domain::{ProjectId, SessionId};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::server::{ApiError, ServerState};
@@ -191,7 +191,7 @@ pub(crate) fn spawn_busy_tracker(
         #[cfg(test)]
         {
             let (reply, reads) =
-                hya_store::count_projection_reads(run_tracker(&tracking, updates, placements))
+                crate::store::count_projection_reads(run_tracker(&tracking, updates, placements))
                     .await;
             if let Some(reply) = reply {
                 let _ = reply.send(reads);
@@ -208,7 +208,7 @@ type TrackerExit = ();
 async fn run_tracker(
     state: &ServerState,
     mut updates: mpsc::UnboundedReceiver<BusyUpdate>,
-    placements: HashMap<SessionId, hya_store::SessionPlacement>,
+    placements: HashMap<SessionId, crate::store::SessionPlacement>,
 ) -> TrackerExit {
     let mut index = BusyIndex::default();
     for (session, row) in placements {

@@ -1,7 +1,7 @@
 //! Durable control for per-Agent base-model preferences.
 //!
 //! The control owns the boundary between the owner-fenced auxiliary store and
-//! the immutable preference view captured by [`hya_engine::TurnBinding`]. Core
+//! the immutable preference view captured by [`crate::engine::TurnBinding`]. Core
 //! remains the execution-policy owner; the control retains the same category
 //! registry only to project the effective server/TUI default before root
 //! Session creation.
@@ -9,14 +9,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_domain::now_millis;
-use hya_domain::{AgentName, ModelRef, OwnerRunId};
-use hya_engine::{
+use crate::engine::{
     AgentModelConfiguration, AgentOrigin, CategoryRegistry, RuntimeRegistry, SessionEngine,
     TurnBinding, resolve_configured_agent_model,
 };
-use hya_provider::ProviderRouter;
-use hya_store::{AgentModelPreference, SessionStore, StoreError};
+use crate::provider::ProviderRouter;
+use crate::store::{AgentModelPreference, SessionStore, StoreError};
+use hya_native_v3_wire::domain::now_millis;
+use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
@@ -334,7 +334,7 @@ impl PersistentAgentModelControl {
     /// List server-persisted per-model effort preferences.
     pub(crate) async fn list_model_effort_preferences(
         &self,
-    ) -> Result<Vec<hya_store::ModelEffortPreference>, AgentModelControlError> {
+    ) -> Result<Vec<crate::store::ModelEffortPreference>, AgentModelControlError> {
         Ok(self.store.list_model_effort_preferences().await?)
     }
 
@@ -356,7 +356,7 @@ impl PersistentAgentModelControl {
                 .clear_model_effort_preference(self.owner, provider_id, model_id)
                 .await?;
         } else {
-            if hya_provider::ReasoningEffort::parse(effort).is_none() {
+            if crate::provider::ReasoningEffort::parse(effort).is_none() {
                 return Err(AgentModelControlError::InvalidRequest(format!(
                     "invalid effort `{effort}`"
                 )));
@@ -393,7 +393,7 @@ impl PersistentAgentModelControl {
                     .await?;
             }
             Some(effort) => {
-                if hya_provider::ReasoningEffort::parse(effort).is_none() {
+                if crate::provider::ReasoningEffort::parse(effort).is_none() {
                     return Err(AgentModelControlError::InvalidRequest(format!(
                         "invalid effort `{effort}`"
                     )));
@@ -524,10 +524,10 @@ impl PersistentAgentModelControl {
         &self,
         binding: &TurnBinding,
         router: &ProviderRouter,
-        models: &[hya_provider::ProviderModel],
+        models: &[crate::provider::ProviderModel],
         base_model: &ModelRef,
         preference_model: Option<&ModelRef>,
-        agent: hya_engine::AgentDefinition<'_>,
+        agent: crate::engine::AgentDefinition<'_>,
     ) -> pb::AgentModelState {
         let configuration = binding
             .configured_agent_model(agent.stable_id)
@@ -580,7 +580,7 @@ impl PersistentAgentModelControl {
 fn definition<'a>(
     binding: &'a TurnBinding,
     agent_id: &str,
-) -> Result<hya_engine::AgentDefinition<'a>, AgentModelControlError> {
+) -> Result<crate::engine::AgentDefinition<'a>, AgentModelControlError> {
     binding
         .agent_catalog()
         .resolve(agent_id)
@@ -615,7 +615,7 @@ fn effective_model_for_definition(
     router: &ProviderRouter,
     base_model: &ModelRef,
     preference: Option<&ModelRef>,
-    agent: &hya_engine::AgentDefinition<'_>,
+    agent: &crate::engine::AgentDefinition<'_>,
 ) -> ModelRef {
     if agent.model_policy.model.is_some() || agent.model_policy.category.is_some() {
         return resolve_configured_agent_model(&agent.model_policy, categories, &|model| {
@@ -642,7 +642,11 @@ fn selection(model: &ModelRef) -> pb::AgentModelSelection {
 }
 
 /// Return whether a provider/model pair exists in the exact provider catalog.
-fn model_is_available(models: &[hya_provider::ProviderModel], provider: &str, model: &str) -> bool {
+fn model_is_available(
+    models: &[crate::provider::ProviderModel],
+    provider: &str,
+    model: &str,
+) -> bool {
     models
         .iter()
         .any(|row| row.provider_id == provider && row.model_id == model)

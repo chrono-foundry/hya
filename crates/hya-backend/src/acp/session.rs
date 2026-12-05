@@ -1,8 +1,8 @@
 //! Session lifecycle: open a new or existing hya session for the editor,
 //! replay a loaded one, list, delete, and change its mode and options.
 use agent_client_protocol::{Error, Result, v1::schema as acp};
+use hya_api::sdk::Sdk;
 use hya_api::v2 as pb;
-use hya_sdk::Sdk;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -152,7 +152,7 @@ impl Agent {
         wants: Wants,
     ) -> Result<Opened> {
         let info = match sdk.get_session(id).await {
-            Err(hya_sdk::SdkError::Api { code, .. }) if missing(&code) => {
+            Err(hya_api::sdk::SdkError::Api { code, .. }) if missing(&code) => {
                 return Err(unknown_session(id));
             }
             other => other.map_err(api)?,
@@ -234,7 +234,7 @@ impl Agent {
         let sdk =
             Arc::new(Sdk::for_local_daemon(&self.url, dir).map_err(Error::into_internal_error)?);
         let forked = match sdk.fork_session(&request.session_id.0).await {
-            Err(hya_sdk::SdkError::Api { code, .. }) if missing(&code) => {
+            Err(hya_api::sdk::SdkError::Api { code, .. }) if missing(&code) => {
                 return Err(unknown_session(&request.session_id.0));
             }
             other => other.map_err(api)?,
@@ -313,7 +313,7 @@ impl Agent {
         let sdk = Sdk::for_local_daemon(&self.url, "").map_err(Error::into_internal_error)?;
         let result = match sdk.delete_session(&id.0).await {
             Ok(()) => Ok(acp::DeleteSessionResponse::new()),
-            Err(hya_sdk::SdkError::Api { code, .. }) if missing(&code) => {
+            Err(hya_api::sdk::SdkError::Api { code, .. }) if missing(&code) => {
                 Err(unknown_session(&id.0))
             }
             Err(error) => return Err(api(error)),

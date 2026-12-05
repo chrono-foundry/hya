@@ -3,8 +3,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use hya_backend::plugin::mcp::{McpServerConfig, McpStatus, PreparedMcpServer, prepare};
 use hya_backend::server::McpControl;
-use hya_plugin::mcp::{McpServerConfig, McpStatus, PreparedMcpServer, prepare};
 use serde_json::Value;
 use tokio::sync::RwLock;
 

@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures::{SinkExt as _, StreamExt as _};
+use hya_api::sdk::Client;
 use hya_e2e::{E2eEnv, E2eEnvBuilder, fake_requests_from, text_step, tool_step};
-use hya_sdk::Client;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -689,7 +689,7 @@ async fn golden_path(binding: &str) {
         json!(root_a.display().to_string()),
         "no workdir → the Project's primary root"
     );
-    let session: hya_domain::SessionId = created["session"]["id"]
+    let session: hya_native_v3_wire::domain::SessionId = created["session"]["id"]
         .as_str()
         .expect("session id")
         .parse()

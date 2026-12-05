@@ -15,8 +15,8 @@ use crate::app::bundle_registry::{
     check_reserved_agents, plan_install, validate_install_catalog,
 };
 use crate::app::project_bundles::{ProjectBundleError, directory_source, list_project_bundle_dirs};
-use hya_bundle::prepare::prepare_package;
-use hya_bundle::{Bundle, BundleError, BundleSource, PreparedCatalog, SourceFile};
+use crate::bundle::prepare::prepare_package;
+use crate::bundle::{Bundle, BundleError, BundleSource, PreparedCatalog, SourceFile};
 
 /// One valid project bundle source directory.
 #[derive(Clone, Debug)]

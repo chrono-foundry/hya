@@ -9,7 +9,10 @@ use std::path::PathBuf;
 fn core_catalog_starts_with_the_bare_agent() {
     let catalog = builtin_agent_catalog().expect("core agent catalog");
     assert!(catalog.bundles().bundles().is_empty());
-    assert_eq!(catalog.default_agent_id(), hya_engine::BARE_AGENT_ID);
+    assert_eq!(
+        catalog.default_agent_id(),
+        hya_backend::engine::BARE_AGENT_ID
+    );
 }
 
 #[test]

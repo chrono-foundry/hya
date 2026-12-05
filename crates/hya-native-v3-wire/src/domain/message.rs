@@ -5,76 +5,81 @@ use serde::{Deserialize, Serialize};
 use crate::domain::ids::{MessageId, PartId, ToolCallId};
 use crate::domain::model::{AgentName, ModelRef, ToolName};
 
-/// Speaker role of a transcript message.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    /// User content.
-    User,
-    /// Assistant output.
-    Assistant,
-    /// System/summary/compact content.
-    System,
+pub_enum! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    Role { User, Assistant, System };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    FinishReason { Stop, ToolCalls, Length, Cancelled, Error };
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    FinishCause {
+        UserCancel, Shutdown, LeaderFailed, Interrupted, ProviderError, Archived,
+        #[serde(other)] Other,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    UsagePurpose { Turn, Title, Compaction, #[serde(other)] Other };
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "phase", rename_all = "snake_case")]
+    ToolPartState {
+        Pending { input: serde_json::Value },
+        Running { input: serde_json::Value },
+        Completed { input: serde_json::Value, output: serde_json::Value, time_ms: u64 },
+        Error {
+            input: serde_json::Value, message: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")] value: Option<serde_json::Value>,
+        },
+    };
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    Part {
+        Text { id: PartId, text: String },
+        Reasoning {
+            id: PartId, text: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")] provider_data: Option<serde_json::Value>,
+        },
+        Media {
+            id: PartId, media_type: String, data: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")] filename: Option<String>,
+        },
+        Tool {
+            id: PartId, call_id: ToolCallId, name: ToolName, state: ToolPartState,
+            #[serde(default, skip_serializing_if = "Option::is_none")] provider_data: Option<serde_json::Value>,
+        },
+    };
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "role", rename_all = "snake_case")]
+    Message {
+        User { id: MessageId, parts: Vec<Part> },
+        Assistant {
+            id: MessageId, agent: AgentName, model: ModelRef, parts: Vec<Part>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] last_step_start: Option<usize>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] last_round: Option<TokenUsage>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] finish: Option<FinishReason>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] tokens: Option<TokenUsage>,
+        },
+        System { id: MessageId, content: String },
+    };
 }
 
-/// Why a message or provider step ended.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishReason {
-    /// Normal completion.
-    Stop,
-    /// Model requested tools.
-    ToolCalls,
-    /// Output length limit.
-    Length,
-    /// Cancelled.
-    Cancelled,
-    /// Hard provider/tool failure.
-    Error,
-}
-
-/// Why an assistant message was ended by the harness rather than the model.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishCause {
-    /// User stopped the turn.
-    UserCancel,
-    /// Graceful process shutdown.
-    Shutdown,
-    /// Team lead's turn failed.
-    LeaderFailed,
-    /// Startup crash recovery.
-    Interrupted,
-    /// Model provider failure.
-    ProviderError,
-    /// Archived mid-turn.
-    Archived,
-    /// Unknown forward-compat cause.
-    #[serde(other)]
-    Other,
-}
-
-/// Normalized token counters on a finished message or stream round.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    /// Uncached prompt tokens.
-    #[serde(default, alias = "prompt")]
-    pub input: u64,
-    /// All generated tokens including thinking.
-    #[serde(default, alias = "completion")]
-    pub output: u64,
-    /// Thinking tokens within `output`, when reported.
-    #[serde(default)]
-    pub reasoning: u64,
-    /// Prompt tokens read from cache.
-    #[serde(default)]
-    pub cache_read: u64,
-    /// Prompt tokens written to cache.
-    #[serde(default)]
-    pub cache_write: u64,
-    /// Whether the provider omitted the thinking share of `output`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub reasoning_unknown: bool,
+pub_struct! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    TokenUsage {
+        #[serde(default, alias = "prompt")] input: u64,
+        #[serde(default, alias = "completion")] output: u64,
+        #[serde(default)] reasoning: u64,
+        #[serde(default)] cache_read: u64,
+        #[serde(default)] cache_write: u64,
+        #[serde(default, skip_serializing_if = "is_false")] reasoning_unknown: bool,
+    };
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -86,11 +91,7 @@ impl TokenUsage {
     /// True when every counter is zero.
     #[must_use]
     pub fn is_zero(self) -> bool {
-        self.input == 0
-            && self.output == 0
-            && self.reasoning == 0
-            && self.cache_read == 0
-            && self.cache_write == 0
+        (self.input | self.output | self.reasoning | self.cache_read | self.cache_write) == 0
     }
     /// Whole prompt size: `input + cache_read + cache_write`.
     #[must_use]
@@ -117,148 +118,6 @@ impl TokenUsage {
         self.cache_write = self.cache_write.saturating_add(o.cache_write);
         self.reasoning_unknown |= o.reasoning_unknown;
     }
-}
-
-/// Why a provider call was made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UsagePurpose {
-    /// Assistant turn round.
-    Turn,
-    /// Session title generation.
-    Title,
-    /// Summarizer / compaction / handoff call.
-    Compaction,
-    /// Forward-compat unknown purpose.
-    #[serde(other)]
-    Other,
-}
-
-/// Lifecycle of a tool call: pending -> running -> completed | error.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "snake_case")]
-pub enum ToolPartState {
-    /// Arguments not yet complete.
-    Pending {
-        /// Partial or null input JSON.
-        input: serde_json::Value,
-    },
-    /// Executing or queued.
-    Running {
-        /// Full input JSON.
-        input: serde_json::Value,
-    },
-    /// Completed successfully.
-    Completed {
-        /// Executed input.
-        input: serde_json::Value,
-        /// Output JSON.
-        output: serde_json::Value,
-        /// Wall time in ms.
-        time_ms: u64,
-    },
-    /// Failed, denied, or blocked.
-    Error {
-        /// Associated input.
-        input: serde_json::Value,
-        /// Error message.
-        message: String,
-        /// Optional structured payload.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        value: Option<serde_json::Value>,
-    },
-}
-
-/// One content part of a model-facing message.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Part {
-    /// Plain text segment.
-    Text {
-        /// Part id.
-        id: PartId,
-        /// Full text.
-        text: String,
-    },
-    /// Provider reasoning text.
-    Reasoning {
-        /// Part id.
-        id: PartId,
-        /// Reasoning text.
-        text: String,
-        /// Opaque provider state.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider_data: Option<serde_json::Value>,
-    },
-    /// Media attachment for provider requests.
-    Media {
-        /// Part id.
-        id: PartId,
-        /// MIME type.
-        media_type: String,
-        /// Payload (URI or data).
-        data: String,
-        /// Optional original filename.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        filename: Option<String>,
-    },
-    /// Tool call with streaming state.
-    Tool {
-        /// Part id.
-        id: PartId,
-        /// Tool call correlation id.
-        call_id: ToolCallId,
-        /// Canonical tool name.
-        name: ToolName,
-        /// Current state.
-        state: ToolPartState,
-        /// Opaque provider metadata.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider_data: Option<serde_json::Value>,
-    },
-}
-
-/// A full model-facing message value.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "role", rename_all = "snake_case")]
-pub enum Message {
-    /// User message.
-    User {
-        /// Message id.
-        id: MessageId,
-        /// Content parts.
-        parts: Vec<Part>,
-    },
-    /// Assistant message.
-    Assistant {
-        /// Message id.
-        id: MessageId,
-        /// Agent name.
-        agent: AgentName,
-        /// Model route.
-        model: ModelRef,
-        /// Content parts.
-        parts: Vec<Part>,
-        /// Part index where the last step starts.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        last_step_start: Option<usize>,
-        /// Latest provider round usage.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        last_round: Option<TokenUsage>,
-        /// Terminal finish reason.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        finish: Option<FinishReason>,
-        /// Aggregated usage.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tokens: Option<TokenUsage>,
-    },
-    /// System message.
-    System {
-        /// Message id.
-        id: MessageId,
-        /// System content.
-        content: String,
-    },
 }
 
 impl Message {

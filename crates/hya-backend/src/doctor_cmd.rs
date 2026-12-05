@@ -187,7 +187,7 @@ pub(crate) async fn run(
 
     let healthy = checks.iter().all(|c| c.ok);
     let report = DoctorReport {
-        version: hya_version::VERSION,
+        version: crate::version::VERSION,
         healthy,
         checks,
     };

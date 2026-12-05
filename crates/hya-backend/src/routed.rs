@@ -12,11 +12,11 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use crate::engine::render_transcript;
 use anyhow::Context as _;
+use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2 as pb;
-use hya_domain::{Envelope, Projection, SessionId};
-use hya_engine::render_transcript;
-use hya_sdk::{Sdk, SdkError};
+use hya_native_v3_wire::domain::{Envelope, Projection, SessionId};
 
 use crate::exec_stream::{JsonStreamPrinter, StreamScope};
 use crate::stop_signals::StopSignal;
@@ -368,7 +368,7 @@ pub(crate) async fn bundle_api(
     let method = reqwest::Method::from_bytes(endpoint.method.as_bytes())
         .with_context(|| format!("{bundle} {id}: method `{}`", endpoint.method))?;
     let body = serde_json::json!({ "args": args, "cwd": workdir });
-    if endpoint.scope != hya_engine::ApiScope::Session.as_str() {
+    if endpoint.scope != crate::engine::ApiScope::Session.as_str() {
         return sdk
             .invoke_global_bundle_api_unbounded(bundle, method, &endpoint.path, None, Some(&body))
             .await

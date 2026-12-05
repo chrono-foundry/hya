@@ -422,7 +422,7 @@ pub(crate) async fn prepare_server(
         Ok(prepared) => Ok(prepared),
         Err(error) => {
             exit_store
-                .drain_and_report_exit(hya_store::EXIT_DRAIN_TIMEOUT)
+                .drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
                 .await;
             Err(error)
         }
@@ -430,7 +430,7 @@ pub(crate) async fn prepare_server(
 }
 
 async fn prepare_server_with_store(
-    store: hya_store::SessionStore,
+    store: crate::store::SessionStore,
     bind: &str,
     db: &str,
     flags: crate::startup::RunFlags,
@@ -559,7 +559,7 @@ fn notify_ready_fd(prepared: &PreparedServer) {
             let discovery = db_lock::Discovery {
                 url: prepared.url.clone(),
                 pid: std::process::id(),
-                version: hya_version::BACKEND_VERSION.to_owned(),
+                version: crate::version::BACKEND_VERSION.to_owned(),
                 started_at,
                 relay: None,
                 allow_hosts: Vec::new(),
@@ -618,11 +618,11 @@ mod tests {
         let store = prepared.runtime.app_state().engine.store().clone();
         // Force degradation before post-prepare teardown (e.g. relay failure) runs.
         std::fs::remove_file(&db).unwrap();
-        let session = hya_domain::SessionId::new();
+        let session = hya_native_v3_wire::domain::SessionId::new();
         store
             .append_event(
                 session,
-                &hya_domain::Event::SessionTitled {
+                &hya_native_v3_wire::domain::Event::SessionTitled {
                     session,
                     title: "unpersisted-on-relay-fail".into(),
                 },
@@ -637,7 +637,7 @@ mod tests {
         assert!(
             matches!(
                 report,
-                hya_store::ExitDrainReport::Unpersisted { events: 1, .. }
+                crate::store::ExitDrainReport::Unpersisted { events: 1, .. }
             ),
             "expected Unpersisted report after shutdown_prepared, got {report:?}"
         );

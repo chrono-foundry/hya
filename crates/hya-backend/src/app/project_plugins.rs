@@ -20,8 +20,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use hya_engine::{RuntimeSource, RuntimeSourceId};
-use hya_plugin::{HostInfo, PluginHost};
+use crate::engine::{RuntimeSource, RuntimeSourceId};
+use crate::plugin::{HostInfo, PluginHost};
 
 use crate::app::plugin_adapter::source::prepared_plugin_host;
 
@@ -92,7 +92,7 @@ impl ProjectPlugins {
         &mut self,
         roots: &[PathBuf],
         settings: &ProjectPluginSettings,
-        entries: BTreeMap<String, hya_plugin::config::PluginEntry>,
+        entries: BTreeMap<String, crate::plugin::config::PluginEntry>,
         retained: &[RuntimeSource],
         explicit: bool,
     ) -> (Vec<RuntimeSource>, Vec<String>, bool) {

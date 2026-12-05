@@ -11,16 +11,8 @@ use crate::domain::model::ModelRef;
 pub const UNATTRIBUTED_MODEL: &str = "unattributed";
 
 pub_struct! {
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-    UsageTotals {
-        #[serde(default)] input: u64,
-        #[serde(default)] cache_read: u64,
-        #[serde(default)] cache_write: u64,
-        #[serde(default)] output: u64,
-        #[serde(default)] reasoning: u64,
-        #[serde(default)] reasoning_unknown_output: u64,
-        #[serde(default)] rounds: u64,
-    };
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(default)]
+    UsageTotals { input: u64, cache_read: u64, cache_write: u64, output: u64, reasoning: u64, reasoning_unknown_output: u64, rounds: u64 };
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
     OutputSplit { thinking: u64, visible: u64, unknown: u64 };
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,12 +21,7 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] by_purpose: BTreeMap<UsagePurpose, UsageTotals>,
     };
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    MessageUsage {
-        model: ModelRef,
-        tokens: TokenUsage,
-        rounds: u32,
-        #[serde(default)] last_round: TokenUsage,
-    };
+    MessageUsage { model: ModelRef, tokens: TokenUsage, rounds: u32, #[serde(default)] last_round: TokenUsage };
 }
 
 impl OutputSplit {
@@ -53,31 +40,34 @@ impl OutputSplit {
 impl UsageTotals {
     /// Fold one attributed provider call.
     pub fn add_round(&mut self, t: &TokenUsage) {
-        self.input = self.input.saturating_add(t.input);
-        self.cache_read = self.cache_read.saturating_add(t.cache_read);
-        self.cache_write = self.cache_write.saturating_add(t.cache_write);
-        self.output = self.output.saturating_add(t.output);
-        if t.reasoning_unknown {
-            self.reasoning_unknown_output = self.reasoning_unknown_output.saturating_add(t.output);
+        let (r, ru) = if t.reasoning_unknown {
+            (0, t.output)
         } else {
-            self.reasoning = self.reasoning.saturating_add(t.reasoning.min(t.output));
-        }
-        self.rounds = self.rounds.saturating_add(1);
+            (t.reasoning.min(t.output), 0)
+        };
+        self.merge(&Self {
+            input: t.input,
+            cache_read: t.cache_read,
+            cache_write: t.cache_write,
+            output: t.output,
+            reasoning: r,
+            reasoning_unknown_output: ru,
+            rounds: 1,
+        });
     }
-
     /// Add another total.
-    pub fn merge(&mut self, o: &UsageTotals) {
-        self.input = self.input.saturating_add(o.input);
-        self.cache_read = self.cache_read.saturating_add(o.cache_read);
-        self.cache_write = self.cache_write.saturating_add(o.cache_write);
-        self.output = self.output.saturating_add(o.output);
-        self.reasoning = self.reasoning.saturating_add(o.reasoning);
-        self.reasoning_unknown_output = self
-            .reasoning_unknown_output
-            .saturating_add(o.reasoning_unknown_output);
-        self.rounds = self.rounds.saturating_add(o.rounds);
+    pub fn merge(&mut self, o: &Self) {
+        macro_rules! add { ($($f:ident),+) => { $(self.$f = self.$f.saturating_add(o.$f);)+ }; }
+        add!(
+            input,
+            cache_read,
+            cache_write,
+            output,
+            reasoning,
+            reasoning_unknown_output,
+            rounds
+        );
     }
-
     /// Whole prompt: `input + cache_read + cache_write`.
     #[must_use]
     pub fn prompt(&self) -> u64 {
@@ -85,7 +75,6 @@ impl UsageTotals {
             .saturating_add(self.cache_read)
             .saturating_add(self.cache_write)
     }
-
     /// Split `output` into thinking, visible, and unknown-split tokens.
     #[must_use]
     pub fn output_split(&self) -> OutputSplit {
@@ -120,13 +109,11 @@ impl SessionUsage {
     #[must_use]
     pub fn total(&self) -> UsageTotals {
         let mut t = UsageTotals::default();
-        for v in self.by_model.values() {
-            t.merge(v);
-        }
+        self.by_model.values().for_each(|v| t.merge(v));
         t
     }
     /// Add another session's fold into this one.
-    pub fn merge(&mut self, other: &SessionUsage) {
+    pub fn merge(&mut self, other: &Self) {
         for (m, v) in &other.by_model {
             self.by_model.entry(m.clone()).or_default().merge(v);
         }

@@ -9,13 +9,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hya_bundle::Bundle;
+use crate::bundle::Bundle;
+use crate::tool_loader::ABI_VERSION_V3;
 use hya_native_v3_wire::{
     ffi::ENCODING_PROTOBUF,
     rpc::{Packet, decode_message},
     wire::handshake::DescribeResponse,
 };
-use hya_tool_loader::ABI_VERSION_V3;
 
 const MAGIC: &[u8; 8] = b"HYADESC1";
 const FORMAT_VERSION: u32 = 1;
@@ -71,7 +71,7 @@ fn cache_file_path() -> Option<PathBuf> {
     if cache_disabled() {
         return None;
     }
-    Some(hya_version::paths::cache_dir()?.join(CACHE_FILENAME))
+    Some(crate::version::paths::cache_dir()?.join(CACHE_FILENAME))
 }
 
 fn bundle_key(bundle: &Bundle, official: bool) -> Option<CacheKey> {
@@ -207,7 +207,7 @@ fn encode_cache_file(entries: &CacheMap) -> Option<Vec<u8>> {
     out.extend_from_slice(MAGIC);
     push_u32(&mut out, FORMAT_VERSION);
     push_u32(&mut out, ABI_VERSION_V3);
-    push_bytes(&mut out, hya_version::VERSION.as_bytes())?;
+    push_bytes(&mut out, crate::version::VERSION.as_bytes())?;
     push_u32(&mut out, u32::try_from(entries.len()).ok()?);
     for (key, entry) in entries {
         push_bytes(&mut out, key.prepared_digest.as_bytes())?;
@@ -277,7 +277,7 @@ fn decode_cache_file(bytes: &[u8]) -> Option<CacheMap> {
     if reader.u32()? != FORMAT_VERSION || reader.u32()? != ABI_VERSION_V3 {
         return None;
     }
-    if reader.bytes()? != hya_version::VERSION.as_bytes() {
+    if reader.bytes()? != crate::version::VERSION.as_bytes() {
         return None;
     }
     let count = usize::try_from(reader.u32()?).ok()?;

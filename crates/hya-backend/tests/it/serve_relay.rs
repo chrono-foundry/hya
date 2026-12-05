@@ -10,10 +10,10 @@ use std::process::{Child, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use hya_relay::client::{ClientConfig, RelayClient};
-use hya_relay::link::RelayLink;
-use hya_relay::server::{RelayServer, RelayServerConfig};
-use hya_relay::tunnel::{NoiseStream, TunnelConfig};
+use hya_backend::relay_net::client::{ClientConfig, RelayClient};
+use hya_backend::relay_net::link::RelayLink;
+use hya_backend::relay_net::server::{RelayServer, RelayServerConfig};
+use hya_backend::relay_net::tunnel::{NoiseStream, TunnelConfig};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::common::{Scratch, assert_success, create_db, wait_until};

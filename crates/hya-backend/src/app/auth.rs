@@ -9,7 +9,7 @@ use std::{fmt, fs, io};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub(crate) use hya_provider::OAuthCredential;
+pub(crate) use crate::provider::OAuthCredential;
 
 /// Saved credential for one provider ID.
 ///
@@ -584,7 +584,7 @@ impl CachedCredential {
     fn new(id: u32, credential: AuthCredential) -> Self {
         let expiry = credential.oauth().map(|oauth| {
             crate::app::oauth::parse_expires_at(&oauth.expires_at).map_err(|error| match error {
-                hya_provider::OAuthError::Protocol(detail) => detail,
+                crate::provider::OAuthError::Protocol(detail) => detail,
                 other => other.to_string(),
             })
         });
@@ -595,14 +595,17 @@ impl CachedCredential {
         }
     }
 
-    pub(crate) fn expired(&self, skew: time::Duration) -> Result<bool, hya_provider::OAuthError> {
+    pub(crate) fn expired(
+        &self,
+        skew: time::Duration,
+    ) -> Result<bool, crate::provider::OAuthError> {
         let Some(expiry) = &self.expiry else {
             return Ok(false);
         };
         expiry
             .as_ref()
             .map(|expires| time::OffsetDateTime::now_utc() + skew >= *expires)
-            .map_err(|detail| hya_provider::OAuthError::Protocol(detail.clone()))
+            .map_err(|detail| crate::provider::OAuthError::Protocol(detail.clone()))
     }
 
     pub(crate) fn credential(&self) -> &AuthCredential {
@@ -1090,7 +1093,7 @@ impl AccountLogout<'_> {
 
 /// Resolve the Hya data directory that contains the credential store.
 pub(crate) fn auth_dir() -> Option<PathBuf> {
-    hya_version::paths::data_dir()
+    crate::version::paths::data_dir()
 }
 
 /// Resolve the default credential file under the Hya data directory.

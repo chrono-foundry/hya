@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::app::bundle_registry::{BundleRegistryRecord, NamespaceInstallPolicy};
+use crate::bundle::TrustTier;
 use anyhow::Context as _;
 use clap::Subcommand;
-use hya_bundle::TrustTier;
 use semver::Version;
 
 use super::{
@@ -195,7 +195,7 @@ fn build_options<'a>(
 ) -> BuildOptions<'a> {
     BuildOptions {
         target,
-        rustc: hya_version::RUSTC,
+        rustc: crate::version::RUSTC,
         yes: options.yes,
         auto_toolchain,
         abi_sdk_override: None,
@@ -354,7 +354,7 @@ pub(super) async fn upgrade(
         let abi_upgrade = if version == installed_version
             && let Some(3) = artifact.major()
         {
-            let prepared = hya_bundle::PreparedCatalog::decode(
+            let prepared = crate::bundle::PreparedCatalog::decode(
                 &record.prepared_bytes,
                 &record.prepared_digest,
             )?;

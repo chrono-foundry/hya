@@ -5,11 +5,11 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::domain::context::{
-    ReasoningReplayPolicy, ToolImageReplay, current_turn_start, tool_attachment_limit_notice,
-    tool_result_text,
+    ReasoningReplayPolicy as Policy, ToolImageReplay, current_turn_start,
+    tool_attachment_limit_notice, tool_result_text,
 };
 pub use crate::domain::tokens::{TokenAccountingMode, TokenSource};
-use crate::domain::{Message, Part, PartId, ToolPartState, ToolSchema};
+use crate::domain::{Message, Part, ToolPartState, ToolSchema};
 
 /// Counts tokens for a text fragment.
 pub trait Tokenizer: Send + Sync {
@@ -20,8 +20,6 @@ pub trait Tokenizer: Send + Sync {
 }
 
 const IMAGE_TOKENS: usize = 5_000;
-const PLAUSIBLE_MIN_RATIO: f64 = 0.5;
-const PLAUSIBLE_MAX_RATIO: f64 = 2.0;
 
 /// Structure-aware token estimator calibrated against `o200k_base`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -31,66 +29,69 @@ impl Tokenizer for CalibratedTokenizer {
     fn name(&self) -> &str {
         "calibrated"
     }
-
     fn count_text(&self, text: &str) -> usize {
-        let (bytes, mut i, mut sixteenths) = (text.as_bytes(), 0usize, 0u64);
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b.is_ascii_alphanumeric() {
-                let (start, mut digits, mut changes) = (i, 0u64, 0u64);
-                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-                    digits += u64::from(bytes[i].is_ascii_digit());
-                    if i - start >= 2
-                        && bytes[i].is_ascii_alphabetic()
-                        && bytes[i - 1].is_ascii_alphabetic()
-                    {
-                        changes += u64::from(
-                            bytes[i].is_ascii_uppercase() != bytes[i - 1].is_ascii_uppercase(),
-                        );
+        let (b, mut i, mut s16) = (text.as_bytes(), 0usize, 0u64);
+        let skip = |i: &mut usize, pred: fn(u8) -> bool| {
+            let s = *i;
+            while *i < b.len() && pred(b[*i]) {
+                *i += 1;
+            }
+            *i - s
+        };
+        while i < b.len() {
+            match b[i] {
+                c if c.is_ascii_alphanumeric() => {
+                    let (start, mut dig, mut chg) = (i, 0u64, 0u64);
+                    while i < b.len() && b[i].is_ascii_alphanumeric() {
+                        dig += u64::from(b[i].is_ascii_digit());
+                        if i - start >= 2
+                            && b[i].is_ascii_alphabetic()
+                            && b[i - 1].is_ascii_alphabetic()
+                        {
+                            chg += u64::from(
+                                b[i].is_ascii_uppercase() != b[i - 1].is_ascii_uppercase(),
+                            );
+                        }
+                        i += 1;
                     }
+                    let run = (i - start) as u64;
+                    s16 += if dig == run {
+                        11 + 6 * run
+                    } else {
+                        15 + run.min(12).saturating_sub(4)
+                            + 8 * run.saturating_sub(12)
+                            + 7 * dig
+                            + 5 * chg
+                    };
+                }
+                b'\n' => {
                     i += 1;
+                    skip(&mut i, |c| matches!(c, b'\n' | b'\t' | b' '));
+                    s16 += 9;
                 }
-                let run = (i - start) as u64;
-                sixteenths += if digits == run {
-                    11 + 6 * run
-                } else {
-                    15 + run.min(12).saturating_sub(4)
-                        + 8 * run.saturating_sub(12)
-                        + 7 * digits
-                        + 5 * changes
-                };
-            } else if b == b'\n' {
-                i += 1;
-                while i < bytes.len() && matches!(bytes[i], b'\n' | b'\t' | b' ') {
-                    i += 1;
+                b' ' | b'\t' => {
+                    if skip(&mut i, |c| matches!(c, b' ' | b'\t')) > 1 {
+                        s16 += 15;
+                    }
                 }
-                sixteenths += 9;
-            } else if b == b' ' || b == b'\t' {
-                let start = i;
-                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-                    i += 1;
+                c if c.is_ascii() => {
+                    skip(&mut i, |c| {
+                        c.is_ascii()
+                            && !c.is_ascii_alphanumeric()
+                            && !matches!(c, b'\n' | b'\t' | b' ')
+                    });
+                    s16 += 15;
                 }
-                if i - start > 1 {
-                    sixteenths += 15;
+                _ => {
+                    let Some(ch) = text.get(i..).unwrap_or_default().chars().next() else {
+                        break;
+                    };
+                    s16 += if ch as u32 >= 0x2E80 { 13 } else { 17 };
+                    i += ch.len_utf8();
                 }
-            } else if b.is_ascii() {
-                while i < bytes.len()
-                    && bytes[i].is_ascii()
-                    && !bytes[i].is_ascii_alphanumeric()
-                    && !matches!(bytes[i], b'\n' | b'\t' | b' ')
-                {
-                    i += 1;
-                }
-                sixteenths += 15;
-            } else {
-                let Some(ch) = text.get(i..).unwrap_or_default().chars().next() else {
-                    break;
-                };
-                sixteenths += if ch as u32 >= 0x2E80 { 13 } else { 17 };
-                i += ch.len_utf8();
             }
         }
-        usize::try_from((sixteenths + 8) / 16).unwrap_or(usize::MAX)
+        usize::try_from((s16 + 8) / 16).unwrap_or(usize::MAX)
     }
 }
 
@@ -106,13 +107,11 @@ pub struct TokenAccounting {
     tokenizer: Arc<dyn Tokenizer>,
     sends_tool_images: bool,
 }
-
 impl Default for TokenAccounting {
     fn default() -> Self {
         Self::new(TokenAccountingMode::default())
     }
 }
-
 impl std::fmt::Debug for TokenAccounting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TokenAccounting")
@@ -150,151 +149,130 @@ impl TokenAccounting {
     pub fn tokenizer(&self) -> &dyn Tokenizer {
         self.tokenizer.as_ref()
     }
-    /// Estimated tokens for `messages` with route reasoning replay `policy`.
+    /// Estimated tokens for `msgs` with route reasoning replay `pol`.
     #[must_use]
-    pub fn estimate_with_reasoning_policy(
-        &self,
-        messages: &[Message],
-        policy: ReasoningReplayPolicy,
-    ) -> usize {
-        self.estimate_range(messages, 0..messages.len(), Some(policy))
+    pub fn estimate_with_reasoning_policy(&self, msgs: &[Message], pol: Policy) -> usize {
+        self.est_range(msgs, 0..msgs.len(), Some(pol))
     }
-    /// Estimated tokens for `messages`, counting every reasoning part.
+    /// Estimated tokens for `msgs`, counting every reasoning part.
     #[must_use]
-    pub fn estimate(&self, messages: &[Message]) -> usize {
-        self.estimate_range(messages, 0..messages.len(), None)
+    pub fn estimate(&self, msgs: &[Message]) -> usize {
+        self.est_range(msgs, 0..msgs.len(), None)
     }
     /// Estimate a composed request from messages, system instructions, and tool schemas.
     #[must_use]
     pub fn estimate_request(
         &self,
-        messages: &[Message],
-        system: Option<&str>,
+        msgs: &[Message],
+        sys: Option<&str>,
         tools: &[ToolSchema],
-        policy: ReasoningReplayPolicy,
+        pol: Policy,
     ) -> usize {
-        self.estimate_with_reasoning_policy(messages, policy)
-            + system.map_or(0, |s| self.tokenizer.count_text(s))
+        self.estimate_with_reasoning_policy(msgs, pol)
+            + sys.map_or(0, |s| self.ct(s))
             + tools
                 .iter()
                 .map(|t| {
-                    self.tokenizer.count_text(t.name.as_str())
-                        + self.tokenizer.count_text(&t.description)
-                        + self.estimate_json(&t.input_schema)
+                    self.ct(t.name.as_str()) + self.ct(&t.description) + self.json(&t.input_schema)
                 })
                 .sum::<usize>()
     }
-    /// Best available window occupancy for `messages`.
+    /// Best available window occupancy for `msgs`.
     #[must_use]
-    pub fn tokens_in_use(&self, messages: &[Message], usage_reporting: bool) -> TokenCount {
-        self.count_in_use(messages, usage_reporting, None)
+    pub fn tokens_in_use(&self, msgs: &[Message], rep: bool) -> TokenCount {
+        self.in_use(msgs, rep, None)
     }
     /// [`Self::tokens_in_use`] for a known route reasoning replay policy.
     #[must_use]
     pub fn tokens_in_use_with_reasoning_policy(
         &self,
-        messages: &[Message],
-        usage_reporting: bool,
-        policy: ReasoningReplayPolicy,
+        msgs: &[Message],
+        rep: bool,
+        pol: Policy,
     ) -> TokenCount {
-        self.count_in_use(messages, usage_reporting, Some(policy))
+        self.in_use(msgs, rep, Some(pol))
     }
 
-    fn estimate_range(
-        &self,
-        messages: &[Message],
-        range: std::ops::Range<usize>,
-        policy: Option<ReasoningReplayPolicy>,
-    ) -> usize {
-        let turn_start = current_turn_start(messages);
-        let images = ToolImageReplay::new(messages, self.sends_tool_images);
-        messages
-            .get(range.clone())
-            .unwrap_or_default()
+    fn ct(&self, s: &str) -> usize {
+        self.tokenizer.count_text(s)
+    }
+    fn json(&self, v: &Value) -> usize {
+        v.as_str()
+            .map_or_else(|| self.ct(&v.to_string()), |t| self.ct(t))
+    }
+    fn opt_json(&self, v: &Option<Value>) -> usize {
+        v.as_ref().map_or(0, |x| self.json(x))
+    }
+
+    fn est_range(&self, msgs: &[Message], r: std::ops::Range<usize>, pol: Option<Policy>) -> usize {
+        let (turn, img) = (
+            current_turn_start(msgs),
+            ToolImageReplay::new(msgs, self.sends_tool_images),
+        );
+        let slice = msgs.get(r.clone()).unwrap_or_default();
+        slice
             .iter()
-            .zip(range)
-            .map(|(msg, idx)| match msg {
+            .zip(r)
+            .map(|(m, idx)| match m {
+                Message::System { content, .. } => self.ct(content),
                 Message::User { parts, .. } | Message::Assistant { parts, .. } => parts
                     .iter()
-                    .map(|part| match (part, policy) {
-                        (Part::Reasoning { .. }, Some(pol))
-                            if !pol.replays(turn_start, idx, part) =>
-                        {
-                            0
+                    .map(|p| match (p, pol) {
+                        (Part::Reasoning { .. }, Some(pl)) if !pl.replays(turn, idx, p) => 0,
+                        (Part::Reasoning { provider_data, .. }, Some(Policy::ProviderData)) => {
+                            self.opt_json(provider_data)
                         }
-                        (
-                            Part::Reasoning { provider_data, .. },
-                            Some(ReasoningReplayPolicy::ProviderData),
-                        ) => provider_data.as_ref().map_or(0, |v| self.estimate_json(v)),
-                        _ => self.estimate_part(part, &images),
+                        _ => self.est_part(p, &img),
                     })
                     .sum(),
-                Message::System { content, .. } => self.tokenizer.count_text(content),
             })
             .sum()
     }
 
-    fn count_in_use(
-        &self,
-        messages: &[Message],
-        usage_reporting: bool,
-        policy: Option<ReasoningReplayPolicy>,
-    ) -> TokenCount {
-        let estimated = TokenCount {
-            tokens: self.estimate_range(messages, 0..messages.len(), policy),
+    fn in_use(&self, msgs: &[Message], rep: bool, pol: Option<Policy>) -> TokenCount {
+        let est = TokenCount {
+            tokens: self.est_range(msgs, 0..msgs.len(), pol),
             source: TokenSource::Estimate,
         };
         if self.mode == TokenAccountingMode::Estimate {
-            return estimated;
+            return est;
         }
-        let Some((index, reported)) = messages.iter().enumerate().rev().find_map(|(i, m)| {
-            let Message::Assistant {
+        let anchor = msgs.iter().enumerate().rev().find_map(|(i, m)| match m {
+            Message::Assistant {
                 last_round, tokens, ..
-            } = m
-            else {
-                return None;
-            };
-            let u = last_round.as_ref().or(tokens.as_ref())?;
-            (!u.is_zero()).then(|| (i, usize::try_from(u.prompt()).unwrap_or(usize::MAX)))
-        }) else {
-            return estimated;
+            } => {
+                let u = last_round.as_ref().or(tokens.as_ref())?;
+                (!u.is_zero()).then(|| (i, usize::try_from(u.prompt()).unwrap_or(usize::MAX)))
+            }
+            _ => None,
+        });
+        let Some((idx, reported)) = anchor else {
+            return est;
         };
-        let anchored = TokenCount {
-            tokens: reported.saturating_add(self.estimate_range(
-                messages,
-                index + 1..messages.len(),
-                policy,
-            )),
+        let tail = self.est_range(msgs, idx + 1..msgs.len(), pol);
+        let prov = TokenCount {
+            tokens: reported.saturating_add(tail),
             source: TokenSource::Provider,
         };
         if self.mode == TokenAccountingMode::Provider {
-            return anchored;
+            return prov;
         }
-        if !usage_reporting {
-            return estimated;
-        }
-        let prefix = self.estimate_range(messages, 0..index + 1, policy);
-        if prefix == 0
-            || (PLAUSIBLE_MIN_RATIO..=PLAUSIBLE_MAX_RATIO)
-                .contains(&(reported as f64 / prefix as f64))
-        {
-            anchored
+        let prefix = self.est_range(msgs, 0..idx + 1, pol);
+        if rep && (prefix == 0 || (0.5..=2.0).contains(&(reported as f64 / prefix as f64))) {
+            prov
         } else {
-            estimated
+            est
         }
     }
 
-    fn estimate_part(&self, part: &Part, images: &ToolImageReplay<'_>) -> usize {
+    fn est_part(&self, part: &Part, img: &ToolImageReplay<'_>) -> usize {
         match part {
             Part::Reasoning {
                 text,
                 provider_data,
                 ..
-            } => {
-                self.tokenizer.count_text(text)
-                    + provider_data.as_ref().map_or(0, |v| self.estimate_json(v))
-            }
-            Part::Text { text, .. } => self.tokenizer.count_text(text),
+            } => self.ct(text) + self.opt_json(provider_data),
+            Part::Text { text, .. } => self.ct(text),
             Part::Media { media_type, .. }
                 if media_type
                     .get(..6)
@@ -306,49 +284,26 @@ impl TokenAccounting {
             Part::Tool {
                 id, name, state, ..
             } => {
-                self.tokenizer.count_text(name.as_str())
-                    + match state {
-                        ToolPartState::Pending { input } | ToolPartState::Running { input } => {
-                            self.estimate_json(input)
-                        }
-                        ToolPartState::Completed { input, output, .. } => {
-                            self.estimate_json(input)
-                                + self.estimate_tool_output(id, output, images)
-                        }
-                        ToolPartState::Error {
-                            input,
-                            message,
-                            value,
-                            ..
-                        } => {
-                            self.estimate_json(input)
-                                + self.tokenizer.count_text(message)
-                                + value.as_ref().map_or(0, |v| self.estimate_json(v))
-                        }
+                let extra = match state {
+                    ToolPartState::Pending { input } | ToolPartState::Running { input } => {
+                        self.json(input)
                     }
+                    ToolPartState::Completed { input, output, .. } => {
+                        let atts: usize = img
+                            .attachments(id, output, |_, _| true)
+                            .map(|(_, _, n)| n.map_or(IMAGE_TOKENS, |s| self.ct(&s)))
+                            .sum();
+                        let lim = tool_attachment_limit_notice(output).map_or(0, |t| self.ct(t));
+                        self.json(input) + self.ct(&tool_result_text(output)) + atts + lim
+                    }
+                    ToolPartState::Error {
+                        input,
+                        message,
+                        value,
+                    } => self.json(input) + self.ct(message) + self.opt_json(value),
+                };
+                self.ct(name.as_str()) + extra
             }
-        }
-    }
-
-    fn estimate_tool_output(
-        &self,
-        id: &PartId,
-        output: &Value,
-        images: &ToolImageReplay<'_>,
-    ) -> usize {
-        let attachments: usize = images
-            .attachments(id, output, |_, _| true)
-            .map(|(_, _, n)| n.map_or(IMAGE_TOKENS, |s| self.tokenizer.count_text(&s)))
-            .sum();
-        let limit =
-            tool_attachment_limit_notice(output).map_or(0, |t| self.tokenizer.count_text(t));
-        self.tokenizer.count_text(&tool_result_text(output)) + attachments + limit
-    }
-
-    fn estimate_json(&self, value: &Value) -> usize {
-        match value.as_str() {
-            Some(text) => self.tokenizer.count_text(text),
-            None => self.tokenizer.count_text(&value.to_string()),
         }
     }
 }

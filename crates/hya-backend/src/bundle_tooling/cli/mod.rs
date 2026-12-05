@@ -318,7 +318,7 @@ pub(crate) async fn run_with_selection(
     command: BundleCommand,
     db: String,
     find_backend: &FindBackend,
-    selection: &hya_bundle::BuiltinBundleSelection,
+    selection: &crate::bundle::BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<()> {
     run_inner(command, db, find_backend, Some(selection), pure).await
@@ -328,7 +328,7 @@ async fn run_inner(
     command: BundleCommand,
     db: String,
     find_backend: &FindBackend,
-    selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    selection: Option<&crate::bundle::BuiltinBundleSelection>,
     pure: bool,
 ) -> anyhow::Result<()> {
     match command {

@@ -1,6 +1,6 @@
 //! Interactive OAuth login and token refresh for subscription providers.
 //!
-//! Each OAuth type is a [`hya_provider::ProviderAuthFlow`] registered with its
+//! Each OAuth type is a [`crate::provider::ProviderAuthFlow`] registered with its
 //! provider kind; this module runs a flow's login and stores the credential.
 
 mod ensure;
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hya_provider::OAuthLoginRequest;
+use crate::provider::OAuthLoginRequest;
 
 use crate::app::auth::{AuthCredential, JsonFileCredentialStore};
 use crate::app::config;
@@ -20,7 +20,7 @@ pub(crate) use ensure::{OAuthStatus, oauth_status_in};
 pub(crate) use ensure::{ensure_access_token_cached, force_refresh_access_token_cached};
 pub(crate) use models_catalog::fetch_oauth_models;
 
-pub(crate) use hya_provider::OAuthError;
+pub(crate) use crate::provider::OAuthError;
 
 /// Unverified JWT payload claims, for reading non-secret facts out of a token.
 pub(crate) fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
@@ -108,7 +108,7 @@ pub(crate) async fn login(
         ));
     }
     validate_provider_id(provider)?;
-    let Some(hya_provider::OAuthKind { protocol, flow }) = kinds.oauth_kind(&options.oauth_type)
+    let Some(crate::provider::OAuthKind { protocol, flow }) = kinds.oauth_kind(&options.oauth_type)
     else {
         let supported = kinds.oauth_types().collect::<Vec<_>>().join(", ");
         let unavailable = config::unavailable_provider_bundles(kinds);
@@ -161,7 +161,10 @@ pub(crate) async fn login(
             AuthCredential::OAuth(oauth) if oauth.oauth_type == flow.oauth_type() => (
                 oauth.client_id.clone(),
                 oauth.id_token.as_deref().and_then(id_token_email),
-                oauth.id_token.clone().map(hya_provider::SecretString::new),
+                oauth
+                    .id_token
+                    .clone()
+                    .map(crate::provider::SecretString::new),
                 crate::app::auth::account_identity(oauth),
             ),
             AuthCredential::SignedOut(saved) if saved.oauth_type == flow.oauth_type() => (
@@ -237,10 +240,10 @@ pub(crate) async fn login(
     // persisted. An empty provider list remains eligible for startup discovery.
     let preview = if let Some(codec) = kinds.host_codec(protocol.kind()) {
         models_catalog::preview_models_from_outcome(
-            hya_provider::http::host_codec::discover(
+            crate::provider::http::host_codec::discover(
                 codec.as_ref(),
                 &base_url,
-                Some(hya_provider::RouteCredential::new(
+                Some(crate::provider::RouteCredential::new(
                     credential.access_token.clone(),
                     credential.account_id.clone(),
                 )),
@@ -304,7 +307,7 @@ pub(crate) async fn logout_with_http(
     account: crate::app::auth::AccountLogout<'_>,
     forget: bool,
     kinds: Option<&ProviderKinds>,
-    http: impl FnOnce() -> Result<Arc<dyn hya_provider::OAuthHttpClient>, OAuthError>,
+    http: impl FnOnce() -> Result<Arc<dyn crate::provider::OAuthHttpClient>, OAuthError>,
 ) -> std::io::Result<Option<&'static str>> {
     let mut warning = None;
     if let Some(credential) = account.credential().oauth() {
@@ -368,7 +371,7 @@ mod tests {
     }
 
     struct CustomProtocol;
-    impl hya_provider::Protocol for CustomProtocol {
+    impl crate::provider::Protocol for CustomProtocol {
         fn kind(&self) -> &str {
             "acme-wire"
         }
@@ -380,17 +383,17 @@ mod tests {
         }
         fn encode(
             &self,
-            req: &hya_provider::CompletionRequest,
-        ) -> Result<serde_json::Value, hya_provider::ProviderError> {
-            hya_provider::OpenAiChatProtocol.encode(req)
+            req: &crate::provider::CompletionRequest,
+        ) -> Result<serde_json::Value, crate::provider::ProviderError> {
+            crate::provider::OpenAiChatProtocol.encode(req)
         }
         fn decoder(
             &self,
-            s: hya_domain::SessionId,
-            m: hya_domain::MessageId,
-            r: Option<hya_provider::ReasoningEffort>,
-        ) -> Box<dyn hya_provider::Decoder> {
-            hya_provider::OpenAiChatProtocol.decoder(s, m, r)
+            s: hya_native_v3_wire::domain::SessionId,
+            m: hya_native_v3_wire::domain::MessageId,
+            r: Option<crate::provider::ReasoningEffort>,
+        ) -> Box<dyn crate::provider::Decoder> {
+            crate::provider::OpenAiChatProtocol.decoder(s, m, r)
         }
     }
     struct CustomFlow {
@@ -400,7 +403,7 @@ mod tests {
         /// Account id of the credential the login returns (`""`: none); `None` stops it.
         signs_in: Option<&'static str>,
     }
-    impl hya_provider::ProviderAuthFlow for CustomFlow {
+    impl crate::provider::ProviderAuthFlow for CustomFlow {
         fn oauth_type(&self) -> &str {
             "acme-sso"
         }
@@ -413,10 +416,10 @@ mod tests {
         fn login<'a>(
             &'a self,
             req: OAuthLoginRequest,
-            _http: Arc<dyn hya_provider::OAuthHttpClient>,
-        ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, OAuthError>> {
+            _http: Arc<dyn crate::provider::OAuthHttpClient>,
+        ) -> BoxFuture<'a, Result<crate::provider::OAuthCredential, OAuthError>> {
             Box::pin(async move {
-                use hya_provider::ExposeSecret as _;
+                use crate::provider::ExposeSecret as _;
                 assert_eq!(req.client_id.as_deref(), self.expected_client_id);
                 assert_eq!(req.login_hint.as_deref(), self.expected_email);
                 assert_eq!(
@@ -438,15 +441,18 @@ mod tests {
         }
         fn refresh<'a>(
             &'a self,
-            c: &'a hya_provider::OAuthCredential,
-            _http: Arc<dyn hya_provider::OAuthHttpClient>,
-        ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, OAuthError>> {
+            c: &'a crate::provider::OAuthCredential,
+            _http: Arc<dyn crate::provider::OAuthHttpClient>,
+        ) -> BoxFuture<'a, Result<crate::provider::OAuthCredential, OAuthError>> {
             Box::pin(async move { Ok(c.clone()) })
         }
     }
 
-    fn acme_credential(account: &str, client_id: Option<String>) -> hya_provider::OAuthCredential {
-        hya_provider::OAuthCredential {
+    fn acme_credential(
+        account: &str,
+        client_id: Option<String>,
+    ) -> crate::provider::OAuthCredential {
+        crate::provider::OAuthCredential {
             oauth_type: "acme-sso".into(),
             client_id,
             access_token: format!("access-{account}"),
@@ -478,7 +484,7 @@ mod tests {
         kinds
             .register(
                 "acme/provider",
-                hya_provider::ProviderKindEntry {
+                crate::provider::ProviderKindEntry {
                     protocol: Arc::new(CustomProtocol),
                     auth_flow: Some(Arc::new(flow)),
                 },
@@ -527,7 +533,7 @@ mod tests {
             store
                 .save(
                     "acme",
-                    &AuthCredential::OAuth(hya_provider::OAuthCredential {
+                    &AuthCredential::OAuth(crate::provider::OAuthCredential {
                         oauth_type: oauth_type.into(),
                         client_id: Some(format!("client-{account_id}")),
                         access_token: "access".into(),

@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
+use crate::tool::{Action, ParsedRule, PermissionModel, PermissionPolicy, PermissionRuleSpec};
 use anyhow::Context as _;
-use hya_tool::{Action, ParsedRule, PermissionModel, PermissionPolicy, PermissionRuleSpec};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest as _, Sha256};
 use toml_edit::{Array, DocumentMut, Item, TableLike};
 
-pub use hya_tool::{ProjectTrust, ProjectTrustStatus};
+pub use crate::tool::{ProjectTrust, ProjectTrustStatus};
 
 /// Header for a new user permissions file.
 pub(crate) const DEFAULT_PERMISSIONS_TOML: &str =
@@ -142,7 +142,7 @@ impl RememberedRule {
         };
         let exact = if self.action == Action::ExternalDirectory {
             !pattern.contains('\\')
-                && ParsedRule::parse(&hya_tool::format_rule_for_grant(
+                && ParsedRule::parse(&crate::tool::format_rule_for_grant(
                     Action::ExternalDirectory,
                     pattern,
                 ))
@@ -226,7 +226,7 @@ pub(crate) fn cli_trust_override() -> ProjectTrustStatus {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(crate) use hya_engine::catalog_scope::canonical_project_path as canonical_path;
+pub(crate) use crate::engine::catalog_scope::canonical_project_path as canonical_path;
 
 fn project_key(path: &Path) -> anyhow::Result<String> {
     canonical_path(path)?
@@ -1006,8 +1006,8 @@ mod tests {
 
     #[test]
     fn schema_one_permission_snapshots_match_legacy_decisions() -> anyhow::Result<()> {
-        use hya_domain::SessionId;
-        use hya_tool::{Invocation, Mode, PermissionPlane, PermissionRules};
+        use crate::tool::{Invocation, Mode, PermissionPlane, PermissionRules};
+        use hya_native_v3_wire::domain::SessionId;
 
         let root = tempfile::tempdir()?;
         let root = root.path().canonicalize()?;
@@ -1216,10 +1216,10 @@ trust = '{trust}'
         assert_eq!(snapshot.default_mode, PermissionModel::Bypass);
         let policy = compile_effective_policy(&snapshot, Some("review"), &[first, second], None)?;
         assert_eq!(policy.default_mode(), PermissionModel::DontAsk);
-        let invocation = hya_tool::Invocation::command("bash", "git push origin");
+        let invocation = crate::tool::Invocation::command("bash", "git push origin");
         assert_eq!(
             policy.evaluate_invocation(&invocation, None).mode,
-            hya_tool::Mode::Deny
+            crate::tool::Mode::Deny
         );
         fs::write(&path, "schema_version = 1\nallow = ['Bash(re:()']")?;
         assert!(store.reload_if_changed().is_err());

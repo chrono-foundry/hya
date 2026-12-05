@@ -17,25 +17,10 @@ rust-version = "1.91"
 license = "MIT"
 
 [workspace.dependencies]
-hya-version = { path = "crates/hya-version" }
 # --- internal crates (path deps) ---
 hya-api = { path = "crates/hya-api" }
 hya-backend = { path = "crates/hya-backend" }
-hya-bundle = { path = "crates/hya-bundle" }
-hya-bundle-trust = { path = "crates/hya-bundle-trust" }
 hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
-hya-domain = { path = "crates/hya-domain" }
-hya-provider = { path = "crates/hya-provider", version = "=0.0.0" }
-hya-provider-test-support = { path = "crates/hya-provider-test-support" }
-hya-tool = { path = "crates/hya-tool", version = "=0.0.0" }
-hya-tool-loader = { path = "crates/hya-tool-loader" }
-hya-store = { path = "crates/hya-store" }
-hya-code-mode = { path = "crates/hya-code-mode" }
-hya-core = { path = "crates/hya-core" }
-hya-engine = { path = "crates/hya-engine" }
-hya-plugin = { path = "crates/hya-plugin" }
-hya-sdk = { path = "crates/hya-sdk" }
-hya-relay = { path = "crates/hya-relay" }
 # --- external (pinned intent; each crate opts in per phase via `{ workspace = true }`) ---
 # `full` minus `parking_lot`: host and native bundle libraries each link their
 # own tokio, and tokio objects cross the Lockstep ABI (bus receivers, watch

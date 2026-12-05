@@ -480,15 +480,15 @@ fn daemon_notes(ready: &daemon::Ready, db: &str) -> Vec<String> {
 /// (the link already carries `--transport`); `exe` is passed to the TUIs as
 /// `--hya`, the binary their `/connect-remote` runs `hya bridge` with.
 pub(crate) async fn connect_remote(
-    link: hya_relay::link::RelayLink,
+    link: crate::relay_net::link::RelayLink,
     relay_ca: Option<PathBuf>,
     exe: &Path,
     log: crate::bridge::Log,
 ) -> anyhow::Result<(crate::bridge::Bridge, BackendLink, Vec<String>)> {
     let options = crate::bridge::BridgeOptions {
-        client: hya_relay::client::ClientConfig {
+        client: crate::relay_net::client::ClientConfig {
             extra_ca_pem: relay_ca,
-            ..hya_relay::client::ClientConfig::default()
+            ..crate::relay_net::client::ClientConfig::default()
         },
         ..crate::bridge::BridgeOptions::default()
     };
@@ -540,7 +540,7 @@ pub(crate) struct LaunchRequest {
     pub(crate) state_dir: PathBuf,
     /// `--connect <link>`: a remote backend through the relay, instead of
     /// the database's daemon.
-    pub(crate) connect: Option<hya_relay::link::RelayLink>,
+    pub(crate) connect: Option<crate::relay_net::link::RelayLink>,
     /// `--relay-ca <pem>` of `--connect`'s bridge.
     pub(crate) connect_relay_ca: Option<PathBuf>,
     /// `--allow-host` names for a daemon this launch starts.
@@ -590,7 +590,7 @@ impl TempFile {
         Self(std::env::temp_dir().join(format!(
             "{prefix}-{}-{}.json",
             std::process::id(),
-            hya_domain::SessionId::new()
+            hya_native_v3_wire::domain::SessionId::new()
         )))
     }
 }
@@ -614,7 +614,7 @@ impl TempDir {
         let path = std::env::temp_dir().join(format!(
             "{prefix}-{}-{}",
             std::process::id(),
-            hya_domain::SessionId::new()
+            hya_native_v3_wire::domain::SessionId::new()
         ));
         std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
@@ -738,7 +738,7 @@ pub(crate) async fn run(request: LaunchRequest) -> anyhow::Result<()> {
             // invalid arguments fail cleanly on stderr.
             let runtime = &request.flags.runtime;
             let _ = crate::app::builtin_selection_for(runtime.bare, runtime.bundles.as_deref())?;
-            if hya_store::database_paths(&request.db)?.is_none() {
+            if crate::store::database_paths(&request.db)?.is_none() {
                 anyhow::bail!(
                     "the backend daemon needs a database file; {:?} is in memory (pass --db <path>)",
                     request.db
@@ -1296,7 +1296,7 @@ mod tests {
         fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "hya-frontend-{name}-{}",
-                hya_domain::SessionId::new()
+                hya_native_v3_wire::domain::SessionId::new()
             ));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -1614,8 +1614,8 @@ mod tests {
 
     #[tokio::test]
     async fn connect_starts_a_loopback_bridge_and_labels_the_remote() {
-        use hya_relay::link::{RelayAddress, RelayLink, RoomId, Transport};
-        use hya_relay::server::{RelayServer, RelayServerConfig};
+        use crate::relay_net::link::{RelayAddress, RelayLink, RoomId, Transport};
+        use crate::relay_net::server::{RelayServer, RelayServerConfig};
         let (relay, serve) = RelayServer::bind(
             RelayServerConfig::new("127.0.0.1:0".parse().unwrap()),
             std::future::pending(),

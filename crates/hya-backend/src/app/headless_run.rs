@@ -7,12 +7,14 @@
 //! In a budgeted run the deadline bounds this: past the grace no turn starts,
 //! and in the final window one ignored notice ends the run.
 
+use crate::core_kernel::CoreError;
+use crate::engine::{AdmittedTurn, AgentSpec, SessionEngine};
+use crate::tool::deadline::{RunDeadline, Stage};
+use crate::tool::host_runtime::{HeadlessRunPhase, TurnStart};
 use anyhow::Context as _;
-use hya_core::CoreError;
-use hya_domain::{FinishReason, MessageId, PartProjection, Projection, Role, SessionId};
-use hya_engine::{AdmittedTurn, AgentSpec, SessionEngine};
-use hya_tool::deadline::{RunDeadline, Stage};
-use hya_tool::host_runtime::{HeadlessRunPhase, TurnStart};
+use hya_native_v3_wire::domain::{
+    FinishReason, MessageId, PartProjection, Projection, Role, SessionId,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Notice turns in a row that may end with the same pending work and no tool
@@ -48,7 +50,7 @@ pub(crate) async fn run_headless_lead(
     else {
         return Ok(FinishReason::Cancelled);
     };
-    if let Some(deadline) = hya_tool::deadline::current() {
+    if let Some(deadline) = crate::tool::deadline::current() {
         engine
             .inject_system_message(session, deadline.opening())
             .await
@@ -80,7 +82,7 @@ async fn run_lead(
     let mut initial_prompt = Some(initial_prompt);
     let mut completion_checked = false;
     let mut ran_known_tool = false;
-    let deadline = hya_tool::deadline::current();
+    let deadline = crate::tool::deadline::current();
     loop {
         let finish = engine
             .run_headless_lead_turn(
@@ -111,14 +113,17 @@ async fn run_lead(
                     row.role == Role::System
                         && row.parts.iter().any(|part| {
                             matches!(part, PartProjection::Text { text, .. }
-                        if hya_core::kernel::is_completion_check(text))
+                        if crate::core_kernel::kernel::is_completion_check(text))
                         })
                 })
                 && !cancel.is_cancelled()
             {
                 completion_checked = true;
                 engine
-                    .inject_system_message(session, hya_core::kernel::COMPLETION_CHECK.to_string())
+                    .inject_system_message(
+                        session,
+                        crate::core_kernel::kernel::COMPLETION_CHECK.to_string(),
+                    )
                     .await?;
                 ignored = 0;
                 last_notice = None;
@@ -531,7 +536,7 @@ fn called_any_tool(projection: &Projection, since: MessageId) -> bool {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_domain::{
+    use hya_native_v3_wire::domain::{
         MessageProjection, PartId, TodoItem, TodoStatus, ToolCallId, ToolName, ToolPartState,
     };
 
@@ -861,10 +866,10 @@ mod tests {
     }
 
     fn apply_step(projection: &mut Projection, message: MessageId, step: u32) {
-        projection.apply(&hya_domain::Envelope {
-            seq: hya_domain::EventSeq(0),
+        projection.apply(&hya_native_v3_wire::domain::Envelope {
+            seq: hya_native_v3_wire::domain::EventSeq(0),
             ts_millis: 0,
-            event: hya_domain::Event::StepStarted {
+            event: hya_native_v3_wire::domain::Event::StepStarted {
                 session: SessionId::new(),
                 message,
                 step,

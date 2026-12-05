@@ -1,0 +1,657 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::provider::{ProviderRouter, ReasoningEffort};
+use crate::store::SessionStore;
+use crate::tool::handle::ArtifactPlane;
+use crate::tool::{InteractionPlane, PermissionPlane, ResolvedTool, ToolError};
+use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId, ToolCallId};
+use serde_json::Value;
+
+use crate::core_kernel::CoreError;
+use crate::engine::agent_catalog::AgentDefinition;
+use crate::engine::bus::EventBus;
+use crate::engine::sidecar::SidecarEnvironment;
+use crate::engine::tokens::TokenAccounting;
+use crate::engine::{CategoryRegistry, RuntimeRegistry};
+
+mod admission;
+mod agent_binding;
+pub(crate) mod bundle_sessions;
+mod events;
+mod fork;
+mod host_runtime;
+mod model_probe;
+mod models;
+mod nested_tools;
+mod permissions;
+mod restart;
+mod revert;
+mod roots;
+mod scope_binding;
+mod scoped_grants;
+pub use scoped_grants::{SessionGrantChange, SessionGrantChangeKind};
+mod session_hooks;
+mod session_state;
+mod shell;
+mod side_call;
+mod stream_governor;
+mod stream_round;
+mod summary;
+mod text_complete;
+mod tool_completion;
+mod tool_error;
+mod tool_reservation;
+mod turn;
+mod turn_end;
+mod turn_gate;
+
+pub use agent_binding::AgentSpec;
+use agent_binding::{agent_roster, agent_with_bound_skills};
+pub(crate) use agent_binding::{
+    agent_with_guidance_layer, effective_agent_for_binding_with_sidecar_tools,
+};
+pub use host_runtime::StoreHostAdapter;
+pub use model_probe::ModelProbeReply;
+pub use models::ProviderSnapshot;
+use models::{ProviderSnapshots, TurnEffortFallback};
+pub use permissions::StepApprovalBatch;
+pub use scope_binding::RuntimeCatalogRefresh;
+pub use session_state::CreateSession;
+pub(crate) use session_state::projection_workdir;
+use session_state::session_workdir;
+pub use shell::ClaimedUserTool;
+pub use shell::ShellTurnOutcome;
+pub use side_call::SideCallOptions;
+pub use turn::DrivenTurn;
+pub use turn::DrivenTurnAdmission;
+pub use turn::DrivenTurnEnd;
+pub use turn::ExplicitModelRoute;
+pub use turn::ExplicitModelRouteCandidate;
+pub use turn::ExplicitTurnRoute;
+pub use turn::FencedSidecars;
+
+async fn authorize_tool_call(
+    resolved: &ResolvedTool,
+    input: &Value,
+    permission: &permissions::ToolPermission,
+    message: MessageId,
+    call: ToolCallId,
+    own_call: bool,
+) -> Result<(PermissionPlane, u64), ToolError> {
+    let invocation = resolved.invocation(input)?;
+    authorize_invocation(&invocation, permission, message, call, own_call).await
+}
+
+async fn authorize_invocation(
+    invocation: &crate::tool::Invocation,
+    permission: &permissions::ToolPermission,
+    message: MessageId,
+    call: ToolCallId,
+    own_call: bool,
+) -> Result<(PermissionPlane, u64), ToolError> {
+    loop {
+        let (generation, plane) = permission.view();
+        let mut plane = plane.for_tool_call(message, call);
+        if own_call {
+            plane = plane.approving_own_call();
+        }
+        let authorized = plane.authorize(invocation).await?;
+        if permission.generation() == generation {
+            return Ok((
+                permission.follow_approval(authorized, generation),
+                generation,
+            ));
+        }
+    }
+}
+
+pub use fork::{ForkAt, ForkError, fork_cut};
+pub use revert::RevertError;
+pub use revert::RevertOutcome;
+pub use revert::RevertTarget;
+pub use scope_binding::BundleRefresh;
+pub use scope_binding::CatalogScopeCacheConfig;
+pub use stream_governor::DepthAdmissionMetrics;
+pub use stream_governor::StreamGovernorPolicy;
+pub use turn_end::{DRAIN_DEADLINE, TurnDrainReport};
+pub use turn_gate::{AdmittedTurn, TurnLease, TurnOutcome, TurnOutcomeWatch};
+
+/// See [`SessionEngine::with_code_tool`].
+#[derive(Clone)]
+pub(crate) struct CodeTool {
+    pub(crate) name: Arc<str>,
+    pub(crate) exclusive: bool,
+}
+
+/// Central session runtime: persistence, providers, tools, and turn execution.
+///
+/// Construct with [`SessionEngine::new`], then chain `with_*` builders for
+/// interaction, hooks, and compaction. Turns append
+/// events to the store and publish on the bus; observers never write the log.
+///
+/// Clones share execution handles and live provider publications.
+#[derive(Clone)]
+pub struct SessionEngine {
+    workspace_watches: crate::core_kernel::kernel::WorkspaceWatches,
+    store: SessionStore,
+    pure_context: bool,
+    providers: ProviderSnapshots,
+    /// Cross-model failover plane: preferred [`ModelRef`] → its ordered
+    /// candidate chain (the preferred model itself first). Empty by default,
+    /// which keeps turn streaming byte-identical to a direct router call.
+    model_fallbacks: HashMap<ModelRef, Vec<ModelRef>>,
+    /// Process-wide reasoning fallback applied after model defaults.
+    global_reasoning: Option<ReasoningEffort>,
+    /// The Code Mode tool, for the agents whose view holds it.
+    code_tool: Option<CodeTool>,
+    /// Configured Agent model categories used by fixed system-Agent calls.
+    model_categories: Arc<CategoryRegistry>,
+    runtime: Arc<RuntimeRegistry>,
+    catalog_refresh: Option<Arc<dyn RuntimeCatalogRefresh>>,
+    scope_invalidations: Arc<scope_binding::ScopeInvalidations>,
+    permission: PermissionPlane,
+    session_permissions: Arc<permissions::SessionPermissions>,
+    interaction: InteractionPlane,
+    service_leases: Arc<crate::engine::service_activity::ServiceActivity>,
+    /// Spilled tool-output artifact store carried to every tool call.
+    artifacts: ArtifactPlane,
+    bus: EventBus,
+    token_accounting: TokenAccounting,
+    /// Effective context window cap (in tokens) for compaction thresholds
+    /// (`0` disables the cap and uses the route's raw `max_context`).
+    compact_max_context: u32,
+    /// Host hooks supplied by an embedder. Bound bundle and plugin hooks follow.
+    hooks: Arc<crate::engine::hooks::HookChain>,
+    /// Captured per-session lifecycle/event hooks ([`session_hooks`]).
+    session_bundle_hooks: Arc<session_hooks::SessionHookMap>,
+    transient_state: host_runtime::TransientState,
+    /// Extension events staged by each tool call in flight.
+    staged_events: host_runtime::StagedEvents,
+    tool_completion: Arc<std::sync::Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>>,
+    sidecar_environment: Option<Arc<dyn SidecarEnvironment>>,
+    fenced_sidecars: Arc<crate::engine::FencedSidecars>,
+    /// Runtime-owner claim used for durable stop/start records.
+    runtime_owner: hya_native_v3_wire::domain::OwnerRunId,
+    /// Single-active-turn registry shared by every clone of this engine.
+    turn_gate: Arc<turn_gate::TurnGate>,
+    bundle_session_idle: Duration,
+    stream_governor: Arc<stream_governor::StreamGovernor>,
+    permission_mode_revisions: permissions::ModeRevisions,
+    /// Per-retry backoff schedule for transient/interrupted provider rounds.
+    round_retry_waits: &'static [Duration],
+    /// Off-thread FIFO dispatcher for `HookPoint::EventObserve` hooks.
+    event_observers: Arc<events::EventObserverDispatcher>,
+}
+
+impl SessionEngine {
+    /// Set transient MCP sources for this session alone. Pass an empty list
+    /// when the owning transport closes.
+    pub fn set_session_mcp_sources(
+        &self,
+        session: SessionId,
+        sources: Vec<crate::engine::RuntimeSource>,
+    ) {
+        self.runtime.set_session_sources(session, sources);
+    }
+
+    /// Build an engine with an empty native extension chain and disconnected tool planes.
+    ///
+    /// Install runtime registrations with the relevant `with_*` builders.
+    #[must_use]
+    pub fn new(
+        store: SessionStore,
+        providers: Arc<ProviderRouter>,
+        runtime: Arc<RuntimeRegistry>,
+        permission: PermissionPlane,
+        bus: EventBus,
+    ) -> Self {
+        let (interaction, _rx) = InteractionPlane::new();
+        let runtime_owner = hya_native_v3_wire::domain::OwnerRunId::new();
+        let session_permissions = Arc::<permissions::SessionPermissions>::default();
+        let turn_gate = Arc::new(turn_gate::TurnGate::new(
+            store.clone(),
+            Arc::clone(&session_permissions.grants),
+            bus.clone(),
+        ));
+        let artifacts = ArtifactPlane;
+        let event_observers = Arc::new(events::EventObserverDispatcher::new());
+        Self {
+            workspace_watches: Default::default(),
+            store,
+            providers: ProviderSnapshots::new(providers),
+            pure_context: false,
+
+            global_reasoning: None,
+            code_tool: None,
+            model_fallbacks: HashMap::new(),
+            model_categories: Arc::new(CategoryRegistry::default()),
+            runtime,
+            catalog_refresh: None,
+            scope_invalidations: Arc::new(scope_binding::ScopeInvalidations::new()),
+            permission,
+            session_permissions,
+            interaction,
+            service_leases: Arc::default(),
+            artifacts,
+            bus,
+            token_accounting: TokenAccounting::default(),
+            compact_max_context: crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT,
+            hooks: Arc::new(crate::engine::hooks::HookChain::default()),
+            session_bundle_hooks: Arc::default(),
+            transient_state: Arc::default(),
+            staged_events: Arc::default(),
+            tool_completion: Arc::default(),
+            sidecar_environment: None,
+            fenced_sidecars: Arc::default(),
+            runtime_owner,
+            turn_gate,
+            bundle_session_idle: Duration::from_secs(bundle_sessions::DEFAULT_IDLE_SECS),
+            stream_governor: Arc::default(),
+            permission_mode_revisions: Default::default(),
+            round_retry_waits: &crate::core_kernel::kernel::ROUND_RETRY_WAITS,
+            event_observers,
+        }
+    }
+
+    /// Record the id claimed with `SessionStore::claim_runtime_owner`.
+    #[must_use]
+    pub fn with_runtime_owner(mut self, owner: hya_native_v3_wire::domain::OwnerRunId) -> Self {
+        self.runtime_owner = owner;
+        self
+    }
+    /// The owner identity associated with this engine's store claim.
+    #[must_use]
+    pub fn runtime_owner(&self) -> hya_native_v3_wire::domain::OwnerRunId {
+        self.runtime_owner
+    }
+
+    /// Install the cross-model failover plane: preferred [`ModelRef`] → its
+    /// ordered candidate chain (the preferred model itself first, matching
+    /// `ResolvedCategory.fallback_chain` semantics).
+    ///
+    /// Chains whose first candidate is not the preferred model are ignored
+    /// rather than half-honored. With the default empty plane every request
+    /// streams through its single preferred model exactly as before.
+    #[must_use]
+    pub fn with_model_fallbacks(mut self, fallbacks: HashMap<ModelRef, Vec<ModelRef>>) -> Self {
+        self.model_fallbacks = fallbacks
+            .into_iter()
+            .filter(|(preferred, chain)| chain.first() == Some(preferred))
+            .collect();
+        self
+    }
+
+    /// Install the configured Agent model-category registry.
+    #[must_use]
+    pub fn with_model_categories(mut self, categories: Arc<CategoryRegistry>) -> Self {
+        self.model_categories = categories;
+        self
+    }
+
+    /// Skip external project instructions when recording a new session's context.
+    #[must_use]
+    pub fn with_pure_context(mut self, pure: bool) -> Self {
+        self.pure_context = pure;
+        self
+    }
+
+    /// Whether this engine suppresses ambient project/user context (`--pure`).
+    #[must_use]
+    pub fn is_pure_context(&self) -> bool {
+        self.pure_context
+    }
+
+    /// Install the process-wide reasoning fallback.
+    #[must_use]
+    pub fn with_global_reasoning(mut self, reasoning: Option<ReasoningEffort>) -> Self {
+        self.global_reasoning = reasoning;
+        self
+    }
+
+    /// Name `tool` the Code Mode tool: for every agent offered it, the
+    /// agent's code-only tools ([`crate::tool::ResolvedTool::is_code_only`]),
+    /// or with `exclusive` all its other tools, are not offered to the model.
+    ///
+    /// They stay executable (a tool reaches them through
+    /// [`crate::tool::ToolCtx::nested`]) and are described inside `tool`'s
+    /// description. A subagent's `report` stays offered. An agent not offered
+    /// `tool` is offered its code-only tools.
+    #[must_use]
+    pub fn with_code_tool(mut self, tool: Option<String>, exclusive: bool) -> Self {
+        self.code_tool = tool.map(|name| CodeTool {
+            name: Arc::from(name),
+            exclusive,
+        });
+        self
+    }
+
+    /// Append a hook to the process-wide chain.
+    #[must_use]
+    pub fn with_hooks(mut self, hook: Arc<dyn crate::tool::host_runtime::NativeHook>) -> Self {
+        Arc::make_mut(&mut self.hooks).push(crate::engine::hooks::HookEntry::new(hook));
+        self
+    }
+
+    /// Replace the process-wide chain with the hooks of the enabled sources.
+    #[must_use]
+    pub fn with_hook_list(
+        self,
+        hooks: Vec<Arc<dyn crate::tool::host_runtime::NativeHook>>,
+    ) -> Self {
+        self.with_hook_chain(crate::engine::hooks::HookChain::of_hooks(hooks))
+    }
+
+    /// Replace the process-wide chain with prepared hook entries.
+    #[must_use]
+    pub fn with_hook_chain(mut self, hooks: crate::engine::hooks::HookChain) -> Self {
+        self.hooks = Arc::new(hooks);
+        self
+    }
+
+    /// The process-wide hook chain.
+    #[must_use]
+    pub fn process_hooks(&self) -> &Arc<crate::engine::hooks::HookChain> {
+        &self.hooks
+    }
+
+    /// Read a process-local bundle value scoped to one session.
+    pub fn get_transient_state(
+        &self,
+        bundle: &str,
+        session: SessionId,
+        key: &str,
+    ) -> Option<Value> {
+        host_runtime::get_transient(&self.transient_state, bundle, session, key)
+    }
+
+    /// Set a process-local bundle value or remove it with `None`.
+    pub fn set_transient_state(
+        &self,
+        bundle: &str,
+        session: SessionId,
+        key: &str,
+        value: Option<Value>,
+    ) {
+        host_runtime::set_transient(&self.transient_state, bundle, session, key, value);
+    }
+
+    /// Subscribe to changes of a process-local bundle value.
+    pub fn subscribe_transient_state(
+        &self,
+        bundle: &str,
+        session: SessionId,
+        key: &str,
+    ) -> tokio::sync::watch::Receiver<Option<Value>> {
+        host_runtime::subscribe_transient(&self.transient_state, bundle, session, key)
+    }
+
+    /// Stage an extension event with the tool result `during` is committing.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` when the current future has no active call in `during`.
+    pub fn stage_extension_event(
+        &self,
+        during: SessionId,
+        target: SessionId,
+        bundle: &str,
+        kind: &str,
+        payload: Value,
+        on_commit: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), crate::tool::host_runtime::HostError> {
+        host_runtime::stage_event(
+            &self.staged_events,
+            during,
+            target,
+            bundle,
+            kind,
+            payload,
+            on_commit,
+        )
+    }
+
+    /// Capture the current tool-result staging authority for a reverse RPC.
+    /// It accepts events until that tool result leaves the staging phase.
+    pub fn capture_event_stager(
+        &self,
+        session: SessionId,
+    ) -> Option<
+        impl Fn(
+            hya_native_v3_wire::domain::Event,
+            crate::tool::tool_host::OnCommit,
+        ) -> Result<(), crate::tool::host_runtime::HostError>
+        + Send
+        + Sync
+        + use<>,
+    > {
+        let key = host_runtime::ACTIVE_STAGED_CALL_KEY
+            .try_with(|&key| key)
+            .ok()?;
+        if key.0 != session {
+            return None;
+        }
+        let staged = Arc::clone(&self.staged_events);
+        Some(move |event, on_commit| host_runtime::stage_for_call(&staged, key, event, on_commit))
+    }
+
+    /// A [`crate::tool::host_runtime::HostRuntime`] backed by this engine's store,
+    /// bus, permission plane, and turn gate.
+    #[cfg(test)]
+    pub(crate) fn host_runtime(&self) -> Arc<dyn crate::tool::host_runtime::HostRuntime> {
+        Arc::new(host_runtime::test_host::EngineHostRuntime {
+            engine: self.clone(),
+            adapter: StoreHostAdapter::new(self.store.clone(), self.runtime_owner),
+            bus: self.bus.clone(),
+            transient_state: Arc::clone(&self.transient_state),
+            turn_gate: Arc::clone(&self.turn_gate),
+            permission: self.permission.clone(),
+        })
+    }
+
+    /// Install the environment used to start Bundle sidecars for public packages.
+    #[must_use]
+    pub fn with_sidecar_environment(mut self, environment: Arc<dyn SidecarEnvironment>) -> Self {
+        self.sidecar_environment = Some(environment);
+        self
+    }
+
+    /// Share the bundle-driven sidecar table with the host runtime so session
+    /// lifecycle operations can close its entries.
+    pub fn with_fenced_sidecars(mut self, sidecars: Arc<crate::engine::FencedSidecars>) -> Self {
+        self.fenced_sidecars = sidecars;
+        self
+    }
+
+    /// Install optional catalog refresh before root runtime binds.
+    #[must_use]
+    pub fn with_catalog_refresh(mut self, refresh: Arc<dyn RuntimeCatalogRefresh>) -> Self {
+        self.catalog_refresh = Some(refresh);
+        self
+    }
+
+    /// Set the scope overlay cache limits (default: 32 scopes, 30 minutes
+    /// idle). Shared with every clone of this engine.
+    #[must_use]
+    pub fn with_catalog_scope_cache(self, config: scope_binding::CatalogScopeCacheConfig) -> Self {
+        self.set_catalog_scope_cache_config(config);
+        self
+    }
+
+    /// Replace the default disconnected interaction plane.
+    #[must_use]
+    pub fn with_interaction(mut self, interaction: InteractionPlane) -> Self {
+        self.interaction = interaction;
+        self
+    }
+
+    /// Hold a busy reference from acquisition until the service releases it.
+    ///
+    /// # Errors
+    /// Returns store errors resolving the session's lineage.
+    pub async fn acquire_service_lease(
+        &self,
+        session: SessionId,
+    ) -> Result<crate::engine::ServiceLease, CoreError> {
+        self.bundle_root(session).await?;
+        let work = self.turn_gate.bundle_sessions.start(session, false);
+        Ok(self
+            .service_leases
+            .acquire(self.bus.clone(), session)
+            .with_bundle_work(work))
+    }
+
+    /// Probe activity reported by native services without counting host leases.
+    #[must_use]
+    pub(crate) fn has_native_service_work(&self, session: SessionId) -> bool {
+        self.service_leases.contains(session)
+    }
+
+    /// Return `true` if a host lease or any registered native service owns active background work on `session`.
+    #[must_use]
+    pub fn has_active_service_work(&self, session: SessionId) -> bool {
+        self.admitted_scope_work(session) || self.has_native_service_work(session)
+    }
+
+    /// Observe activity without the client ring's lag semantics. The caller
+    /// retains the observer and must only enqueue updates in the callback:
+    /// turn updates run under the gate lock to preserve lease order.
+    pub fn observe_session_activity(&self, observer: &Arc<crate::engine::SessionActivityObserver>) {
+        self.service_leases
+            .observe(observer, || self.turn_gate.observe_activity(observer));
+    }
+
+    /// Snapshot sessions with an active engine turn or native service run.
+    pub async fn active_sessions(&self) -> (Vec<SessionId>, bool) {
+        let mut active = self.admitted_scope_sessions();
+        active.extend(self.service_leases.sessions());
+        active.extend(self.turn_gate.active_sessions());
+        (active.into_iter().collect(), true)
+    }
+
+    /// Cancel active background work on `session` across all registered native services.
+    #[must_use]
+    pub async fn cancel_service_work(&self, session: SessionId) -> bool {
+        let mut cancelled = self.cancel_admitted_scope_work(session);
+        for result in futures::future::join_all(
+            self.runtime
+                .push_services()
+                .into_iter()
+                .map(|service| async move { service.cancel_session(session).await }),
+        )
+        .await
+        {
+            match result {
+                Ok(signalled) => cancelled |= signalled,
+                Err(error) => {
+                    tracing::warn!(%session, %error, "native service cancellation failed")
+                }
+            }
+        }
+        cancelled
+    }
+
+    /// Wait for host-admitted and registered native service work on `session`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Invalid`] if a native service reports a wait error.
+    pub async fn wait_service_work_idle(&self, session: SessionId) -> Result<(), CoreError> {
+        self.wait_admitted_scope_work(session).await;
+        for service in self.runtime.push_services() {
+            service
+                .wait_session_idle(session)
+                .await
+                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        }
+        self.service_leases.wait_idle(session).await;
+        Ok(())
+    }
+
+    /// Choose how window occupancy is measured for compaction decisions.
+    ///
+    /// Defaults to [`crate::engine::tokens::TokenAccountingMode::Auto`], which believes
+    /// a route's reported usage only while it stays plausible and otherwise
+    /// falls back to the local tokenizer.
+    #[must_use]
+    pub fn with_token_accounting(mut self, accounting: TokenAccounting) -> Self {
+        self.token_accounting = accounting;
+        self
+    }
+
+    /// Cap the effective context window (in tokens) used for compaction
+    /// thresholds (`60%` Goal checkpoint, `80%` automatic rewrite).
+    ///
+    /// Defaults to [`crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT`] (`400_000`).
+    /// Pass `0` to disable the cap and use each model's raw `max_context`.
+    /// Hard prompt admission always uses the model's real `max_context`.
+    #[must_use]
+    pub fn with_compact_max_context(mut self, max_context: u32) -> Self {
+        self.compact_max_context = max_context;
+        self
+    }
+
+    /// Override the per-retry backoff schedule for provider round retries.
+    ///
+    /// Defaults to [`crate::core_kernel::kernel::ROUND_RETRY_WAITS`].
+    #[must_use]
+    pub fn with_round_retry_waits(mut self, waits: &'static [Duration]) -> Self {
+        self.round_retry_waits = waits;
+        self
+    }
+
+    /// The host event bus and ordered client feed for this engine.
+    #[must_use]
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    /// Session event store.
+    #[must_use]
+    pub fn store(&self) -> &SessionStore {
+        &self.store
+    }
+
+    /// Process permission plane. Remembered grants installed on it are shared
+    /// with every session plane derived from it.
+    #[must_use]
+    pub fn permission_plane(&self) -> &PermissionPlane {
+        &self.permission
+    }
+}
+
+/// One-off call options from an agent definition and bound preference.
+///
+/// Prepared prompt, configured direct/category policy, and explicit reasoning
+/// apply when present. An eligible remembered model replaces the caller's
+/// fallback only when the definition has no configured route.
+pub(crate) fn side_call_options_from_definition(
+    definition: &AgentDefinition<'_>,
+    categories: &CategoryRegistry,
+    preference: Option<&ModelRef>,
+    is_servable: &dyn Fn(&ModelRef) -> bool,
+) -> SideCallOptions {
+    SideCallOptions {
+        system: definition.prompt.map(str::to_string),
+        model: crate::engine::category::resolve_configured_agent_model(
+            &definition.model_policy,
+            categories,
+            is_servable,
+        )
+        .or_else(|| {
+            crate::engine::category::eligible_agent_model_preference(
+                definition,
+                preference,
+                is_servable,
+            )
+            .cloned()
+        }),
+        reasoning: definition
+            .model_policy
+            .reasoning
+            .as_deref()
+            .and_then(ReasoningEffort::parse),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod read_in_code_tests;

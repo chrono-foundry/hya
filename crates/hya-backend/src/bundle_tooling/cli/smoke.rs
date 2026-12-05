@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use crate::bundle::{Bundle, PreparedCatalog, PreparedProcessKind, SourceFile};
 use anyhow::Context as _;
-use hya_bundle::{Bundle, PreparedCatalog, PreparedProcessKind, SourceFile};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 /// Black-box JSON-RPC 2.0 protocol smoke check for process-backed bundles:
@@ -135,7 +135,7 @@ pub(super) async fn run_protocol_smoke(
             "protocol_version": 1,
             "host": {
                 "name": "hya",
-                "version": hya_version::VERSION,
+                "version": crate::version::VERSION,
             }
         }
     });

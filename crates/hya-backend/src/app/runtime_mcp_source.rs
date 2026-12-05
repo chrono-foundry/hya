@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_engine::{RuntimeSourceExport, RuntimeSourceOwner};
-use hya_plugin::mcp::{McpExposure, McpServerConfig, McpToolExport, PreparedMcpServer};
-use hya_tool::{ToolNamespace, ToolPermission};
+use crate::engine::{RuntimeSourceExport, RuntimeSourceOwner};
+use crate::plugin::mcp::{McpExposure, McpServerConfig, McpToolExport, PreparedMcpServer};
+use crate::tool::{ToolNamespace, ToolPermission};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -16,7 +16,7 @@ pub(crate) fn normalize_mcp(mut spec: McpServerConfig) -> McpServerConfig {
     spec.env = Some(spec.env.unwrap_or_default());
     spec.timeout_ms = Some(
         spec.timeout_ms
-            .unwrap_or(hya_plugin::mcp::client::DEFAULT_CALL_TIMEOUT.as_millis() as u64),
+            .unwrap_or(crate::plugin::mcp::client::DEFAULT_CALL_TIMEOUT.as_millis() as u64),
     );
     spec.transport = Some(match (spec.url.is_some(), spec.transport.as_deref()) {
         (false, _) => "stdio".to_string(),
@@ -35,7 +35,7 @@ pub(crate) async fn prepare(id: SourceId, mut config: McpServerConfig) -> Prepar
             }
         }
     }
-    match hya_plugin::mcp::prepare(id.configured_id().to_string(), config.clone()).await {
+    match crate::plugin::mcp::prepare(id.configured_id().to_string(), config.clone()).await {
         Ok(server) => PreparedResult::Ready(prepared_mcp_source(id, &config, server)),
         Err(error) => PreparedResult::Failed(PreparedFailure::new(
             id,

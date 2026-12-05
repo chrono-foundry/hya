@@ -1,0 +1,447 @@
+//! HTTP transports for MCP: Streamable HTTP (2025-06-18) and classic HTTP+SSE
+//! (2024-11-05).
+//!
+//! Streamable HTTP POSTs each JSON-RPC message to the server URL and reads the
+//! response either as one `application/json` body or as `text/event-stream`
+//! frames; the `Mcp-Session-Id` response header of `initialize` is replayed on
+//! every later request, and a 404 after a session was established means the
+//! server lost the session. Classic HTTP+SSE opens a GET event stream whose
+//! first `endpoint` event names the POST target; responses travel back on the
+//! stream and are demultiplexed by request id.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use crate::plugin::child_io::io_tasks;
+use crate::plugin::child_io::rpc::{METHOD_INITIALIZE, PendingReplies};
+use eventsource_stream::Eventsource;
+use futures::StreamExt;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, oneshot};
+
+use crate::plugin::mcp::client::{McpError, Pending};
+use crate::plugin::protocol::{JsonRpcRequest, JsonRpcResponse};
+
+/// `Accept` header value required by the Streamable HTTP spec.
+const STREAMABLE_ACCEPT: &str = "application/json, text/event-stream";
+/// Cap on error-body text carried inside [`McpError::Http`].
+const MAX_ERROR_BODY_BYTES: usize = 512;
+
+/// Map a decoded JSON-RPC response envelope onto the client result type.
+pub(crate) fn response_result(response: JsonRpcResponse) -> Result<Value, McpError> {
+    match (response.result, response.error) {
+        (Some(value), None) => Ok(value),
+        (_, Some(error)) => Err(McpError::Rpc {
+            code: error.code,
+            message: error.message,
+        }),
+        (None, None) => Err(McpError::Closed),
+    }
+}
+
+/// Pass a successful response through; turn any other status into `McpError::Http`.
+async fn check(sent: reqwest::Result<reqwest::Response>) -> Result<reqwest::Response, McpError> {
+    let response = sent.map_err(io_error)?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let mut detail = response.text().await.unwrap_or_default();
+    if detail.len() > MAX_ERROR_BODY_BYTES {
+        detail.truncate(MAX_ERROR_BODY_BYTES);
+        detail.push('…');
+    }
+    Err(McpError::Http {
+        status: status.as_u16(),
+        detail: detail.trim().to_string(),
+    })
+}
+
+fn io_error(error: impl std::fmt::Display) -> McpError {
+    McpError::Io(error.to_string())
+}
+
+fn notification(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "method": method, "params": params })
+}
+
+fn same_origin(base: &reqwest::Url, next: &reqwest::Url) -> bool {
+    (base.scheme(), base.host_str(), base.port_or_known_default())
+        == (next.scheme(), next.host_str(), next.port_or_known_default())
+}
+
+/// HTTP client sending configured headers only to the configured origin.
+fn http_client(
+    base: &reqwest::Url,
+    headers: &[(String, String)],
+) -> Result<reqwest::Client, McpError> {
+    let mut map = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        let name = reqwest::header::HeaderName::try_from(name.as_str())
+            .map_err(|e| McpError::Io(format!("invalid header name `{name}`: {e}")))?;
+        let value = reqwest::header::HeaderValue::try_from(value.as_str())
+            .map_err(|e| McpError::Io(format!("invalid value for header `{name}`: {e}")))?;
+        map.append(name, value);
+    }
+    let base = base.clone();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if !same_origin(&base, attempt.url()) {
+                attempt.error("cross-origin redirect refused for MCP HTTP transport")
+            } else if attempt.previous().len() > 10 {
+                attempt.error("too many redirects for MCP HTTP transport")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .connect_timeout(Duration::from_secs(10))
+        .default_headers(map)
+        .build()
+        .map_err(io_error)
+}
+
+/// One POST per JSON-RPC message, with the session header from `initialize`.
+pub(crate) struct StreamableHttpTransport {
+    http: reqwest::Client,
+    url: reqwest::Url,
+    next_id: AtomicU64,
+    state: StdMutex<StreamableState>,
+}
+
+#[derive(Default)]
+struct StreamableState {
+    session: Option<String>,
+    protocol_version: Option<String>,
+}
+
+impl StreamableHttpTransport {
+    pub(crate) fn new(url: String, headers: &[(String, String)]) -> Result<Self, McpError> {
+        let base = reqwest::Url::parse(&url)
+            .map_err(|e| McpError::Io(format!("invalid MCP HTTP url: {e}")))?;
+        let http = http_client(&base, headers)?;
+        Ok(Self {
+            http,
+            url: base,
+            next_id: AtomicU64::new(1),
+            state: StdMutex::new(StreamableState::default()),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, StreamableState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn remember_handshake(&self, response: &reqwest::Response) {
+        let header = |name| Some(response.headers().get(name)?.to_str().ok()?.to_string());
+        let mut state = self.state();
+        if let Some(session) = header("mcp-session-id") {
+            state.session = Some(session);
+        }
+        if let Some(version) = header("mcp-protocol-version") {
+            state.protocol_version = Some(version);
+        }
+    }
+
+    async fn send(&self, body: Value) -> Result<reqwest::Response, McpError> {
+        let mut request = (self.http.post(self.url.clone()))
+            .header("Accept", STREAMABLE_ACCEPT)
+            .json(&body);
+        let (session, version) = {
+            let state = self.state();
+            (state.session.clone(), state.protocol_version.clone())
+        };
+        if let Some(session) = session {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        if let Some(version) = version {
+            request = request.header("MCP-Protocol-Version", version);
+        }
+        check(request.send().await).await
+    }
+
+    /// POST one JSON-RPC request and decode the response in either wire mode.
+    pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value, McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = JsonRpcRequest::new(id, method, params);
+        let body = serde_json::to_value(&request).map_err(|e| McpError::Json(e.to_string()))?;
+        let is_initialize = method == METHOD_INITIALIZE;
+
+        let response = self.send(body).await?;
+        if is_initialize {
+            self.remember_handshake(&response);
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if content_type.contains("text/event-stream") {
+            read_matching_sse_response(response, id).await
+        } else {
+            let bytes = response.bytes().await.map_err(io_error)?;
+            let response: JsonRpcResponse =
+                serde_json::from_slice(&bytes).map_err(|e| McpError::Json(e.to_string()))?;
+            response_result(response)
+        }
+    }
+
+    /// POST one JSON-RPC notification; the server answers 202 without a body.
+    pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
+        self.send(notification(method, params)).await.map(drop)
+    }
+}
+
+/// Read an SSE response body until the frame whose JSON-RPC `id` matches.
+async fn read_matching_sse_response(
+    response: reqwest::Response,
+    id: u64,
+) -> Result<Value, McpError> {
+    let mut events = response.bytes_stream().eventsource();
+    while let Some(event) = events.next().await {
+        let event = event.map_err(io_error)?;
+        if !(event.event.is_empty() || event.event == "message") {
+            continue;
+        }
+        let data = event.data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        let parsed: JsonRpcResponse =
+            serde_json::from_str(data).map_err(|e| McpError::Json(e.to_string()))?;
+        if parsed.id == id {
+            return response_result(parsed);
+        }
+    }
+    Err(McpError::Closed)
+}
+
+/// Classic HTTP+SSE transport: GET event stream first, POST requests to the
+/// endpoint event, responses demultiplexed off the stream by id.
+pub(crate) struct ClassicSseTransport {
+    http: reqwest::Client,
+    post_url: String,
+    next_id: AtomicU64,
+    pending: Pending,
+    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for ClassicSseTransport {
+    fn drop(&mut self) {
+        if let Some(task) = self.reader_task.get_mut() {
+            task.abort();
+        }
+    }
+}
+
+impl ClassicSseTransport {
+    /// Open the SSE channel and wait for its `endpoint` event.
+    pub(crate) async fn connect(url: &str, headers: &[(String, String)]) -> Result<Self, McpError> {
+        let base =
+            reqwest::Url::parse(url).map_err(|e| McpError::Io(format!("invalid SSE url: {e}")))?;
+        let http = http_client(&base, headers)?;
+        let get = http.get(base.clone()).header("Accept", "text/event-stream");
+        let response = check(get.send().await).await?;
+        let pending = Arc::new(PendingReplies::default());
+        let (endpoint_tx, endpoint_rx) = oneshot::channel();
+        let response_url = response.url().clone();
+        let reader_task = io_tasks::spawn(run_sse_stream(
+            response,
+            base,
+            response_url,
+            pending.clone(),
+            endpoint_tx,
+        ));
+        let mut transport = Self {
+            http,
+            post_url: String::new(),
+            next_id: AtomicU64::new(1),
+            pending,
+            reader_task: Mutex::new(Some(reader_task)),
+        };
+        transport.post_url = tokio::time::timeout(Duration::from_secs(10), endpoint_rx)
+            .await
+            .map_err(|_| McpError::Timeout {
+                method: "sse endpoint".to_string(),
+            })?
+            .map_err(|_| McpError::Closed)??;
+        Ok(transport)
+    }
+
+    pub(crate) fn stop_now(&self) {
+        if let Ok(task) = self.reader_task.try_lock()
+            && let Some(task) = task.as_ref()
+        {
+            task.abort();
+        }
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let mut task = self.reader_task.lock().await;
+        if let Some(task) = task.as_mut() {
+            task.abort();
+            let _ = task.await;
+        }
+        task.take();
+        self.pending.close(Err(McpError::Closed));
+    }
+
+    /// POST a request and await its response frame on the SSE stream.
+    pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value, McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let request = JsonRpcRequest::new(id, method, params);
+        let (tx, rx) = oneshot::channel();
+        let _pending = self.pending.register(id, tx).ok_or(McpError::Closed)?;
+        check(self.http.post(&self.post_url).json(&request).send().await).await?;
+        rx.await.map_err(|_| McpError::Closed)?
+    }
+
+    /// POST a notification; no response frame is awaited.
+    pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
+        let post = self
+            .http
+            .post(&self.post_url)
+            .json(&notification(method, params));
+        check(post.send().await).await.map(drop)
+    }
+}
+
+async fn run_sse_stream(
+    response: reqwest::Response,
+    base: reqwest::Url,
+    response_url: reqwest::Url,
+    pending: Pending,
+    endpoint_tx: oneshot::Sender<Result<String, McpError>>,
+) {
+    let mut endpoint_tx = Some(endpoint_tx);
+    let mut events = response.bytes_stream().eventsource();
+    while let Some(event) = events.next().await {
+        let Ok(event) = event else {
+            break;
+        };
+        let data = event.data.trim().to_string();
+        if data.is_empty() {
+            continue;
+        }
+        if event.event == "endpoint" {
+            if let Some(tx) = endpoint_tx.take() {
+                let endpoint = response_url
+                    .join(&data)
+                    .map_err(|e| McpError::Io(format!("invalid SSE endpoint: {e}")))
+                    .and_then(|joined| {
+                        if same_origin(&base, &joined) {
+                            Ok(joined.to_string())
+                        } else {
+                            Err(McpError::Io("cross-origin SSE endpoint rejected".into()))
+                        }
+                    });
+                let rejected = endpoint.is_err();
+                let _ = tx.send(endpoint);
+                if rejected {
+                    break;
+                }
+            }
+            continue;
+        }
+        if !(event.event.is_empty() || event.event == "message") {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&data) else {
+            continue;
+        };
+        if let Some(tx) = pending.take(parsed.id) {
+            let _ = tx.send(response_result(parsed));
+        }
+    }
+    pending.close(Err(McpError::Closed));
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod ownership_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn classic_sse_post_cancellation_and_timeout_clear_reply_slots() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let transport = Arc::new(ClassicSseTransport {
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                post_url: format!("http://{}/messages", listener.local_addr().unwrap()),
+                next_id: AtomicU64::new(1),
+                pending: Arc::default(),
+                reader_task: Mutex::new(None),
+            });
+            for cancel in [true, false] {
+                let post = tokio::spawn({
+                    let transport = transport.clone();
+                    async move {
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            transport.call("tools/list", json!({})),
+                        )
+                        .await
+                    }
+                });
+                let (_socket, _) = listener.accept().await.unwrap();
+                assert_eq!(transport.pending.pending_count(), 1);
+                if cancel {
+                    post.abort();
+                    assert!(post.await.unwrap_err().is_cancelled());
+                } else {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(2)).await;
+                    assert!(post.await.unwrap().is_err());
+                    tokio::time::resume();
+                }
+                assert_eq!(transport.pending.pending_count(), 0);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_idle_sse_reader() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                assert_eq!(socket.read(&mut byte).await.unwrap(), 1);
+                request.push(byte[0]);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: endpoint\ndata: /messages\n\n").await.unwrap();
+            let mut buffer = [0; 64];
+            assert_eq!(socket.read(&mut buffer).await.unwrap(), 0);
+        });
+        let transport = ClassicSseTransport::connect(&format!("http://{address}/sse"), &[])
+            .await
+            .unwrap();
+        let reader = transport
+            .reader_task
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .abort_handle();
+        assert!(!reader.is_finished());
+        tokio::time::timeout(std::time::Duration::from_secs(2), transport.shutdown())
+            .await
+            .unwrap();
+        assert!(reader.is_finished());
+        tokio::time::timeout(std::time::Duration::from_secs(2), transport.shutdown())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

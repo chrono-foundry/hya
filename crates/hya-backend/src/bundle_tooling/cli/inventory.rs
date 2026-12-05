@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use crate::app::bundle_registry::BundleRegistryError;
+use crate::bundle::Bundle;
 use crate::bundle_tooling::project_install::{ProjectBundle, find_project_bundle};
 use crate::server::BundleListing;
-use hya_bundle::Bundle;
 
 use super::{ReadScope, WriteScope, installed_record_if_exists, project_bundles_dir, project_dir};
 use crate::bundle_tooling::admin as bundle_admin;
@@ -38,7 +38,7 @@ fn package_info(inspection: &crate::bundle_tooling::PublicPackageInspection) -> 
 /// user-installed ones by id or namespace). Shared by `list` and `search`
 /// so both always cover the same bundles.
 async fn catalog_entries(
-    selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    selection: Option<&crate::bundle::BuiltinBundleSelection>,
     pure: bool,
 ) -> anyhow::Result<Vec<SearchEntry>> {
     let project_dir = (!pure).then(project_bundles_dir).flatten();
@@ -61,7 +61,7 @@ async fn catalog_entries(
 /// Catalog entries narrowed to one scope, or all of them.
 async fn scoped_entries(
     scope: ReadScope,
-    selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    selection: Option<&crate::bundle::BuiltinBundleSelection>,
     pure: bool,
 ) -> anyhow::Result<Vec<SearchEntry>> {
     let mut entries = catalog_entries(selection, pure).await?;
@@ -71,7 +71,7 @@ async fn scoped_entries(
 
 pub(super) async fn list(
     scope: ReadScope,
-    selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    selection: Option<&crate::bundle::BuiltinBundleSelection>,
     pure: bool,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -202,7 +202,7 @@ fn filter_search_entries<'a>(
 pub(super) async fn search(
     query: &str,
     scope: ReadScope,
-    selection: Option<&hya_bundle::BuiltinBundleSelection>,
+    selection: Option<&crate::bundle::BuiltinBundleSelection>,
     installed: bool,
     pure: bool,
     json: bool,
@@ -300,7 +300,7 @@ fn info_project(bundle: &ProjectBundle, json: bool) -> anyhow::Result<()> {
 
 /// One `bundle info` subject: its prepared catalog plus where it came from.
 struct Info<'a> {
-    catalog: &'a hya_bundle::PreparedCatalog,
+    catalog: &'a crate::bundle::PreparedCatalog,
     origin: &'static str,
     scope: Option<&'static str>,
     trust_tier: &'a str,

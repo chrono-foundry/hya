@@ -15,15 +15,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
-use hya_core::kernel;
-use hya_domain::{SessionId, ToolName, ToolSchema};
-use hya_tool::handle::SchemeRegistryError;
-use hya_tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
-use hya_tool::{
+use hya_backend::core_kernel::kernel;
+use hya_backend::tool::handle::SchemeRegistryError;
+use hya_backend::tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
+use hya_backend::tool::{
     Action, Decision, Mode, PermissionError, PermissionPlane, PermissionPolicy, PermissionRuleSpec,
     PermissionRules, Rule, SkillCatalogEntry, SkillCatalogOrigin, SkillPlane, Tool, ToolCtx,
     ToolError, ToolPermission, ToolRegistry, ToolResultPolicy,
 };
+use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -40,7 +40,7 @@ fn ctx_with(
     rules: Vec<Rule>,
 ) -> (
     ToolCtx,
-    tokio::sync::mpsc::UnboundedReceiver<hya_tool::AskRequest>,
+    tokio::sync::mpsc::UnboundedReceiver<hya_backend::tool::AskRequest>,
 ) {
     let (permission, asks) = PermissionPlane::new(PermissionRules::new(rules));
     let mut ctx = ToolCtx::new(workdir.to_path_buf(), permission, CancellationToken::new());
@@ -418,7 +418,7 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
             &[root.to_path_buf()],
             &[],
             |model| (0, model, None),
-            hya_tool::project_scope::resolve_path,
+            hya_backend::tool::project_scope::resolve_path,
         );
     let snapshot = compiled().0;
     assert!(snapshot.denies_grep_subtree(&root.join("private"), root));
@@ -1054,7 +1054,7 @@ async fn bash_budgeted_completion_follows_shell_exit() {
     let root = dir.path();
     let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
     let bash = builtin("bash");
-    let _deadline = hya_tool::deadline::install_scoped(Duration::from_secs(60));
+    let _deadline = hya_backend::tool::deadline::install_scoped(Duration::from_secs(60));
     let result = tokio::time::timeout(
         Duration::from_secs(2),
         bash.execute(&ctx, json!({"command": "true"})),
@@ -1097,7 +1097,7 @@ async fn bash_budget_cap_stops_a_descendant_that_closed_its_fds() {
     let (ctx, _asks) = ctx_with(root, vec![root.to_path_buf()], allow_all_rules());
     let bash = builtin("bash");
     tokio::time::pause();
-    let _deadline = hya_tool::deadline::install_scoped_with_elapsed(
+    let _deadline = hya_backend::tool::deadline::install_scoped_with_elapsed(
         Duration::from_secs(5),
         Duration::from_millis(4600),
     );
@@ -1485,7 +1485,7 @@ fn tool_registry_forbids_registering_or_aliasing_todo_and_rewrite() {
         });
         let alias_err = registry
             .register_resolved(
-                hya_tool::ResolvedTool::new(aliased, ToolPermission::Tool),
+                hya_backend::tool::ResolvedTool::new(aliased, ToolPermission::Tool),
                 &[reserved.to_string()],
                 None,
             )

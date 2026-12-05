@@ -119,7 +119,7 @@ pub struct RegistryArtifact {
     pub abi_major: Option<u32>,
     /// Compatibility metadata for an ABI v3 artifact.
     #[serde(default, flatten)]
-    pub native_v3: hya_bundle::NativeV3Metadata,
+    pub native_v3: crate::bundle::NativeV3Metadata,
     /// Rust target triple or `any` for a portable artifact.
     pub target: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,7 +143,7 @@ pub struct RegistryArtifact {
 pub struct RegistrySourceRecipe {
     /// Compatibility metadata for an ABI v3 source release.
     #[serde(default, flatten)]
-    pub native_v3: hya_bundle::NativeV3Metadata,
+    pub native_v3: crate::bundle::NativeV3Metadata,
     /// Git url.
     pub git_url: String,
     /// Commit.

@@ -6,7 +6,7 @@
 
 use std::process::Command;
 
-use hya_relay::server::{RelayServer, RelayServerConfig};
+use hya_backend::relay_net::server::{RelayServer, RelayServerConfig};
 use serde_json::Value;
 use tokio::net::TcpListener;
 

@@ -3,10 +3,50 @@
 
 #![deny(missing_docs)]
 
-// Lets `codec.rs` name this crate the same way in every crate that compiles it.
 extern crate self as hya_native_v3_wire;
 #[cfg(feature = "bundle-runtime")]
 use bundle_runtime::AttachmentData as Attachment;
+
+macro_rules! pub_struct {
+    ($($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident : $ty:ty),* $(,)? };)*) => {$(
+        #[doc = concat!("Type `", stringify!($name), "`.")]
+        $(#[$meta])*
+        pub struct $name { $(#[doc = concat!("Field `", stringify!($field), "`.")] $(#[$fmeta])* pub $field: $ty,)* }
+    )*};
+}
+
+macro_rules! str_enum {
+    ($($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $var:ident => $str:literal),* $(,)? };)*) => {$(
+        #[doc = concat!("Enum `", stringify!($name), "`.")]
+        $(#[$meta])*
+        pub enum $name { $(#[doc = concat!("Variant `", stringify!($var), "`.")] $(#[$vmeta])* $var,)* }
+        impl $name {
+            /// Canonical wire spelling.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $str,)* } }
+        }
+    )*};
+}
+
+macro_rules! pub_enum {
+    ($($(#[$meta:meta])* $name:ident { $($body:tt)* };)*) => {$(
+        pub_enum!(@acc [$(#[$meta])*] $name [] $($body)*);
+    )*};
+    (@acc [$(#[$meta:meta])*] $name:ident [$($out:tt)*]) => {
+        #[doc = concat!("Enum `", stringify!($name), "`.")]
+        $(#[$meta])*
+        pub enum $name { $($out)* }
+    };
+    (@acc [$(#[$meta:meta])*] $name:ident [$($out:tt)*] $(#[$vm:meta])* $v:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? } $(, $($rest:tt)*)?) => {
+        pub_enum!(@acc [$(#[$meta])*] $name [$($out)* #[doc = concat!("Variant `", stringify!($v), "`.")] $(#[$vm])* $v { $(#[doc = concat!("Field `", stringify!($f), "`.")] $(#[$fm])* $f: $t,)* },] $($($rest)*)?);
+    };
+    (@acc [$(#[$meta:meta])*] $name:ident [$($out:tt)*] $(#[$vm:meta])* $v:ident ( $($(#[$fm:meta])* $t:ty),* $(,)? ) $(, $($rest:tt)*)?) => {
+        pub_enum!(@acc [$(#[$meta])*] $name [$($out)* #[doc = concat!("Variant `", stringify!($v), "`.")] $(#[$vm])* $v ( $($(#[$fm])* $t,)* ),] $($($rest)*)?);
+    };
+    (@acc [$(#[$meta:meta])*] $name:ident [$($out:tt)*] $(#[$vm:meta])* $v:ident $(, $($rest:tt)*)?) => {
+        pub_enum!(@acc [$(#[$meta])*] $name [$($out)* #[doc = concat!("Variant `", stringify!($v), "`.")] $(#[$vm])* $v,] $($($rest)*)?);
+    };
+}
 
 /// Rust shim for bundle-owned workers and C entry points.
 #[cfg(feature = "bundle-runtime")]
@@ -33,7 +73,6 @@ pub mod dispatch {
 pub mod wire {
     include!("gen/hya.native.v3.rs");
     include!("gen/hya.native.v3.serde.rs");
-
     pub mod handshake {
         include!("gen/hya.native.v3.handshake.rs");
         include!("gen/hya.native.v3.handshake.serde.rs");

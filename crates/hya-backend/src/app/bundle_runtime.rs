@@ -4,17 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use hya_bundle::{
+use crate::bundle::{
     Bundle, PreparedApi, PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind,
     PreparedSchema,
 };
-use hya_core::CoreError;
-use hya_engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
-use hya_plugin::config::PluginSpec;
-use hya_plugin::mcp::{McpServerConfig, PreparedMcpServer};
-use hya_plugin::messages::PluginKindWire;
-use hya_plugin::{PluginContributionSet, PluginHost, SkillContribution};
-use hya_tool::{NamedTool, Tool, ToolPermission};
+use crate::core_kernel::CoreError;
+use crate::engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
+use crate::plugin::config::PluginSpec;
+use crate::plugin::mcp::{McpServerConfig, PreparedMcpServer};
+use crate::plugin::messages::PluginKindWire;
+use crate::plugin::{PluginContributionSet, PluginHost, SkillContribution};
+use crate::tool::{NamedTool, Tool, ToolPermission};
 use sha2::{Digest, Sha256};
 
 use self::source::{bundle_schema_claims, prepared_bundle_skill_exports};
@@ -37,10 +37,10 @@ pub(crate) struct NativeGeneration {
     pub(crate) loaded: Arc<crate::app::native_v3::LazyLoaded>,
     pub(crate) providers: Option<Arc<crate::app::provider_kinds::BundleKinds>>,
     pub(crate) services: Vec<Arc<crate::app::native_v3::Service>>,
-    pub(crate) reducer: Option<Arc<dyn hya_store::StatefulReducer>>,
+    pub(crate) reducer: Option<Arc<dyn crate::store::StatefulReducer>>,
     pub(crate) governor: Option<Arc<crate::app::native_v3::governor::Instance>>,
-    drivers: Vec<Arc<dyn hya_tool::host_runtime::NativeDriver>>,
-    tools: hya_tool_loader::NativeTools,
+    drivers: Vec<Arc<dyn crate::tool::host_runtime::NativeDriver>>,
+    tools: crate::tool_loader::NativeTools,
 }
 
 #[cfg(unix)]
@@ -131,7 +131,7 @@ impl BundleRuntimeConfig {
 fn is_native_runtime(bundle: &Bundle) -> bool {
     bundle
         .runtime()
-        .is_some_and(|rt| rt.kind == hya_bundle::PreparedRuntimeKind::Native)
+        .is_some_and(|rt| rt.kind == crate::bundle::PreparedRuntimeKind::Native)
 }
 
 /// Whether preparing `bundle` starts an out-of-process provider: an explicit
@@ -175,19 +175,19 @@ struct BundleOwner {
     _root: Option<MaterializedRoot>,
 }
 
-impl hya_engine::RuntimeSourceOwner for BundleOwner {
-    fn tool_hooks(&self) -> Option<Arc<[hya_engine::hooks::HostToolHook]>> {
+impl crate::engine::RuntimeSourceOwner for BundleOwner {
+    fn tool_hooks(&self) -> Option<Arc<[crate::engine::hooks::HostToolHook]>> {
         self.plugin.as_ref().map(|plugin| plugin.tool_hooks.clone())
     }
 
-    fn chat_params_hook(&self) -> Option<&dyn hya_engine::hooks::ChatParamsHook> {
+    fn chat_params_hook(&self) -> Option<&dyn crate::engine::hooks::ChatParamsHook> {
         self.plugin
             .as_deref()
-            .map(|plugin| plugin as &dyn hya_engine::hooks::ChatParamsHook)
+            .map(|plugin| plugin as &dyn crate::engine::hooks::ChatParamsHook)
     }
 
     #[cfg(unix)]
-    fn register_native_tools(&self, registry: &hya_tool::ToolRegistry) -> Result<(), String> {
+    fn register_native_tools(&self, registry: &crate::tool::ToolRegistry) -> Result<(), String> {
         if let Some(native) = &self.native {
             native.tools.register(registry)?;
         }
@@ -195,21 +195,21 @@ impl hya_engine::RuntimeSourceOwner for BundleOwner {
     }
 
     #[cfg(unix)]
-    fn native_tools(&self) -> Option<&hya_tool::ToolRegistrySnapshot> {
+    fn native_tools(&self) -> Option<&crate::tool::ToolRegistrySnapshot> {
         Some(self.native.as_ref()?.tools.exports())
     }
 
     #[cfg(unix)]
-    fn push_services(&self) -> Vec<Arc<dyn hya_engine::PushService>> {
+    fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
         self.native
             .iter()
             .flat_map(|native| native.services.iter().cloned())
-            .map(|service| service as Arc<dyn hya_engine::PushService>)
+            .map(|service| service as Arc<dyn crate::engine::PushService>)
             .collect()
     }
 
     #[cfg(unix)]
-    fn drivers(&self) -> &[Arc<dyn hya_tool::host_runtime::NativeDriver>] {
+    fn drivers(&self) -> &[Arc<dyn crate::tool::host_runtime::NativeDriver>] {
         self.native.as_ref().map_or(&[], |native| &native.drivers)
     }
 
@@ -218,7 +218,10 @@ impl hya_engine::RuntimeSourceOwner for BundleOwner {
             #[cfg(unix)]
             if let Some(native) = &self.native {
                 for service in &native.services {
-                    if let Err(error) = service.stop(hya_domain::FinishCause::Shutdown).await {
+                    if let Err(error) = service
+                        .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)
+                        .await
+                    {
                         tracing::warn!(service = service.name(), %error, "native v3 service stop failed");
                     }
                 }
@@ -244,7 +247,7 @@ impl hya_engine::RuntimeSourceOwner for BundleOwner {
 fn materialize(bundle: &Bundle) -> Result<MaterializedRoot, CoreError> {
     let root = std::env::temp_dir().join(format!(
         "hya-bundle-runtime-{}",
-        hya_domain::SessionId::new()
+        hya_native_v3_wire::domain::SessionId::new()
     ));
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -407,7 +410,7 @@ pub(crate) struct BundleRuntimeParts<'a> {
     /// Declared session permission modes.
     pub(crate) permission_modes: &'a [PreparedPermissionMode],
     /// Read-only host services behind the process's capabilities.
-    pub(crate) reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
+    pub(crate) reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
     pub(crate) host_runtime: Option<&'a Arc<crate::app::host_runtime::AppHostRuntime>>,
     pub(crate) official: bool,
     #[cfg(unix)]
@@ -422,7 +425,7 @@ pub(crate) struct BundleRuntimeParts<'a> {
 fn source_apis(
     bundle: &Bundle,
     apis: &[PreparedApi],
-) -> Result<Vec<hya_engine::SourceApi>, CoreError> {
+) -> Result<Vec<crate::engine::SourceApi>, CoreError> {
     let id = &bundle.identity().id;
     let schema = |path: &Option<String>| -> Result<Option<serde_json::Value>, CoreError> {
         let Some(path) = path else {
@@ -443,11 +446,11 @@ fn source_apis(
     };
     apis.iter()
         .map(|api| {
-            Ok(hya_engine::SourceApi {
+            Ok(crate::engine::SourceApi {
                 id: api.id.clone(),
                 method: api.method,
                 scope: api.scope,
-                path: hya_engine::ApiPathTemplate::parse(&api.path).map_err(|reason| {
+                path: crate::engine::ApiPathTemplate::parse(&api.path).map_err(|reason| {
                     CoreError::Invalid(format!(
                         "bundle `{id}` API `{}` path `{}` {reason}",
                         api.id, api.path
@@ -536,16 +539,16 @@ pub(crate) async fn prepare_source(
         .map_err(|error| invalid("prepare bundle schema claims", error))?;
     let mut exports = Vec::new();
     if let Some(runtime) = bundle.runtime().filter(|_| is_native_runtime(bundle)) {
-        hya_bundle::require_native_abi(id, runtime.abi_version).map_err(CoreError::bundle)?;
+        crate::bundle::require_native_abi(id, runtime.abi_version).map_err(CoreError::bundle)?;
     }
     let declares_providers = bundle.runtime().is_some_and(|runtime| {
         runtime
             .capabilities
-            .contains(&hya_bundle::PreparedNativeCapability::Providers)
+            .contains(&crate::bundle::PreparedNativeCapability::Providers)
     });
     #[cfg(unix)]
     let (native, registrations, native_hooks, native_apis, stateful) =
-        if hya_tool_loader::is_v3_bundle(bundle) {
+        if crate::tool_loader::is_v3_bundle(bundle) {
             let host = host_runtime.ok_or_else(|| {
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
             })?;
@@ -567,8 +570,8 @@ pub(crate) async fn prepare_source(
             });
             let stateful = crate::app::native_v3::is_stateful(bundle, &loaded);
             let (tools, native_hooks, reducer) = if let Some(raw) = loaded.get_if_loaded() {
-                let tools =
-                    hya_tool_loader::prepare_v3_tools(bundle, raw).map_err(CoreError::Invalid)?;
+                let tools = crate::tool_loader::prepare_v3_tools(bundle, raw)
+                    .map_err(CoreError::Invalid)?;
                 let native_hooks = crate::app::native_v3::hooks::entries(
                     bundle,
                     raw,
@@ -578,10 +581,10 @@ pub(crate) async fn prepare_source(
                 let reducer = raw.stateful_reducer()?;
                 (tools, native_hooks, reducer)
             } else {
-                let tools = hya_tool_loader::prepare_v3_tools_lazy(
+                let tools = crate::tool_loader::prepare_v3_tools_lazy(
                     bundle,
                     &loaded.description,
-                    Arc::clone(&loaded) as Arc<dyn hya_tool_loader::LazyV3Loader>,
+                    Arc::clone(&loaded) as Arc<dyn crate::tool_loader::LazyV3Loader>,
                 )
                 .map_err(CoreError::Invalid)?;
                 let native_hooks = crate::app::native_v3::hooks::entries_lazy(
@@ -590,9 +593,9 @@ pub(crate) async fn prepare_source(
                     host,
                     !permission_modes.is_empty(),
                 )?;
-                let reducer = hya_tool_loader::stateful_reducer_lazy(
+                let reducer = crate::tool_loader::stateful_reducer_lazy(
                     &loaded.description,
-                    Arc::clone(&loaded) as Arc<dyn hya_tool_loader::LazyV3Loader>,
+                    Arc::clone(&loaded) as Arc<dyn crate::tool_loader::LazyV3Loader>,
                 )?;
                 (tools, native_hooks, reducer)
             };
@@ -626,8 +629,8 @@ pub(crate) async fn prepare_source(
     #[cfg(not(unix))]
     let stateful = {
         let _ = host_runtime;
-        if hya_tool_loader::is_v3_bundle(bundle) {
-            hya_tool_loader::load_bundle_v3(bundle)
+        if crate::tool_loader::is_v3_bundle(bundle) {
+            crate::tool_loader::load_bundle_v3(bundle)
                 .map_err(|error| CoreError::Invalid(error.to_string()))?;
         }
         declares_providers
@@ -640,8 +643,8 @@ pub(crate) async fn prepare_source(
         _root: None,
     };
     let mut resources = BTreeMap::new();
-    let mut hooks: Option<Arc<dyn hya_engine::NativeHook>> = None;
-    let mut api_provider: Option<Arc<dyn hya_engine::BundleApiProvider>> = None;
+    let mut hooks: Option<Arc<dyn crate::engine::NativeHook>> = None;
+    let mut api_provider: Option<Arc<dyn crate::engine::BundleApiProvider>> = None;
     let mut declaration = Sha256::new();
     declaration.update(fingerprint);
     if process.is_some() || !bundle.mcp().is_empty() {
@@ -766,8 +769,8 @@ pub(crate) async fn prepare_source(
                     })?;
                 let canonical = format!("{}__{local}", bundle.namespace());
                 let named: Arc<dyn Tool> = Arc::new(NamedTool::new(canonical.clone(), tool));
-                let effects =
-                    hya_tool_loader::tool_effect_selector(metadata).map_err(CoreError::Invalid)?;
+                let effects = crate::tool_loader::tool_effect_selector(metadata)
+                    .map_err(CoreError::Invalid)?;
                 exports.push(
                     RuntimeSourceExport::tool(
                         local,
@@ -808,7 +811,7 @@ pub(crate) async fn prepare_source(
             }
             config.command = argv(&config.command, &root.0, bundle_config);
             // Host defaults sit under the declared map (declared keys win);
-            // `hya_plugin::mcp::prepare_bundle` adds inherited `PATH` below both and
+            // `crate::plugin::mcp::prepare_bundle` adds inherited `PATH` below both and
             // pins `HYA_BUNDLE_ROOT` above them.
             let mut env = bundle_config.env();
             if let Some(declared) = config.env.take() {
@@ -820,7 +823,7 @@ pub(crate) async fn prepare_source(
             config.env = Some(env);
             let server_name = format!("{}_{}", bundle.namespace(), resource.local_id);
             let server = Arc::new(
-                hya_plugin::mcp::prepare_bundle(server_name, config, root.0.clone())
+                crate::plugin::mcp::prepare_bundle(server_name, config, root.0.clone())
                     .await
                     .map_err(|error| invalid("start bundle MCP", error))?,
             );
@@ -899,7 +902,7 @@ pub(crate) async fn prepare_source(
         source = source.with_permission_modes(
             permission_modes
                 .iter()
-                .map(|mode| hya_engine::RuntimePermissionMode {
+                .map(|mode| crate::engine::RuntimePermissionMode {
                     id: mode.id.clone(),
                     title: mode.title.clone(),
                     description: mode.description.clone(),
@@ -928,13 +931,13 @@ mod tests {
 
     use super::*;
     use crate::app::test_env::StableEnvGuard;
-    use hya_bundle::prepare::prepare_package;
-    use hya_bundle::{BundleSource, SourceFile};
+    use crate::bundle::prepare::prepare_package;
+    use crate::bundle::{BundleSource, SourceFile};
 
     fn test_config(bundle_id: &str) -> BundleConfigLocation {
         let root = std::env::temp_dir().join(format!(
             "hya-bundle-config-{}",
-            hya_domain::SessionId::new()
+            hya_native_v3_wire::domain::SessionId::new()
         ));
         crate::app::bundle_config::bundle_config_location(
             &root.join("hya/config.toml"),
@@ -949,7 +952,7 @@ mod tests {
         let _env = StableEnvGuard::new();
         let report = std::env::temp_dir().join(format!(
             "hya-bundle-mcp-env-{}.txt",
-            hya_domain::SessionId::new()
+            hya_native_v3_wire::domain::SessionId::new()
         ));
         let script = r#"import json,os,sys
 report = "|".join([
@@ -1232,7 +1235,7 @@ for line in sys.stdin:
         .unwrap();
         assert_eq!(
             cached.source.permission_modes(),
-            [hya_engine::RuntimePermissionMode {
+            [crate::engine::RuntimePermissionMode {
                 id: "careful".into(),
                 title: "Careful".into(),
                 description: "Approves reads".into(),

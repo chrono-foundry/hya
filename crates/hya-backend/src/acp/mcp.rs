@@ -122,9 +122,10 @@ fn bridged(
         server.command.is_absolute(),
         "MCP command must be an absolute path"
     );
-    let socket = dir
-        .path()
-        .join(format!("peer-{}", hya_domain::SessionId::new()));
+    let socket = dir.path().join(format!(
+        "peer-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     let listener = UnixListener::bind(&socket)?;
     let peer = pb::SessionMcpPeer {
         name: server.name.clone(),

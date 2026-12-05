@@ -17,9 +17,21 @@ client = ["tonic/channel"]
 [dependencies]
 base64 = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+eventsource-stream = { workspace = true }
+futures = { workspace = true }
 prost = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 tonic = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+http-body-util = { workspace = true }
+hya-backend = { workspace = true }
+hya-e2e = { path = "../hya-e2e" }
+hya-native-v3-wire = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true }

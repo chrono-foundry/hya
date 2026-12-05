@@ -6,9 +6,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hya_backend::bundle::prepare::prepare_package;
+use hya_backend::bundle::{BundleSource, PreparedCatalog, SourceFile, inspect_public_package};
 use hya_backend::bundle_tooling::{cleanup_orphaned_staging, stage_package, write_public_package};
-use hya_bundle::prepare::prepare_package;
-use hya_bundle::{BundleSource, PreparedCatalog, SourceFile, inspect_public_package};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -106,9 +106,7 @@ fn e2e_schema_demo_fixture_matches_the_production_package_bytes() {
 
 #[test]
 fn staged_public_package_permissions_declared_files_and_conservative_cleanup() {
-    let fixture = include_bytes!(
-        "../../../../hya-bundle/tests/fixtures/packages/valid_public_bundle_copy.7z"
-    );
+    let fixture = include_bytes!("../../fixtures/bundle/packages/valid_public_bundle_copy.7z");
 
     // 1. Private 0o700/0o600 staging, source independence, and foreign preservation.
     let temp = TempDir::new("stage-private");
@@ -220,7 +218,7 @@ fn staged_public_package_permissions_declared_files_and_conservative_cleanup() {
 
 #[test]
 fn forged_prepared_json_diverging_from_manifest_is_rejected_on_inspect() {
-    use hya_bundle::{BundleError, PREPARED_ARCHIVE_ENTRY, read_public_package};
+    use hya_backend::bundle::{BundleError, PREPARED_ARCHIVE_ENTRY, read_public_package};
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod};
     use std::io::Cursor;
 

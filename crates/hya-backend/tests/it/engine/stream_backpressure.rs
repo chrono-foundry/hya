@@ -4,14 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use hya_core::{
+use hya_backend::core_kernel::{
     CoreError,
     kernel::{Emit, round},
 };
-use hya_domain::{Event, FinishReason, MessageId, ModelRef, SessionId};
-use hya_engine::SessionStoreExt as _;
-use hya_provider::{CompletionRequest, HttpProvider, OpenAiChatProtocol};
-use hya_store::SessionStore;
+use hya_backend::engine::SessionStoreExt as _;
+use hya_backend::provider::{CompletionRequest, HttpProvider, OpenAiChatProtocol};
+use hya_backend::store::SessionStore;
+use hya_native_v3_wire::domain::{Event, FinishReason, MessageId, ModelRef, SessionId};
 use serde_json::{Value, json};
 use sqlx::{Connection as _, sqlite::SqliteConnectOptions};
 use tokio::{

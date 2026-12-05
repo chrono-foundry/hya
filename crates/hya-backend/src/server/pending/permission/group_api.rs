@@ -1,7 +1,7 @@
+use crate::engine::SessionEngine;
+use crate::tool::permission_batch::{ApprovalScope, EffectClass, ScopedGrant};
 use hya_api::v2 as pb;
-use hya_domain::PermissionRequestId;
-use hya_engine::SessionEngine;
-use hya_tool::permission_batch::{ApprovalScope, EffectClass, ScopedGrant};
+use hya_native_v3_wire::domain::PermissionRequestId;
 
 use super::{PendingPermission, PermissionReply, PermissionRequests, V2Error};
 
@@ -186,7 +186,7 @@ impl PermissionRequests {
                         // Wake each parked check to reauthorize with the live grant.
                         // The execution gate charges budget and re-prompts if needed.
                         for waiter in std::iter::once(entry).chain(followers) {
-                            let _ = waiter.reply.send(hya_tool::Decision::AllowAlways);
+                            let _ = waiter.reply.send(crate::tool::Decision::AllowAlways);
                         }
                         return Ok(true);
                     }

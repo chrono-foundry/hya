@@ -8,8 +8,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use hya_backend::bundle::{BundleSource, SourceFile};
 use hya_backend::bundle_tooling::write_public_package;
-use hya_bundle::{BundleSource, SourceFile};
 
 use crate::common::{Scratch, TestResult, assert_success, create_db, hya_bin};
 
@@ -61,7 +61,7 @@ fn write_fixture(root: &Path) -> Result<PathBuf, std::io::Error> {
     let pkg = root.join("demo.hyabundle");
     fs::write(
         &pkg,
-        include_bytes!("../../../hya-bundle/tests/fixtures/packages/valid_public_bundle_copy.7z"),
+        include_bytes!("../fixtures/bundle/packages/valid_public_bundle_copy.7z"),
     )?;
     Ok(pkg)
 }

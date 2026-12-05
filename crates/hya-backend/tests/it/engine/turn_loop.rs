@@ -14,19 +14,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use hya_core::CoreError;
-use hya_domain::{
+use hya_backend::core_kernel::CoreError;
+use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+use hya_backend::provider::{
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, FinishReason, Message, MessageId, MessageProjection, ModelRef,
     Part, PartId, PartProjection, Projection, Role, SessionId, SessionProjection, TodoItem,
     TodoStatus, TokenUsage, ToolPartState,
 };
-use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
-};
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use serde_json::json;
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
@@ -325,7 +325,10 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     let (marker_id, strategy, from_msg, to_msg, folded_count, threshold) = records[0];
     assert_eq!(
         (strategy, threshold),
-        (hya_domain::CompactionStrategy::Rewrite, 32_000)
+        (
+            hya_native_v3_wire::domain::CompactionStrategy::Rewrite,
+            32_000
+        )
     );
 
     let proj = Projection::from_events(&envelopes);
@@ -386,8 +389,8 @@ impl Provider for OpaqueReasoningRoute {
         })
     }
 
-    fn reasoning_replay_policy(&self) -> hya_provider::ReasoningReplayPolicy {
-        hya_provider::ReasoningReplayPolicy::ProviderData
+    fn reasoning_replay_policy(&self) -> hya_backend::provider::ReasoningReplayPolicy {
+        hya_backend::provider::ReasoningReplayPolicy::ProviderData
     }
 
     async fn stream(
@@ -435,7 +438,7 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
             caps.usage_reporting = true;
             Some(caps)
         }
-        fn reasoning_replay_policy(&self) -> hya_provider::ReasoningReplayPolicy {
+        fn reasoning_replay_policy(&self) -> hya_backend::provider::ReasoningReplayPolicy {
             self.inner.reasoning_replay_policy()
         }
         async fn stream(
@@ -444,10 +447,10 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
             session: SessionId,
             message: MessageId,
         ) -> Result<EventStream, ProviderError> {
-            let tokenizer = hya_engine::tokens::TokenAccounting::default();
+            let tokenizer = hya_backend::engine::tokens::TokenAccounting::default();
             let estimated = tokenizer.estimate_with_reasoning_policy(
                 &req.messages,
-                hya_provider::ReasoningReplayPolicy::ProviderData,
+                hya_backend::provider::ReasoningReplayPolicy::ProviderData,
             );
             let reported = (estimated * 68) / 100;
             let stream = self.inner.stream(req, session, message).await?;
@@ -480,7 +483,7 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
     let file = dir.path().join("small.txt");
     tokio::fs::write(&file, "ok").await.unwrap();
     let path = file.to_string_lossy().into_owned();
-    let tokenizer = hya_engine::tokens::TokenAccounting::default();
+    let tokenizer = hya_backend::engine::tokens::TokenAccounting::default();
     let unit = "lorem ipsum dolor sit amet ".repeat(100);
     let blob = unit.repeat(20_000 / tokenizer.tokenizer().count_text(&unit) + 1);
     let item_tokens = tokenizer.tokenizer().count_text(&blob);
@@ -535,11 +538,14 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
 
 #[tokio::test]
 async fn invalid_tool_argument_json_fails_without_running() {
-    use hya_provider::Protocol as _;
+    use hya_backend::provider::Protocol as _;
     let decoded = |args: &str| {
         let args = serde_json::to_string(args).unwrap();
-        let mut decoder =
-            hya_provider::OpenAiChatProtocol.decoder(SessionId::new(), MessageId::new(), None);
+        let mut decoder = hya_backend::provider::OpenAiChatProtocol.decoder(
+            SessionId::new(),
+            MessageId::new(),
+            None,
+        );
         let mut events = decoder
             .push(&format!(
                 r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"c","function":{{"name":"x","arguments":{args}}}}}]}},"finish_reason":"length"}}]}}"#
@@ -557,13 +563,13 @@ async fn invalid_tool_argument_json_fails_without_running() {
 
     #[derive(Default)]
     struct Optional(AtomicUsize);
-    impl hya_tool::Tool for Optional {
+    impl hya_backend::tool::Tool for Optional {
         fn name(&self) -> &str {
             "optional"
         }
-        fn schema(&self) -> hya_domain::ToolSchema {
-            hya_domain::ToolSchema {
-                name: hya_domain::ToolName::new("optional"),
+        fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
+            hya_native_v3_wire::domain::ToolSchema {
+                name: hya_native_v3_wire::domain::ToolName::new("optional"),
                 description: "optional args".into(),
                 input_schema: json!({"type": "object", "properties": {"note": {"type": "string"}}}),
                 output_schema: None,
@@ -571,9 +577,9 @@ async fn invalid_tool_argument_json_fails_without_running() {
         }
         fn execute<'a>(
             &'a self,
-            _: &'a hya_tool::ToolCtx,
+            _: &'a hya_backend::tool::ToolCtx,
             _: serde_json::Value,
-        ) -> BoxFuture<'a, Result<serde_json::Value, hya_tool::ToolError>> {
+        ) -> BoxFuture<'a, Result<serde_json::Value, hya_backend::tool::ToolError>> {
             Box::pin(async move {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(json!("ran"))
@@ -821,7 +827,7 @@ async fn live_delta_flood_does_not_lag_host_observers() {
     let message = MessageId::new();
     let part = PartId::new();
     let lifecycle = Envelope {
-        seq: hya_domain::EventSeq(1),
+        seq: hya_native_v3_wire::domain::EventSeq(1),
         ts_millis: 0,
         event: Event::TextStart {
             session,
@@ -847,14 +853,14 @@ async fn live_delta_flood_does_not_lag_host_observers() {
             session,
             message,
             part,
-            call: hya_domain::ToolCallId::new(),
+            call: hya_native_v3_wire::domain::ToolCallId::new(),
             name: "read".into(),
             delta: "{}".into(),
         },
     ];
     for i in 0..engine.bus().capacity() * 2 {
         engine.publish_envelopes(vec![Envelope {
-            seq: hya_domain::EventSeq(0),
+            seq: hya_native_v3_wire::domain::EventSeq(0),
             ts_millis: 0,
             event: deltas[i % deltas.len()].clone(),
         }]);
@@ -1301,7 +1307,7 @@ async fn make_team_session(
             model: ModelRef::new("hya/offline"),
             workdir: "/tmp".into(),
             project: None,
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap()
@@ -1507,14 +1513,14 @@ async fn slow_event_observer_does_not_block_append_events() {
         release_rx: Mutex<mpsc::Receiver<()>>,
     }
 
-    impl hya_engine::NativeHook for BlockingObserver {
+    impl hya_backend::engine::NativeHook for BlockingObserver {
         fn id(&self) -> &str {
             "blocking-observer"
         }
-        fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-            &[hya_tool::host_runtime::HookPoint::EventObserve]
+        fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+            &[hya_backend::tool::host_runtime::HookPoint::EventObserve]
         }
-        fn on_event(&self, envelope: &hya_domain::Envelope) {
+        fn on_event(&self, envelope: &hya_native_v3_wire::domain::Envelope) {
             if matches!(envelope.event, Event::Extension { .. })
                 && let Some(tx) = self.entered_tx.lock().unwrap().take()
             {

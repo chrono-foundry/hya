@@ -58,6 +58,7 @@ pub(crate) mod startup_trace;
 #[cfg(test)]
 mod test_env;
 
+pub use crate::tool::InvocationPolicy;
 pub use agent_model_control::{
     AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl,
 };
@@ -67,7 +68,6 @@ pub(crate) use bundle_cli::invoke_read_only_bundle_api_for;
 pub(crate) use bundle_cli::invoke_stateless_bundle_api_for;
 pub(crate) use headless::prepare_driver;
 pub(crate) use headless_run::run_headless_lead;
-pub use hya_tool::InvocationPolicy;
 pub use installed_bundle_refresh::InstalledBundleRefresh;
 pub(crate) use installed_bundle_refresh::bundle_registry_path;
 pub use project_scope::ProjectScopeRefresh;

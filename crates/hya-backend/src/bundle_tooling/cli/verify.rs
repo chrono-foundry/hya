@@ -4,10 +4,10 @@ use std::fs;
 use std::path::Path;
 
 use crate::app::bundle_registry::NamespaceInstallPolicy;
+use crate::bundle::prepare::prepare_package;
+use crate::bundle::{Bundle, BundleSource, inspect_public_package};
+use crate::version::TARGET;
 use anyhow::Context as _;
-use hya_bundle::prepare::prepare_package;
-use hya_bundle::{Bundle, BundleSource, inspect_public_package};
-use hya_version::TARGET;
 
 use super::WriteScope;
 use super::install::{action_label, preview_install, report_self_check};
@@ -68,7 +68,7 @@ pub(super) fn pack(source: &Path, output: &Path) -> anyhow::Result<()> {
 pub(crate) fn conformance(library: &Path, worker: bool) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        use hya_tool_loader::conformance;
+        use crate::tool_loader::conformance;
         if worker {
             return conformance::run_worker(library).map_err(anyhow::Error::msg);
         }
@@ -177,8 +177,8 @@ async fn verify_directory(
     };
     let archive_a = write_public_package(&source)
         .with_context(|| format!("pack bundle source directory {}", dir.display()))?;
-    if hya_tool_loader::is_v3_bundle(bundle) {
-        hya_tool_loader::load_bundle_v3(bundle)?;
+    if crate::tool_loader::is_v3_bundle(bundle) {
+        crate::tool_loader::load_bundle_v3(bundle)?;
     }
     report_self_check(bundle_admin::run_check(dir, bundle).await?);
     if strict {
@@ -258,7 +258,7 @@ fn verify_native_artifact(bundle: &Bundle) -> anyhow::Result<()> {
         "native artifact target mismatch: package {}, host {TARGET}",
         artifact.target,
     );
-    hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
+    crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
     Ok(())
 }
 

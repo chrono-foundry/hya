@@ -3,10 +3,18 @@
 use crate::app::provider_kinds::NativeKind;
 use std::sync::Arc;
 
+use crate::bundle::Bundle;
+use crate::provider::{
+    CatalogFailure, CompletionRequest, Decoder as LegacyDecoder, DiscoveredModel, ModelCompat,
+    ModelCost, Protocol, ProviderError, ProviderKindEntry, ReasoningEffort, ReasoningReplayPolicy,
+    http::host_codec::{
+        Authority, EncodeInput, Encoded, HostDecoder, HostEncoder, HostProtocol, Purpose, SseRead,
+    },
+};
+use crate::tool_loader::{Attachment, Conduit, decode_v3_event, encode_v3_message};
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use hya_bundle::Bundle;
-use hya_domain::{Event, MessageId, SessionId};
+use hya_native_v3_wire::domain::{Event, MessageId, SessionId};
 use hya_native_v3_wire::{
     dispatch::provider::protocol,
     ffi::{
@@ -16,14 +24,6 @@ use hya_native_v3_wire::{
     rpc::Packet,
     wire::{self as w, provider as p},
 };
-use hya_provider::{
-    CatalogFailure, CompletionRequest, Decoder as LegacyDecoder, DiscoveredModel, ModelCompat,
-    ModelCost, Protocol, ProviderError, ProviderKindEntry, ReasoningEffort, ReasoningReplayPolicy,
-    http::host_codec::{
-        Authority, EncodeInput, Encoded, HostDecoder, HostEncoder, HostProtocol, Purpose, SseRead,
-    },
-};
-use hya_tool_loader::{Attachment, Conduit, decode_v3_event, encode_v3_message};
 
 use super::{LazyLoaded, Peer, rpc_error, scope_token};
 
@@ -649,13 +649,13 @@ impl HostProtocol for Codec {
 struct Decoder {
     _generation: Arc<LazyLoaded>,
     peer: Peer,
-    client: hya_tool_loader::V3Client,
+    client: crate::tool_loader::V3Client,
     encoding: u32,
     session: SessionId,
     message: MessageId,
     handle: u64,
     conduit: Option<Conduit>,
-    pending: Option<hya_tool_loader::Call>,
+    pending: Option<crate::tool_loader::Call>,
     runtime: tokio::runtime::Handle,
 }
 

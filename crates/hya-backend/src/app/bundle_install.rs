@@ -1,6 +1,6 @@
 //! Install policy shared by the user registry and Project directories.
 
-use hya_bundle::{Bundle, BundleCatalog, PreparedRuntimeKind};
+use crate::bundle::{Bundle, BundleCatalog, PreparedRuntimeKind};
 
 use crate::app::bundle_registry::BundleRegistryError;
 
@@ -104,7 +104,7 @@ pub(crate) fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
     let bundle_id = &identity.id;
     let version = &identity.version;
     if let Some(major) = native_abi_major(incoming) {
-        hya_bundle::require_native_abi(bundle_id, Some(major))?;
+        crate::bundle::require_native_abi(bundle_id, Some(major))?;
     }
     let namespace = incoming.namespace();
     let existing = installed

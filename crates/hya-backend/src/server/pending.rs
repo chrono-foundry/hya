@@ -9,9 +9,9 @@ pub(crate) use question::{QuestionRequestView, QuestionRequests};
 pub(crate) enum PendingEvent {
     PermissionRequested(PermissionRequestView),
     QuestionRequested(QuestionRequestView),
-    SessionGrantChanged(hya_engine::SessionGrantChange),
+    SessionGrantChanged(crate::engine::SessionGrantChange),
     Resolved {
-        session: Option<hya_domain::SessionId>,
+        session: Option<hya_native_v3_wire::domain::SessionId>,
         id: String,
     },
 }

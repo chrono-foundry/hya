@@ -1,9 +1,9 @@
 use std::{io::Read as _, path::PathBuf, sync::Arc, time::Duration};
 
 use crate::app::bundle_registry::{BundleInstallProvenance, load_bundle_trusted_root};
+use crate::bundle_trust::{AdvisoryList, OfficialPolicy, verify_advisories};
 use anyhow::Context as _;
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
-use hya_bundle_trust::{AdvisoryList, OfficialPolicy, verify_advisories};
 use reqwest::{StatusCode, Url, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -464,7 +464,7 @@ impl RegistryClient {
         let url = self.url(&artifact.download_url)?;
         let size = usize::try_from(artifact.size_bytes)?;
         anyhow::ensure!(
-            size <= hya_bundle::PUBLIC_PACKAGE_MAX_BYTES,
+            size <= crate::bundle::PUBLIC_PACKAGE_MAX_BYTES,
             "archive exceeds package size limit: {url}"
         );
         let bytes = self
@@ -490,9 +490,9 @@ impl RegistryClient {
         };
         anyhow::ensure!(
             !require_official
-                || provenance
-                    .as_ref()
-                    .is_some_and(|proof| { proof.trust_tier() == hya_bundle::TrustTier::Official }),
+                || provenance.as_ref().is_some_and(|proof| {
+                    proof.trust_tier() == crate::bundle::TrustTier::Official
+                }),
             "official artifact {id} requires verified official provenance"
         );
         Ok(VerifiedArchive {
@@ -521,7 +521,7 @@ fn hya_cache_dir_from(
     xdg_cache_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> anyhow::Result<PathBuf> {
-    hya_version::paths::cache_dir_from(hya_home, xdg_cache_home, home)
+    crate::version::paths::cache_dir_from(hya_home, xdg_cache_home, home)
         .context("set HYA_HOME, XDG_CACHE_HOME, or HOME to locate the hya cache")
 }
 

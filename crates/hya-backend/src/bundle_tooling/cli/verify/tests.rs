@@ -31,7 +31,7 @@ fn pack_writes_deterministic_archive_and_rejects_bad_paths() {
     let bytes_a = std::fs::read(&out_a).unwrap();
     let bytes_b = std::fs::read(&out_b).unwrap();
     assert_eq!(bytes_a, bytes_b);
-    let inspected = hya_bundle::inspect_public_package(&bytes_a).unwrap();
+    let inspected = crate::bundle::inspect_public_package(&bytes_a).unwrap();
     assert_eq!(inspected.bundles()[0].identity().id, "acme/pack-demo");
     assert_eq!(inspected.bundles()[0].commands().len(), 1);
 
@@ -42,14 +42,14 @@ fn pack_writes_deterministic_archive_and_rejects_bad_paths() {
 
 #[test]
 fn packaged_native_artifact_is_checked_without_loading_the_library() {
-    use hya_bundle::{BundleSource, SourceFile};
-    use hya_version::TARGET;
+    use crate::bundle::{BundleSource, SourceFile};
+    use crate::version::TARGET;
 
     let source = BundleSource::new(
         "native-package",
         vec![
             SourceFile::new("bundle.yaml", b"kind: Bundle\nschema_version: 2\nidentity: { id: acme/native, version: 1.2.3, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: libexample.so }\n".to_vec()),
-            SourceFile::new("libexample.so", crate::bundle_tooling::package::native_library_fixture(hya_version::TARGET)),
+            SourceFile::new("libexample.so", crate::bundle_tooling::package::native_library_fixture(crate::version::TARGET)),
         ],
     );
     let dir = tempfile::tempdir().unwrap();
@@ -68,7 +68,8 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
     assert!(artifact.abi_digest.is_empty());
 
     let mutated = [SourceFile::new("libexample.so", {
-        let mut bytes = crate::bundle_tooling::package::native_library_fixture(hya_version::TARGET);
+        let mut bytes =
+            crate::bundle_tooling::package::native_library_fixture(crate::version::TARGET);
         bytes.push(1);
         bytes
     })];
@@ -91,7 +92,7 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
             "{error}"
         );
         let (catalog, files) =
-            hya_bundle::prepare::package_closure_with_prepared(&invalid).unwrap();
+            crate::bundle::prepare::package_closure_with_prepared(&invalid).unwrap();
         let mut metadata = artifact.clone();
         use sha2::{Digest as _, Sha256};
         metadata.library_sha256 = hex::encode(Sha256::digest(
@@ -114,7 +115,7 @@ fn packaged_native_artifact_is_checked_without_loading_the_library() {
         );
     }
 
-    let prepared = hya_bundle::prepare::prepare_package(source).unwrap();
+    let prepared = crate::bundle::prepare::prepare_package(source).unwrap();
     let mut wrong_target = artifact.clone();
     wrong_target.target = if TARGET == "aarch64-unknown-linux-musl" {
         "x86_64-unknown-linux-gnu"
@@ -157,7 +158,7 @@ fn mach_o_headers_require_a_matching_dylib_slice() {
 #[cfg(unix)]
 #[tokio::test]
 async fn native_v3_packages_verify_requirements_without_loading_the_library() {
-    use hya_bundle::{BundleSource, SourceFile};
+    use crate::bundle::{BundleSource, SourceFile};
     let dir = tempfile::tempdir().unwrap();
     for revision in [1, 2] {
         let source = BundleSource::new(
@@ -172,7 +173,7 @@ async fn native_v3_packages_verify_requirements_without_loading_the_library() {
                 // This has a valid object header but cannot be dlopened.
                 SourceFile::new(
                     "libfixture.so",
-                    crate::bundle_tooling::package::native_library_fixture(hya_version::TARGET),
+                    crate::bundle_tooling::package::native_library_fixture(crate::version::TARGET),
                 ),
             ],
         );

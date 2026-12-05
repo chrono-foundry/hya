@@ -11,19 +11,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
-use hya_core::kernel;
-use hya_domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
-use hya_domain::{
+use hya_backend::core_kernel::kernel;
+use hya_backend::engine::{AgentSpec, BARE_AGENT_ID};
+use hya_backend::provider::{
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::deadline::{self, Stage};
+use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
+use hya_native_v3_wire::domain::{
     AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role, SessionId,
     SessionKind, TokenUsage, ToolCallId, ToolName,
 };
-use hya_engine::{AgentSpec, BARE_AGENT_ID};
-use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
-};
-use hya_store::SessionStore;
-use hya_tool::deadline::{self, Stage};
-use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 

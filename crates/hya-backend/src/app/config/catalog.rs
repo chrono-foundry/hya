@@ -2,7 +2,7 @@ use crate::app::provider_kinds::ProviderKinds;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use hya_provider::{
+use crate::provider::{
     AuthPresence, CatalogDiscoveryRequest, CatalogFailure, HttpProvider, ModelCatalogSource,
     Protocol, ProviderAuthState, ProviderCatalogResult, ProviderCatalogSnapshot,
     ProviderCatalogSource, ProviderCatalogState, ProviderDiscoveryOutcome, ProviderModel,
@@ -51,7 +51,7 @@ impl ParsedConfig {
 
     /// The file's installed bundle selection (`bundles.builtin`).
     #[must_use]
-    pub(crate) fn builtin_bundles(&self) -> &hya_bundle::BuiltinBundleSelection {
+    pub(crate) fn builtin_bundles(&self) -> &crate::bundle::BuiltinBundleSelection {
         &self.file.bundles.builtin
     }
 
@@ -221,7 +221,7 @@ async fn discover_provider(
     let discover = async {
         match kinds.host_codec(protocol.kind()) {
             Some(codec) => {
-                hya_provider::http::host_codec::discover(
+                crate::provider::http::host_codec::discover(
                     codec.as_ref(),
                     &provider.base_url,
                     current,
@@ -335,10 +335,10 @@ pub(crate) async fn probe_provider(
         base_url: base_url.to_string(),
         api_key: None,
         models: Vec::new(),
-        retry: hya_provider::RetryConfig::default(),
+        retry: crate::provider::RetryConfig::default(),
         prompt_cache: None,
         headers: BTreeMap::new(),
-        compat: hya_provider::ModelCompat::default(),
+        compat: crate::provider::ModelCompat::default(),
         include: Vec::new(),
         exclude: Vec::new(),
         registry: None,
@@ -489,7 +489,7 @@ fn plan_supported(
             &partition,
             kind == protocol.kind(),
         )?;
-        models.extend(hya_provider::Provider::catalog(&route));
+        models.extend(crate::provider::Provider::catalog(&route));
         routes.push(route);
     }
     Ok(ProviderPlanResult {
@@ -553,7 +553,7 @@ async fn sync_registry(
     models: &ModelsFile,
     force: bool,
     has_providers: bool,
-) -> Option<Arc<hya_provider::registry::ModelRegistry>> {
+) -> Option<Arc<crate::provider::registry::ModelRegistry>> {
     if !force && !has_providers {
         return None;
     }
@@ -718,13 +718,13 @@ pub async fn resolve(
         states.push(plan.state);
     }
     if live_models.is_empty() {
-        router = router.with(Arc::new(hya_provider::DevProvider::new()));
+        router = router.with(Arc::new(crate::provider::DevProvider::new()));
     }
     let requested_default = match file.default_model.as_deref() {
         Some(value) if value.starts_with('@') => {
             let role = value.trim_start_matches('@');
             let categories = super::file::resolve_categories(&file)?;
-            let is_servable = |model: &hya_domain::ModelRef| {
+            let is_servable = |model: &hya_native_v3_wire::domain::ModelRef| {
                 let base = model
                     .as_str()
                     .split_once('#')
@@ -736,9 +736,9 @@ pub async fn resolve(
             categories
                 .resolve_servable(role, is_servable)
                 .map(|resolved| resolved.model)
-                .or_else(|| Some(hya_domain::ModelRef::new(value)))
+                .or_else(|| Some(hya_native_v3_wire::domain::ModelRef::new(value)))
         }
-        Some(value) => Some(hya_domain::ModelRef::new(value)),
+        Some(value) => Some(hya_native_v3_wire::domain::ModelRef::new(value)),
         None => None,
     };
     let catalog = Arc::new(ProviderCatalogSnapshot::build(
@@ -827,7 +827,7 @@ fn splice_catalog(
         }
     }
     if offline {
-        router = router.with(Arc::new(hya_provider::DevProvider::new()));
+        router = router.with(Arc::new(crate::provider::DevProvider::new()));
     }
     router = router.with_catalog_snapshot(Arc::clone(&catalog));
     (router, catalog)
@@ -836,7 +836,7 @@ fn splice_catalog(
 /// Force network discovery for the queued providers, update the model
 /// cache, and return rebuilt routes plus a replacement snapshot.
 ///
-/// Callers swap the result onto the live [`hya_engine::SessionEngine`] and notify
+/// Callers swap the result onto the live [`crate::engine::SessionEngine`] and notify
 /// the TUI (`catalog.updated`) after this future completes.
 ///
 /// # Errors
@@ -883,7 +883,7 @@ pub(crate) async fn refresh_pending_catalogs(
         },
     ))
     .await;
-    let mut full_registry: Option<Option<Arc<hya_provider::registry::ModelRegistry>>> = None;
+    let mut full_registry: Option<Option<Arc<crate::provider::registry::ModelRegistry>>> = None;
     for (mut entry, credential, support, cached, discovery) in discovered {
         if entry.implicit && discovery.model_count() == 0 && cached.is_empty() {
             continue;

@@ -3,12 +3,12 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::bundle::BuiltinBundleSelection;
+use crate::engine::{CategoryEntry, CategoryRegistry, StreamGovernorPolicy, TokenAccountingMode};
+use crate::plugin::config::PluginEntry;
+use crate::plugin::mcp::McpServerConfig;
+use crate::provider::ReasoningEffort;
 use anyhow::Context as _;
-use hya_bundle::BuiltinBundleSelection;
-use hya_engine::{CategoryEntry, CategoryRegistry, StreamGovernorPolicy, TokenAccountingMode};
-use hya_plugin::config::PluginEntry;
-use hya_plugin::mcp::McpServerConfig;
-use hya_provider::ReasoningEffort;
 use serde::Deserialize;
 
 use super::provider::ProviderRetryFile;
@@ -77,11 +77,11 @@ pub(crate) struct FileConfig {
     roles: Roles,
     /// Default replay budget for every provider route. Per-provider `retry:`
     /// blocks override individual fields; `HYA_PROVIDER_RETRY_*` env vars win
-    /// over both. Absent → [`hya_provider::RetryConfig`] defaults.
+    /// over both. Absent → [`crate::provider::RetryConfig`] defaults.
     #[serde(default)]
     pub(super) provider_retry: Option<ProviderRetryFile>,
     /// Directory and Project catalog scope cache limits (`catalog_scopes` block).
-    /// Absent → [`hya_engine::CatalogScopeCacheConfig`] defaults.
+    /// Absent → [`crate::engine::CatalogScopeCacheConfig`] defaults.
     #[serde(default)]
     catalog_scopes: Option<CatalogScopesFile>,
     /// Context-window settings (`context:` block).
@@ -158,7 +158,7 @@ pub struct EngineSettings {
     pub(crate) file: FileConfig,
     pub(super) config_file: Option<PathBuf>,
     pub(crate) permissions_store: Option<std::sync::Arc<super::PermissionsStore>>,
-    pub(crate) permission_mode_override: Option<hya_tool::PermissionModel>,
+    pub(crate) permission_mode_override: Option<crate::tool::PermissionModel>,
 }
 
 impl EngineSettings {
@@ -236,9 +236,9 @@ impl EngineSettings {
     pub(crate) fn agents(
         &self,
         categories: &CategoryRegistry,
-        is_servable: impl Fn(&hya_domain::ModelRef) -> bool,
+        is_servable: impl Fn(&hya_native_v3_wire::domain::ModelRef) -> bool,
     ) -> anyhow::Result<(
-        hya_engine::AgentModelConfiguration,
+        crate::engine::AgentModelConfiguration,
         BTreeMap<String, ReasoningEffort>,
     )> {
         let (mut models, efforts) =
@@ -280,7 +280,7 @@ impl EngineSettings {
             .and_then(ReasoningEffort::parse)
     }
 
-    pub(crate) fn scopes(&self) -> hya_engine::CatalogScopeCacheConfig {
+    pub(crate) fn scopes(&self) -> crate::engine::CatalogScopeCacheConfig {
         resolve_catalog_scope_cache(self.file.catalog_scopes.as_ref())
     }
 
@@ -396,7 +396,7 @@ pub(crate) enum CodeMode {
 
 impl CodeMode {
     /// The tool's name in a built-in agent's view.
-    pub(crate) const TOOL: &'static str = hya_code_mode::TOOL_NAME;
+    pub(crate) const TOOL: &'static str = crate::code_mode::TOOL_NAME;
 }
 
 /// Installed bundle selection from the active `config.toml`, after applying
@@ -507,7 +507,7 @@ pub(crate) fn expected_config_path() -> PathBuf {
 }
 
 fn default_config_path() -> PathBuf {
-    hya_version::paths::config_dir()
+    crate::version::paths::config_dir()
         .unwrap_or_else(|| PathBuf::from("~/.config/hya"))
         .join("config.toml")
 }
@@ -609,7 +609,7 @@ pub(super) fn resolve_mcp(file: &FileConfig) -> anyhow::Result<BTreeMap<String, 
     for (id, server) in &file.mcp {
         // The server key is the namespace segment of `mcp__{server}__{tool}`;
         // a malformed key would compose ambiguous or unusable tool names.
-        if !hya_plugin::mcp::bridge::valid_server_name(id) {
+        if !crate::plugin::mcp::bridge::valid_server_name(id) {
             anyhow::bail!(
                 "mcp server name `{id}` must contain only ASCII letters, digits, `-`, and `_`"
             );
@@ -622,7 +622,7 @@ pub(super) fn resolve_mcp(file: &FileConfig) -> anyhow::Result<BTreeMap<String, 
 }
 
 /// Resolve the live EventBus capacity: `HYA_EVENT_BUS_CAPACITY` if set and valid,
-/// otherwise the raised [`hya_engine::bus::DEFAULT_BUS_CAPACITY`]. A larger buffer keeps
+/// otherwise the raised [`crate::engine::bus::DEFAULT_BUS_CAPACITY`]. A larger buffer keeps
 /// 100+ concurrently-streaming subagents from lagging subscribers into a resync.
 #[must_use]
 pub(crate) fn resolve_event_bus_capacity() -> usize {
@@ -632,7 +632,7 @@ pub(crate) fn resolve_event_bus_capacity() -> usize {
     {
         return parsed;
     }
-    hya_engine::bus::DEFAULT_BUS_CAPACITY
+    crate::engine::bus::DEFAULT_BUS_CAPACITY
 }
 
 /// A role declaration accepts a model/alias or an ordered candidate list.
@@ -690,9 +690,9 @@ fn expand_role<'a>(
 /// absent fields keep the engine defaults.
 fn resolve_catalog_scope_cache(
     file: Option<&CatalogScopesFile>,
-) -> hya_engine::CatalogScopeCacheConfig {
-    let defaults = hya_engine::CatalogScopeCacheConfig::default();
-    hya_engine::CatalogScopeCacheConfig {
+) -> crate::engine::CatalogScopeCacheConfig {
+    let defaults = crate::engine::CatalogScopeCacheConfig::default();
+    crate::engine::CatalogScopeCacheConfig {
         max_directory_scopes: file
             .and_then(|f| f.directory_max)
             .unwrap_or(defaults.max_directory_scopes),
@@ -707,9 +707,9 @@ fn resolve_catalog_scope_cache(
 
 pub(crate) fn parse_plugin_config(
     raw: &str,
-) -> anyhow::Result<Vec<hya_plugin::config::PluginSpec>> {
+) -> anyhow::Result<Vec<crate::plugin::config::PluginSpec>> {
     let file = parse_config(raw)?;
-    let declarations = hya_plugin::config::merge(file.plugins.clone(), Vec::new());
+    let declarations = crate::plugin::config::merge(file.plugins.clone(), Vec::new());
     let mut specs = crate::app::plugins::resolve(file.plugins);
     let resolved = specs
         .iter()
@@ -736,11 +736,11 @@ fn resolve_token_accounting(context: Option<&ContextFile>) -> TokenAccountingMod
 
 /// `config.toml`'s `context.compact_max_context`, then
 /// `HYA_COMPACT_MAX_CONTEXT` (env wins); an invalid env value keeps the file's
-/// setting. Defaults to [`hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT`].
+/// setting. Defaults to [`crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT`].
 fn resolve_compact_max_context(context: Option<&ContextFile>) -> u32 {
     let file = context
         .and_then(|f| f.compact_max_context)
-        .unwrap_or(hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT);
+        .unwrap_or(crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT);
     std::env::var("HYA_COMPACT_MAX_CONTEXT")
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())

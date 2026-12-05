@@ -1,4 +1,4 @@
-//! `hya relay proxy`: a thin CLI around [`hya_relay::server::RelayServer`].
+//! `hya relay proxy`: a thin CLI around [`crate::relay_net::server::RelayServer`].
 //! Dispatched before any runtime composition because it needs no config,
 //! providers, or database.
 
@@ -6,14 +6,14 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Context as _;
-use hya_relay::proxy::{
+use crate::relay_net::proxy::{
     DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_ROOMS, DEFAULT_MAX_STREAMS_PER_ROOM,
     DEFAULT_STREAM_RATE_BYTES_PER_SEC, ProxyLimits,
 };
-use hya_relay::server::{
+use crate::relay_net::server::{
     DEFAULT_DRAIN_TIMEOUT, ForwardedHeader, RelayServer, RelayServerConfig, TlsFiles,
 };
+use anyhow::Context as _;
 
 /// Default `hya relay proxy` bind address.
 pub(crate) const DEFAULT_PROXY_BIND: &str = "0.0.0.0:8766";
@@ -79,7 +79,7 @@ impl ProxyArgs {
 
 fn parse_forwarded_header(text: &str) -> Result<ForwardedHeader, String> {
     text.parse()
-        .map_err(|error: hya_relay::server::UnknownForwardedHeader| error.to_string())
+        .map_err(|error: crate::relay_net::server::UnknownForwardedHeader| error.to_string())
 }
 
 /// Run `hya relay proxy` until SIGINT/SIGTERM, then drain and exit 0.
@@ -133,8 +133,8 @@ async fn shutdown_signal() {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use crate::relay_net::server::ForwardedHeader;
     use clap::Parser as _;
-    use hya_relay::server::ForwardedHeader;
 
     #[derive(clap::Parser)]
     struct TestCli {
@@ -150,10 +150,13 @@ mod tests {
     fn proxy_flags_defaults_overrides_and_rejections() {
         let def = parse("").unwrap().proxy;
         assert_eq!(def.bind.as_str(), "0.0.0.0:8766");
-        assert_eq!(def.limits(), hya_relay::proxy::ProxyLimits::default());
+        assert_eq!(
+            def.limits(),
+            crate::relay_net::proxy::ProxyLimits::default()
+        );
         assert_eq!(
             def.drain_timeout,
-            hya_relay::server::DEFAULT_DRAIN_TIMEOUT.as_secs()
+            crate::relay_net::server::DEFAULT_DRAIN_TIMEOUT.as_secs()
         );
         assert!(def.trust_forwarded.is_none() && def.tls().is_none());
 
@@ -176,12 +179,12 @@ mod tests {
         assert_eq!(custom.drain_timeout, 9);
         assert_eq!(
             custom.limits(),
-            hya_relay::proxy::ProxyLimits {
+            crate::relay_net::proxy::ProxyLimits {
                 max_rooms: 1,
                 max_streams_per_room: 2,
                 idle_timeout: std::time::Duration::from_secs(6),
                 stream_rate_bytes_per_sec: 7,
-                ..hya_relay::proxy::ProxyLimits::default()
+                ..crate::relay_net::proxy::ProxyLimits::default()
             }
         );
 

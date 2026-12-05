@@ -7,6 +7,7 @@
 mod backend;
 mod error;
 mod fake_llm;
+pub mod provider_test_support;
 mod scenario;
 
 pub use backend::{

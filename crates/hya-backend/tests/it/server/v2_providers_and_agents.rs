@@ -13,19 +13,19 @@ use axum::http::{Method, StatusCode};
 use hya_api::v2 as pb;
 use hya_backend::app::PersistentAgentModelControl;
 use hya_backend::app::agent_model_config::AgentModelConfigFiles;
-use hya_backend::server::{AppState, router};
-use hya_domain::{
-    AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
-};
-use hya_engine::{AgentModelConfiguration, AgentSpec, EventBus, SessionEngine};
-use hya_provider::{
+use hya_backend::engine::{AgentModelConfiguration, AgentSpec, EventBus, SessionEngine};
+use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, ModelCatalogSource, Provider, ProviderAuthState,
     ProviderCatalogResult, ProviderCatalogSnapshot, ProviderCatalogSource, ProviderCatalogState,
     ProviderError, ProviderModel, ProviderRouter, ReasoningEffort,
 };
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::{OwnerRunId, SessionStore};
-use hya_tool::{PermissionPlane, PermissionRules};
+use hya_backend::server::{AppState, router};
+use hya_backend::store::{OwnerRunId, SessionStore};
+use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
+    AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
+};
 use serde_json::{Value, json};
 
 use crate::server::harness::{
@@ -374,11 +374,11 @@ async fn agent_models_app(claimed: bool, config: &std::path::Path) -> axum::Rout
     let store = SessionStore::connect_memory().await.unwrap();
     let owner = OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
-    let runtime = support::test_runtime(Arc::new(hya_tool::ToolRegistry::default()));
+    let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()));
     let (perm, _) = PermissionPlane::new(PermissionRules::default());
     let engine = Arc::new(SessionEngine::new(
         store.clone(),
-        Arc::new(ProviderRouter::new().with(Arc::new(hya_provider::DevProvider::new()))),
+        Arc::new(ProviderRouter::new().with(Arc::new(hya_backend::provider::DevProvider::new()))),
         runtime.clone(),
         perm,
         EventBus::default(),
@@ -588,7 +588,7 @@ async fn reasoning_effort_variants_and_session_info_effort_sources() {
         SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new().with(Arc::new(EffortProvider(Arc::clone(&requests))))),
-            support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
+            support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
             perm,
             EventBus::default(),
         )
@@ -696,7 +696,7 @@ impl Provider for EchoAttributionProvider {
 
 #[tokio::test]
 async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_override() {
-    let runtime = support::test_runtime(Arc::new(hya_tool::ToolRegistry::default()));
+    let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()));
     runtime.publish_agent_model_configuration(AgentModelConfiguration {
         bundles: [(
             "hya/server-tests-build".into(),

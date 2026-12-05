@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use hya_domain::{MessageId, PermissionRequestId, SessionId, ToolCallId};
-use hya_tool::permission_batch::{ApprovalGroupKey, EffectClass};
-use hya_tool::{AskRequest, Decision};
+use crate::tool::permission_batch::{ApprovalGroupKey, EffectClass};
+use crate::tool::{AskRequest, Decision};
+use hya_native_v3_wire::domain::{MessageId, PermissionRequestId, SessionId, ToolCallId};
 use tokio_util::sync::CancellationToken;
 
 use super::{PendingPermission, PermissionRequests, tool_call_args, tool_correlation};
@@ -79,10 +79,10 @@ impl PermissionRequests {
 
     pub(super) async fn publish_batch(
         &self,
-        batch: hya_engine::StepApprovalBatch,
-        engine: &hya_engine::SessionEngine,
+        batch: crate::engine::StepApprovalBatch,
+        engine: &crate::engine::SessionEngine,
     ) {
-        let hya_engine::StepApprovalBatch {
+        let crate::engine::StepApprovalBatch {
             asks,
             finished,
             published,

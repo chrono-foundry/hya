@@ -38,7 +38,7 @@ const FIRST_LINE_DESCRIPTION_CHARS: usize = 100;
 
 /// The singular and plural command directories under the Hya config root.
 pub(super) fn user_command_roots() -> Vec<PathBuf> {
-    hya_version::paths::config_dir()
+    crate::version::paths::config_dir()
         .map(|dir| vec![dir.join("command"), dir.join("commands")])
         .unwrap_or_default()
 }
@@ -236,7 +236,7 @@ mod tests {
 
         let temp = std::env::temp_dir().join(format!(
             "hya-command-links-{}",
-            hya_domain::SessionId::new()
+            hya_native_v3_wire::domain::SessionId::new()
         ));
         let root = temp.join("project");
         let outside = temp.join("outside");

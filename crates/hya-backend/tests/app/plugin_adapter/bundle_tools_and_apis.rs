@@ -7,16 +7,18 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use hya_backend::app::plugin_adapter::{PluginHostAdapter, session_usage_reader};
-use hya_core::CoreError;
-use hya_domain::{MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
-use hya_engine::bundle_apis::{SessionUsageReport, UsageReport};
-use hya_engine::hooks::{NativeHook, NativeToolBeforeInput, NativeToolBeforeOutcome};
-use hya_engine::{ApiMethod, BundleApiProvider, BundleApiRequest, HostSessionReads, UsageScope};
-use hya_plugin::config::{PluginSpec, ProcessLaunch};
-use hya_plugin::messages::{ActivationLifecycle, ActivationMetadata, PluginKindWire};
-use hya_plugin::protocol::codes;
-use hya_plugin::{PluginHost, PluginStatus};
-use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, ToolError};
+use hya_backend::core_kernel::CoreError;
+use hya_backend::engine::bundle_apis::{SessionUsageReport, UsageReport};
+use hya_backend::engine::hooks::{NativeHook, NativeToolBeforeInput, NativeToolBeforeOutcome};
+use hya_backend::engine::{
+    ApiMethod, BundleApiProvider, BundleApiRequest, HostSessionReads, UsageScope,
+};
+use hya_backend::plugin::config::{PluginSpec, ProcessLaunch};
+use hya_backend::plugin::messages::{ActivationLifecycle, ActivationMetadata, PluginKindWire};
+use hya_backend::plugin::protocol::codes;
+use hya_backend::plugin::{PluginHost, PluginStatus};
+use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, ToolError};
+use hya_native_v3_wire::domain::{MessageId, SessionId, ToolCallId, ToolName, ToolSchema};
 use serde_json::{Value, json};
 
 use super::{ctx_with, host_info, py_spec};
@@ -49,7 +51,7 @@ impl HostSessionReads for FakeReads {
 
 struct FakeNested;
 
-impl hya_tool::NestedTools for FakeNested {
+impl hya_backend::tool::NestedTools for FakeNested {
     fn list(&self) -> Vec<ToolSchema> {
         vec![ToolSchema {
             name: ToolName::new("echo"),
@@ -64,7 +66,7 @@ impl hya_tool::NestedTools for FakeNested {
             match name {
                 "echo" => Ok(json!({"echo": input})),
                 "denied" => Err(ToolError::Permission(
-                    hya_tool::PermissionError::Unavailable,
+                    hya_backend::tool::PermissionError::Unavailable,
                 )),
                 "big" => Ok(json!("x".repeat(800 * 1024))),
                 _ => Err(ToolError::Other(format!("unknown tool: {name}"))),
@@ -210,7 +212,7 @@ async fn bundle_tool_and_api_capabilities_enforced_over_lease() {
         codes::INVALID_PARAMS
     );
 
-    ctx.nested = hya_tool::NestedToolPlane::new(Arc::new(FakeNested));
+    ctx.nested = hya_backend::tool::NestedToolPlane::new(Arc::new(FakeNested));
     let nested = tool.execute(&ctx, json!({"mode": "nested"})).await.unwrap();
     assert_eq!(
         nested["listed"]["result"],

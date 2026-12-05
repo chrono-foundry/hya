@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use hya_bundle::AgentRole;
+use hya_backend::bundle::AgentRole;
 
 use crate::support;
 

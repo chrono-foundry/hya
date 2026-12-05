@@ -2,16 +2,16 @@ use futures::future::BoxFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use hya_core::CoreError;
-use hya_engine::{
+use crate::core_kernel::CoreError;
+use crate::engine::{
     BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
     TurnBinding,
 };
-use hya_plugin::PluginContributionSet;
-use hya_plugin::config::{PluginSpec, ProcessLaunch};
-use hya_plugin::messages::{ActivationLifecycle, ActivationMetadata, PluginKindWire};
+use crate::plugin::PluginContributionSet;
+use crate::plugin::config::{PluginSpec, ProcessLaunch};
+use crate::plugin::messages::{ActivationLifecycle, ActivationMetadata, PluginKindWire};
 #[cfg(test)]
-use hya_tool::ResolvedTool;
+use crate::tool::ResolvedTool;
 #[cfg(test)]
 use tokio_util::sync::CancellationToken;
 
@@ -36,7 +36,7 @@ impl BundleSidecarEnvironment {
     #[cfg(test)]
     pub(crate) fn from_command(command: Vec<String>, staging_root: PathBuf) -> Self {
         Self {
-            io_tasks: hya_plugin::child_io::io_tasks::current(),
+            io_tasks: crate::plugin::child_io::io_tasks::current(),
             command: Some(command),
             staging_root,
             terminate_notify: None,
@@ -250,7 +250,7 @@ pub(crate) fn validate_bundle_sidecar_skills(
     })?;
     let resources = binding
         .bundle_catalog()
-        .bundle_resources(bundle_id, hya_bundle::ExportKind::Skill)
+        .bundle_resources(bundle_id, crate::bundle::ExportKind::Skill)
         .ok_or_else(|| {
             CoreError::Invalid(format!(
                 "bundle `{bundle_id}` has no prepared Skill namespace"
@@ -292,7 +292,7 @@ impl SidecarHandle for NotifySidecarHandle {
     fn tool_bindings(&self) -> Arc<[ResolvedTool]> {
         self.inner.tool_bindings()
     }
-    fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
+    fn hook_dispatcher(&self) -> Option<crate::engine::HookEntry> {
         self.inner.hook_dispatcher()
     }
 }

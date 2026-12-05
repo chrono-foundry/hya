@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 
+use crate::core_kernel::CoreError;
+use crate::engine::SessionEngine;
 use crate::server::ApiError;
 use anyhow::Context as _;
 use hya_api::v2 as pb;
-use hya_core::CoreError;
-use hya_engine::SessionEngine;
 
 use crate::app::config::{self, ConfigEditError, DiscoverMode, PendingCatalogDiscovery};
 
@@ -97,8 +97,8 @@ pub(crate) struct PreparedProviderPublication<'a> {
     manager: &'a ProviderManager,
     _guard: tokio::sync::MutexGuard<'a, Option<ModelsRevision>>,
     kinds: Arc<ProviderKinds>,
-    router: Arc<hya_provider::ProviderRouter>,
-    catalog: Arc<hya_provider::ProviderCatalogSnapshot>,
+    router: Arc<crate::provider::ProviderRouter>,
+    catalog: Arc<crate::provider::ProviderCatalogSnapshot>,
 }
 
 impl PreparedProviderPublication<'_> {
@@ -149,7 +149,7 @@ pub(crate) async fn persist_provider_upsert(
     discovery: Option<&config::DiscoveryResult>,
     kinds: &ProviderKinds,
 ) -> Result<(), ConfigEditError> {
-    if !hya_provider::valid_provider_id(id) || id == "hya" {
+    if !crate::provider::valid_provider_id(id) || id == "hya" {
         return Err(ConfigEditError::Invalid(format!(
             "invalid provider id `{id}`"
         )));

@@ -6,7 +6,6 @@ str_enum! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
     TokenAccountingMode { #[default] Auto => "auto", Provider => "provider", Estimate => "estimate" };
 }
-
 impl TokenAccountingMode {
     /// Parse a configuration or environment value.
     #[must_use]
@@ -20,12 +19,7 @@ impl TokenAccountingMode {
     }
 }
 
-/// Where a token count came from.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TokenSource {
-    /// Provider's reported prompt size plus trailing estimate.
-    Provider,
-    /// Local tokenizer estimate over the whole transcript.
-    Estimate,
+pub_enum! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
+    TokenSource { Provider, Estimate };
 }

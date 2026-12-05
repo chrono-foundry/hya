@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use hya_plugin::config::{PluginEntry, PluginSpec};
-use hya_plugin::manifest::Manifest;
-use hya_plugin::messages::PluginKindWire;
+use crate::plugin::config::{PluginEntry, PluginSpec};
+use crate::plugin::manifest::Manifest;
+use crate::plugin::messages::PluginKindWire;
 
 /// The project plugin directory of one Project root: `<root>/.hya/plugins`.
 #[must_use]
@@ -73,7 +73,7 @@ pub(crate) fn project_plugin_inputs(
                     .update(serde_json::to_vec(&entry.config).map_err(|error| error.to_string())?);
                 overrides.insert(id.clone(), entry.clone());
             }
-            let specs = hya_plugin::config::merge(overrides, vec![manifest]);
+            let specs = crate::plugin::config::merge(overrides, vec![manifest]);
             if specs.is_empty() {
                 return Ok(None);
             }
@@ -317,7 +317,7 @@ fn path_to_arg(path: &Path) -> String {
 }
 
 fn specs_from_config(config: BTreeMap<String, PluginEntry>) -> Vec<PluginSpec> {
-    hya_plugin::config::merge(config, Vec::new())
+    crate::plugin::config::merge(config, Vec::new())
 }
 
 /// Fold one root's project plugin inputs into `hasher`: the plugin
@@ -370,8 +370,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use hya_plugin::config::PluginEntry;
-    use hya_plugin::messages::PluginKindWire;
+    use crate::plugin::config::PluginEntry;
+    use crate::plugin::messages::PluginKindWire;
 
     fn entry(enabled: bool, command: Vec<String>) -> PluginEntry {
         PluginEntry {

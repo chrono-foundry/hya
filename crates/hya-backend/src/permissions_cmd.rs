@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use crate::app::config::{self, PermissionRuleScope, PermissionsStore, ProjectTrust, RuleBucket};
 use anyhow::Context as _;
 use clap::{Subcommand, ValueEnum};
+use hya_api::sdk::{Sdk, SdkError};
 use hya_api::v2::{ApprovalScope, PageRequest};
-use hya_domain::{SessionId, permission::PermissionGrantScope};
-use hya_sdk::{Sdk, SdkError};
+use hya_native_v3_wire::domain::{SessionId, permission::PermissionGrantScope};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -184,7 +184,7 @@ pub(crate) async fn permissions(command: PermissionsCommand, db: &str) -> anyhow
             let trust = config::effective_roots_trust(&permissions, &roots);
             let effective_trust = if trust.has_blocked || view.trust == Some(ProjectTrust::None) {
                 ProjectTrust::None
-            } else if hya_engine::catalog_scope::trusted_workdir(
+            } else if crate::engine::catalog_scope::trusted_workdir(
                 &view.canonical_path,
                 &roots,
                 &trust.trusted_all_roots,
@@ -335,7 +335,7 @@ async fn live_grants(sdk: &Sdk, session: SessionId) -> anyhow::Result<Option<Vec
 
 async fn offline_grants(db: &str, session: SessionId) -> anyhow::Result<Vec<Value>> {
     let session_text = session.to_string();
-    let store = hya_store::SessionStore::connect_read_only(db)
+    let store = crate::store::SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
     Ok(store

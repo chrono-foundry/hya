@@ -620,7 +620,7 @@ pub(crate) enum AttachTarget {
     Relay {
         source: crate::bridge::LinkSource,
         ca: Option<PathBuf>,
-        transport: Option<hya_relay::link::Transport>,
+        transport: Option<crate::relay_net::link::Transport>,
     },
 }
 
@@ -664,7 +664,7 @@ pub(crate) fn merge_model_effort(
     else {
         return Ok(model);
     };
-    hya_provider::ReasoningEffort::parse(&effort)
+    crate::provider::ReasoningEffort::parse(&effort)
         .ok_or_else(|| anyhow::anyhow!("invalid effort `{effort}`"))?;
     let Some(model) = model else {
         anyhow::bail!("--effort requires --model");

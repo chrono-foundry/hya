@@ -12,21 +12,21 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::stream;
-use hya_core::CoreError;
-use hya_core::kernel::{self, View, request::AttachmentData};
-use hya_domain::{
-    AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, PartProjection,
-    Projection, Role, SessionId, ToolCallId, ToolName,
-};
-use hya_engine::hooks::{NativeChatParamsInput, NativeModelFallbackInput};
-use hya_engine::{AgentSpec, EventBus, ModelFailureClass, NativeHook, SessionEngine};
-use hya_provider::{
+use hya_backend::core_kernel::CoreError;
+use hya_backend::core_kernel::kernel::{self, View, request::AttachmentData};
+use hya_backend::engine::hooks::{NativeChatParamsInput, NativeModelFallbackInput};
+use hya_backend::engine::{AgentSpec, EventBus, ModelFailureClass, NativeHook, SessionEngine};
+use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
 };
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
+    AgentName, Event, FinishReason, Message, MessageId, ModelRef, Part, PartId, PartProjection,
+    Projection, Role, SessionId, ToolCallId, ToolName,
+};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -99,7 +99,7 @@ impl Provider for ScriptedRetryProvider {
                 RetryItem::BilledReasoning => out.extend(
                     FakeProvider::materialize(
                         &[
-                            FakeStep::Usage(hya_domain::TokenUsage {
+                            FakeStep::Usage(hya_native_v3_wire::domain::TokenUsage {
                                 output: 2,
                                 reasoning: 2,
                                 ..Default::default()
@@ -636,17 +636,17 @@ impl NativeHook for FallbackHook {
     fn id(&self) -> &str {
         "FallbackHook"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
         &[
-            hya_tool::host_runtime::HookPoint::ChatParams,
-            hya_tool::host_runtime::HookPoint::ModelFallback,
+            hya_backend::tool::host_runtime::HookPoint::ChatParams,
+            hya_backend::tool::host_runtime::HookPoint::ModelFallback,
         ]
     }
 
     fn chat_params<'a>(
         &'a self,
         input: NativeChatParamsInput,
-    ) -> BoxFuture<'a, Result<serde_json::Value, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<serde_json::Value, hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             let mut params = input.params;
             if self.expand_request {
@@ -659,7 +659,7 @@ impl NativeHook for FallbackHook {
     fn model_fallback<'a>(
         &'a self,
         input: NativeModelFallbackInput,
-    ) -> BoxFuture<'a, Result<Option<ModelRef>, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<Option<ModelRef>, hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             let attempt = input.attempt;
             self.consults.lock().unwrap().push(input);

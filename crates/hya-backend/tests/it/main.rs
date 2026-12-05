@@ -5,6 +5,7 @@ mod bare_launch;
 mod bare_runtime;
 mod break_glass;
 mod bridge_cli;
+mod bundle;
 mod bundle_api;
 mod bundle_cli;
 mod bundle_tooling;
@@ -19,9 +20,12 @@ mod installed_cli;
 mod loop_cli;
 mod lsp_runtime;
 mod permissions_cli;
+mod plugin;
 mod profiles;
+mod provider;
 mod provider_cli;
 mod proxy_cli;
+mod relay;
 mod relay_doctor;
 mod release_install;
 mod serve_daemon;
@@ -30,6 +34,8 @@ mod serve_lock;
 mod serve_relay;
 mod server;
 mod sessions_cli;
+mod store;
+mod tool;
 mod workflow_cli;
 
 #[test]
@@ -44,10 +50,10 @@ fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let info: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    assert_eq!(info["hya_version"], hya_version::VERSION);
-    assert_eq!(info["target"], hya_version::TARGET);
-    assert_eq!(info["abi_major"], hya_tool_loader::ABI_VERSION_V3);
-    for &(interface, id, revision) in hya_tool_loader::ABI_V3_REVISIONS {
+    assert_eq!(info["hya_version"], hya_backend::version::VERSION);
+    assert_eq!(info["target"], hya_backend::version::TARGET);
+    assert_eq!(info["abi_major"], hya_backend::tool_loader::ABI_VERSION_V3);
+    for &(interface, id, revision) in hya_backend::tool_loader::ABI_V3_REVISIONS {
         assert_eq!(info["interfaces"][interface], id);
         assert_eq!(info["revisions"][interface], revision);
     }
@@ -58,7 +64,7 @@ fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
     let ledger: hya_native_v3_wire::lifecycle::Ledger =
         serde_json::from_str(hya_native_v3_wire::lifecycle::LEDGER)?;
     assert_eq!(table.len(), ledger.interfaces.len());
-    let host_minor = semver::Version::parse(hya_version::VERSION)?.minor;
+    let host_minor = semver::Version::parse(hya_backend::version::VERSION)?.minor;
     for (row, interface) in table.iter().zip(&ledger.interfaces) {
         assert_eq!(row["name"], interface.name);
         assert_eq!(row["id"], interface.id);
@@ -101,7 +107,7 @@ fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
     assert!(
         stdout
             .lines()
-            .any(|line| line == format!("abi_semver={}", hya_version::ABI_VERSION))
+            .any(|line| line == format!("abi_semver={}", hya_backend::version::ABI_VERSION))
     );
     assert!(stdout.contains("INTRODUCED  DEPRECATED  REMOVE AFTER  STATUS"));
     for interface in &ledger.interfaces {

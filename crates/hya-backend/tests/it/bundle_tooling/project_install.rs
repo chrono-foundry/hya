@@ -12,11 +12,11 @@ use hya_backend::app::bundle_registry::{
     BundleInstallAction, BundleRegistryError, NamespaceInstallPolicy,
 };
 use hya_backend::app::project_bundles::{ProjectBundleError, load_project_bundles};
+use hya_backend::bundle::SourceFile;
 use hya_backend::bundle_tooling::project_install::{
     install_project_bundle, plan_project_install, project_bundles, remove_project_bundle,
 };
-use hya_bundle::SourceFile;
-use hya_engine::RuntimeCatalogRefresh as _;
+use hya_backend::engine::RuntimeCatalogRefresh as _;
 
 const DENY: NamespaceInstallPolicy = NamespaceInstallPolicy::DenyConflicts;
 const OVERWRITE: NamespaceInstallPolicy = NamespaceInstallPolicy::OverwriteConflicts;
@@ -205,8 +205,8 @@ async fn installed_project_bundle_reaches_only_its_project_scope() {
     )
     .unwrap();
 
-    let runtime = Arc::new(hya_engine::RuntimeRegistry::new(
-        hya_tool::ToolRegistry::default(),
+    let runtime = Arc::new(hya_backend::engine::RuntimeRegistry::new(
+        hya_backend::tool::ToolRegistry::default(),
         hya_backend::app::builtin_agent_catalog().unwrap(),
     ));
     let config = root.join("config.toml");
@@ -220,8 +220,8 @@ async fn installed_project_bundle_reaches_only_its_project_scope() {
         hya_backend::app::InstalledBundleRefresh::new(root.join("registry.db"))
             .with_config_file(config),
     ));
-    let scope = hya_engine::CatalogScope::Project {
-        id: hya_domain::ProjectId::new(),
+    let scope = hya_backend::engine::CatalogScope::Project {
+        id: hya_native_v3_wire::domain::ProjectId::new(),
         roots: vec![other.clone(), root.clone()],
     };
     refresh.refresh_if_changed(&runtime).await.unwrap();

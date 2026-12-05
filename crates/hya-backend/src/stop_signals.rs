@@ -5,9 +5,9 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use crate::app::BuiltSessionEngine;
+use crate::store::SessionStore;
 use anyhow::Context as _;
-use hya_domain::{FinishCause, SessionId};
-use hya_store::SessionStore;
+use hya_native_v3_wire::domain::{FinishCause, SessionId};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
@@ -72,7 +72,7 @@ impl StopSignals {
             _ = self.interrupt.recv() => {
                 eprintln!("hya: interrupted again; exiting without finishing the drain");
                 let _ = std::io::stdout().flush();
-                hya_tool::deadline::shutdown_background_jobs().await;
+                crate::tool::deadline::shutdown_background_jobs().await;
                 store.drain_and_report_exit(Duration::ZERO).await;
                 std::process::exit(StopSignal::Interrupt.exit_code());
             }
@@ -95,7 +95,7 @@ impl StopSignals {
                     eprintln!("hya: interrupted again; exiting without finishing the drain");
                 }
                 let _ = std::io::stdout().flush();
-                hya_tool::deadline::shutdown_background_jobs().await;
+                crate::tool::deadline::shutdown_background_jobs().await;
                 store.drain_and_report_exit(Duration::ZERO).await;
                 exit_stopped(sig);
             }
@@ -111,12 +111,12 @@ impl StopSignals {
         self.finish_with_store_report(
             store,
             already_stopped,
-            hya_tool::deadline::shutdown_background_jobs(),
+            crate::tool::deadline::shutdown_background_jobs(),
         )
         .await;
     }
 
-    /// Drain pending appends up to [`hya_store::EXIT_DRAIN_TIMEOUT`] and emit the exit report
+    /// Drain pending appends up to [`crate::store::EXIT_DRAIN_TIMEOUT`] and emit the exit report
     /// while watching `SIGINT` and `SIGTERM` for immediate report-and-exit.
     pub(crate) async fn drain_store_on_exit(
         &mut self,
@@ -126,7 +126,7 @@ impl StopSignals {
         self.finish_with_store_report(
             store,
             already_stopped,
-            store.drain_and_report_exit(hya_store::EXIT_DRAIN_TIMEOUT),
+            store.drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT),
         )
         .await;
     }
@@ -171,7 +171,7 @@ pub(crate) async fn start_headless_with_signals(
         res = crate::startup::HeadlessSession::start(store.clone(), flags, session) => {
             if res.is_err() {
                 signals.finish_with_store_report(
-                    &store, false, hya_tool::deadline::shutdown_background_jobs(),
+                    &store, false, crate::tool::deadline::shutdown_background_jobs(),
                 ).await;
             }
             return res;
@@ -180,7 +180,7 @@ pub(crate) async fn start_headless_with_signals(
     };
     eprintln!("hya: stopping — draining store before exit");
     signals.drain_store_on_exit(&store, true).await;
-    hya_tool::deadline::shutdown_background_jobs().await;
+    crate::tool::deadline::shutdown_background_jobs().await;
     exit_stopped(stop);
 }
 
@@ -206,7 +206,7 @@ pub(crate) async fn run_until_stopped<T>(
             let (output, drained, ()) = tokio::join!(
                 &mut work,
                 built.drain(stop.cause()),
-                hya_tool::deadline::shutdown_background_jobs(),
+                crate::tool::deadline::shutdown_background_jobs(),
             );
             (output, drained)
         })
@@ -230,11 +230,11 @@ pub(crate) fn exit_if_stopped(stop: Option<StopSignal>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool_loader::{CallOptions, Payload};
     use hya_native_v3_wire::{
         dispatch, ffi,
         wire::host::{RegisterJobRequest, RegisterJobResponse},
     };
-    use hya_tool_loader::{CallOptions, Payload};
     use std::process::Stdio;
 
     #[tokio::test]
@@ -334,17 +334,17 @@ mod tests {
         let store = SessionStore::connect_memory().await?;
         let mut signals = StopSignals::install()?;
 
-        let bundle = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
+        let bundle = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
             "stop-signals-fixture",
             vec![
-                hya_bundle::SourceFile::new(
+                crate::bundle::SourceFile::new(
                     "bundle.yaml",
                     "kind: Bundle\nschema_version: 2\nidentity: {id: acme/stop-test, version: 1.0.0, publisher: acme}\nruntime: {kind: native, abi_version: 3, library: jobs.so, required_interfaces: [{interface_id: 9, min_revision: 2}]}\n",
                 ),
-                hya_bundle::SourceFile::new("jobs.so", std::fs::read(lib)?),
+                crate::bundle::SourceFile::new("jobs.so", std::fs::read(lib)?),
             ],
         ))?;
-        let loaded = hya_tool_loader::load_bundle_v3(&bundle.bundles()[0])?;
+        let loaded = crate::tool_loader::load_bundle_v3(&bundle.bundles()[0])?;
         let reply = loaded
             .client()
             .invoke(

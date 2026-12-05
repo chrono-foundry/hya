@@ -5,7 +5,7 @@ use std::io::Write as _;
 
 use anyhow::Context as _;
 use clap::Subcommand;
-use hya_domain::{SessionId, session_archive_event};
+use hya_native_v3_wire::domain::{SessionId, session_archive_event};
 
 use crate::db_writer::{self, Writer};
 
@@ -84,7 +84,7 @@ struct SessionRow {
 }
 
 async fn collect_rows(db: &str, listing: Listing) -> anyhow::Result<Vec<SessionRow>> {
-    let store = hya_store::SessionStore::connect_read_only(db)
+    let store = crate::store::SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
     let mut sessions = store.list_sessions().await.context("list sessions")?;
@@ -168,7 +168,7 @@ async fn render_list(db: &str, listing: Listing) -> anyhow::Result<String> {
 
 async fn events(db: &str, id: &str) -> anyhow::Result<()> {
     let session: SessionId = id.parse().context("parse session id")?;
-    let store = hya_store::SessionStore::connect_read_only(db)
+    let store = crate::store::SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
     let envelopes = store.replay(session).await.context("replay session")?;
@@ -197,7 +197,7 @@ async fn set_archived(db: &str, id: &str, archived: bool) -> anyhow::Result<()> 
         Writer::Direct(store) => {
             let mut signals = crate::stop_signals::StopSignals::install()?;
             let work = async {
-                store.claim_runtime_owner(hya_store::OwnerRunId::new())?;
+                store.claim_runtime_owner(crate::store::OwnerRunId::new())?;
                 let projection = store.read_projection_shared(session).await?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -236,7 +236,7 @@ async fn update_through_server(
     session: SessionId,
     archived: bool,
 ) -> anyhow::Result<()> {
-    hya_sdk::Sdk::for_local_daemon(url.trim_end_matches('/'), "")?
+    hya_api::sdk::Sdk::for_local_daemon(url.trim_end_matches('/'), "")?
         .update_session(hya_api::v2::UpdateSessionRequest {
             session: session.to_string(),
             archived: Some(archived),
@@ -244,7 +244,7 @@ async fn update_through_server(
         })
         .await
         .map_err(|error| match error {
-            hya_sdk::SdkError::Api { message, .. } => anyhow::anyhow!("{message}: {session}"),
+            hya_api::sdk::SdkError::Api { message, .. } => anyhow::anyhow!("{message}: {session}"),
             error => anyhow::Error::new(error).context(format!("reach the hya server at {url}")),
         })?;
     Ok(())
@@ -253,8 +253,8 @@ async fn update_through_server(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use hya_domain::{AgentName, Event, ModelRef};
-    use hya_store::SessionStore;
+    use crate::store::SessionStore;
+    use hya_native_v3_wire::domain::{AgentName, Event, ModelRef};
 
     use super::*;
 
@@ -278,7 +278,7 @@ mod tests {
                     model: ModelRef::new("fake"),
                     workdir: "/tmp".into(),
                     project: None,
-                    kind: hya_domain::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 },
             )
             .await

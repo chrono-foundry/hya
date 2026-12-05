@@ -1,5 +1,4 @@
 //! `hya-api` — the hya v2 dual-protocol contract crate.
-
 #![deny(missing_docs)]
 
 pub mod cursor;
@@ -7,11 +6,12 @@ pub mod error;
 pub mod protobuf;
 #[path = "../../hya-native-v3-wire/src/protojson.rs"]
 pub(crate) mod protojson;
+#[allow(missing_docs)]
+pub mod sdk;
 
 /// Generated protobuf code for the `hya.v2` contract.
 pub mod generated {
     #![allow(missing_docs, clippy::all)]
-
     /// The `hya` proto package.
     pub mod hya {
         /// The `hya.v2` proto package and canonical protojson serde impls.
@@ -21,7 +21,6 @@ pub mod generated {
         }
     }
 }
-
 pub use generated::hya::v2;
 
 #[cfg(test)]

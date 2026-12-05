@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // allow: SIZE_OK - pending permission state, HTTP views, and SSE payloads share one owner.
-use hya_domain::{
+use crate::store::{SessionStore, StoreError};
+use crate::tool::permission_batch::{ApprovalGroupKey, EffectClass};
+use crate::tool::{Action, AskRequest, Decision, PermissionPlane, RememberScope, Resource};
+use hya_native_v3_wire::domain::{
     Envelope, Event, MessageId, PartProjection, SessionId, ToolCallId, ToolPartState,
 };
-use hya_store::{SessionStore, StoreError};
-use hya_tool::permission_batch::{ApprovalGroupKey, EffectClass};
-use hya_tool::{Action, AskRequest, Decision, PermissionPlane, RememberScope, Resource};
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
@@ -96,7 +96,7 @@ impl PermissionRequests {
     pub(crate) fn spawn(
         mut rx: mpsc::UnboundedReceiver<AskRequest>,
         store: SessionStore,
-        engine: Option<Arc<hya_engine::SessionEngine>>,
+        engine: Option<Arc<crate::engine::SessionEngine>>,
         handlers: &ServerHandlers,
     ) -> Self {
         let mut requests = Self::new(store.clone());
@@ -128,7 +128,7 @@ impl PermissionRequests {
                     event = async { turn_events.as_mut().unwrap_or_else(|| unreachable!("enabled event receiver")).recv().await }, if turn_events.is_some() => {
                         match event {
                             Ok(event) => {
-                                if let Event::MessageFinished { session, message, role: hya_domain::Role::Assistant, .. } = event.event {
+                                if let Event::MessageFinished { session, message, role: hya_native_v3_wire::domain::Role::Assistant, .. } = event.event {
                                     bridge.finish_message(session, message).await;
                                 }
                             }
@@ -291,7 +291,7 @@ impl PermissionRequests {
                     None
                 } else {
                     let id = project
-                        .parse::<hya_domain::ProjectId>()
+                        .parse::<hya_native_v3_wire::domain::ProjectId>()
                         .map_err(|_| V2Error::internal("invalid permission grant project ID"))?;
                     let project = self.store.get_project(id).await?.ok_or_else(|| {
                         V2Error::not_found("permission grant project no longer exists")
@@ -301,14 +301,16 @@ impl PermissionRequests {
                         .with_projection(session, |p| p.session.workdir.clone())
                         .await?;
                     let workdir = projection.as_deref().and_then(|dir| {
-                        hya_engine::catalog_scope::canonical_project_path(std::path::Path::new(dir))
-                            .ok()
+                        crate::engine::catalog_scope::canonical_project_path(std::path::Path::new(
+                            dir,
+                        ))
+                        .ok()
                     });
                     let root = project
                         .roots
                         .iter()
                         .filter_map(|root| {
-                            let canonical = hya_engine::catalog_scope::canonical_project_path(
+                            let canonical = crate::engine::catalog_scope::canonical_project_path(
                                 std::path::Path::new(root),
                             )
                             .ok()?;
@@ -386,10 +388,10 @@ impl PermissionRequests {
             }
             let event = Event::PermissionGrantIssued {
                 session,
-                grant: hya_domain::permission::PermissionGrant {
+                grant: hya_native_v3_wire::domain::permission::PermissionGrant {
                     id: id.to_owned(),
-                    source: hya_domain::permission::PermissionSource::User,
-                    scope: hya_domain::permission::PermissionGrantScope::Always,
+                    source: hya_native_v3_wire::domain::permission::PermissionSource::User,
+                    scope: hya_native_v3_wire::domain::permission::PermissionGrantScope::Always,
                     pattern: entry
                         .group
                         .key
@@ -449,7 +451,7 @@ impl PermissionRequests {
     /// Resolve asks in the updated tree only when the new policy decides them.
     pub(crate) async fn reevaluate_tree(
         &self,
-        engine: &hya_engine::SessionEngine,
+        engine: &crate::engine::SessionEngine,
         root: SessionId,
     ) {
         self.reevaluate_tree_before_apply(engine, root, std::future::ready(()))
@@ -458,7 +460,7 @@ impl PermissionRequests {
 
     async fn reevaluate_tree_before_apply(
         &self,
-        engine: &hya_engine::SessionEngine,
+        engine: &crate::engine::SessionEngine,
         root: SessionId,
         before_apply: impl Future<Output = ()>,
     ) {
@@ -522,7 +524,7 @@ impl PermissionRequests {
     pub(crate) async fn list_saved(
         &self,
         project_id: Option<&str>,
-    ) -> Result<Vec<hya_store::SavedPermission>, StoreError> {
+    ) -> Result<Vec<crate::store::SavedPermission>, StoreError> {
         self.saved.list(project_id).await
     }
 
@@ -531,7 +533,7 @@ impl PermissionRequests {
     pub(crate) async fn remove_saved(
         &self,
         id: &str,
-        plane: &hya_tool::PermissionPlane,
+        plane: &crate::tool::PermissionPlane,
     ) -> Result<(), StoreError> {
         self.saved.remove(id, plane).await
     }
@@ -541,7 +543,7 @@ impl PermissionRequests {
     /// to planes scoped to that Project.
     pub(crate) async fn restore_saved(
         &self,
-        plane: &hya_tool::PermissionPlane,
+        plane: &crate::tool::PermissionPlane,
         with_control: bool,
     ) -> Result<usize, StoreError> {
         let mut restored = 0;
@@ -579,7 +581,7 @@ async fn lineage_root(store: &SessionStore, session: SessionId) -> Option<Sessio
 }
 
 async fn reevaluate(
-    engine: &hya_engine::SessionEngine,
+    engine: &crate::engine::SessionEngine,
     session: SessionId,
     action: Action,
     resource: &Resource,
@@ -807,8 +809,8 @@ fn validate_savable_grant(action: &Action, pattern: &str) -> Result<(), V2Error>
             "this subject cannot be saved as an exact permission rule; choose Allow Once",
         ));
     }
-    let rule = hya_tool::format_rule_for_grant(action.clone(), pattern);
-    hya_tool::ParsedRule::parse(&rule).map_err(|error| {
+    let rule = crate::tool::format_rule_for_grant(action.clone(), pattern);
+    crate::tool::ParsedRule::parse(&rule).map_err(|error| {
         V2Error::invalid_argument(format!(
             "this subject cannot be saved as a permission rule; choose Allow Once ({error})"
         ))
@@ -829,24 +831,26 @@ fn decision(reply: PermissionReply, message: Option<String>) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::{ExactSubject, PermissionTarget, RememberScope};
     use futures::future::BoxFuture;
-    use hya_domain::PermissionRequestId;
-    use hya_tool::{ExactSubject, PermissionTarget, RememberScope};
+    use hya_native_v3_wire::domain::PermissionRequestId;
 
     #[tokio::test]
     async fn switching_to_manual_discards_a_delayed_yolo_sweep()
     -> Result<(), Box<dyn std::error::Error>> {
-        use hya_domain::{AgentName, ModelRef, SessionKind};
-        use hya_engine::{AgentCatalog, CreateSession, EventBus, RuntimeRegistry, SessionEngine};
-        use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
+        use crate::engine::{
+            AgentCatalog, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
+        };
+        use crate::tool::{PermissionPlane, PermissionRules, ToolRegistry};
+        use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
 
         let store = SessionStore::connect_memory().await?;
         let catalog = Arc::new(AgentCatalog::new(Arc::new(
-            hya_bundle::BundleCatalog::from_prepared(&[])?,
+            crate::bundle::BundleCatalog::from_prepared(&[])?,
         ))?);
         let engine = SessionEngine::new(
             store.clone(),
-            Arc::new(hya_provider::ProviderRouter::new()),
+            Arc::new(crate::provider::ProviderRouter::new()),
             Arc::new(RuntimeRegistry::from_snapshot(
                 ToolRegistry::default().snapshot(),
                 catalog,
@@ -857,7 +861,7 @@ mod tests {
         let root = engine
             .create(CreateSession {
                 parent: None,
-                agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                agent: AgentName::new(crate::engine::BARE_AGENT_ID),
                 model: ModelRef::new("hya/offline"),
                 workdir: ".".into(),
                 project: None,
@@ -948,7 +952,7 @@ mod tests {
         fn set_project_trust<'a>(
             &'a self,
             _path: &'a std::path::Path,
-            _trust: hya_tool::ProjectTrust,
+            _trust: crate::tool::ProjectTrust,
         ) -> BoxFuture<'a, Result<std::path::PathBuf, String>> {
             Box::pin(async { Err("unused".into()) })
         }
@@ -976,7 +980,7 @@ mod tests {
         fn add_remembered_grant<'a>(
             &'a self,
             _project_root: Option<&'a std::path::Path>,
-            _action: hya_tool::Action,
+            _action: crate::tool::Action,
             _rule: &'a str,
             _pattern: &'a str,
         ) -> BoxFuture<'a, Result<(), String>> {
@@ -1108,13 +1112,13 @@ mod tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod shutdown_order_tests {
     use super::*;
+    use crate::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+    use crate::provider::ProviderRouter;
+    use crate::provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
+    use crate::provider_test_support::{FakeProvider, FakeStep};
+    use crate::tool::{Mode, PermissionPlane, PermissionRules, Rule};
     use axum::{body::Body, http::Request};
-    use hya_domain::{AgentName, FinishCause, FinishReason, ModelRef, Role};
-    use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-    use hya_provider::ProviderRouter;
-    use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
-    use hya_provider_test_support::{FakeProvider, FakeStep};
-    use hya_tool::{Mode, PermissionPlane, PermissionRules, Rule};
+    use hya_native_v3_wire::domain::{AgentName, FinishCause, FinishReason, ModelRef, Role};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tower::ServiceExt;
@@ -1172,7 +1176,7 @@ mod shutdown_order_tests {
                 SessionStore::connect_memory().await.unwrap(),
                 Arc::new(ProviderRouter::new().with(provider.clone())),
                 crate::server::test_support::test_runtime(Arc::new(
-                    hya_tool::ToolRegistry::default(),
+                    crate::tool::ToolRegistry::default(),
                 )),
                 permission,
                 EventBus::default(),
@@ -1188,7 +1192,7 @@ mod shutdown_order_tests {
                 .create(CreateSession {
                     parent: None,
                     project: None,
-                    kind: hya_domain::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                     agent: agent.name.clone(),
                     model: agent.model.clone(),
                     workdir: agent.workdir.to_string_lossy().into_owned(),

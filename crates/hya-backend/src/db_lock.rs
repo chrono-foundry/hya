@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::server::ShutdownReason;
-use hya_store::DatabasePaths;
+use crate::store::DatabasePaths;
 use serde::{Deserialize, Serialize};
 
 /// `hya server`'s exit status when another process holds the database
@@ -64,7 +64,7 @@ fn auto_transport() -> String {
 pub(crate) fn paths(db: &str) -> Option<DatabasePaths> {
     // Best-effort paths for optional log/relay display. Ownership callers use
     // the fallible store resolver directly so filesystem errors surface.
-    hya_store::database_paths(db).ok().flatten()
+    crate::store::database_paths(db).ok().flatten()
 }
 
 /// Discovery lifecycle held inside the store runtime-owner claim.
@@ -106,7 +106,7 @@ impl Busy {
 
 /// Create discovery state only after the store's runtime-owner claim succeeds.
 pub(crate) fn owned_metadata(db: &str) -> std::io::Result<Option<DbLock>> {
-    let Some(paths) = hya_store::database_paths(db)? else {
+    let Some(paths) = crate::store::database_paths(db)? else {
         return Ok(None);
     };
     Ok(Some(DbLock {
@@ -119,7 +119,7 @@ pub(crate) fn owned_metadata(db: &str) -> std::io::Result<Option<DbLock>> {
 pub(crate) fn holder(db: &str) -> std::io::Result<Option<Busy>> {
     use std::fs::TryLockError;
     use std::io::Read as _;
-    let Some(paths) = hya_store::database_paths(db)? else {
+    let Some(paths) = crate::store::database_paths(db)? else {
         return Ok(None);
     };
     let mut options = std::fs::OpenOptions::new();
@@ -364,7 +364,7 @@ mod tests {
         fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "hya-dblock-{name}-{}",
-                hya_domain::SessionId::new()
+                hya_native_v3_wire::domain::SessionId::new()
             ));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir.canonicalize().unwrap())
@@ -481,7 +481,9 @@ mod tests {
             r#"{"url":"http://127.0.0.1:1","pid":1,"version":"0","startedAt":1}"#,
         )
         .unwrap();
-        let _store = hya_store::SessionStore::connect_runtime(&db).await.unwrap();
+        let _store = crate::store::SessionStore::connect_runtime(&db)
+            .await
+            .unwrap();
         assert!(!stale.exists());
     }
 

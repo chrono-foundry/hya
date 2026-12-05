@@ -9,10 +9,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
-struct NativePolicy {
-    tools: Vec<NativeTool>,
-}
-#[derive(Deserialize)]
 struct NativeTool {
     name: String,
 }
@@ -28,7 +24,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
     let [src, out] = args.as_slice() else {
         bail!("usage: cargo run -p xtask -- package-bundle <source-directory> <output.hyabundle>");
     };
-    pack(hya()?, src.as_ref(), out.as_ref())
+    pack(src.as_ref(), out.as_ref())
 }
 
 pub fn run_native_library(args: Vec<String>) -> Result<()> {
@@ -37,44 +33,31 @@ pub fn run_native_library(args: Vec<String>) -> Result<()> {
             "usage: cargo run -p xtask -- package-native-tool-library <source-directory> <built-library> <output.hyabundle>"
         );
     };
-    let staged = stage_native_library(src.as_ref(), lib.as_ref())?;
-    pack(hya()?, staged.path(), out.as_ref())
+    pack(
+        stage_native_library(src.as_ref(), lib.as_ref())?.path(),
+        out.as_ref(),
+    )
 }
 
-fn hya() -> Result<Command> {
+fn pack(source: &Path, output: &Path) -> Result<()> {
     let sibling = std::env::current_exe()?.with_file_name("hya");
-    if sibling.is_file() {
-        return Ok(Command::new(sibling));
-    }
-    let mut cargo = Command::new("cargo");
-    cargo
-        .args(["run", "--quiet", "--manifest-path"])
-        .arg(crate::root().join("Cargo.toml"))
-        .args(["-p", "hya-backend", "--bin", "hya"]);
-    if !cfg!(debug_assertions) {
-        cargo.arg("--release");
-    }
-    cargo.arg("--");
-    Ok(cargo)
-}
-
-fn pack(mut hya: Command, source: &Path, output: &Path) -> Result<()> {
-    let status = hya
-        .args(["bundle", "pack"])
-        .arg(source)
-        .arg(output)
-        .status()
-        .context("run hya bundle pack")?;
-    ensure!(status.success(), "hya bundle pack exited {status}");
-    Ok(())
+    let mut cmd = if sibling.is_file() {
+        Command::new(sibling)
+    } else {
+        crate::cargo_run(&["-p", "hya-backend", "--bin", "hya"])
+    };
+    crate::run_status(
+        cmd.args(["bundle", "pack"]).arg(source).arg(output),
+        "hya bundle pack",
+    )
 }
 
 fn stage_native_library(source: &Path, library: &Path) -> Result<tempfile::TempDir> {
     let mut manifest: Value =
         serde_norway::from_slice(&std::fs::read(source.join("bundle.yaml"))?)?;
-    let exposure_tools = if source.join("exposure.yaml").is_file() {
-        let p: NativePolicy =
-            serde_norway::from_slice(&std::fs::read(source.join("exposure.yaml"))?)?;
+    let exp_path = source.join("exposure.yaml");
+    let exposure = if exp_path.is_file() {
+        let p: ToolHeader = serde_norway::from_slice(&std::fs::read(exp_path)?)?;
         ensure!(
             !p.tools.is_empty(),
             "native tool-family policy has no tools"
@@ -83,7 +66,6 @@ fn stage_native_library(source: &Path, library: &Path) -> Result<tempfile::TempD
     } else {
         Vec::new()
     };
-
     let root = manifest
         .as_object_mut()
         .context("bundle manifest must be a mapping")?;
@@ -91,11 +73,11 @@ fn stage_native_library(source: &Path, library: &Path) -> Result<tempfile::TempD
         root.get("kind").and_then(Value::as_str) == Some("Bundle"),
         "native bundle source must be a Bundle"
     );
-    let filename = library
+    let lib_name = library
         .file_name()
         .and_then(|n| n.to_str())
-        .context("native library needs a UTF-8 file name")?;
-    let lib_path = format!("native/{filename}");
+        .context("UTF-8 library name")?;
+    let lib_path = format!("native/{lib_name}");
 
     if let Some(rt) = root.get_mut("runtime") {
         let rt = rt
@@ -103,17 +85,15 @@ fn stage_native_library(source: &Path, library: &Path) -> Result<tempfile::TempD
             .context("bundle runtime must be a mapping")?;
         ensure!(
             rt.get("kind").and_then(Value::as_str) == Some("native"),
-            "native library packaging requires `runtime.kind: native`"
+            "requires `runtime.kind: native`"
         );
         ensure!(
             rt.get("library").is_none_or(Value::is_null),
-            "native bundle source already declares `runtime.library`"
+            "already declares `runtime.library`"
         );
         rt.insert("library".into(), json!(lib_path));
     } else if root.contains_key("extensions") {
-        bail!(
-            "tool-family source uses legacy `extensions`; migrate to `schema_version: 2` and `runtime`"
-        );
+        bail!("legacy `extensions`; migrate to `schema_version: 2` and `runtime`");
     } else {
         root.insert(
             "runtime".into(),
@@ -122,63 +102,59 @@ fn stage_native_library(source: &Path, library: &Path) -> Result<tempfile::TempD
     }
 
     let staged = tempfile::tempdir()?;
-    copy_tree(source, staged.path())?;
+    crate::copy_tree(source, staged.path(), true)?;
     let existing = root
         .get("resources")
         .and_then(|r| r.get("tools"))
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty());
+    let mut entries = None;
     if let Some(declared) = existing {
-        if !exposure_tools.is_empty() {
-            let d_ids: BTreeSet<_> = declared
+        if !exposure.is_empty() {
+            let d: BTreeSet<_> = declared
                 .iter()
                 .filter_map(|e| e.get("id").and_then(Value::as_str))
                 .collect();
-            let e_ids: BTreeSet<_> = exposure_tools.iter().map(|t| t.name.as_str()).collect();
+            let e: BTreeSet<_> = exposure.iter().map(|t| t.name.as_str()).collect();
             ensure!(
-                d_ids == e_ids,
-                "manifest resources.tools ({d_ids:?}) does not match exposure.yaml ({e_ids:?})"
+                d == e,
+                "manifest resources.tools ({d:?}) != exposure.yaml ({e:?})"
             );
         }
-    } else if !exposure_tools.is_empty() {
+    } else if !exposure.is_empty() {
         let mut placeholder = false;
-        let entries: Vec<_> = exposure_tools
+        let pairs: Vec<_> = exposure
             .into_iter()
             .map(|t| {
-                let path = find_descriptor(source, &t.name).unwrap_or_else(|| {
+                let p = find_descriptor(source, &t.name).unwrap_or_else(|| {
                     placeholder = true;
                     "declarations/tool.json".into()
                 });
-                json!({"id": t.name, "path": path})
+                (t.name, p)
             })
             .collect();
-        root.entry("resources")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .context("resources must be a mapping")?
-            .insert("tools".into(), Value::Array(entries));
+        entries = Some(pairs);
         if placeholder {
             write_staged(staged.path(), "declarations/tool.json", b"{}")?;
         }
     } else {
-        let discovered = discover_tools(source)?;
-        if !discovered.is_empty() {
-            root.entry("resources")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .context("resources must be a mapping")?
-                .insert(
-                    "tools".into(),
-                    Value::Array(
-                        discovered
-                            .into_iter()
-                            .map(|(id, path)| json!({"id": id, "path": path}))
-                            .collect(),
-                    ),
-                );
+        let found = discover_tools(source)?;
+        if !found.is_empty() {
+            entries = Some(found);
         }
     }
-
+    if let Some(pairs) = entries {
+        let vals = pairs
+            .into_iter()
+            .map(|(id, path)| json!({"id": id, "path": path}))
+            .collect();
+        let res = root
+            .entry("resources")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .context("resources must be a mapping")?;
+        res.insert("tools".into(), Value::Array(vals));
+    }
     write_staged(
         staged.path(),
         "bundle.yaml",
@@ -188,31 +164,8 @@ fn stage_native_library(source: &Path, library: &Path) -> Result<tempfile::TempD
     Ok(staged)
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let (path, kind) = (entry.path(), entry.file_type()?);
-        ensure!(
-            !kind.is_symlink(),
-            "bundle source contains a symlink: {}",
-            path.display()
-        );
-        if kind.is_dir() {
-            copy_tree(&path, &to.join(entry.file_name()))?;
-        } else if kind.is_file() {
-            std::fs::copy(&path, to.join(entry.file_name()))?;
-        }
-    }
-    Ok(())
-}
-
 fn write_staged(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
-    let p = root.join(rel);
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(std::fs::write(&p, bytes)?)
+    crate::write_file(&root.join(rel), bytes)
 }
 
 fn find_descriptor(root: &Path, name: &str) -> Option<String> {
@@ -223,8 +176,8 @@ fn find_descriptor(root: &Path, name: &str) -> Option<String> {
         }
     }
     for rel in ["tools/tools.json", "tools/tools.yaml", "tools/tools.yml"] {
-        if let Ok(bytes) = std::fs::read(root.join(rel))
-            && let Ok(h) = parse_header(rel, &bytes)
+        if let Ok(b) = std::fs::read(root.join(rel))
+            && let Ok(h) = parse_header(rel, &b)
             && h.tools.iter().any(|t| t.name == name)
         {
             return Some(rel.into());
@@ -238,11 +191,8 @@ fn discover_tools(root: &Path) -> Result<Vec<(String, String)>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
-    let mut entries: Vec<_> = std::fs::read_dir(&dir)?.collect::<Result<_, _>>()?;
-    entries.sort_by_key(|e| e.file_name());
     let mut found = Vec::new();
-    for entry in entries {
-        let path = entry.path();
+    for path in crate::sorted_entries(&dir)? {
         let Some(name) = path.is_file().then(|| path.file_name()?.to_str()).flatten() else {
             continue;
         };
@@ -265,11 +215,11 @@ fn discover_tools(root: &Path) -> Result<Vec<(String, String)>> {
 }
 
 fn parse_header(rel: &str, bytes: &[u8]) -> Result<ToolHeader> {
-    if rel.ends_with(".json") {
-        Ok(serde_json::from_slice(bytes)?)
+    Ok(if rel.ends_with(".json") {
+        serde_json::from_slice(bytes)?
     } else {
-        Ok(serde_norway::from_slice(bytes)?)
-    }
+        serde_norway::from_slice(bytes)?
+    })
 }
 
 #[cfg(test)]

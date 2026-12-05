@@ -29,7 +29,7 @@ For example, `curl -N 'http://127.0.0.1:8080/v2/events/stream?interactionsOnly=t
 
 ---
 
-## 2. Blind Zero-Trust Relay (`crates/hya-relay`)
+## 2. Blind Zero-Trust Relay (`crates/hya-backend/src/relay_net`)
 
 `hya-relay` (`proto/hya/relay/v1`) has zero dependency on runtime crates and splits remote access into three roles:
 

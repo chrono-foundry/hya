@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig};
+use crate::tool::Tool;
 use anyhow::Context as _;
-use hya_code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig};
-use hya_tool::Tool;
 use secrecy::SecretString;
 
 use crate::app::config::{CodeJudgeConfig, CodeMode, resolve_secret};
@@ -86,12 +86,12 @@ fn resolve_toml_judge(judge: &CodeJudgeConfig) -> anyhow::Result<JudgeConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::future::BoxFuture;
-    use hya_domain::{SessionId, ToolName, ToolSchema};
-    use hya_tool::{
+    use crate::tool::{
         NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools,
         PermissionModel, PermissionPlane, PermissionRules, ToolCtx, ToolError,
     };
+    use futures::future::BoxFuture;
+    use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
     use secrecy::ExposeSecret as _;
     use serde_json::{Value, json};
     use std::sync::Mutex;
@@ -196,7 +196,7 @@ mod tests {
         for (mode, agent_run) in [(CodeMode::WithTools, false), (CodeMode::Only, true)] {
             let tool = tool_for_mode(mode, cfg, None, agent_run).context("code-mode tool")?;
             let schema = tool.schema();
-            assert_eq!(schema.name.as_str(), hya_code_mode::TOOL_NAME);
+            assert_eq!(schema.name.as_str(), crate::code_mode::TOOL_NAME);
             assert_eq!(schema.description.contains("agents.run"), agent_run);
         }
         Ok(())

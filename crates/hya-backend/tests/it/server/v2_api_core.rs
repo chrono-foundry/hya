@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use hya_backend::server::{AppStateBuilder, router};
-use hya_domain::FinishReason;
-use hya_provider_test_support::{FakeProvider, FakeStep};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::FinishReason;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -250,7 +250,7 @@ async fn turn_lifecycle_busy_cancel_and_replay() {
     );
 
     // SessionInfo.busy reflects any engine turn lease and cancel stops it.
-    let id: hya_domain::SessionId = session.parse().unwrap();
+    let id: hya_native_v3_wire::domain::SessionId = session.parse().unwrap();
     let uri = format!("/v2/sessions/{session}");
     assert_ne!(ok_get(&app, &uri).await["busy"], json!(true));
     let lease = engine.try_begin_turn(id).unwrap();
@@ -288,7 +288,7 @@ async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
     };
     let session_req = || InvokeSessionBundleApiRequest {
         body_json: None,
-        session: hya_domain::SessionId::new().to_string(),
+        session: hya_native_v3_wire::domain::SessionId::new().to_string(),
         bundle: "hya/workspace-files".into(),
         method: "GET".into(),
         path: "/fs/list".into(),
@@ -361,11 +361,11 @@ struct RecordingWorkflowApiHandler {
     seen: Mutex<Vec<Option<std::path::PathBuf>>>,
 }
 
-impl hya_engine::BundleApiProvider for RecordingWorkflowApiHandler {
+impl hya_backend::engine::BundleApiProvider for RecordingWorkflowApiHandler {
     fn request<'a>(
         &'a self,
-        request: hya_engine::BundleApiRequest,
-    ) -> BoxFuture<'a, Result<hya_engine::BundleApiReply, String>> {
+        request: hya_backend::engine::BundleApiRequest,
+    ) -> BoxFuture<'a, Result<hya_backend::engine::BundleApiReply, String>> {
         Box::pin(async move {
             let scope = request
                 .query
@@ -373,7 +373,7 @@ impl hya_engine::BundleApiProvider for RecordingWorkflowApiHandler {
                 .filter(|dir| !dir.is_empty())
                 .map(std::path::PathBuf::from);
             self.seen.lock().unwrap().push(scope);
-            Ok(hya_engine::BundleApiReply {
+            Ok(hya_backend::engine::BundleApiReply {
                 status: 200,
                 body: json!({ "workflows": [] }),
             })
@@ -388,30 +388,35 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
         crate::server::mcp_fixture::TestMcpControl::new(std::collections::BTreeMap::from([
             (
                 "disabled".into(),
-                hya_plugin::mcp::McpServerConfig {
+                hya_backend::plugin::mcp::McpServerConfig {
                     enabled: Some(false),
                     ..Default::default()
                 },
             ),
-            ("failed".into(), hya_plugin::mcp::McpServerConfig::default()),
+            (
+                "failed".into(),
+                hya_backend::plugin::mcp::McpServerConfig::default(),
+            ),
         ]))
         .await;
     let state = hello_state().await.with_mcp_control(mcp_control).build();
     let wf_bundle = support::fixture_catalogs::catalog("hya/workflow");
-    let wf_catalog = hya_bundle::BundleCatalog::from_verified_catalogs(&[wf_bundle]).unwrap();
-    let agent_catalog = Arc::new(hya_engine::AgentCatalog::new(Arc::new(wf_catalog)).unwrap());
-    let source = hya_engine::RuntimeSource::new(
-        hya_engine::RuntimeSourceId::bundle("hya/workflow"),
+    let wf_catalog =
+        hya_backend::bundle::BundleCatalog::from_verified_catalogs(&[wf_bundle]).unwrap();
+    let agent_catalog =
+        Arc::new(hya_backend::engine::AgentCatalog::new(Arc::new(wf_catalog)).unwrap());
+    let source = hya_backend::engine::RuntimeSource::new(
+        hya_backend::engine::RuntimeSourceId::bundle("hya/workflow"),
         [0; 32],
         Arc::new(()),
         Vec::new(),
     )
     .with_apis(
-        vec![hya_engine::SourceApi {
+        vec![hya_backend::engine::SourceApi {
             id: "list_workflows".to_owned(),
-            method: hya_engine::ApiMethod::Get,
-            scope: hya_engine::ApiScope::Global,
-            path: hya_engine::ApiPathTemplate::parse("/workflows").unwrap(),
+            method: hya_backend::engine::ApiMethod::Get,
+            scope: hya_backend::engine::ApiScope::Global,
+            path: hya_backend::engine::ApiPathTemplate::parse("/workflows").unwrap(),
             description: "List discovered workflow sources for a directory.".to_owned(),
             request_schema: None,
             response_schema: None,
@@ -616,15 +621,15 @@ async fn pagination_preserves_contents_and_cursors() {
 
 #[tokio::test]
 async fn refresh_bundles_activates_only_the_named_session_tree() {
-    use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
-    use hya_engine::AgentCatalog;
+    use hya_backend::bundle::{BundleCatalog, BundleSource, SourceFile};
+    use hya_backend::engine::AgentCatalog;
 
     let state = hello_state().await.build();
     let engine = Arc::clone(&state.engine);
     let runtime = engine.runtime_registry();
     let base = runtime.base_catalog();
     let publish = |version: u8| {
-        let bundle = hya_bundle::prepare::prepare_package(BundleSource::new(
+        let bundle = hya_backend::bundle::prepare::prepare_package(BundleSource::new(
             "command-bundle",
             vec![
                 SourceFile::new("bundle.yaml", format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/commands, version: {version}.0.0, publisher: acme }}\nassets: [{{ id: commands, path: commands.yaml }}, {{ id: greet, path: greet.md }}]")),
@@ -641,8 +646,8 @@ async fn refresh_bundles_activates_only_the_named_session_tree() {
                         .unwrap();
                 candidate.replace_catalog(Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()));
                 candidate.upsert_sources(vec![
-                    hya_engine::RuntimeSource::new(
-                        hya_engine::RuntimeSourceId::bundle("acme/commands"),
+                    hya_backend::engine::RuntimeSource::new(
+                        hya_backend::engine::RuntimeSourceId::bundle("acme/commands"),
                         [version; 32],
                         Arc::new(()),
                         Vec::new(),
@@ -760,7 +765,10 @@ async fn tui_hydrate_and_tail_before_message_pagination() {
         ],
     ]);
     let app = router(state_with_provider(provider).await.build());
-    let dir = std::env::temp_dir().join(format!("hya-hydrate-{}", hya_domain::SessionId::new()));
+    let dir = std::env::temp_dir().join(format!(
+        "hya-hydrate-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let dir_str = dir.to_string_lossy().into_owned();
 

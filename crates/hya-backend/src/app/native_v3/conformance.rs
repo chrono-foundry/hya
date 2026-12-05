@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
+use crate::bundle::{BundleSource, PreparedCatalog, SourceFile};
 
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -9,7 +9,7 @@ include!(concat!(
 
 pub(crate) fn prepare() -> PreparedCatalog {
     let temp = tempfile::tempdir().unwrap();
-    hya_bundle::prepare::prepare_package(BundleSource::new(
+    crate::bundle::prepare::prepare_package(BundleSource::new(
         "extension-conformance",
         vec![
             SourceFile::new(
@@ -62,7 +62,7 @@ resources:
 
 pub(crate) fn prepare_tool_batch() -> PreparedCatalog {
     let temp = tempfile::tempdir().unwrap();
-    hya_bundle::prepare::prepare_package(BundleSource::new(
+    crate::bundle::prepare::prepare_package(BundleSource::new(
         "tool-batch-conformance",
         vec![
             SourceFile::new(

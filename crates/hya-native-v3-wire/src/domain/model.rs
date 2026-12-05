@@ -47,16 +47,10 @@ str_newtype!(AgentName, "Catalog or runtime agent name.");
 str_newtype!(ModelRef, "Provider/model reference.");
 str_newtype!(ToolName, "Canonical tool name.");
 
-/// Canonical, model-facing tool schema.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolSchema {
-    /// Function name the model must call.
-    pub name: ToolName,
-    /// Description of when and how to use the tool.
-    pub description: String,
-    /// JSON Schema for the tool's input object.
-    pub input_schema: serde_json::Value,
-    /// Optional JSON Schema for structured output.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_schema: Option<serde_json::Value>,
+pub_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    ToolSchema {
+        name: ToolName, description: String, input_schema: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")] output_schema: Option<serde_json::Value>,
+    };
 }

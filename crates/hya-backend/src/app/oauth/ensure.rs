@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use hya_provider::{OAuthHttpClient, ProviderAuthFlow, ReqwestOAuthHttpClient, SecretString};
+use crate::provider::{OAuthHttpClient, ProviderAuthFlow, ReqwestOAuthHttpClient, SecretString};
 
 use crate::app::auth::{AuthCredential, CachedAuth, OAuthCredential};
 
@@ -263,8 +263,8 @@ pub(crate) fn oauth_status_in(
 mod tests {
     use super::*;
     use crate::app::auth::{cached_auth, load_credential_in, save_credential_in, save_token_in};
+    use crate::provider::ExposeSecret as _;
     use futures::future::BoxFuture;
-    use hya_provider::ExposeSecret as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -380,7 +380,7 @@ mod tests {
         }
         fn login<'a>(
             &'a self,
-            _request: hya_provider::OAuthLoginRequest,
+            _request: crate::provider::OAuthLoginRequest,
             _http: Arc<dyn OAuthHttpClient>,
         ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
             Box::pin(async move { Err(OAuthError::Protocol("no login in tests".into())) })
@@ -426,7 +426,7 @@ mod tests {
         }
         fn login<'a>(
             &'a self,
-            _request: hya_provider::OAuthLoginRequest,
+            _request: crate::provider::OAuthLoginRequest,
             _http: Arc<dyn OAuthHttpClient>,
         ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
             Box::pin(async move { Err(OAuthError::Protocol("no login".into())) })
@@ -903,8 +903,8 @@ mod tests {
             kinds
                 .register(
                     "test",
-                    hya_provider::ProviderKindEntry {
-                        protocol: hya_provider_test_support::stub_protocol(oauth_type),
+                    crate::provider::ProviderKindEntry {
+                        protocol: crate::provider_test_support::stub_protocol(oauth_type),
                         auth_flow: Some(flow),
                     },
                 )

@@ -63,7 +63,7 @@ pub(crate) async fn run(
     bundles: Option<&str>,
     yolo: bool,
 ) -> anyhow::Result<()> {
-    let paths = hya_version::paths::HyaPaths::from_env();
+    let paths = crate::version::paths::HyaPaths::from_env();
     let state = paths
         .state_dir
         .as_deref()
@@ -197,10 +197,10 @@ pub(crate) async fn registered_roots(
     if !db.starts_with("file:") && !db.starts_with("sqlite:") && !Path::new(db).try_exists()? {
         return Ok(Vec::new());
     }
-    let store = hya_store::SessionStore::connect_read_only(db)
+    let store = crate::store::SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
-    Ok(hya_engine::catalog_scope::resolve_project(&store, &dir)
+    Ok(crate::engine::catalog_scope::resolve_project(&store, &dir)
         .await?
         .map(|project| project.roots.into_iter().map(PathBuf::from).collect())
         .unwrap_or_default())

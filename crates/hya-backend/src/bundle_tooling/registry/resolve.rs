@@ -55,9 +55,9 @@ impl ArtifactTarget {
     /// The compiled release version is invalid.
     pub(crate) fn current() -> anyhow::Result<Self> {
         Ok(Self {
-            target: hya_version::TARGET.into(),
+            target: crate::version::TARGET.into(),
             allow_v3: cfg!(unix),
-            hya_version: hya_version::VERSION.parse()?,
+            hya_version: crate::version::VERSION.parse()?,
         })
     }
 }
@@ -70,7 +70,7 @@ pub(crate) enum RegistryError {
     BundleNotFound(String),
     /// Only retired native artifacts are available for this bundle.
     #[error("{0}")]
-    RetiredNativeArtifact(hya_bundle::BundleError),
+    RetiredNativeArtifact(crate::bundle::BundleError),
     /// No native archive was built for this exact host ABI.
     #[error(
         "no native artifact for {bundle_id}@{version} on {target} with ABI v3 (source recipe: {has_source_recipe})"
@@ -126,7 +126,7 @@ impl ResolvedBundle {
     /// # Errors
     /// The package is invalid or its identity disagrees with the manifest.
     pub(crate) fn check_identity(&self, bytes: &[u8]) -> anyhow::Result<()> {
-        let (catalog, files) = hya_bundle::read_public_package(bytes)?;
+        let (catalog, files) = crate::bundle::read_public_package(bytes)?;
         let [bundle] = catalog.bundles() else {
             anyhow::bail!("public package must contain exactly one bundle");
         };
@@ -134,7 +134,10 @@ impl ResolvedBundle {
         self.check_bundle_identity(bundle)
     }
 
-    pub(crate) fn check_bundle_identity(&self, bundle: &hya_bundle::Bundle) -> anyhow::Result<()> {
+    pub(crate) fn check_bundle_identity(
+        &self,
+        bundle: &crate::bundle::Bundle,
+    ) -> anyhow::Result<()> {
         let identity = bundle.identity();
         anyhow::ensure!(
             identity.id == self.manifest.id
@@ -155,9 +158,9 @@ impl ResolvedBundle {
         }
         let native = bundle
             .runtime()
-            .filter(|runtime| runtime.kind == hya_bundle::PreparedRuntimeKind::Native);
+            .filter(|runtime| runtime.kind == crate::bundle::PreparedRuntimeKind::Native);
         if let Some(runtime) = native {
-            hya_bundle::require_native_abi(&identity.id, runtime.abi_version)?;
+            crate::bundle::require_native_abi(&identity.id, runtime.abi_version)?;
         }
         if self.version.runtime_kind == "native" {
             let native = native
@@ -169,14 +172,14 @@ impl ResolvedBundle {
                     && match self.artifact.abi_digest.as_deref() {
                         Some(digest) => native.abi_digest.eq_ignore_ascii_case(digest),
                         None =>
-                            native.abi_version == hya_tool_loader::ABI_VERSION_V3
+                            native.abi_version == crate::tool_loader::ABI_VERSION_V3
                                 && native.abi_digest.is_empty(),
                     },
                 "archive native build identity does not match the registry artifact for {}",
                 identity.id
             );
-            if native.abi_version == hya_tool_loader::ABI_VERSION_V3 {
-                let declared = hya_bundle::native_v3_metadata(bundle)?.unwrap_or_default();
+            if native.abi_version == crate::tool_loader::ABI_VERSION_V3 {
+                let declared = crate::bundle::native_v3_metadata(bundle)?.unwrap_or_default();
                 anyhow::ensure!(
                     declared == self.artifact.native_v3,
                     "ABI v3 archive interface and encoding declarations differ from the registry for {}",
@@ -235,7 +238,7 @@ fn select_artifact<'a>(
     let mut incompatible_v3 = None;
     for artifact in &release.artifacts {
         let major = artifact.major();
-        if major == Some(hya_tool_loader::ABI_VERSION_V3) {
+        if major == Some(crate::tool_loader::ABI_VERSION_V3) {
             anyhow::ensure!(
                 manifest.schema_version == 2
                     && release.runtime_kind == "native"
@@ -251,12 +254,12 @@ fn select_artifact<'a>(
         }
         let preference = match release.runtime_kind.as_str() {
             "native" if artifact.target != target.target => None,
-            "native" if target.allow_v3 && major == Some(hya_tool_loader::ABI_VERSION_V3) => {
+            "native" if target.allow_v3 && major == Some(crate::tool_loader::ABI_VERSION_V3) => {
                 match artifact
                     .native_v3
-                    .check_host(hya_tool_loader::ABI_V3_REVISIONS)
+                    .check_host(crate::tool_loader::ABI_V3_REVISIONS)
                 {
-                    Ok(()) => Some(hya_tool_loader::ABI_VERSION_V3),
+                    Ok(()) => Some(crate::tool_loader::ABI_VERSION_V3),
                     Err(error) => {
                         incompatible_v3 = Some(error);
                         None
@@ -327,7 +330,7 @@ pub(crate) fn select(
                 return Ok(((*release).clone(), artifact.clone()));
             }
             Ok(None) => {}
-            Err(error) if error.is::<hya_bundle::MissingNativeV3Interface>() => {
+            Err(error) if error.is::<crate::bundle::MissingNativeV3Interface>() => {
                 missing_interface.get_or_insert((&release.version, error));
             }
             Err(error) => return Err(error),
@@ -347,7 +350,7 @@ pub(crate) fn select(
                 .all(|artifact| matches!(artifact.major(), Some(1 | 2)))
             && newest.source.is_none()
         {
-            hya_bundle::require_native_abi(&manifest.id, Some(major))
+            crate::bundle::require_native_abi(&manifest.id, Some(major))
                 .map_err(RegistryError::RetiredNativeArtifact)?;
         }
         return Err(RegistryError::NoMatchingNativeArtifact {
@@ -585,7 +588,7 @@ mod tests {
         let mut newer = manifest.versions[0].clone();
         newer.version = "2.0.0".into();
         newer.artifacts.truncate(1);
-        newer.artifacts[0].native_v3.required_interfaces = vec![hya_bundle::NativeV3Interface {
+        newer.artifacts[0].native_v3.required_interfaces = vec![crate::bundle::NativeV3Interface {
             interface_id: u32::MAX,
             min_revision: 1,
         }];

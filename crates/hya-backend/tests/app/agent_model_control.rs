@@ -7,11 +7,11 @@ use crate::support;
 use std::sync::Arc;
 
 use hya_backend::app::{AgentModelControlError, AgentModelIdentity, PersistentAgentModelControl};
-use hya_domain::{AgentName, ModelRef, OwnerRunId};
-use hya_engine::{EventBus, SessionEngine};
-use hya_provider::{DevProvider, ProviderRouter};
-use hya_store::{AgentModelPreference, SessionStore};
-use hya_tool::{PermissionPlane, PermissionRules};
+use hya_backend::engine::{EventBus, SessionEngine};
+use hya_backend::provider::{DevProvider, ProviderRouter};
+use hya_backend::store::{AgentModelPreference, SessionStore};
+use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId};
 
 #[tokio::test]
 async fn control_loads_validates_persists_and_publishes_preferences() {
@@ -32,7 +32,7 @@ async fn control_loads_validates_persists_and_publishes_preferences() {
         .await
         .unwrap();
 
-    let runtime = support::test_runtime(Arc::new(hya_tool::ToolRegistry::default()), &[]);
+    let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()), &[]);
     let router = Arc::new(ProviderRouter::new().with(Arc::new(DevProvider::new())));
     let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
     let engine = Arc::new(SessionEngine::new(
@@ -125,7 +125,7 @@ async fn failed_owner_fenced_mutation_keeps_the_published_snapshot() {
     store
         .claim_runtime_owner(claimed_owner)
         .expect("claim runtime owner");
-    let runtime = support::test_runtime(Arc::new(hya_tool::ToolRegistry::default()), &[]);
+    let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()), &[]);
     let router = Arc::new(ProviderRouter::new().with(Arc::new(DevProvider::new())));
     let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
     let engine = Arc::new(SessionEngine::new(
@@ -151,7 +151,7 @@ async fn failed_owner_fenced_mutation_keeps_the_published_snapshot() {
         .expect_err("stale owner must not mutate preferences");
     assert!(matches!(
         error,
-        AgentModelControlError::Store(hya_store::StoreError::RuntimeOwnerClaimRequired)
+        AgentModelControlError::Store(hya_backend::store::StoreError::RuntimeOwnerClaimRequired)
     ));
     let after = runtime.bind_turn(std::path::Path::new(".")).unwrap();
     assert_eq!(after.agent_model_preference("hya-task"), None);
@@ -164,7 +164,7 @@ async fn control_accepts_models_of_routes_the_engine_published_after_startup() {
     store
         .claim_runtime_owner(owner)
         .expect("claim runtime owner");
-    let runtime = support::test_runtime(Arc::new(hya_tool::ToolRegistry::default()), &[]);
+    let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()), &[]);
     // Startup has no model routes; a provider is added live later.
     let startup = Arc::new(ProviderRouter::new());
     let (permission, _asks) = PermissionPlane::new(PermissionRules::new(Vec::new()));

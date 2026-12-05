@@ -212,7 +212,8 @@ async fn validates_only_trusted_registered_project_layers() -> anyhow::Result<()
     assert_eq!(json(run(home.path(), &args)?)?["ok"], true);
     std::fs::create_dir_all(home.path().join("state"))?;
     let database = home.path().join("state/sessions.db");
-    let store = hya_store::SessionStore::connect(database.to_str().context("UTF-8 path")?).await?;
+    let store =
+        hya_backend::store::SessionStore::connect(database.to_str().context("UTF-8 path")?).await?;
     store
         .create_project("Example", &[project.to_string_lossy().into_owned()])
         .await?;

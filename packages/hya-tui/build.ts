@@ -1,6 +1,7 @@
 import solidPlugin from "@opentui/solid/bun-plugin"
 import type { BunPlugin } from "bun"
-import { mkdir, readdir, readFile, rename, rm } from "node:fs/promises"
+import { existsSync } from "node:fs"
+import { copyFile, mkdir, readdir, readFile, rename, rm } from "node:fs/promises"
 import { join } from "node:path"
 
 const root = import.meta.dir, outdir = join(root, "dist"), coreDir = join(root, "node_modules/@opentui/core")
@@ -44,3 +45,9 @@ try {
   for (const res of [builds[2], builds[1], builds[0]]) for (const o of res.outputs) await Bun.write(o.path === "./app.js" || o.path === "app.js" ? pending : join(outdir, o.path), o)
   await rename(pending, join(outdir, "app.js"))
 } finally { await rm(pending, { force: true }) }
+const protoSrc = [join(root, "proto/hya/v2"), join(root, "../../proto/hya/v2")].find((p) => existsSync(p))
+if (!protoSrc) throw new Error(`hya/v2 proto directory not found relative to ${root}`)
+const protoDst = join(outdir, "proto/hya/v2")
+await rm(protoDst, { recursive: true, force: true })
+await mkdir(protoDst, { recursive: true })
+for (const n of (await readdir(protoSrc)).filter((f) => f.endsWith(".proto"))) await copyFile(join(protoSrc, n), join(protoDst, n))

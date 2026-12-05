@@ -122,7 +122,7 @@ Min–max per pass is within ±10%, except rebuild, where max was 2–5× the me
 Does not show: other protocols' encoders; compaction or rewrite passes that run when the context window is near its limit.
 
 ### E5 SSE decode (C7)
-Method: `crates/hya-provider/tests/it/perf_sse.rs`. (a) `OpenAiChatDecoder::push` on 200k identical content or reasoning frames. (b) A real `HttpProvider` stream from a loopback server sending a 30 MB body of 200k frames as fast as possible.
+Method: `crates/hya-backend/tests/it/provider/perf_sse.rs`. (a) `OpenAiChatDecoder::push` on 200k identical content or reasoning frames. (b) A real `HttpProvider` stream from a loopback server sending a 30 MB body of 200k frames as fast as possible.
 
 | Measure | n | value |
 |---|---|---|
@@ -182,8 +182,8 @@ Does not show: larger or dirtier repositories. `git status --untracked-files=all
 
 Code added on the branch (one commit). The bench-gated phase timers and counters are no-ops unless enabled:
 - `crates/hya-native-v3-wire/src/domain/bench.rs`: `phase` module (13 timers, 4 counters, a `Timer` guard).
-- Timer and counter call sites: `crates/hya-engine/src/engine/turn/tool_gate.rs`, `crates/hya-engine/src/engine/turn.rs`, `crates/hya-store/src/{lib.rs,write_queue.rs,projection_cache.rs}`, `crates/hya-core/src/kernel/request.rs`, `crates/hya-native-v3-wire/src/domain/context_tokens.rs`.
-- Tests, all `#[ignore]`: `crates/hya-backend/tests/it/engine/perf_fanout.rs` (E1, E7), `crates/hya-store/tests/it/perf_store.rs` (E2a, E2b, E3), `crates/hya-backend/tests/perf_request.rs` (E4), `crates/hya-provider/tests/it/perf_sse.rs` (E5), `crates/hya-backend/src/server/v2/events_perf_tests.rs` (E6).
+- Timer and counter call sites: `crates/hya-backend/src/engine/engine/turn/tool_gate.rs`, `crates/hya-backend/src/engine/engine/turn.rs`, `crates/hya-backend/src/store/{mod.rs,write_queue.rs,projection_cache.rs}`, `crates/hya-backend/src/core_kernel/kernel/request.rs`, `crates/hya-native-v3-wire/src/domain/context_tokens.rs`.
+- Tests, all `#[ignore]`: `crates/hya-backend/tests/it/engine/perf_fanout.rs` (E1, E7), `crates/hya-store/tests/it/perf_store.rs` (E2a, E2b, E3), `crates/hya-backend/tests/perf_request.rs` (E4), `crates/hya-backend/tests/it/provider/perf_sse.rs` (E5), `crates/hya-backend/src/server/v2/events_perf_tests.rs` (E6).
 - Outside the repo: `tools/gen_ctx.py` (E4 contexts), `tools/summarize.py` (tables), `tools/run_e7.sh`, `tools/run_rest.sh`.
 
 Rerun (from the worktree; `P=/tmp/tb4-analysis/perf-verify`, `N="nice -n 19 ionice -c3"`, `export CARGO_BUILD_JOBS=4`):

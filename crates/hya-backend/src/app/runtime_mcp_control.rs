@@ -3,8 +3,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use hya_engine::RuntimeSourceKind;
-use hya_plugin::mcp::{McpServerConfig, McpStatus};
+use crate::engine::RuntimeSourceKind;
+use crate::plugin::mcp::{McpServerConfig, McpStatus};
 use serde_json::Value;
 
 use crate::app::runtime_reconcile::{
@@ -94,7 +94,7 @@ impl crate::server::McpControl for RuntimeMcpControl {
         config: McpServerConfig,
     ) -> ControlFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            if !hya_plugin::mcp::bridge::valid_server_name(&name) {
+            if !crate::plugin::mcp::bridge::valid_server_name(&name) {
                 return Err(format!(
                     "MCP server name `{name}` must be a valid namespace segment"
                 ));

@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use hya_bundle_trust::{
+use hya_backend::bundle_trust::{
     FulcioExtensions, OfficialPolicy, TrustError, TrustedRoot, load_trusted_root,
     verify_advisories, verify_artifact_bundle,
 };

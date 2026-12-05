@@ -6,12 +6,14 @@ pub(crate) mod fixture_catalogs;
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, OnceLock};
 
-use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
-use hya_domain::{MessageId, ModelRef, SessionId};
-use hya_engine::RuntimeRegistry;
-use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
-use hya_provider_test_support::FakeProvider;
-use hya_tool::ToolRegistry;
+use hya_backend::bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
+use hya_backend::engine::RuntimeRegistry;
+use hya_backend::provider::{
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError,
+};
+use hya_backend::tool::ToolRegistry;
+use hya_e2e::provider_test_support::FakeProvider;
+use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId};
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 static ENV_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
@@ -160,7 +162,7 @@ pub fn test_runtime(
             SourceFile::new("bundle.yaml", manifest.into_bytes()),
         ];
         prepared.push(
-            hya_bundle::prepare::prepare_package(BundleSource::new(
+            hya_backend::bundle::prepare::prepare_package(BundleSource::new(
                 format!("hya/app-tests-{stable_id}"),
                 files,
             ))
@@ -182,7 +184,8 @@ pub fn test_runtime(
     refs.push(core_agents);
     let catalog = BundleCatalog::from_verified_catalogs(&refs)
         .expect("test bundles must retain verified identity");
-    let catalog = hya_engine::AgentCatalog::new(Arc::new(catalog)).expect("test agent catalog");
+    let catalog =
+        hya_backend::engine::AgentCatalog::new(Arc::new(catalog)).expect("test agent catalog");
     Arc::new(RuntimeRegistry::from_snapshot(
         tools.snapshot(),
         Arc::new(catalog),

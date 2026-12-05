@@ -190,7 +190,7 @@ fn database_commands_in_process_ignore_refusals_and_reject_bad_targets() -> Test
     std::fs::create_dir_all(scratch.0.join("state"))?;
     session_on_db(&scratch, &["--slow"])?;
 
-    let missing = hya_domain::SessionId::new().to_string();
+    let missing = hya_native_v3_wire::domain::SessionId::new().to_string();
     let out = with_bare(&scratch, false)
         .arg("--db")
         .arg(scratch.db())
@@ -303,16 +303,17 @@ async fn install_prepared_native(
     stripped_library: &Path,
     salt: u8,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let prepared = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
-        slug,
-        vec![
-            hya_bundle::SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
-            hya_bundle::SourceFile::new(
-                format!("native/{lib_name}"),
-                std::fs::read(stripped_library)?,
-            ),
-        ],
-    ))?;
+    let prepared =
+        hya_backend::bundle::prepare::prepare_package(hya_backend::bundle::BundleSource::new(
+            slug,
+            vec![
+                hya_backend::bundle::SourceFile::new("bundle.yaml", manifest.as_bytes().to_vec()),
+                hya_backend::bundle::SourceFile::new(
+                    format!("native/{lib_name}"),
+                    std::fs::read(stripped_library)?,
+                ),
+            ],
+        ))?;
     let registry_path = scratch.0.join("data/hya/bundles/registry.sqlite3");
     if let Some(parent) = registry_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -543,13 +544,18 @@ async fn user_bundle_extends_arbitrary_namespace_shows_from_badge_and_blocks_sha
     let reserved_manifest = format!(
         "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/cli-driver-example\n  version: 1.0.0\n  publisher: hya\nnamespace: evil-flag\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/{LIB}\n  capabilities: [drivers, apis]\ncli:\n  - name: badflag\n    about: Reserved flag test.\n    api: status\n    args:\n      - {{ id: model, long: model }}\n"
     );
-    let Err(err) = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
-        "evil-flag",
-        vec![
-            hya_bundle::SourceFile::new("bundle.yaml", reserved_manifest.into_bytes()),
-            hya_bundle::SourceFile::new(format!("native/{LIB}"), std::fs::read(&example_lib)?),
-        ],
-    )) else {
+    let Err(err) =
+        hya_backend::bundle::prepare::prepare_package(hya_backend::bundle::BundleSource::new(
+            "evil-flag",
+            vec![
+                hya_backend::bundle::SourceFile::new("bundle.yaml", reserved_manifest.into_bytes()),
+                hya_backend::bundle::SourceFile::new(
+                    format!("native/{LIB}"),
+                    std::fs::read(&example_lib)?,
+                ),
+            ],
+        ))
+    else {
         return Err("reserved --model flag must be rejected".into());
     };
     assert!(err.to_string().contains("reserved by hya core"), "{err}");

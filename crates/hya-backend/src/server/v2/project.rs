@@ -11,9 +11,9 @@ use axum::routing::{get, post};
 use super::Json;
 
 use crate::server::ServerState;
+use crate::store::Project;
 use hya_api::v2 as pb;
-use hya_domain::ProjectId;
-use hya_store::Project;
+use hya_native_v3_wire::domain::ProjectId;
 
 use super::{V2Error, scope_directory};
 
@@ -82,7 +82,7 @@ pub(crate) async fn project_info(
 /// `EnsureProjectForPath`: the Project whose root contains `path` (longest
 /// root wins), else a new one named after `path`'s last component with
 /// `path` as its only root. Returns the Project and whether it was created.
-/// [`hya_store::SessionStore::ensure_project_for_path`] resolves and creates
+/// [`crate::store::SessionStore::ensure_project_for_path`] resolves and creates
 /// in one `BEGIN IMMEDIATE` transaction, so concurrent callers for one
 /// directory always converge on exactly one Project without a process-wide
 /// lock here.
@@ -94,7 +94,7 @@ pub(crate) async fn ensure_project_for_path(
     check_trust(st, &path)?;
     let store = st.engine.store();
     if let Some(project) =
-        hya_engine::catalog_scope::resolve_project(store, Path::new(&path)).await?
+        crate::engine::catalog_scope::resolve_project(store, Path::new(&path)).await?
     {
         check_placement(st, &path, &project.roots)?;
         return Ok((project, false));
@@ -137,7 +137,7 @@ async fn current_project(
 ) -> Result<Json<pb::ProjectInfo>, V2Error> {
     let request: pb::GetCurrentProjectRequest = super::query_request(&[], &query)?;
     let scope = scope_directory(&request.directory)?;
-    let project = hya_engine::catalog_scope::resolve_project(st.engine.store(), &scope)
+    let project = crate::engine::catalog_scope::resolve_project(st.engine.store(), &scope)
         .await?
         .ok_or_else(|| V2Error::not_found(format!("no project contains {}", scope.display())))?;
     Ok(Json(project_info(&st, &project, None).await?))
@@ -150,7 +150,7 @@ async fn resolve_project(
     let request: pb::ResolveProjectRequest = super::query_request(&[], &query)?;
     let path = canonical_workdir(request.path.trim())?;
     let project =
-        match hya_engine::catalog_scope::resolve_project(st.engine.store(), Path::new(&path))
+        match crate::engine::catalog_scope::resolve_project(st.engine.store(), Path::new(&path))
             .await?
         {
             Some(project) => Some(project_info(&st, &project, None).await?),
@@ -406,8 +406,8 @@ async fn apply_patch(
 }
 
 pub(super) fn canonical_workdir(path: &str) -> Result<String, V2Error> {
-    let path = hya_store::normalize_project_path(path)?;
-    hya_engine::catalog_scope::canonical_project_path(Path::new(&path))
+    let path = crate::store::normalize_project_path(path)?;
+    crate::engine::catalog_scope::canonical_project_path(Path::new(&path))
         .map_err(|error| V2Error::invalid_argument(format!("resolve {path}: {error}")))?
         .into_os_string()
         .into_string()
@@ -432,7 +432,7 @@ pub(super) fn check_trust(st: &ServerState, path: &str) -> Result<(), V2Error> {
             .get_project_trust(Path::new(path))
             .map_err(V2Error::internal)?
             .trust
-            == Some(hya_tool::ProjectTrust::None)
+            == Some(crate::tool::ProjectTrust::None)
     {
         return Err(V2Error::new(
             hya_api::error::Code::ProjectUntrusted,
@@ -450,7 +450,7 @@ pub(crate) fn project_trust_view(
     let Some(control) = &st.permissions_control else {
         return Ok(None);
     };
-    let path = hya_store::normalize_project_path(path)?;
+    let path = crate::store::normalize_project_path(path)?;
     let view = control
         .get_project_trust(Path::new(&path))
         .map_err(V2Error::internal)?;
@@ -466,7 +466,7 @@ async fn get_project_trust(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Json<pb::GetProjectTrustResponse>, V2Error> {
     let request: pb::GetProjectTrustRequest = super::query_request(&[], &query)?;
-    let path = hya_store::normalize_project_path(&request.path)?;
+    let path = crate::store::normalize_project_path(&request.path)?;
     let view = trust_control(&st)?
         .get_project_trust(Path::new(&path))
         .map_err(V2Error::internal)?;
@@ -481,8 +481,8 @@ async fn set_project_trust(
     State(st): State<ServerState>,
     Json(request): Json<pb::SetProjectTrustRequest>,
 ) -> Result<Json<pb::SetProjectTrustResponse>, V2Error> {
-    let path = hya_store::normalize_project_path(&request.path)?;
-    let trust = hya_tool::ProjectTrust::parse(&request.trust)
+    let path = crate::store::normalize_project_path(&request.path)?;
+    let trust = crate::tool::ProjectTrust::parse(&request.trust)
         .ok_or_else(|| V2Error::invalid_argument("trust must be none, limited, or all"))?;
     let canonical_path = trust_control(&st)?
         .set_project_trust(Path::new(&path), trust)

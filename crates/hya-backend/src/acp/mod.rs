@@ -68,7 +68,7 @@ impl Agent {
             // A fork is an ordinary session, so a temp-chat adapter offers none.
             .fork((!self.temp).then(acp::SessionForkCapabilities::new));
         Ok(acp::InitializeResponse::new(ProtocolVersion::V1)
-            .agent_info(acp::Implementation::new("hya", hya_version::VERSION))
+            .agent_info(acp::Implementation::new("hya", crate::version::VERSION))
             .agent_capabilities(
                 acp::AgentCapabilities::new()
                     .load_session(true)
@@ -152,10 +152,10 @@ fn turn_error(code: String, message: String) -> Error {
     Error::new(-32011, message).data(serde_json::json!({"code":code}))
 }
 
-fn api(error: hya_sdk::SdkError) -> Error {
+fn api(error: hya_api::sdk::SdkError) -> Error {
     match error {
-        hya_sdk::SdkError::Api { ref code, .. } if code == "session_busy" => busy(),
-        hya_sdk::SdkError::Api { code, message } if code == "invalid_argument" => {
+        hya_api::sdk::SdkError::Api { ref code, .. } if code == "session_busy" => busy(),
+        hya_api::sdk::SdkError::Api { code, message } if code == "invalid_argument" => {
             Error::invalid_params().data(message)
         }
         other => Error::into_internal_error(other),
@@ -180,7 +180,7 @@ pub(super) async fn run(
         .await?
         .discovery
         .url;
-    let bootstrap = hya_sdk::Sdk::for_local_daemon(&url, "")?
+    let bootstrap = hya_api::sdk::Sdk::for_local_daemon(&url, "")?
         .bootstrap()
         .await?;
     let version = bootstrap

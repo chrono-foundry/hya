@@ -14,10 +14,12 @@ version-reference = "hya"
 workspace = true
 
 [dependencies]
+async-trait = { workspace = true }
 axum = { workspace = true }
+futures = { workspace = true }
 hya-api = { path = "../hya-api" }
-hya-sdk = { path = "../hya-sdk" }
-hya-domain = { workspace = true }
+hya-backend = { workspace = true }
+hya-native-v3-wire = { workspace = true }
 libc = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
@@ -25,15 +27,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-# integration tests may use unwrap
-hya-bundle = { path = "../hya-bundle" }
-hya-backend = { workspace = true }
 # p43 hostile-storage E2E: external SQLite lock setup and read-only disk replay
-hya-store = { path = "../hya-store" }
 sqlx = { workspace = true }
 # p38 relay golden path: PTY WebSocket over the bridge, link secret decoding,
 # and a self-signed certificate for the proxy's TLS run
 base64 = { workspace = true }
-futures = { workspace = true }
 rcgen = { workspace = true }
 tokio-tungstenite = { workspace = true }

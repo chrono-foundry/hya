@@ -13,34 +13,34 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_bundle::prepare::prepare_package;
-use hya_bundle::{
+use hya_backend::bundle::prepare::prepare_package;
+use hya_backend::bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent,
     ResourceView, SourceFile,
 };
-use hya_domain::{
-    AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolName,
-    ToolPartState, ToolSchema,
-};
-use hya_engine::hooks::NativePermissionApproveInput;
-use hya_engine::hooks::{
+use hya_backend::engine::hooks::NativePermissionApproveInput;
+use hya_backend::engine::hooks::{
     NativeCompactionAfterInput, NativeCompactionBeforeInput, NativeCompactionDecision,
     NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult, ToolVisibilityInput,
     ToolVisibilityOutcome,
 };
-use hya_engine::{
+use hya_backend::engine::{
     AgentCatalog, CreateSession, EventBus, NativeHook, RuntimePermissionMode, RuntimeRegistry,
     RuntimeSource, RuntimeSourceId, SessionEngine,
 };
-use hya_provider::{
+use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
 };
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::{
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{
     Action, AskRequest, Decision, InteractionPlane, InvocationPolicy, Mode, PermissionModel,
     PermissionPlane, PermissionRules, Rule, Tool, ToolCtx, ToolError, ToolRegistry,
+};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
+    AgentName, Event, FinishReason, MessageId, ModelRef, PartProjection, Role, SessionId, ToolName,
+    ToolPartState, ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -131,16 +131,16 @@ impl NativeHook for Approver {
     fn id(&self) -> &str {
         "Approver"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-        &[hya_tool::host_runtime::HookPoint::PermissionApprove]
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+        &[hya_backend::tool::host_runtime::HookPoint::PermissionApprove]
     }
 
     fn permission_approve<'a>(
         &'a self,
         input: NativePermissionApproveInput,
-    ) -> BoxFuture<'a, Result<Option<Decision>, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<Option<Decision>, hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
-            let allow = input.resource == hya_tool::Resource::Command("printf ok".into());
+            let allow = input.resource == hya_backend::tool::Resource::Command("printf ok".into());
             self.seen.lock().unwrap().push(input);
             Ok(allow.then_some(Decision::AllowOnce))
         })
@@ -222,7 +222,7 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     for bad in ["", "danger", "acme/approver/careful", "careful"] {
         assert!(matches!(
             engine.set_permission_mode(session, bad).await,
-            Err(hya_core::CoreError::Invalid(_))
+            Err(hya_backend::core_kernel::CoreError::Invalid(_))
         ));
     }
     assert!(
@@ -285,7 +285,7 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
             model: ModelRef::new("fake"),
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -359,7 +359,10 @@ async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch()
     let dir = support::TestDir::new("permission-snapshot-race");
     let (permission, mut asks) = PermissionPlane::new(PermissionRules::default());
     let permission = permission.with_policy(
-        hya_tool::PermissionPolicy::compile(hya_tool::PermissionRuleSpec::default()).unwrap(),
+        hya_backend::tool::PermissionPolicy::compile(
+            hya_backend::tool::PermissionRuleSpec::default(),
+        )
+        .unwrap(),
     );
     let [tool, done] = bash_turn("printf approved");
     let engine = Arc::new(SessionEngine::new(
@@ -384,7 +387,7 @@ async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch()
             model: ModelRef::new("fake"),
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -437,7 +440,7 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
             model: ModelRef::new("fake"),
             workdir: dir.path().to_string_lossy().into_owned(),
             project: None,
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -461,7 +464,7 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
         engine
             .set_permission_mode(root, "acme/approver/missing")
             .await,
-        Err(hya_core::CoreError::Invalid(_))
+        Err(hya_backend::core_kernel::CoreError::Invalid(_))
     ));
 
     // Approver allows `printf ok` on child without asking; defers `printf other` to user.
@@ -483,7 +486,7 @@ async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
     let ask = next_ask(&mut asks).await;
     assert_eq!(
         ask.resource,
-        hya_tool::Resource::Command("printf other".into())
+        hya_backend::tool::Resource::Command("printf other".into())
     );
     ask.reply.send(Decision::AllowOnce).unwrap();
     assert_eq!(join_turn(task).await, FinishReason::Stop);
@@ -561,14 +564,15 @@ impl NativeHook for HideHumanAnswerToolsWhenAlone {
         "test.hide-human-answer-tools"
     }
 
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-        &[hya_tool::host_runtime::HookPoint::ToolVisibility]
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+        &[hya_backend::tool::host_runtime::HookPoint::ToolVisibility]
     }
 
     fn tool_visibility<'a>(
         &'a self,
         input: ToolVisibilityInput,
-    ) -> BoxFuture<'a, Result<ToolVisibilityOutcome, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<ToolVisibilityOutcome, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             Ok(if input.interactive {
                 ToolVisibilityOutcome::Preserve
@@ -622,12 +626,12 @@ async fn capture_request(
 async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
     // 1. The standard registry holds the registry-backed kernel tools as
     //    `hya/bare`; `rewrite` / `todo` remain kernel-exclusive.
-    let registry = hya_core::kernel::tools::standard_registry();
-    for tool in hya_core::kernel::tools::builtin() {
+    let registry = hya_backend::core_kernel::kernel::tools::standard_registry();
+    for tool in hya_backend::core_kernel::kernel::tools::builtin() {
         let name = tool.name();
         if [
-            hya_core::kernel::tools::REWRITE,
-            hya_core::kernel::tools::TODO,
+            hya_backend::core_kernel::kernel::tools::REWRITE,
+            hya_backend::core_kernel::kernel::tools::TODO,
         ]
         .contains(&name)
         {
@@ -827,7 +831,7 @@ fn nested_catalog() -> Arc<AgentCatalog> {
             can_spawn: Vec::new(),
             hook_refs: Vec::new(),
             advertise: Vec::new(),
-            handoff: hya_bundle::HandoffPolicy::Model,
+            handoff: hya_backend::bundle::HandoffPolicy::Model,
         }],
         tools: Vec::new(),
         skills: Vec::new(),
@@ -845,7 +849,7 @@ fn nested_catalog() -> Arc<AgentCatalog> {
         requires: Vec::new(),
         default_agent: None,
         overrides: None,
-        tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
+        tool_plane: hya_backend::bundle::BundleToolPlane::InternalPublic,
     };
     let bundles = BundleCatalog::from_prepared(&[bundle]).unwrap();
     Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap())
@@ -1041,14 +1045,15 @@ impl NativeHook for FormatAfterWrite {
         "test.format-after-write"
     }
 
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-        &[hya_tool::host_runtime::HookPoint::ToolExecuteAfter]
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
     }
 
     fn tool_execute_after<'a>(
         &'a self,
         input: NativeToolAfterInput,
-    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             if input.tool == "write" && matches!(input.result, NativeToolResult::Ok { .. }) {
                 let path = self.workdir.join(input.input["path"].as_str().unwrap());
@@ -1229,19 +1234,20 @@ impl NativeHook for CompactionTestHook {
     fn id(&self) -> &str {
         "CompactionTestHook"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
         &[
-            hya_tool::host_runtime::HookPoint::CompactionBefore,
-            hya_tool::host_runtime::HookPoint::CompactionAfter,
-            hya_tool::host_runtime::HookPoint::SessionStart,
-            hya_tool::host_runtime::HookPoint::SessionEnd,
+            hya_backend::tool::host_runtime::HookPoint::CompactionBefore,
+            hya_backend::tool::host_runtime::HookPoint::CompactionAfter,
+            hya_backend::tool::host_runtime::HookPoint::SessionStart,
+            hya_backend::tool::host_runtime::HookPoint::SessionEnd,
         ]
     }
 
     fn compaction_before<'a>(
         &'a self,
         input: NativeCompactionBeforeInput,
-    ) -> BoxFuture<'a, Result<NativeCompactionDecision, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<NativeCompactionDecision, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             self.calls
                 .lock()
@@ -1259,7 +1265,7 @@ impl NativeHook for CompactionTestHook {
     fn compaction_after<'a>(
         &'a self,
         input: NativeCompactionAfterInput,
-    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<(), hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             self.calls
                 .lock()
@@ -1271,8 +1277,8 @@ impl NativeHook for CompactionTestHook {
 
     fn session_start<'a>(
         &'a self,
-        input: hya_engine::hooks::NativeSessionLifecycleInput,
-    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        input: hya_backend::engine::hooks::NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<(), hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             self.calls
                 .lock()
@@ -1284,8 +1290,8 @@ impl NativeHook for CompactionTestHook {
 
     fn session_end<'a>(
         &'a self,
-        input: hya_engine::hooks::NativeSessionLifecycleInput,
-    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        input: hya_backend::engine::hooks::NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<(), hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             self.calls
                 .lock()
@@ -1370,7 +1376,7 @@ async fn compaction_hooks_surround_rewrite_and_ignore_overflow_skip() {
                 matches!(
                     e.event,
                     Event::ContextCompacted {
-                        strategy: hya_domain::CompactionStrategy::Rewrite,
+                        strategy: hya_native_v3_wire::domain::CompactionStrategy::Rewrite,
                         ..
                     }
                 )
@@ -1442,7 +1448,7 @@ async fn compaction_commit_is_atomic_single_transaction() {
             .iter()
             .any(|e| matches!(e.event, Event::ContextCompacted { .. }))
     );
-    assert!(!events.iter().any(|e| matches!(&e.event, Event::TextDelta { delta, .. } if delta.contains(hya_provider::COMPACT_CONTEXT_MARKER))));
+    assert!(!events.iter().any(|e| matches!(&e.event, Event::TextDelta { delta, .. } if delta.contains(hya_backend::provider::COMPACT_CONTEXT_MARKER))));
 
     // 2. `/summarize` commits marker + ContextCompacted in one writer transaction.
     let dir2 = support::TestDir::new("compact-tx");

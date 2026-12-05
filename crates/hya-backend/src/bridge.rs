@@ -42,12 +42,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use crate::relay_net::client::{ClientConfig, ClientError, RelayClient};
+use crate::relay_net::link::{RelayLink, Transport};
+use crate::relay_net::proto::RelayErrorCode;
+use crate::relay_net::transport::ChunkTransport;
+use crate::relay_net::tunnel::{NoiseStream, TunnelConfig, TunnelError};
 use anyhow::Context as _;
-use hya_relay::client::{ClientConfig, ClientError, RelayClient};
-use hya_relay::link::{RelayLink, Transport};
-use hya_relay::proto::RelayErrorCode;
-use hya_relay::transport::ChunkTransport;
-use hya_relay::tunnel::{NoiseStream, TunnelConfig, TunnelError};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};

@@ -4,9 +4,9 @@
 
 use std::path::Path;
 
-use hya_core::kernel::{self, View, request::AttachmentData};
-use hya_domain::{Event, Projection};
-use hya_store::SessionStore;
+use hya_backend::core_kernel::kernel::{self, View, request::AttachmentData};
+use hya_backend::store::SessionStore;
+use hya_native_v3_wire::domain::{Event, Projection};
 
 #[tokio::test]
 #[ignore = "requires HYA_BARE_REPLAY_DB pointing to a recorded database"]

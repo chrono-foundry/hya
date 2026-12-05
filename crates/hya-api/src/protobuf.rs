@@ -1,72 +1,34 @@
 //! `google.protobuf` well-known types with ProtoJSON serialization.
-
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
-use serde::de;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-/// A point in time as seconds and nanoseconds since the Unix epoch.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, prost::Message)]
-pub struct Timestamp {
-    /// Whole seconds since the Unix epoch.
-    #[prost(int64, tag = "1")]
-    pub seconds: i64,
-    /// Nanoseconds within the second.
-    #[prost(int32, tag = "2")]
-    pub nanos: i32,
+macro_rules! proto_defs {
+    ($($doc:literal $(#[$m:meta])* pub struct $n:ident { $($fd:literal $f:ident : $t:ty => [$($p:tt)+]),+ })*) => {$(
+        #[doc = $doc] $(#[$m])* #[derive(Clone, PartialEq, prost::Message)]
+        pub struct $n { $(#[doc = $fd] #[prost($($p)+)] pub $f: $t),+ }
+    )*};
 }
-
-/// A JSON object.
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct Struct {
-    /// The object's members.
-    #[prost(map = "string, message", tag = "1")]
-    pub fields: HashMap<String, Value>,
-}
-
-/// A JSON value.
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct Value {
-    /// The kind of value; `None` reads and writes as JSON `null`.
-    #[prost(oneof = "value::Kind", tags = "1, 2, 3, 4, 5, 6")]
-    pub kind: Option<value::Kind>,
+proto_defs! {
+    "A point in time as seconds and nanoseconds since the Unix epoch." #[derive(Copy, Eq, Hash)] pub struct Timestamp { "Whole seconds since the Unix epoch." seconds: i64 => [int64, tag = "1"], "Nanoseconds within the second." nanos: i32 => [int32, tag = "2"] }
+    "A JSON object." #[derive(Serialize, Deserialize)] #[serde(transparent)] pub struct Struct { "The object's members." fields: HashMap<String, Value> => [map = "string, message", tag = "1"] }
+    "A JSON value." #[derive(Serialize, Deserialize)] #[serde(transparent)] pub struct Value { "The kind of value; `None` reads and writes as JSON `null`." kind: Option<value::Kind> => [oneof = "value::Kind", tags = "1, 2, 3, 4, 5, 6"] }
+    "A JSON array." #[derive(Serialize, Deserialize)] #[serde(transparent)] pub struct ListValue { "The array's elements." values: Vec<Value> => [message, repeated, tag = "1"] }
 }
 
 /// The kinds of [`Value`].
 pub mod value {
-    /// One JSON value.
-    #[derive(Clone, PartialEq, prost::Oneof)]
-    pub enum Kind {
-        /// `null`.
-        #[prost(enumeration = "super::NullValue", tag = "1")]
-        NullValue(i32),
-        /// A number.
-        #[prost(double, tag = "2")]
-        NumberValue(f64),
-        /// A string.
-        #[prost(string, tag = "3")]
-        StringValue(String),
-        /// A boolean.
-        #[prost(bool, tag = "4")]
-        BoolValue(bool),
-        /// An object.
-        #[prost(message, tag = "5")]
-        StructValue(super::Struct),
-        /// An array.
-        #[prost(message, tag = "6")]
-        ListValue(super::ListValue),
+    macro_rules! kind_enum { ($($d:literal $v:ident($t:ty) => [$($p:tt)+])*) => {
+        /// One JSON value.
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum Kind { $(#[doc = $d] #[prost($($p)+)] $v($t),)* }
+    }; }
+    kind_enum! {
+        "`null`." NullValue(i32) => [enumeration = "super::NullValue", tag = "1"] "A number." NumberValue(f64) => [double, tag = "2"]
+        "A string." StringValue(String) => [string, tag = "3"] "A boolean." BoolValue(bool) => [bool, tag = "4"]
+        "An object." StructValue(super::Struct) => [message, tag = "5"] "An array." ListValue(super::ListValue) => [message, tag = "6"]
     }
 }
-
-/// A JSON array.
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct ListValue {
-    /// The array's elements.
-    #[prost(message, repeated, tag = "1")]
-    pub values: Vec<Value>,
-}
-
 /// The JSON `null` of [`value::Kind::NullValue`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
 #[repr(i32)]
@@ -77,13 +39,13 @@ pub enum NullValue {
 
 impl Serialize for Timestamp {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let nanos = u32::try_from(self.nanos)
-            .map_err(|_| serde::ser::Error::custom("out of range nanos"))?;
-        let dt = DateTime::<Utc>::from_timestamp(self.seconds, nanos)
-            .ok_or_else(|| serde::ser::Error::custom("invalid datetime"))?;
+        let ns = u32::try_from(self.nanos).map_err(|_| ser::Error::custom("invalid nanos"))?;
+        let dt = DateTime::<Utc>::from_timestamp(self.seconds, ns)
+            .ok_or_else(|| ser::Error::custom("invalid datetime"))?;
         s.serialize_str(&dt.to_rfc3339())
     }
 }
+
 impl<'de> Deserialize<'de> for Timestamp {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let dt =
@@ -95,26 +57,6 @@ impl<'de> Deserialize<'de> for Timestamp {
     }
 }
 
-macro_rules! delegate_serde {
-    ($ty:ident . $field:ident : $inner:ty) => {
-        impl Serialize for $ty {
-            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                self.$field.serialize(s)
-            }
-        }
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                Ok(Self {
-                    $field: <$inner>::deserialize(d)?,
-                })
-            }
-        }
-    };
-}
-delegate_serde!(Struct.fields: HashMap<String, Value>);
-delegate_serde!(ListValue.values: Vec<Value>);
-delegate_serde!(Value.kind: Option<value::Kind>);
-
 impl Serialize for value::Kind {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -123,43 +65,37 @@ impl Serialize for value::Kind {
             Self::BoolValue(b) => s.serialize_bool(*b),
             Self::StructValue(v) => v.serialize(s),
             Self::ListValue(v) => v.serialize(s),
-            Self::NumberValue(n) if !n.is_finite() => Err(serde::ser::Error::custom(
-                "non-finite google.protobuf.Value",
-            )),
-            Self::NumberValue(n) => s.serialize_f64(*n),
+            Self::NumberValue(n) if n.is_finite() => s.serialize_f64(*n),
+            Self::NumberValue(_) => Err(ser::Error::custom("non-finite google.protobuf.Value")),
         }
     }
 }
 
-const EXACT_INT: u64 = 1 << f64::MANTISSA_DIGITS;
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum JsonVal {
-    Bool(bool),
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-    Str(String),
-    List(Vec<Value>),
-    Map(HashMap<String, Value>),
-    Null,
-}
-
 impl<'de> Deserialize<'de> for value::Kind {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Ok(match JsonVal::deserialize(d)? {
-            JsonVal::Null => Self::NullValue(0),
-            JsonVal::Bool(b) => Self::BoolValue(b),
-            JsonVal::Int(n) if n.unsigned_abs() < EXACT_INT => Self::NumberValue(n as f64),
-            JsonVal::Uint(n) if n < EXACT_INT => Self::NumberValue(n as f64),
-            JsonVal::Int(_) | JsonVal::Uint(_) => {
-                return Err(de::Error::custom("out of range integral conversion"));
-            }
-            JsonVal::Float(n) => Self::NumberValue(n),
-            JsonVal::Str(s) => Self::StringValue(s),
-            JsonVal::List(values) => Self::ListValue(ListValue { values }),
-            JsonVal::Map(fields) => Self::StructValue(Struct { fields }),
+        const EXACT: u64 = 1 << f64::MANTISSA_DIGITS;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Int(i64),
+            Uint(u64),
+            Float(f64),
+            Str(String),
+            List(Vec<Value>),
+            Map(HashMap<String, Value>),
+            Null,
+        }
+        Ok(match Raw::deserialize(d)? {
+            Raw::Null => Self::NullValue(0),
+            Raw::Bool(b) => Self::BoolValue(b),
+            Raw::Float(n) => Self::NumberValue(n),
+            Raw::Str(s) => Self::StringValue(s),
+            Raw::Int(n) if n.unsigned_abs() < EXACT => Self::NumberValue(n as f64),
+            Raw::Uint(n) if n < EXACT => Self::NumberValue(n as f64),
+            Raw::Int(_) | Raw::Uint(_) => return Err(de::Error::custom("out of range integral")),
+            Raw::List(values) => Self::ListValue(ListValue { values }),
+            Raw::Map(fields) => Self::StructValue(Struct { fields }),
         })
     }
 }

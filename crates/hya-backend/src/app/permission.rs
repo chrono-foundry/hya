@@ -1,6 +1,6 @@
 //! Headless permission helpers for non-interactive backend modes.
 
-use hya_tool::{AskRequest, Decision};
+use crate::tool::{AskRequest, Decision};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -24,7 +24,7 @@ pub(crate) fn spawn_reject_responder(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use hya_tool::{
+    use crate::tool::{
         Invocation, InvocationPolicy, PermissionModel, PermissionPlane, PermissionRules,
     };
     #[tokio::test]
@@ -37,7 +37,7 @@ mod tests {
 
         assert!(
             plane
-                .authorize(&Invocation::tool("write", hya_tool::Mode::Ask))
+                .authorize(&Invocation::tool("write", crate::tool::Mode::Ask))
                 .await
                 .is_err()
         );

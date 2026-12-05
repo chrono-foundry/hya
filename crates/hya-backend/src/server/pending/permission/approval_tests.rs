@@ -4,17 +4,17 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{body::Body, http::Request};
-use futures::future::BoxFuture;
-use hya_domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
-use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-use hya_provider::ProviderRouter;
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
-use hya_tool::{
+use crate::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+use crate::provider::ProviderRouter;
+use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::tool::effects::{EffectClass, Exclusivity, ToolCallEffects};
+use crate::tool::{
     PermissionModel, PermissionPolicy, PermissionRuleSpec, PermissionRules, Tool, ToolCtx,
     ToolError, ToolPermission, ToolRegistry,
 };
+use axum::{body::Body, http::Request};
+use futures::future::BoxFuture;
+use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
@@ -161,7 +161,7 @@ fn approval_engine(
     };
     tools
         .register_resolved(
-            hya_tool::ResolvedTool::new(Arc::new(Probe(block)), ToolPermission::Command)
+            crate::tool::ResolvedTool::new(Arc::new(Probe(block)), ToolPermission::Command)
                 .with_effects(Arc::new(move |_, _| command_effects.clone())),
             &[],
             None,
@@ -173,8 +173,8 @@ fn approval_engine(
         } else {
             ToolPermission::Tool
         };
-        let resolved = hya_tool::ResolvedTool::new(
-            Arc::new(hya_tool::NamedTool::new(name, Arc::new(Probe(None)))),
+        let resolved = crate::tool::ResolvedTool::new(
+            Arc::new(crate::tool::NamedTool::new(name, Arc::new(Probe(None)))),
             permission,
         )
         .with_effects(Arc::new(move |input, workdir| {
@@ -471,7 +471,7 @@ fn call(name: &str, input: Value) -> FakeStep {
 
 #[tokio::test]
 async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work() {
-    use hya_tool::permission_batch::{ApprovalScope, ScopedGrant};
+    use crate::tool::permission_batch::{ApprovalScope, ScopedGrant};
     let (plane, asks) = PermissionPlane::new(PermissionRules::default());
     let plane = plane.with_policy(
         PermissionPolicy::compile(PermissionRuleSpec {
@@ -540,7 +540,7 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
     let (successes, errors) = outcomes(&engine, session).await;
     assert_eq!((successes, errors.len()), (3, 2));
 
-    use hya_domain::permission::{
+    use hya_native_v3_wire::domain::permission::{
         PermissionGrantRef, PermissionOutcome, PermissionRevocation, PermissionSource,
     };
     let log = engine.store().replay(session).await.unwrap();
@@ -609,7 +609,7 @@ async fn exhausting_a_grant_reparks_its_second_call_without_stalling_ready_work(
     assert_eq!(denied.rule_ids, ["deny:Bash(blocked *)"]);
     assert_eq!(denied.outcome, PermissionOutcome::Denied);
     assert!(batch.denied_calls.contains(&call));
-    let projection = hya_domain::Projection::from_events(&log);
+    let projection = hya_native_v3_wire::domain::Projection::from_events(&log);
     assert!(projection.session.active_grants.is_empty());
     assert!(projection.session.pending_groups.is_empty());
 }
@@ -622,7 +622,7 @@ async fn ready_work_runs_ahead_of_legacy_invocation_asks_and_disjoint_writes() {
         let (plane, asks) = if legacy {
             PermissionPlane::new_with_policy(
                 PermissionRules::default(),
-                hya_tool::InvocationPolicy::default(),
+                crate::tool::InvocationPolicy::default(),
             )
         } else {
             let (plane, asks) = PermissionPlane::new(PermissionRules::default());
@@ -755,7 +755,7 @@ async fn sdk_answers_rotated_empty_always_prompts() {
     let (app, engine, agent, session) = approval_fixture(vec![calls], plane, asks, None).await;
     let mut events = app.server_state().permission_requests.subscribe();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let sdk = hya_sdk::Sdk::new(format!("http://{}", listener.local_addr().unwrap()), "");
+    let sdk = hya_api::sdk::Sdk::new(format!("http://{}", listener.local_addr().unwrap()), "");
     let stop = CancellationToken::new();
     let server = crate::server::build(app);
     let task = {
@@ -867,7 +867,7 @@ impl crate::server::PermissionsControl for SkillPermissionControl {
     fn set_project_trust<'a>(
         &'a self,
         _: &'a std::path::Path,
-        _: hya_tool::ProjectTrust,
+        _: crate::tool::ProjectTrust,
     ) -> BoxFuture<'a, Result<std::path::PathBuf, String>> {
         unreachable!("permission test does not use project trust")
     }
@@ -890,13 +890,13 @@ impl crate::server::PermissionsControl for SkillPermissionControl {
     fn add_grant<'a>(
         &'a self,
         root: Option<&'a std::path::Path>,
-        action: hya_tool::Action,
+        action: crate::tool::Action,
         pattern: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             assert!(root.is_none());
             let mut allow = self.allow.lock().unwrap();
-            allow.push(hya_tool::format_rule_for_grant(action, pattern));
+            allow.push(crate::tool::format_rule_for_grant(action, pattern));
             self.publish(&allow);
             Ok(())
         })
@@ -905,7 +905,7 @@ impl crate::server::PermissionsControl for SkillPermissionControl {
     fn add_remembered_grant<'a>(
         &'a self,
         _project_root: Option<&'a std::path::Path>,
-        _action: hya_tool::Action,
+        _action: crate::tool::Action,
         _rule: &'a str,
         _pattern: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
@@ -1053,7 +1053,7 @@ async fn unsavable_exact_bash_prompt_omits_always_and_rejects_persistent_reply()
 
 #[tokio::test]
 async fn durable_permission_batch_is_compact_for_2560_calls() {
-    use hya_domain::permission::PermissionOutcome;
+    use hya_native_v3_wire::domain::permission::PermissionOutcome;
 
     let (app, engine, agent, session) = fixture(
         (0..2560).map(|i| format!("park sample {i}")).collect(),
@@ -1133,7 +1133,7 @@ async fn durable_permission_batch_is_compact_for_2560_calls() {
     println!("PermissionBatchDecided settlement: {bytes} bytes for 2560 denied calls");
     assert!(bytes <= 2048);
     assert!(
-        hya_domain::Projection::from_events(&log)
+        hya_native_v3_wire::domain::Projection::from_events(&log)
             .session
             .pending_groups
             .is_empty()
@@ -1332,7 +1332,7 @@ async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart(
             .is_empty()
     );
     assert!(engine.store().replay(session).await.unwrap().iter().any(|entry| matches!(
-        &entry.event, Event::PermissionGrantRevoked { grant, reason: hya_domain::permission::PermissionRevocation::Exhausted, .. }
+        &entry.event, Event::PermissionGrantRevoked { grant, reason: hya_native_v3_wire::domain::permission::PermissionRevocation::Exhausted, .. }
         if grant.pattern == "park sample *" && grant.budget == Some(0)
     )));
     let replies = async {
@@ -1358,7 +1358,7 @@ async fn session_grants_keep_budget_authority_and_identity_after_sqlite_restart(
 #[tokio::test]
 async fn sqlite_result_carries_final_grant_while_sibling_is_parked() {
     use hya_api::v2::ApprovalScope;
-    use hya_domain::permission::PermissionOutcome;
+    use hya_native_v3_wire::domain::permission::PermissionOutcome;
     let dir = AuditDbDir::new();
     let path = dir.path().join("partial.db");
     let path = path.to_str().unwrap();
@@ -1580,7 +1580,7 @@ async fn irregular_interleaving_packs_2560_call_audit_under_two_kib() {
 #[tokio::test]
 async fn finite_grant_budgets_checkpoint_once_per_wave_and_reopen_exactly() {
     use hya_api::v2::ApprovalScope;
-    use hya_domain::permission::PermissionRevocation;
+    use hya_native_v3_wire::domain::permission::PermissionRevocation;
 
     for (budget, uses) in [(2560u32, 2560u32), (100, 50)] {
         let dir = AuditDbDir::new();

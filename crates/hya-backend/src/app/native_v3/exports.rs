@@ -3,9 +3,12 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, Weak};
 
-use hya_bundle::{Bundle, PreparedNativeCapability as Capability};
-use hya_domain::SessionId;
-use hya_engine::{PushService, ServiceLease};
+use crate::bundle::{Bundle, PreparedNativeCapability as Capability};
+use crate::engine::{PushService, ServiceLease};
+use crate::tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
+use crate::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+use crate::tool_loader::{Attachment, HostRpc, Incoming, Reply};
+use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::{
     dispatch::{
         bundle::{driver, post_write, rewriter, service, uri_handler},
@@ -15,14 +18,11 @@ use hya_native_v3_wire::{
     rpc::{CallError, Packet},
     wire::{self as w, bundle as b, host as h},
 };
-use hya_tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
-use hya_tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
-use hya_tool_loader::{Attachment, HostRpc, Incoming, Reply};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
-use hya_tool::host_runtime::ServiceHealth;
+use crate::tool::host_runtime::ServiceHealth;
 
 use super::{LazyLoaded, Peer, attach_json, decode_json};
 use crate::app::host_runtime::AppHostRuntime;
@@ -34,7 +34,7 @@ pub(super) struct Leases(Mutex<LeaseState>);
 struct LeaseState {
     live: HashSet<u64>,
     next: u64,
-    held: HashMap<u64, (u64, ServiceLease, hya_store::ProjectionPinGuard)>,
+    held: HashMap<u64, (u64, ServiceLease, crate::store::ProjectionPinGuard)>,
 }
 
 impl Leases {
@@ -54,7 +54,7 @@ impl Leases {
                 if o.interface_id != busy_leases::ID {
                     return next(call, packet).await;
                 }
-                if packet.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
+                if packet.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
                     return Reply::from(Err(CallError::from(
                         hya_native_v3_wire::ffi::STATUS_RESOURCE_EXHAUSTED,
                     )));
@@ -198,19 +198,22 @@ impl Service {
         Ok(())
     }
 
-    pub(crate) async fn stop(&self, cause: hya_domain::FinishCause) -> Result<(), HostError> {
+    pub(crate) async fn stop(
+        &self,
+        cause: hya_native_v3_wire::domain::FinishCause,
+    ) -> Result<(), HostError> {
         let mut started = self.lifecycle.lock().await;
         if !*started {
             return Ok(());
         }
         let cause = match cause {
-            hya_domain::FinishCause::UserCancel => w::FinishCause::UserCancel,
-            hya_domain::FinishCause::Shutdown => w::FinishCause::Shutdown,
-            hya_domain::FinishCause::LeaderFailed => w::FinishCause::LeaderFailed,
-            hya_domain::FinishCause::Interrupted => w::FinishCause::Interrupted,
-            hya_domain::FinishCause::ProviderError => w::FinishCause::ProviderError,
-            hya_domain::FinishCause::Archived => w::FinishCause::Archived,
-            hya_domain::FinishCause::Other => w::FinishCause::Other,
+            hya_native_v3_wire::domain::FinishCause::UserCancel => w::FinishCause::UserCancel,
+            hya_native_v3_wire::domain::FinishCause::Shutdown => w::FinishCause::Shutdown,
+            hya_native_v3_wire::domain::FinishCause::LeaderFailed => w::FinishCause::LeaderFailed,
+            hya_native_v3_wire::domain::FinishCause::Interrupted => w::FinishCause::Interrupted,
+            hya_native_v3_wire::domain::FinishCause::ProviderError => w::FinishCause::ProviderError,
+            hya_native_v3_wire::domain::FinishCause::Archived => w::FinishCause::Archived,
+            hya_native_v3_wire::domain::FinishCause::Other => w::FinishCause::Other,
         };
         let reply = self
             .peer
@@ -364,7 +367,7 @@ fn uri_context(ctx: &DynamicUriCtx<'_>, bundle: &str) -> b::UriContext {
         session: ctx.session.map(|id| id.to_string()),
         fence: ctx
             .actor_claim
-            .map(|claim| hya_tool_loader::wire_actor_claim(claim, bundle)),
+            .map(|claim| crate::tool_loader::wire_actor_claim(claim, bundle)),
         workdir: ctx.workdir.as_os_str().as_bytes().to_vec(),
     }
 }

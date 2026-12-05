@@ -7,7 +7,7 @@ fn schema_rows_confirmation_prompts_and_scope_helpers() {
         "SCHEME TOOL WRITABLE\n"
     );
     assert_eq!(
-        crate::bundle_tooling::cli::schema::format_schema_rows(&[hya_bundle::PreparedSchema {
+        crate::bundle_tooling::cli::schema::format_schema_rows(&[crate::bundle::PreparedSchema {
             scheme: "db".into(),
             tool: "query".into(),
             writable: false,
@@ -64,9 +64,9 @@ fn schema_rows_confirmation_prompts_and_scope_helpers() {
 async fn declining_install_confirmation_never_executes_package_self_check() {
     let tmp = tempfile::tempdir().unwrap();
     let marker = tmp.path().join("check-ran.marker");
-    let source = hya_bundle::BundleSource::new(
+    let source = crate::bundle::BundleSource::new(
         "check-probe",
-        vec![hya_bundle::SourceFile::new(
+        vec![crate::bundle::SourceFile::new(
             "bundle.yaml",
             format!(
                 "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/check-probe\n  version: 1.0.0\n  publisher: acme\ncheck:\n  command: [sh, -c, \"echo ran > '{}'\"]\n  timeout_secs: 10\n",
@@ -76,7 +76,7 @@ async fn declining_install_confirmation_never_executes_package_self_check() {
         )],
     );
     let package_bytes = crate::bundle_tooling::write_public_package(&source).unwrap();
-    let (prepared, files) = hya_bundle::read_public_package(&package_bytes).unwrap();
+    let (prepared, files) = crate::bundle::read_public_package(&package_bytes).unwrap();
     let inspection = crate::bundle_tooling::PublicPackageInspection {
         prepared,
         files,
@@ -129,9 +129,9 @@ mod sigstore_fixture;
 #[tokio::test]
 async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
     use crate::app::bundle_registry::BundleRegistry;
+    use crate::bundle::TrustTier;
+    use crate::bundle::{BundleCatalog, BundleSource, SourceFile};
     use clap::Parser;
-    use hya_bundle::TrustTier;
-    use hya_bundle::{BundleCatalog, BundleSource, SourceFile};
     use sqlx::Connection as _;
 
     const CHILD: &str = "HYA_TEST_SIGSTORE_INSTALL_CHILD";
@@ -291,7 +291,7 @@ async fn sigstore_install_binds_full_plane_to_the_exact_archive() {
 
     // A valid official proof copied alongside a different prepared payload
     // cannot grant that payload the full plane.
-    let other = hya_bundle::prepare::prepare_package(other_source).unwrap();
+    let other = crate::bundle::prepare::prepare_package(other_source).unwrap();
     sqlx::query("UPDATE installed_bundle SET prepared_digest = ?, prepared_bytes = ?")
         .bind(other.digest())
         .bind(other.bytes())

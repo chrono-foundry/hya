@@ -1,24 +1,35 @@
 //! Domain model shared by the host and the ABI v3 bundle SDK.
 
-macro_rules! pub_struct {
-    ($($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident : $ty:ty),* $(,)? };)*) => {$(
-        #[doc = concat!("Domain struct `", stringify!($name), "`.")]
+macro_rules! event_enum {
+    ($(#[$meta:meta])* $name:ident {
+        $($(#[$vm:meta])* $v:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? }),* $(,)?
+    } raw {
+        $($(#[$rm:meta])* $rv:ident { $($(#[$rfm:meta])* $rf:ident : $rt:ty),* $(,)? }),* $(,)?
+    }) => {
+        #[doc = concat!("Canonical streaming `", stringify!($name), "` enum.")]
         $(#[$meta])*
-        pub struct $name { $(#[doc = concat!("Field `", stringify!($field), "`.")] $(#[$fmeta])* pub $field: $ty,)* }
-    )*};
-}
-
-macro_rules! str_enum {
-    ($($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $var:ident => $str:literal),* $(,)? };)*) => {$(
-        #[doc = concat!("Domain enum `", stringify!($name), "`.")]
-        $(#[$meta])*
-        pub enum $name { $(#[doc = concat!("Variant `", stringify!($var), "`.")] $(#[$vmeta])* $var,)* }
-        impl $name {
-            /// Canonical wire spelling.
-            #[must_use]
-            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $str,)* } }
+        pub enum $name {
+            $(#[doc = concat!("Event `", stringify!($v), "`.")] $(#[$vm])* $v {
+                /// Session id.
+                session: SessionId,
+                $(#[doc = concat!("Field `", stringify!($f), "`.")] $(#[$fm])* $f: $t,)*
+            },)*
+            $(#[doc = concat!("Event `", stringify!($rv), "`.")] $(#[$rm])* $rv {
+                $(#[doc = concat!("Field `", stringify!($rf), "`.")] $(#[$rfm])* $rf: $rt,)*
+            },)*
         }
-    )*};
+        impl $name {
+            /// The session this event belongs to, if any.
+            #[must_use]
+            pub fn session(&self) -> Option<SessionId> {
+                match self {
+                    $(Self::$v { session, .. } => Some(*session),)*
+                    Self::Error { session, .. } => *session,
+                    Self::Extension { session, .. } => Some(*session),
+                }
+            }
+        }
+    };
 }
 
 /// Prepared bundle data exchanged between host and native bundles.

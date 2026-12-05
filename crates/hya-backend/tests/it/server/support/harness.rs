@@ -15,16 +15,18 @@ use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine as _;
 use futures::StreamExt;
 use http_body_util::BodyExt;
-use hya_backend::server::{AppState, AppStateBuilder, Server, build};
-use hya_domain::{AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId};
-use hya_engine::{AgentSpec, EventBus, SessionEngine};
-use hya_provider::{
+use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
+use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
-use hya_provider_test_support::FakeProvider;
-use hya_store::SessionStore;
-use hya_tool::permission::AskRequest;
-use hya_tool::{PermissionPlane, PermissionRules};
+use hya_backend::server::{AppState, AppStateBuilder, Server, build};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::permission::AskRequest;
+use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_e2e::provider_test_support::FakeProvider;
+use hya_native_v3_wire::domain::{
+    AgentName, Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -170,26 +172,26 @@ pub fn default_agent(workdir: PathBuf) -> Arc<AgentSpec> {
 #[derive(Default)]
 pub struct DirectShellStandIn;
 
-impl hya_engine::NativeHook for DirectShellStandIn {
+impl hya_backend::engine::NativeHook for DirectShellStandIn {
     fn id(&self) -> &str {
         "direct-shell-stand-in"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-        &[hya_tool::host_runtime::HookPoint::CommandExecuteBefore]
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+        &[hya_backend::tool::host_runtime::HookPoint::CommandExecuteBefore]
     }
     fn command_execute_before<'a>(
         &'a self,
-        input: hya_tool::host_runtime::NativeCommandBeforeInput,
+        input: hya_backend::tool::host_runtime::NativeCommandBeforeInput,
     ) -> BoxFuture<
         'a,
         Result<
-            hya_tool::host_runtime::NativeCommandBeforeOutcome,
-            hya_tool::host_runtime::HostError,
+            hya_backend::tool::host_runtime::NativeCommandBeforeOutcome,
+            hya_backend::tool::host_runtime::HostError,
         >,
     > {
         Box::pin(async move {
-            use hya_tool::host_runtime::NativeCommandBeforeOutcome;
-            if input.command != hya_tool::host_runtime::SHELL_COMMAND {
+            use hya_backend::tool::host_runtime::NativeCommandBeforeOutcome;
+            if input.command != hya_backend::tool::host_runtime::SHELL_COMMAND {
                 return Ok(NativeCommandBeforeOutcome::Continue { text: input.text });
             }
             Ok(NativeCommandBeforeOutcome::ExecuteUserTool {

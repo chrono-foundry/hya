@@ -9,7 +9,7 @@ pub(crate) const SKILL_COMMAND_PREFIX: &str = "skill:";
 /// Argument hint of every `/skill:<name>` row: the request is optional.
 const SKILL_ARGUMENT_HINT: &str = "[request]";
 
-pub(crate) use hya_engine::BundleCommandTemplate;
+pub(crate) use crate::engine::BundleCommandTemplate;
 
 /// The `commands.yaml` asset of a bundle that declares prompt-template commands.
 #[derive(Deserialize)]
@@ -40,7 +40,7 @@ struct BundleCommandEntry {
 /// Returns an error if a declared `commands` asset is malformed or references
 /// a missing template asset.
 pub fn commands_from_bundles<'a>(
-    bundles: impl IntoIterator<Item = &'a hya_bundle::Bundle>,
+    bundles: impl IntoIterator<Item = &'a crate::bundle::Bundle>,
 ) -> Result<Vec<BundleCommandTemplate>, String> {
     let mut out = Vec::new();
     for bundle in bundles {
@@ -127,7 +127,7 @@ pub(crate) struct CommandListing {
 pub(crate) async fn listing(
     st: &crate::server::ServerState,
     place: &CatalogPlace,
-    session: Option<hya_domain::SessionId>,
+    session: Option<hya_native_v3_wire::domain::SessionId>,
 ) -> Result<CommandListing, crate::server::v2::V2Error> {
     let skills = match session {
         Some(session) => {
@@ -251,7 +251,7 @@ enum Expansion {
 /// Expand a disk, skill or bundle template from the admitted session catalog.
 pub(crate) async fn expand_session_prompt(
     st: &crate::server::ServerState,
-    session: hya_domain::SessionId,
+    session: hya_native_v3_wire::domain::SessionId,
     place: &CatalogPlace,
     command: &str,
     arguments: &str,
@@ -622,8 +622,8 @@ mod tests {
 
     #[test]
     fn command_templates_come_from_installed_bundle_assets() {
-        use hya_bundle::{BundleSource, SourceFile};
-        let catalog = hya_bundle::prepare::prepare_package(BundleSource::new(
+        use crate::bundle::{BundleSource, SourceFile};
+        let catalog = crate::bundle::prepare::prepare_package(BundleSource::new(
             "commands",
             vec![
                 SourceFile::new("bundle.yaml", "kind: Bundle\nschema_version: 2\nidentity: { id: acme/commands, version: 1.0.0, publisher: acme }\nassets: [{ id: commands, path: commands.yaml }, { id: review, path: review.md }]"),
@@ -687,7 +687,7 @@ mod tests {
         write(".hya/commands/greet.md", "COMMAND $ARGUMENTS\n");
         write(".hya/commands/skill:greet.md", "RESERVED\n");
         let place = super::CatalogPlace::directory_for_tests(&dir.to_string_lossy());
-        let skills = hya_engine::skill_catalog::discover(place.workdir(), place.roots())
+        let skills = crate::engine::skill_catalog::discover(place.workdir(), place.roots())
             .skills
             .into_iter()
             .map(|skill| crate::server::support::skill_catalog::info(skill, &place))

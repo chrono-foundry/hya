@@ -1,5 +1,5 @@
 //! Offline bundle tooling (the `bundle_tooling` group of the ring map in
-//! `crates/xtask/boundary.toml`): source preparation (`hya_bundle::prepare`),
+//! `crates/xtask/boundary.toml`): source preparation (`crate::bundle::prepare`),
 //! writing public `.hyabundle` packages, staging untrusted packages for
 //! inspection, the install, remove, and enable administration behind the
 //! server's bundle routes (including project-scope installs), and the

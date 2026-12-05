@@ -192,7 +192,7 @@ pub(crate) fn user_bundle_config_root(config_file: &Path) -> PathBuf {
 ///
 /// Project bundles belong to one registered Project, so a resolver describes
 /// one catalog scope: build it from that scope's project bundle map
-/// (`hya_engine::TurnBinding::project_bundle_dirs`, or the map a Project scope
+/// (`crate::engine::TurnBinding::project_bundle_dirs`, or the map a Project scope
 /// refresh publishes). A project bundle shadows a user install of the same
 /// id, so an id present in the project map resolves to its project source
 /// directory and every other id resolves to the user scope.
@@ -258,7 +258,7 @@ pub(crate) fn is_bundle_config_entry(relative: &str) -> bool {
 }
 
 pub(crate) fn split_bundle_id(id: &str) -> anyhow::Result<(&str, &str)> {
-    if hya_bundle::validation::is_bundle_identity(id)
+    if crate::bundle::validation::is_bundle_identity(id)
         && let Some((namespace, name)) = id.split_once('/')
         && !matches!(namespace, "." | "..")
         && !matches!(name, "." | "..")
@@ -314,7 +314,7 @@ mod tests {
         env.set("HYA_BUNDLE_TEST_VALUE", "from-env");
         let root = std::env::temp_dir().join(format!(
             "hya-bundle-config-{}",
-            hya_domain::SessionId::new()
+            hya_native_v3_wire::domain::SessionId::new()
         ));
         let base = root.join("config.toml");
         let resolver = BundleConfigResolver::new(base.clone(), BTreeMap::new());

@@ -5,11 +5,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
-use hya_bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
-use hya_domain::{AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind};
-use hya_engine::{
+use crate::bundle::{BundleCatalog, BundleSource, PreparedCatalog, SourceFile};
+use crate::engine::{
     AgentCatalog, AgentSpec, CategoryRegistry, CreateSession, EventBus, RuntimeRegistry,
     SessionEngine,
+};
+use crate::provider::ProviderRouter;
+use crate::provider_test_support::{FakeProvider, FakeStep};
+use crate::store::SessionStore;
+use crate::tool::host_runtime::{
+    HookPoint, HostError, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
+};
+use crate::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_native_v3_wire::domain::{
+    AgentName, EventSeq, ModelRef, OwnerRunId, ProjectId, SessionId, SessionKind,
 };
 use hya_native_v3_wire::{
     dispatch::host::*,
@@ -17,17 +26,10 @@ use hya_native_v3_wire::{
     rpc::{CallError, Encoded, Method, WireMessage},
     wire::{host as h, stream},
 };
-use hya_provider::ProviderRouter;
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::host_runtime::{
-    HookPoint, HostError, NativeHook, NativeToolAfterInput, NativeToolAfterOutcome,
-};
-use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use serde_json::json;
 
 use super::*;
-use hya_tool_loader::Attachment;
+use crate::tool_loader::Attachment;
 
 const ID: &str = "test/host-peer";
 const ACTOR: &str = "test/requester";
@@ -40,7 +42,7 @@ fn prepared() -> &'static PreparedCatalog {
             .map(|path| path.join(format!("examples/{}test_v3_host_peer{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX)))
             .find(|path| path.is_file()).unwrap();
         let library = std::fs::read(path).unwrap();
-        hya_bundle::prepare::prepare_package(BundleSource::new("test-host-peer", vec![
+        crate::bundle::prepare::prepare_package(BundleSource::new("test-host-peer", vec![
             SourceFile::new("bundle.yaml", br#"kind: Bundle
 schema_version: 2
 identity: { id: test/host-peer, version: 1.0.0, publisher: test }
@@ -135,7 +137,7 @@ impl Fixture {
         host.declare_native_v3_hook_points(&[format!("{ID}:probe")]);
         let catalog = BundleCatalog::from_verified_catalogs(&[prepared()]).unwrap();
         let runtime = Arc::new(RuntimeRegistry::new(
-            hya_core::kernel::tools::standard_registry(),
+            crate::core_kernel::kernel::tools::standard_registry(),
             Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
         ));
         let permission = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
@@ -154,7 +156,7 @@ impl Fixture {
         let bundle = &prepared().bundles()[0];
         let (loaded, _, _) = super::load(bundle, &host).unwrap();
         engine = if install_hooks {
-            engine.with_hook_chain(hya_engine::HookChain::new(
+            engine.with_hook_chain(crate::engine::HookChain::new(
                 super::hooks::entries(bundle, &loaded, &host, false).unwrap(),
             ))
         } else {
@@ -167,8 +169,8 @@ impl Fixture {
             .runtime_registry()
             .refresh(|candidate| {
                 candidate.upsert_sources(vec![
-                    hya_engine::RuntimeSource::new(
-                        hya_engine::RuntimeSourceId::bundle(ID),
+                    crate::engine::RuntimeSource::new(
+                        crate::engine::RuntimeSourceId::bundle(ID),
                         [0; 32],
                         Arc::new(()),
                         Vec::new(),
@@ -209,9 +211,9 @@ impl Fixture {
     fn foreign_peer(&self) -> LoadedV3 {
         // This fixture binary uses one manifest identity. The trusted test host
         // binds this separate loader generation to another caller identity.
-        hya_tool_loader::load_bundle_v3_with_host(
+        crate::tool_loader::load_bundle_v3_with_host(
             &prepared().bundles()[0],
-            hya_tool_loader::runtime_host_rpc(ACTOR, self.host.clone(), Some(self.host.clone())),
+            crate::tool_loader::runtime_host_rpc(ACTOR, self.host.clone(), Some(self.host.clone())),
         )
         .unwrap()
     }
@@ -277,7 +279,7 @@ async fn relay<I: WireMessage, O: WireMessage>(
             .unwrap()
             .into();
     let reply = reply?;
-    assert!(reply.message.len() <= hya_tool_loader::HOST_MESSAGE_BYTES);
+    assert!(reply.message.len() <= crate::tool_loader::HOST_MESSAGE_BYTES);
     reply.decode(encoding)
 }
 
@@ -431,11 +433,11 @@ async fn session_store_ranges_masks_observation_and_project_changes() {
             f.root,
             &Event::FilesChanged {
                 session: f.root,
-                message: hya_domain::MessageId::new(),
+                message: hya_native_v3_wire::domain::MessageId::new(),
                 call: None,
-                files: vec![hya_domain::revert::FileChange {
+                files: vec![hya_native_v3_wire::domain::revert::FileChange {
                     path: file.clone(),
-                    before: hya_domain::revert::FileState::Absent,
+                    before: hya_native_v3_wire::domain::revert::FileState::Absent,
                     observed: false,
                 }],
             },
@@ -550,7 +552,7 @@ async fn session_store_ranges_masks_observation_and_project_changes() {
             &client,
             session_store::SESSION_EXISTS,
             Packet::new(w::SessionRef {
-                session: "x".repeat(hya_tool_loader::HOST_MESSAGE_BYTES)
+                session: "x".repeat(crate::tool_loader::HOST_MESSAGE_BYTES)
             }),
             ENCODING_PROTOBUF
         )
@@ -977,7 +979,7 @@ async fn turn_and_model_clients_use_credit_and_admission_under_the_lease() {
         vec![
             vec![
                 FakeStep::Text("fixture".into()),
-                FakeStep::Finish(hya_domain::FinishReason::Stop)
+                FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::Stop)
             ];
             4
         ],
@@ -1122,7 +1124,7 @@ async fn turn_and_model_clients_use_credit_and_admission_under_the_lease() {
 
 #[tokio::test]
 async fn catalogs_hooks_and_event_observation_round_trip() {
-    let inspection = hya_tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
+    let inspection = crate::tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
     inspection.shutdown().await;
     let f = Fixture::new(Vec::new(), None).await;
     assert!(
@@ -1424,7 +1426,7 @@ async fn extension_staging_commits_through_the_active_tool_result() {
                 name: "read".into(),
                 input: json!({"path":"hello.txt"}),
             },
-            FakeStep::Finish(hya_domain::FinishReason::ToolCalls),
+            FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
         ]],
         Some(stage),
     )
@@ -1502,7 +1504,7 @@ async fn extension_staging_commits_through_the_active_tool_result() {
     f.loaded.shutdown().await;
 }
 
-use hya_engine::sidecar::{
+use crate::engine::sidecar::{
     BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
 };
 
@@ -1518,7 +1520,7 @@ struct CounterHandle(Arc<SidecarCounts>);
 impl SidecarEnvironment for CounterEnvironment {
     fn factory_for(
         &self,
-        _: &hya_engine::TurnBinding,
+        _: &crate::engine::TurnBinding,
         _: &str,
     ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError> {
         Ok(Some(Arc::new(CounterFactory(self.0.clone()))))
@@ -1631,13 +1633,13 @@ async fn fence_release_and_session_close_stop_kept_sidecars() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow::Result<()> {
-    use hya_domain::{ActorClaim, ActorEpoch, SESSION_FENCE_CLAIMS};
-    use hya_engine::{ApiMethod, BundleApiCall};
-    use hya_tool::host_runtime::{HostRuntime, NativeToolResult, TurnStart, TurnStartRequest};
-    use hya_tool::{
+    use crate::engine::{ApiMethod, BundleApiCall};
+    use crate::tool::host_runtime::{HostRuntime, NativeToolResult, TurnStart, TurnStartRequest};
+    use crate::tool::{
         Decision, InteractionPlane, PostWriteOutcome, QuestionAnswer, Tool, ToolCtx, ToolError,
         ToolPermission,
     };
+    use hya_native_v3_wire::domain::{ActorClaim, ActorEpoch, SESSION_FENCE_CLAIMS};
     use tokio_util::sync::CancellationToken;
 
     struct ClaimProbe(ActorClaim);
@@ -1645,8 +1647,8 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
         fn name(&self) -> &str {
             "claim_probe"
         }
-        fn schema(&self) -> hya_domain::ToolSchema {
-            hya_domain::ToolSchema {
+        fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
+            hya_native_v3_wire::domain::ToolSchema {
                 name: self.name().into(),
                 description: "Assert nested actor claim".into(),
                 input_schema: json!({"type":"object"}),
@@ -1673,7 +1675,7 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
                         .write_uri(ctx.session, "fixture://data", "sample")
                         .await
                         .unwrap(),
-                    hya_tool::handle::WriteHandleOutcome::Handled(json!({"ok":true})),
+                    crate::tool::handle::WriteHandleOutcome::Handled(json!({"ok":true})),
                 );
                 Ok(json!("nested-before-hook"))
             })
@@ -1725,7 +1727,7 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
     }
 
     struct Normalize;
-    impl hya_tool::PostWriteNormalizer for Normalize {
+    impl crate::tool::PostWriteNormalizer for Normalize {
         fn normalize<'a>(
             &'a self,
             _: &'a std::path::Path,
@@ -1772,9 +1774,11 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
                     name: "v3_probe".into(),
                     input: json!({"path":"owned.txt"}),
                 },
-                FakeStep::Finish(hya_domain::FinishReason::ToolCalls),
+                FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
             ],
-            vec![FakeStep::Finish(hya_domain::FinishReason::Stop)],
+            vec![FakeStep::Finish(
+                hya_native_v3_wire::domain::FinishReason::Stop,
+            )],
         ]))),
     );
     let agent = AgentSpec {
@@ -1793,8 +1797,8 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
         Default::default(),
     ));
     let (loaded, registrations, _) = super::load(bundle, &host)?;
-    let tools = hya_core::kernel::tools::standard_registry();
-    hya_tool_loader::prepare_v3_tools(bundle, &loaded)
+    let tools = crate::core_kernel::kernel::tools::standard_registry();
+    crate::tool_loader::prepare_v3_tools(bundle, &loaded)
         .and_then(|native| native.register(&tools))
         .map_err(anyhow::Error::msg)?;
     tools.register_with_permission(Arc::new(ClaimProbe(claim)), ToolPermission::ReadOnly)?;
@@ -1822,8 +1826,8 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
     let uri_handlers = registrations.uri_handlers;
     engine.runtime_registry().refresh(|candidate| {
         candidate.upsert_sources(vec![
-            hya_engine::RuntimeSource::new(
-                hya_engine::RuntimeSourceId::bundle("acme/v3-demo"),
+            crate::engine::RuntimeSource::new(
+                crate::engine::RuntimeSourceId::bundle("acme/v3-demo"),
                 [0; 32],
                 Arc::new(()),
                 Vec::new(),
@@ -1978,7 +1982,7 @@ async fn native_reducer_replay_2300_events_and_reclaims_on_rollback_and_eviction
     use std::num::NonZeroUsize;
     use std::time::Instant;
 
-    let loaded = hya_tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
+    let loaded = crate::tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
     let peer = loaded.client();
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("reducers.db");
@@ -2058,7 +2062,7 @@ async fn native_reducer_replay_2300_events_and_reclaims_on_rollback_and_eviction
                 await_resident(&peer, 0, 0).await;
                 assert_eq!(store.replay(session).await.unwrap().len(), 2301);
                 let _ = store.clone().with_projection_cache_budget(
-                    NonZeroUsize::new(hya_store::DEFAULT_PROJECTION_CACHE_BYTES).unwrap(),
+                    NonZeroUsize::new(crate::store::DEFAULT_PROJECTION_CACHE_BYTES).unwrap(),
                 );
                 store.read_projection_core(session).await.unwrap();
                 await_resident(&peer, 1, resident).await;
@@ -2087,7 +2091,7 @@ async fn native_reducer_overrides_restore_and_v2_session_info_parity() {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use hya_domain::{MessageId, PartId, PartProjection, Role, ToolCallId};
+    use hya_native_v3_wire::domain::{MessageId, PartId, PartProjection, Role, ToolCallId};
     use tower::ServiceExt;
 
     let fixture = Fixture::new(vec![], None).await;
@@ -2192,7 +2196,7 @@ async fn native_reducer_overrides_restore_and_v2_session_info_parity() {
             .take(before.last_seq, current.last_seq)
             .unwrap()
             .as_slice(),
-        [hya_store::TranscriptChange::Extension]
+        [crate::store::TranscriptChange::Extension]
     ));
     let before_restore = reducer_stats(&fixture.loaded.client()).await[4];
     store.set_stateful_reducers(vec![native()]).unwrap();
@@ -2282,7 +2286,7 @@ async fn unary_event_subscription_filters_replay_and_live_before_crossing_c_abi(
         },
         reducer_event(fixture.root, "live", json!("from live bus")),
     ] {
-        bus.publish(hya_domain::Envelope {
+        bus.publish(hya_native_v3_wire::domain::Envelope {
             seq: EventSeq(0),
             ts_millis: 0,
             event,
@@ -2320,7 +2324,7 @@ async fn hook_probe<O: WireMessage>(f: &Fixture, method: u32, session: String) -
 
 #[tokio::test]
 async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
-    use hya_engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
+    use crate::engine::hooks::{HookChain, ToolVisibilityInput, ToolVisibilityOutcome};
     let f = Fixture::new(vec![], None).await;
     let chain = HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
@@ -2340,7 +2344,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     );
 
     let command = chain
-        .command_execute_before(hya_engine::hooks::NativeCommandBeforeInput {
+        .command_execute_before(crate::engine::hooks::NativeCommandBeforeInput {
             session: f.root,
             command: "!".into(),
             arguments: "printf test".into(),
@@ -2349,7 +2353,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
         .await;
     assert_eq!(
         command,
-        hya_engine::hooks::NativeCommandBeforeOutcome::ExecuteUserTool {
+        crate::engine::hooks::NativeCommandBeforeOutcome::ExecuteUserTool {
             tool: "bash".into(),
             input: json!({"command": "printf test"}),
         }
@@ -2369,7 +2373,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     assert_eq!(counts.handle, 0, "nonmatching agent crossed FFI");
 
     for seq in 1..=2560 {
-        chain.dispatch_event(&hya_domain::Envelope {
+        chain.dispatch_event(&hya_native_v3_wire::domain::Envelope {
             seq: EventSeq(seq),
             ts_millis: 0,
             event: Event::SessionTitled {
@@ -2385,7 +2389,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
     );
 
     for seq in 2561..=2624 {
-        chain.dispatch_event(&hya_domain::Envelope {
+        chain.dispatch_event(&hya_native_v3_wire::domain::Envelope {
             seq: EventSeq(seq),
             ts_millis: 0,
             event: Event::TodosUpdated {
@@ -2403,17 +2407,17 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
 #[tokio::test]
 async fn v3_permission_decisions_are_cached_for_the_declared_lifetime() {
     let f = Fixture::new(vec![], None).await;
-    let chain = hya_engine::HookChain::new(
+    let chain = crate::engine::HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
     );
-    let resource = hya_tool::Resource::Path("/project/file".into());
+    let resource = crate::tool::Resource::Path("/project/file".into());
     let first = f.engine.try_begin_turn(f.root).unwrap();
     for _ in 0..2560 {
         assert_eq!(
             chain
                 .permission_ask(Some(f.root), Action::Read, &resource)
                 .await,
-            Some(hya_tool::Decision::AllowOnce)
+            Some(crate::tool::Decision::AllowOnce)
         );
     }
     let counts: b::AwaitReadinessRequest = hook_probe(&f, 1, f.session()).await;
@@ -2446,7 +2450,7 @@ async fn v3_permission_decisions_are_cached_for_the_declared_lifetime() {
         chain
             .permission_ask(Some(f.root), Action::Edit, &resource)
             .await,
-        Some(hya_tool::Decision::AllowOnce),
+        Some(crate::tool::Decision::AllowOnce),
     );
     let counts: b::AwaitReadinessRequest = hook_probe(&f, 1, f.session()).await;
     assert_eq!(
@@ -2458,10 +2462,10 @@ async fn v3_permission_decisions_are_cached_for_the_declared_lifetime() {
 
 #[tokio::test]
 async fn v3_deferred_admission_wakes_and_headless_intercept_cancels() {
-    use hya_engine::hooks::{HeadlessRunPhase, NativeHeadlessRunInput};
-    use hya_tool::host_runtime::NativeTurnAdmitInput;
+    use crate::engine::hooks::{HeadlessRunPhase, NativeHeadlessRunInput};
+    use crate::tool::host_runtime::NativeTurnAdmitInput;
     let f = Fixture::new(vec![], None).await;
-    let chain = hya_engine::HookChain::new(
+    let chain = crate::engine::HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
     );
     let session = f.root;
@@ -2503,17 +2507,17 @@ async fn v3_deferred_admission_wakes_and_headless_intercept_cancels() {
 
 #[tokio::test]
 async fn v3_chat_params_projects_and_applies_compact_patch() {
-    use hya_engine::hooks::ChatParamsContext;
+    use crate::engine::hooks::ChatParamsContext;
     let f = Fixture::new(vec![], None).await;
-    let chain = hya_engine::HookChain::new(
+    let chain = crate::engine::HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
     );
-    let message = hya_domain::MessageId::new();
-    let mut request = hya_core::kernel::request::request_with_messages(
+    let message = hya_native_v3_wire::domain::MessageId::new();
+    let mut request = crate::core_kernel::kernel::request::request_with_messages(
         "original",
         vec![],
         &ModelRef::new("fake"),
-        vec![hya_domain::Message::System {
+        vec![hya_native_v3_wire::domain::Message::System {
             id: message,
             content: "x".repeat(2_000_000),
         }],
@@ -2544,7 +2548,7 @@ async fn v3_tool_after_stages_cross_session_event_and_post_commit_callback() {
                 name: "read".into(),
                 input: json!({"path": "hello.txt"}),
             },
-            FakeStep::Finish(hya_domain::FinishReason::ToolCalls),
+            FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
         ]],
         None,
         None,
@@ -2616,7 +2620,7 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
     assert_eq!(rejected.code, STATUS_UNIMPLEMENTED);
 
     for host_override in [false, true] {
-        let mut policy = hya_engine::StreamGovernorPolicy::default();
+        let mut policy = crate::engine::StreamGovernorPolicy::default();
         policy.depths[1].streams = 1000;
         policy.queue_capacity = 0;
         let host = Arc::new(
@@ -2632,7 +2636,7 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
                     system_prompt: String::new(),
                     reasoning: None,
                 },
-                Arc::new(hya_engine::CategoryRegistry::default()),
+                Arc::new(crate::engine::CategoryRegistry::default()),
             )
             .with_governor(policy, host_override),
         );
@@ -2673,7 +2677,7 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
             f.engine
                 .admit_unbound_stream(&tokio_util::sync::CancellationToken::new())
                 .await,
-            Err(hya_tool::ToolError::Overloaded(_))
+            Err(crate::tool::ToolError::Overloaded(_))
         ));
         drop(permits);
         assert_eq!(f.engine.stream_governor_metrics()[1].streams.active, 0);
@@ -2717,7 +2721,7 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
             f.engine
                 .admit_unbound_stream(&tokio_util::sync::CancellationToken::new())
                 .await,
-            Err(hya_tool::ToolError::Overloaded(_))
+            Err(crate::tool::ToolError::Overloaded(_))
         ));
         newer.shutdown().await;
         peer.shutdown().await;
@@ -2729,7 +2733,7 @@ async fn v3_refresh_offers_governor_and_newer_owner_can_reconfigure() {
 /// the 0.2.0 goal, loop and multi-agent services, answers both `UNIMPLEMENTED`.
 #[tokio::test]
 async fn v3_service_without_session_methods_has_no_session_work() {
-    use hya_engine::PushService as _;
+    use crate::engine::PushService as _;
     let f = Fixture::new(vec![], None).await;
     let (loaded, _, services) = super::load(&prepared().bundles()[0], &f.host).unwrap();
     let [service] = services.as_slice() else {
@@ -2747,14 +2751,14 @@ async fn optional_calls_still_surface_other_failures() {
     let f = Fixture::new(vec![], None).await;
     let peer = Peer::new(&f.loaded);
     let absent = peer
-        .optional_reply::<w::Empty>(hya_tool_loader::Reply::new(
+        .optional_reply::<w::Empty>(crate::tool_loader::Reply::new(
             STATUS_UNIMPLEMENTED,
             Vec::new(),
         ))
         .unwrap();
     assert!(absent.is_none());
     let failed = peer
-        .optional_reply::<w::Empty>(hya_tool_loader::Reply::new(STATUS_INTERNAL, Vec::new()))
+        .optional_reply::<w::Empty>(crate::tool_loader::Reply::new(STATUS_INTERNAL, Vec::new()))
         .unwrap_err();
     assert!(
         matches!(&failed, HostError::Internal(message) if message.contains("native status 13")),
@@ -2765,8 +2769,8 @@ async fn optional_calls_still_surface_other_failures() {
 
 #[tokio::test]
 async fn v3_remaining_interceptors_round_trip_over_ffi() {
-    use hya_domain::{FinishCause, MessageId, PartId, ToolCallId};
-    use hya_engine::hooks::*;
+    use crate::engine::hooks::*;
+    use hya_native_v3_wire::domain::{FinishCause, MessageId, PartId, ToolCallId};
     let f = Fixture::new(vec![], None).await;
     let chain = HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
@@ -2849,10 +2853,10 @@ async fn v3_remaining_interceptors_round_trip_over_ffi() {
                 agent: agent.clone(),
                 mode: "careful".into(),
                 action: Action::Read,
-                resource: hya_tool::Resource::Path("/fixture".into()),
+                resource: crate::tool::Resource::Path("/fixture".into()),
             })
             .await,
-        Some(hya_tool::Decision::Reject {
+        Some(crate::tool::Decision::Reject {
             feedback: Some("rejected by v3".into())
         })
     );
@@ -2895,7 +2899,7 @@ async fn v3_tool_before_directory_grant_is_reused_only_inside_its_directory() {
                 name: "read".into(),
                 input: json!({"path": "hello.txt"}),
             },
-            FakeStep::Finish(hya_domain::FinishReason::ToolCalls),
+            FakeStep::Finish(hya_native_v3_wire::domain::FinishReason::ToolCalls),
         ]],
         None,
         None,
@@ -2932,8 +2936,8 @@ async fn v3_tool_before_directory_grant_is_reused_only_inside_its_directory() {
 
 #[tokio::test]
 async fn v3_observes_every_lifecycle_point_over_the_conduit() {
-    use hya_domain::{FinishReason, MessageId, Role};
-    use hya_engine::hooks::*;
+    use crate::engine::hooks::*;
+    use hya_native_v3_wire::domain::{FinishReason, MessageId, Role};
     let f = Fixture::new(vec![], None).await;
     let chain = HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
@@ -2959,7 +2963,7 @@ async fn v3_observes_every_lifecycle_point_over_the_conduit() {
     .into_iter()
     .enumerate()
     {
-        chain.dispatch_event(&hya_domain::Envelope {
+        chain.dispatch_event(&hya_native_v3_wire::domain::Envelope {
             event,
             seq: EventSeq(seq as u64 + 1),
             ts_millis: 0,
@@ -2998,12 +3002,12 @@ async fn v3_observes_every_lifecycle_point_over_the_conduit() {
 #[tokio::test]
 async fn v3_different_permission_keys_in_one_session_can_enter_the_peer_concurrently() {
     let f = Fixture::new(vec![], None).await;
-    let chain = hya_engine::HookChain::new(
+    let chain = crate::engine::HookChain::new(
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
     );
     let resources = [
-        hya_tool::Resource::Tool("parallel-first".into()),
-        hya_tool::Resource::Tool("parallel-second".into()),
+        crate::tool::Resource::Tool("parallel-first".into()),
+        crate::tool::Resource::Tool("parallel-second".into()),
     ];
     let decisions = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
@@ -3016,8 +3020,8 @@ async fn v3_different_permission_keys_in_one_session_can_enter_the_peer_concurre
     assert_eq!(
         decisions,
         (
-            Some(hya_tool::Decision::AllowOnce),
-            Some(hya_tool::Decision::AllowOnce)
+            Some(crate::tool::Decision::AllowOnce),
+            Some(crate::tool::Decision::AllowOnce)
         )
     );
     f.loaded.shutdown().await;
@@ -3126,11 +3130,15 @@ async fn tool_batch_fixture(
             input,
         })
         .collect::<Vec<_>>();
-    step.push(FakeStep::Finish(hya_domain::FinishReason::ToolCalls));
+    step.push(FakeStep::Finish(
+        hya_native_v3_wire::domain::FinishReason::ToolCalls,
+    ));
     let providers = Arc::new(
         ProviderRouter::new().with(Arc::new(FakeProvider::scripted_turns(vec![
             step,
-            vec![FakeStep::Finish(hya_domain::FinishReason::Stop)],
+            vec![FakeStep::Finish(
+                hya_native_v3_wire::domain::FinishReason::Stop,
+            )],
         ]))),
     );
     let dir = tempfile::tempdir()?;
@@ -3152,8 +3160,8 @@ async fn tool_batch_fixture(
     ));
     let bundle = &prepared.bundles()[0];
     let (loaded, _, _) = super::load(bundle, &host)?;
-    let tools = hya_core::kernel::tools::standard_registry();
-    hya_tool_loader::prepare_v3_tools(bundle, &loaded)
+    let tools = crate::core_kernel::kernel::tools::standard_registry();
+    crate::tool_loader::prepare_v3_tools(bundle, &loaded)
         .and_then(|native| native.register(&tools))
         .map_err(anyhow::Error::msg)?;
     let catalog = BundleCatalog::from_verified_catalogs(&[prepared])?;
@@ -3174,7 +3182,7 @@ async fn tool_batch_fixture(
         EventBus::default(),
     ));
     host.attach_engine(&engine);
-    let mut policy = hya_engine::StreamGovernorPolicy {
+    let mut policy = crate::engine::StreamGovernorPolicy {
         session_tools: 128,
         ..Default::default()
     };
@@ -3211,18 +3219,23 @@ async fn v3_tool_step_batches_2560_calls() -> anyhow::Result<()> {
         )
         .await??;
         let wall = started.elapsed();
-        assert_eq!(finish, hya_domain::FinishReason::Stop);
+        assert_eq!(finish, hya_native_v3_wire::domain::FinishReason::Stop);
         let events = engine.replay(session).await?;
         let dispatch = events
             .iter()
             .rev()
-            .find(|row| matches!(row.event, hya_domain::Event::ToolCallRequested { .. }))
+            .find(|row| {
+                matches!(
+                    row.event,
+                    hya_native_v3_wire::domain::Event::ToolCallRequested { .. }
+                )
+            })
             .unwrap()
             .ts_millis;
         let mut seen = vec![false; CALLS];
         let mut last = dispatch;
         for row in &events {
-            if let hya_domain::Event::ToolResult { output, .. } = &row.event {
+            if let hya_native_v3_wire::domain::Event::ToolResult { output, .. } = &row.event {
                 let index = output["arg"]["n"].as_u64().unwrap() as usize;
                 assert!(!std::mem::replace(&mut seen[index], true));
                 last = row.ts_millis;
@@ -3264,7 +3277,8 @@ async fn v3_tool_cancel_batch_gets_terminal_records() -> anyhow::Result<()> {
         tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(run, stop) }).await?;
     assert!(matches!(
         result,
-        Ok(hya_domain::FinishReason::Cancelled) | Err(hya_core::CoreError::Cancelled)
+        Ok(hya_native_v3_wire::domain::FinishReason::Cancelled)
+            | Err(crate::core_kernel::CoreError::Cancelled)
     ));
     let metrics = client.tool_batch_metrics();
     assert!(metrics.submits > 0, "no batches submitted");
@@ -3275,10 +3289,10 @@ async fn v3_tool_cancel_batch_gets_terminal_records() -> anyhow::Result<()> {
     let mut errors = 0;
     for row in &events {
         match &row.event {
-            hya_domain::Event::ToolCallRequested { call, .. } => {
+            hya_native_v3_wire::domain::Event::ToolCallRequested { call, .. } => {
                 assert!(pending.insert(*call))
             }
-            hya_domain::Event::ToolError { call, .. } => {
+            hya_native_v3_wire::domain::Event::ToolError { call, .. } => {
                 assert!(pending.remove(call), "unexpected terminal error for {call}");
                 errors += 1;
             }
@@ -3310,12 +3324,14 @@ async fn v3_tool_effects_resolve_static_and_secondary_symlinks() -> anyhow::Resu
         engine.run_turn(session, &agent, CancellationToken::new()),
     )
     .await??;
-    assert_eq!(finish, hya_domain::FinishReason::Stop);
+    assert_eq!(finish, hya_native_v3_wire::domain::FinishReason::Stop);
     let events = engine.replay(session).await?;
     let conduits: Vec<_> = events
         .iter()
         .filter_map(|row| match &row.event {
-            hya_domain::Event::ToolResult { output, .. } => output["conduit"].as_u64(),
+            hya_native_v3_wire::domain::Event::ToolResult { output, .. } => {
+                output["conduit"].as_u64()
+            }
             _ => None,
         })
         .collect();
@@ -3332,17 +3348,19 @@ async fn v3_tool_effects_resolve_static_and_secondary_symlinks() -> anyhow::Resu
         engine.run_turn(session, &agent, CancellationToken::new()),
     )
     .await??;
-    assert_eq!(finish, hya_domain::FinishReason::Stop);
+    assert_eq!(finish, hya_native_v3_wire::domain::FinishReason::Stop);
     let events = engine.replay(session).await?;
     assert!(
-        events
-            .iter()
-            .any(|row| matches!(row.event, hya_domain::Event::FilesChanged { .. })),
+        events.iter().any(|row| matches!(
+            row.event,
+            hya_native_v3_wire::domain::Event::FilesChanged { .. }
+        )),
         "{:?}",
         events
             .iter()
             .filter_map(|row| match &row.event {
-                hya_domain::Event::ToolError { message_text, .. } => Some(message_text),
+                hya_native_v3_wire::domain::Event::ToolError { message_text, .. } =>
+                    Some(message_text),
                 _ => None,
             })
             .collect::<Vec<_>>()

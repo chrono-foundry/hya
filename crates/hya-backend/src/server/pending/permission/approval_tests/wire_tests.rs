@@ -10,7 +10,7 @@ use tonic::transport::Channel;
 use super::*;
 
 enum Client {
-    Http(hya_sdk::Sdk),
+    Http(hya_api::sdk::Sdk),
     Grpc(InteractionsClient<Channel>),
 }
 
@@ -134,7 +134,7 @@ async fn connect(
             Box::pin(stream.map(Result::unwrap)),
         )
     } else {
-        let sdk = hya_sdk::Sdk::new(url, "");
+        let sdk = hya_api::sdk::Sdk::new(url, "");
         let stream = sdk.stream_session(session, 0).await.unwrap();
         (Client::Http(sdk), Box::pin(stream.map(Result::unwrap)))
     };
@@ -288,7 +288,7 @@ async fn wire_case(
                 if let Client::Http(sdk) = &client {
                     assert!(
                         matches!(sdk.respond_permission_group(&prompt, pb::PermissionGroupResponse::default()).await,
-                        Err(hya_sdk::SdkError::Api { code, .. }) if code == "failed_precondition")
+                        Err(hya_api::sdk::SdkError::Api { code, .. }) if code == "failed_precondition")
                     );
                 }
                 assert!(
@@ -674,13 +674,13 @@ async fn external_directory_prompts_and_scoped_grants_distinguish_reads_from_wri
                 scope: Always as i32,
                 budget: None,
             }).await,
-            Err(hya_sdk::SdkError::Api { code, .. }) if code == "invalid_argument"
+            Err(hya_api::sdk::SdkError::Api { code, .. }) if code == "invalid_argument"
         ));
         assert!(matches!(
             sdk.respond_interaction(&read.id, pb::respond_interaction_request::Response::Permission(
                 pb::PermissionResponse { allowed: true, persist: true },
             )).await,
-            Err(hya_sdk::SdkError::Api { code, .. }) if code == "invalid_argument"
+            Err(hya_api::sdk::SdkError::Api { code, .. }) if code == "invalid_argument"
         ));
 
         assert!(client.respond(&read, group_reply(Allow, Turn, None)).await);

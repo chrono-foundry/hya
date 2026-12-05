@@ -1,10 +1,10 @@
 //! Shared idempotent event-log reducer (`Projection`).
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::domain::event::{Envelope, Event, FileStamp, SessionKind};
 use crate::domain::ids::{
@@ -44,19 +44,18 @@ pub trait ProjectionReducer: Send + Sync {
         projection: &mut Projection,
         session: SessionId,
         kind: &str,
-        payload: &serde_json::Value,
+        payload: &Value,
     );
     /// Fold one [`Event::Extension`] event with durable sequence number and timestamp.
     fn fold_extension_with_meta(
         &self,
         projection: &mut Projection,
         session: SessionId,
-        seq: EventSeq,
-        ts_millis: i64,
+        _seq: EventSeq,
+        _ts_millis: i64,
         kind: &str,
-        payload: &serde_json::Value,
+        payload: &Value,
     ) {
-        let _ = (seq, ts_millis);
         self.fold_extension(projection, session, kind, payload);
     }
     /// Apply the extension through targeted state access; return false when full projection is needed.
@@ -74,7 +73,6 @@ pub trait ProjectionReducer: Send + Sync {
 pub struct ProjectionReducerRegistry {
     reducers: BTreeMap<String, Arc<dyn ProjectionReducer>>,
 }
-
 impl ProjectionReducerRegistry {
     /// Create an empty reducer registry.
     #[must_use]
@@ -84,15 +82,14 @@ impl ProjectionReducerRegistry {
     /// Register (or replace) a reducer for its bundle id.
     pub fn register(
         &mut self,
-        reducer: Arc<dyn ProjectionReducer>,
+        r: Arc<dyn ProjectionReducer>,
     ) -> Option<Arc<dyn ProjectionReducer>> {
-        self.reducers
-            .insert(reducer.bundle_id().to_owned(), reducer)
+        self.reducers.insert(r.bundle_id().to_owned(), r)
     }
     /// Builder-style helper to register a reducer.
     #[must_use]
-    pub fn with_reducer(mut self, reducer: Arc<dyn ProjectionReducer>) -> Self {
-        self.register(reducer);
+    pub fn with_reducer(mut self, r: Arc<dyn ProjectionReducer>) -> Self {
+        self.register(r);
         self
     }
     /// Look up the reducer registered for `bundle`.
@@ -108,17 +105,13 @@ impl ProjectionReducerRegistry {
     /// Deterministic signature of registered reducer snapshot keys.
     #[must_use]
     pub fn signature(&self) -> String {
-        let mut out = String::new();
-        for (i, r) in self.reducers.values().enumerate() {
-            if i > 0 {
-                out.push(';');
-            }
-            let _ = write!(out, "{}", r.snapshot_key());
-        }
-        out
+        self.reducers
+            .values()
+            .map(|r| r.snapshot_key())
+            .collect::<Vec<_>>()
+            .join(";")
     }
 }
-
 impl std::fmt::Debug for ProjectionReducerRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProjectionReducerRegistry")
@@ -131,7 +124,7 @@ pub_struct! {
     #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
     Projection {
         session: SessionProjection,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] extensions: BTreeMap<String, serde_json::Value>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] extensions: BTreeMap<String, Value>,
         last_seq: u64,
     };
     #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -144,7 +137,7 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Option::is_none")] permission_mode: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pending_groups: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] active_grants: BTreeMap<String, PermissionGrant>,
-        title: Option<String>, metadata: Option<serde_json::Value>, archived: Option<serde_json::Number>,
+        title: Option<String>, metadata: Option<Value>, archived: Option<serde_json::Number>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] ephemeral: bool,
         messages: Vec<MessageProjection>,
         #[serde(default, skip_serializing_if = "Option::is_none")] forked_from: Option<SessionId>,
@@ -168,8 +161,8 @@ pub_struct! {
         #[serde(default, skip_serializing_if = "Option::is_none")] cause: Option<FinishCause>,
         #[serde(default, skip_serializing_if = "Option::is_none")] tokens: Option<TokenUsage>,
         #[serde(default, skip_serializing_if = "Option::is_none")] usage: Option<MessageUsage>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<serde_json::Value>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")] agents: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] agents: Vec<Value>,
         parts: Vec<PartProjection>,
         #[serde(default, skip_serializing_if = "Option::is_none")] last_step_start: Option<usize>,
         #[serde(default, skip_serializing_if = "is_zero_usize")] folded_parts: usize,
@@ -178,6 +171,28 @@ pub_struct! {
     };
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     MessageError { code: String, message: String };
+}
+
+pub_enum! {
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)] #[serde(tag = "kind", rename_all = "snake_case")]
+    PartProjection {
+        Text { id: PartId, text: String },
+        Reasoning {
+            id: PartId, text: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")] reason: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] provider_data: Option<Value>,
+        },
+        Tool {
+            id: PartId, call: ToolCallId, name: ToolName, state: ToolPartState,
+            #[serde(default, skip_serializing_if = "Option::is_none")] eviction_notice: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")] provider_data: Option<Value>,
+        },
+    };
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+    SessionArchiveError {
+        #[error("session not found")] NotFound,
+        #[error("only root sessions can be archived")] NotRoot,
+    };
 }
 
 impl MessageProjection {
@@ -190,50 +205,6 @@ impl MessageProjection {
             .or(self.model.as_ref())
     }
 }
-
-/// Projected content part (wire tag `kind`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PartProjection {
-    /// Accumulated plain text.
-    Text {
-        /// Part id.
-        id: PartId,
-        /// Text content.
-        text: String,
-    },
-    /// Accumulated reasoning plus optional provider blob and requested effort.
-    Reasoning {
-        /// Part id.
-        id: PartId,
-        /// Reasoning text.
-        text: String,
-        /// Requested reasoning effort.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-        /// Opaque provider state.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider_data: Option<serde_json::Value>,
-    },
-    /// Tool call with streaming state.
-    Tool {
-        /// Part id.
-        id: PartId,
-        /// Tool call id.
-        call: ToolCallId,
-        /// Canonical tool name.
-        name: ToolName,
-        /// Current tool phase and payloads.
-        state: ToolPartState,
-        /// Eviction notice substituted for completed output.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        eviction_notice: Option<String>,
-        /// Opaque provider-native metadata.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider_data: Option<serde_json::Value>,
-    },
-}
-
 impl PartProjection {
     /// Stable part id shared by all variants.
     #[must_use]
@@ -243,7 +214,6 @@ impl PartProjection {
         }
     }
 }
-
 impl SessionProjection {
     /// Whether this root session is archived.
     #[must_use]
@@ -257,17 +227,6 @@ impl SessionProjection {
         s.as_i64()
             .or_else(|| s.as_f64().filter(|v| v.is_finite()).map(|v| v as i64))
     }
-}
-
-/// Why a session's archive state cannot change.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum SessionArchiveError {
-    /// Empty projection: session does not exist.
-    #[error("session not found")]
-    NotFound,
-    /// Only root sessions can be archived.
-    #[error("only root sessions can be archived")]
-    NotRoot,
 }
 
 /// Compute the archive/unarchive event for `projection`, or `None` if already in that state.
@@ -292,35 +251,23 @@ pub fn session_archive_event(
     }))
 }
 
-#[derive(Serialize)]
-struct SnapshotRef<'a> {
-    projection: &'a Projection,
-    #[serde(skip_serializing_if = "is_zero")]
+#[derive(Serialize, Deserialize)]
+struct Snapshot<P, S: AsRef<str>> {
+    projection: P,
+    #[serde(default, skip_serializing_if = "is_zero")]
     todo_last_id: u64,
-    #[serde(skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     file_revision: u64,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    reducer_signature: &'a str,
+    #[serde(default, skip_serializing_if = "str_is_empty")]
+    reducer_signature: S,
 }
-#[derive(Deserialize)]
-struct SnapshotOwned {
-    projection: Projection,
-    #[serde(default)]
-    todo_last_id: u64,
-    #[serde(default)]
-    file_revision: u64,
-    #[serde(default)]
-    reducer_signature: String,
+fn str_is_empty<S: AsRef<str>>(s: &S) -> bool {
+    s.as_ref().is_empty()
 }
 
-macro_rules! msg_timestamp_of {
+macro_rules! msg_ts_id {
     ($e:expr; $($v:ident),+ $(,)?) => {
-        match $e {
-            $(Event::$v { message, .. } => Some(*message),)+
-            Event::UsageRecorded { message, .. } => *message,
-            Event::Error { failed_message, .. } => *failed_message,
-            _ => None,
-        }
+        match $e { $(Event::$v { message, .. } => Some(*message),)+ Event::UsageRecorded { message, .. } => *message, Event::Error { failed_message, .. } => *failed_message, _ => None }
     };
 }
 
@@ -352,12 +299,7 @@ impl Projection {
             self.last_seq = env.seq.0;
         }
         self.apply_event(&env.event, env.seq, env.ts_millis, reducers);
-        let id = msg_timestamp_of!(&env.event;
-            MessageStarted, TurnBindingRecorded, UserPromptContextRecorded, MessageFinished,
-            PartDeleted, TextStart, TextDelta, TextReplace, TextEnd, ReasoningStart,
-            ReasoningDelta, ReasoningEnd, ReasoningReplace, ToolInputStart, ToolCallRequested,
-            ToolResult, ToolError, ToolPartUpdated, FilesChanged
-        );
+        let id = msg_ts_id!(&env.event; MessageStarted, TurnBindingRecorded, UserPromptContextRecorded, MessageFinished, PartDeleted, TextStart, TextDelta, TextReplace, TextEnd, ReasoningStart, ReasoningDelta, ReasoningEnd, ReasoningReplace, ToolInputStart, ToolCallRequested, ToolResult, ToolError, ToolPartUpdated, FilesChanged);
         if let Some(m) = id.and_then(|id| self.message_mut(id)) {
             if matches!(env.event, Event::MessageStarted { .. }) && m.time_created.is_none() {
                 m.time_created = Some(env.ts_millis);
@@ -368,7 +310,6 @@ impl Projection {
             );
         }
     }
-
     /// Encode this projection as a durable snapshot without extension reducer signatures.
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, serde_json::Error> {
         self.encode_snapshot_with("")
@@ -387,7 +328,7 @@ impl Projection {
     ) -> Result<(), serde_json::Error> {
         serde_json::to_writer(
             writer,
-            &SnapshotRef {
+            &Snapshot {
                 projection: self,
                 todo_last_id: self.session.todo_last_id,
                 file_revision: self.session.file_revision,
@@ -399,14 +340,14 @@ impl Projection {
     pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         Self::decode_snapshot_with(bytes, "")
     }
-    /// Decode a snapshot and verify its `reducer_signature` matches `expected_signature`.
+    /// Decode a snapshot and verify its `reducer_signature` matches `expected`.
     pub fn decode_snapshot_with(bytes: &[u8], expected: &str) -> Result<Self, serde_json::Error> {
-        let SnapshotOwned {
+        let Snapshot {
             mut projection,
             todo_last_id,
             file_revision,
             reducer_signature,
-        } = serde_json::from_slice(bytes)?;
+        } = serde_json::from_slice::<Snapshot<Self, String>>(bytes)?;
         if reducer_signature != expected {
             return Err(<serde_json::Error as serde::de::Error>::custom(format!(
                 "projection snapshot reducer signature mismatch: expected `{expected}`, found `{reducer_signature}`"
@@ -430,12 +371,20 @@ impl Projection {
     fn message_mut(&mut self, id: MessageId) -> Option<&mut MessageProjection> {
         self.session.messages.iter_mut().rev().find(|m| m.id == id)
     }
-    fn push_part(&mut self, msg: MessageId, part: PartProjection) {
-        if let Some(m) = self.message_mut(msg)
-            && !m.parts.iter().any(|x| x.id() == part.id())
-        {
-            m.parts.push(part);
+    fn msg_pos(&self, id: MessageId) -> Option<usize> {
+        self.session.messages.iter().position(|m| m.id == id)
+    }
+    fn with_msg(&mut self, id: MessageId, f: impl FnOnce(&mut MessageProjection)) {
+        if let Some(m) = self.message_mut(id) {
+            f(m);
         }
+    }
+    fn push_part(&mut self, msg: MessageId, part: PartProjection) {
+        self.with_msg(msg, |m| {
+            if !m.parts.iter().any(|x| x.id() == part.id()) {
+                m.parts.push(part);
+            }
+        });
     }
     fn find_part(&mut self, msg: MessageId, part: PartId) -> Option<&mut PartProjection> {
         self.message_mut(msg)?
@@ -443,6 +392,19 @@ impl Projection {
             .iter_mut()
             .rev()
             .find(|x| x.id() == part)
+    }
+    fn edit_part_text(
+        &mut self,
+        msg: MessageId,
+        part: PartId,
+        reasoning: bool,
+        f: impl FnOnce(&mut String),
+    ) {
+        match (reasoning, self.find_part(msg, part)) {
+            (false, Some(PartProjection::Text { text, .. }))
+            | (true, Some(PartProjection::Reasoning { text, .. })) => f(text),
+            _ => {}
+        }
     }
     fn expire_step_permissions(&mut self) {
         self.session.active_grants.retain(|_, g| {
@@ -460,8 +422,10 @@ impl Projection {
         ts: i64,
         reducers: &ProjectionReducerRegistry,
     ) {
+        use Event as E;
+        use PartProjection as PP;
         match e {
-            Event::SessionCreated {
+            E::SessionCreated {
                 session,
                 parent,
                 agent,
@@ -479,103 +443,89 @@ impl Projection {
                 s.project = *project;
                 s.kind = *kind;
             }
-            Event::InitialContextRecorded { text, .. } => {
-                if self.session.initial_context.is_none() {
-                    self.session.initial_context = Some(text.clone());
-                }
-            }
-            Event::InitialContextInvalidated { .. } => {
-                self.session.initial_context = None;
-            }
-            Event::SessionAgentModelOverrideSet {
-                agent,
-                model: Some(m),
-                ..
-            } => {
+            E::InitialContextRecorded { text, .. } => {
                 self.session
-                    .agent_model_overrides
-                    .insert(agent.as_str().into(), m.clone());
+                    .initial_context
+                    .get_or_insert_with(|| text.clone());
             }
-            Event::SessionAgentModelOverrideSet {
-                agent, model: None, ..
-            } => {
-                self.session.agent_model_overrides.remove(agent.as_str());
+            E::InitialContextInvalidated { .. } => self.session.initial_context = None,
+            E::SessionAgentModelOverrideSet { agent, model, .. } => match model {
+                Some(m) => {
+                    self.session
+                        .agent_model_overrides
+                        .insert(agent.as_str().into(), m.clone());
+                }
+                None => {
+                    self.session.agent_model_overrides.remove(agent.as_str());
+                }
+            },
+            E::SessionPermissionModeSet { mode, .. } => {
+                self.session.permission_mode = Some(mode.clone())
             }
-            Event::SessionPermissionModeSet { mode, .. } => {
-                self.session.permission_mode = Some(mode.clone());
+            E::SessionTitled { title, .. } => {
+                (self.session.title, self.session.ephemeral) = (Some(title.clone()), false)
             }
-            Event::SessionTitled { title, .. } => {
-                self.session.title = Some(title.clone());
-                self.session.ephemeral = false;
+            E::SessionMetadataSet { metadata, .. } => {
+                self.session.metadata = Some(metadata.clone())
             }
-            Event::SessionMetadataSet { metadata, .. } => {
-                self.session.metadata = Some(metadata.clone());
+            E::SessionArchived { archived, .. } => {
+                (self.session.archived, self.session.ephemeral) = (Some(archived.clone()), false)
             }
-            Event::SessionArchived { archived, .. } => {
-                self.session.archived = Some(archived.clone());
-                self.session.ephemeral = false;
-            }
-            Event::SessionUnarchived { .. } => {
-                self.session.archived = None;
-            }
-            Event::SessionEphemeralSet { ephemeral, .. } => {
-                self.session.ephemeral = *ephemeral;
-            }
-            Event::AgentSwitched { agent, .. } => {
-                self.session.agent = Some(agent.clone());
-            }
-            Event::ModelSwitched { model, .. } => {
-                self.session.model = Some(model.clone());
-            }
-            Event::SessionForked {
+            E::SessionUnarchived { .. } => self.session.archived = None,
+            E::SessionEphemeralSet { ephemeral, .. } => self.session.ephemeral = *ephemeral,
+            E::AgentSwitched { agent, .. } => self.session.agent = Some(agent.clone()),
+            E::ModelSwitched { model, .. } => self.session.model = Some(model.clone()),
+            E::SessionForked {
                 source,
                 before_message,
                 ..
             } => {
-                self.session.forked_from = Some(*source);
-                self.session.forked_before = *before_message;
+                (self.session.forked_from, self.session.forked_before) =
+                    (Some(*source), *before_message)
             }
-            Event::TodosUpdated { todos, .. } => {
+            E::TodosUpdated { todos, .. } => {
                 for id in todos.iter().filter_map(|i| i.id.parse::<u64>().ok()) {
                     self.session.todo_last_id = self.session.todo_last_id.max(id);
                 }
                 self.session.todos = Some(todos.clone());
             }
-            Event::FilesObserved { files, .. } => {
+            E::FilesObserved { files, .. } => {
                 self.session.file_revision += 1;
                 self.session
                     .files
                     .extend(files.iter().map(|f| (f.path.clone(), f.clone())));
             }
-            Event::PermissionBatchDecided { batch, .. } => {
+            E::PermissionBatchDecided { batch, .. } => {
                 if batch.closes_step {
                     self.expire_step_permissions();
                 }
-                for g in &batch.groups {
-                    self.session
-                        .pending_groups
-                        .insert(g.key.clone(), g.pattern.clone());
-                }
+                let pg = &mut self.session.pending_groups;
+                pg.extend(
+                    batch
+                        .groups
+                        .iter()
+                        .map(|g| (g.key.clone(), g.pattern.clone())),
+                );
                 for k in &batch.closed_groups {
-                    self.session.pending_groups.remove(k);
+                    pg.remove(k);
                 }
             }
-            Event::PermissionGrantIssued { grant, .. } => {
-                if grant.scope != PermissionGrantScope::Always {
-                    self.session
-                        .active_grants
-                        .insert(grant.id.clone(), grant.clone());
-                }
+            E::PermissionGrantIssued { grant, .. }
+                if grant.scope != PermissionGrantScope::Always =>
+            {
+                self.session
+                    .active_grants
+                    .insert(grant.id.clone(), grant.clone());
             }
-            Event::PermissionGrantBudgetChanged { id, budget, .. } => {
+            E::PermissionGrantBudgetChanged { id, budget, .. } => {
                 if let Some(g) = self.session.active_grants.get_mut(id) {
                     g.budget = Some(*budget);
                 }
             }
-            Event::PermissionGrantRevoked { grant, .. } => {
+            E::PermissionGrantRevoked { grant, .. } => {
                 self.session.active_grants.remove(&grant.id);
             }
-            Event::MessageStarted {
+            E::MessageStarted {
                 message,
                 role,
                 agent,
@@ -607,34 +557,25 @@ impl Projection {
                     });
                 }
             }
-            Event::StepStarted { message, .. } => {
+            E::StepStarted { message, .. } => {
                 self.expire_step_permissions();
-                if let Some(m) = self.message_mut(*message) {
-                    m.last_step_start = Some(m.parts.len());
-                }
+                self.with_msg(*message, |m| m.last_step_start = Some(m.parts.len()));
             }
-            Event::StepFinished { .. } => self.expire_step_permissions(),
-            Event::TurnBindingRecorded {
+            E::StepFinished { .. } => self.expire_step_permissions(),
+            E::TurnBindingRecorded {
                 message,
                 generation,
                 ..
-            } => {
-                if let Some(m) = self.message_mut(*message) {
-                    m.config_generation = Some(*generation);
-                }
-            }
-            Event::UserPromptContextRecorded {
+            } => self.with_msg(*message, |m| m.config_generation = Some(*generation)),
+            E::UserPromptContextRecorded {
                 message,
                 files,
                 agents,
                 ..
-            } => {
-                if let Some(m) = self.message_mut(*message) {
-                    m.files = files.clone();
-                    m.agents = agents.clone();
-                }
-            }
-            Event::MessageFinished {
+            } => self.with_msg(*message, |m| {
+                (m.files, m.agents) = (files.clone(), agents.clone())
+            }),
+            E::MessageFinished {
                 message,
                 role,
                 finish,
@@ -651,20 +592,18 @@ impl Projection {
                         )
                     });
                 }
-                if let Some(m) = self.message_mut(*message) {
-                    m.finish = Some(*finish);
-                    m.cause = *cause;
-                    m.tokens = *tokens;
-                }
+                self.with_msg(*message, |m| {
+                    (m.finish, m.cause, m.tokens) = (Some(*finish), *cause, *tokens)
+                });
             }
-            Event::FilesChanged {
+            E::FilesChanged {
                 message,
                 call,
                 files,
                 ..
             } => {
                 self.session.file_revision += 1;
-                if let Some(m) = self.message_mut(*message) {
+                self.with_msg(*message, |m| {
                     m.file_changes
                         .extend(files.iter().map(|f| FileChangeRecord {
                             call: *call,
@@ -672,10 +611,10 @@ impl Projection {
                             before: f.before.clone(),
                             observed: f.observed,
                         }));
-                }
+                });
             }
-            Event::SessionReverted { message, files, .. } => {
-                if let Some(idx) = self.session.messages.iter().position(|m| m.id == *message) {
+            E::SessionReverted { message, files, .. } => {
+                if let Some(idx) = self.msg_pos(*message) {
                     let mut hidden = self.session.messages.split_off(idx);
                     let mut merged: Vec<FileRestore> = files.clone();
                     if let Some(prev) = self.session.revert.take() {
@@ -694,105 +633,83 @@ impl Projection {
                     });
                 }
             }
-            Event::SessionUnreverted { .. } => {
+            E::SessionUnreverted { .. } => {
                 if let Some(r) = self.session.revert.take() {
                     self.session.messages.extend(r.hidden);
                 }
             }
-            Event::PartDeleted { message, part, .. } => {
-                if let Some(m) = self.message_mut(*message)
-                    && let Some(at) = m.parts.iter().position(|p| p.id() == *part)
-                {
+            E::PartDeleted { message, part, .. } => self.with_msg(*message, |m| {
+                if let Some(at) = m.parts.iter().position(|p| p.id() == *part) {
                     m.parts.remove(at);
-                    if let Some(start) = &mut m.last_step_start
-                        && at < *start
+                    if let Some(s) = &mut m.last_step_start
+                        && at < *s
                     {
-                        *start -= 1;
+                        *s -= 1;
                     }
                     if at < m.folded_parts {
                         m.folded_parts -= 1;
                     }
                 }
-            }
-            Event::TextStart { message, part, .. } => self.push_part(
+            }),
+            E::TextStart { message, part, .. } => self.push_part(
                 *message,
-                PartProjection::Text {
+                PP::Text {
                     id: *part,
                     text: String::new(),
                 },
             ),
-            Event::TextDelta {
+            E::TextDelta {
                 message,
                 part,
                 delta,
                 ..
-            } => {
-                if let Some(PartProjection::Text { text, .. }) = self.find_part(*message, *part) {
-                    text.push_str(delta);
-                }
-            }
-            Event::TextReplace {
+            } => self.edit_part_text(*message, *part, false, |t| t.push_str(delta)),
+            E::TextReplace {
                 message,
                 part,
-                text: r,
+                text,
                 ..
-            } => {
-                if let Some(PartProjection::Text { text, .. }) = self.find_part(*message, *part) {
-                    *text = r.clone();
-                }
-            }
-            Event::ReasoningStart {
+            } => self.edit_part_text(*message, *part, false, |t| *t = text.clone()),
+            E::ReasoningStart {
                 message,
                 part,
                 reason,
                 ..
             } => self.push_part(
                 *message,
-                PartProjection::Reasoning {
+                PP::Reasoning {
                     id: *part,
                     text: String::new(),
                     reason: reason.clone(),
                     provider_data: None,
                 },
             ),
-            Event::ReasoningDelta {
+            E::ReasoningDelta {
                 message,
                 part,
                 delta,
                 ..
-            } => {
-                if let Some(PartProjection::Reasoning { text, .. }) =
-                    self.find_part(*message, *part)
-                {
-                    text.push_str(delta);
-                }
-            }
-            Event::ReasoningReplace {
+            } => self.edit_part_text(*message, *part, true, |t| t.push_str(delta)),
+            E::ReasoningReplace {
                 message,
                 part,
-                text: r,
+                text,
                 ..
-            } => {
-                if let Some(PartProjection::Reasoning { text, .. }) =
-                    self.find_part(*message, *part)
-                {
-                    *text = r.clone();
-                }
-            }
-            Event::ReasoningEnd {
+            } => self.edit_part_text(*message, *part, true, |t| *t = text.clone()),
+            E::ReasoningEnd {
                 message,
                 part,
                 provider_data,
                 ..
             } => {
-                if let Some(PartProjection::Reasoning {
-                    provider_data: dst, ..
+                if let Some(PP::Reasoning {
+                    provider_data: d, ..
                 }) = self.find_part(*message, *part)
                 {
-                    *dst = provider_data.clone();
+                    *d = provider_data.clone();
                 }
             }
-            Event::ToolInputStart {
+            E::ToolInputStart {
                 message,
                 part,
                 call,
@@ -800,18 +717,15 @@ impl Projection {
                 ..
             } => self.push_part(
                 *message,
-                PartProjection::Tool {
-                    id: *part,
-                    call: *call,
-                    name: name.clone(),
-                    state: ToolPartState::Pending {
-                        input: serde_json::Value::Null,
-                    },
-                    eviction_notice: None,
-                    provider_data: None,
-                },
+                tool_part(
+                    *part,
+                    *call,
+                    name,
+                    ToolPartState::Pending { input: Value::Null },
+                    None,
+                ),
             ),
-            Event::ToolCallRequested {
+            E::ToolCallRequested {
                 message,
                 part,
                 call,
@@ -823,40 +737,31 @@ impl Projection {
                 let state = ToolPartState::Running {
                     input: input.clone(),
                 };
-                if let Some(PartProjection::Tool {
+                if let Some(PP::Tool {
                     state: cur,
-                    provider_data: cur_pd,
+                    provider_data: pd,
                     ..
                 }) = self.find_part(*message, *part)
                 {
                     *cur = state;
                     if provider_data.is_some() {
-                        *cur_pd = provider_data.clone();
+                        *pd = provider_data.clone();
                     }
                 } else {
                     self.push_part(
                         *message,
-                        PartProjection::Tool {
-                            id: *part,
-                            call: *call,
-                            name: name.clone(),
-                            state,
-                            eviction_notice: None,
-                            provider_data: provider_data.clone(),
-                        },
+                        tool_part(*part, *call, name, state, provider_data.clone()),
                     );
                 }
             }
-            Event::ToolResult {
+            E::ToolResult {
                 message,
                 part,
                 output,
                 time_ms,
                 ..
             } => {
-                if let Some(PartProjection::Tool { name, state, .. }) =
-                    self.find_part(*message, *part)
-                {
+                if let Some(PP::Tool { name, state, .. }) = self.find_part(*message, *part) {
                     let input = tool_input(state);
                     let added = if name.as_str() == crate::domain::context::TODO_TOOL
                         && output.is_string()
@@ -878,14 +783,14 @@ impl Projection {
                     self.session.todo_last_id += added;
                 }
             }
-            Event::ToolError {
+            E::ToolError {
                 message,
                 part,
                 message_text,
                 value,
                 ..
             } => {
-                if let Some(PartProjection::Tool { state, .. }) = self.find_part(*message, *part) {
+                if let Some(PP::Tool { state, .. }) = self.find_part(*message, *part) {
                     *state = ToolPartState::Error {
                         input: tool_input(state),
                         message: message_text.clone(),
@@ -893,49 +798,42 @@ impl Projection {
                     };
                 }
             }
-            Event::ToolPartUpdated {
+            E::ToolPartUpdated {
                 message,
                 part,
                 state: next,
                 ..
             } => {
-                if let Some(PartProjection::Tool { state, .. }) = self.find_part(*message, *part) {
+                if let Some(PP::Tool { state, .. }) = self.find_part(*message, *part) {
                     *state = next.clone();
                 }
             }
-            Event::ContextCompacted {
+            E::ContextCompacted {
                 message: marker,
                 to_message,
                 step_cut,
                 ..
             } => {
-                if let Some(idx) = self.session.messages.iter().position(|r| r.id == *marker) {
+                if let Some(idx) = self.msg_pos(*marker) {
                     let row = self.session.messages.remove(idx);
                     let boundary = match step_cut {
                         Some(cut) => {
-                            if let Some(m) = self.message_mut(*to_message)
-                                && let Some(at) =
+                            self.with_msg(*to_message, |m| {
+                                if let Some(at) =
                                     m.parts.iter().position(|p| p.id() == cut.through_part)
-                            {
-                                m.folded_parts = at + 1;
-                            }
-                            self.session
-                                .messages
-                                .iter()
-                                .position(|r| r.id == cut.kept_head)
+                                {
+                                    m.folded_parts = at + 1;
+                                }
+                            });
+                            self.msg_pos(cut.kept_head)
                         }
-                        None => self
-                            .session
-                            .messages
-                            .iter()
-                            .position(|r| r.id == *to_message)
-                            .map(|i| i + 1),
+                        None => self.msg_pos(*to_message).map(|i| i + 1),
                     };
                     let at = boundary.unwrap_or_else(|| idx.min(self.session.messages.len()));
                     self.session.messages.insert(at, row);
                 }
             }
-            Event::UsageRecorded {
+            E::UsageRecorded {
                 message,
                 model,
                 purpose,
@@ -943,30 +841,30 @@ impl Projection {
                 ..
             } => {
                 self.session.usage.record(model, *purpose, tokens);
-                if let Some(m) = message.and_then(|id| self.message_mut(id)) {
-                    match &mut m.usage {
+                if let Some(id) = *message {
+                    self.with_msg(id, |m| match &mut m.usage {
                         Some(u) => u.add(model, tokens),
                         None => m.usage = Some(MessageUsage::first(model, tokens)),
-                    }
+                    });
                 }
             }
-            Event::Error {
+            E::Error {
                 failed_message,
                 code,
                 message: text,
                 ..
             } => {
                 self.session.pending_groups.clear();
-                if let Some(id) = failed_message
-                    && let Some(m) = self.message_mut(*id)
-                {
-                    m.error = Some(MessageError {
-                        code: code.clone(),
-                        message: text.clone(),
+                if let Some(id) = *failed_message {
+                    self.with_msg(id, |m| {
+                        m.error = Some(MessageError {
+                            code: code.clone(),
+                            message: text.clone(),
+                        })
                     });
                 }
             }
-            Event::Extension {
+            E::Extension {
                 session,
                 bundle,
                 kind,
@@ -978,29 +876,45 @@ impl Projection {
                     let entry = self
                         .extensions
                         .entry(bundle.to_owned())
-                        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                        .or_insert_with(|| Value::Array(Vec::new()));
                     let item = serde_json::json!({ "kind": kind, "payload": payload });
                     match entry {
-                        serde_json::Value::Array(items) => items.push(item),
+                        Value::Array(items) => items.push(item),
                         other => {
-                            let prev =
-                                std::mem::replace(other, serde_json::Value::Array(Vec::new()));
-                            if let serde_json::Value::Array(items) = other {
-                                items.push(prev);
-                                items.push(item);
+                            let prev = std::mem::replace(other, Value::Array(Vec::new()));
+                            if let Value::Array(items) = other {
+                                items.extend([prev, item]);
                             }
                         }
                     }
                 }
             }
-            Event::TextEnd { .. }
-            | Event::ToolInputDelta { .. }
-            | Event::CommandExecuted { .. } => {}
+            E::PermissionGrantIssued { .. }
+            | E::TextEnd { .. }
+            | E::ToolInputDelta { .. }
+            | E::CommandExecuted { .. } => {}
         }
     }
 }
 
-fn tool_input(state: &ToolPartState) -> serde_json::Value {
+fn tool_part(
+    id: PartId,
+    call: ToolCallId,
+    name: &ToolName,
+    state: ToolPartState,
+    provider_data: Option<Value>,
+) -> PartProjection {
+    PartProjection::Tool {
+        id,
+        call,
+        name: name.clone(),
+        state,
+        eviction_notice: None,
+        provider_data,
+    }
+}
+
+fn tool_input(state: &ToolPartState) -> Value {
     match state {
         ToolPartState::Pending { input }
         | ToolPartState::Running { input }

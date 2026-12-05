@@ -9,9 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
-use hya_core::CoreError;
-use hya_domain::SessionId;
-use hya_engine::{CatalogScope, TurnBinding};
+use crate::core_kernel::CoreError;
+use crate::engine::{CatalogScope, TurnBinding};
+use hya_native_v3_wire::domain::SessionId;
 
 use crate::server::ServerState;
 
@@ -122,7 +122,7 @@ impl CatalogPlace {
         match &self.trusted_roots {
             Some(roots) => (
                 self.workdir().filter(|dir| {
-                    hya_engine::catalog_scope::trusted_workdir(dir, self.scope.roots(), roots)
+                    crate::engine::catalog_scope::trusted_workdir(dir, self.scope.roots(), roots)
                 }),
                 roots,
             ),
@@ -133,16 +133,16 @@ impl CatalogPlace {
     /// The authorized directories of the inert disk tiers in precedence order.
     pub(crate) fn dirs(&self) -> Vec<&Path> {
         let (workdir, roots) = self.inert_workdir_and_roots();
-        hya_engine::catalog_scope::inert_catalog_dirs(workdir, roots)
+        crate::engine::catalog_scope::inert_catalog_dirs(workdir, roots)
     }
 
     /// Refresh the bundle catalogs of this place now and bind the result,
     /// reporting refresh failures instead of failing
-    /// ([`hya_engine::SessionEngine::refresh_bundles`]).
+    /// ([`crate::engine::SessionEngine::refresh_bundles`]).
     pub(crate) async fn refresh_bundles(
         &self,
         st: &ServerState,
-    ) -> Result<hya_engine::BundleRefresh, CoreError> {
+    ) -> Result<crate::engine::BundleRefresh, CoreError> {
         st.engine
             .refresh_bundles(&self.scope, self.workdir().unwrap_or(Path::new("")))
             .await
@@ -167,7 +167,7 @@ mod tests {
     fn dirs_put_the_workdir_first_then_each_root_once() {
         let place = CatalogPlace {
             scope: CatalogScope::Project {
-                id: hya_domain::ProjectId::new(),
+                id: hya_native_v3_wire::domain::ProjectId::new(),
                 roots: vec![PathBuf::from("/a"), PathBuf::from("/b")],
             },
             workdir: Some(PathBuf::from("/b")),
