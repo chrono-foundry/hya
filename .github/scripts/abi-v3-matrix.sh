@@ -12,8 +12,8 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_DEV_DEBUG=0
 matrix="$CARGO_TARGET_DIR/abi-v3-matrix"
-seed="$PWD/crates/hya-backend/tests/fixtures/abi-v3.0"
-current="$PWD/crates/hya-backend/tests/fixtures/conformance.c"
+seed="$PWD/crates/hya-tool-loader/tests/fixtures/abi-v3.0"
+current="$PWD/crates/hya-tool-loader/tests/fixtures/conformance.c"
 header="$PWD/crates/hya-native-v3-wire/include"
 pinned="$(awk -F '"' '/^channel =/{print $2; exit}' rust-toolchain.toml)"
 msrv="1.91.0"
@@ -61,7 +61,7 @@ cp "$CARGO_TARGET_DIR/debug/libhya_v3_0_conformance.$lib" "$matrix/seed/rust.$li
 compile_c "$seed/conformance.c" "$seed" "$matrix/seed/c.$lib"
 compile_c "$current" "$header" "$matrix/current/c.$lib"
 
-run cargo "+$pinned" build --locked -p hya-backend --bin hya-abi-v3-conformance --example conformance_v3
+run cargo "+$pinned" build --locked -p hya-tool-loader --bin hya-abi-v3-conformance --example conformance_v3
 cp "$CARGO_TARGET_DIR/debug/hya-abi-v3-conformance" "$matrix/current/host"
 cp "$CARGO_TARGET_DIR/debug/examples/libconformance_v3.$lib" "$matrix/current/rust.$lib"
 host="$matrix/current/host"
@@ -83,7 +83,7 @@ expect_failure "SessionStore revision 2 unavailable (host revision Some(1)" \
 run "$host" --host-profile additive "$matrix/requires-revision-2.$lib"
 
 if [[ $mode == --cross-compiler ]]; then
-  run cargo "+$msrv" build --locked -p hya-backend --bin hya-abi-v3-conformance --example conformance_v3
+  run cargo "+$msrv" build --locked -p hya-tool-loader --bin hya-abi-v3-conformance --example conformance_v3
   cp "$CARGO_TARGET_DIR/debug/hya-abi-v3-conformance" "$matrix/host-msrv"
   cp "$CARGO_TARGET_DIR/debug/examples/libconformance_v3.$lib" "$matrix/rust-msrv.$lib"
   run "$host" "$matrix/rust-msrv.$lib"

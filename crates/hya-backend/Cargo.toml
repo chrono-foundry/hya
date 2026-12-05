@@ -10,16 +10,6 @@ name = "hya"
 path = "src/main.rs"
 test = false
 
-[[bin]]
-name = "hya-abi-v3-conformance"
-path = "src/bin/hya-abi-v3-conformance.rs"
-test = false
-
-[[example]]
-name = "conformance_v3"
-path = "tests/fixtures/conformance.rs"
-crate-type = ["cdylib"]
-
 [[example]]
 name = "test_v3_host_peer"
 path = "tests/fixtures/test_v3_host_peer.rs"

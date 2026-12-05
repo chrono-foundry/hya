@@ -46,7 +46,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-nati
 | **`hya-bundle`** | Prepared catalog and `.hyabundle` reader, archive closure verification, installed bundle selection, and `overrides: hya/bare`. Verified official provenance gates the full tool plane. Its `prepare` module parses and validates `schema_version: 2` source manifests; the runtime decodes pre-prepared catalogs unless a process installs that preparer. |
 | **`hya-core`** | The three-primitive `kernel` loop (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, plus built-in `skill`), kernel prompt builder, and 80% `Rewrite` trigger. Loads and links no bundle. |
 | **`hya-engine`** | Slimmed single-agent `SessionEngine` + extension host adapters (`TurnBinding`, `CatalogScope` overlays, one `HookChain` per point, `RuntimeRegistry`, `NativeService`/`NativeHook`/`ProjectionReducer` wiring, and one kernel harness for all profiles). Uses no bundle crate; the `resource_view.deny` rule reads the known-bundle set `hya-backend` hands it. |
-| **`hya-tool-loader`** | Host-side native ABI v3 loader: negotiates the C tables and revisions, scopes reverse RPCs, manages batched conduits, and registers exported tools under their manifest descriptors. |
+| **`hya-tool-loader`** | Host-side native ABI v3 loader: negotiates the C tables and revisions, scopes reverse RPCs, manages batched conduits, and registers exported tools under their manifest descriptors. Also builds the `hya-abi-v3-conformance` runner. |
 | **`hya-bundle-trust`** | Offline Sigstore verification for artifact signatures and signed advisories. |
 | **`hya-plugin`** | Out-of-process NDJSON JSON-RPC 2.0 plugin host, hook chain dispatcher, permission bridge, and `host/capability` handler; `child_io` holds the bounded NDJSON framing and child I/O task tracking shared with `mcp`, the MCP stdio, Streamable HTTP, and SSE client manager bridging `mcp__<server>__<tool>` into `hya-tool`. |
 | **`hya-plugin-bun`** | Bun JS extension adapter (`adapter/`), translating high-level JS tool/hook modules onto the JSON-RPC stdio wire. Not a Rust crate. |
@@ -54,7 +54,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-nati
 | **`hya-code-mode`** | Native `code-mode__run` tool, with an `oxc_parser` AST checker that erases TypeScript in place, BM25 `searchTools()`, and an in-process QuickJS-NG sandbox via `rquickjs`. |
 | **`hya-sdk`** | Typed Rust `/v2` HTTP + SSE client (`Sdk`, `Client`) and `SessionMirror` transcript + `extensions` reducer. |
 | **`hya-relay`** | Standalone `hya.relay.v1` protocol, `RelayLink` parser, `Noise_NKpsk0` tunnel, stateless room `proxy`, and gRPC + WebSocket client/server bindings. |
-| **`hya-backend`** | The host: library plus the unified `hya` binary (and the `hya-abi-v3-conformance` runner). Its modules are listed below. |
+| **`hya-backend`** | The host: library plus the unified `hya` binary. Its modules are listed below. |
 | **`hya-e2e`** | Process-level E2E test harness (Track P: real `hya` binary + scripted `FakeLlm`, registered in `matrix.toml`). |
 | **`xtask`** | Developer CLI for `gen-api`, `gen-relay`, `gen-plugin`, `package-bundle`, `matrix-check`, and the performance gate and load driver. |
 
