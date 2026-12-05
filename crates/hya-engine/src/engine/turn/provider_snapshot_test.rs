@@ -19,7 +19,6 @@ struct PublishingProvider {
     replacement: Arc<ProviderRouter>,
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl Provider for PublishingProvider {
     fn id(&self) -> &str {
         "publishing"

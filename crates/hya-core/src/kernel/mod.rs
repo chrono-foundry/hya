@@ -341,9 +341,6 @@ pub struct Scope<'a> {
     pub message: MessageId,
 }
 
-// `SessionLog` is hya-tool's `#[async_trait]` trait. Each method spells out the
-// expanded early-bound signature and returns a future boxed by an inherent fn,
-// so rustc proves its `Send` once instead of under async_trait's where-clauses.
 impl SessionLog for Scope<'_> {
     fn projection<'life0, 'async_trait>(
         &'life0 self,

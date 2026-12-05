@@ -52,7 +52,6 @@ pub(super) struct StagingHook {
     pub(super) callbacks: Arc<Mutex<Vec<bool>>>,
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl NativeHook for StagingHook {
     fn id(&self) -> &str {
         "staging"
@@ -1161,7 +1160,6 @@ async fn edit_before_hook_sees_prior_inline_todo() {
         engine: SessionEngine,
         seen: Arc<Mutex<Vec<String>>>,
     }
-    // Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
     impl NativeHook for SeeTodos {
         fn id(&self) -> &str {
             "see-todos"

@@ -1354,7 +1354,6 @@ impl Default for StageHook {
     }
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl NativeHook for StageHook {
     fn id(&self) -> &str {
         "native-v3-stage-test"
@@ -1688,7 +1687,6 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
     }
 
     struct After(OnceLock<Weak<SessionEngine>>);
-    // Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
     impl NativeHook for After {
         fn id(&self) -> &str {
             "after"

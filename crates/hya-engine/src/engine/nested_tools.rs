@@ -88,9 +88,6 @@ fn core_error(error: hya_core::CoreError) -> ToolError {
     }
 }
 
-// `NestedTools` is hya-tool's `#[async_trait]` trait. Each method spells out the
-// expanded early-bound signature and returns a future boxed by an inherent fn,
-// so rustc proves its `Send` once instead of under async_trait's where-clauses.
 impl NestedTools for TurnNestedTools {
     fn list(&self) -> Vec<ToolSchema> {
         self.resources

@@ -73,9 +73,6 @@ pub(in crate::engine) struct TurnLog<'a> {
     pub(in crate::engine) errors: &'a HostErrors,
 }
 
-// `SessionLog` is hya-tool's `#[async_trait]` trait. Each method spells out the
-// expanded early-bound signature and returns a future boxed by an inherent fn,
-// so rustc proves its `Send` once instead of under async_trait's where-clauses.
 impl SessionLog for TurnLog<'_> {
     fn projection<'life0, 'async_trait>(
         &'life0 self,
@@ -130,9 +127,6 @@ impl TurnLog<'_> {
 /// The two compaction hook points of the session's active hook chain. The
 /// reduction runs only on overflow and has no summarizer prompt to replace,
 /// so a hook's reply is ignored.
-// `CompactionHooks` is hya-tool's `#[async_trait]` trait. Each method spells out the
-// expanded early-bound signature and returns a future boxed by an inherent fn,
-// so rustc proves its `Send` once instead of under async_trait's where-clauses.
 impl CompactionHooks for SessionEngine {
     fn before<'life0, 'async_trait>(
         &'life0 self,

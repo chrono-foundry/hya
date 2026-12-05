@@ -410,7 +410,6 @@ struct HandoffOnIdleCheck {
     release_inline: bool,
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl hya_tool::host_runtime::NativeService for HandoffOnIdleCheck {
     fn id(&self) -> &str {
         "handoff-on-idle-check"

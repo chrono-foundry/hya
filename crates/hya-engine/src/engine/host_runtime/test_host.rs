@@ -35,7 +35,6 @@ pub(crate) struct EngineHostRuntime {
     pub(crate) permission: hya_tool::PermissionPlane,
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl HostRuntime for EngineHostRuntime {
     fn session_exists<'life0, 'async_trait>(
         &'life0 self,

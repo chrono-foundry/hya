@@ -1034,7 +1034,6 @@ impl Transcript for StoreTranscript {
     }
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl SessionLog for StoreTranscript {
     fn projection<'life0, 'async_trait>(
         &'life0 self,
@@ -1085,7 +1084,6 @@ impl StoreTranscript {
     }
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl hya_tool::rewrite::ModelHost for StoreTranscript {
     fn compact_window<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,

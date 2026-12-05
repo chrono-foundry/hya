@@ -67,7 +67,6 @@ impl ParallelProbe {
     }
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl Tool for ParallelProbe {
     fn name(&self) -> &str {
         self.name
@@ -112,7 +111,6 @@ impl ParallelProbe {
     }
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl NativeHook for ParallelProbe {
     fn id(&self) -> &str {
         "parallel-probe"
@@ -589,7 +587,6 @@ struct PauseAfterStaging {
     paused: Notify,
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl NativeHook for PauseAfterStaging {
     fn id(&self) -> &str {
         "pause-after-staging"
@@ -681,7 +678,6 @@ struct WatermarkHook {
     consumed: Arc<AtomicBool>,
 }
 
-// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl NativeHook for WatermarkHook {
     fn id(&self) -> &str {
         "watermark-probe"

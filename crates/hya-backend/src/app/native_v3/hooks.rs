@@ -721,9 +721,6 @@ fn validate_decision(point: HookPoint, outcome: Option<&Outcome>) -> Result<()> 
     }
 }
 
-// `NativeHook` is hya-tool's `#[async_trait]` trait. Each method spells out the
-// expanded early-bound signature and returns a future boxed by an inherent fn,
-// so rustc proves its `Send` once instead of under async_trait's where-clauses.
 impl NativeHook for Hook {
     fn id(&self) -> &str {
         &self.id
