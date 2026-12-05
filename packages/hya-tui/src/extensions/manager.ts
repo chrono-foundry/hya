@@ -195,7 +195,7 @@ export class ExtensionManager {
       const auth = this.authFor(ext); await this.extReq(host, ext, "tui/initialize", defined({ api_version: extensionApiVersion, sdk_version: sdk.version, extension_id: ext, permissions: catalog.permissions, authorized_bundles: auth.length ? auth : undefined }))
       const ctx = scopeContext(this.context, catalog.permissions, defined({ bundleId: ext, authorizedBundles: auth.length ? auth : undefined })); e.sentContext = JSON.stringify(ctx)
       const checked = validateContributions((await this.extReq(host, ext, "tui/activate", { context: ctx }))?.contributions, catalog.permissions); if (typeof checked === "string") throw new Error(checked); if (superseded()) return
-      e.contributions = checked.contributions; e.warnings.push(...checked.warnings); e.state = "running"; e.generation += 1; e.toolGeneration += 1
+      e.contributions = checked.contributions; for (const f of new Set(checked.contributions.renderers.flatMap((r) => r.watch ?? []))) e.sentWatched[f] = JSON.stringify(ctx[f]); e.warnings.push(...checked.warnings); e.state = "running"; e.generation += 1; e.toolGeneration += 1
       for (const s of [...checked.contributions.panels, ...checked.contributions.panes]) if (s.refreshMs) e.timers.push(setInterval(() => this.invalidate(e), s.refreshMs))
       this.bumpAll()
     } catch (err) { if (superseded()) return; const log = e.log.at(-1), reason = `${err instanceof Error ? err.message : String(err)}${log ? ` · ${log}` : ""}`; this.fail(e, reason); if (host && !host.failure) await host.request("host/unload", { ext }).catch(() => undefined); this.options.notice?.(`Extension ${ext} failed: ${reason}`) } finally { ready.resolve() }
