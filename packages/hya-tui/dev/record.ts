@@ -43,16 +43,29 @@ export class Recorder {
     return await response.json() as T
   }
 
-  /** The repeated fields of `GET path`; proto3 JSON leaves empty ones out. */
-  private async lists<K extends string>(path: string, ...fields: K[]): Promise<Record<K, any[]>> {
-    const body = await this.get<Record<string, unknown>>(path)
-    return Object.fromEntries(fields.map((field) => [field, (body[field] as unknown[] | undefined) ?? []])) as Record<K, any[]>
+  /** List `field` of `GET path`; proto3 JSON leaves an empty list out. */
+  private async list(path: string, field: string): Promise<any[]> {
+    return ((await this.get<Record<string, unknown>>(path))[field] as unknown[] | undefined) ?? []
+  }
+
+  /** Every page of list `field` of a paginated `GET path`, plus the `firstPage` fields of its first page. */
+  private async pages(path: string, field: string, ...firstPage: string[]): Promise<Record<string, any[]>> {
+    const out: Record<string, any[]> = { [field]: [] }
+    for (let cursor = "", first = true; ; first = false) {
+      const at = `${path}${path.includes("?") ? "&" : "?"}page.limit=500${cursor ? `&page.cursor=${encodeURIComponent(cursor)}` : ""}`
+      const body = await this.get<Record<string, unknown> & { page?: { hasMore?: boolean; nextCursor?: string } }>(at)
+      out[field]!.push(...((body[field] as unknown[] | undefined) ?? []))
+      if (first) for (const extra of firstPage) out[extra] = (body[extra] as unknown[] | undefined) ?? []
+      if (!body.page?.hasMore) return out
+      if (!body.page.nextCursor || body.page.nextCursor === cursor) throw new Error(`GET ${this.upstream}${path}: the server returned an invalid page cursor`)
+      cursor = body.page.nextCursor
+    }
   }
 
   /** The scenario for what the TUI looked at, read from the upstream server now. */
   async scenario(name: string): Promise<Scenario> {
     if (!namePattern.test(name)) throw new Error(`name: expected lowercase words joined by "-", got ${JSON.stringify(name)}`)
-    const all: SessionInfo[] = (await this.lists("/v2/sessions?includeArchived=true", "sessions")).sessions
+    const all: SessionInfo[] = (await this.pages("/v2/sessions?includeArchived=true", "sessions")).sessions
     const keep = new Set(all.filter((s) => this.sessions.has(s.id)).map((s) => s.id))
     if (!keep.size) throw new Error("the TUI has opened no session yet; open one, then save")
     // Parents for breadcrumbs, then every descendant for subagent panes.
@@ -71,22 +84,22 @@ export class Recorder {
 
     const seed: FakeBackendSeed = { sessions, messages: {}, todos: {} }
     for (const { id } of sessions) {
-      seed.messages![id] = (await this.lists(`/v2/sessions/${encodeURIComponent(id)}/messages`, "messages")).messages
-      const { items } = await this.lists(`/v2/sessions/${encodeURIComponent(id)}/todo`, "items")
+      seed.messages![id] = (await this.pages(`/v2/sessions/${encodeURIComponent(id)}/messages`, "messages")).messages
+      const items = await this.list(`/v2/sessions/${encodeURIComponent(id)}/todo`, "items")
       if (items.length) seed.todos![id] = items
     }
     const workdir = sessions.find((s) => !s.parent)?.workdir ?? sessions[0]!.workdir
     if (workdir) seed.vcs = await this.get(`/v2/vcs?directory=${encodeURIComponent(workdir)}`)
-    seed.interactions = (await this.lists("/v2/interactions", "interactions")).interactions.filter((ask: Interaction) => ask.session && keep.has(ask.session))
-    seed.models = (await this.lists("/v2/models", "models")).models
-    seed.agents = (await this.lists("/v2/agents", "agents")).agents
-    const providers = await this.lists("/v2/providers", "providers", "protocols")
+    seed.interactions = (await this.pages("/v2/interactions", "interactions")).interactions.filter((ask: Interaction) => ask.session && keep.has(ask.session))
+    seed.models = (await this.pages("/v2/models", "models")).models
+    seed.agents = (await this.pages("/v2/agents", "agents")).agents
+    const providers = await this.pages("/v2/providers", "providers", "protocols")
     Object.assign(seed, providers)
-    const commands = await this.lists("/v2/commands", "commands", "diagnostics")
+    const commands = await this.pages("/v2/commands", "commands", "diagnostics")
     Object.assign(seed, { commands: commands.commands, commandDiagnostics: commands.diagnostics })
-    const skills = await this.lists("/v2/skills", "skills", "diagnostics")
+    const skills = await this.pages("/v2/skills", "skills", "diagnostics")
     Object.assign(seed, { skills: skills.skills, skillDiagnostics: skills.diagnostics })
-    seed.permissionModes = (await this.lists("/v2/permission-modes", "modes")).modes
+    seed.permissionModes = await this.list("/v2/permission-modes", "modes")
     // `/v2/workflows` is the hya/workflow bundle's; a server without it answers 404.
     const workflows = await fetch(`${this.upstream}/v2/workflows`)
     if (workflows.status === 404) seed.workflowsUnavailable = true
@@ -98,7 +111,7 @@ export class Recorder {
       const [bundleId, apiPath] = key.split(" ") as [string, string]
       ;(mocks[bundleId] ??= { api: {} }).api![`GET ${apiPath}`] = await this.get<Record<string, unknown>>(path)
     }
-    const { extensions } = await this.lists("/v2/tui-extensions", "extensions")
+    const extensions = await this.list("/v2/tui-extensions", "extensions")
     return {
       name,
       description: `Recorded from ${this.upstream} on ${new Date().toISOString().slice(0, 10)}: ${sessions.length} session${sessions.length === 1 ? "" : "s"}.`,

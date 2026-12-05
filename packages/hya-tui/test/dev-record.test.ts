@@ -19,6 +19,17 @@ const upstream = startDevServer({
     sessions: [row("hysec_lead"), row("hysec_child", "hysec_lead"), row("hysec_other")],
     messages: { hysec_lead: [said("m1", "lead reply")], hysec_child: [said("m2", "child reply")], hysec_other: [said("m3", "other")] },
     bundleApi: { "acme/probe": { "GET /items": (call) => ({ items: [call.query.get("page")] }) } },
+    // As the real server: the lead's messages one per page, and empty lists left out (proto3 JSON).
+    onRequest(method, path, _body, backend) {
+      const url = new URL(path, "http://mock")
+      if (method === "GET" && url.pathname === "/v2/sessions/hysec_lead/messages") {
+        const all = backend.messages.get("hysec_lead")!
+        const at = Number(url.searchParams.get("page.cursor") ?? 0)
+        return Response.json({ messages: [all[at]], page: at + 1 < all.length ? { hasMore: true, nextCursor: String(at + 1) } : {} })
+      }
+      if (method === "GET" && url.pathname === "/v2/interactions") return Response.json({})
+      return undefined
+    },
   },
 })
 const proxy = startDevServer({ proxy: upstream.url })
@@ -40,7 +51,7 @@ test("the proxy forwards /v2 requests and answers as the upstream does", async (
   expect((await fetch(`${proxy.url}/__dev/scenario`, { method: "POST", body: JSON.stringify({ id: "empty" }) })).status).toBe(400)
 })
 
-test("a recording keeps the opened session with its subagents and the bundle GETs, and loads as a scenario", async () => {
+test("a recording keeps the opened session with its subagents, every page of its messages, and the bundle GETs, and loads as a scenario", async () => {
   const recorder = new Recorder(upstream.url)
   await expect(recorder.scenario("nothing-yet")).rejects.toThrow("opened no session")
   recorder.saw("GET", new URL(`${upstream.url}/v2/sessions/hysec_lead/events/stream?includeDescendants=true`))
@@ -53,5 +64,6 @@ test("a recording keeps the opened session with its subagents and the bundle GET
   expect(scenario!.seed!.sessions!.map((s) => [s.id, s.projectId])).toEqual([["hysec_lead", "prj_work"], ["hysec_child", "prj_work"]])
   expect(scenario!.seed!.messages!.hysec_lead!.map((m) => m.id)).toEqual(["m1", "m4"])
   expect(scenario!.seed!.messages!.hysec_child!.map((m) => m.id)).toEqual(["m2"])
+  expect(scenario!.seed!.interactions).toEqual([])
   expect(scenario!.mocks).toEqual({ "acme/probe": { api: { "GET /items": { items: ["3"] } } } })
 })
