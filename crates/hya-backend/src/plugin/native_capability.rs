@@ -1,42 +1,26 @@
-//! Request-scoped host services for installed-bundle processes.
-//!
-//! One [`BundleCapability`] backs one capability lease: either a bundle tool
-//! call (any process kind — `rust`, `bun`, or `claude`) or an `api/request`
-//! bundle API request. Every operation is read-only (apart from the workspace
-//! observation `workspace.state` appends, as a model round would) or
-//! permission-checked (`tool.call` runs a tool of the calling agent's view
-//! through the engine's nested plane, authorized like a model call of that
-//! tool),
-//! and the lease is bound to (connection, session-or-none, call) and revoked
-//! when the reply arrives.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::plugin::client::HostCapabilityHandler;
+use crate::plugin::protocol::{JsonRpcError, codes};
 use crate::tool::{Action, Resource, ToolCtx, ToolError};
 use async_trait::async_trait;
 use hya_native_v3_wire::domain::{SessionId, ToolCallId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::plugin::client::HostCapabilityHandler;
-use crate::plugin::protocol::{JsonRpcError, codes};
+const MAX_TOOL_CALL_RESULT_BYTES: usize = 768 * 1024;
 
-/// Scope sent to the host when a bundle requests session usage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionUsageScope {
-    /// Only the bound session.
     Session,
-    /// The bound session and all its descendants.
     #[default]
     Tree,
-    /// The whole tree rooted at the bound session's lineage root.
     Root,
 }
 
-/// Read and serialize a usage report for the session and scope authorized by a lease.
 pub type SessionUsageReader = Arc<
     dyn Fn(
             SessionId,
@@ -45,12 +29,9 @@ pub type SessionUsageReader = Arc<
         + Send
         + Sync,
 >;
-/// What a lease was minted for.
+
 enum Grant {
-    /// A bundle tool call: its full tool context (permission plane, workdir).
     ToolCall(Box<ToolCtx>),
-    /// A bundle API request: bound to its session for a session-scoped
-    /// endpoint, to no session for a global one.
     Api {
         api: String,
         session: Option<SessionId>,
@@ -64,15 +45,12 @@ pub(crate) struct BundleCapability {
 }
 
 impl BundleCapability {
-    /// Capability for one bundle tool call.
     pub(crate) fn tool_call(ctx: &ToolCtx, reads: Option<SessionUsageReader>) -> Self {
         Self {
             grant: Grant::ToolCall(Box::new(ctx.clone())),
             reads,
         }
     }
-
-    /// Capability for one `api/request` and its synthetic call id.
     pub(crate) fn api(
         api: &str,
         session: Option<SessionId>,
@@ -81,106 +59,22 @@ impl BundleCapability {
     ) -> Self {
         Self {
             grant: Grant::Api {
-                api: api.to_string(),
+                api: api.into(),
                 session,
                 call,
             },
             reads,
         }
     }
-
-    async fn session_usage(&self, params: Value) -> Result<Value, JsonRpcError> {
-        if let Grant::Api { session: None, .. } = &self.grant {
-            return Err(rpc_error(
+    fn tool_ctx(&self, m: &str) -> Result<&ToolCtx, JsonRpcError> {
+        match &self.grant {
+            Grant::ToolCall(ctx) => Ok(ctx),
+            Grant::Api { .. } => Err(err(
                 codes::CAPABILITY_DENIED,
-                "session.usage is unavailable to a global API request (it has no session)",
-            ));
+                format!("{m} is available only to tool calls"),
+            )),
         }
-        let request: SessionUsageParams = serde_json::from_value(params)
-            .map_err(|error| rpc_error(codes::INVALID_PARAMS, error.to_string()))?;
-        let session = match &self.grant {
-            Grant::ToolCall(ctx) => ctx.session.ok_or_else(|| {
-                rpc_error(
-                    codes::CAPABILITY_DENIED,
-                    "session.usage requires a session-bound tool call",
-                )
-            })?,
-            Grant::Api { session, .. } => {
-                if request.scope == SessionUsageScope::Root {
-                    return Err(rpc_error(
-                        codes::INVALID_PARAMS,
-                        "an API request may read only its session: scope `root` is not available",
-                    ));
-                }
-                session.ok_or_else(|| {
-                    rpc_error(
-                        codes::CAPABILITY_DENIED,
-                        "session.usage is unavailable to a global API request",
-                    )
-                })?
-            }
-        };
-        let reads = self.reads.as_ref().ok_or_else(|| {
-            rpc_error(
-                codes::CAPABILITY_DENIED,
-                "session.usage is unavailable in this host",
-            )
-        })?;
-        reads(session, request.scope)
-            .await
-            .map_err(|error| rpc_error(codes::INTERNAL_ERROR, error))
     }
-}
-
-/// Largest `tool.call` result, as serialized JSON, sent back to the process.
-const MAX_TOOL_CALL_RESULT_BYTES: usize = 768 * 1024;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ToolCallParams {
-    name: String,
-    input: serde_json::Map<String, Value>,
-}
-
-async fn nested_tool_call(ctx: &ToolCtx, params: Value) -> Result<Value, JsonRpcError> {
-    let request: ToolCallParams = serde_json::from_value(params)
-        .map_err(|error| rpc_error(codes::INVALID_PARAMS, error.to_string()))?;
-    let output = ctx
-        .nested
-        .call(&request.name, Value::Object(request.input))
-        .await
-        .map_err(|error| match error {
-            ToolError::Permission(error) => rpc_error(codes::PERMISSION_DENIED, error),
-            error => rpc_error(codes::TOOL_FAILED, error),
-        })?;
-    let result = json!({ "output": output });
-    let size = serde_json::to_vec(&result)
-        .map_err(|error| rpc_error(codes::INTERNAL_ERROR, error))?
-        .len();
-    if size > MAX_TOOL_CALL_RESULT_BYTES {
-        return Err(rpc_error(
-            codes::TOOL_FAILED,
-            format!(
-                "result of `{}` is too large ({size} bytes, limit {MAX_TOOL_CALL_RESULT_BYTES}); narrow the call",
-                request.name
-            ),
-        ));
-    }
-    Ok(result)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SessionUsageParams {
-    #[serde(default)]
-    scope: SessionUsageScope,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PermissionAssert {
-    action: Action,
-    resource: NativeResource,
 }
 
 #[derive(Deserialize)]
@@ -198,28 +92,31 @@ enum NativeResource {
     Any,
 }
 
+macro_rules! map_native_res {
+    ($v:expr; $($k:ident),*) => {
+        match $v { $(NativeResource::$k(s) => Self::$k(s),)* NativeResource::Any => Self::Any }
+    };
+}
 impl From<NativeResource> for Resource {
-    fn from(value: NativeResource) -> Self {
-        match value {
-            NativeResource::Tool(value) => Self::Tool(value),
-            NativeResource::Path(value) => Self::Path(value),
-            NativeResource::Glob(value) => Self::Glob(value),
-            NativeResource::Command(value) => Self::Command(value),
-            NativeResource::Agent(value) => Self::Agent(value),
-            NativeResource::Url(value) => Self::Url(value),
-            NativeResource::WebSearch(value) => Self::WebSearch(value),
-            NativeResource::Skill(value) => Self::Skill(value),
-            NativeResource::Any => Self::Any,
-        }
+    fn from(v: NativeResource) -> Self {
+        map_native_res!(v; Tool, Path, Glob, Command, Agent, Url, WebSearch, Skill)
     }
 }
 
-fn rpc_error(code: i64, message: impl ToString) -> JsonRpcError {
+fn err(code: i64, msg: impl ToString) -> JsonRpcError {
     JsonRpcError {
         code,
-        message: message.to_string(),
+        message: msg.to_string(),
         data: None,
     }
+}
+fn parse<T: serde::de::DeserializeOwned>(p: Value) -> Result<T, JsonRpcError> {
+    serde_json::from_value(p).map_err(|e| err(codes::INVALID_PARAMS, e))
+}
+fn empty(p: &Value) -> Result<(), JsonRpcError> {
+    (*p == json!({}))
+        .then_some(())
+        .ok_or_else(|| err(codes::INVALID_PARAMS, "expected empty params"))
 }
 
 #[async_trait]
@@ -228,132 +125,144 @@ impl HostCapabilityHandler for BundleCapability {
         if let Grant::ToolCall(ctx) = &self.grant
             && ctx.cancel.is_cancelled()
         {
-            return Err(rpc_error(codes::CAPABILITY_DENIED, "tool call cancelled"));
+            return Err(err(codes::CAPABILITY_DENIED, "tool call cancelled"));
         }
         match method {
             "context.describe" => {
-                if params != json!({}) {
-                    return Err(rpc_error(codes::INVALID_PARAMS, "expected empty params"));
-                }
+                empty(&params)?;
                 Ok(match &self.grant {
                     Grant::ToolCall(ctx) => json!({
-                        "request": "tool_call",
-                        "session": ctx.session,
-                        "parent_session": ctx.parent_session,
-                        "workdir": ctx.workdir,
-                        "source_tool_call_id": ctx.operation.source_tool_call_id(),
+                        "request": "tool_call", "session": ctx.session, "parent_session": ctx.parent_session,
+                        "workdir": ctx.workdir, "source_tool_call_id": ctx.operation.source_tool_call_id(),
                         "operation_id": ctx.operation.operation_id(),
                     }),
                     Grant::Api { api, session, call } => {
-                        let mut described = json!({
-                            "request": "api",
-                            "api": api,
-                            "scope": if session.is_some() { "session" } else { "global" },
-                            "call": call,
-                        });
-                        if let (Some(session), Some(object)) = (session, described.as_object_mut())
-                        {
-                            object.insert("session".to_string(), json!(session));
+                        let mut d = json!({ "request": "api", "api": api, "call": call, "scope": if session.is_some() { "session" } else { "global" } });
+                        if let (Some(s), Some(o)) = (session, d.as_object_mut()) {
+                            o.insert("session".into(), json!(s));
                         }
-                        described
+                        d
                     }
                 })
             }
             "permission.assert" => {
-                let Grant::ToolCall(ctx) = &self.grant else {
-                    return Err(rpc_error(
-                        codes::CAPABILITY_DENIED,
-                        "permission.assert is available only to tool calls",
-                    ));
-                };
-                let request: PermissionAssert = serde_json::from_value(params)
-                    .map_err(|error| rpc_error(codes::INVALID_PARAMS, error.to_string()))?;
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct P {
+                    action: Action,
+                    resource: NativeResource,
+                }
+                let (ctx, req) = (self.tool_ctx(method)?, parse::<P>(params)?);
                 ctx.permission
-                    .assert(request.action, request.resource.into())
+                    .assert(req.action, req.resource.into())
                     .await
-                    .map_err(|error| rpc_error(codes::PERMISSION_DENIED, error.to_string()))?;
+                    .map_err(|e| err(codes::PERMISSION_DENIED, e))?;
                 Ok(json!({}))
             }
-            "session.usage" => self.session_usage(params).await,
-            "workspace.state" => {
-                let Grant::ToolCall(ctx) = &self.grant else {
-                    return Err(rpc_error(
+            "session.usage" => {
+                if let Grant::Api { session: None, .. } = &self.grant {
+                    return Err(err(
                         codes::CAPABILITY_DENIED,
-                        "workspace.state is available only to tool calls",
+                        "session.usage is unavailable to a global API request (it has no session)",
                     ));
-                };
-                if params != json!({}) {
-                    return Err(rpc_error(codes::INVALID_PARAMS, "expected empty params"));
                 }
-                let state = ctx
-                    .nested
-                    .workspace_state()
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct P {
+                    #[serde(default)]
+                    scope: SessionUsageScope,
+                }
+                let scope = parse::<P>(params)?.scope;
+                let session = match &self.grant {
+                    Grant::ToolCall(ctx) => ctx.session.ok_or_else(|| {
+                        err(
+                            codes::CAPABILITY_DENIED,
+                            "session.usage requires a session-bound tool call",
+                        )
+                    })?,
+                    Grant::Api { session, .. } => {
+                        if scope == SessionUsageScope::Root {
+                            return Err(err(
+                                codes::INVALID_PARAMS,
+                                "an API request may read only its session: scope `root` is not available",
+                            ));
+                        }
+                        session.ok_or_else(|| {
+                            err(
+                                codes::CAPABILITY_DENIED,
+                                "session.usage is unavailable to a global API request",
+                            )
+                        })?
+                    }
+                };
+                let reads = self.reads.as_ref().ok_or_else(|| {
+                    err(
+                        codes::CAPABILITY_DENIED,
+                        "session.usage is unavailable in this host",
+                    )
+                })?;
+                reads(session, scope)
                     .await
-                    .map_err(|error| rpc_error(codes::INTERNAL_ERROR, error.to_string()))?;
-                Ok(json!({ "state": state }))
+                    .map_err(|e| err(codes::INTERNAL_ERROR, e))
+            }
+            "workspace.state" => {
+                let ctx = self.tool_ctx(method)?;
+                empty(&params)?;
+                Ok(
+                    json!({ "state": ctx.nested.workspace_state().await.map_err(|e| err(codes::INTERNAL_ERROR, e))? }),
+                )
             }
             "tools.list" => {
-                let Grant::ToolCall(ctx) = &self.grant else {
-                    return Err(rpc_error(
-                        codes::CAPABILITY_DENIED,
-                        "tools.list is available only to tool calls",
-                    ));
-                };
-                if params != json!({}) {
-                    return Err(rpc_error(codes::INVALID_PARAMS, "expected empty params"));
-                }
-                let tools: Vec<Value> = ctx
-                    .nested
-                    .list()
-                    .into_iter()
-                    .map(|schema| {
-                        json!({
-                            "name": schema.name,
-                            "description": schema.description,
-                            "input_schema": schema.input_schema,
-                        })
-                    })
-                    .collect();
+                let ctx = self.tool_ctx(method)?;
+                empty(&params)?;
+                let tools: Vec<Value> = ctx.nested.list().into_iter().map(|s| json!({ "name": s.name, "description": s.description, "input_schema": s.input_schema })).collect();
                 Ok(json!({ "tools": tools }))
             }
             "tool.call" => {
-                let Grant::ToolCall(ctx) = &self.grant else {
-                    return Err(rpc_error(
-                        codes::CAPABILITY_DENIED,
-                        "tool.call is available only to tool calls",
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct P {
+                    name: String,
+                    input: serde_json::Map<String, Value>,
+                }
+                let (ctx, req) = (self.tool_ctx(method)?, parse::<P>(params)?);
+                let output = ctx
+                    .nested
+                    .call(&req.name, Value::Object(req.input))
+                    .await
+                    .map_err(|e| match e {
+                        ToolError::Permission(m) => err(codes::PERMISSION_DENIED, m),
+                        e => err(codes::TOOL_FAILED, e),
+                    })?;
+                let res = json!({ "output": output });
+                let sz = serde_json::to_vec(&res)
+                    .map_err(|e| err(codes::INTERNAL_ERROR, e))?
+                    .len();
+                if sz > MAX_TOOL_CALL_RESULT_BYTES {
+                    return Err(err(
+                        codes::TOOL_FAILED,
+                        format!(
+                            "result of `{}` is too large ({sz} bytes, limit {MAX_TOOL_CALL_RESULT_BYTES}); narrow the call",
+                            req.name
+                        ),
                     ));
-                };
-                nested_tool_call(ctx, params).await
+                }
+                Ok(res)
             }
             "agent.run" => {
-                let Grant::ToolCall(ctx) = &self.grant else {
-                    return Err(rpc_error(
-                        codes::CAPABILITY_DENIED,
-                        "agent.run is available only to tool calls",
-                    ));
-                };
-                let request: crate::tool::NestedAgentRunRequest = serde_json::from_value(params)
-                    .map_err(|error| rpc_error(codes::INVALID_PARAMS, error.to_string()))?;
-                let outcome = ctx
+                let ctx = self.tool_ctx(method)?;
+                let out = ctx
                     .nested
-                    .run_agent(request)
+                    .run_agent(parse(params)?)
                     .await
-                    .map_err(|error| match error {
-                        crate::tool::ToolError::Permission(_) => {
-                            rpc_error(codes::PERMISSION_DENIED, error.to_string())
-                        }
-                        crate::tool::ToolError::Input(_) => {
-                            rpc_error(codes::INVALID_PARAMS, error.to_string())
-                        }
-                        other => rpc_error(codes::INTERNAL_ERROR, other.to_string()),
+                    .map_err(|e| match e {
+                        ToolError::Permission(_) => err(codes::PERMISSION_DENIED, e),
+                        ToolError::Input(_) => err(codes::INVALID_PARAMS, e),
+                        o => err(codes::INTERNAL_ERROR, o),
                     })?;
-                serde_json::to_value(outcome)
-                    .map_err(|error| rpc_error(codes::INTERNAL_ERROR, error.to_string()))
+                serde_json::to_value(out).map_err(|e| err(codes::INTERNAL_ERROR, e))
             }
-            _ => Err(rpc_error(
-                codes::METHOD_NOT_FOUND,
-                "unknown host capability",
-            )),
+            _ => Err(err(codes::METHOD_NOT_FOUND, "unknown host capability")),
         }
     }
 }

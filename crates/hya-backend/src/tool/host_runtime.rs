@@ -1,0 +1,460 @@
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use futures::future::BoxFuture;
+pub use hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS;
+use hya_native_v3_wire::domain::{
+    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
+    MessageId, ModelRef, OwnerRunId, PartId, ProjectChanges, ProjectId, Projection, SessionId,
+    TokenUsage, ToolCallId, ToolName, ToolSchema, UsagePurpose,
+    bundle::{ApiMethod, Bundle, PreparedAgent},
+    tool_error::ToolError,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::tool::{Action, Decision, Resource};
+
+pub const SIDECAR_LOST: &str = "sidecar lost";
+pub const SHELL_COMMAND: &str = "!";
+
+macro_rules! dto {
+    ($($(#[$m:meta])* struct $n:ident { $($(#[$fm:meta])* $f:ident: $t:ty),* $(,)? })*) => {
+        $(#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)] $(#[$m])* pub struct $n { $($(#[$fm])* pub $f: $t,)* })*
+    };
+}
+macro_rules! define_hook_points {
+    ($($v:ident => $w:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum HookPoint { $($v),* }
+        impl HookPoint {
+            pub const ALL: [Self; 21] = [$(Self::$v),*];
+            pub const fn name(self) -> &'static str { match self { $(Self::$v => $w),* } }
+            pub fn from_name(n: &str) -> Option<Self> { Self::ALL.into_iter().find(|p| p.name() == n) }
+        }
+    };
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "type", content = "detail", rename_all = "snake_case")]
+pub enum HostError {
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("stale claim: {0}")]
+    StaleClaim(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+    #[error("cancelled")]
+    Cancelled,
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("internal host error: {0}")]
+    Internal(String),
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStart {
+    #[default]
+    Always,
+    IfIdle,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "detail", rename_all = "snake_case")]
+pub enum TurnStatus {
+    Idle,
+    Running,
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnRouteFailureClass {
+    None,
+    Transport,
+    RateLimited,
+    Server,
+    UnknownModel,
+    Auth,
+    Incompatible,
+    Http,
+    Decode,
+    Internal,
+    Aborted,
+    Cancelled,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ModelStreamChunk {
+    TextDelta(String),
+    ReasoningDelta(String),
+    ToolCall(ModelToolCall),
+    Usage(TokenUsage),
+    Finished(FinishReason),
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum NativeToolBeforeOutcome {
+    Continue { input: Value },
+    Veto { reason: String },
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativeToolResult {
+    Ok { output: Value, time_ms: u64 },
+    Err { message: String },
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum NativeToolAfterOutcome {
+    Continue { result: NativeToolResult },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ToolVisibilityOutcome {
+    Preserve,
+    Hide { tools: Vec<String> },
+    AllowOnly { tools: Vec<String> },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeCompactionTrigger {
+    Overflow,
+    Proactive,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum NativeCompactionDecision {
+    Proceed,
+    Skip { reason: String },
+    Replace { instructions: String },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum NativeCommandBeforeOutcome {
+    Continue { text: String },
+    ExecuteUserTool { tool: String, input: Value },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum HeadlessRunPhase {
+    Start,
+    TurnEnded { finish: FinishReason },
+    End,
+}
+pub enum NativeTurnAdmitOutcome {
+    Admit,
+    Defer {
+        until: tokio::sync::oneshot::Receiver<()>,
+    },
+    Refuse {
+        reason: String,
+    },
+    Steer {
+        message: String,
+    },
+}
+
+impl From<ToolError> for HostError {
+    fn from(e: ToolError) -> Self {
+        match e {
+            ToolError::Input(m) => Self::InvalidInput(m),
+            ToolError::Permission(e) => Self::PermissionDenied(e.to_string()),
+            ToolError::Cancelled => Self::Cancelled,
+            ToolError::Overloaded(m) => Self::Unavailable(m),
+            ToolError::Io(e) => Self::Storage(e.to_string()),
+            ToolError::Json(e) => Self::InvalidInput(e.to_string()),
+            o => Self::Internal(o.to_string()),
+        }
+    }
+}
+impl From<HostError> for ToolError {
+    fn from(e: HostError) -> Self {
+        match e {
+            HostError::InvalidInput(m) => Self::Input(m),
+            HostError::Cancelled => Self::Cancelled,
+            HostError::Unavailable(m) => Self::Overloaded(m),
+            o => Self::Other(o.to_string()),
+        }
+    }
+}
+fn unavailable<T>(what: &str) -> Result<T, HostError> {
+    Err(HostError::Unavailable(what.into()))
+}
+
+dto! {
+    #[derive(Eq)] struct SessionSummaryMeta { session: SessionId, parent: Option<SessionId>, agent: Option<AgentName>, model: Option<ModelRef>, workdir: Option<String>, title: Option<String>, project: Option<ProjectId>, archived: bool, metadata: Value, event_count: u64 }
+    #[derive(Eq)] struct BundleStateEntry { bundle: String, scope: String, key: String, value: Value, version: u64, updated_at_millis: i64 }
+    #[derive(Eq)] struct BundleClaimRequest { bundle: String, resource_key: String, owner_id: String, ttl_millis: u64, metadata: Value }
+    #[derive(Eq)] struct BundleClaimLease { bundle: String, resource_key: String, owner_id: String, epoch: u64, expires_at_millis: i64, metadata: Value }
+    #[derive(Eq)] struct TurnSpawnRequest { parent: Option<SessionId>, agent: AgentName, model: Option<ModelRef>, workdir: Option<PathBuf>, title: Option<String>, prompt: String, metadata: Option<Value> }
+    #[derive(Eq)] struct TurnOutcome { session: SessionId, message_id: Option<MessageId>, finish_reason: Option<FinishReason>, output_text: String, error: Option<String>, route_outcomes: Vec<TurnRouteOutcome> }
+    #[derive(Eq)] struct TurnRouteOutcome { step: u32, candidate_index: u32, model: ModelRef, reasoning: String, failure_class: TurnRouteFailureClass }
+    #[derive(Eq)] struct ModelCatalogEntry { provider_id: String, model_id: String, servable: bool, reasoning_variants: Vec<String> }
+    #[derive(Eq)] struct ModelCatalogSnapshot { default_model: ModelRef, providers: Vec<String>, models: Vec<ModelCatalogEntry>, categories: BTreeMap<String, Vec<ModelRef>> }
+    #[derive(Eq)] struct BundleApiInvocation { bundle: String, method: ApiMethod, session: Option<SessionId>, path: String, query: BTreeMap<String, String>, body: Value }
+    #[derive(Eq)] struct ToolVisibilityInput { session: SessionId, agent: Option<AgentName>, candidate_tools: Vec<String>, #[serde(default)] interactive: bool, #[serde(default)] depth: u32 }
+    #[derive(Eq)] struct ModelRouteEntry { model: ModelRef, reasoning: Option<String> } #[derive(Eq)] struct ResolvedModelRouteCandidate { model: ModelRef, reasoning: String } #[derive(Eq)] struct ResolvedModelRoute { candidates: Vec<ResolvedModelRouteCandidate>, selected_index: usize }
+    #[derive(Eq)] struct AgentCallOptions { system: Option<String>, model: Option<ModelRef>, reasoning: Option<String> } #[derive(Eq)] struct BundleApiResult { status: u16, body: Value } #[derive(Eq)] struct ServiceHealth { healthy: bool, status: String, details: Option<Value> }
+    #[derive(Eq)] struct NativeCompactionBeforeInput { session: SessionId, trigger: NativeCompactionTrigger, messages_token_estimate: usize } #[derive(Eq)] struct NativeCompactionAfterInput { session: SessionId, summary_tokens: usize }
+    #[derive(Eq)] struct NativeSessionLifecycleInput { session: SessionId } #[derive(Eq)] struct NativeSessionCloseInput { session: SessionId } #[derive(Eq)] struct NativeSessionRestoreInput { session: SessionId }
+    #[derive(Eq)] struct NativeCommandBeforeInput { session: SessionId, command: String, arguments: String, text: String } #[derive(Eq)] struct NativeMessageUserBeforeInput { session: SessionId, text: String }
+    #[derive(Eq)] struct NativeTextCompleteInput { session: SessionId, message: MessageId, part: PartId, text: String } #[derive(Eq)] struct NativeTurnStopInput { session: SessionId, cause: FinishCause }
+    #[derive(Eq)] struct NativeModelFallbackInput { session: SessionId, root_session: SessionId, agent: Option<AgentName>, message: MessageId, model: ModelRef, error_class: String, error_message: String, attempt: u32, tried: Vec<ModelRef> }
+    #[derive(Eq)] struct NativeHeadlessRunInput { session: SessionId, phase: HeadlessRunPhase } #[derive(Eq, Default)] struct DriverReport { stdout: String, stderr: String, exit_code: i32 }
+    struct ModelCallRequest { model: Option<ModelRef>, system: Option<String>, messages: Vec<Message>, tools: Vec<ToolSchema>, temperature: Option<f32>, max_tokens: Option<u32>, reasoning_effort: Option<String>, json_schema: Option<Value>, purpose: Option<UsagePurpose> }
+    struct ModelToolCall { id: ToolCallId, name: ToolName, arguments: Value }
+    struct ModelCallResponse { model: ModelRef, text: String, reasoning: Option<String>, tool_calls: Vec<ModelToolCall>, finish_reason: FinishReason, usage: Option<TokenUsage> }
+    struct NativeToolBeforeInput { session: SessionId, message: MessageId, call: ToolCallId, tool: String, input: Value }
+    struct NativeToolAfterInput { session: SessionId, message: MessageId, call: ToolCallId, tool: String, input: Value, result: NativeToolResult, notices: bool }
+    struct NativeChatParamsInput { session: SessionId, root_session: SessionId, agent: Option<AgentName>, message: MessageId, params: Value }
+    struct DriverRequest { session: SessionId, agent: Option<AgentName>, model: Option<ModelRef>, workdir: PathBuf, args: Value }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AppendBatch {
+    pub fence: Option<ActorClaim>,
+    pub expect: Vec<(SessionId, EventSeq)>,
+    pub events: Vec<(SessionId, Event)>,
+    pub acquire: Vec<BundleClaimRequest>,
+    pub release: Vec<BundleClaimLease>,
+}
+#[derive(Clone, Debug)]
+pub struct AppendedBatch {
+    pub envelopes: Vec<Envelope>,
+    pub acquired: Vec<BundleClaimLease>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnStartRequest {
+    pub session: SessionId,
+    pub prompt: Option<String>,
+    pub agent: Option<AgentName>,
+    pub model: Option<ModelRef>,
+    pub system_override: Option<String>,
+    pub metadata: Option<Value>,
+    pub actor_claim: Option<ActorClaim>,
+    pub guidance: Option<String>,
+    pub route: Option<ResolvedModelRoute>,
+    pub start: TurnStart,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeCatalogSnapshot {
+    pub workdir: PathBuf,
+    pub project_roots: Vec<PathBuf>,
+    pub bundles: Vec<Bundle>,
+    pub runtime_fingerprint: String,
+    pub diagnostics: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativePermissionApproveInput {
+    pub session: SessionId,
+    pub root_session: SessionId,
+    pub agent: Option<AgentName>,
+    pub mode: String,
+    pub action: Action,
+    pub resource: Resource,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeTurnAdmitInput {
+    pub session: SessionId,
+    pub root: SessionId,
+    pub agent: Option<AgentName>,
+    pub actor_claim: Option<ActorClaim>,
+}
+
+impl ResolvedModelRoute {
+    getters! { pub fn selected -> Option<&ResolvedModelRouteCandidate>: |s| s.candidates.get(s.selected_index); }
+}
+impl ServiceHealth {
+    pub fn healthy(s: impl Into<String>) -> Self {
+        Self {
+            healthy: true,
+            status: s.into(),
+            details: None,
+        }
+    }
+    pub fn unhealthy(s: impl Into<String>) -> Self {
+        Self {
+            healthy: false,
+            status: s.into(),
+            details: None,
+        }
+    }
+}
+
+pub trait TurnAdmission: Send + Sync {
+    fn admit<'a>(&'a self) -> BoxFuture<'a, Result<Option<MessageId>, HostError>>;
+}
+pub trait NativeDriver: Send + Sync {
+    fn name(&self) -> &str;
+    fn run<'a>(
+        &'a self,
+        r: DriverRequest,
+        c: CancellationToken,
+    ) -> BoxFuture<'a, Result<DriverReport, HostError>>;
+}
+
+define_hook_points! {
+    ToolExecuteBefore => "tool.execute.before", ToolExecuteAfter => "tool.execute.after", ToolVisibility => "tool.visibility", CompactionBefore => "compaction.before", CompactionAfter => "compaction.after",
+    SessionStart => "session.start", SessionEnd => "session.end", CommandExecuteBefore => "command.execute.before", MessageUserBefore => "message.user.before", TurnAdmit => "turn.admit",
+    TextComplete => "experimental.text.complete", ChatParams => "chat.params", ModelFallback => "model.fallback", PermissionAsk => "permission.ask", PermissionApprove => "permission.approve",
+    EventObserve => "event", TurnStop => "turn.stop", SessionClose => "session.close.before", HeadlessRun => "run.headless", SessionRestore => "session.restore", RuntimeRestored => "runtime.restored",
+}
+
+pub trait HostRuntime: Send + Sync {
+    fn runtime_owner_id(&self) -> Option<OwnerRunId> {
+        None
+    }
+    fn drain_cause(&self) -> Option<FinishCause> {
+        None
+    }
+    fn get_transient_state(
+        &self,
+        _: &str,
+        _: SessionId,
+        _: &str,
+    ) -> Result<Option<Value>, HostError> {
+        unavailable("transient state is unavailable")
+    }
+    fn set_transient_state(
+        &self,
+        _: &str,
+        _: SessionId,
+        _: &str,
+        _: Option<Value>,
+    ) -> Result<(), HostError> {
+        unavailable("transient state is unavailable")
+    }
+    fn subscribe_transient_state(
+        &self,
+        _: &str,
+        _: SessionId,
+        _: &str,
+    ) -> Result<tokio::sync::watch::Receiver<Option<Value>>, HostError> {
+        unavailable("transient state is unavailable")
+    }
+    fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
+        unavailable("event bus unavailable")
+    }
+    async_defaults! { HostError;
+        fn session_exists(_s: SessionId) -> bool => Ok(false);
+        fn read_events(_s: SessionId, _after: Option<EventSeq>, _lim: Option<usize>) -> Vec<Envelope> => Ok(Vec::new());
+        fn append_events(_s: SessionId, _c: Option<ActorClaim>, _e: Vec<Event>) -> Vec<Envelope> => unavailable("session store unavailable");
+        fn append_extension_event(_s: SessionId, _b: &'a str, _k: &'a str, _p: Value, _c: Option<ActorClaim>) -> Envelope => unavailable("session store unavailable");
+        fn read_projection(_s: SessionId) -> Arc<Projection> => unavailable("session store unavailable");
+        fn session_metadata(_s: SessionId) -> Option<SessionSummaryMeta> => Ok(None);
+        fn find_sessions_with_extension(_b: &'a str, _k: &'a str) -> Vec<SessionId> => Ok(Vec::new());
+        fn append_batch(_b: AppendBatch) -> AppendedBatch => unavailable("batch append is unavailable");
+        fn project_changes(_p: ProjectId, _since: i64, _lim: usize, _ex: Option<SessionId>) -> ProjectChanges => unavailable("project changes are unavailable");
+        fn allowed_workspace_roots() -> Vec<PathBuf> => Ok(Vec::new());
+        fn get_state(_b: &'a str, _sc: &'a str, _k: &'a str) -> Option<BundleStateEntry> => Ok(None);
+        fn put_state(_b: &'a str, _sc: &'a str, _k: &'a str, _v: Value, _ev: Option<u64>) -> BundleStateEntry => unavailable("bundle storage unavailable");
+        fn acquire_claim(_r: BundleClaimRequest) -> BundleClaimLease => unavailable("bundle storage unavailable");
+        fn renew_claim(_l: &'a BundleClaimLease, _t: u64) -> BundleClaimLease => unavailable("bundle storage unavailable");
+        fn release_claim(_l: &'a BundleClaimLease) -> () => unavailable("bundle storage unavailable");
+        fn read_claim(_b: &'a str, _k: &'a str) -> Option<BundleClaimLease> => Ok(None);
+        fn list_claims(_b: &'a str) -> Vec<BundleClaimLease> => Ok(Vec::new());
+        fn run_turn(_r: TurnStartRequest, _c: CancellationToken) -> TurnOutcome => unavailable("turn runner unavailable");
+        fn stop_fenced_sidecar(_c: ActorClaim) -> () => Ok(());
+        fn spawn_session_and_run(_r: TurnSpawnRequest, _c: CancellationToken) -> TurnOutcome => unavailable("turn runner unavailable");
+        fn cancel_turn(_s: SessionId, _r: Option<String>) -> bool => unavailable("turn runner unavailable");
+        fn turn_status(_s: SessionId) -> TurnStatus => Ok(TurnStatus::Idle);
+        fn user_text(_s: SessionId, text: String) -> String => Ok(text);
+        fn complete(_r: ModelCallRequest, _c: CancellationToken) -> ModelCallResponse => unavailable("model caller unavailable");
+        fn stream(_r: ModelCallRequest, _c: CancellationToken) -> mpsc::Receiver<Result<ModelStreamChunk, HostError>> => unavailable("model caller unavailable");
+        fn compact_window(_m: &'a ModelRef, _msgs: &'a [Message]) -> Option<String> => Ok(None);
+        fn resolve_model_route(_e: &'a [ModelRouteEntry]) -> ResolvedModelRoute => unavailable("explicit model route resolution is unavailable in this runtime");
+        fn model_catalog() -> ModelCatalogSnapshot => unavailable("model catalog snapshot is unavailable in this runtime");
+        fn publish_extension(_s: SessionId, _b: &'a str, _k: &'a str, _p: Value) -> () => unavailable("event bus unavailable");
+        fn get_agent(_n: &'a AgentName, _s: Option<SessionId>) -> Option<PreparedAgent> => Ok(None);
+        fn get_bundle(_id: &'a str) -> Option<Bundle> => Ok(None);
+        fn bundle_config(_id: &'a str) -> Value => Ok(Value::Null);
+        fn global_config() -> Value => Ok(Value::Null);
+        fn resolve_scope_catalog(_s: Option<SessionId>, _d: Option<&'a Path>) -> ScopeCatalogSnapshot => unavailable("scope catalog resolution is unavailable in this runtime");
+        fn agent_call_options(_s: SessionId, _a: &'a AgentName) -> Option<AgentCallOptions> => unavailable("agent call options are unavailable in this runtime");
+        fn authorize_agent_run(_s: SessionId, _c: &'a AgentName, _a: &'a AgentName) -> () => Ok(());
+        fn authorize_permission(_a: Action, _r: Resource, _t: Option<&'a str>, _ro: bool) -> () => Err(HostError::PermissionDenied("permission authorization unavailable".into()));
+        fn has_bundle(_id: &'a str) -> bool => Ok(false);
+        fn invoke_bundle_api(_c: BundleApiInvocation) -> BundleApiResult => unavailable("extension registry unavailable");
+        fn has_hook(_s: Option<SessionId>, _p: &'a str) -> bool => Ok(false);
+        fn invoke_hook(_s: Option<SessionId>, _p: &'a str, _i: Value) -> Option<Value> => Ok(None);
+    }
+    fn run_turn_with_admission<'a>(
+        &'a self,
+        req: TurnStartRequest,
+        adm: Arc<dyn TurnAdmission>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
+        Box::pin(async move {
+            if req.start == TurnStart::IfIdle
+                && matches!(self.turn_status(req.session).await?, TurnStatus::Running)
+            {
+                return Err(HostError::Conflict(format!(
+                    "session `{}` has an active turn",
+                    req.session
+                )));
+            }
+            if adm.admit().await?.is_none() {
+                return Ok(TurnOutcome {
+                    session: req.session,
+                    message_id: None,
+                    finish_reason: None,
+                    output_text: String::new(),
+                    error: None,
+                    route_outcomes: Vec::new(),
+                });
+            }
+            self.run_turn(req, cancel).await
+        })
+    }
+}
+pub struct NoHost;
+impl HostRuntime for NoHost {}
+
+pub trait NativeHook: Send + Sync {
+    fn id(&self) -> &str;
+    fn hook_points(&self) -> &[HookPoint];
+    fn declared_points(&self) -> &[String] {
+        &[]
+    }
+    fn is_healthy(&self) -> bool {
+        true
+    }
+    fn permission_identity(&self) -> Option<[u8; 32]> {
+        None
+    }
+    fn on_event(&self, _: &Envelope) {}
+    async_defaults! { HostError;
+        fn tool_execute_before(i: NativeToolBeforeInput) -> NativeToolBeforeOutcome => Ok(NativeToolBeforeOutcome::Continue { input: i.input });
+        fn tool_execute_after(i: NativeToolAfterInput) -> NativeToolAfterOutcome => Ok(NativeToolAfterOutcome::Continue { result: i.result });
+        fn tool_visibility(_i: ToolVisibilityInput) -> ToolVisibilityOutcome => Ok(ToolVisibilityOutcome::Preserve);
+        fn compaction_before(_i: NativeCompactionBeforeInput) -> NativeCompactionDecision => Ok(NativeCompactionDecision::Proceed);
+        fn compaction_after(_i: NativeCompactionAfterInput) -> () => Ok(());
+        fn session_start(_i: NativeSessionLifecycleInput) -> () => Ok(());
+        fn session_end(_i: NativeSessionLifecycleInput) -> () => Ok(());
+        fn command_execute_before(i: NativeCommandBeforeInput) -> NativeCommandBeforeOutcome => Ok(NativeCommandBeforeOutcome::Continue { text: i.text });
+        fn message_user_before(i: NativeMessageUserBeforeInput) -> String => Ok(i.text);
+        fn turn_admit(_i: NativeTurnAdmitInput) -> NativeTurnAdmitOutcome => Ok(NativeTurnAdmitOutcome::Admit);
+        fn text_complete(i: NativeTextCompleteInput) -> String => Ok(i.text);
+        fn chat_params(i: NativeChatParamsInput) -> Value => Ok(i.params);
+        fn model_fallback(_i: NativeModelFallbackInput) -> Option<ModelRef> => Ok(None);
+        fn permission_ask(_s: Option<SessionId>, _a: Action, _r: &'a Resource) -> Option<Decision> => Ok(None);
+        fn permission_approve(_i: NativePermissionApproveInput) -> Option<Decision> => Ok(None);
+        fn invoke_declared(_p: &'a str, _i: Value) -> Option<Value> => Ok(None);
+        fn turn_stop(_i: NativeTurnStopInput) -> bool => Ok(false);
+        fn session_close(_i: NativeSessionCloseInput) -> () => Ok(());
+        fn headless_run(_i: NativeHeadlessRunInput) -> Option<String> => Ok(None);
+        fn session_restore(_i: NativeSessionRestoreInput) -> Option<String> => Ok(None);
+        fn runtime_restored() -> () => Ok(());
+    }
+}

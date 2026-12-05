@@ -38,7 +38,6 @@ fn rewrite_count(envelopes: &[Envelope]) -> usize {
         .count()
 }
 
-#[tokio::test]
 async fn text_tool_result_text_round_trip_and_order() {
     let dir = support::TestDir::new("turn-roundtrip");
     let file = dir.path().join("foo.txt");
@@ -118,7 +117,6 @@ async fn text_tool_result_text_round_trip_and_order() {
     assert_eq!(kinds, ["I'll read it", "<read>", "The file says 42 lines"]);
 }
 
-#[tokio::test]
 async fn turn_continues_past_twenty_five_tool_rounds() {
     let dir = support::TestDir::new("turn-26-rounds");
     let mut scripts: Vec<_> = (0..26)
@@ -159,7 +157,6 @@ async fn turn_continues_past_twenty_five_tool_rounds() {
     );
 }
 
-#[tokio::test]
 async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
     let dir = support::TestDir::new("turn-outcomes");
 
@@ -259,7 +256,6 @@ async fn cancel_provider_error_and_usage_record_on_assistant_projection() {
     );
 }
 
-#[tokio::test]
 async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     let dir = support::TestDir::new("turn-rewrite");
     let provider = Arc::new(
@@ -423,7 +419,6 @@ impl Provider for OpaqueReasoningRoute {
     }
 }
 
-#[tokio::test]
 async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_count() {
     struct CompactTokenizerRoute {
         inner: OpaqueReasoningRoute,
@@ -536,7 +531,6 @@ async fn kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_c
     assert!(rewrite_count(&engine.replay(session).await.unwrap()) > 0);
 }
 
-#[tokio::test]
 async fn invalid_tool_argument_json_fails_without_running() {
     use hya_backend::provider::Protocol as _;
     let decoded = |args: &str| {
@@ -814,7 +808,6 @@ async fn next_text_delta(live: &mut broadcast::Receiver<Envelope>, expected: &st
     .expect("live delta");
 }
 
-#[tokio::test]
 async fn live_delta_flood_does_not_lag_host_observers() {
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted(vec![])),
@@ -877,7 +870,6 @@ async fn live_delta_flood_does_not_lag_host_observers() {
     ));
 }
 
-#[tokio::test]
 async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
     let dir = support::TestDir::new("stream-live");
 
@@ -1014,7 +1006,6 @@ async fn stream_deltas_are_live_while_replay_commits_snapshots_once() {
     );
 }
 
-#[tokio::test]
 async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
     struct GatedArgsProvider {
         inner: FakeProvider,
@@ -1141,7 +1132,6 @@ async fn tool_arguments_stream_live_and_late_subscribers_recover_full_input() {
     assert_eq!(find_input(&late_events), Some(input));
 }
 
-#[tokio::test]
 async fn forked_reasoning_provider_data_reaches_next_request() {
     let dir = support::TestDir::new("stream-fork-reasoning");
     let request = Arc::new(Mutex::new(None));
@@ -1357,7 +1347,6 @@ async fn assistant_count(engine: &SessionEngine, session: SessionId, finished: b
         .count()
 }
 
-#[tokio::test]
 async fn concurrent_turns_serialize_queued_cancel_and_claim_error() {
     // 1. Duplicate try_begin_turn is typed TurnAlreadyActive; distinct sessions stay independent.
     let (engine, agent, provider) = gate_engine().await;
@@ -1420,7 +1409,6 @@ async fn concurrent_turns_serialize_queued_cancel_and_claim_error() {
     assert_eq!(max_open_assistant(&events, root), 1);
 }
 
-#[tokio::test]
 async fn todo_list_survives_restart_and_builds_on_prior_state() {
     let dir = support::TestDir::new("turn-todo");
     let store = SessionStore::connect_memory().await.unwrap();
@@ -1504,7 +1492,6 @@ async fn todo_list_survives_restart_and_builds_on_prior_state() {
     );
 }
 
-#[tokio::test]
 async fn slow_event_observer_does_not_block_append_events() {
     use std::sync::mpsc;
 
@@ -1587,4 +1574,30 @@ async fn slow_event_observer_does_not_block_append_events() {
 
     let _ = release_tx.send(());
     engine.flush_event_observers().await;
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn turn_loop_suite_1() {
+    text_tool_result_text_round_trip_and_order().await;
+    turn_continues_past_twenty_five_tool_rounds().await;
+    cancel_provider_error_and_usage_record_on_assistant_projection().await;
+    kernel_rewrite_persists_and_does_not_repeat_next_turn().await;
+    kernel_rewrite_runs_before_preflight_rejects_under_threshold_provider_count().await;
+}
+
+#[tokio::test]
+async fn turn_loop_suite_2() {
+    invalid_tool_argument_json_fails_without_running().await;
+    live_delta_flood_does_not_lag_host_observers().await;
+    stream_deltas_are_live_while_replay_commits_snapshots_once().await;
+    tool_arguments_stream_live_and_late_subscribers_recover_full_input().await;
+    forked_reasoning_provider_data_reaches_next_request().await;
+}
+
+#[tokio::test]
+async fn turn_loop_suite_3() {
+    concurrent_turns_serialize_queued_cancel_and_claim_error().await;
+    todo_list_survives_restart_and_builds_on_prior_state().await;
+    slow_event_observer_does_not_block_append_events().await;
 }

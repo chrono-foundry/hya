@@ -36,6 +36,19 @@ fn invalid_detail(result: Result<PreparedCatalog, BundleError>) -> String {
 }
 
 #[test]
+fn requires_prerequisites_and_undeclared_contract_fields() {
+    requires_is_sorted_deduped_and_rejects_self_and_malformed_ids();
+    missing_prerequisites_counts_ids_overrides_and_present_set();
+    undeclared_contract_fields_stay_out_of_the_prepared_document();
+}
+
+#[test]
+fn default_agent_and_can_spawn_wildcard_rules() {
+    default_agent_must_name_a_public_main_agent_of_the_bundle();
+    can_spawn_wildcard_is_accepted_alone();
+    a_catalog_rejects_two_default_agent_declarers();
+}
+
 fn requires_is_sorted_deduped_and_rejects_self_and_malformed_ids() {
     let prepared = bundle(
         "acme/app",
@@ -49,7 +62,6 @@ fn requires_is_sorted_deduped_and_rejects_self_and_malformed_ids() {
     }
 }
 
-#[test]
 fn default_agent_must_name_a_public_main_agent_of_the_bundle() {
     let agents = "agents:\n  - { id: lead, role: main }\n  - { id: helper, role: subagent }\n  - { id: hidden, role: main, private: true }\n";
     let prepared = bundle("acme/app", &format!("default_agent: lead\n{agents}"));
@@ -65,7 +77,6 @@ fn default_agent_must_name_a_public_main_agent_of_the_bundle() {
     }
 }
 
-#[test]
 fn can_spawn_wildcard_is_accepted_alone() {
     let prepared = bundle(
         "acme/app",
@@ -80,7 +91,6 @@ fn can_spawn_wildcard_is_accepted_alone() {
     assert!(detail.contains("cannot be combined"), "{detail}");
 }
 
-#[test]
 fn missing_prerequisites_counts_ids_overrides_and_present_set() {
     let channels = bundle("hya/agent-channels", "");
     let agents = bundle("hya/multi-agent", "requires: [hya/agent-channels]\n");
@@ -105,7 +115,6 @@ fn missing_prerequisites_counts_ids_overrides_and_present_set() {
     );
 }
 
-#[test]
 fn a_catalog_rejects_two_default_agent_declarers() {
     let one = bundle(
         "acme/one",
@@ -126,7 +135,6 @@ fn a_catalog_rejects_two_default_agent_declarers() {
     );
 }
 
-#[test]
 fn undeclared_contract_fields_stay_out_of_the_prepared_document() {
     // Absent fields are not serialized, so digests of existing bundles do not change.
     let plain = prepare("acme/plain", "agents:\n  - { id: c, role: main }\n").unwrap();

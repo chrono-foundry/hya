@@ -78,7 +78,6 @@ fn integration_tests_are_consolidated() {
         "crates/hya-backend/tests/app/main.rs",
         "crates/hya-backend/tests/bundle_registry_fault_injection.rs",
         "crates/hya-backend/tests/bundle_trust_verification.rs",
-        "crates/hya-backend/tests/fault_injection.rs",
         "crates/hya-backend/tests/http_retry_body.rs",
         "crates/hya-backend/tests/update_abi.rs",
         "crates/hya-backend/tests/v2_no_process_cwd.rs",

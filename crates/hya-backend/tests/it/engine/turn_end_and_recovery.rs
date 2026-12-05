@@ -661,7 +661,6 @@ fn tool_event_order(log: &[Envelope]) -> Vec<&Event> {
         .collect()
 }
 
-#[tokio::test]
 async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore() {
     let (engine, agent, _) = engine_with_script().await;
     let empty = make_session(&engine, None, "hya-main").await;
@@ -747,7 +746,6 @@ async fn drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore()
     );
 }
 
-#[tokio::test]
 async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     // 1. Stop during pre-start binding restores turn once.
     let (engine, agent, provider) = engine_with_script().await;
@@ -870,7 +868,6 @@ async fn restart_prestart_second_stop_crash_and_ordinary_discard() {
     assert!(next.inject_restart_prompt(session).await.unwrap().is_none());
 }
 
-#[tokio::test]
 async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
     // 1. Restart during sidecar start (clean + zero-deadline straggler).
     for zero_deadline in [false, true] {
@@ -1025,7 +1022,6 @@ async fn restart_during_sidecar_shell_binding_queued_and_user_cancel_binding() {
 /// A caller cancel before the prompt's claim (a server run cancelled before
 /// its task claims) keeps `user_cancel` when a drain starts during the
 /// admission: the prompt closes as the user's stop and is not restored.
-#[tokio::test]
 async fn a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_admission() {
     let (engine, agent, _) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-main").await;
@@ -1067,7 +1063,6 @@ async fn a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_a
     );
 }
 
-#[tokio::test]
 async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
     // 1. Stop interrupts a running tool without recording ToolResult.
     let provider = Arc::new(ScriptProvider::default());
@@ -1149,7 +1144,6 @@ async fn stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks() {
     );
 }
 
-#[tokio::test]
 async fn cancel_preserves_partial_text_completed_results_and_written_file_changes() {
     // 1. Cancelling mid-stream flushes partial text and reasoning for every cause.
     for cause in [
@@ -1302,7 +1296,6 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
     assert!(files_pos < finish_pos);
 }
 
-#[tokio::test]
 async fn permission_pending_user_edit_snapshot_boundary() {
     for approve in [false, true] {
         let provider = Arc::new(ScriptProvider::default());
@@ -1461,7 +1454,6 @@ async fn take_over_fence(
     }
 }
 
-#[tokio::test]
 async fn stale_claim_fences_tool_and_child_mutations() {
     let store = SessionStore::connect_memory().await.unwrap();
     let owner = OwnerRunId::new();
@@ -1516,7 +1508,6 @@ async fn stale_claim_fences_tool_and_child_mutations() {
     assert_eq!(store.replay(root).await.unwrap().len(), 1);
 }
 
-#[tokio::test]
 async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
     #[derive(Clone, Copy)]
     enum Boundary {
@@ -1803,7 +1794,6 @@ impl hya_backend::tool::host_runtime::NativeHook for HoldingStop {
 }
 
 /// A stop that only held a hook's own work still took effect.
-#[tokio::test]
 async fn a_stop_that_held_only_hook_work_reports_it_took_effect() {
     let (engine, _agent, _provider) = engine_with_script().await;
     let session = make_session(&engine, None, "hya-task").await;
@@ -1813,4 +1803,27 @@ async fn a_stop_that_held_only_hook_work_reports_it_took_effect() {
     );
     let engine = Arc::unwrap_or_clone(engine).with_hooks(Arc::new(HoldingStop));
     assert!(engine.stop_user_turn(session).await);
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn turn_end_and_recovery_suite_1() {
+    drain_refusal_without_admitted_prompt_and_finished_lease_skip_restore().await;
+    restart_prestart_second_stop_crash_and_ordinary_discard().await;
+    restart_during_sidecar_shell_binding_queued_and_user_cancel_binding().await;
+    a_cancel_before_the_claim_keeps_user_cause_when_a_drain_starts_during_admission().await;
+}
+
+#[tokio::test]
+async fn turn_end_and_recovery_suite_2() {
+    stop_interrupts_a_running_tool_and_the_shell_skipping_after_hooks().await;
+    cancel_preserves_partial_text_completed_results_and_written_file_changes().await;
+    permission_pending_user_edit_snapshot_boundary().await;
+    stale_claim_fences_tool_and_child_mutations().await;
+}
+
+#[tokio::test]
+async fn turn_end_and_recovery_suite_3() {
+    superseded_stream_fences_text_reasoning_usage_and_tool_boundaries().await;
+    a_stop_that_held_only_hook_work_reports_it_took_effect().await;
 }

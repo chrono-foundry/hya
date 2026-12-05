@@ -400,9 +400,7 @@ impl V3Client {
         let scope = control::Scope {
             session: Some(session),
             stage: Some(stage),
-            tool: None,
-            run: None,
-            deadline_mono_ns: 0,
+            ..Default::default()
         };
         self.outbound
             .invoke_scoped(id, opts, payload(id)?, None, Some(scope), false)

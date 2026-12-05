@@ -1,0 +1,635 @@
+//! Bundle administration shared by `hya bundle` and server routes.
+
+use std::collections::BTreeSet;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+
+use crate::app::bundle_registry::{
+    BundleInstallAction, BundleInstallCandidate, BundleInstallOutcome, BundleInstallProvenance,
+    BundleRegistry, BundleRegistryError, BundleUninstallOutcome, NamespaceInstallPolicy,
+};
+use crate::app::project_bundles::ProjectBundleError;
+use crate::bundle::{BuiltinBundleSelection, Bundle, PreparedCatalog};
+use crate::bundle_tooling::project_install::{
+    ProjectBundle, find_project_bundle, install_project_bundle, project_bundles,
+    remove_project_bundle,
+};
+use crate::bundle_tooling::{PublicPackageInspection, cleanup_orphaned_staging, stage_package};
+use crate::server::{
+    BUNDLE_CONFLICT, BUNDLE_CONTROL_FAILURE, BUNDLE_INVALID_REQUEST, BUNDLE_NOT_FOUND,
+    BundleControlError, BundleListing, BundleListingComponents,
+};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+
+pub(crate) const SCOPE_USER: &str = "user";
+pub(crate) const SCOPE_PROJECT: &str = "project";
+const CHECK_MAX_CAPTURE: usize = 64 * 1024;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SelfCheck {
+    None,
+    Passed(String),
+}
+pub(crate) enum InstallTarget<'a> {
+    User(&'a BundleRegistry),
+    Project(&'a Path),
+}
+pub(crate) struct Installed {
+    pub action: BundleInstallAction,
+    pub generation: Option<u64>,
+    pub path: Option<PathBuf>,
+}
+pub(crate) enum Removed {
+    User { generation: u64 },
+    Project { path: PathBuf },
+}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BundleManager {
+    builtin_selection: Option<BuiltinBundleSelection>,
+}
+
+fn err(code: &'static str, msg: impl std::fmt::Display) -> BundleControlError {
+    BundleControlError::new(code, msg.to_string())
+}
+fn invalid(m: impl std::fmt::Display) -> BundleControlError {
+    err(BUNDLE_INVALID_REQUEST, m)
+}
+fn failure(m: impl std::fmt::Display) -> BundleControlError {
+    err(BUNDLE_CONTROL_FAILURE, m)
+}
+pub(crate) fn store_error(e: BundleRegistryError) -> BundleControlError {
+    match e {
+        BundleRegistryError::NamespaceConflict {
+            namespace,
+            existing_bundle_id,
+            incoming_bundle_id,
+        } => err(
+            BUNDLE_CONFLICT,
+            format!(
+                "NAMESPACE_CONFLICT: {namespace} owned by {existing_bundle_id}; use --overwrite for {incoming_bundle_id}"
+            ),
+        ),
+        BundleRegistryError::BundleDowngradeRequired {
+            bundle_id,
+            installed_version,
+            incoming_version,
+        } => err(
+            BUNDLE_CONFLICT,
+            format!(
+                "BUNDLE_DOWNGRADE_REQUIRED: {bundle_id} at {installed_version}; use --overwrite for {incoming_version}"
+            ),
+        ),
+        BundleRegistryError::BundleContentConflict { bundle_id, version } => err(
+            BUNDLE_CONFLICT,
+            format!(
+                "BUNDLE_CONTENT_CONFLICT: {bundle_id} {version} differs; bump version or use --overwrite"
+            ),
+        ),
+        e @ BundleRegistryError::BundleNotFound { .. } => err(BUNDLE_NOT_FOUND, e),
+        e @ BundleRegistryError::BundleAgentIdReserved { .. } => invalid(e),
+        e => failure(e),
+    }
+}
+pub(crate) fn project_error(e: ProjectBundleError) -> BundleControlError {
+    match e {
+        ProjectBundleError::Registry(e) => store_error(e),
+        ProjectBundleError::Bundle(e) => invalid(e),
+        e @ ProjectBundleError::DirectoryOccupied { .. } => err(BUNDLE_CONFLICT, e),
+        e => failure(e),
+    }
+}
+pub(crate) fn validate_package_path(p: &Path) -> Result<(), BundleControlError> {
+    if p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".hyabundle"))
+    {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{}: needs exact lowercase .hyabundle suffix",
+            p.display()
+        )))
+    }
+}
+pub(crate) fn inspect_installable(p: &Path) -> Result<PublicPackageInspection, BundleControlError> {
+    validate_package_path(p)?;
+    let root = crate::app::bundle_registry_path()
+        .parent()
+        .ok_or_else(|| failure("no registry parent"))?
+        .join("staging");
+    cleanup_orphaned_staging(&root).map_err(|e| failure(format!("clean staging: {e}")))?;
+    stage_package(p, &root)
+        .map_err(|e| invalid(format!("stage {}: {e}", p.display())))?
+        .inspect()
+        .map_err(|e| invalid(format!("inspect {}: {e}", p.display())))
+}
+pub(crate) fn stage_and_inspect(bytes: &[u8]) -> anyhow::Result<PublicPackageInspection> {
+    let dir = tempfile::tempdir()?;
+    let p = dir.path().join("package.hyabundle");
+    fs::write(&p, bytes)?;
+    Ok(inspect_installable(&p)?)
+}
+fn write_private_file(p: &Path, bytes: &[u8]) -> Result<(), BundleControlError> {
+    if let Some(par) = p.parent() {
+        let mut db = DirBuilder::new();
+        db.recursive(true);
+        #[cfg(unix)]
+        db.mode(0o700);
+        db.create(par)
+            .map_err(|e| failure(format!("create {}: {e}", par.display())))?;
+    }
+    let mut o = OpenOptions::new();
+    o.create_new(true).write(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    let mut f = o
+        .open(p)
+        .map_err(|e| failure(format!("write {}: {e}", p.display())))?;
+    #[cfg(unix)]
+    f.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| failure(format!("chmod {}: {e}", p.display())))?;
+    f.write_all(bytes)
+        .map_err(|e| failure(format!("write {}: {e}", p.display())))
+}
+pub(crate) fn reserved_agent_ids() -> Vec<&'static str> {
+    vec![crate::engine::BARE_AGENT_ID]
+}
+pub(crate) fn verify_install_provenance(
+    pkg: &Path,
+    sidecar: &Path,
+    public: &PublicPackageInspection,
+) -> anyhow::Result<BundleInstallProvenance> {
+    use {anyhow::Context as _, std::io::Read as _};
+    let mut arch = Vec::new();
+    fs::File::open(pkg)
+        .with_context(|| format!("open {}", pkg.display()))?
+        .take(crate::bundle::PUBLIC_PACKAGE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut arch)?;
+    let sig = fs::read_to_string(sidecar)
+        .with_context(|| format!("read Sigstore bundle {}", sidecar.display()))?;
+    let proof = BundleInstallProvenance::verify(arch, sig)
+        .with_context(|| format!("verify Sigstore bundle {}", sidecar.display()))?;
+    anyhow::ensure!(
+        proof.archive_sha256() == public.source_digest,
+        "signed archive changed after inspection"
+    );
+    Ok(proof)
+}
+pub(crate) fn install_candidate(p: &PublicPackageInspection) -> BundleInstallCandidate {
+    BundleInstallCandidate {
+        source_digest: p.source_digest,
+        prepared_digest: p.prepared.digest().into(),
+        prepared_bytes: p.prepared.bytes().to_vec(),
+        installed_at: hya_native_v3_wire::domain::now_millis(),
+    }
+}
+pub(crate) fn project_bundle(dir: &Path, id: &str) -> Result<ProjectBundle, BundleControlError> {
+    find_project_bundle(dir, id).map_err(project_error)
+}
+fn make_listing(
+    prep: &PreparedCatalog,
+    b: &Bundle,
+    scope: &str,
+    state: &str,
+    enabled: bool,
+) -> BundleListing {
+    let (id, ids) = (
+        &b.identity().id,
+        |rs: &[crate::bundle::PreparedResource]| rs.iter().map(|r| r.stable_id.clone()).collect(),
+    );
+    BundleListing {
+        id: id.clone(),
+        version: b.identity().version.clone(),
+        publisher: b.identity().publisher.clone(),
+        scope: scope.into(),
+        kind: b.kind().as_str().into(),
+        state: state.into(),
+        enabled,
+        removable: true,
+        description: String::new(),
+        prepared_digest: b.digest().into(),
+        error: String::new(),
+        components: BundleListingComponents {
+            agents: b.agents().iter().map(|a| a.id.as_str().into()).collect(),
+            skills: ids(b.skills()),
+            tools: ids(b.tools()),
+            mcp_servers: ids(b.mcp()),
+            permission_modes: prep
+                .bundle_permission_modes(id)
+                .iter()
+                .map(|m| format!("{id}/{}", m.id))
+                .collect(),
+            apis: prep
+                .bundle_apis(id)
+                .iter()
+                .map(|a| format!("{} {}", a.method, a.path))
+                .collect(),
+            hooks: u32::try_from(b.hooks().len()).unwrap_or(u32::MAX),
+            tui: b.tui().is_some(),
+            tui_permissions: b.tui().map(|t| t.permissions.clone()).unwrap_or_default(),
+        },
+    }
+}
+
+async fn connect_registry(create: bool) -> Result<Option<BundleRegistry>, BundleControlError> {
+    let path = crate::app::bundle_registry_path();
+    if create {
+        let par = path
+            .parent()
+            .ok_or_else(|| failure("bundle registry path has no parent"))?;
+        fs::create_dir_all(par).map_err(|e| failure(format!("create {}: {e}", par.display())))?;
+    } else if !path
+        .try_exists()
+        .map_err(|e| failure(format!("inspect {}: {e}", path.display())))?
+    {
+        return Ok(None);
+    }
+    let s = path
+        .to_str()
+        .ok_or_else(|| failure("bundle registry path is not UTF-8"))?;
+    BundleRegistry::connect(s)
+        .await
+        .map(Some)
+        .map_err(|e| failure(format!("open bundle registry: {e}")))
+}
+pub(crate) async fn open_registry() -> Result<BundleRegistry, BundleControlError> {
+    connect_registry(true)
+        .await?
+        .ok_or_else(|| failure("bundle registry unavailable"))
+}
+pub(crate) async fn existing_registry() -> Result<Option<BundleRegistry>, BundleControlError> {
+    connect_registry(false).await
+}
+async fn read_tail(r: Option<impl AsyncRead + Unpin>, cap: usize) -> std::io::Result<Vec<u8>> {
+    let Some(mut r) = r else {
+        return Ok(Vec::new());
+    };
+    let (mut out, mut buf) = (Vec::new(), [0_u8; 8192]);
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if cap == 0 {
+            continue;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.len() > cap {
+            out.drain(..out.len() - cap);
+        }
+    }
+    Ok(out)
+}
+pub(crate) async fn run_install_check(
+    public: &PublicPackageInspection,
+) -> anyhow::Result<SelfCheck> {
+    let [b] = public.prepared.bundles() else {
+        return Err(invalid("package must contain one bundle").into());
+    };
+    crate::tool_loader::check_bundle_v3_compatibility(b)?;
+    if b.check().is_none() {
+        return Ok(SelfCheck::None);
+    }
+    let root = tempfile::Builder::new()
+        .prefix("hya-bundle-check-")
+        .tempdir()
+        .map_err(failure)?;
+    #[cfg(unix)]
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).map_err(failure)?;
+    for f in &public.files {
+        write_private_file(&root.path().join(f.path()), f.bytes())?;
+    }
+    Ok(run_check(root.path(), b).await?)
+}
+pub(crate) async fn run_check(root: &Path, b: &Bundle) -> Result<SelfCheck, BundleControlError> {
+    let Some(chk) = b.check() else {
+        return Ok(SelfCheck::None);
+    };
+    let (prog, args) = chk
+        .command
+        .split_first()
+        .ok_or_else(|| invalid("check.command is empty"))?;
+    let shown = chk.command.join(" ");
+    let mut child = tokio::process::Command::new(prog)
+        .args(args)
+        .current_dir(root)
+        .env("HYA_BUNDLE_ID", &b.identity().id)
+        .env("HYA_BUNDLE_VERSION", &b.identity().version)
+        .env("HYA_BUNDLE_ROOT", root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| invalid(format!("run self-check `{shown}`: {e}")))?;
+    let (op, ep) = (child.stdout.take(), child.stderr.take());
+    let run = async {
+        let (s, o, e) = tokio::join!(
+            child.wait(),
+            read_tail(op, CHECK_MAX_CAPTURE),
+            read_tail(ep, CHECK_MAX_CAPTURE)
+        );
+        Ok::<_, std::io::Error>((s?, o?, e?))
+    };
+    let (status, out, err_b) =
+        tokio::time::timeout(std::time::Duration::from_secs(chk.timeout_secs), run)
+            .await
+            .map_err(|_| {
+                invalid(format!(
+                    "self-check `{shown}` timed out after {} s; nothing was installed",
+                    chk.timeout_secs
+                ))
+            })?
+            .map_err(|e| invalid(format!("run self-check `{shown}`: {e}")))?;
+    if !status.success() {
+        let txt = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err_b)
+        );
+        let lines: Vec<_> = txt.lines().collect();
+        return Err(invalid(format!(
+            "self-check `{shown}` failed ({status}); nothing was installed\n{}",
+            lines[lines.len().saturating_sub(40)..].join("\n")
+        )));
+    }
+    Ok(SelfCheck::Passed(shown))
+}
+pub(crate) async fn install_with_provenance(
+    public: PublicPackageInspection,
+    policy: NamespaceInstallPolicy,
+    target: InstallTarget<'_>,
+    prov: Option<BundleInstallProvenance>,
+) -> Result<Installed, BundleControlError> {
+    match target {
+        InstallTarget::User(reg) => {
+            let out = reg
+                .install_with_provenance(
+                    &reserved_agent_ids(),
+                    policy,
+                    install_candidate(&public),
+                    prov,
+                )
+                .await
+                .map_err(store_error)?;
+            let (action, g) = match out {
+                BundleInstallOutcome::Installed { generation } => {
+                    (BundleInstallAction::Install, generation)
+                }
+                BundleInstallOutcome::Replaced { generation } => (
+                    BundleInstallAction::Replace {
+                        installed_version: String::new(),
+                    },
+                    generation,
+                ),
+                BundleInstallOutcome::Unchanged { generation } => {
+                    (BundleInstallAction::Unchanged, generation)
+                }
+            };
+            Ok(Installed {
+                action,
+                generation: Some(g),
+                path: None,
+            })
+        }
+        InstallTarget::Project(dir) => {
+            if prov.is_some() {
+                return Err(invalid("Sigstore provenance requires a user-scope install"));
+            }
+            let plan = install_project_bundle(dir, public.files, &reserved_agent_ids(), policy)
+                .map_err(project_error)?;
+            Ok(Installed {
+                action: plan.action,
+                generation: None,
+                path: Some(plan.target),
+            })
+        }
+    }
+}
+pub(crate) async fn remove(
+    id: &str,
+    project_dir: Option<&Path>,
+) -> Result<Removed, BundleControlError> {
+    if let Some(dir) = project_dir {
+        return Ok(Removed::Project {
+            path: remove_project_bundle(dir, id)
+                .map_err(project_error)?
+                .dir()
+                .into(),
+        });
+    }
+    let reg = match existing_registry().await? {
+        Some(r) => {
+            let s = r.snapshot().await.map_err(store_error)?;
+            (s.bundles.iter().any(|b| b.bundle_id == id)
+                || s.unreadable.iter().any(|b| b.bundle_id == id))
+            .then_some(r)
+        }
+        None => None,
+    }
+    .ok_or_else(|| {
+        store_error(BundleRegistryError::BundleNotFound {
+            bundle_id: id.into(),
+        })
+    })?;
+    let BundleUninstallOutcome::Removed { generation } =
+        reg.uninstall(id).await.map_err(store_error)?;
+    Ok(Removed::User { generation })
+}
+pub(crate) async fn set_enabled(id: &str, enabled: bool) -> Result<(), BundleControlError> {
+    open_registry()
+        .await?
+        .set_bundle_enabled(id, enabled)
+        .await
+        .map_err(store_error)?;
+    Ok(())
+}
+pub(crate) async fn listings(
+    project_dir: Option<&Path>,
+    sel: Option<&BuiltinBundleSelection>,
+) -> Result<Vec<BundleListing>, BundleControlError> {
+    let def_sel;
+    let sel = match sel {
+        Some(s) => s,
+        None => {
+            def_sel = crate::app::builtin_selection_for(false, None).map_err(failure)?;
+            &def_sel
+        }
+    };
+    let (disabled, installed, unreadable) = match existing_registry().await? {
+        Some(r) => {
+            let (_, cats, unread) = r.verified_catalogs().await.map_err(store_error)?;
+            (
+                r.disabled_bundle_ids().await.map_err(store_error)?,
+                cats,
+                unread,
+            )
+        }
+        None => (BTreeSet::new(), Vec::new(), Vec::new()),
+    };
+    let (mut hi_ids, mut hi_ns, mut rows) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+    for entry in project_dir.map(project_bundles).unwrap_or_default() {
+        match entry {
+            Ok(b) => {
+                let (id, en) = (
+                    b.bundle_id().to_string(),
+                    !sel.is_bare() && !disabled.contains(b.bundle_id()),
+                );
+                if en {
+                    hi_ids.insert(id);
+                    hi_ns.insert(b.bundle().namespace().to_string());
+                }
+                rows.push(make_listing(
+                    b.prepared(),
+                    b.bundle(),
+                    SCOPE_PROJECT,
+                    if en { "active" } else { "disabled" },
+                    en,
+                ));
+            }
+            Err(u) => {
+                let id = crate::bundle::prepare::read_bundle_identity(&u.dir)
+                    .map(|(i, _)| i)
+                    .unwrap_or_else(|_| u.dir.display().to_string());
+                rows.push(BundleListing {
+                    enabled: !disabled.contains(&id),
+                    id,
+                    scope: SCOPE_PROJECT.into(),
+                    state: "unreadable".into(),
+                    error: u.error.to_string(),
+                    ..BundleListing::default()
+                });
+            }
+        }
+    }
+    for rec in unreadable {
+        rows.push(BundleListing {
+            enabled: !disabled.contains(&rec.bundle_id),
+            id: rec.bundle_id,
+            version: rec.version,
+            publisher: rec.publisher,
+            scope: SCOPE_USER.into(),
+            state: "unreadable".into(),
+            removable: true,
+            error: rec.error,
+            ..BundleListing::default()
+        });
+    }
+    for prep in &installed {
+        let (b, id) = (&prep.bundles()[0], &prep.bundles()[0].identity().id);
+        let (en, sh) = (
+            sel.is_enabled(id) && !disabled.contains(id),
+            hi_ids.contains(id) || hi_ns.contains(b.namespace()),
+        );
+        rows.push(make_listing(
+            prep,
+            b,
+            SCOPE_USER,
+            match (en, sh) {
+                (false, _) => "disabled",
+                (true, true) => "shadowed",
+                (true, false) => "active",
+            },
+            en,
+        ));
+    }
+    let rank = |s: &str| match s {
+        SCOPE_PROJECT => 0,
+        SCOPE_USER => 1,
+        _ => 2,
+    };
+    rows.sort_by(|l, r| (l.id.as_str(), rank(&l.scope)).cmp(&(r.id.as_str(), rank(&r.scope))));
+    Ok(rows)
+}
+
+impl BundleManager {
+    pub(crate) fn with_selection(sel: BuiltinBundleSelection) -> Self {
+        Self {
+            builtin_selection: Some(sel),
+        }
+    }
+    pub(crate) async fn list(
+        &self,
+        dir: Option<&Path>,
+    ) -> Result<Vec<BundleListing>, BundleControlError> {
+        listings(dir, self.builtin_selection.as_ref()).await
+    }
+    pub(crate) async fn install(
+        &self,
+        pkg: &Path,
+        dir: Option<&Path>,
+        overwrite: bool,
+    ) -> Result<String, BundleControlError> {
+        let public = inspect_installable(pkg)?;
+        run_install_check(&public)
+            .await
+            .map_err(|e| e.downcast::<BundleControlError>().unwrap_or_else(invalid))?;
+        let id = public
+            .prepared
+            .bundles()
+            .first()
+            .map(|b| b.identity().id.clone())
+            .unwrap_or_default();
+        let pol = if overwrite {
+            NamespaceInstallPolicy::OverwriteConflicts
+        } else {
+            NamespaceInstallPolicy::DenyConflicts
+        };
+        match dir {
+            Some(d) => {
+                install_with_provenance(public, pol, InstallTarget::Project(d), None).await?;
+            }
+            None => {
+                let r = open_registry().await?;
+                install_with_provenance(public, pol, InstallTarget::User(&r), None).await?;
+            }
+        }
+        Ok(id)
+    }
+    pub(crate) async fn uninstall(
+        &self,
+        id: &str,
+        dir: Option<&Path>,
+    ) -> Result<(), BundleControlError> {
+        remove(id, dir).await.map(|_| ())
+    }
+    pub(crate) async fn set_enabled(&self, id: &str, en: bool) -> Result<(), BundleControlError> {
+        set_enabled(id, en).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+    #[tokio::test]
+    async fn self_check_bounded_tail_and_private_permissions() {
+        let mut payload = vec![b'A'; CHECK_MAX_CAPTURE * 3];
+        payload.extend_from_slice(b"FINAL_MARKER\n");
+        let captured = read_tail(Some(payload.as_slice()), 64)
+            .await
+            .expect("bounded read");
+        assert_eq!(captured.len(), 64);
+        assert!(captured.ends_with(b"FINAL_MARKER\n"));
+        #[cfg(unix)]
+        {
+            let root = tempfile::Builder::new()
+                .prefix("hya-bundle-check-")
+                .tempdir()
+                .unwrap();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                fs::metadata(root.path()).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let fp = root.path().join("nested/file.txt");
+            write_private_file(&fp, b"secret").unwrap();
+            assert_eq!(
+                fs::metadata(&fp).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+}

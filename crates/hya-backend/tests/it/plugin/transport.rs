@@ -101,7 +101,6 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
 "#;
 
-#[tokio::test]
 async fn demuxes_responses_by_id() {
     let (client_io, server_io) = duplex(4096);
     let (client_read, client_write) = split(client_io);
@@ -130,7 +129,6 @@ async fn demuxes_responses_by_id() {
     server.await.unwrap();
 }
 
-#[tokio::test]
 async fn bundle_client_tool_call_uses_existing_request_reply_path() {
     let session = SessionId::new();
     let call = ToolCallId::new();
@@ -200,7 +198,6 @@ impl HostCapabilityHandler for EchoCapability {
     }
 }
 
-#[tokio::test]
 async fn native_tool_capability_is_call_scoped_and_revoked_after_reply() {
     let session = SessionId::new();
     let other_session = SessionId::new();
@@ -278,7 +275,6 @@ async fn native_tool_capability_is_call_scoped_and_revoked_after_reply() {
     server.await.unwrap();
 }
 
-#[tokio::test]
 async fn cancelling_native_tool_call_revokes_its_host_capability() {
     let session = SessionId::new();
     let call = ToolCallId::new();
@@ -332,7 +328,6 @@ async fn cancelling_native_tool_call_revokes_its_host_capability() {
     server.await.unwrap();
 }
 
-#[tokio::test]
 async fn returns_timeout_errors() {
     let (client_io, _server_io) = duplex(4096);
     let (client_read, client_write) = split(client_io);
@@ -343,7 +338,6 @@ async fn returns_timeout_errors() {
     assert!(matches!(result, Err(PluginError::Timeout { method }) if method == "slow"));
 }
 
-#[tokio::test]
 async fn rpc_error_reply_maps_to_rpc_error() {
     let (client_io, server_io) = duplex(4096);
     let (client_read, client_write) = split(client_io);
@@ -364,7 +358,6 @@ async fn rpc_error_reply_maps_to_rpc_error() {
     assert!(matches!(result, Err(PluginError::Rpc { code: -32601, .. })));
 }
 
-#[tokio::test]
 async fn handshake_with_fixture_reports_hooks_and_tools() {
     let command = vec!["python3".to_string(), "-c".to_string(), FIXTURE.to_string()];
     let (client, _guard) = PluginClient::spawn(&command, None, None, false).unwrap();
@@ -394,7 +387,6 @@ async fn handshake_with_fixture_reports_hooks_and_tools() {
     assert_eq!(init.contributions.tools[0].name, "remember");
 }
 
-#[tokio::test]
 async fn explicit_child_shutdown_sends_rpc_before_terminating_child() {
     let dir = std::env::temp_dir().join(format!(
         "hya-plugin-shutdown-{}-{}",
@@ -433,7 +425,6 @@ async fn explicit_child_shutdown_sends_rpc_before_terminating_child() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[tokio::test]
 async fn bundle_process_uses_activation_cwd_and_shutdown_reaps_despite_stderr_flood() {
     let dir = std::env::temp_dir().join(format!(
         "hya-plugin-bundle-{}-{}",
@@ -485,7 +476,6 @@ async fn bundle_process_uses_activation_cwd_and_shutdown_reaps_despite_stderr_fl
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[tokio::test]
 async fn spawn_in_uses_given_cwd_for_a_relative_command_with_inherited_env() {
     let plugin_dir = std::env::temp_dir().join(format!(
         "hya-plugin-spawn-in-{}-{}",
@@ -539,7 +529,6 @@ async fn spawn_in_uses_given_cwd_for_a_relative_command_with_inherited_env() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
 async fn bundle_process_receives_only_explicit_configuration_environment() {
     let dir = std::env::temp_dir().join(format!(
         "hya-plugin-bundle-env-{}-{}",
@@ -575,7 +564,6 @@ async fn bundle_process_receives_only_explicit_configuration_environment() {
     assert!(status.success());
 }
 
-#[tokio::test]
 async fn bundle_process_terminate_reaps_without_shutdown() {
     let dir = std::env::temp_dir().join(format!(
         "hya-plugin-bundle-terminate-{}-{}",
@@ -614,7 +602,6 @@ async fn bundle_process_terminate_reaps_without_shutdown() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[tokio::test]
 async fn bundle_process_exit_is_observed_without_transparent_restart() {
     let dir = std::env::temp_dir().join(format!(
         "hya-plugin-bundle-exit-{}-{}",
@@ -668,7 +655,6 @@ async fn bundle_process_exit_is_observed_without_transparent_restart() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[tokio::test]
 async fn bundle_process_is_per_activation_and_resident_process_is_stable_while_healthy() {
     let root = std::env::temp_dir().join(format!(
         "hya-plugin-bundle-modes-{}-{}",
@@ -768,7 +754,6 @@ async fn bundle_process_is_per_activation_and_resident_process_is_stable_while_h
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[tokio::test]
 async fn bundle_activation_initialize_preserves_method_roles() {
     let (client_io, server_io) = duplex(4096);
     let (client_read, client_write) = split(client_io);
@@ -911,4 +896,31 @@ async fn bundle_activation_initialize_preserves_method_roles() {
         ]
     );
     assert!(!methods.iter().any(|method| method == "agent/invoke"));
+}
+
+#[tokio::test]
+async fn stdio_transport_rpc_handshake_and_shutdown() {
+    demuxes_responses_by_id().await;
+    returns_timeout_errors().await;
+    rpc_error_reply_maps_to_rpc_error().await;
+    handshake_with_fixture_reports_hooks_and_tools().await;
+    explicit_child_shutdown_sends_rpc_before_terminating_child().await;
+    spawn_in_uses_given_cwd_for_a_relative_command_with_inherited_env().await;
+}
+
+#[tokio::test]
+async fn bundle_process_isolation_activation_and_lifecycle() {
+    bundle_process_uses_activation_cwd_and_shutdown_reaps_despite_stderr_flood().await;
+    bundle_process_receives_only_explicit_configuration_environment().await;
+    bundle_process_terminate_reaps_without_shutdown().await;
+    bundle_process_exit_is_observed_without_transparent_restart().await;
+    bundle_process_is_per_activation_and_resident_process_is_stable_while_healthy().await;
+    bundle_activation_initialize_preserves_method_roles().await;
+}
+
+#[tokio::test]
+async fn bundle_tool_call_and_capability_scoping() {
+    bundle_client_tool_call_uses_existing_request_reply_path().await;
+    native_tool_capability_is_call_scoped_and_revoked_after_reply().await;
+    cancelling_native_tool_call_revokes_its_host_capability().await;
 }

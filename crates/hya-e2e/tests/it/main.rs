@@ -1,6 +1,7 @@
 //! Integration tests for `hya-e2e`, built as one binary; each module covers one
 //! consolidated product-path seam and is safe to run in parallel (`--test-threads=4`).
 
+mod common;
 mod p01_core_session;
 mod p02_permissions_and_questions;
 mod p03_mcp_and_custom_resources;

@@ -9,6 +9,27 @@ use crate::bundle::{
 use crate::bundle::prepare::{package_closure, prepare_package};
 
 #[test]
+fn v2_runtimes_descriptors_and_overrides_prepare_and_round_trip() -> Result<(), BundleError> {
+    standardized_v2_js_process_bundle_prepares_and_round_trips()?;
+    native_bundle_does_not_require_declaring_native_rust_sources()?;
+    providers_capability_round_trips_through_prepare()?;
+    supports_managed_js_static_runtime_claude_agent_md_and_multi_tool_yaml()?;
+    supports_overrides_hya_bare_and_strictly_reserves_todo_and_rewrite()?;
+    Ok(())
+}
+
+#[test]
+fn v2_manifest_descriptor_abi_and_legacy_rejections() -> Result<(), BundleError> {
+    native_chat_params_scope_requires_the_resource_runtime_reads();
+    rejects_legacy_extensions_missing_or_v1_schema_and_invalid_descriptors();
+    rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()?;
+    tool_descriptor_effects_reject_unknown_fields();
+    tool_descriptor_view_flags_are_validated();
+    stream_permit_hook_resource_is_retired();
+    native_abi_is_explicit_and_retired_majors_point_to_migration();
+    Ok(())
+}
+
 fn native_chat_params_scope_requires_the_resource_runtime_reads() {
     let source = BundleSource::new(
         "wrong-hook-resource",
@@ -44,7 +65,6 @@ resources:
     ));
 }
 
-#[test]
 fn standardized_v2_js_process_bundle_prepares_and_round_trips() -> Result<(), BundleError> {
     let source = BundleSource::new(
         "v2-js",
@@ -194,7 +214,6 @@ assets:
     Ok(())
 }
 
-#[test]
 fn native_bundle_does_not_require_declaring_native_rust_sources() -> Result<(), BundleError> {
     let source = BundleSource::new(
         "v2-native",
@@ -310,7 +329,6 @@ runtime:
     Ok(())
 }
 
-#[test]
 fn providers_capability_round_trips_through_prepare() -> Result<(), BundleError> {
     let source = BundleSource::new(
         "native-provider",
@@ -348,7 +366,6 @@ runtime:
     Ok(())
 }
 
-#[test]
 fn rejects_legacy_extensions_missing_or_v1_schema_and_invalid_descriptors() {
     // 1. Removed `extensions:` block (process / libraries / files / js / rust) rejected with schema_version: 2
     let legacy_extensions = BundleSource::new(
@@ -488,7 +505,6 @@ resources:
     ));
 }
 
-#[test]
 fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
 -> Result<(), BundleError> {
     let exposure_yaml = b"schema_version: 1\nidentity: acme/bad\nprotected_names: []\ntools: []\n";
@@ -605,20 +621,19 @@ fn rejects_exposure_yaml_and_exposure_asset_except_transitional_tool_families()
     Ok(())
 }
 
-#[test]
 fn tool_descriptor_effects_reject_unknown_fields() {
     let descriptor = serde_json::json!({
         "name": "inspect",
         "description": "Inspect a document",
         "effects": {"effect_class": "read_only", "read_paths": ["/path"]}
     });
-    let error =
-        serde_json::from_value::<crate::bundle::prepare::source::SourceToolDescriptor>(descriptor)
-            .unwrap_err();
+    let error = serde_json::from_value::<crate::bundle::prepare::resources::SourceToolDescriptor>(
+        descriptor,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("unknown field `read_paths`"));
 }
 
-#[test]
 fn supports_managed_js_static_runtime_claude_agent_md_and_multi_tool_yaml()
 -> Result<(), BundleError> {
     // 1. Managed JS runtime + multi-tool tools.yaml + standalone agent with Claude Code `name:` & default role.
@@ -702,7 +717,6 @@ agents:
     Ok(())
 }
 
-#[test]
 fn supports_overrides_hya_bare_and_strictly_reserves_todo_and_rewrite() -> Result<(), BundleError> {
     // 1. Valid manifest-level and tool-level `overrides: hya/bare` on non-reserved tools (`read`).
     let manifest_override = BundleSource::new(
@@ -832,7 +846,6 @@ resources:
     Ok(())
 }
 
-#[test]
 fn tool_descriptor_view_flags_are_validated() {
     let bundle = |view: &str| {
         BundleSource::new(
@@ -868,7 +881,6 @@ fn tool_descriptor_view_flags_are_validated() {
     }
 }
 
-#[test]
 fn stream_permit_hook_resource_is_retired() {
     let prepare = |abi_version, point: &str| {
         prepare_package(BundleSource::new("stream-hook", vec![
@@ -896,7 +908,6 @@ fn stream_permit_hook_resource_is_retired() {
     assert!(prepare(3, "unknown.point").is_err());
 }
 
-#[test]
 fn native_abi_is_explicit_and_retired_majors_point_to_migration() {
     for major in [Some(1), Some(2), None] {
         let field = major.map_or_else(String::new, |major| format!(", abi_version: {major}"));

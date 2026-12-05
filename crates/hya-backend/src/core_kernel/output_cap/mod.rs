@@ -1,255 +1,47 @@
-//! Global tool-output size guard.
-//!
-//! Ordinary results retain the historical display-text cap. Coding tools use a
-//! separate allowlisted envelope cap so titles, model output, and presentation
-//! metadata survive the trip through the durable event log without permitting
-//! hostile fields to grow without bound.
-
-mod coding_envelope;
-mod grep_budget;
-mod json_budget;
-mod read_views;
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests;
+//! Global tool-output size guard for default and coding tool envelopes.
 
 use crate::tool::handle::ArtifactStore;
-use crate::tool::{MAX_CODING_ATTACHMENT_BYTES, ToolResultPolicy};
-use serde_json::Value;
+use crate::tool::{MAX_CODING_ATTACHMENT_BYTES as ATT, ToolResultPolicy};
+use serde_json::{Map, Value, json};
 
-use coding_envelope::cap_coding_result;
-
-/// Return the serialized byte width of one character inside a JSON string.
-pub(crate) fn json_char_len(character: char) -> usize {
-    match character {
-        '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
-        character if character < ' ' => 6,
-        character => character.len_utf8(),
-    }
-}
-/// Return a JSON string's serialized width without allocating an encoded copy.
-///
-/// UTF-8 bytes are emitted verbatim except for ASCII controls, quotes and backslashes.
-///
-/// # Parameters
-/// - `text`: UTF-8 string whose JSON width is needed.
-///
-/// # Returns
-/// The quoted JSON string width, saturating on arithmetic overflow.
-pub(crate) fn serialized_string_len(text: &str) -> usize {
-    text.as_bytes()
-        .iter()
-        .fold(text.len().saturating_add(2), |len, &byte| {
-            len.saturating_add(json_byte_extra(byte))
-        })
-}
-
-/// Check whether a quoted JSON string fits without scanning oversized input.
-pub(crate) fn serialized_string_len_within(text: &str, max_bytes: usize) -> bool {
-    serialized_string_len_bounded(text, max_bytes).is_some()
-}
-
-/// Return the quoted width only if it fits within the given budget.
-pub(crate) fn serialized_string_len_bounded(text: &str, max_bytes: usize) -> Option<usize> {
-    let mut remaining = max_bytes.checked_sub(2)?.checked_sub(text.len())?;
-    for &byte in text.as_bytes() {
-        remaining = remaining.checked_sub(json_byte_extra(byte))?;
-    }
-    Some(max_bytes - remaining)
-}
-
-fn json_byte_extra(byte: u8) -> usize {
-    match byte {
-        b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 1,
-        0..0x20 => 5,
-        _ => 0,
-    }
-}
-
-/// Maximum characters of ordinary tool output before it is truncated.
 pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 5000;
-/// Characters kept from the start of a truncated ordinary result (headers,
-/// summaries, and the leading JSON keys usually live there).
-pub(crate) const TRUNCATED_HEAD_CHARS: usize = 2000;
-/// Characters kept from the end of a truncated ordinary result (the latest
-/// lines of a log or command output).
-pub(crate) const TRUNCATED_TAIL_CHARS: usize = 2500;
-
-/// Maximum raw UTF-8 bytes retained in a coding tool's model-facing output.
 pub(crate) const MAX_CODING_OUTPUT_BYTES: usize = 50 * 1024;
-/// Maximum raw UTF-8 bytes retained in a coding tool title.
-pub(crate) const MAX_CODING_TITLE_BYTES: usize = 512;
-/// Maximum raw UTF-8 bytes retained in one coding display text field.
-pub(crate) const MAX_CODING_DISPLAY_BYTES: usize = 50 * 1024;
-/// Maximum raw UTF-8 bytes retained in one Edit diff or patch field.
-pub(crate) const MAX_CODING_DIFF_BYTES: usize = 50 * 1024;
-/// Maximum serialized bytes retained for an artifact path that must stay atomic.
-pub(crate) const MAX_CODING_OUTPUT_PATH_BYTES: usize = 32 * 1024;
-/// Maximum attachment entries retained after validation.
-const MAX_CODING_ATTACHMENT_ENTRIES: usize = 16;
-/// Maximum serialized bytes retained for one path-keyed diagnostic identity.
-const MAX_CODING_DIAGNOSTIC_PATH_BYTES: usize = 4 * 1024;
-/// Maximum warning or diagnostic rows retained in one metadata field.
-pub(crate) const MAX_CODING_DIAGNOSTIC_ROWS: usize = 16;
-/// Maximum raw UTF-8 bytes retained in one warning or diagnostic row.
-pub(crate) const MAX_CODING_DIAGNOSTIC_ROW_BYTES: usize = 2 * 1024;
-/// Maximum Grep display groups retained in one result.
-pub(crate) const MAX_CODING_GREP_GROUPS: usize = 100;
-/// Maximum Grep display rows retained across all groups.
-pub(crate) const MAX_CODING_GREP_ROWS: usize = 2000;
-/// Maximum serialized bytes retained by Grep display rows and groups.
-pub(crate) const MAX_CODING_GREP_DISPLAY_BYTES: usize = 50 * 1024;
-/// Maximum serialized JSON bytes retained by a coding result envelope, not
-/// counting its attachment array (bounded by [`MAX_CODING_ATTACHMENT_BYTES`]).
-pub(crate) const MAX_CODING_ENVELOPE_BYTES: usize = 256 * 1024;
+const OUT: usize = MAX_CODING_OUTPUT_BYTES;
+const M_LG: &str =
+    "display groups rows preview output text entries loaded noopLocations matches files";
+const M_SM: &str = "truncated nextOffset classification recovered bytes hardLink count total exit filepath existed created executable timedOut durationMs timeoutSeconds timeoutClamped deadlineCapped pgid stillRunning pty cwd lineStart lineEnd totalLines offset totalEntries additions deletions type path isMatch outputTruncated titleTruncated displayTruncated diffTruncated attachmentsTruncated diagnosticsTruncated warningsTruncated rowsTruncated groupsTruncated metadataTruncated unknownFieldsDropped envelopeTruncated";
+const T_DP: &str = "content stdout stderr paths matches files command";
+const T_SM: &str =
+    "exit_code exit ok bytes created replaced total status still_running timed_out timeout";
 
-const MAX_GENERIC_METADATA_ITEMS: usize = 128;
-const MAX_METADATA_KEY_BYTES: usize = 128;
-const MAX_SMALL_METADATA_STRING_BYTES: usize = 2 * 1024;
-
-/// Facts reported in the retained metadata when a safety bound removed data.
-#[derive(Default)]
-struct TruncationFacts {
-    output: bool,
-    title: bool,
-    display: bool,
-    attachments: bool,
-    diff: bool,
-    diagnostics: bool,
-    warnings: bool,
-    rows: bool,
-    groups: bool,
-    metadata: bool,
-    unknown: bool,
-    envelope: bool,
-}
-
-impl TruncationFacts {
-    /// Return whether any field was removed or shortened.
-    fn any(&self) -> bool {
-        self.output
-            || self.title
-            || self.display
-            || self.attachments
-            || self.diff
-            || self.diagnostics
-            || self.warnings
-            || self.rows
-            || self.groups
-            || self.metadata
-            || self.unknown
-            || self.envelope
-    }
-
-    /// Mark a dropped or atomically bounded attachment and its display payload.
-    fn mark_attachment(&mut self) {
-        self.attachments = true;
-        self.display = true;
-    }
-
-    /// Mark the category associated with a recursively bounded value.
-    fn mark(&mut self, kind: TruncationKind) {
-        match kind {
-            TruncationKind::Output => self.output = true,
-            TruncationKind::Title => self.title = true,
-            TruncationKind::Display => self.display = true,
-            TruncationKind::Diff => self.diff = true,
-            TruncationKind::Diagnostics => self.diagnostics = true,
-            TruncationKind::Warnings => self.warnings = true,
-            TruncationKind::Metadata => self.metadata = true,
-        }
-    }
-
-    /// Merge truncation facts collected while bounding one nested value.
-    fn merge(&mut self, other: &Self) {
-        self.output |= other.output;
-        self.title |= other.title;
-        self.display |= other.display;
-        self.attachments |= other.attachments;
-        self.diff |= other.diff;
-        self.diagnostics |= other.diagnostics;
-        self.warnings |= other.warnings;
-        self.rows |= other.rows;
-        self.groups |= other.groups;
-        self.metadata |= other.metadata;
-        self.unknown |= other.unknown;
-        self.envelope |= other.envelope;
+pub(crate) fn json_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+        ..' ' => 6,
+        _ => c.len_utf8(),
     }
 }
-
-#[derive(Clone, Copy)]
-enum TruncationKind {
-    Output,
-    Title,
-    Display,
-    Diff,
-    Diagnostics,
-    Warnings,
-    Metadata,
+pub(crate) fn serialized_string_len(s: &str) -> usize {
+    2 + s.chars().map(json_char_len).sum::<usize>()
 }
-
-/// Cap a successful tool `output` value using the arbitrary-value policy.
-///
-/// Under the limit the original [`Value`] is returned unchanged (shape preserved).
-/// Over the limit the result becomes a string: a notice, the **first**
-/// [`TRUNCATED_HEAD_CHARS`] and the **last** [`TRUNCATED_TAIL_CHARS`]
-/// characters of the display text, with a marker between them naming the
-/// omitted size.
-#[must_use]
-pub(crate) fn cap_tool_output(output: Value) -> Value {
-    let text = value_as_display_text(&output);
-    let n = text.chars().count();
-    if n <= MAX_TOOL_OUTPUT_CHARS {
-        return output;
-    }
-    Value::String(head_and_tail(&text, n, None))
+pub(crate) fn serialized_string_len_within(s: &str, max: usize) -> bool {
+    s.len().saturating_add(2) <= max && serialized_string_len(s) <= max
 }
-
-/// The truncated view of `text` (`n` characters): notice, head, a marker
-/// naming the omitted size (and the artifact holding everything), tail.
-fn head_and_tail(text: &str, n: usize, artifact: Option<&str>) -> String {
-    let head: String = text.chars().take(TRUNCATED_HEAD_CHARS).collect();
-    let tail = last_n_chars(text, TRUNCATED_TAIL_CHARS);
-    let omitted = n.saturating_sub(TRUNCATED_HEAD_CHARS + TRUNCATED_TAIL_CHARS);
-    let (full, marker) = match artifact {
-        Some(id) => (
-            format!(" Full output: artifact://{id} — read that handle for the rest"),
-            format!("[… {omitted} chars omitted; full output: artifact://{id} …]"),
-        ),
-        None => (String::new(), format!("[… {omitted} chars omitted …]")),
-    };
-    format!(
-        "[tool output truncated: original {n} chars; showing first {TRUNCATED_HEAD_CHARS} and last {TRUNCATED_TAIL_CHARS} chars.{full}]\n{head}\n{marker}\n{tail}"
-    )
+fn slen<T: serde::Serialize>(v: &T) -> usize {
+    serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
 }
-
-/// Cap a successful result according to the executing tool's policy.
-///
-/// Coding policies retain the approved `{title, output, metadata}` envelope
-/// and bounded presentation fields. A non-object coding result is treated as
-/// an ordinary result because it is not an approved presentation envelope.
+fn has(l: &str, k: &str) -> bool {
+    l.split(' ').any(|x| x == k)
+}
 #[must_use]
 pub fn cap_tool_output_with_policy(output: Value, policy: ToolResultPolicy) -> Value {
     match policy {
-        ToolResultPolicy::Default => cap_tool_output(output),
+        ToolResultPolicy::Default => cap_text(output, None),
         ToolResultPolicy::SelfBudgeted => output,
-        ToolResultPolicy::Coding => cap_coding_result(output, false),
-        ToolResultPolicy::CodingWithDiff => cap_coding_result(output, true),
+        ToolResultPolicy::Coding => cap_coding(output, false),
+        ToolResultPolicy::CodingWithDiff => cap_coding(output, true),
     }
 }
-
-/// Cap a successful result, preserving whatever the cap drops.
-///
-/// Truncation on its own tells the model *that* output was lost; it cannot say
-/// where the rest went, so the only route back to the full result is to run the
-/// tool again and pay its cost a second time. Writing the whole value to `store`
-/// first and naming the artifact in the notice turns a one-way truncation into a
-/// bounded view plus an address.
-///
-/// Only [`ToolResultPolicy::Default`] results spill. A coding envelope already
-/// describes a file the model can re-read by path, so an artifact would be a
-/// second copy of something that is addressable.
 #[must_use]
 pub fn cap_tool_output_spilling(
     output: Value,
@@ -257,39 +49,343 @@ pub fn cap_tool_output_spilling(
     store: &ArtifactStore,
     tool: &str,
 ) -> Value {
-    if !matches!(policy, ToolResultPolicy::Default) {
-        return cap_tool_output_with_policy(output, policy);
+    if matches!(policy, ToolResultPolicy::Default) {
+        cap_text(output, Some((store, tool)))
+    } else {
+        cap_tool_output_with_policy(output, policy)
     }
-    let text = value_as_display_text(&output);
-    let n = text.chars().count();
+}
+fn cap_text(o: Value, sp: Option<(&ArtifactStore, &str)>) -> Value {
+    let t = o.as_str().map_or_else(|| o.to_string(), str::to_owned);
+    let n = t.chars().count();
     if n <= MAX_TOOL_OUTPUT_CHARS {
-        return output;
+        return o;
     }
-    // A store that cannot accept the body still yields a capped result. Bounding
-    // the transcript is the job that cannot be skipped; losing the recovery path
-    // is better than losing the turn.
-    let Ok(meta) = store.store(tool, "text/plain", text.as_bytes()) else {
-        return cap_tool_output(output);
+    let h: String = t.chars().take(2000).collect();
+    let tl: String = t.chars().skip(n - 2500).collect();
+    let (om, id) = (
+        n - 4500,
+        sp.and_then(|(s, k)| s.store(k, "text/plain", t.as_bytes()).ok()),
+    );
+    let (full, mark) = match id {
+        Some(m) => (
+            format!(
+                " Full output: artifact://{} — read that handle for the rest",
+                m.id
+            ),
+            format!("[… {om} chars omitted; full output: artifact://{} …]", m.id),
+        ),
+        None => (String::new(), format!("[… {om} chars omitted …]")),
     };
-    Value::String(head_and_tail(&text, n, Some(&meta.id.to_string())))
+    Value::String(format!(
+        "[tool output truncated: original {n} chars; showing first 2000 and last 2500 chars.{full}]\n{h}\n{mark}\n{tl}"
+    ))
+}
+fn bstr(mut s: String, max: usize, ln: bool, hit: &mut bool) -> String {
+    if serialized_string_len_within(&s, max) {
+        return s;
+    }
+    *hit = true;
+    let (nl, mut u, mut fit) = (ln && s.contains('\n'), 2, 0);
+    for (i, c) in s.char_indices() {
+        let (n, w) = (i + c.len_utf8(), json_char_len(c));
+        if n > max || u + w > max {
+            break;
+        }
+        (u, fit) = (u + w, n);
+    }
+    s.truncate(fit);
+    ln.then(|| s.truncate(s.rfind('\n').unwrap_or(if nl { 0 } else { s.len() })));
+    s
+}
+fn bound(v: Value, max: usize, d: usize, lim: usize, ln: bool, hit: &mut bool) -> Value {
+    match v {
+        Value::String(s) => Value::String(bstr(s, max, ln, hit)),
+        Value::Array(mut a) => {
+            *hit |= (d == 0 && !a.is_empty()) || a.len() > lim;
+            a.truncate(if d == 0 { 0 } else { lim });
+            let sub = max.saturating_sub(2);
+            for x in &mut a {
+                *x = bound(std::mem::take(x), sub, d - 1, lim, false, hit);
+            }
+            while slen(&a) > max && a.pop().is_some() {
+                *hit = true;
+            }
+            Value::Array(a)
+        }
+        Value::Object(m) => {
+            *hit |= (d == 0 && !m.is_empty()) || m.len() > lim;
+            let take = if d == 0 { 0 } else { lim };
+            let mut o: Map<String, Value> = m
+                .into_iter()
+                .take(take)
+                .map(|(k, v)| {
+                    let k = bstr(k, 128, false, hit);
+                    let sub = max.saturating_sub(serialized_string_len(&k) + 3);
+                    (k, bound(v, sub, d - 1, lim, false, hit))
+                })
+                .collect();
+            while slen(&o) > max
+                && let Some(k) = o.keys().next_back().cloned()
+            {
+                *hit = true;
+                o.shift_remove(&k);
+            }
+            Value::Object(o)
+        }
+        s if slen(&s) > max => {
+            *hit = true;
+            Value::Null
+        }
+        s => s,
+    }
+}
+fn cf(v: &mut Value, c: (usize, usize, bool, &'static str), fl: &mut Vec<&'static str>) -> bool {
+    let mut h = false;
+    *v = bound(std::mem::take(v), c.0, 8, c.1, c.2, &mut h);
+    h.then(|| fl.push(c.3));
+    true
+}
+fn cap_diag(v: &mut Value, fl: &mut Vec<&'static str>) -> bool {
+    if let Value::Object(ps) = v {
+        let orig = ps.len();
+        ps.retain(|p, rs| {
+            serialized_string_len_within(p, 4096)
+                && rs.as_array_mut().is_some_and(|a| {
+                    let n = a.len();
+                    a.retain(|r| slen(r) <= 2048);
+                    (a.len() < n).then(|| fl.push("diagnosticsTruncated"));
+                    !a.is_empty()
+                })
+        });
+        (ps.len() < orig).then(|| fl.push("diagnosticsTruncated"));
+    }
+    cf(v, (32768, 16, false, "diagnosticsTruncated"), fl)
+}
+fn cap_att(v: &mut Value, fl: &mut Vec<&'static str>) -> bool {
+    let Value::Array(vs) = v else {
+        fl.push("attachmentsTruncated");
+        *v = json!([]);
+        return true;
+    };
+    let (mut u, orig) = (2usize, vs.len());
+    vs.retain_mut(|it| {
+        it.as_object_mut().is_some_and(|o| {
+            let uok = o
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|s| serialized_string_len_within(s, ATT));
+            o.retain(|k, av| match k.as_str() {
+                "type" | "mime" if av.is_string() => {
+                    cf(av, (2048, 1, false, "metadataTruncated"), fl)
+                }
+                "url" => uok,
+                _ => {
+                    fl.extend([
+                        "unknownFieldsDropped",
+                        "metadataTruncated",
+                        "attachmentsTruncated",
+                    ]);
+                    false
+                }
+            });
+            let sz = 1 + slen(o);
+            let fit = uok && u + sz <= ATT;
+            fit.then(|| u += sz).is_some()
+        })
+    });
+    vs.truncate(16);
+    (vs.len() < orig).then(|| fl.push("attachmentsTruncated"));
+    true
+}
+fn cap_coding(output: Value, diff: bool) -> Value {
+    let Value::Object(mut fs) = output else {
+        return match output {
+            Value::String(s) => cap_text(Value::String(s), None),
+            o => {
+                let b = bound(o, OUT, 8, 128, false, &mut false);
+                if slen(&b) <= OUT { b } else { Value::Null }
+            }
+        };
+    };
+    let mut fl: Vec<&'static str> = vec![];
+    let mut meta = match fs.remove("metadata") {
+        None => Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => {
+            fl.push("metadataTruncated");
+            Map::new()
+        }
+    };
+    meta.retain(|k, v| match k.as_str() {
+        "outputPath" | "exitPath" => {
+            let ok = v
+                .as_str()
+                .is_some_and(|p| serialized_string_len_within(p, 32 * 1024));
+            (!ok).then(|| fl.push("metadataTruncated"));
+            ok
+        }
+        "diagnostics" => cap_diag(v, &mut fl),
+        "filediff" => {
+            if !diff
+                && v.as_object_mut()
+                    .is_some_and(|o| o.remove("patch").is_some())
+            {
+                fl.push("diffTruncated");
+            }
+            cf(v, (OUT, 128, false, "diffTruncated"), &mut fl)
+        }
+        "diff" | "patch" if diff => cf(v, (OUT, 128, false, "diffTruncated"), &mut fl),
+        "warnings" => cf(v, (32768, 16, false, "warningsTruncated"), &mut fl),
+        s if has(M_LG, s) => {
+            let lim = match s {
+                "groups" => 100,
+                "rows" | "display" => 2000,
+                _ => 128,
+            };
+            cf(v, (OUT, lim, false, "displayTruncated"), &mut fl)
+        }
+        s if has(M_SM, s) => cf(v, (2048, 128, false, "metadataTruncated"), &mut fl),
+        _ => {
+            fl.extend(["unknownFieldsDropped", "metadataTruncated"]);
+            false
+        }
+    });
+    fs.entry("title").or_insert_with(|| json!(""));
+    fs.entry("output").or_insert_with(|| json!(""));
+    fs.retain(|k, v| match k.as_str() {
+        "title" => cf(v, (512, 128, false, "titleTruncated"), &mut fl),
+        "output" => cf(v, (OUT, 128, true, "outputTruncated"), &mut fl),
+        "attachments" => cap_att(v, &mut fl),
+        s if has(T_DP, s) => cf(v, (OUT, 128, true, "displayTruncated"), &mut fl),
+        s if has(T_SM, s) => cf(v, (2048, 128, false, "metadataTruncated"), &mut fl),
+        _ => {
+            fl.extend(["unknownFieldsDropped", "metadataTruncated"]);
+            false
+        }
+    });
+    fs.insert("metadata".into(), Value::Object(meta));
+    let flush = |e: &mut Map<String, Value>, fl: &[&str]| {
+        if !fl.is_empty()
+            && let Some(Value::Object(m)) = e.get_mut("metadata")
+        {
+            m.insert("truncated".into(), json!(true));
+            for &k in fl {
+                m.insert(k.into(), json!(true));
+            }
+        }
+    };
+    let fits = |e: &Map<String, Value>| {
+        slen(e).saturating_sub(e.get("attachments").map_or(0, |a| slen(a) + 15)) <= 256 * 1024
+    };
+    flush(&mut fs, &fl);
+    while !fits(&fs) {
+        if ["matches", "paths", "files", "stdout", "stderr", "content"]
+            .into_iter()
+            .any(|k| fs.remove(k).is_some())
+        {
+            fl.push("displayTruncated");
+            flush(&mut fs, &fl);
+            continue;
+        }
+        if let Some(Value::Object(m)) = fs.get_mut("metadata") {
+            for k in ["diagnostics", "warnings", "display", "filediff"] {
+                m.remove(k);
+            }
+        }
+        fs.retain(|k, _| matches!(k.as_str(), "title" | "output" | "metadata" | "attachments"));
+        fl.push("envelopeTruncated");
+        flush(&mut fs, &fl);
+        break;
+    }
+    Value::Object(fs)
 }
 
-/// Convert a value to its plain display text for the legacy policy.
-fn value_as_display_text(value: &Value) -> String {
-    match value.as_str() {
-        Some(s) => s.to_string(),
-        None => value.to_string(),
-    }
-}
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
 
-/// Return the last `n` Unicode scalar values without splitting UTF-8.
-fn last_n_chars(text: &str, n: usize) -> String {
-    if n == 0 {
-        return String::new();
+    #[test]
+    fn default_cap_and_spill_preserve_small_and_truncate_large_utf8() {
+        let ascii: String = (0..=127).map(char::from).collect();
+        for text in ["", &ascii, "quotes: \" \\", "漢字🦀"] {
+            let w = serde_json::to_string(text).unwrap().len();
+            assert_eq!(serialized_string_len(text), w);
+            assert!(
+                serialized_string_len_within(text, w) && !serialized_string_len_within(text, w - 1)
+            );
+        }
+        let small = json!({"results": ["a", "b"]});
+        assert_eq!(
+            cap_tool_output_with_policy(small.clone(), ToolResultPolicy::Default),
+            small
+        );
+        let body = format!("HEADER {} FOOTER", "你".repeat(MAX_TOOL_OUTPUT_CHARS));
+        let capped = cap_tool_output_with_policy(Value::String(body), ToolResultPolicy::Default);
+        assert!(
+            capped
+                .as_str()
+                .unwrap()
+                .starts_with("[tool output truncated:")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(dir.path().join("art"));
+        let big = format!("HEAD\n{}\nTAIL", "x".repeat(MAX_TOOL_OUTPUT_CHARS * 2));
+        let s = cap_tool_output_spilling(
+            Value::String(big.clone()),
+            ToolResultPolicy::Default,
+            &store,
+            "bash",
+        )
+        .as_str()
+        .unwrap()
+        .to_owned();
+        let id = s
+            .split("artifact://")
+            .nth(1)
+            .unwrap()
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .next()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("art").join(id)).unwrap(),
+            big
+        );
     }
-    let total = text.chars().count();
-    if total <= n {
-        return text.to_string();
+
+    #[test]
+    fn coding_envelope_bounds_diff_attachments_diagnostics_and_malformed_inputs() {
+        let env = json!({
+            "title": "src/main.rs", "output": "x".repeat(MAX_CODING_OUTPUT_BYTES + 100),
+            "metadata": {
+                "evil": "z".repeat(256 * 1024), "outputPath": "p".repeat(32 * 1024),
+                "diff": "-a\n+b\n".repeat(MAX_CODING_OUTPUT_BYTES),
+                "warnings": (0..30).map(|_| "w".repeat(2048 + 10)).collect::<Vec<_>>(),
+                "diagnostics": {"p".repeat(4100): [{"message": "drop"}], "/a.rs": [{"message": "ok"}]},
+                "display": {"type": "file", "text": "final"},
+            },
+            "attachments": [{"type": "file", "mime": "image/png", "url": format!("data:image/png;base64,{}", "A".repeat(ATT))}],
+        });
+        let c = cap_tool_output_with_policy(env, ToolResultPolicy::CodingWithDiff);
+        let m = c["metadata"].as_object().unwrap();
+        assert!(
+            !m.contains_key("evil")
+                && !m.contains_key("outputPath")
+                && m["diffTruncated"] == true
+                && m["attachmentsTruncated"] == true
+                && m["diagnostics"].as_object().unwrap().contains_key("/a.rs")
+                && slen(&c) <= 256 * 1024
+        );
+        let mut nested = json!("leaf");
+        for _ in 0..32 {
+            nested = json!([nested]);
+        }
+        assert!(
+            slen(&cap_tool_output_with_policy(
+                nested,
+                ToolResultPolicy::Coding
+            )) <= MAX_CODING_OUTPUT_BYTES
+        );
     }
-    text.chars().skip(total - n).collect()
 }

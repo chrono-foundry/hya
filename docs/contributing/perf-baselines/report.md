@@ -135,7 +135,7 @@ The decoder is about 54% of the end-to-end cost per frame. The consumer was triv
 Does not show: the cost of the round loop consuming the events; TLS.
 
 ### E6 Event hub (C5)
-Method: `crates/hya-backend/src/server/v2/events_perf_tests.rs` (in-crate test). S `frame_stream` subscribers each watch their own session, and `TextDelta` live events are published round-robin to them. The publisher bounds the slowest subscriber's backlog, so the measure is cost, not lag. The table also gives the isolated `wants_engine` scan per event.
+Method: retired in-crate event-hub benchmark (`events_perf_tests.rs`). S `frame_stream` subscribers each watch their own session, and `TextDelta` live events are published round-robin to them. The publisher bounds the slowest subscriber's backlog, so the measure is cost, not lag. The table also gives the isolated `wants_engine` scan per event.
 
 | S | n | µs/event | events/s | scan ns/event | resyncs | file |
 |---|---|---|---|---|---|---|
@@ -182,11 +182,11 @@ Does not show: larger or dirtier repositories. `git status --untracked-files=all
 
 Code added on the branch (one commit). The bench-gated phase timers and counters are no-ops unless enabled:
 - `crates/hya-native-v3-wire/src/domain/bench.rs`: `phase` module (13 timers, 4 counters, a `Timer` guard).
-- Timer and counter call sites: `crates/hya-backend/src/engine/engine/turn/tool_gate.rs`, `crates/hya-backend/src/engine/engine/turn.rs`, `crates/hya-backend/src/store/{mod.rs,write_queue.rs,projection_cache.rs}`, `crates/hya-backend/src/core_kernel/kernel/request.rs`, `crates/hya-native-v3-wire/src/domain/context_tokens.rs`.
-- Tests, all `#[ignore]`: `crates/hya-backend/tests/it/engine/perf_fanout.rs` (E1, E7), `crates/hya-store/tests/it/perf_store.rs` (E2a, E2b, E3), `crates/hya-backend/tests/perf_request.rs` (E4), `crates/hya-backend/tests/it/provider/perf_sse.rs` (E5), `crates/hya-backend/src/server/v2/events_perf_tests.rs` (E6).
+- Timer and counter call sites: `crates/hya-backend/src/engine/engine/turn/exec.rs`, `crates/hya-backend/src/engine/engine/turn.rs`, `crates/hya-backend/src/store/{mod.rs,writer.rs,cache.rs}`, `crates/hya-backend/src/core_kernel/kernel/request.rs`, `crates/hya-native-v3-wire/src/domain/context_tokens.rs`.
+- Tests, all `#[ignore]`: `perf_fanout.rs` (E1, E7, retired), `perf_store.rs` (E2a, E2b, E3, retired), `perf_request.rs` (E4, retired), `crates/hya-backend/tests/it/provider/perf_sse.rs` (E5, active), `events_perf_tests.rs` (E6, retired).
 - Outside the repo: `tools/gen_ctx.py` (E4 contexts), `tools/summarize.py` (tables), `tools/run_e7.sh`, `tools/run_rest.sh`.
 
-Historical rerun commands from the original pre-consolidation baseline worktree (`P=/tmp/tb4-analysis/perf-verify`, `N="nice -n 19 ionice -c3"`, `export CARGO_BUILD_JOBS=4`). On current `HEAD`, E1, E2a/E2b, E3, the standalone E4 `perf_request` binary, and E7 have been retired; only E5 (`cargo test --release -p hya-backend --test it perf_decoder_per_frame` / `perf_sse_loopback -- --ignored --nocapture --test-threads=1`) and E6 (`cargo test --release -p hya-backend --lib hub_cost_per_event -- --ignored --nocapture`) remain runnable (see [Performance Bottleneck Harness](../perf-harness.md)):
+Historical rerun commands from the original pre-consolidation baseline worktree (`P=/tmp/tb4-analysis/perf-verify`, `N="nice -n 19 ionice -c3"`, `export CARGO_BUILD_JOBS=4`). On current `HEAD`, E1–E4, E6, and E7 have been retired; only E5 (`cargo test --release -p hya-backend --test it perf_decoder_per_frame` / `perf_sse_loopback -- --ignored --nocapture --test-threads=1`) remains runnable (see [Performance Bottleneck Harness](../perf-harness.md)):
 
 ```sh
 # Historical E1 counts / timing (retired at HEAD)
@@ -199,13 +199,13 @@ PERF_C=1,32,1000 PERF_REPS=5 PERF_SECS=5 PERF_DIR=$P/scratch/e2 $N cargo test --
 PERF_RATE=20000 PERF_SECS=10 PERF_DIR=$P/scratch/e2 $N cargo test --release -p hya-store --test it perf_writer_overload -- --ignored --nocapture
 # Historical E3 (retired at HEAD)
 PERF_SRC=$P/scratch/srcdb PERF_DIR=$P/scratch/e3 PERF_REPS=5 PERF_PASSES=3 $N cargo test --release -p hya-store --test it perf_projection_cache -- --ignored --nocapture
-# Historical E4 standalone binary (retired at HEAD; see e4_request_setup in perf-harness.md)
+# Historical E4 standalone binary (retired at HEAD)
 python3 -I $P/tools/gen_ctx.py $P/scratch/srcdb/db4.db $P/scratch/e4
 PERF_CTX=$P/scratch/e4 $N cargo test --release -p hya-backend --test perf_request -- --ignored --nocapture
 # E5 (still active on hya-backend)
 $N cargo test --release -p hya-backend --test it perf_decoder_per_frame -- --ignored --nocapture --test-threads=1
 $N cargo test --release -p hya-backend --test it perf_sse_loopback -- --ignored --nocapture --test-threads=1
-# E6 (still active on hya-backend)
+# Historical E6 (retired at HEAD)
 PERF_SUBS=1,10,100,1000 PERF_EVENTS=50000 $N cargo test --release -p hya-backend --lib hub_cost_per_event -- --ignored --nocapture
 # tables
 python3 -I $P/tools/summarize.py $P/raw/e1_timing.txt E1 n wall_ms,dispatch_to_last_ms

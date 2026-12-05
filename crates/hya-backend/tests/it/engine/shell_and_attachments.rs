@@ -163,7 +163,6 @@ async fn shell_part_state(
         .expect("direct shell tool part")
 }
 
-#[tokio::test]
 async fn direct_shell_runs_command_records_artifact_and_binding() {
     let dir = support::TestDir::new("shell-direct");
     let engine = support::engine_with_provider(
@@ -318,7 +317,6 @@ impl NativeHook for ClaimAll {
     }
 }
 
-#[tokio::test]
 async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
     let dir = support::TestDir::new("shell-claim");
     let rules = PermissionRules::new(vec![Rule::new(Action::Bash, "**", Mode::Allow)]);
@@ -400,7 +398,6 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
     drop(lease);
 }
 
-#[tokio::test]
 async fn a_claimed_slash_command_fails_its_admission() {
     let engine = support::engine_with_provider(
         Arc::new(FakeProvider::scripted(vec![])),
@@ -430,7 +427,6 @@ async fn a_claimed_slash_command_fails_its_admission() {
     );
 }
 
-#[tokio::test]
 async fn direct_shell_bypasses_ask_but_honours_explicit_deny_rules() {
     // 1. Default policy would ask; user's direct shell runs unprompted.
     let (engine, mut asks, session, agent, _dir) = policy_shell_engine(
@@ -486,7 +482,6 @@ async fn direct_shell_bypasses_ask_but_honours_explicit_deny_rules() {
     }
 }
 
-#[tokio::test]
 async fn direct_shell_caps_oversized_post_hook_coding_envelope() {
     let dir = support::TestDir::new("shell-cap");
     let hook = Arc::new(OversizedDirectResultHook::default());
@@ -573,7 +568,6 @@ impl NativeHook for ShellBeforeHook {
 /// user's command while a `tool.execute.before` rewrite is what runs, the
 /// model's exclusive tool does not hide `bash`, and a veto records the call
 /// with its error and fails the turn.
-#[tokio::test]
 async fn direct_shell_runs_as_a_turn_round_through_the_tool_hooks() {
     for veto in [false, true] {
         let dir = support::TestDir::new("shell-hooked");
@@ -648,7 +642,6 @@ async fn direct_shell_runs_as_a_turn_round_through_the_tool_hooks() {
     }
 }
 
-#[tokio::test]
 async fn prompt_media_and_file_context_replay_correctly() {
     // 1. Compat data-URI image attachment replays as Part::Media.
     let dir = support::TestDir::new("attach-media");
@@ -831,7 +824,6 @@ async fn start_chat_capture_server(request_count: usize) -> (String, Arc<AsyncMu
     (format!("http://{addr}/v1"), requests)
 }
 
-#[tokio::test]
 async fn image_attachment_reaches_the_route_and_replays_in_order() {
     let dir = support::TestDir::new("attach-chat");
     let (base_url, requests) = start_chat_capture_server(2).await;
@@ -899,7 +891,6 @@ async fn image_attachment_reaches_the_route_and_replays_in_order() {
     assert_eq!(users(&requests[1]), [expected, json!("follow up")]);
 }
 
-#[tokio::test]
 async fn session_workdir_wins_over_agent_workdir_for_skills() {
     let agent_dir = support::TestDir::new("workdir-agent");
     let session_dir = support::TestDir::new("workdir-session");
@@ -950,7 +941,6 @@ async fn session_workdir_wins_over_agent_workdir_for_skills() {
     assert!(!system.contains("agent-only") && !system.contains("Agent skill"));
 }
 
-#[tokio::test]
 async fn session_workdir_wins_over_agent_workdir_for_tool_and_direct_shell() {
     let agent_dir = support::TestDir::new("workdir-bash-agent");
     let session_dir = support::TestDir::new("workdir-bash-session");
@@ -1035,7 +1025,6 @@ async fn session_workdir_wins_over_agent_workdir_for_tool_and_direct_shell() {
     assert!(direct_out.contains(&session_canon) && !direct_out.contains(&agent_canon));
 }
 
-#[tokio::test]
 async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_dir() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1117,4 +1106,28 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
         shell_part_state(&engine, session, message).await,
         ToolPartState::Completed { output, .. } if output["metadata"].get("outputPath").is_none()
     ));
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn shell_and_attachments_suite_1() {
+    direct_shell_runs_command_records_artifact_and_binding().await;
+    shell_command_runs_only_through_the_hook_that_claims_bang().await;
+    a_claimed_slash_command_fails_its_admission().await;
+    direct_shell_bypasses_ask_but_honours_explicit_deny_rules().await;
+}
+
+#[tokio::test]
+async fn shell_and_attachments_suite_2() {
+    direct_shell_caps_oversized_post_hook_coding_envelope().await;
+    direct_shell_runs_as_a_turn_round_through_the_tool_hooks().await;
+    prompt_media_and_file_context_replay_correctly().await;
+    image_attachment_reaches_the_route_and_replays_in_order().await;
+}
+
+#[tokio::test]
+async fn shell_and_attachments_suite_3() {
+    session_workdir_wins_over_agent_workdir_for_skills().await;
+    session_workdir_wins_over_agent_workdir_for_tool_and_direct_shell().await;
+    direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_dir().await;
 }

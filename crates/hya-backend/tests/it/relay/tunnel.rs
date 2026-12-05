@@ -183,7 +183,6 @@ async fn bidirectional_chunked_round_trip(payload_len: usize) {
     assert!(at_client == reversed, "client payload mismatch");
 }
 
-#[tokio::test]
 async fn round_trip_both_directions_and_initiate_link() {
     let keys = keys();
     let (client, host) = pair::<Chunk, Chunk>(8);
@@ -224,7 +223,6 @@ async fn round_trip_both_directions_and_initiate_link() {
     assert_eq!(&buf, b"ping");
 }
 
-#[tokio::test]
 async fn handshake_rejects_mismatched_credentials_prologue_and_early_close() {
     let keys = keys();
     let wrong_psk = Psk::generate().unwrap();
@@ -292,7 +290,6 @@ async fn handshake_rejects_mismatched_credentials_prologue_and_early_close() {
     );
 }
 
-#[tokio::test]
 async fn tampered_ciphertext_is_fatal_without_partial_plaintext() {
     let keys = keys();
     let seen = Arc::new(Mutex::new(0usize));
@@ -337,7 +334,6 @@ async fn tampered_ciphertext_is_fatal_without_partial_plaintext() {
     assert!(r.write_all(b"x").await.is_err());
 }
 
-#[tokio::test]
 async fn chunked_round_trip_with_small_records_both_directions() {
     // 256 KiB at 1000-byte records exercises 263+ chunked AEAD frames each way.
     bidirectional_chunked_round_trip(256 * 1024).await;
@@ -349,7 +345,6 @@ async fn five_mib_round_trip_with_small_records_both_directions() {
     bidirectional_chunked_round_trip(5 * 1024 * 1024).await;
 }
 
-#[tokio::test]
 async fn half_close_initiator_shutdown_gives_responder_eof_and_responder_can_still_write() {
     let keys = keys();
     let (client, host) = pair::<Chunk, Chunk>(8);
@@ -373,7 +368,6 @@ async fn half_close_initiator_shutdown_gives_responder_eof_and_responder_can_sti
     assert_eq!(got, b"response");
 }
 
-#[tokio::test]
 async fn bare_close_without_close_record_is_truncation() {
     let keys = keys();
     // Drop the peer's encrypted close record so only `Chunk.close` arrives.
@@ -397,7 +391,6 @@ async fn bare_close_without_close_record_is_truncation() {
     assert!(matches!(tunnel_error(&err), TunnelError::Truncated));
 }
 
-#[tokio::test]
 async fn writer_blocks_when_transport_is_full() {
     let keys = keys();
     let capacity = 2;
@@ -430,7 +423,6 @@ async fn writer_blocks_when_transport_is_full() {
     assert_eq!(total, accepted + record);
 }
 
-#[tokio::test]
 async fn heartbeats_and_unknown_frames_are_transparent_and_probes_get_pongs() {
     let keys = keys();
     let pongs = Arc::new(Mutex::new(Vec::<(Dir, u64)>::new()));
@@ -493,7 +485,6 @@ async fn heartbeats_and_unknown_frames_are_transparent_and_probes_get_pongs() {
     assert!(pongs.lock().unwrap().iter().all(|(_, seq)| *seq > 100));
 }
 
-#[tokio::test]
 async fn relay_error_frame_surfaces_code() {
     let keys = keys();
     let armed = Arc::new(Mutex::new(false));
@@ -526,7 +517,6 @@ async fn relay_error_frame_surfaces_code() {
     }
 }
 
-#[test]
 fn config_record_size_and_key_redaction_invariants() {
     assert!(
         TunnelConfig::default()
@@ -556,4 +546,30 @@ fn config_record_size_and_key_redaction_invariants() {
     assert_ne!(psk.as_bytes(), Psk::generate().unwrap().as_bytes());
     assert_eq!(Psk::from_bytes(*psk.as_bytes()).as_bytes(), psk.as_bytes());
     assert!(format!("{psk:?}").contains("redacted"));
+}
+
+#[tokio::test]
+async fn tunnel_config_keys_and_handshake_validation() {
+    config_record_size_and_key_redaction_invariants();
+    handshake_rejects_mismatched_credentials_prologue_and_early_close().await;
+}
+
+#[tokio::test]
+async fn tunnel_round_trip_chunked_and_half_close() {
+    round_trip_both_directions_and_initiate_link().await;
+    chunked_round_trip_with_small_records_both_directions().await;
+    half_close_initiator_shutdown_gives_responder_eof_and_responder_can_still_write().await;
+}
+
+#[tokio::test]
+async fn tunnel_tamper_truncation_and_relay_error() {
+    tampered_ciphertext_is_fatal_without_partial_plaintext().await;
+    bare_close_without_close_record_is_truncation().await;
+    relay_error_frame_surfaces_code().await;
+}
+
+#[tokio::test]
+async fn tunnel_heartbeats_and_backpressure() {
+    heartbeats_and_unknown_frames_are_transparent_and_probes_get_pongs().await;
+    writer_blocks_when_transport_is_full().await;
 }

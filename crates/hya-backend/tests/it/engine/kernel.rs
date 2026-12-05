@@ -395,7 +395,6 @@ fn result_output(request: &CompletionRequest) -> Vec<&str> {
         .collect()
 }
 
-#[tokio::test]
 async fn engine_deadline_notices() {
     for (case, budget, cutoff, scenario) in [
         (
@@ -509,7 +508,6 @@ async fn engine_deadline_notices() {
     }
 }
 
-#[tokio::test]
 async fn engine_deadline_clock() {
     let fx = fixture(
         "deadline-clock",
@@ -577,7 +575,6 @@ async fn engine_deadline_clock() {
     assert_eq!(logged, next);
 }
 
-#[tokio::test]
 async fn empty_turn_in_final_stage_stops_without_continuation() {
     let fx = fixture(
         "empty-turn-final",
@@ -605,7 +602,6 @@ async fn empty_turn_in_final_stage_stops_without_continuation() {
 // 2. Pairing, failures, invalid argument JSON, completion checks & empty turns
 // ============================================================================
 
-#[tokio::test]
 async fn a1_tool_results_pair_with_calls_and_carry_reasoning_default() {
     let fx = fixture(
         "a1",
@@ -654,7 +650,6 @@ async fn a1_tool_results_pair_with_calls_and_carry_reasoning_default() {
     assert_eq!(outputs[1]["output"], "hello\n[exit code: 0]");
 }
 
-#[tokio::test]
 async fn a2_failures_are_observations() {
     let fx = fixture(
         "a2",
@@ -746,7 +741,6 @@ impl Tool for Optional {
     }
 }
 
-#[tokio::test]
 async fn invalid_argument_json_fails_without_running() {
     let mut fx = fixture(
         "invalid-args",
@@ -797,7 +791,6 @@ async fn invalid_argument_json_fails_without_running() {
     }
 }
 
-#[tokio::test]
 async fn completion_check_belongs_to_headless_driver() {
     let fx = fixture(
         "completion-check",
@@ -850,7 +843,6 @@ async fn completion_check_belongs_to_headless_driver() {
     ));
 }
 
-#[tokio::test]
 async fn completion_check_skips_ineligible_runs() {
     for (case, script, expected_finish, expected_reqs) in [
         (
@@ -917,7 +909,6 @@ async fn completion_check_skips_ineligible_runs() {
     assert_eq!(checks_logged(&fx.log().await), 0);
 }
 
-#[tokio::test]
 async fn logged_completion_check_survives_wording_change() {
     let fx = fixture(
         "check-replay",
@@ -972,7 +963,6 @@ Then give your final answer.";
     );
 }
 
-#[tokio::test]
 async fn empty_turn_thinking_only_and_whitespace_recovery() {
     // Thinking-only with output tokens: notice logged with token count & thought tail,
     // transient across rounds, reasoning provider_data replayed.
@@ -1063,7 +1053,6 @@ async fn empty_turn_thinking_only_and_whitespace_recovery() {
     assert_eq!(last_answer(&ws).await.as_deref(), Some("done"));
 }
 
-#[tokio::test]
 async fn empty_turn_limit_reset_and_post_check_behavior() {
     // Third consecutive empty turn ends the run with 2 notices (no token sentence without usage).
     let limit = fixture(
@@ -1344,7 +1333,6 @@ impl Flaky {
     }
 }
 
-#[tokio::test]
 async fn transient_open_stream_and_interrupted_failures_retry_same_request() {
     // 1. In-stream 500 retries the same request and view, recording error summary.
     let (fx, flaky) = flaky_fixture(
@@ -1471,7 +1459,6 @@ async fn transient_open_stream_and_interrupted_failures_retry_same_request() {
     assert_eq!(flaky.requests.lock().unwrap().len(), 3);
 }
 
-#[tokio::test]
 async fn non_transient_and_deadline_blocked_failures_do_not_retry() {
     for (case, attempt, expected) in [
         (
@@ -1529,7 +1516,6 @@ async fn non_transient_and_deadline_blocked_failures_do_not_retry() {
     assert_eq!(deadline.stage(), Stage::Normal);
 }
 
-#[tokio::test]
 async fn retry_backoff_nine_attempt_bound_and_round_reset() {
     let backoff = [5, 10, 20, 40, 60, 60, 60, 60];
 
@@ -1597,7 +1583,6 @@ async fn retry_backoff_nine_attempt_bound_and_round_reset() {
     assert_eq!(flaky.requests.lock().unwrap().len(), 18);
 }
 
-#[tokio::test]
 async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhaustion() {
     let (fx, flaky) = flaky_fixture(
         "retry-partial",
@@ -1726,7 +1711,6 @@ async fn stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhau
     ));
 }
 
-#[tokio::test]
 async fn stream_cut_during_or_after_tool_call_never_executes_uncommitted_tool() {
     // 1. A confirmed call bars replay; the turn closes it without execution.
     let command = json!({"command": "echo ran >> count.txt"});
@@ -1788,7 +1772,6 @@ async fn stream_cut_during_or_after_tool_call_never_executes_uncommitted_tool() 
     );
 }
 
-#[tokio::test]
 async fn stream_break_after_final_frame_completes_text_and_tool_rounds() {
     // Text round completes without retry or deletion.
     let (fx, flaky) = flaky_fixture(
@@ -1842,7 +1825,6 @@ async fn stream_break_after_final_frame_completes_text_and_tool_rounds() {
     );
 }
 
-#[tokio::test]
 async fn cancel_during_retry_wait_ends_run_with_parts_deleted() {
     let (fx, flaky) = flaky_fixture(
         "retry-cancelled-wait",
@@ -1885,7 +1867,6 @@ async fn cancel_during_retry_wait_ends_run_with_parts_deleted() {
 // 4. Builtin read, edit, and image attachments
 // ============================================================================
 
-#[tokio::test]
 async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -1997,7 +1978,6 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
     assert!(notice.contains("Downscale or crop"));
 }
 
-#[tokio::test]
 async fn large_image_result_stays_below_rewrite_pressure() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -2140,7 +2120,6 @@ async fn assert_bash_yield(
     );
 }
 
-#[tokio::test]
 async fn a3_cancel_is_an_observation() {
     let mut round = call("bash", json!({"command": "sleep 30 & echo $! > pid; wait"}));
     round.extend(tool_round("bash", json!({"command": "touch unrun"})));
@@ -2207,7 +2186,6 @@ async fn a3_cancel_is_an_observation() {
     .expect("child process terminated");
 }
 
-#[tokio::test]
 async fn bash_syntax_exit_codes_and_pythonunbuffered() {
     let bash = builtin_tool("bash");
     let ctx = tool_ctx(Path::new("."), &CancellationToken::new());
@@ -2251,7 +2229,6 @@ async fn bash_syntax_exit_codes_and_pythonunbuffered() {
     }
 }
 
-#[tokio::test]
 async fn bash_background_and_timeout_yield() {
     // 1. Plain `&` job outlives shell and timeout=0 is rejected as input error.
     let fx = fixture(
@@ -2329,7 +2306,6 @@ async fn bash_background_and_timeout_yield() {
     assert_bash_yield(&result, &mut left, "1s (the `timeout` this call passed)").await;
 }
 
-#[tokio::test]
 async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown() {
     let fx = fixture(
         "bash-bg-daemon",
@@ -2395,7 +2371,6 @@ async fn bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown
     assert_eq!(tool_result_text(results[3]), "followup\n[exit code: 0]");
 }
 
-#[tokio::test]
 async fn bash_wait_cap_respects_run_budget() {
     let bash = builtin_tool("bash");
     for (budget, requested, waited, reason) in [
@@ -2446,7 +2421,6 @@ async fn bash_wait_cap_respects_run_budget() {
     }
 }
 
-#[tokio::test]
 async fn bash_budget_cap_kills_group_and_refuses_zero_remaining() {
     let fx = fixture(
         "bash-budget-cap",
@@ -2539,7 +2513,6 @@ async fn bash_budget_cap_kills_group_and_refuses_zero_remaining() {
     }
 }
 
-#[tokio::test]
 async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
     // 1. Detached setsid writer does not delay budgeted Bash completion.
     {
@@ -2667,7 +2640,6 @@ async fn budgeted_bash_detached_writer_and_worker_thread_lifetime() {
     }
 }
 
-#[tokio::test]
 async fn budgeted_bash_releases_redirected_background_jobs() {
     for command in [
         "nohup sleep 30 >/dev/null 2>&1 & echo $! > daemon.pid",
@@ -2722,7 +2694,6 @@ async fn budgeted_bash_releases_redirected_background_jobs() {
     }
 }
 
-#[tokio::test]
 async fn bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns() {
     use hya_backend::core_kernel::kernel::tools::process_group::{BudgetGroup, GroupOutcome};
     use tokio::{process::Command, time::sleep};
@@ -2830,7 +2801,6 @@ async fn bash_unbudgeted_shutdown_child() {
     assert!(matches!(foreground.await, Err(ToolError::Cancelled)));
 }
 
-#[tokio::test]
 async fn bash_output_limits_and_large_yield() {
     let bash = builtin_tool("bash");
     for (size, yields) in [(30_000usize, false), (50_000, false), (50_000, true)] {
@@ -2926,7 +2896,6 @@ async fn bash_output_limits_and_large_yield() {
 // 6. Rewrite, compaction extensions, goal checkpoint, and todos
 // ============================================================================
 
-#[tokio::test]
 async fn a4_a5_model_rewrite_and_nothing_to_remove() {
     // A4: model rewrite removes prior turns while preserving summary & log.
     let fx = fixture(
@@ -3039,7 +3008,6 @@ fn compactions(log: &[Event]) -> Vec<CompactionStrategy> {
         .collect()
 }
 
-#[tokio::test]
 async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
     // Below 60%: none; at 65%: asked once; at 70%: not repeated.
     let fx = fixture(
@@ -3108,7 +3076,6 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
     )));
 }
 
-#[tokio::test]
 async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
     // 1. 1M model with default 400K compaction cap gets Goal checkpoint at 250K
     // (> 60% of 400K) and auto-compacts at 330K (> 80% of 400K, threshold 320K).
@@ -3357,7 +3324,6 @@ impl Transcript for KernelTranscript {
     }
 }
 
-#[tokio::test]
 async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrite() {
     for (name, fold) in [("extension-enough", true), ("extension-short", false)] {
         let fx = fixture(
@@ -3426,7 +3392,6 @@ async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrit
     }
 }
 
-#[tokio::test]
 async fn a6_harness_rewrite_and_restart() {
     let fx = fixture(
         "a6",
@@ -3544,7 +3509,6 @@ async fn a6_harness_rewrite_and_restart() {
     assert_eq!(attempts, turn_requests.len());
 }
 
-#[tokio::test]
 async fn todo_rewrite_carryover_rollback_and_id_monotonicity() {
     let cancel = CancellationToken::new();
 
@@ -3662,7 +3626,6 @@ fn init_git(dir: &Path) {
     assert!(output.status.success(), "{output:?}");
 }
 
-#[tokio::test]
 async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
     // 1. Inside git: write, edit, bash, identical write record prior blobs and stamps.
     let fx = fixture(
@@ -3800,7 +3763,6 @@ impl Tool for ShellWithConcurrentEdit {
     }
 }
 
-#[tokio::test]
 async fn outside_edits_between_rounds_and_during_shell() {
     // 1. Outside edit between rounds is logged before the next request.
     let fx = fixture(
@@ -3896,7 +3858,6 @@ async fn outside_edits_between_rounds_and_during_shell() {
     );
 }
 
-#[tokio::test]
 async fn file_stamps_survive_reopening_the_database() {
     let dir = super::support::TestDir::new("kernel-tool");
     let db = dir.path().join("hya.db");
@@ -3961,7 +3922,6 @@ async fn file_stamps_survive_reopening_the_database() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
 async fn independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart() {
     use std::fs::{self, FileTimes};
     use std::os::unix::fs::symlink;
@@ -4193,7 +4153,6 @@ fn attaches_board(request: &CompletionRequest) -> bool {
         .contains(BOARD_PNG)
 }
 
-#[tokio::test]
 async fn dropped_reasoning_notice_sent_once_per_turn_and_after_quoted_prompt() {
     // Sent once per turn even if later steps drop again.
     let fx = replaying_fixture(
@@ -4239,7 +4198,6 @@ async fn dropped_reasoning_notice_sent_once_per_turn_and_after_quoted_prompt() {
     ));
 }
 
-#[tokio::test]
 async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice_rounds() {
     use ReasoningReplayPolicy::{GoogleThought, None as NoReplay, ProviderData};
 
@@ -4384,7 +4342,6 @@ async fn reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice
     assert!(reasoning_notice_requests(&cp).is_empty());
 }
 
-#[tokio::test]
 async fn reasoning_notice_interacts_with_rewrite_and_empty_turn() {
     // Removed unsent by rewrite -> sent on next drop.
     let fx = replaying_fixture(
@@ -4437,7 +4394,6 @@ async fn reasoning_notice_interacts_with_rewrite_and_empty_turn() {
     assert_eq!(reasoning_notice_requests(&fx2), vec![2]);
 }
 
-#[tokio::test]
 async fn reasoning_drop_check_uses_the_serving_route() {
     let fallback = ModelRef::new("fake/fallback");
     for (case, script, notice) in [
@@ -4553,7 +4509,6 @@ impl Tool for Submit {
     }
 }
 
-#[tokio::test]
 async fn declared_delivery_tool_ends_turn_only_after_a_successful_round() {
     let mut submitted = call("submit", json!({"result": "done"}));
     submitted.extend(call(
@@ -4638,7 +4593,6 @@ impl Tool for FakeOverrideTool {
     }
 }
 
-#[tokio::test]
 async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
     let dir = super::support::TestDir::new("kernel-exclusivity");
     let store = SessionStore::connect_memory().await.unwrap();
@@ -4753,7 +4707,6 @@ async fn engine_turn_never_allows_overriding_todo_or_rewrite() {
     }));
 }
 
-#[tokio::test]
 async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() {
     for (label, mode, expect_rewrite) in [
         (
@@ -4854,7 +4807,6 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
     }
 }
 
-#[tokio::test]
 async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admission() {
     let dir = super::support::TestDir::new("oversized-tail-admission");
     let store = SessionStore::connect(":memory:").await.unwrap();
@@ -4963,7 +4915,6 @@ async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admissio
     );
 }
 
-#[tokio::test]
 async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
     let checkpoint_count = |envelopes: &[hya_native_v3_wire::domain::Envelope]| {
         envelopes
@@ -5053,4 +5004,90 @@ async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
         1,
         "turn starting at 65% must emit Goal checkpoint on round 0 when todo is prepared"
     );
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn kernel_suite_1() {
+    engine_deadline_notices().await;
+    engine_deadline_clock().await;
+    empty_turn_in_final_stage_stops_without_continuation().await;
+    a1_tool_results_pair_with_calls_and_carry_reasoning_default().await;
+    a2_failures_are_observations().await;
+    invalid_argument_json_fails_without_running().await;
+}
+
+#[tokio::test]
+async fn kernel_suite_2() {
+    completion_check_belongs_to_headless_driver().await;
+    completion_check_skips_ineligible_runs().await;
+    logged_completion_check_survives_wording_change().await;
+    empty_turn_thinking_only_and_whitespace_recovery().await;
+    empty_turn_limit_reset_and_post_check_behavior().await;
+    transient_open_stream_and_interrupted_failures_retry_same_request().await;
+}
+
+#[tokio::test]
+async fn kernel_suite_3() {
+    non_transient_and_deadline_blocked_failures_do_not_retry().await;
+    retry_backoff_nine_attempt_bound_and_round_reset().await;
+    stream_cut_after_partial_output_retries_cleanly_and_keeps_last_on_exhaustion().await;
+    stream_cut_during_or_after_tool_call_never_executes_uncommitted_tool().await;
+    stream_break_after_final_frame_completes_text_and_tool_rounds().await;
+    cancel_during_retry_wait_ends_run_with_parts_deleted().await;
+}
+
+#[tokio::test]
+async fn kernel_suite_4() {
+    read_image_reaches_model_once_live_and_replayed_and_handles_oversized().await;
+    large_image_result_stays_below_rewrite_pressure().await;
+    a3_cancel_is_an_observation().await;
+    bash_syntax_exit_codes_and_pythonunbuffered().await;
+    bash_background_and_timeout_yield().await;
+    bash_background_daemon_does_not_block_followup_tools_or_die_on_shutdown().await;
+}
+
+#[tokio::test]
+async fn kernel_suite_5() {
+    bash_wait_cap_respects_run_budget().await;
+    bash_budget_cap_kills_group_and_refuses_zero_remaining().await;
+    budgeted_bash_detached_writer_and_worker_thread_lifetime().await;
+    budgeted_bash_releases_redirected_background_jobs().await;
+    bash_shutdown_awaits_admitted_jobs_and_rejects_late_spawns().await;
+}
+
+#[tokio::test]
+async fn kernel_suite_6() {
+    bash_output_limits_and_large_yield().await;
+    a4_a5_model_rewrite_and_nothing_to_remove().await;
+    goal_checkpoint_asked_once_and_stays_out_after_rewrite().await;
+    auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context().await;
+    before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrite().await;
+    a6_harness_rewrite_and_restart().await;
+}
+
+#[tokio::test]
+async fn kernel_suite_7() {
+    todo_rewrite_carryover_rollback_and_id_monotonicity().await;
+    file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git().await;
+    outside_edits_between_rounds_and_during_shell().await;
+    file_stamps_survive_reopening_the_database().await;
+    independent_workspace_views_reconcile_moves_same_stamp_and_cold_restart().await;
+    dropped_reasoning_notice_sent_once_per_turn_and_after_quoted_prompt().await;
+}
+
+#[tokio::test]
+async fn kernel_suite_8() {
+    reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice_rounds().await;
+    reasoning_notice_interacts_with_rewrite_and_empty_turn().await;
+    reasoning_drop_check_uses_the_serving_route().await;
+    declared_delivery_tool_ends_turn_only_after_a_successful_round().await;
+    engine_turn_never_allows_overriding_todo_or_rewrite().await;
+    engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode().await;
+}
+
+#[tokio::test]
+async fn kernel_suite_9() {
+    auto_compaction_folds_oversized_final_tool_result_through_hard_admission().await;
+    goal_checkpoint_uses_prepared_tools_on_round_zero().await;
 }

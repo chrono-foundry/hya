@@ -72,7 +72,6 @@ async fn listed_session_ids(app: &axum::Router, query: &str) -> Vec<String> {
         })
 }
 
-#[tokio::test]
 async fn project_crud_and_error_codes_over_http_and_grpc() {
     let state = project_state(Arc::new(Semaphore::new(0))).await.build();
     let app = router(state.clone());
@@ -268,7 +267,6 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
     assert_eq!(resolved.project.map(|p| p.id), Some(grpc_proj.id));
 }
 
-#[tokio::test]
 async fn project_resolve_ensure_current_and_init_git() {
     let app = router(project_state(Arc::new(Semaphore::new(0))).await.build());
     let outer = create_project(&app, "outer", &["/w"]).await;
@@ -380,7 +378,6 @@ async fn project_resolve_ensure_current_and_init_git() {
     }
 }
 
-#[tokio::test]
 async fn session_count_and_busy_follow_the_projects_sessions() {
     let gate = Arc::new(Semaphore::new(0));
     let app = router(project_state(Arc::clone(&gate)).await.build());
@@ -443,7 +440,6 @@ async fn session_count_and_busy_follow_the_projects_sessions() {
     assert!(project_row(&app, &id).await.get("sessionCount").is_none());
 }
 
-#[tokio::test]
 async fn temporary_session_scratch_dir_and_validation() {
     let scratch = support::tempdir("temp-session-scratch");
     let app = router(
@@ -492,7 +488,6 @@ async fn temporary_session_scratch_dir_and_validation() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-#[tokio::test]
 async fn project_session_placement_inheritance_filtering_and_validation() {
     let app = router(project_state(Arc::new(Semaphore::new(0))).await.build());
     let id = id_str(&create_project(&app, "multi", &["/multi/a", "/multi/b"]).await["id"]);
@@ -671,7 +666,6 @@ async fn send_scoped(
     send(app, method, &uri, body).await
 }
 
-#[tokio::test]
 async fn scoped_rpcs_require_absolute_directory_field_and_honor_it() {
     let app = router(nonexistent_cwd_state().await);
     let dir = std::fs::canonicalize(support::tempdir("scope-table")).unwrap();
@@ -742,7 +736,6 @@ async fn scoped_rpcs_require_absolute_directory_field_and_honor_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
 async fn grpc_scope_field_and_removed_x_hya_directory_header_guard() {
     use hya_api::v2::{process_client::ProcessClient, pty_client::PtyClient};
 
@@ -858,7 +851,6 @@ async fn grpc_scope_field_and_removed_x_hya_directory_header_guard() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "current_thread")]
 async fn slow_vcs_snapshot_does_not_block_health() {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1070,7 +1062,6 @@ fn field_of(reply: &Value, key: &str, name: &str, field: &str) -> Option<String>
         .map(str::to_owned)
 }
 
-#[tokio::test]
 async fn catalog_listings_and_command_turns_follow_project_directory_and_global_scopes() {
     let app = router(catalog_state().await);
     let f = catalog_fixture("tiers");
@@ -1204,7 +1195,6 @@ async fn catalog_listings_and_command_turns_follow_project_directory_and_global_
     assert!(text.contains("b command"), "{text}");
 }
 
-#[tokio::test]
 async fn project_mutations_and_provider_updates_emit_catalog_updated() {
     let state = catalog_state().await;
     let app = router(state.clone());
@@ -1279,7 +1269,6 @@ async fn project_mutations_and_provider_updates_emit_catalog_updated() {
     );
 }
 
-#[tokio::test]
 async fn scoped_tui_extensions_permission_modes_and_bundle_apis() {
     use pb::{bundle_api_client::BundleApiClient, catalog_client::CatalogClient};
 
@@ -1474,7 +1463,6 @@ impl hya_backend::server::PermissionsControl for TestPermissions {
     }
 }
 
-#[tokio::test]
 async fn trust_and_rules_use_permissions_control_on_http_and_grpc() {
     let state = project_state(Arc::new(Semaphore::new(0)))
         .await
@@ -1585,4 +1573,33 @@ async fn trust_and_rules_use_permissions_control_on_http_and_grpc() {
             .get("rules")
             .is_none()
     );
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn v2_projects_and_scope_suite_1() {
+    project_crud_and_error_codes_over_http_and_grpc().await;
+    project_resolve_ensure_current_and_init_git().await;
+    session_count_and_busy_follow_the_projects_sessions().await;
+    temporary_session_scratch_dir_and_validation().await;
+}
+
+#[tokio::test]
+async fn v2_projects_and_scope_suite_2() {
+    project_session_placement_inheritance_filtering_and_validation().await;
+    scoped_rpcs_require_absolute_directory_field_and_honor_it().await;
+    grpc_scope_field_and_removed_x_hya_directory_header_guard().await;
+    catalog_listings_and_command_turns_follow_project_directory_and_global_scopes().await;
+}
+
+#[tokio::test]
+async fn v2_projects_and_scope_suite_3() {
+    project_mutations_and_provider_updates_emit_catalog_updated().await;
+    scoped_tui_extensions_permission_modes_and_bundle_apis().await;
+    trust_and_rules_use_permissions_control_on_http_and_grpc().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn v2_projects_and_scope_suite_4() {
+    slow_vcs_snapshot_does_not_block_health().await;
 }

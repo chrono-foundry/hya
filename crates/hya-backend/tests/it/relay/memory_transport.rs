@@ -17,7 +17,6 @@ fn data(bytes: &[u8]) -> Chunk {
     }
 }
 
-#[tokio::test]
 async fn pair_delivery_asymmetric_half_close_and_boxing() {
     // Symmetric ordered delivery.
     let (mut a, mut b) = memory::pair::<Chunk, Chunk>(4);
@@ -76,7 +75,6 @@ async fn pair_delivery_asymmetric_half_close_and_boxing() {
     assert_eq!(b.next().await.unwrap().unwrap(), data(b"boxed"));
 }
 
-#[tokio::test]
 async fn pair_peer_drop_and_error_injection() {
     let (mut a, b) = memory::pair::<Chunk, Chunk>(4);
     drop(b);
@@ -90,4 +88,10 @@ async fn pair_peer_drop_and_error_injection() {
         .unwrap();
     let error = b.next().await.unwrap().unwrap_err();
     assert!(matches!(error, TransportError::Transport(message) if message == "hop reset"));
+}
+
+#[tokio::test]
+async fn memory_transport_pair_contract() {
+    pair_delivery_asymmetric_half_close_and_boxing().await;
+    pair_peer_drop_and_error_injection().await;
 }

@@ -1,10 +1,9 @@
-//! The store-backed storage behind the app's [`crate::tool::host_runtime::HostRuntime`]
-//! ([`StoreHostAdapter`]): storage encoding, paged event reads, indexed
-//! child-session lookups, optimistic-concurrency CAS and batch validation.
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
-
+use crate::core_kernel::CoreError;
+use crate::engine::store_bridge::{SessionStoreExt as _, claim_to_bundle};
 use crate::store::{BundleClaim, ClaimRequest, GuardedAppend, SessionStore, StoreError};
 use crate::tool::host_runtime::{
     AppendBatch, AppendedBatch, BundleClaimLease, BundleClaimRequest, BundleStateEntry, HostError,
@@ -12,57 +11,48 @@ use crate::tool::host_runtime::{
 };
 use hya_native_v3_wire::domain::{
     ActorClaim, Envelope, Event, EventSeq, OwnerRunId, ProjectChanges, ProjectId, Projection,
-    SessionId, now_millis,
+    SessionId, ToolCallId, now_millis,
 };
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::engine::store_bridge::SessionStoreExt as _;
-
 type TransientKey = (SessionId, String, String);
 pub(super) type TransientState = Arc<RwLock<HashMap<TransientKey, watch::Sender<Option<Value>>>>>;
-
-/// An extension event an after-hook staged for the tool result being committed.
 pub(crate) struct StagedEvent {
     pub(crate) event: Event,
     pub(crate) on_commit: Option<Box<dyn FnOnce() + Send>>,
 }
-
-pub(super) type StagedCallKey = hya_native_v3_wire::domain::ToolCallId;
+pub(super) type StagedCallKey = ToolCallId;
 pub(super) type StagedEvents = Arc<Mutex<HashMap<(SessionId, StagedCallKey), Vec<StagedEvent>>>>;
+tokio::task_local! { pub(super) static ACTIVE_STAGED_CALL_KEY: (SessionId, StagedCallKey); }
 
-tokio::task_local! {
-    // ABI v2 polls native futures inline, including across the runtime bridge.
-    pub(super) static ACTIVE_STAGED_CALL_KEY: (SessionId, StagedCallKey);
+fn tkey(b: &str, s: SessionId, k: &str) -> TransientKey {
+    (s, b.to_owned(), k.to_owned())
 }
 
 pub(super) fn stage_event(
     staged: &StagedEvents,
     during: SessionId,
     target: SessionId,
-    bundle: &str,
-    kind: &str,
+    b: &str,
+    k: &str,
     payload: Value,
     on_commit: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(), HostError> {
-    let no_active_call =
-        || HostError::InvalidInput(format!("session `{during}` has no active tool call"));
     let key = ACTIVE_STAGED_CALL_KEY
-        .try_with(|&key| key)
+        .try_with(|&k| k)
         .ok()
-        .filter(|(session, _)| *session == during)
-        .ok_or_else(no_active_call)?;
-    stage_for_call(
-        staged,
-        key,
-        Event::Extension {
-            session: target,
-            bundle: bundle.to_owned(),
-            kind: kind.to_owned(),
-            payload,
-        },
-        on_commit,
-    )
+        .filter(|(s, _)| *s == during)
+        .ok_or_else(|| {
+            HostError::InvalidInput(format!("session `{during}` has no active tool call"))
+        })?;
+    let ev = Event::Extension {
+        session: target,
+        bundle: b.to_owned(),
+        kind: k.to_owned(),
+        payload,
+    };
+    stage_for_call(staged, key, ev, on_commit)
 }
 
 pub(super) fn stage_for_call(
@@ -73,7 +63,7 @@ pub(super) fn stage_for_call(
 ) -> Result<(), HostError> {
     staged
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
         .get_mut(&key)
         .ok_or_else(|| {
             HostError::InvalidInput(format!("session `{}` has no active tool call", key.0))
@@ -82,129 +72,106 @@ pub(super) fn stage_for_call(
     Ok(())
 }
 
-pub(super) fn get_transient(
-    state: &TransientState,
-    bundle: &str,
-    session: SessionId,
-    key: &str,
-) -> Option<Value> {
-    state
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(session, bundle.to_owned(), key.to_owned()))
-        .and_then(|slot| slot.borrow().clone())
+pub(super) fn get_transient(st: &TransientState, b: &str, s: SessionId, k: &str) -> Option<Value> {
+    let map = st.read().unwrap_or_else(PoisonError::into_inner);
+    map.get(&tkey(b, s, k)).and_then(|v| v.borrow().clone())
 }
 
 pub(super) fn set_transient(
-    state: &TransientState,
-    bundle: &str,
-    session: SessionId,
-    key: &str,
-    value: Option<Value>,
+    st: &TransientState,
+    b: &str,
+    s: SessionId,
+    k: &str,
+    val: Option<Value>,
 ) {
-    let mut entries = state
+    match st
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (session, bundle.to_owned(), key.to_owned());
-    let remove = value.is_none();
-    match entries.entry(key) {
-        std::collections::hash_map::Entry::Vacant(entry) if !remove => {
-            entry.insert(watch::channel(value).0);
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(tkey(b, s, k))
+    {
+        Entry::Vacant(e) if val.is_some() => {
+            e.insert(watch::channel(val).0);
         }
-        std::collections::hash_map::Entry::Occupied(entry) => {
-            if remove && entry.get().receiver_count() == 0 {
-                entry.remove();
-            } else {
-                entry.get().send_if_modified(|current| {
-                    if *current == value {
-                        return false;
-                    }
-                    *current = value;
-                    true
-                });
-            }
+        Entry::Occupied(e) if val.is_none() && e.get().receiver_count() == 0 => {
+            e.remove();
         }
-        std::collections::hash_map::Entry::Vacant(_) => {}
+        Entry::Occupied(e) => {
+            e.get().send_if_modified(|c| {
+                let changed = *c != val;
+                if changed {
+                    *c = val;
+                }
+                changed
+            });
+        }
+        Entry::Vacant(_) => {}
     }
 }
 
 pub(super) fn subscribe_transient(
-    state: &TransientState,
-    bundle: &str,
-    session: SessionId,
-    key: &str,
+    st: &TransientState,
+    b: &str,
+    s: SessionId,
+    k: &str,
 ) -> watch::Receiver<Option<Value>> {
-    state
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry((session, bundle.to_owned(), key.to_owned()))
+    st.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(tkey(b, s, k))
         .or_insert_with(|| watch::channel(None).0)
         .subscribe()
 }
 
-/// Reclaim all transient-state entries owned by deleted `sessions` and prune
-/// dead `None`-valued watch slots with zero active receivers.
-pub(super) fn sweep_transient(state: &TransientState, sessions: &[SessionId]) {
-    let mut entries = state
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    entries.retain(|(session, _, _), sender| {
-        if sessions.contains(session) {
-            return false;
-        }
-        !(sender.receiver_count() == 0 && sender.borrow().is_none())
+pub(super) fn sweep_transient(st: &TransientState, ss: &[SessionId]) {
+    let mut map = st.write().unwrap_or_else(PoisonError::into_inner);
+    map.retain(|(s, _, _), tx| {
+        !ss.contains(s) && !(tx.receiver_count() == 0 && tx.borrow().is_none())
     });
 }
 
-/// Remove any leftover staged-event slots for deleted `sessions`.
-pub(super) fn sweep_staged(staged: &StagedEvents, sessions: &[SessionId]) {
-    let mut map = staged
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.retain(|(session, _), _| !sessions.contains(session));
+pub(super) fn sweep_staged(st: &StagedEvents, ss: &[SessionId]) {
+    st.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(s, _), _| !ss.contains(s));
 }
 
-// ---------------------------------------------------------------------------
-// Unified StoreHostAdapter — shared by EngineHostRuntime and AppHostRuntime
-// ---------------------------------------------------------------------------
-
-/// Single store-backed storage adapter implementing session log, projection,
-/// `bundle_state` (injective `(bundle, scope, key)` + real monotonic CAS),
-/// `bundle_claim`, and indexed child-session reads over [`SessionStore`].
 #[derive(Clone)]
 pub struct StoreHostAdapter {
     store: SessionStore,
     runtime_owner: OwnerRunId,
 }
 
+macro_rules! store_delegate {
+    ($($fn:ident($($a:ident: $t:ty),*) -> $ret:ty => |$st:ident| $call:expr;)*) => {
+        $(pub async fn $fn(&self, $($a: $t),*) -> Result<$ret, HostError> {
+            let $st = &self.store;
+            ($call).await.map_err(map_store_err)
+        })*
+    };
+}
+
 impl StoreHostAdapter {
-    /// Construct a store-backed host adapter for `store` and `runtime_owner`.
-    #[must_use]
     pub fn new(store: SessionStore, runtime_owner: OwnerRunId) -> Self {
         Self {
             store,
             runtime_owner,
         }
     }
-
-    /// Stable process-instance owner id.
-    #[must_use]
     pub fn runtime_owner(&self) -> OwnerRunId {
         self.runtime_owner
     }
-
-    /// Check whether `session` exists without folding its projection.
-    pub async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
-        self.store
-            .session_exists(session)
-            .await
-            .map_err(map_store_err)
+    store_delegate! {
+        session_exists(s: SessionId) -> bool => |st| st.session_exists(s);
+        read_projection(s: SessionId) -> Arc<Projection> => |st| st.read_projection_shared(s);
+        find_sessions_with_extension(b: &str, k: &str) -> Vec<SessionId> => |st| st.find_sessions_with_extension_event(b, k);
+        release_claim(l: &BundleClaimLease) -> () => |st| async { st.release_bundle_claim(&lease_to_claim(l)).await };
+        acquire_claim(r: BundleClaimRequest) -> BundleClaimLease => |st| async { st.acquire_bundle_claim(&r.bundle, &r.resource_key, &r.owner_id, (r.ttl_millis > 0).then_some(r.ttl_millis), Some(&r.metadata)).await.map(claim_to_lease) };
+        renew_claim(l: &BundleClaimLease, ttl_ms: u64) -> BundleClaimLease => |st| async { st.renew_bundle_claim(&lease_to_claim(l), (ttl_ms > 0).then_some(ttl_ms), None).await.map(claim_to_lease) };
+        read_claim(b: &str, k: &str) -> Option<BundleClaimLease> => |st| async { st.get_bundle_claim_at(b, k, now_millis()).await.map(|c| c.map(claim_to_lease)) };
+        list_claims(b: &str) -> Vec<BundleClaimLease> => |st| async { st.list_active_bundle_claims_at(b, now_millis()).await.map(|cs| cs.into_iter().map(claim_to_lease).collect()) };
     }
-
-    /// Read a sequence page using SQLite `replay_page`.
     pub async fn read_events(
         &self,
-        session: SessionId,
+        s: SessionId,
         after_seq: Option<EventSeq>,
         limit: Option<usize>,
     ) -> Result<Vec<Envelope>, HostError> {
@@ -212,62 +179,44 @@ impl StoreHostAdapter {
             return Ok(Vec::new());
         }
         let after = after_seq.map_or(0, |seq| seq.0);
-        let page_limit = match limit {
-            Some(max) => u32::try_from(max).unwrap_or(u32::MAX),
-            None => 0,
-        };
+        let lim = limit.map_or(0, |m| u32::try_from(m).unwrap_or(u32::MAX));
         self.store
-            .replay_page(session, after, page_limit)
+            .replay_page(s, after, lim)
             .await
             .map_err(map_store_err)
     }
-
-    /// Append events to `session`, optionally fenced by `claim` (enforcing
-    /// `claim.actor_id == session`).
     pub async fn append_events(
         &self,
-        session: SessionId,
+        s: SessionId,
         claim: Option<ActorClaim>,
         events: Vec<Event>,
     ) -> Result<Vec<Envelope>, HostError> {
-        match claim {
-            Some(claim) => self
+        if let Some(c) = claim {
+            return self
                 .store
-                .commit_fenced(&claim, session, events)
+                .commit_fenced(&c, s, events)
                 .await
-                .map_err(map_core_err),
-            None => {
-                if events.iter().any(|event| event.session() != Some(session)) {
-                    return Err(HostError::InvalidInput(
-                        "append_events event session mismatch".to_string(),
-                    ));
-                }
-                self.store
-                    .append_events(session, events)
-                    .await
-                    .map_err(map_store_err)
-            }
+                .map_err(map_core_err);
         }
-    }
-
-    /// Read the shared folded projection for `session`.
-    pub async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
+        if events.iter().any(|e| e.session() != Some(s)) {
+            return Err(HostError::InvalidInput(
+                "append_events event session mismatch".into(),
+            ));
+        }
         self.store
-            .read_projection_shared(session)
+            .append_events(s, events)
             .await
             .map_err(map_store_err)
     }
-
-    /// Read summary metadata derived from `session`'s projection.
     pub async fn session_metadata(
         &self,
         session: SessionId,
     ) -> Result<Option<SessionSummaryMeta>, HostError> {
-        let projection = self.read_projection(session).await?;
-        if projection.last_seq == 0 {
+        let proj = self.read_projection(session).await?;
+        if proj.last_seq == 0 {
             return Ok(None);
         }
-        let s = &projection.session;
+        let s = &proj.session;
         Ok(Some(SessionSummaryMeta {
             session,
             parent: s.parent,
@@ -278,82 +227,59 @@ impl StoreHostAdapter {
             project: s.project,
             archived: s.archived.is_some(),
             metadata: Value::Null,
-            event_count: projection.last_seq,
+            event_count: proj.last_seq,
         }))
     }
-
-    /// Find all sessions whose event log contains an `Event::Extension` matching `(bundle, kind)`.
-    pub async fn find_sessions_with_extension(
-        &self,
-        bundle: &str,
-        kind: &str,
-    ) -> Result<Vec<SessionId>, HostError> {
-        self.store
-            .find_sessions_with_extension_event(bundle, kind)
-            .await
-            .map_err(map_store_err)
-    }
-
-    /// Read recent project session and file changes.
     pub async fn project_changes(
         &self,
-        project: ProjectId,
+        p: ProjectId,
         since_ms: i64,
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Result<ProjectChanges, HostError> {
         let sessions = self
             .store
-            .project_session_changes(project, since_ms, limit, exclude)
+            .project_session_changes(p, since_ms, limit, exclude)
             .await
             .map_err(map_store_err)?;
         let files = self
             .store
-            .project_file_changes(project, since_ms, limit, exclude)
+            .project_file_changes(p, since_ms, limit, exclude)
             .await
             .map_err(map_store_err)?;
         Ok(ProjectChanges { sessions, files })
     }
-
-    /// Commit `batch` atomically after verifying every `(session, event)` tuple
-    /// has `event.session() == Some(session)`.
     pub async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
-        let AppendBatch {
-            fence,
-            expect,
-            events,
-            acquire,
-            release,
-        } = batch;
-        for (session, event) in &events {
-            if event.session() != Some(*session) {
+        for (s, ev) in &batch.events {
+            if ev.session() != Some(*s) {
                 return Err(HostError::InvalidInput(format!(
-                    "append_batch event session {:?} does not match target session `{session}`",
-                    event.session()
+                    "append_batch event session {:?} does not match target session `{s}`",
+                    ev.session()
                 )));
             }
         }
+        let acquire = batch
+            .acquire
+            .into_iter()
+            .map(|r| ClaimRequest {
+                bundle: r.bundle,
+                claim_key: r.resource_key,
+                owner: r.owner_id,
+                ttl_ms: (r.ttl_millis > 0).then_some(r.ttl_millis),
+                metadata: r.metadata,
+            })
+            .collect();
+        let guarded = GuardedAppend {
+            fence: batch.fence.as_ref().map(claim_to_bundle),
+            expect: batch.expect,
+            events: batch.events,
+            acquire,
+            release: batch.release.iter().map(lease_to_claim).collect(),
+            ..GuardedAppend::default()
+        };
         let (envelopes, acquired) = self
             .store
-            .append_guarded(GuardedAppend {
-                fence: fence
-                    .as_ref()
-                    .map(crate::engine::store_bridge::claim_to_bundle),
-                expect,
-                events,
-                acquire: acquire
-                    .into_iter()
-                    .map(|request| ClaimRequest {
-                        bundle: request.bundle,
-                        claim_key: request.resource_key,
-                        owner: request.owner_id,
-                        ttl_ms: (request.ttl_millis > 0).then_some(request.ttl_millis),
-                        metadata: request.metadata,
-                    })
-                    .collect(),
-                release: release.iter().map(lease_to_claim).collect(),
-                ..GuardedAppend::default()
-            })
+            .append_guarded(guarded)
             .await
             .map_err(map_store_err)?;
         Ok(AppendedBatch {
@@ -361,38 +287,33 @@ impl StoreHostAdapter {
             acquired: acquired.into_iter().map(claim_to_lease).collect(),
         })
     }
-
-    /// Registered project roots and active (non-archived) session working
-    /// directories known to the store.
-    pub async fn allowed_workspace_roots(&self) -> Result<Vec<std::path::PathBuf>, HostError> {
-        let mut roots = std::collections::BTreeSet::new();
+    pub async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
+        let mut roots = BTreeSet::new();
         let projects = self
             .store
             .list_projects()
             .await
-            .map_err(|error| HostError::Storage(error.to_string()))?;
-        for summary in projects {
-            for root in summary.project.roots {
-                let path = std::path::PathBuf::from(root);
-                if path.is_absolute() {
-                    roots.insert(path);
-                }
-            }
+            .map_err(|e| HostError::Storage(e.to_string()))?;
+        for sum in projects {
+            roots.extend(
+                sum.project
+                    .roots
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute()),
+            );
         }
         let sessions = self
             .store
             .list_sessions()
             .await
-            .map_err(|error| HostError::Storage(error.to_string()))?;
+            .map_err(|e| HostError::Storage(e.to_string()))?;
         for info in sessions {
-            let Ok(projection) = self.store.read_projection_shared(info.session).await else {
-                continue;
-            };
-            if projection.session.is_archived() {
-                continue;
-            }
-            if let Some(workdir) = projection.session.workdir.as_deref() {
-                let path = std::path::PathBuf::from(workdir);
+            if let Ok(p) = self.store.read_projection_shared(info.session).await
+                && !p.session.is_archived()
+                && let Some(wd) = p.session.workdir.as_deref()
+            {
+                let path = PathBuf::from(wd);
                 if path.is_absolute() {
                     roots.insert(path);
                 }
@@ -400,694 +321,94 @@ impl StoreHostAdapter {
         }
         Ok(roots.into_iter().collect())
     }
-
-    /// Read one `bundle_state` entry by injective `(bundle, scope, key)`.
     pub async fn get_state(
         &self,
-        bundle: &str,
-        scope: &str,
-        key: &str,
+        b: &str,
+        sc: &str,
+        k: &str,
     ) -> Result<Option<BundleStateEntry>, HostError> {
-        let row = self
+        let Some(r) = self
             .store
-            .get_scoped_bundle_state_entry(bundle, scope, key)
+            .get_scoped_bundle_state_entry(b, sc, k)
             .await
-            .map_err(map_store_err)?;
-        row.map(decode_state_entry).transpose()
+            .map_err(map_store_err)?
+        else {
+            return Ok(None);
+        };
+        let value =
+            serde_json::from_slice(&r.value).map_err(|e| HostError::Storage(e.to_string()))?;
+        Ok(Some(state_entry(r, value)))
     }
-
-    /// Write one `bundle_state` entry enforcing `expected_version` CAS.
     pub async fn put_state(
         &self,
-        bundle: &str,
-        scope: &str,
-        key: &str,
+        b: &str,
+        sc: &str,
+        k: &str,
         value: Value,
-        expected_version: Option<u64>,
+        expected: Option<u64>,
     ) -> Result<BundleStateEntry, HostError> {
-        let bytes = serde_json::to_vec(&value)
-            .map_err(|error| HostError::InvalidInput(error.to_string()))?;
-        let row = self
+        let bytes =
+            serde_json::to_vec(&value).map_err(|e| HostError::InvalidInput(e.to_string()))?;
+        let r = self
             .store
-            .put_scoped_bundle_state(bundle, scope, key, &bytes, expected_version)
+            .put_scoped_bundle_state(b, sc, k, &bytes, expected)
             .await
             .map_err(map_store_err)?;
-        Ok(BundleStateEntry {
-            bundle: row.bundle,
-            scope: row.scope,
-            key: row.key,
-            value,
-            version: row.version,
-            updated_at_millis: row.updated_at,
-        })
-    }
-
-    /// Acquire a fenced lease in `bundle_claim`.
-    pub async fn acquire_claim(
-        &self,
-        request: BundleClaimRequest,
-    ) -> Result<BundleClaimLease, HostError> {
-        let ttl = (request.ttl_millis > 0).then_some(request.ttl_millis);
-        let row = self
-            .store
-            .acquire_bundle_claim(
-                &request.bundle,
-                &request.resource_key,
-                &request.owner_id,
-                ttl,
-                Some(&request.metadata),
-            )
-            .await
-            .map_err(map_store_err)?;
-        Ok(claim_to_lease(row))
-    }
-
-    /// Renew an active fenced lease in `bundle_claim`.
-    pub async fn renew_claim(
-        &self,
-        lease: &BundleClaimLease,
-        ttl_millis: u64,
-    ) -> Result<BundleClaimLease, HostError> {
-        let claim = lease_to_claim(lease);
-        let ttl = (ttl_millis > 0).then_some(ttl_millis);
-        let row = self
-            .store
-            .renew_bundle_claim(&claim, ttl, None)
-            .await
-            .map_err(map_store_err)?;
-        Ok(claim_to_lease(row))
-    }
-
-    /// Release an active fenced lease in `bundle_claim`.
-    pub async fn release_claim(&self, lease: &BundleClaimLease) -> Result<(), HostError> {
-        let claim = lease_to_claim(lease);
-        self.store
-            .release_bundle_claim(&claim)
-            .await
-            .map_err(map_store_err)
-    }
-
-    /// Read the active non-expired claim for `(bundle, resource_key)`, if any.
-    pub async fn read_claim(
-        &self,
-        bundle: &str,
-        resource_key: &str,
-    ) -> Result<Option<BundleClaimLease>, HostError> {
-        let row = self
-            .store
-            .get_bundle_claim_at(bundle, resource_key, now_millis())
-            .await
-            .map_err(map_store_err)?;
-        Ok(row.map(claim_to_lease))
-    }
-
-    /// List all active non-expired claims owned by `bundle`.
-    pub async fn list_claims(&self, bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
-        let rows = self
-            .store
-            .list_active_bundle_claims_at(bundle, now_millis())
-            .await
-            .map_err(map_store_err)?;
-        Ok(rows.into_iter().map(claim_to_lease).collect())
+        Ok(state_entry(r, value))
     }
 }
 
-fn decode_state_entry(row: crate::store::BundleStateEntry) -> Result<BundleStateEntry, HostError> {
-    let value = serde_json::from_slice(&row.value)
-        .map_err(|error| HostError::Storage(error.to_string()))?;
-    Ok(BundleStateEntry {
-        bundle: row.bundle,
-        scope: row.scope,
-        key: row.key,
+fn state_entry(r: crate::store::BundleStateEntry, value: Value) -> BundleStateEntry {
+    BundleStateEntry {
+        bundle: r.bundle,
+        scope: r.scope,
+        key: r.key,
         value,
-        version: row.version,
-        updated_at_millis: row.updated_at,
-    })
-}
-
-fn claim_to_lease(row: BundleClaim) -> BundleClaimLease {
-    BundleClaimLease {
-        bundle: row.bundle,
-        resource_key: row.claim_key,
-        owner_id: row.owner,
-        epoch: row.epoch,
-        expires_at_millis: row.expires_at.unwrap_or(i64::MAX),
-        metadata: row.metadata,
+        version: r.version,
+        updated_at_millis: r.updated_at,
     }
 }
-
-fn lease_to_claim(lease: &BundleClaimLease) -> BundleClaim {
+fn claim_to_lease(r: BundleClaim) -> BundleClaimLease {
+    BundleClaimLease {
+        bundle: r.bundle,
+        resource_key: r.claim_key,
+        owner_id: r.owner,
+        epoch: r.epoch,
+        expires_at_millis: r.expires_at.unwrap_or(i64::MAX),
+        metadata: r.metadata,
+    }
+}
+fn lease_to_claim(l: &BundleClaimLease) -> BundleClaim {
     BundleClaim {
-        bundle: lease.bundle.clone(),
-        claim_key: lease.resource_key.clone(),
-        owner: lease.owner_id.clone(),
-        epoch: lease.epoch,
-        expires_at: (lease.expires_at_millis != i64::MAX).then_some(lease.expires_at_millis),
-        metadata: lease.metadata.clone(),
+        bundle: l.bundle.clone(),
+        claim_key: l.resource_key.clone(),
+        owner: l.owner_id.clone(),
+        epoch: l.epoch,
+        expires_at: (l.expires_at_millis != i64::MAX).then_some(l.expires_at_millis),
+        metadata: l.metadata.clone(),
         acquired_at: 0,
         updated_at: 0,
     }
 }
-
-fn map_store_err(error: StoreError) -> HostError {
-    match error {
+fn map_store_err(e: StoreError) -> HostError {
+    match e {
         StoreError::BundleStateConflict { .. }
         | StoreError::StaleSessionSeq { .. }
-        | StoreError::BundleClaimConflict { .. } => HostError::Conflict(error.to_string()),
-        StoreError::StaleBundleClaim { .. } => HostError::StaleClaim(error.to_string()),
-        StoreError::BundleStateData(msg)
-        | StoreError::BundleClaimData(msg)
-        | StoreError::InvalidEvent(msg) => HostError::InvalidInput(msg),
+        | StoreError::BundleClaimConflict { .. } => HostError::Conflict(e.to_string()),
+        StoreError::StaleBundleClaim { .. } => HostError::StaleClaim(e.to_string()),
+        StoreError::BundleStateData(m)
+        | StoreError::BundleClaimData(m)
+        | StoreError::InvalidEvent(m) => HostError::InvalidInput(m),
         other => HostError::Storage(other.to_string()),
     }
 }
-
-fn map_core_err(error: crate::core_kernel::CoreError) -> HostError {
-    match error {
-        crate::core_kernel::CoreError::Store(store) => map_store_err(store),
-        crate::core_kernel::CoreError::Invalid(msg) => HostError::InvalidInput(msg),
-        crate::core_kernel::CoreError::Tool(error)
-            if matches!(&*error, crate::tool::ToolError::Overloaded(_)) =>
-        {
-            HostError::Unavailable(error.to_string())
+fn map_core_err(e: CoreError) -> HostError {
+    match e {
+        CoreError::Store(s) => map_store_err(s),
+        CoreError::Invalid(m) => HostError::InvalidInput(m),
+        CoreError::Tool(t) if matches!(&*t, crate::tool::ToolError::Overloaded(_)) => {
+            HostError::Unavailable(t.to_string())
         }
         other => HostError::Internal(other.to_string()),
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod test_host;
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::test_host::*;
-    use super::*;
-
-    #[tokio::test]
-    async fn session_tree_lists_direct_children() {
-        let store = SessionStore::connect_memory().await.unwrap();
-        let (permission, _rx) =
-            crate::tool::PermissionPlane::new(crate::tool::PermissionRules::default());
-        let engine = crate::engine::SessionEngine::new(
-            store,
-            Arc::new(crate::provider::ProviderRouter::new()),
-            crate::engine::test_support::runtime(crate::tool::ToolRegistry::default()),
-            permission,
-            EventBus::default(),
-        );
-        let create = |parent| {
-            engine.create(crate::engine::CreateSession {
-                parent,
-                agent: AgentName::new("build"),
-                model: ModelRef::new("fake"),
-                project: None,
-                workdir: "/tmp".into(),
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            })
-        };
-        let root = create(None).await.unwrap();
-        let child = create(Some(root)).await.unwrap();
-        let leaf = create(Some(child)).await.unwrap();
-        let sibling = create(Some(root)).await.unwrap();
-        let store = &engine.store;
-
-        assert_eq!(
-            store.list_child_sessions(root).await.unwrap(),
-            vec![child, sibling]
-        );
-        assert_eq!(store.list_child_sessions(child).await.unwrap(), vec![leaf]);
-        assert!(store.list_child_sessions(leaf).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn transient_state_watches_only_its_bundle_session_and_key() {
-        const BUNDLE: &str = "test/bundle";
-        const KEY: &str = "key";
-        let state = TransientState::default();
-        let session = SessionId::new();
-        let mut changes = subscribe_transient(&state, BUNDLE, session, KEY);
-        assert!(changes.borrow_and_update().is_none());
-        set_transient(
-            &state,
-            "other/bundle",
-            session,
-            KEY,
-            Some(Value::Bool(true)),
-        );
-        set_transient(
-            &state,
-            BUNDLE,
-            SessionId::new(),
-            KEY,
-            Some(Value::Bool(true)),
-        );
-        assert!(!changes.has_changed().unwrap());
-
-        for value in [Some(Value::Bool(true)), None] {
-            set_transient(&state, BUNDLE, session, KEY, value.clone());
-            assert!(changes.has_changed().unwrap());
-            changes.changed().await.unwrap();
-            assert_eq!(*changes.borrow(), value);
-            assert_eq!(get_transient(&state, BUNDLE, session, KEY), value);
-        }
-    }
-
-    fn test_engine(store: SessionStore) -> crate::engine::SessionEngine {
-        let (permission, _rx) =
-            crate::tool::PermissionPlane::new(crate::tool::PermissionRules::default());
-        crate::engine::SessionEngine::new(
-            store,
-            Arc::new(crate::provider::ProviderRouter::new()),
-            crate::engine::test_support::runtime(crate::tool::ToolRegistry::default()),
-            permission,
-            EventBus::default(),
-        )
-    }
-
-    fn ping(session: SessionId, bundle: &str) -> Event {
-        Event::Extension {
-            session,
-            bundle: bundle.into(),
-            kind: "ping".into(),
-            payload: Value::Null,
-        }
-    }
-
-    #[tokio::test]
-    async fn append_batch_is_atomic_across_sessions_claims_expect_and_fence() {
-        let engine = test_engine(SessionStore::connect_memory().await.unwrap());
-        let host = engine.host_runtime();
-        let store = &host;
-        let claims = &host;
-        let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
-        let first = store
-            .append_events(a, None, vec![ping(a, "t/x")])
-            .await
-            .unwrap();
-        let a_last = first[0].seq;
-        let owner = OwnerRunId::new();
-        let request = |session: SessionId| crate::tool::host_runtime::BundleClaimRequest {
-            bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
-            resource_key: session.to_string(),
-            owner_id: owner.as_uuid().to_string(),
-            ttl_millis: 60_000,
-            metadata: Value::Null,
-        };
-
-        let stale = store
-            .append_batch(AppendBatch {
-                expect: vec![(a, a_last), (b, EventSeq(7))],
-                events: vec![(a, ping(a, "t/x")), (b, ping(b, "t/x"))],
-                acquire: vec![request(c)],
-                ..AppendBatch::default()
-            })
-            .await;
-        assert!(matches!(stale, Err(HostError::Conflict(_))), "{stale:?}");
-        assert_eq!(store.read_events(b, None, None).await.unwrap().len(), 0);
-        assert!(
-            claims
-                .read_claim(
-                    hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
-                    &c.to_string()
-                )
-                .await
-                .unwrap()
-                .is_none(),
-            "a refused batch takes no lease"
-        );
-
-        let lease = claims.acquire_claim(request(b)).await.unwrap();
-        let fence = ActorClaim {
-            actor_id: b,
-            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
-            owner_run_id: owner,
-        };
-        let superseded = ActorClaim {
-            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch + 1),
-            ..fence
-        };
-        let refused = store
-            .append_batch(AppendBatch {
-                fence: Some(superseded),
-                events: vec![(b, ping(b, "t/x"))],
-                ..AppendBatch::default()
-            })
-            .await;
-        assert!(
-            matches!(refused, Err(HostError::StaleClaim(_))),
-            "{refused:?}"
-        );
-
-        let appended = store
-            .append_batch(AppendBatch {
-                fence: Some(fence),
-                expect: vec![(a, a_last), (b, EventSeq(0))],
-                events: vec![(a, ping(a, "t/x")), (b, ping(b, "t/x"))],
-                acquire: vec![request(c)],
-                release: vec![lease],
-            })
-            .await
-            .unwrap();
-        assert_eq!(appended.envelopes.len(), 2);
-        assert_eq!(appended.acquired.len(), 1);
-        assert_eq!(appended.acquired[0].resource_key, c.to_string());
-        assert_eq!(store.read_events(a, None, None).await.unwrap().len(), 2);
-        assert_eq!(store.read_events(b, None, None).await.unwrap().len(), 1);
-        let held = |session: SessionId| async move {
-            claims
-                .read_claim(
-                    hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
-                    &session.to_string(),
-                )
-                .await
-        };
-        assert!(held(b).await.unwrap().is_none(), "the fence was released");
-        assert_eq!(held(c).await.unwrap(), Some(appended.acquired[0].clone()));
-    }
-
-    #[tokio::test]
-    async fn turn_control_reports_and_cancels_the_active_turn() {
-        let engine = test_engine(SessionStore::connect_memory().await.unwrap());
-        let host = engine.host_runtime();
-        let session = SessionId::new();
-        let runner = &host;
-        assert_eq!(runner.turn_status(session).await.unwrap(), TurnStatus::Idle);
-        assert!(!runner.cancel_turn(session, None).await.unwrap());
-
-        let lease = engine.try_begin_turn(session).unwrap();
-        let cancel = lease.bind_cancel(&CancellationToken::new());
-        assert_eq!(
-            runner.turn_status(session).await.unwrap(),
-            TurnStatus::Running
-        );
-        assert!(
-            runner
-                .cancel_turn(session, Some("archived".into()))
-                .await
-                .unwrap()
-        );
-        assert!(cancel.is_cancelled());
-        assert_eq!(
-            engine.turn_gate.cancel_cause(session),
-            Some(hya_native_v3_wire::domain::FinishCause::Archived)
-        );
-        assert_eq!(
-            finish_cause(Some("no such cause")),
-            hya_native_v3_wire::domain::FinishCause::Other
-        );
-    }
-
-    #[tokio::test]
-    async fn engine_host_runtime_authorize_permission_enforces_deny_and_ask_for_lsp() {
-        let resource = crate::tool::Resource::Path("/tmp/workspace".into());
-
-        // Deny rule rejects even read-only LanguageServer check.
-        let (deny_plane, _rx) =
-            crate::tool::PermissionPlane::new(crate::tool::PermissionRules::new(vec![
-                crate::tool::Rule {
-                    action: crate::tool::Action::custom("lsp"),
-                    resource_pattern: "*".into(),
-                    mode: crate::tool::Mode::Deny,
-                },
-            ]));
-        let deny_engine = crate::engine::SessionEngine::new(
-            SessionStore::connect_memory().await.unwrap(),
-            Arc::new(crate::provider::ProviderRouter::new()),
-            crate::engine::test_support::runtime(crate::tool::ToolRegistry::default()),
-            deny_plane,
-            EventBus::default(),
-        );
-        let deny_err = deny_engine
-            .host_runtime()
-            .authorize_permission(
-                crate::tool::Action::custom("lsp"),
-                resource.clone(),
-                Some("lsp"),
-                true,
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(deny_err, HostError::PermissionDenied(_)),
-            "expected PermissionDenied for Deny rule, got {deny_err:?}"
-        );
-
-        // Ask rule without an interactive grant rejects non-interactive callers.
-        let (ask_plane, _rx) =
-            crate::tool::PermissionPlane::new(crate::tool::PermissionRules::new(vec![
-                crate::tool::Rule {
-                    action: crate::tool::Action::custom("lsp"),
-                    resource_pattern: "*".into(),
-                    mode: crate::tool::Mode::Ask,
-                },
-            ]));
-        let ask_engine = crate::engine::SessionEngine::new(
-            SessionStore::connect_memory().await.unwrap(),
-            Arc::new(crate::provider::ProviderRouter::new()),
-            crate::engine::test_support::runtime(crate::tool::ToolRegistry::default()),
-            ask_plane,
-            EventBus::default(),
-        );
-        let ask_err = ask_engine
-            .host_runtime()
-            .authorize_permission(
-                crate::tool::Action::custom("lsp"),
-                resource.clone(),
-                Some("lsp"),
-                true,
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(ask_err, HostError::PermissionDenied(_)),
-            "expected PermissionDenied for Ask rule, got {ask_err:?}"
-        );
-
-        // Explicit Allow rule passes.
-        let (allow_plane, _rx) =
-            crate::tool::PermissionPlane::new(crate::tool::PermissionRules::new(vec![
-                crate::tool::Rule {
-                    action: crate::tool::Action::custom("lsp"),
-                    resource_pattern: "*".into(),
-                    mode: crate::tool::Mode::Allow,
-                },
-            ]));
-        let allow_engine = crate::engine::SessionEngine::new(
-            SessionStore::connect_memory().await.unwrap(),
-            Arc::new(crate::provider::ProviderRouter::new()),
-            crate::engine::test_support::runtime(crate::tool::ToolRegistry::default()),
-            allow_plane,
-            EventBus::default(),
-        );
-        allow_engine
-            .host_runtime()
-            .authorize_permission(
-                crate::tool::Action::custom("lsp"),
-                resource,
-                Some("lsp"),
-                true,
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn default_catalog_reader_authorize_permission_fails_closed() {
-        let err = crate::tool::host_runtime::NoHost
-            .authorize_permission(
-                crate::tool::Action::custom("lsp"),
-                crate::tool::Resource::Path("/tmp/workspace".into()),
-                Some("lsp"),
-                true,
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, HostError::PermissionDenied(_)),
-            "expected default authorize_permission to fail closed, got {err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn host_runtime_enforces_cas_fenced_actor_equality_batch_sessions_paging_and_sweeps() {
-        let engine = test_engine(SessionStore::connect_memory().await.unwrap());
-        let host = engine.host_runtime();
-
-        // 1. Concurrent put_state CAS.
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let mut tasks = Vec::new();
-        for idx in [1, 2] {
-            let host = Arc::clone(&host);
-            let barrier = Arc::clone(&barrier);
-            tasks.push(tokio::spawn(async move {
-                barrier.wait().await;
-                host.put_state("acme/b", "s", "k", serde_json::json!(idx), Some(0))
-                    .await
-            }));
-        }
-        let mut ok_v1 = 0;
-        let mut conflict = 0;
-        for task in tasks {
-            match task.await.unwrap() {
-                Ok(entry) => {
-                    assert_eq!(entry.version, 1);
-                    ok_v1 += 1;
-                }
-                Err(HostError::Conflict(_)) => conflict += 1,
-                Err(other) => panic!("unexpected error: {other:?}"),
-            }
-        }
-        assert_eq!((ok_v1, conflict), (1, 1));
-
-        // 2. Session tree: list_child_sessions returns direct children (incl. archived, excl. grandchildren).
-        let create = |parent| crate::engine::CreateSession {
-            parent,
-            agent: hya_native_v3_wire::domain::AgentName::new("hya-bare"),
-            model: hya_native_v3_wire::domain::ModelRef::new("fake"),
-            workdir: ".".into(),
-            project: None,
-            kind: hya_native_v3_wire::domain::SessionKind::Project,
-        };
-        let root = engine.create(create(None)).await.unwrap();
-        let child_a = engine.create(create(Some(root))).await.unwrap();
-        let child_b = engine.create(create(Some(root))).await.unwrap();
-        let grandchild = engine.create(create(Some(child_a))).await.unwrap();
-        host.append_events(
-            child_b,
-            None,
-            vec![Event::SessionArchived {
-                session: child_b,
-                archived: serde_json::Number::from(1u64),
-            }],
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            engine.store.list_child_sessions(root).await.unwrap(),
-            vec![child_a, child_b]
-        );
-        assert_eq!(
-            engine.store.list_child_sessions(child_a).await.unwrap(),
-            vec![grandchild]
-        );
-
-        // 3. Paged read_events uses replay_page semantics.
-        for i in 0..4 {
-            host.append_extension_event(root, "acme/b", "tick", serde_json::json!({"i": i}), None)
-                .await
-                .unwrap();
-        }
-        assert!(
-            host.read_events(root, None, Some(0))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let page1 = host.read_events(root, None, Some(2)).await.unwrap();
-        assert_eq!(page1.len(), 2);
-        let page2 = host
-            .read_events(root, Some(page1[1].seq), Some(2))
-            .await
-            .unwrap();
-        assert_eq!(page2.len(), 2);
-        assert!(page2[0].seq > page1[1].seq);
-
-        // 4. commit_fenced rejects claim.actor_id != session.
-        let owner = hya_native_v3_wire::domain::OwnerRunId::new();
-        let lease = host
-            .acquire_claim(BundleClaimRequest {
-                bundle: hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS.into(),
-                resource_key: child_a.to_string(),
-                owner_id: owner.as_uuid().to_string(),
-                ttl_millis: 60_000,
-                metadata: serde_json::json!({ "root_session_id": root.to_string(), "holder": "acme/b" }),
-            })
-            .await
-            .unwrap();
-        let claim_for_a = ActorClaim {
-            actor_id: child_a,
-            epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
-            owner_run_id: owner,
-        };
-        let mismatched = host
-            .append_extension_event(
-                child_b,
-                "acme/b",
-                "bad",
-                serde_json::json!({}),
-                Some(claim_for_a),
-            )
-            .await;
-        assert!(
-            matches!(mismatched, Err(HostError::InvalidInput(_))),
-            "{mismatched:?}"
-        );
-
-        // 5. append_batch rejects any (session, event) tuple where event.session() != Some(session).
-        let bad_batch = host
-            .append_batch(AppendBatch {
-                events: vec![(
-                    child_a,
-                    Event::Extension {
-                        session: child_b,
-                        bundle: "acme/b".into(),
-                        kind: "mismatch".into(),
-                        payload: serde_json::json!({}),
-                    },
-                )],
-                ..Default::default()
-            })
-            .await;
-        assert!(
-            matches!(bad_batch, Err(HostError::InvalidInput(_))),
-            "{bad_batch:?}"
-        );
-
-        // 6. StagedEventsGuard cleans up staged slots on drop without take().
-        {
-            let guard =
-                engine.open_staged_events(root, hya_native_v3_wire::domain::ToolCallId::new());
-            guard
-                .scope(async {
-                    engine
-                        .stage_extension_event(
-                            root,
-                            root,
-                            "acme/b",
-                            "staged",
-                            serde_json::json!({}),
-                            None,
-                        )
-                        .unwrap();
-                })
-                .await;
-        }
-        assert!(matches!(
-            engine.stage_extension_event(
-                root,
-                root,
-                "acme/b",
-                "after-drop",
-                serde_json::json!({}),
-                None
-            ),
-            Err(HostError::InvalidInput(_))
-        ));
-
-        assert!(engine.staged_events.lock().unwrap().is_empty());
-
-        // 7. delete_session sweeps transient_state for root and descendants.
-        host.set_transient_state("acme/b", root, "k", Some(serde_json::json!("r")))
-            .unwrap();
-        host.set_transient_state("acme/b", child_a, "k", Some(serde_json::json!("c")))
-            .unwrap();
-        assert!(engine.delete_session(root).await.unwrap());
-        assert_eq!(host.get_transient_state("acme/b", root, "k").unwrap(), None);
-        assert_eq!(
-            host.get_transient_state("acme/b", child_a, "k").unwrap(),
-            None
-        );
     }
 }

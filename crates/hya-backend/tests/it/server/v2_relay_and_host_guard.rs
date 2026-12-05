@@ -57,7 +57,6 @@ fn raw_get(path: &str, host: Option<&str>) -> String {
     format!("GET {path} HTTP/1.1\r\n{host}Connection: close\r\n\r\n")
 }
 
-#[tokio::test]
 async fn host_guard_enforces_allowlist_over_http_and_grpc() {
     let loopback = build(
         base_state()
@@ -413,7 +412,6 @@ async fn sse_ends(body: &mut hyper::body::Incoming, wait: Duration) -> bool {
     .is_ok()
 }
 
-#[tokio::test]
 async fn relay_tunnel_serves_rest_sse_and_pty_websocket() {
     let relay = Relay::start().await;
     let backend = backend(host_config(None)).await;
@@ -509,7 +507,6 @@ async fn relay_tunnel_serves_rest_sse_and_pty_websocket() {
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn relay_refuses_control_rpcs_browser_headers_foreign_hosts_and_browser_ws() {
     let relay = Relay::start().await;
     let backend = backend(host_config(None)).await;
@@ -599,7 +596,6 @@ async fn relay_refuses_control_rpcs_browser_headers_foreign_hosts_and_browser_ws
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn relay_tunnel_grpc_keeps_relay_origin_and_refuses_control_and_browser() {
     use pb::{process_client::ProcessClient, relay_control_client::RelayControlClient};
 
@@ -684,7 +680,6 @@ async fn relay_tunnel_grpc_keeps_relay_origin_and_refuses_control_and_browser() 
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn relay_rotate_key_closes_streams_and_invalidates_old_link() {
     let relay = Relay::start().await;
     let backend = backend(host_config(None)).await;
@@ -706,7 +701,6 @@ async fn relay_rotate_key_closes_streams_and_invalidates_old_link() {
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn relay_connect_disconnect_status_and_identity_persistence() {
     let relay = Relay::start().await;
     let b = backend(host_config(None)).await;
@@ -781,7 +775,6 @@ async fn relay_connect_disconnect_status_and_identity_persistence() {
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn relay_reregisters_after_proxy_restart_and_shutdown_sends_server_stopping() {
     let relay = Relay::start().await;
     let addr = relay.addr;
@@ -817,7 +810,6 @@ async fn relay_reregisters_after_proxy_restart_and_shutdown_sends_server_stoppin
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn relay_stalled_handshakes_use_separate_budget_and_timeout_frees_slots() {
     let relay = Relay::start().await;
     let backend = backend(RelayHostConfig {
@@ -853,4 +845,21 @@ async fn relay_stalled_handshakes_use_separate_budget_and_timeout_frees_slots() 
     assert_eq!(backend.relay.status().active_streams, 2);
     drop((stalled_a, stalled_b));
     relay.stop().await;
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn v2_relay_and_host_guard_suite_1() {
+    host_guard_enforces_allowlist_over_http_and_grpc().await;
+    relay_tunnel_serves_rest_sse_and_pty_websocket().await;
+    relay_refuses_control_rpcs_browser_headers_foreign_hosts_and_browser_ws().await;
+    relay_tunnel_grpc_keeps_relay_origin_and_refuses_control_and_browser().await;
+}
+
+#[tokio::test]
+async fn v2_relay_and_host_guard_suite_2() {
+    relay_rotate_key_closes_streams_and_invalidates_old_link().await;
+    relay_connect_disconnect_status_and_identity_persistence().await;
+    relay_reregisters_after_proxy_restart_and_shutdown_sends_server_stopping().await;
+    relay_stalled_handshakes_use_separate_budget_and_timeout_frees_slots().await;
 }

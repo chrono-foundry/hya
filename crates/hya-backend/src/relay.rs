@@ -1,0 +1,1022 @@
+//! Relay CLI (`proxy`, `bridge`, `doctor`, and daemon `connect|disconnect|status|link|rotate`).
+use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use futures::{SinkExt as _, StreamExt as _};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::cli_args::{BridgeArgs, ProxyArgs, RelayCommand, RelayDoctorArgs, RelayFlags};
+use crate::daemon::{self, DiscoveredRelay};
+use crate::jobj;
+use crate::relay_net::client::{Binding, ClientConfig, ClientError, ProbeFailureKind, RelayClient};
+use crate::relay_net::link::{RelayAddress, RelayLink, Transport, redact_input};
+use crate::relay_net::proto::{Chunk, Heartbeat, RelayErrorCode, chunk};
+use crate::relay_net::proxy::ProxyLimits;
+use crate::relay_net::server::{RelayServer, RelayServerConfig, TlsFiles};
+use crate::relay_net::transport::ChunkTransport;
+use crate::relay_net::tunnel::{NoiseStream, TunnelConfig, TunnelError};
+use crate::server::relay_host::{RelayHostConfig, RelaySettings, parse_proxy_url};
+
+pub(crate) const LINK_ENV: &str = "HYA_RELAY_LINK";
+pub(crate) const TOKEN_HEADER: &str = "x-hya-bridge-token";
+pub(crate) const TOKEN_ENV: &str = "HYA_SERVER_TOKEN";
+pub(crate) const LINK_MARKER: &str = "hya relay link:";
+pub(crate) const ARGV_WARNING: &str = "the relay link was given as an argument, so it is visible in process listings; pass `-` and write it to stdin, or set HYA_RELAY_LINK";
+const OFFLINE_MSG: &str = "remote backend is offline, or the relay link was rotated or is wrong (ask for a new link: `hya relay link`)";
+const UNAUTH_MSG: &str = "the hya bridge needs its token: send the x-hya-bridge-token header (the token is the `token` of `hya relay bridge --json`, or HYA_SERVER_TOKEN for `hya attach`)";
+
+pub(crate) type Log = Arc<dyn Fn(&str) + Send + Sync>;
+pub(crate) fn stderr_log() -> Log {
+    Arc::new(|l| eprintln!("hya bridge: {}", crate::server::display_text(l)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkSource {
+    Arg(String),
+    Stdin,
+    Env,
+}
+impl LinkSource {
+    pub(crate) fn from_arg(arg: Option<&str>) -> Self {
+        match arg.map(str::trim) {
+            Some("-") => Self::Stdin,
+            None | Some("") => Self::Env,
+            Some(l) => Self::Arg(l.to_owned()),
+        }
+    }
+}
+pub(crate) fn exposed_in_argv(s: &LinkSource) -> bool {
+    matches!(s, LinkSource::Arg(_))
+}
+
+pub(crate) fn read_link(src: &LinkSource, flag: &str) -> Result<RelayLink> {
+    let from_env = std::env::var(LINK_ENV).ok();
+    if std::env::var_os(LINK_ENV).is_some() {
+        unsafe { std::env::remove_var(LINK_ENV) };
+    }
+    let text = match src {
+        LinkSource::Arg(t) => t.clone(),
+        LinkSource::Env => from_env.filter(|v| !v.trim().is_empty()).with_context(|| {
+            format!("{flag}: no relay link: pass `-` to read it from stdin (recommended), set {LINK_ENV}, or give it as an argument")
+        })?,
+        LinkSource::Stdin => {
+            let (stdin, mut line) = (std::io::stdin(), String::new());
+            if stdin.is_terminal() {
+                eprint!("Relay link (input hidden): ");
+                let _ = std::io::stderr().flush();
+                let _e = crate::admin::EchoOff::new();
+                stdin.lock().read_line(&mut line)?;
+                eprintln!();
+            } else {
+                stdin.lock().read_line(&mut line)?;
+            }
+            ensure!(!line.trim().is_empty(), "no relay link on stdin");
+            line
+        }
+    };
+    RelayLink::parse(text.trim()).map_err(|e| anyhow::anyhow!("{flag}: invalid relay link: {e}"))
+}
+
+pub(crate) fn parse_transport(t: &str) -> Result<Transport> {
+    match t {
+        "auto" => Ok(Transport::Auto),
+        "grpc" => Ok(Transport::Grpc),
+        "ws" => Ok(Transport::Ws),
+        o => bail!("--transport {o:?}: expected auto, grpc, or ws"),
+    }
+}
+
+pub(crate) fn with_transport(l: RelayLink, t: Option<Transport>) -> RelayLink {
+    match t {
+        Some(t) if t != l.transport() => RelayLink::new(
+            l.address().clone(),
+            l.room_id().clone(),
+            t,
+            *l.server_key(),
+            *l.psk(),
+        ),
+        _ => l,
+    }
+}
+
+fn check_loopback(a: SocketAddr) -> Result<()> {
+    ensure!(
+        a.ip().is_loopback(),
+        "--listen {a} is not a loopback address: anyone who reaches the bridge controls the remote backend, so it only listens on 127.0.0.1 or ::1"
+    );
+    Ok(())
+}
+
+fn parse_listen(text: &str) -> Result<SocketAddr> {
+    let t = text.trim();
+    let lo = |p| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p);
+    let addr = t
+        .parse::<SocketAddr>()
+        .or_else(|_| t.parse::<u16>().map(lo))
+        .or_else(|_| {
+            t.strip_prefix("localhost:")
+                .and_then(|p| p.parse().ok())
+                .map(lo)
+                .ok_or(())
+        })
+        .map_err(|_| {
+            anyhow::anyhow!("--listen {t:?}: expected 127.0.0.1:PORT, [::1]:PORT, or a port")
+        })?;
+    check_loopback(addr)?;
+    Ok(addr)
+}
+
+fn authorize(head: &[u8], token: &str) -> Option<Vec<u8>> {
+    let (mut kept, mut found) = (Vec::with_capacity(head.len()), false);
+    let mut lines = head.split_inclusive(|b| *b == b'\n');
+    kept.extend_from_slice(lines.next()?);
+    for line in lines {
+        let t = line.strip_suffix(b"\n").unwrap_or(line);
+        let t = t.strip_suffix(b"\r").unwrap_or(t);
+        if let Some(c) = t.iter().position(|b| *b == b':')
+            && t[..c].eq_ignore_ascii_case(TOKEN_HEADER.as_bytes())
+        {
+            let val = t[c + 1..].trim_ascii();
+            if val.len() != token.len()
+                || val
+                    .iter()
+                    .zip(token.as_bytes())
+                    .fold(0u8, |a, (x, y)| a | (x ^ y))
+                    != 0
+            {
+                return None;
+            }
+            found = true;
+            continue;
+        }
+        kept.extend_from_slice(line);
+    }
+    found.then_some(kept)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BridgeOptions {
+    pub(crate) listen: SocketAddr,
+    pub(crate) client: ClientConfig,
+}
+impl Default for BridgeOptions {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            client: Default::default(),
+        }
+    }
+}
+
+struct Shared {
+    client: RelayClient,
+    link: RelayLink,
+    log: Log,
+    health: AtomicU8,
+    token: String,
+    refusal_logged: AtomicBool,
+}
+
+impl Shared {
+    async fn open(&self) -> Result<NoiseStream<ChunkTransport>, (u8, String)> {
+        let leg = match self.client.open(self.link.room_id()).await {
+            Ok(l) => l,
+            Err(ClientError::RoomOffline(_)) => return Err((2, OFFLINE_MSG.into())),
+            Err(e) => {
+                if matches!(
+                    e,
+                    ClientError::Connect { .. }
+                        | ClientError::NoBinding { .. }
+                        | ClientError::Transport(_)
+                ) {
+                    self.client.forget_binding();
+                }
+                return Err((3, format!("the relay is unreachable: {e}")));
+            }
+        };
+        let hs = NoiseStream::initiate_link(leg, &self.link, TunnelConfig::default());
+        match timeout(Duration::from_secs(15), hs).await {
+            Err(_) => Err((
+                3,
+                "the remote backend did not finish the tunnel handshake in time".into(),
+            )),
+            Ok(Ok(t)) => Ok(t),
+            Ok(Err(TunnelError::Handshake(_))) => Err((
+                4,
+                "the remote backend rejected the relay link (rotated or wrong link)".into(),
+            )),
+            Ok(Err(TunnelError::Relay {
+                code: RelayErrorCode::NotFound,
+                ..
+            })) => Err((2, OFFLINE_MSG.into())),
+            Ok(Err(e)) => Err((3, format!("the tunnel to the remote backend failed: {e}"))),
+        }
+    }
+    async fn report(&self, health: u8, detail: &str) {
+        let before = self.health.swap(health, Ordering::SeqCst);
+        if before == health {
+            return;
+        }
+        let line = match health {
+            1 => {
+                let b = self.client.binding().await.map_or_else(|_| "unknown".into(), |c| c.binding.to_string());
+                let w = if before == 0 { "online" } else { "reachable again" };
+                format!("remote backend {w} over the {b} binding")
+            }
+            2 => format!("{OFFLINE_MSG}; HTTP requests get 503 until it answers"),
+            3 => format!("{detail}; retrying on the next connection"),
+            4 => "the remote backend rejected the relay link (rotated or wrong link); ask for a new one (`hya relay link`)".into(),
+            _ => return,
+        };
+        (self.log)(&line);
+    }
+}
+
+pub(crate) struct Bridge {
+    addr: SocketAddr,
+    room: String,
+    proxy: String,
+    label: String,
+    token: String,
+    stop: CancellationToken,
+    hard_stop: CancellationToken,
+    tasks: TaskTracker,
+    accept: JoinHandle<()>,
+}
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.hard_stop.cancel();
+        self.accept.abort();
+    }
+}
+
+impl Bridge {
+    pub(crate) async fn start(link: RelayLink, opts: BridgeOptions, log: Log) -> Result<Self> {
+        check_loopback(opts.listen)?;
+        let lis = TcpListener::bind(opts.listen).await?;
+        let addr = lis.local_addr()?;
+        let red = link.redacted();
+        let proxy = red
+            .rsplit_once('/')
+            .map_or(red.clone(), |(p, _)| p.to_owned());
+        let client = RelayClient::from_link(&link, opts.client)
+            .map_err(|e| anyhow::anyhow!("relay {proxy}: {e}"))?;
+        let ch = client
+            .binding()
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot reach the relay {proxy}: {e}"))?;
+        log(&format!(
+            "relay {proxy}: {} binding ({})",
+            ch.binding, ch.reason
+        ));
+        let mut bytes = [0u8; 32];
+        ensure!(
+            unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } == 0,
+            "could not make the bridge token"
+        );
+        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let sh = Arc::new(Shared {
+            client,
+            link,
+            log,
+            health: AtomicU8::new(0),
+            token: token.clone(),
+            refusal_logged: AtomicBool::new(false),
+        });
+        match sh.open().await {
+            Ok(mut t) => {
+                tokio::spawn(async move {
+                    let _ = timeout(Duration::from_secs(5), async {
+                        t.shutdown().await?;
+                        let mut s = Vec::new();
+                        t.read_to_end(&mut s).await
+                    })
+                    .await;
+                });
+                sh.report(1, "").await;
+            }
+            Err((4, _)) => bail!(
+                "the remote backend rejected the relay link {} (rotated or wrong link); ask for a new one (`hya relay link`)",
+                sh.link.redacted()
+            ),
+            Err((h, m)) => sh.report(h, &m).await,
+        }
+        let (stop, hard_stop, tasks) = (
+            CancellationToken::new(),
+            CancellationToken::new(),
+            TaskTracker::new(),
+        );
+        let (st, hs, ts, sh2) = (stop.clone(), hard_stop.clone(), tasks.clone(), sh.clone());
+        let accept = tokio::spawn(async move {
+            loop {
+                let acc = tokio::select! { () = st.cancelled() => return, a = lis.accept() => a };
+                let Ok((tcp, _)) = acc else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                let (sh, hs) = (sh2.clone(), hs.clone());
+                ts.spawn(async move {
+                    tokio::select! { () = serve_conn(tcp, &sh) => {} () = hs.cancelled() => {} }
+                });
+            }
+        });
+        let a = sh.link.address();
+        let label = format!(
+            "remote: {}{}/{}",
+            a.authority(),
+            a.prefix(),
+            sh.link.room_id()
+        );
+        Ok(Self {
+            addr,
+            room: sh.link.room_id().to_string(),
+            proxy,
+            label,
+            token,
+            stop,
+            hard_stop,
+            tasks,
+            accept,
+        })
+    }
+    pub(crate) fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+    pub(crate) async fn shutdown(self) {
+        self.stop.cancel();
+        self.tasks.close();
+        if timeout(Duration::from_secs(1), self.tasks.wait())
+            .await
+            .is_err()
+        {
+            self.hard_stop.cancel();
+            let _ = timeout(Duration::from_secs(1), self.tasks.wait()).await;
+        }
+    }
+}
+
+async fn serve_conn(mut tcp: TcpStream, sh: &Shared) {
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
+        b"TRACE ",
+    ];
+    let _ = tcp.set_nodelay(true);
+    let mut head = Vec::new();
+    let _ = timeout(Duration::from_secs(30), async {
+        let mut buf = [0u8; 2048];
+        while head.len() < 16384 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            match tcp.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&buf[..n]),
+            }
+        }
+    })
+    .await;
+    if !METHODS.iter().any(|m| head.starts_with(m)) {
+        reset_tcp(tcp);
+        return;
+    }
+    let Some(first) = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .and_then(|e| {
+            let (h, r) = head.split_at(e + 4);
+            authorize(h, &sh.token).map(|mut f| {
+                f.extend_from_slice(r);
+                f
+            })
+        })
+    else {
+        if !sh.refusal_logged.swap(true, Ordering::SeqCst) {
+            (sh.log)(
+                "refused a connection without the bridge token (401; further refusals are not logged)",
+            );
+        }
+        send_err(tcp, "401 Unauthorized", "unauthenticated", UNAUTH_MSG).await;
+        return;
+    };
+    let mut tunnel = match sh.open().await {
+        Ok(t) => t,
+        Err((h, m)) => {
+            let msg = crate::server::display_text(&m);
+            sh.report(h, &msg).await;
+            send_err(tcp, "503 Service Unavailable", "unavailable", &msg).await;
+            return;
+        }
+    };
+    sh.report(1, "").await;
+    if tunnel.write_all(&first).await.is_err() {
+        reset_tcp(tcp);
+        return;
+    }
+    if let Err(e) = tokio::io::copy_bidirectional(&mut tcp, &mut tunnel).await {
+        if e.get_ref()
+            .and_then(|i| i.downcast_ref::<TunnelError>())
+            .is_some_and(|i| matches!(i, TunnelError::Decrypt | TunnelError::Truncated))
+        {
+            (sh.log)(&format!(
+                "a response from the remote backend failed its integrity check ({e}); the connection was reset"
+            ));
+        }
+        reset_tcp(tcp);
+    }
+}
+
+fn reset_tcp(tcp: TcpStream) {
+    use std::os::fd::AsRawFd as _;
+    let l = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            tcp.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            std::ptr::from_ref(&l).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+}
+
+async fn send_err(mut tcp: TcpStream, status: &str, code: &str, msg: &str) {
+    let body = jobj! { "error": jobj! { "code": code, "message": msg } }.to_string();
+    let resp = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if tcp.write_all(resp.as_bytes()).await.is_err() {
+        reset_tcp(tcp);
+        return;
+    }
+    let _ = tcp.shutdown().await;
+    let _ = timeout(Duration::from_secs(1), async {
+        let mut s = [0u8; 4096];
+        while let Ok(n) = tcp.read(&mut s).await {
+            if n == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+pub(crate) async fn cmd_bridge(args: BridgeArgs) -> Result<()> {
+    let listen = parse_listen(&args.listen)?;
+    let transport = args.transport.as_deref().map(parse_transport).transpose()?;
+    let (log, src) = (stderr_log(), LinkSource::from_arg(args.link.as_deref()));
+    if exposed_in_argv(&src) {
+        log(ARGV_WARNING);
+    }
+    let link = with_transport(read_link(&src, "hya bridge")?, transport);
+    let mut signals = crate::headless::HangupSignals::install()?;
+    let opts = BridgeOptions {
+        listen,
+        client: ClientConfig {
+            extra_ca_pem: args.relay_ca,
+            ..Default::default()
+        },
+    };
+    let br = Bridge::start(link, opts, log.clone()).await?;
+    if args.json {
+        println!(
+            "{}",
+            jobj! { "url": br.url(), "room": br.room, "proxy": br.proxy, "label": br.label, "token": br.token }
+        );
+    } else {
+        println!(
+            "hya bridge listening on {}\nhya bridge token {}",
+            br.url(),
+            br.token()
+        );
+        log(&format!(
+            "{}; send the token as the {TOKEN_HEADER} header on every request (HYA_SERVER_TOKEN=<token> for the TUI); Ctrl+C stops the bridge",
+            br.label()
+        ));
+    }
+    let _ = std::io::stdout().flush();
+    let stdin_closed = CancellationToken::new();
+    if args.exit_with_stdin {
+        let c = stdin_closed.clone();
+        std::thread::spawn(move || {
+            let mut s = [0u8; 256];
+            while matches!(std::io::Read::read(&mut std::io::stdin(), &mut s), Ok(n) if n > 0) {}
+            c.cancel();
+        });
+    }
+    tokio::select! {
+        sig = signals.recv_sig() => log(&format!("signal {sig}; stopping")),
+        () = stdin_closed.cancelled() => log("stdin closed; stopping"),
+    }
+    br.shutdown().await;
+    Ok(())
+}
+
+pub(crate) async fn cmd_proxy(args: ProxyArgs) -> Result<()> {
+    let bind: SocketAddr = args
+        .bind
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid --bind address {:?}", args.bind))?;
+    let tls = args
+        .tls_cert
+        .zip(args.tls_key)
+        .map(|(cert, key)| TlsFiles { cert, key });
+    let secure = tls.is_some();
+    let limits = ProxyLimits {
+        max_rooms: args.max_rooms,
+        max_streams_per_room: args.max_streams_per_room,
+        idle_timeout: Duration::from_secs(args.idle_timeout),
+        stream_rate_bytes_per_sec: args.stream_rate_bytes_per_sec,
+        ..Default::default()
+    };
+    let mut cfg = RelayServerConfig::new(bind)
+        .trust_forwarded(args.trust_forwarded)
+        .limits(limits)
+        .drain_timeout(Duration::from_secs(args.drain_timeout));
+    if let Some(p) = &args.path_prefix {
+        cfg = cfg.path_prefix(p).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    if let Some(t) = tls {
+        cfg = cfg.tls(t);
+    }
+    let prefix = cfg.prefix().to_owned();
+    let (addr, serve) = RelayServer::bind(cfg, async {
+        match crate::headless::HangupSignals::install() {
+            Ok(mut s) => {
+                s.recv_sig().await;
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        eprintln!("hya relay proxy: shutting down — draining streams");
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!(
+        "hya proxy listening on {}://{addr}{prefix}",
+        if secure { "https" } else { "http" }
+    );
+    serve.await;
+    Ok(())
+}
+
+pub(crate) async fn cmd_doctor(args: RelayDoctorArgs) -> Result<i32> {
+    let raw = if args.target == "-" {
+        let mut l = String::new();
+        std::io::stdin().lock().read_line(&mut l)?;
+        ensure!(!l.trim().is_empty(), "no relay link or proxy URL on stdin");
+        l.trim().to_owned()
+    } else {
+        if args.target.contains('#') {
+            eprintln!(
+                "warning: the relay link was given as an argument, so its secret is visible in process listings; `hya relay doctor` only needs the redacted link (drop the `#…` part) or the proxy URL, or pass `-` and write the link to stdin"
+            );
+        }
+        args.target
+    };
+    let (addr, room, token, shown) =
+        if raw.starts_with("hya://") || raw.starts_with("hya+insecure://") {
+            if raw.contains('#') {
+                let l = RelayLink::parse(&raw)
+                    .map_err(|e| anyhow::anyhow!("invalid relay link: {e}"))?;
+                (
+                    l.address().clone(),
+                    Some(l.room_id().clone()),
+                    Some(l.open_token()),
+                    l.redacted(),
+                )
+            } else {
+                let (a, r, _) = RelayLink::parse_public(&raw)
+                    .map_err(|e| anyhow::anyhow!("invalid relay link: {e}"))?;
+                let sh = format!(
+                    "{}://{}{}/{r}",
+                    if a.is_secure() { "hya" } else { "hya+insecure" },
+                    a.authority(),
+                    a.prefix()
+                );
+                (a, Some(r), None, sh)
+            }
+        } else {
+            (
+                RelayAddress::parse_proxy_url(&raw)
+                    .map_err(|e| anyhow::anyhow!("invalid proxy url: {e}"))?,
+                None,
+                None,
+                redact_input(&raw),
+            )
+        };
+    let dur = Duration::from_secs(args.timeout);
+    let cfg = ClientConfig {
+        extra_ca_pem: args.ca,
+        connect_timeout: dur,
+        probe_timeout: dur,
+        ..Default::default()
+    };
+    let client = RelayClient::new(addr.clone(), cfg)
+        .map_err(|e| anyhow::anyhow!("relay client configuration: {e}"))?;
+    let (grpc, ws) = (
+        client.probe(Binding::Grpc).await,
+        client.probe(Binding::Ws).await,
+    );
+    let adv_of = |k: ProbeFailureKind| match k {
+        ProbeFailureKind::NoHttp2
+        | ProbeFailureKind::TrailersStripped
+        | ProbeFailureKind::HopRejected
+        | ProbeFailureKind::Timeout => {
+            "this hop does not carry gRPC end to end; pin or let auto pick t=ws"
+        }
+        ProbeFailureKind::WrongPath => "the path prefix does not match the proxy's --path-prefix",
+        ProbeFailureKind::Tls => "check --relay-ca (private CA) or the host name",
+        ProbeFailureKind::Connect => "cannot reach the host/port; check the address and firewall",
+        ProbeFailureKind::Unexpected => "unexpected answer; see the detail",
+    };
+    let mut advice = Vec::new();
+    for (n, r) in [("gRPC", &grpc), ("WebSocket", &ws)] {
+        if let Err(f) = r {
+            advice.push(format!("{n}: {}", adv_of(f.kind)));
+        }
+    }
+    let prefix_ok = !matches!((&grpc, &ws), (Err(g), Err(w)) if g.kind == ProbeFailureKind::WrongPath && w.kind == ProbeFailureKind::WrongPath);
+    let rec = match (grpc.is_ok(), ws.is_ok()) {
+        (true, _) => Some("auto"),
+        (false, true) => Some("ws"),
+        _ => None,
+    };
+    let idle = if args.measure_idle {
+        let (Some(r), Some(tok)) = (room.as_ref(), token.as_ref()) else {
+            bail!(
+                "--measure-idle opens a stream to the room, which needs the full relay link (its open token); pass it on stdin with `-`"
+            );
+        };
+        let mut tr = client
+            .open_with_token(r, tok)
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot open a stream to measure idle time: {e}"))?;
+        let (mut el, mut cut) = (0u64, false);
+        while el < 130 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            el += 5;
+            let hb = Chunk {
+                frame: Some(chunk::Frame::Heartbeat(Heartbeat {
+                    seq: 0,
+                    pong: false,
+                })),
+            };
+            if tr.send(hb).await.is_err()
+                || !matches!(
+                    timeout(Duration::from_secs(3), tr.next()).await,
+                    Ok(Some(Ok(_)))
+                )
+            {
+                cut = true;
+                break;
+            }
+        }
+        Some((cut, el))
+    } else {
+        None
+    };
+    let reach = grpc.is_ok() || ws.is_ok();
+    let pj = |r: &Result<(), crate::relay_net::client::ProbeFailure>| match r {
+        Ok(()) => jobj! { "ok": true, "kind": Value::Null, "detail": Value::Null },
+        Err(f) => jobj! { "ok": false, "kind": format!("{:?}", f.kind), "detail": f.detail },
+    };
+    if args.json {
+        let ij = idle.map(|(c, s)| jobj! { "cut": c, "after_secs": s });
+        crate::admin::print_json(
+            &jobj! { "target": shown, "secure": addr.is_secure(), "reachable": reach, "grpc": pj(&grpc), "ws": pj(&ws), "prefix_ok": prefix_ok, "recommended_transport": rec, "advice": advice, "idle": ij },
+        )?;
+    } else {
+        println!("target: {shown}\nsecure: {}", addr.is_secure());
+        for (n, r) in [("gRPC", &grpc), ("WebSocket", &ws)] {
+            match r {
+                Ok(()) => println!("{n}: ok"),
+                Err(f) => println!("{n}: failed ({:?}) {}", f.kind, f.detail),
+            }
+        }
+        println!("path prefix: {}", if prefix_ok { "ok" } else { "mismatch" });
+        println!(
+            "{}",
+            rec.map_or_else(
+                || "recommended: none — no binding works on this path".into(),
+                |t| format!("recommended t={t}")
+            )
+        );
+        advice.iter().for_each(|a| println!("advice: {a}"));
+        if let Some((cut, s)) = idle {
+            let m = if cut {
+                format!("the path cut the stream after about {s}s without heartbeats")
+            } else {
+                format!("survived {s}s without a cut (the bound)")
+            };
+            println!("idle measurement: {m}");
+        }
+    }
+    Ok(i32::from(!reach))
+}
+
+fn abs_path(p: &Path) -> Result<PathBuf> {
+    Ok(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(p)
+    })
+}
+pub(crate) fn absolutize(mut f: RelayFlags) -> Result<RelayFlags> {
+    if let Some(ca) = &f.relay_ca {
+        f.relay_ca = Some(abs_path(ca)?);
+    }
+    Ok(f)
+}
+pub(crate) fn settings(f: &RelayFlags) -> Result<Option<RelaySettings>> {
+    let Some(url) = &f.relay else { return Ok(None) };
+    parse_proxy_url(url).map_err(|e| anyhow::anyhow!("--relay: {e}"))?;
+    let extra_ca = f
+        .relay_ca
+        .as_deref()
+        .map(|ca| -> Result<PathBuf> {
+            let ca = abs_path(ca)?;
+            ensure!(
+                ca.is_file(),
+                "--relay-ca: {} is not a readable file",
+                ca.display()
+            );
+            Ok(ca)
+        })
+        .transpose()?;
+    let transport = f
+        .relay_transport
+        .as_deref()
+        .unwrap_or("auto")
+        .parse()
+        .map_err(|_| anyhow::anyhow!("--relay-transport must be auto, grpc, or ws"))?;
+    Ok(Some(RelaySettings {
+        proxy_url: url.trim().into(),
+        transport,
+        extra_ca,
+        ephemeral: f.relay_ephemeral,
+    }))
+}
+pub(crate) fn host_config(db: &str, f: &RelayFlags) -> RelayHostConfig {
+    let mut cfg = RelayHostConfig {
+        identity_path: daemon::paths(db).map(|p| p.relay_identity),
+        ..Default::default()
+    };
+    if let Some(s) = f.relay_heartbeat {
+        cfg.heartbeat = crate::relay_net::client::HeartbeatConfig::every(Duration::from_secs(s));
+    }
+    cfg
+}
+pub(crate) fn discovered(s: &RelaySettings, hb: Option<u64>) -> DiscoveredRelay {
+    DiscoveredRelay {
+        proxy_url: s.proxy_url.clone(),
+        transport: s.transport.as_str().into(),
+        ca: s.extra_ca.clone(),
+        ephemeral: s.ephemeral,
+        heartbeat_secs: hb,
+    }
+}
+pub(crate) fn restart_flags(exp: RelayFlags, old: Option<&DiscoveredRelay>) -> RelayFlags {
+    if exp.relay.is_some() {
+        return exp;
+    }
+    old.map_or(exp.clone(), |o| RelayFlags {
+        relay: Some(o.proxy_url.clone()),
+        relay_transport: Some(o.transport.clone()).filter(|t| t != "auto"),
+        relay_ca: o.ca.clone(),
+        relay_ephemeral: o.ephemeral,
+        relay_heartbeat: exp.relay_heartbeat.or(o.heartbeat_secs),
+        relay_quiet_link: false,
+    })
+}
+pub(crate) fn print_link(link: &str) {
+    eprintln!(
+        "{LINK_MARKER} {link}\nhya: the relay link is a secret: anyone holding it controls this backend (rotate it with `hya relay rotate`)"
+    );
+}
+
+pub(crate) async fn call(
+    url: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let mut req = client.request(method, format!("{url}{path}"));
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("call {url}{path}"))?;
+    let st = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    if !st.is_success() {
+        bail!(
+            "{}",
+            v["error"]["message"]
+                .as_str()
+                .map_or_else(|| format!("HTTP {st}"), str::to_owned)
+        );
+    }
+    Ok(v)
+}
+
+fn state_word(st: &Value) -> String {
+    st["state"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("RELAY_STATE_"))
+        .unwrap_or("DISCONNECTED")
+        .to_ascii_lowercase()
+}
+
+fn print_status(st: &Value) {
+    let word = state_word(st);
+    let txt = |k: &str| {
+        st[k]
+            .as_str()
+            .map(|v| crate::server::display_text(v).replace('\n', " "))
+            .filter(|v| !v.is_empty())
+    };
+    println!("relay {word}");
+    for (lbl, k) in [("proxy     ", "proxy"), ("room      ", "roomId")] {
+        if let Some(v) = txt(k) {
+            println!("  {lbl} {v}");
+        }
+    }
+    if let Some(l) = txt("redactedLink") {
+        println!("  link       {l}#… (secret part hidden: `hya relay link`)");
+    }
+    if let Some(t) = txt("transport") {
+        let b = match (txt("binding"), txt("bindingReason")) {
+            (Some(b), Some(r)) => format!(", using {b} ({r})"),
+            (Some(b), None) => format!(", using {b}"),
+            _ => String::new(),
+        };
+        println!("  transport  {t}{b}");
+    }
+    if let Some(s) = txt("connectedSince") {
+        println!("  since      {s}");
+    }
+    if word != "disconnected" {
+        let id = if st["ephemeral"].as_bool().unwrap_or(false) {
+            "ephemeral (the link dies with this connection)"
+        } else {
+            "persistent (<db>.relay-identity.json)"
+        };
+        println!(
+            "  streams    {}\n  identity   {id}",
+            st["activeStreams"].as_u64().unwrap_or(0)
+        );
+    }
+    if let Some(e) = txt("lastError") {
+        println!("  error      {e}");
+    }
+}
+
+pub(crate) async fn run_control(action: RelayCommand, db: &str) -> Result<()> {
+    let Some(found) = daemon::running(db).await else {
+        eprintln!("no hya server is running on {db}");
+        std::process::exit(1);
+    };
+    let u = found.url;
+    let (m, path, body, json_out, kind) = match action {
+        RelayCommand::Connect {
+            proxy_url,
+            transport,
+            ca,
+            ephemeral,
+            json,
+        } => {
+            let ca = ca
+                .as_deref()
+                .map(abs_path)
+                .transpose()?
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (
+                reqwest::Method::POST,
+                "/v2/relay/connect",
+                Some(
+                    jobj! { "proxyUrl": proxy_url, "transport": transport, "extraCaPath": ca, "ephemeral": ephemeral },
+                ),
+                json,
+                0u8,
+            )
+        }
+        RelayCommand::Disconnect(jf) => (
+            reqwest::Method::POST,
+            "/v2/relay/disconnect",
+            Some(json!({})),
+            jf.json,
+            1,
+        ),
+        RelayCommand::Status(jf) => (reqwest::Method::GET, "/v2/relay/status", None, jf.json, 2),
+        RelayCommand::Link(jf) => (reqwest::Method::GET, "/v2/relay/link", None, jf.json, 3),
+        RelayCommand::Rotate(jf) => (
+            reqwest::Method::POST,
+            "/v2/relay/rotate",
+            Some(json!({})),
+            jf.json,
+            4,
+        ),
+        _ => unreachable!(),
+    };
+    let v = match call(&u, m, path, body).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "hya relay: {}",
+                crate::server::display_text(&format!("{e:#}"))
+            );
+            std::process::exit(1);
+        }
+    };
+    if json_out {
+        println!("{v}");
+    } else {
+        match kind {
+            0 => {
+                print_status(&v["status"]);
+                println!("{LINK_MARKER} {}", v["link"].as_str().unwrap_or(""));
+                eprintln!(
+                    "hya: the relay link is a secret: anyone holding it controls this backend"
+                );
+            }
+            1 => println!("relay {}", state_word(&v)),
+            2 => print_status(&v),
+            3 => println!("{}", v["link"].as_str().unwrap_or("")),
+            _ => match v["link"].as_str().filter(|l| !l.is_empty()) {
+                Some(l) => {
+                    println!("{LINK_MARKER} {l}");
+                    eprintln!(
+                        "hya: rotated the relay key: every earlier link is revoked and open relay connections were closed"
+                    );
+                }
+                None => println!(
+                    "rotated the relay key (not connected to a relay: `hya relay connect <url>` prints the new link)"
+                ),
+            },
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_loopback_and_token_authorization() {
+        assert_eq!(
+            parse_listen("localhost:4001").unwrap().to_string(),
+            "127.0.0.1:4001"
+        );
+        assert!(
+            parse_listen("0.0.0.0:0")
+                .unwrap_err()
+                .to_string()
+                .contains("loopback")
+        );
+        let tok = "ab".repeat(32);
+        let head =
+            format!("GET /v2/health HTTP/1.1\r\nHost: x\r\nX-Hya-Bridge-Token: {tok}\r\n\r\n");
+        assert_eq!(
+            String::from_utf8(authorize(head.as_bytes(), &tok).unwrap()).unwrap(),
+            "GET /v2/health HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        assert!(authorize(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", &tok).is_none());
+    }
+}

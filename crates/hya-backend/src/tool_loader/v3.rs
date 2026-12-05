@@ -45,6 +45,8 @@ pub use host_services::{
     HOST_MESSAGE_BYTES, PreparedApi, PreparedApiReply, RUNTIME_HOST_INTERFACES, decode_v3_event,
     encode_v3_message, runtime_host_rpc, runtime_host_rpc_with_events, wire_model_ref,
 };
+#[cfg(unix)]
+pub(crate) use host_services::{event_kind as v3_event_kind, wire_finish_cause};
 pub use payload::Payload;
 #[cfg(unix)]
 pub use payload::{Attachment, Slab};

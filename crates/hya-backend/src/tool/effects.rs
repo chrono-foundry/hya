@@ -1,52 +1,72 @@
-//! Host-only scheduling metadata. Effect declarations never grant permission.
+use std::{
+    collections::BTreeSet,
+    io::ErrorKind,
+    os::unix::fs::MetadataExt as _,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
 use futures::future::BoxFuture;
-use std::collections::BTreeSet;
-use std::io;
-use std::os::unix::fs::MetadataExt as _;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-
 pub use hya_native_v3_wire::domain::effects::{EffectClass, EffectSelector, Exclusivity};
 use serde_json::Value;
 
-use crate::tool::ToolPermission;
-use crate::tool::path::{PatchHeader, absolutize, patch_targets, resolve_file};
-use crate::tool::project_scope::resolve_path;
+use crate::tool::{
+    ToolPermission,
+    path::{PatchHeader, absolutize, patch_targets, resolve_file},
+    project_scope::resolve_path,
+};
 
-/// A canonical file, directory subtree, or missing path. Inode identity
-/// links hard aliases, while the path identifies ancestor/descendant conflicts.
+pub type EffectsFn = Arc<dyn Fn(&Value, &Path) -> ToolCallEffects + Send + Sync>;
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ResourceKey {
-    /// Conservative recursive read covering every file target. A hardlink
-    /// or an ignore file can affect a search from outside its search root.
     WorkspaceTree,
-    /// A canonical filesystem target.
     Path(PathResource),
-    /// Bundle-resolved URI resource, keyed by its canonical URI.
     Uri(String),
 }
 
-/// Canonical path and inode information used when comparing file targets.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PathResource {
     path: PathBuf,
     inode: Option<(u64, u64)>,
     subtree: bool,
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolCallEffects {
+    pub effect_class: EffectClass,
+    pub read_set: BTreeSet<ResourceKey>,
+    pub write_set: BTreeSet<ResourceKey>,
+    pub exclusivity: Exclusivity,
+    pub barrier: bool,
+}
+pub struct Candidate<'a> {
+    pub input: &'a Value,
+    pub raw: Option<&'a str>,
+}
+pub struct ReportedEffects {
+    pub class: EffectClass,
+    pub exclusivity: Exclusivity,
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
+}
+
+pub trait EffectQuery: Send + Sync {
+    fn query<'a>(
+        &'a self,
+        wd: &'a Path,
+        c: &'a [Candidate<'a>],
+    ) -> BoxFuture<'a, Result<Vec<ReportedEffects>, crate::tool::ToolError>>;
+}
 
 impl ResourceKey {
-    /// Resolve a filesystem selector using the standard tools' lexical rules.
-    /// Existing directories cover their subtree. URI dispatch is unbounded.
-    #[must_use]
-    pub fn for_path(workdir: &Path, path: &str) -> Option<Self> {
+    pub fn for_path(wd: &Path, path: &str) -> Option<Self> {
         if path.is_empty() || path.contains("://") {
             return None;
         }
-        let path = resolve_path(&resolve_file(&absolutize(workdir), path)).ok()?;
+        let path = resolve_path(&resolve_file(&absolutize(wd), path)).ok()?;
         let (inode, subtree) = match path.metadata() {
-            Ok(metadata) => (Some((metadata.dev(), metadata.ino())), metadata.is_dir()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, false),
+            Ok(m) => (Some((m.dev(), m.ino())), m.is_dir()),
+            Err(e) if e.kind() == ErrorKind::NotFound => (None, false),
             Err(_) => return None,
         };
         Some(Self::Path(PathResource {
@@ -55,67 +75,34 @@ impl ResourceKey {
             subtree,
         }))
     }
-
-    /// Resolve a file or use the supplied canonical URI as an exact key.
-    pub fn for_target(workdir: &Path, target: &str) -> Option<Self> {
-        if let Some((scheme, rest)) = target.split_once("://") {
-            return (!scheme.is_empty() && !rest.is_empty()).then(|| Self::Uri(target.to_owned()));
+    pub fn for_target(wd: &Path, t: &str) -> Option<Self> {
+        if let Some((s, r)) = t.split_once("://") {
+            return (!s.is_empty() && !r.is_empty()).then(|| Self::Uri(t.into()));
         }
-        Self::for_path(workdir, target)
+        Self::for_path(wd, t)
     }
-
-    /// Whether this reservation covers the file at the target's canonical path.
     pub fn covers_file(&self, target: &Self) -> bool {
-        match (self, target) {
-            (Self::Path(root), Self::Path(file)) => {
-                root.path == file.path || (root.subtree && file.path.starts_with(&root.path))
+        matches!((self, target), (Self::Path(r), Self::Path(f)) if r.path == f.path || (r.subtree && f.path.starts_with(&r.path)))
+    }
+    pub fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Path(l), Self::Path(r)) => {
+                l.path == r.path
+                    || (l.inode.is_some() && l.inode == r.inode)
+                    || ((l.subtree || l.inode.is_none()) && r.path.starts_with(&l.path))
+                    || ((r.subtree || r.inode.is_none()) && l.path.starts_with(&r.path))
             }
+            (Self::WorkspaceTree, Self::Path(_) | Self::WorkspaceTree)
+            | (Self::Path(_), Self::WorkspaceTree) => true,
+            (Self::Uri(l), Self::Uri(r)) => l == r,
             _ => false,
         }
     }
-
-    /// Whether two resources can name the same file or interfere by changing
-    /// the directory structure needed to reach it.
-    #[must_use]
-    pub fn overlaps(&self, other: &Self) -> bool {
-        let (Self::Path(left), Self::Path(right)) = (self, other) else {
-            return match (self, other) {
-                (Self::WorkspaceTree, Self::Path(_) | Self::WorkspaceTree)
-                | (Self::Path(_), Self::WorkspaceTree) => true,
-                (Self::Uri(left), Self::Uri(right)) => left == right,
-                _ => false,
-            };
-        };
-        left.path == right.path
-            || (left.inode.is_some() && left.inode == right.inode)
-            || ((left.subtree || left.inode.is_none()) && right.path.starts_with(&left.path))
-            || ((right.subtree || right.inode.is_none()) && left.path.starts_with(&right.path))
-    }
-}
-
-/// Synchronously computed from the effective arguments and bound workdir.
-pub type EffectsFn = Arc<dyn Fn(&Value, &Path) -> ToolCallEffects + Send + Sync>;
-
-/// The read/write footprint and ordering requirements of one invocation.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ToolCallEffects {
-    /// Semantic effect class.
-    pub effect_class: EffectClass,
-    /// Filesystem resources read by the call.
-    pub read_set: BTreeSet<ResourceKey>,
-    /// Filesystem resources written by the call.
-    pub write_set: BTreeSet<ResourceKey>,
-    /// Whether the footprint permits concurrent execution.
-    pub exclusivity: Exclusivity,
-    /// Session- or turn-mutating call that must retain step order.
-    pub barrier: bool,
 }
 
 impl ToolCallEffects {
-    /// Create an empty footprint with the given class and exclusivity.
-    #[must_use]
     pub fn new(effect_class: EffectClass, exclusivity: Exclusivity) -> Self {
-        let barrier = matches!(effect_class, EffectClass::SessionControl);
+        let barrier = effect_class == EffectClass::SessionControl;
         Self {
             effect_class,
             read_set: BTreeSet::new(),
@@ -128,17 +115,11 @@ impl ToolCallEffects {
             barrier,
         }
     }
-
-    /// Create a concurrent read declaration with no filesystem targets.
-    #[must_use]
     pub fn read_only() -> Self {
         Self::new(EffectClass::ReadOnly, Exclusivity::Concurrent)
     }
-
-    /// Supply conservative effects for an unannotated tool.
-    #[must_use]
-    pub fn for_permission(permission: ToolPermission) -> Self {
-        match permission {
+    pub fn for_permission(p: ToolPermission) -> Self {
+        match p {
             ToolPermission::ReadOnly => Self::read_only(),
             ToolPermission::Task => Self::new(EffectClass::SessionControl, Exclusivity::Exclusive),
             ToolPermission::Mcp => Self::new(EffectClass::NetworkExternal, Exclusivity::Exclusive),
@@ -147,178 +128,104 @@ impl ToolCallEffects {
             }
         }
     }
-
-    /// Whether these calls require serialization. Read footprints may overlap.
-    #[must_use]
-    pub fn conflicts_with(&self, other: &Self) -> bool {
+    pub fn conflicts_with(&self, o: &Self) -> bool {
+        let hit = |a: &BTreeSet<ResourceKey>, b: &BTreeSet<ResourceKey>| {
+            a.iter().any(|x| b.iter().any(|y| x.overlaps(y)))
+        };
         self.barrier
-            || other.barrier
+            || o.barrier
             || self.exclusivity == Exclusivity::Exclusive
-            || other.exclusivity == Exclusivity::Exclusive
-            || self.write_set.iter().any(|write| {
-                other
-                    .read_set
-                    .iter()
-                    .chain(&other.write_set)
-                    .any(|key| write.overlaps(key))
-            })
-            || other
-                .write_set
-                .iter()
-                .any(|write| self.read_set.iter().any(|read| write.overlaps(read)))
+            || o.exclusivity == Exclusivity::Exclusive
+            || hit(&self.write_set, &o.read_set)
+            || hit(&self.write_set, &o.write_set)
+            || hit(&o.write_set, &self.read_set)
     }
-
-    /// Evaluate selectors against the effective input and workspace.
-    #[must_use]
-    pub fn from_selector(selector: &EffectSelector, input: &Value, workdir: &Path) -> Self {
-        let exclusivity = match selector.effect_class {
-            EffectClass::ReadOnly if selector.write_set.is_empty() => Exclusivity::Concurrent,
-            EffectClass::WorkspaceWrite if !selector.write_set.is_empty() => {
+    pub fn from_selector(sel: &EffectSelector, input: &Value, wd: &Path) -> Self {
+        let excl = match (sel.exclusivity, sel.effect_class) {
+            (Some(Exclusivity::Exclusive), _) => Exclusivity::Exclusive,
+            (_, EffectClass::ReadOnly) if sel.write_set.is_empty() => Exclusivity::Concurrent,
+            (_, EffectClass::WorkspaceWrite) if !sel.write_set.is_empty() => {
                 Exclusivity::Concurrent
             }
             _ => Exclusivity::Exclusive,
         };
-        let exclusivity = if selector.exclusivity == Some(Exclusivity::Exclusive) {
-            Exclusivity::Exclusive
-        } else {
-            exclusivity
-        };
-        let mut effects = Self::new(selector.effect_class, exclusivity);
-        for pointer in &selector.read_set {
-            effects = effects.with_path(
-                workdir,
-                input.pointer(pointer).and_then(Value::as_str),
-                true,
-                false,
-            );
+        let mut eff = Self::new(sel.effect_class, excl);
+        for (set, r, w) in [(&sel.read_set, true, false), (&sel.write_set, false, true)] {
+            for p in set {
+                eff = eff.with_path(wd, input.pointer(p).and_then(Value::as_str), r, w);
+            }
         }
-        for pointer in &selector.write_set {
-            effects = effects.with_path(
-                workdir,
-                input.pointer(pointer).and_then(Value::as_str),
-                false,
-                true,
-            );
-        }
-        effects
+        eff
     }
-
-    /// Add a bounded target. A missing or unresolvable selector requires
-    /// exclusive execution.
-    #[must_use]
-    pub fn with_path(
-        mut self,
-        workdir: &Path,
-        path: Option<&str>,
-        read: bool,
-        write: bool,
-    ) -> Self {
-        if let Some(key) = path.and_then(|path| ResourceKey::for_path(workdir, path)) {
-            if read {
-                self.read_set.insert(key.clone());
+    pub fn with_path(mut self, wd: &Path, path: Option<&str>, read: bool, write: bool) -> Self {
+        match path.and_then(|p| ResourceKey::for_path(wd, p)) {
+            Some(k) => {
+                if read {
+                    self.read_set.insert(k.clone());
+                }
+                if write {
+                    self.write_set.insert(k);
+                }
             }
-            if write {
-                self.write_set.insert(key);
-            }
-        } else {
-            self.exclusivity = Exclusivity::Exclusive;
+            None => self.exclusivity = Exclusivity::Exclusive,
         }
         self
     }
 }
 
-/// Classify the ABI v2 coding bundle's multi-file patch operation.
-#[must_use]
-pub fn apply_patch_effects(input: &Value, workdir: &Path) -> ToolCallEffects {
-    let mut effects = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent);
+pub fn apply_patch_effects(input: &Value, wd: &Path) -> ToolCallEffects {
+    let mut eff = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent);
     let Some(targets) = patch_targets(input) else {
-        effects.exclusivity = Exclusivity::Exclusive;
-        return effects;
+        eff.exclusivity = Exclusivity::Exclusive;
+        return eff;
     };
     for (kind, path) in targets {
-        let components = Path::new(path).components();
-        let valid = components
-            .clone()
-            .any(|part| matches!(part, Component::Normal(_)))
-            && !components.clone().any(|part| part == Component::ParentDir);
-        let reads_source = matches!(kind, PatchHeader::Update | PatchHeader::Delete);
-        effects = effects.with_path(workdir, valid.then_some(path), reads_source, true);
-        // A move or delete can unlink a leaf symlink as well as access its target.
-        if reads_source && workdir.join(path).is_symlink() {
-            effects.exclusivity = Exclusivity::Exclusive;
+        let p = Path::new(path);
+        let valid = p.components().any(|c| matches!(c, Component::Normal(_)))
+            && !p.components().any(|c| c == Component::ParentDir);
+        let reads = matches!(kind, PatchHeader::Update | PatchHeader::Delete);
+        eff = eff.with_path(wd, valid.then_some(path), reads, true);
+        if reads && wd.join(path).is_symlink() {
+            eff.exclusivity = Exclusivity::Exclusive;
         }
     }
-    effects
+    eff
 }
 
-/// Compute the filesystem effects of a grep call. Recursive searches can
-/// observe writes outside the scan root through aliases and ignore rules.
-#[must_use]
-pub fn grep_effects(input: &Value, workdir: &Path) -> ToolCallEffects {
-    let mut effects = ToolCallEffects::read_only();
+pub fn grep_effects(input: &Value, wd: &Path) -> ToolCallEffects {
+    let mut eff = ToolCallEffects::read_only();
     match input
         .get("path")
         .map_or(Some("."), Value::as_str)
-        .and_then(|path| ResourceKey::for_path(workdir, path))
+        .and_then(|p| ResourceKey::for_path(wd, p))
     {
-        Some(ResourceKey::Path(path)) if path.subtree => {
-            effects.read_set.insert(ResourceKey::WorkspaceTree);
+        Some(ResourceKey::Path(p)) if p.subtree => {
+            eff.read_set.insert(ResourceKey::WorkspaceTree);
         }
-        Some(key) => {
-            effects.read_set.insert(key);
+        Some(k) => {
+            eff.read_set.insert(k);
         }
-        None => effects.exclusivity = Exclusivity::Exclusive,
+        None => eff.exclusivity = Exclusivity::Exclusive,
     }
-    effects
-}
-
-/// One argument set as seen by a native effects query.
-pub struct Candidate<'a> {
-    /// Effective, validated host arguments.
-    pub input: &'a Value,
-    /// Original UTF-8 JSON when the arguments were preserved.
-    pub raw: Option<&'a str>,
-}
-
-/// Paths and URI keys reported by a native tool before dispatch.
-pub struct ReportedEffects {
-    /// Classification of the invocation.
-    pub class: EffectClass,
-    /// Requested execution ordering.
-    pub exclusivity: Exclusivity,
-    /// Targets read by the tool.
-    pub reads: Vec<String>,
-    /// Targets changed by the tool.
-    pub writes: Vec<String>,
+    eff
 }
 
 impl ReportedEffects {
-    /// Resolve file identities at each scheduling epoch.
-    pub fn resolve(&self, workdir: &Path) -> ToolCallEffects {
-        let mut effects = ToolCallEffects::new(self.class, self.exclusivity);
+    pub fn resolve(&self, wd: &Path) -> ToolCallEffects {
+        let mut eff = ToolCallEffects::new(self.class, self.exclusivity);
         for (targets, read) in [(&self.reads, true), (&self.writes, false)] {
-            for target in targets {
-                if let Some(key) = ResourceKey::for_target(workdir, target) {
-                    if read {
-                        effects.read_set.insert(key);
-                    } else {
-                        effects.write_set.insert(key);
+            for t in targets {
+                match ResourceKey::for_target(wd, t) {
+                    Some(k) if read => {
+                        eff.read_set.insert(k);
                     }
-                } else {
-                    effects.exclusivity = Exclusivity::Exclusive;
+                    Some(k) => {
+                        eff.write_set.insert(k);
+                    }
+                    None => eff.exclusivity = Exclusivity::Exclusive,
                 }
             }
         }
-        effects
+        eff
     }
-}
-
-/// Optional host-only query attached to a native registration.
-pub trait EffectQuery: Send + Sync {
-    /// Compute footprints in candidate order without executing the calls.
-    fn query<'a>(
-        &'a self,
-        workdir: &'a Path,
-        candidates: &'a [Candidate<'a>],
-    ) -> BoxFuture<'a, Result<Vec<ReportedEffects>, crate::tool::ToolError>>;
 }

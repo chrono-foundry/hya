@@ -50,7 +50,6 @@ async fn splice_through(address: &RelayAddress, transports: &[Transport]) -> Vec
 const ALL: [Transport; 3] = [Transport::Auto, Transport::Grpc, Transport::Ws];
 
 // (a) An h2c-capable reverse proxy passes both bindings; auto picks gRPC.
-#[tokio::test]
 async fn a_h2c_hop_carries_both_bindings_and_auto_picks_grpc() {
     let relay = Relay::start(support::relay_config()).await;
     let hop = HttpHop::start(relay.addr, HttpHopOptions::default()).await;
@@ -63,7 +62,6 @@ async fn a_h2c_hop_carries_both_bindings_and_auto_picks_grpc() {
 
 // (b) TLS on the relay with a private CA: SNI = link host, ALPN h2 for gRPC
 // and http/1.1 for WebSocket.
-#[tokio::test]
 async fn b_tls_with_an_extra_ca_carries_both_bindings() {
     let tls = TestTls::new();
     let relay = Relay::start(support::relay_config().tls(tls.files.clone())).await;
@@ -92,7 +90,6 @@ async fn b_tls_with_an_extra_ca_carries_both_bindings() {
 
 // (c) An HTTP/1.1-only hop that forwards WebSocket upgrades but not HTTP/2:
 // auto classifies gRPC as broken and lands on WebSocket.
-#[tokio::test]
 async fn c_http1_only_hop_makes_auto_use_websocket() {
     let relay = Relay::start(support::relay_config()).await;
     let hop = HttpHop::start(
@@ -121,7 +118,6 @@ async fn c_http1_only_hop_makes_auto_use_websocket() {
 
 // (d) An h2 hop that strips trailers: the gRPC status never arrives, so the
 // probe classifies gRPC as broken and auto uses WebSocket.
-#[tokio::test]
 async fn d_trailer_stripping_hop_makes_auto_use_websocket() {
     let relay = Relay::start(support::relay_config()).await;
     let hop = HttpHop::start(
@@ -154,7 +150,6 @@ const IDLE_CUT: Duration = Duration::from_millis(120);
 
 // (e) A hop that cuts connections idle for N ms: heartbeats keep both the
 // control stream and an idle data stream alive for several N.
-#[tokio::test]
 async fn e_heartbeats_keep_streams_alive_through_an_idle_cutting_hop() {
     let relay = Relay::start(support::relay_config()).await;
     let hop = TcpHop::start(
@@ -194,7 +189,6 @@ async fn e_heartbeats_keep_streams_alive_through_an_idle_cutting_hop() {
 }
 
 // (e') Control: without heartbeats the same hop does cut an idle stream.
-#[tokio::test]
 async fn e_without_heartbeats_the_idle_cut_happens() {
     let relay = Relay::start(support::relay_config()).await;
     let hop = TcpHop::start(
@@ -247,7 +241,6 @@ const MAX_DURATION: Duration = Duration::from_millis(200);
 
 // (f) A hop that cuts every connection after N ms: the reconnect policy
 // re-registers the host, and new opens succeed after each cut.
-#[tokio::test]
 async fn f_the_host_re_registers_after_max_duration_cuts() {
     let relay = Relay::start(support::relay_config()).await;
     let hop = TcpHop::start(
@@ -294,7 +287,6 @@ async fn f_the_host_re_registers_after_max_duration_cuts() {
 }
 
 // (g) A hop that routes only a path prefix to the relay.
-#[tokio::test]
 async fn g_prefix_routing_hop_carries_both_bindings() {
     let relay = Relay::start(support::relay_config().path_prefix("/relay").unwrap()).await;
     let hop = HttpHop::start(
@@ -320,7 +312,6 @@ async fn g_prefix_routing_hop_carries_both_bindings() {
 }
 
 // (h) A hop that rewrites Host / :authority: nothing depends on it.
-#[tokio::test]
 async fn h_host_rewriting_hop_carries_both_bindings() {
     let relay = Relay::start(support::relay_config()).await;
     let hop = HttpHop::start(
@@ -374,7 +365,6 @@ async fn j_cloudflare_accountless_tunnel_uses_websocket_and_heartbeats() {
 }
 
 // (i) Plaintext `hya+insecure://` straight to the relay (the tailnet shape).
-#[tokio::test]
 async fn i_insecure_link_direct_carries_both_bindings() {
     let relay = Relay::start(support::relay_config()).await;
     let identity = Identity::new(6);
@@ -404,4 +394,26 @@ async fn i_insecure_link_direct_carries_both_bindings() {
         assert_eq!(opener.binding().await.unwrap().binding, expected, "t={t}");
     }
     relay.stop().await;
+}
+
+#[tokio::test]
+async fn conformance_direct_h2c_tls_prefix_and_host_rewrite() {
+    a_h2c_hop_carries_both_bindings_and_auto_picks_grpc().await;
+    b_tls_with_an_extra_ca_carries_both_bindings().await;
+    g_prefix_routing_hop_carries_both_bindings().await;
+    h_host_rewriting_hop_carries_both_bindings().await;
+    i_insecure_link_direct_carries_both_bindings().await;
+}
+
+#[tokio::test]
+async fn conformance_http1_and_trailer_stripping_fallback_to_ws() {
+    c_http1_only_hop_makes_auto_use_websocket().await;
+    d_trailer_stripping_hop_makes_auto_use_websocket().await;
+}
+
+#[tokio::test]
+async fn conformance_idle_cut_heartbeats_and_reconnect() {
+    e_heartbeats_keep_streams_alive_through_an_idle_cutting_hop().await;
+    e_without_heartbeats_the_idle_cut_happens().await;
+    f_the_host_re_registers_after_max_duration_cuts().await;
 }

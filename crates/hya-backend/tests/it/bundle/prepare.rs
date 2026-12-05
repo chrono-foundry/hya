@@ -126,6 +126,49 @@ fn legacy_fields_source(agent_fields: &str, process_fields: &str) -> BundleSourc
 }
 
 #[test]
+fn prepare_determinism_markdown_and_version_refs() {
+    deterministic_prepare_normalized_paths_directory_reader_and_process_digest();
+    single_markdown_bundle_filename_markers_and_explicit_prompt();
+    resolves_hya_and_legacy_backend_version_references_in_bundle_source();
+}
+
+#[test]
+fn prepare_agents_fields_and_mixed_catalogs() {
+    old_agent_bundle_kind_agentless_multi_agent_and_mixed_catalog();
+    agent_set_determinism_private_flag_and_rejections();
+    manifest_fields_advertise_timeout_handoff_and_legacy_bytes_parity();
+}
+
+#[test]
+fn prepared_decode_integrity_and_digest_parity() {
+    prepared_catalog_round_trips_rejects_tampered_bytes_and_v1_format();
+    prepared_decode_rejects_forged_singular_content_noncanonical_and_unknown_fields();
+    prepared_decode_revalidates_resource_and_hook_references();
+    streaming_prepared_bundle_digest_and_manifest_stripping_parity();
+}
+
+#[test]
+fn prepare_process_and_library_extensions() {
+    manifest_extensions_process_prepare_round_trip_and_reject_invalid();
+    process_resources_executables_libraries_and_support_files_round_trip();
+    library_and_process_extensions_sort_by_local_id_and_admit_router_hooks();
+}
+
+#[test]
+fn prepare_mcp_schemas_check_and_skills() {
+    manifest_mcp_resources_prepare_round_trip_and_validate_shape();
+    manifest_schemas_prepare_round_trip_and_reject_invalid();
+    manifest_self_check_prepares_with_default_timeout_and_rejects_invalid();
+    static_skill_round_trips_and_malformed_declarations_are_rejected();
+}
+
+#[test]
+fn prepare_tui_assets_and_removed_keys() {
+    tui_manifest_validation_canonicalization_and_compatibility();
+    removed_channels_key_is_rejected_and_templates_are_assets();
+    workflow_sources_prepare_as_plain_assets_and_the_workflow_key_is_unknown();
+}
+
 fn old_agent_bundle_kind_agentless_multi_agent_and_mixed_catalog() {
     let old = prepare_package(BundleSource::new(
         "old-agent-bundle",
@@ -193,7 +236,6 @@ fn old_agent_bundle_kind_agentless_multi_agent_and_mixed_catalog() {
     ));
 }
 
-#[test]
 fn static_skill_round_trips_and_malformed_declarations_are_rejected() {
     let prepared = prepare_package(BundleSource::new(
         "plugin-skill",
@@ -225,7 +267,6 @@ fn static_skill_round_trips_and_malformed_declarations_are_rejected() {
     }
 }
 
-#[test]
 fn deterministic_prepare_normalized_paths_directory_reader_and_process_digest() {
     let forward = prepare_package(agent_source("a", "hya/alpha", "alpha", false)).expect("fwd");
     let reverse = prepare_package(agent_source("a", "hya/alpha", "alpha", true)).expect("rev");
@@ -265,7 +306,6 @@ fn deterministic_prepare_normalized_paths_directory_reader_and_process_digest() 
     );
 }
 
-#[test]
 fn workflow_sources_prepare_as_plain_assets_and_the_workflow_key_is_unknown() {
     let prepared = prepare_package(workflow_asset_source()).expect("asset bundle prepares");
     let doc: serde_json::Value = serde_json::from_slice(prepared.bytes()).expect("JSON");
@@ -303,7 +343,6 @@ fn workflow_sources_prepare_as_plain_assets_and_the_workflow_key_is_unknown() {
     assert!(detail.contains("unknown field `workflow`"), "{detail}");
 }
 
-#[test]
 fn prepared_catalog_round_trips_rejects_tampered_bytes_and_v1_format() {
     let prepared =
         prepare_package(agent_source("alpha", "hya/alpha", "alpha", false)).expect("prep");
@@ -331,7 +370,6 @@ fn prepared_catalog_round_trips_rejects_tampered_bytes_and_v1_format() {
     );
 }
 
-#[test]
 fn prepared_decode_rejects_forged_singular_content_noncanonical_and_unknown_fields() {
     let prepared =
         prepare_package(agent_source("alpha", "hya/alpha", "alpha", false)).expect("prep");
@@ -400,7 +438,6 @@ fn prepared_decode_rejects_forged_singular_content_noncanonical_and_unknown_fiel
     );
 }
 
-#[test]
 fn prepared_decode_revalidates_resource_and_hook_references() {
     let prepared =
         prepare_package(agent_source("alpha", "hya/alpha", "alpha", false)).expect("prep");
@@ -478,7 +515,6 @@ fn prepared_decode_revalidates_resource_and_hook_references() {
     );
 }
 
-#[test]
 fn manifest_schemas_prepare_round_trip_and_reject_invalid() {
     let prepared = prepare_package(schema_bundle(Some(
         "schemas:\n  - scheme: kv\n    tool: query\n    writable: true\n  - scheme: db\n    tool: query\n    writable: false\n",
@@ -531,7 +567,6 @@ fn manifest_schemas_prepare_round_trip_and_reject_invalid() {
     ));
 }
 
-#[test]
 fn manifest_extensions_process_prepare_round_trip_and_reject_invalid() {
     let prepared = prepare_package(process_bundle(Some(
         "  kind: js\n  mode: process\n  command: [bun, run, extensions/runtime.ts]\n",
@@ -567,7 +602,6 @@ fn manifest_extensions_process_prepare_round_trip_and_reject_invalid() {
     ));
 }
 
-#[test]
 fn manifest_mcp_resources_prepare_round_trip_and_validate_shape() {
     let prepared = prepare_package(mcp_bundle(
         "    - id: vecdb\n      path: mcp/vecdb.json\n    - id: remote\n      path: mcp/remote.json\n",
@@ -641,7 +675,6 @@ fn manifest_mcp_resources_prepare_round_trip_and_validate_shape() {
     }
 }
 
-#[test]
 fn manifest_self_check_prepares_with_default_timeout_and_rejects_invalid() {
     let prepared = prepare_package(BundleSource::new(
         "self-check",
@@ -672,7 +705,6 @@ fn manifest_self_check_prepares_with_default_timeout_and_rejects_invalid() {
     }
 }
 
-#[test]
 fn single_markdown_bundle_filename_markers_and_explicit_prompt() {
     let markers = "kind: Bundle\nschema_version: 2\nidentity:\n  id: hya/markdown\n  version: 1.0.0\n  publisher: hya\nagents:\n  - id: markdown-lead\n    role: main";
     let md = |fm: &str, name: &str| {
@@ -724,7 +756,6 @@ fn single_markdown_bundle_filename_markers_and_explicit_prompt() {
     assert_eq!(agent.prompt_source.as_deref(), Some("prompts/alpha.md"));
 }
 
-#[test]
 fn agent_set_determinism_private_flag_and_rejections() {
     let src = |agents: &str, extra: &str| {
         BundleSource::new(
@@ -806,7 +837,6 @@ fn agent_set_determinism_private_flag_and_rejections() {
 /// A top-level `channels:` is rejected by name, in a source and in a
 /// prepared document an older build wrote; templates are plain
 /// `channels/<id>.yaml` assets.
-#[test]
 fn removed_channels_key_is_rejected_and_templates_are_assets() {
     let manifest = "kind: Bundle\nschema_version: 2\nidentity: { id: acme/team, version: 1.0.0, publisher: acme }\nchannels:\n  - { id: unit, kind: unit, participants: [{ kind: role, role: unit_leader }], capabilities: [send], scope: unit, retention: team_session }\n";
     let removed = prepare_package(BundleSource::new(
@@ -850,7 +880,6 @@ fn removed_channels_key_is_rejected_and_templates_are_assets() {
     assert!(stale.to_string().contains("reinstall"), "{stale}");
 }
 
-#[test]
 fn manifest_fields_advertise_timeout_handoff_and_legacy_bytes_parity() {
     // Existing prepared catalog bytes & digest decode compatibly.
     let legacy_bytes = include_bytes!("../../fixtures/bundle/legacy_manifest.json");
@@ -930,7 +959,6 @@ fn manifest_fields_advertise_timeout_handoff_and_legacy_bytes_parity() {
     }
 }
 
-#[test]
 fn process_resources_executables_libraries_and_support_files_round_trip() {
     // 1. Process hooks + declared support assets.
     let proc_src = BundleSource::new(
@@ -1035,7 +1063,6 @@ fn process_resources_executables_libraries_and_support_files_round_trip() {
     );
 }
 
-#[test]
 fn library_and_process_extensions_sort_by_local_id_and_admit_router_hooks() {
     let src = BundleSource::new(
         "lib-order",
@@ -1094,7 +1121,6 @@ fn library_and_process_extensions_sort_by_local_id_and_admit_router_hooks() {
     assert!(prepare_package(router_src("")).is_err());
 }
 
-#[test]
 fn tui_manifest_validation_canonicalization_and_compatibility() {
     let tui_src = |tui: &str, entry_path: &str| {
         let runtime_line = if entry_path.ends_with(".ts") || entry_path.ends_with(".js") {
@@ -1224,7 +1250,6 @@ fn tui_manifest_validation_canonicalization_and_compatibility() {
     }
 }
 
-#[test]
 fn resolves_hya_and_legacy_backend_version_references_in_bundle_source() {
     for reference in ["hya", "backend"] {
         let prepared = prepare_package(BundleSource::new(
@@ -1241,7 +1266,6 @@ fn resolves_hya_and_legacy_backend_version_references_in_bundle_source() {
     }
 }
 
-#[test]
 fn streaming_prepared_bundle_digest_and_manifest_stripping_parity() {
     fn reference_bundle_digest(bundle: &hya_backend::bundle::Bundle) -> String {
         let mut value = serde_json::to_value(bundle).expect("to_value");

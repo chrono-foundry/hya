@@ -60,7 +60,6 @@ fn ctx_with(session: SessionId) -> ToolCtx {
     ctx
 }
 
-#[tokio::test]
 async fn project_descriptor_spawns_relative_command_with_inherited_env() {
     let plugin_dir = std::env::temp_dir().join(format!(
         "hya-plugin-connect-in-{}-{}",
@@ -126,7 +125,6 @@ async fn project_descriptor_spawns_relative_command_with_inherited_env() {
 
 /// A crashed plugin respawns in the same directory it was first spawned in,
 /// so a relative command keeps resolving after a restart.
-#[tokio::test]
 async fn a_respawned_plugin_keeps_its_given_cwd() {
     let plugin_dir = std::env::temp_dir().join(format!(
         "hya-plugin-respawn-in-{}-{}",
@@ -177,4 +175,10 @@ async fn a_respawned_plugin_keeps_its_given_cwd() {
     );
 
     let _ = std::fs::remove_dir_all(plugin_dir);
+}
+
+#[tokio::test]
+async fn project_descriptor_cwd_env_and_respawn() {
+    project_descriptor_spawns_relative_command_with_inherited_env().await;
+    a_respawned_plugin_keeps_its_given_cwd().await;
 }

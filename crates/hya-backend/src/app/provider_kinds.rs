@@ -1,18 +1,19 @@
-//! Provider kinds the runtime routes: the core OpenAI-compatible kind plus
-//! the kinds every enabled installed provider bundle registers.
+//! Provider kinds the runtime routes: core OpenAI-compatible plus enabled native bundles.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use crate::app::installed_bundle_refresh::{ActiveBundles, resolve_active_bundles};
+#[cfg(unix)]
+use crate::app::native_v3::{Negotiated, descriptor_cache};
 use crate::bundle::{
     BuiltinBundleSelection, Bundle, PreparedNativeCapability, PreparedRuntimeKind,
 };
+use crate::provider::http::host_codec::HostProtocol;
 use crate::provider::{
     KindConflict, Protocol, ProviderKindEntry, ProviderKinds as AbiProviderKinds,
-    http::host_codec::HostProtocol,
 };
 
-/// Host provider publication. ABI v2 kinds and v3 codec state are registered
-/// together without extending the lockstep provider registry.
 #[derive(Clone)]
 pub struct ProviderKinds {
     kinds: AbiProviderKinds,
@@ -20,19 +21,17 @@ pub struct ProviderKinds {
     codecs: BTreeMap<String, Arc<dyn HostProtocol>>,
     bundles: BTreeMap<String, Arc<BundleKinds>>,
 }
-
 #[cfg(unix)]
 pub(crate) struct NativeKind {
     pub(crate) entry: ProviderKindEntry,
     pub(crate) codec: Arc<dyn HostProtocol>,
     pub(crate) aliases: Vec<String>,
 }
-
 pub(crate) struct BundleKinds {
     #[cfg(unix)]
     digest: String,
     #[cfg(unix)]
-    pub(crate) generation: Arc<crate::app::native_v3::Negotiated>,
+    pub(crate) generation: Arc<Negotiated>,
     #[cfg(unix)]
     official: bool,
 }
@@ -45,14 +44,21 @@ impl std::fmt::Debug for ProviderKinds {
 
 impl std::ops::Deref for ProviderKinds {
     type Target = AbiProviderKinds;
-
     fn deref(&self) -> &Self::Target {
         &self.kinds
     }
 }
 
+fn conflict(src: &str, name: &str, existing: &str) -> KindConflict {
+    KindConflict {
+        what: "kind",
+        name: name.into(),
+        bundle: src.into(),
+        existing: existing.into(),
+    }
+}
+
 impl ProviderKinds {
-    /// Core provider kinds without installed bundles.
     #[must_use]
     pub fn core() -> Self {
         Self {
@@ -63,99 +69,79 @@ impl ProviderKinds {
         }
     }
 
-    /// Register an in-process provider kind.
-    pub fn register(&mut self, source: &str, entry: ProviderKindEntry) -> Result<(), KindConflict> {
-        for label in
+    pub fn register(&mut self, src: &str, entry: ProviderKindEntry) -> Result<(), KindConflict> {
+        for l in
             std::iter::once(entry.protocol.kind()).chain(entry.protocol.aliases().iter().copied())
         {
-            if let Some(existing) = self.aliases.get(label) {
-                return Err(conflict(source, label, existing));
+            if let Some(ex) = self.aliases.get(l) {
+                return Err(conflict(src, l, ex));
             }
         }
-        self.kinds.register(source, entry)
+        self.kinds.register(src, entry)
     }
 
     #[cfg(unix)]
-    fn register_host_codec(
-        &mut self,
-        source: &str,
-        entry: ProviderKindEntry,
-        codec: Arc<dyn HostProtocol>,
-        aliases: &[String],
-    ) -> Result<(), KindConflict> {
-        let kind = entry.protocol.kind().to_owned();
+    fn register_host(&mut self, src: &str, k: &NativeKind) -> Result<(), KindConflict> {
+        let kind = k.entry.protocol.kind().to_owned();
         let mut seen = std::collections::HashSet::from([kind.as_str()]);
-        for label in aliases {
-            if !seen.insert(label.as_str()) {
-                return Err(conflict(source, label, source));
+        for l in &k.aliases {
+            if !seen.insert(l.as_str()) {
+                return Err(conflict(src, l, src));
             }
-            if let Some(existing) = self.protocol(label) {
-                return Err(conflict(source, label, existing.kind()));
+            if let Some(ex) = self.protocol(l) {
+                return Err(conflict(src, l, ex.kind()));
             }
         }
-        self.register(source, entry)?;
-        for label in aliases {
-            self.aliases.insert(label.clone(), kind.clone());
-        }
-        self.codecs.insert(kind, codec);
+        self.register(src, k.entry.clone())?;
+        self.aliases
+            .extend(k.aliases.iter().map(|l| (l.clone(), kind.clone())));
+        self.codecs.insert(kind, k.codec.clone());
         Ok(())
     }
 
-    fn canonical<'a>(&'a self, label: &'a str) -> &'a str {
+    fn canon<'a>(&'a self, label: &'a str) -> &'a str {
         self.aliases.get(label).map_or(label, String::as_str)
     }
 
-    /// Protocol facts for a registered kind or alias.
-    #[must_use]
-    pub(crate) fn protocol(&self, label: &str) -> Option<&Arc<dyn Protocol>> {
-        self.kinds.protocol(self.canonical(label))
+    pub(crate) fn protocol(&self, l: &str) -> Option<&Arc<dyn Protocol>> {
+        self.kinds.protocol(self.canon(l))
     }
 
-    /// Async wire codec of a negotiated v3 kind.
-    #[must_use]
-    pub(crate) fn host_codec(&self, label: &str) -> Option<&Arc<dyn HostProtocol>> {
-        self.codecs.get(self.canonical(label))
+    pub(crate) fn host_codec(&self, l: &str) -> Option<&Arc<dyn HostProtocol>> {
+        self.codecs.get(self.canon(l))
     }
 
-    /// Whether the kind or alias has a registered OAuth flow.
-    #[must_use]
-    pub(crate) fn supports_oauth(&self, label: &str) -> bool {
-        self.kinds.supports_oauth(self.canonical(label))
+    pub(crate) fn supports_oauth(&self, l: &str) -> bool {
+        self.kinds.supports_oauth(self.canon(l))
     }
 
-    /// Every accepted kind or alias, sorted by label.
     pub(crate) fn labels(&self) -> impl Iterator<Item = &str> {
-        let mut labels = self
+        let mut v: Vec<_> = self
             .kinds
             .labels()
             .chain(self.aliases.keys().map(String::as_str))
-            .collect::<Vec<_>>();
-        labels.sort_unstable();
-        labels.into_iter()
+            .collect();
+        v.sort_unstable();
+        v.into_iter()
     }
 
     #[cfg(unix)]
-    pub(crate) fn preloaded(
-        &self,
-        bundle: &Bundle,
-        official: bool,
-    ) -> Option<Arc<crate::app::native_v3::Negotiated>> {
-        let loaded = self.bundles.get(&bundle.identity().id)?;
-        (loaded.digest == bundle.digest() && loaded.official == official)
-            .then(|| Arc::clone(&loaded.generation))
+    pub(crate) fn preloaded(&self, b: &Bundle, official: bool) -> Option<Arc<Negotiated>> {
+        let l = self.bundles.get(&b.identity().id)?;
+        (l.digest == b.digest() && l.official == official).then(|| Arc::clone(&l.generation))
     }
 
     pub(crate) fn replacement(
         &self,
         bundles: BTreeMap<String, Arc<BundleKinds>>,
     ) -> Result<Option<Self>, KindConflict> {
-        if bundles.len() == self.bundles.len()
-            && bundles.iter().all(|(id, next)| {
+        let same = bundles.len() == self.bundles.len()
+            && bundles.iter().all(|(id, n)| {
                 self.bundles
                     .get(id)
-                    .is_some_and(|old| BundleKinds::same_generation(old, next))
-            })
-        {
+                    .is_some_and(|o| BundleKinds::same_gen(o, n))
+            });
+        if same {
             return Ok(None);
         }
         Self::from_bundles(bundles).map(Some)
@@ -165,8 +151,8 @@ impl ProviderKinds {
         bundles: BTreeMap<String, Arc<BundleKinds>>,
     ) -> Result<Self, KindConflict> {
         let mut kinds = Self::core();
-        for (id, bundle) in &bundles {
-            bundle.mount(&mut kinds, id)?;
+        for (id, b) in &bundles {
+            b.mount(&mut kinds, id)?;
         }
         kinds.bundles = bundles;
         Ok(kinds)
@@ -174,37 +160,33 @@ impl ProviderKinds {
 }
 
 impl BundleKinds {
-    fn same_generation(old: &Arc<Self>, next: &Arc<Self>) -> bool {
+    fn same_gen(a: &Arc<Self>, b: &Arc<Self>) -> bool {
         #[cfg(unix)]
-        return Arc::ptr_eq(&old.generation, &next.generation);
+        return Arc::ptr_eq(&a.generation, &b.generation);
         #[cfg(not(unix))]
-        Arc::ptr_eq(old, next)
+        Arc::ptr_eq(a, b)
     }
 
     #[cfg(any(test, not(unix)))]
-    pub(crate) fn load(bundle: &Bundle, official: bool) -> anyhow::Result<Self> {
+    pub(crate) fn load(b: &Bundle, official: bool) -> anyhow::Result<Self> {
         #[cfg(unix)]
         return Ok(Self::negotiated(
-            bundle,
+            b,
             official,
-            Arc::new(crate::app::native_v3::Negotiated::load(bundle, official)?),
+            Arc::new(Negotiated::load(b, official)?),
         ));
         #[cfg(not(unix))]
         {
             let _ = official;
-            crate::tool_loader::load_bundle_v3(bundle)?;
+            crate::tool_loader::load_bundle_v3(b)?;
             Ok(Self {})
         }
     }
 
     #[cfg(unix)]
-    pub(crate) fn negotiated(
-        bundle: &Bundle,
-        official: bool,
-        generation: Arc<crate::app::native_v3::Negotiated>,
-    ) -> Self {
+    pub(crate) fn negotiated(b: &Bundle, official: bool, generation: Arc<Negotiated>) -> Self {
         Self {
-            digest: bundle.digest().to_owned(),
+            digest: b.digest().to_owned(),
             generation,
             official,
         }
@@ -212,8 +194,8 @@ impl BundleKinds {
 
     fn mount(&self, kinds: &mut ProviderKinds, id: &str) -> Result<(), KindConflict> {
         #[cfg(unix)]
-        for kind in &self.generation.kinds {
-            kinds.register_host_codec(id, kind.entry.clone(), kind.codec.clone(), &kind.aliases)?;
+        for k in &self.generation.kinds {
+            kinds.register_host(id, k)?;
         }
         #[cfg(not(unix))]
         let _ = (kinds, id);
@@ -221,176 +203,93 @@ impl BundleKinds {
     }
 }
 
-fn provides_kinds(bundle: &Bundle) -> bool {
-    bundle.runtime().is_some_and(|runtime| {
-        runtime.kind == PreparedRuntimeKind::Native
-            && runtime
-                .capabilities
-                .contains(&PreparedNativeCapability::Providers)
-    })
-}
-
-fn conflict(source: &str, label: &str, existing: &str) -> KindConflict {
-    KindConflict {
-        what: "kind",
-        name: label.into(),
-        bundle: source.into(),
-        existing: existing.into(),
-    }
-}
-
-/// Load core provider kinds and the kinds registered by enabled installed bundles.
-///
-/// # Errors
-/// The registry cannot be read, a provider bundle fails to load, or kinds collide.
 pub(crate) async fn load(
-    selection: &BuiltinBundleSelection,
+    sel: &BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<Arc<ProviderKinds>> {
-    let active =
-        crate::app::installed_bundle_refresh::resolve_active_bundles(selection, pure).await?;
-    load_from_active(&active).await
+    load_from_active(&resolve_active_bundles(sel, pure).await?).await
 }
 
-/// Load core provider kinds and the kinds registered by an already-resolved
-/// [`crate::app::installed_bundle_refresh::ActiveBundles`] set.
-///
-/// Uses cached native `DescribeResponse` manifests to register lazy provider
-/// proxies without calling `dlopen` at startup; any cache misses are loaded in
-/// parallel across blocking worker threads and persisted in one batch.
-///
-/// # Errors
-/// A provider bundle fails compatibility or loading checks, or kinds collide.
-pub(crate) async fn load_from_active(
-    active: &crate::app::installed_bundle_refresh::ActiveBundles,
-) -> anyhow::Result<Arc<ProviderKinds>> {
-    let mut provider_specs = Vec::new();
-    for catalog in &active.installed {
-        for bundle in catalog.bundles() {
-            if let Some(runtime) = bundle
+pub(crate) async fn load_from_active(active: &ActiveBundles) -> anyhow::Result<Arc<ProviderKinds>> {
+    let mut specs = Vec::new();
+    for cat in &active.installed {
+        for b in cat.bundles() {
+            let Some(rt) = b
                 .runtime()
-                .filter(|rt| rt.kind == PreparedRuntimeKind::Native)
+                .filter(|r| r.kind == PreparedRuntimeKind::Native)
+            else {
+                continue;
+            };
+            crate::bundle::require_native_abi(&b.identity().id, rt.abi_version)?;
+            if rt
+                .capabilities
+                .contains(&PreparedNativeCapability::Providers)
             {
-                crate::bundle::require_native_abi(&bundle.identity().id, runtime.abi_version)?;
-            }
-            if provides_kinds(bundle) {
-                let id = bundle.identity().id.clone();
-                let verified = crate::bundle::BundleCatalog::from_verified_catalogs(&[catalog])?;
-                let official = verified.is_official(&id);
-                provider_specs.push((id, bundle.clone(), official));
+                let id = b.identity().id.clone();
+                let off =
+                    crate::bundle::BundleCatalog::from_verified_catalogs(&[cat])?.is_official(&id);
+                specs.push((id, b.clone(), off));
             }
         }
     }
-
     let mut bundles = BTreeMap::new();
     #[cfg(unix)]
     {
         let mut misses = Vec::new();
-        for (id, bundle, official) in provider_specs {
-            match crate::app::native_v3::Negotiated::try_load_cached(&bundle, official)
-                .map_err(|error| anyhow::anyhow!("{id}: {error:#}"))?
+        for (id, b, off) in specs {
+            match Negotiated::try_load_cached(&b, off)
+                .map_err(|e| anyhow::anyhow!("{id}: {e:#}"))?
             {
-                Some(negotiated) => {
-                    let kinds = BundleKinds::negotiated(&bundle, official, Arc::new(negotiated));
-                    bundles.insert(id, Arc::new(kinds));
+                Some(neg) => {
+                    bundles.insert(
+                        id,
+                        Arc::new(BundleKinds::negotiated(&b, off, Arc::new(neg))),
+                    );
                 }
-                None => {
-                    misses.push((id, bundle, official));
-                }
+                None => misses.push((id, b, off)),
             }
         }
         if !misses.is_empty() {
-            let handles = misses
-                .into_iter()
-                .map(|(id, bundle, official)| {
-                    tokio::task::spawn_blocking(move || {
-                        let loaded = crate::app::native_v3::Negotiated::load_eager_with_pending(
-                            &bundle, official,
-                        )
-                        .map_err(|error| anyhow::anyhow!("{id}: {error:#}"))?;
-                        Ok::<_, anyhow::Error>((id, bundle, official, loaded))
-                    })
+            let tasks = misses.into_iter().map(|(id, b, off)| {
+                tokio::task::spawn_blocking(move || {
+                    let res = Negotiated::load_eager_with_pending(&b, off)
+                        .map_err(|e| anyhow::anyhow!("{id}: {e:#}"))?;
+                    Ok::<_, anyhow::Error>((id, b, off, res))
                 })
-                .collect::<Vec<_>>();
-            let results = futures::future::join_all(handles).await;
+            });
             let mut pending = Vec::new();
-            for joined in results {
-                let (id, bundle, official, (negotiated, entry)) = joined.map_err(|error| {
-                    anyhow::anyhow!("join provider bundle load task: {error}")
-                })??;
-                if let Some(entry) = entry {
-                    pending.push(entry);
+            for j in futures::future::join_all(tasks).await {
+                let (id, b, off, (neg, ent)) =
+                    j.map_err(|e| anyhow::anyhow!("join provider bundle load task: {e}"))??;
+                if let Some(ent) = ent {
+                    pending.push(ent);
                 }
-                let kinds = BundleKinds::negotiated(&bundle, official, Arc::new(negotiated));
-                bundles.insert(id, Arc::new(kinds));
+                bundles.insert(
+                    id,
+                    Arc::new(BundleKinds::negotiated(&b, off, Arc::new(neg))),
+                );
             }
-            crate::app::native_v3::descriptor_cache::store_batch(pending);
+            descriptor_cache::store_batch(pending);
         }
     }
     #[cfg(not(unix))]
-    {
-        for (id, bundle, official) in provider_specs {
-            let kinds = BundleKinds::load(&bundle, official)
-                .map_err(|error| anyhow::anyhow!("{id}: {error:#}"))?;
-            bundles.insert(id, Arc::new(kinds));
-        }
+    for (id, b, off) in specs {
+        bundles.insert(
+            id,
+            Arc::new(BundleKinds::load(&b, off).map_err(|e| anyhow::anyhow!("{id}: {e:#}"))?),
+        );
     }
     Ok(Arc::new(ProviderKinds::from_bundles(bundles)?))
 }
 
-/// [`load`] for the active `config.toml`'s bundle selection (or
-/// `HYA_BUILTIN_BUNDLES`), with installed bundles.
-///
-/// # Errors
-/// Same as [`load`], or `config.toml` / `HYA_BUILTIN_BUNDLES` cannot be read or
-/// parsed.
 pub async fn configured() -> anyhow::Result<Arc<ProviderKinds>> {
     load_for_selection(false, None, false).await
 }
 
-/// [`load`] honoring global `--bare`, `--bundles`, `HYA_BUILTIN_BUNDLES`,
-/// `config.toml` `bundles.builtin`, and `--pure`.
-///
-/// # Errors
-/// Same as [`load`], or the bundle selection cannot be resolved or parsed.
 pub(crate) async fn load_for_selection(
     bare: bool,
     bundles: Option<&str>,
     pure: bool,
 ) -> anyhow::Result<Arc<ProviderKinds>> {
-    let selection = crate::app::builtin_selection_for(bare, bundles)?;
-    load(&selection, pure).await
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-    use crate::bundle::PreparedCatalog;
-
-    const CORE: [&str; 3] = ["openai", "openai-compatible", "openai-completion"];
-
-    fn installed(capabilities: &str) -> PreparedCatalog {
-        let manifest = format!(
-            "kind: Bundle\nschema_version: 2\nidentity:\n  id: acme/provider-demo\n  version: 1.0.0\n  publisher: acme\nruntime:\n  kind: native\n  abi_version: 3\n  crate_dir: native\n  capabilities: [{capabilities}]\n"
-        );
-        crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
-            "provider-demo",
-            vec![
-                crate::bundle::SourceFile::new("bundle.yaml", manifest.into_bytes()),
-                crate::bundle::SourceFile::new(
-                    "native/Cargo.toml",
-                    b"[package]\nname = \"p\"\n".as_slice(),
-                ),
-            ],
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn installed_provider_bundle_is_loaded_not_dropped() {
-        let catalog = installed("providers");
-        assert!(BundleKinds::load(&catalog.bundles()[0], false).is_err());
-        assert_eq!(ProviderKinds::core().labels().collect::<Vec<_>>(), CORE);
-    }
+    load(&crate::app::builtin_selection_for(bare, bundles)?, pure).await
 }

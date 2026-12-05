@@ -1,31 +1,22 @@
 //! Keep a tool's reservation alive across non-abortable filesystem work.
 
-use std::future::Future;
-use std::sync::Arc;
-
+use std::{future::Future, sync::Arc};
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
-tokio::task_local! {
-    static MUTATION: (TaskTracker, Arc<dyn Send + Sync>);
-}
+tokio::task_local! { static MUTATION: (TaskTracker, Arc<dyn Send + Sync>); }
 
-/// Associate blocking filesystem work with the running tool's reservation.
 pub async fn with_reservation<T>(
     tasks: TaskTracker,
-    reservation: Arc<dyn Send + Sync>,
+    res: Arc<dyn Send + Sync>,
     body: impl Future<Output = T>,
 ) -> T {
-    MUTATION.scope((tasks, reservation), body).await
+    MUTATION.scope((tasks, res), body).await
 }
-
-/// Run a blocking filesystem mutation, retaining the scope through worker exit.
 pub fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
-    let guard = MUTATION
-        .try_with(|(tasks, reservation)| (tasks.token(), reservation.clone()))
-        .ok();
+    let g = MUTATION.try_with(|(t, r)| (t.token(), r.clone())).ok();
     tokio::task::spawn_blocking(move || {
-        let _guard = guard;
+        let _g = g;
         work()
     })
 }

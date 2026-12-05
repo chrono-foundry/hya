@@ -108,7 +108,6 @@ fn select_question(
 
 // ---- Interactions & Filtering ----
 
-#[tokio::test]
 async fn permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc() {
     let (ask_tx, ask_rx) = mpsc::unbounded_channel();
     let (q_tx, q_rx) = mpsc::unbounded_channel();
@@ -259,7 +258,6 @@ async fn permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc
     );
 }
 
-#[tokio::test]
 async fn stream_filtering_descendant_questions_interactions_only_and_catalog_notices() {
     let (ask_tx, ask_rx) = mpsc::unbounded_channel();
     let (q_tx, q_rx) = mpsc::unbounded_channel();
@@ -400,7 +398,6 @@ async fn stream_filtering_descendant_questions_interactions_only_and_catalog_not
 
 // ---- Permission Modes ----
 
-#[tokio::test]
 async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
     let (ask_tx, ask_rx) = mpsc::unbounded_channel();
     let app = router(base_state().await.with_permission_requests(ask_rx).build());
@@ -529,7 +526,6 @@ async fn permission_modes_list_update_replay_and_yolo_approves_tree_asks() {
     assert!(m_rx.try_recv().is_err());
 }
 
-#[tokio::test]
 async fn bypass_rechecks_pending_and_late_asks_against_explicit_denies() {
     let dir = std::env::temp_dir();
     let plane = PermissionPlane::new(PermissionRules::default())
@@ -618,7 +614,6 @@ async fn authorized_without_ask(
     }
 }
 
-#[tokio::test]
 async fn saved_rules_report_allow_time_reload_and_revoke() {
     let store = SessionStore::connect_memory().await.unwrap();
     for row in [
@@ -709,7 +704,6 @@ fn payloads(frames: &[Value]) -> Vec<(String, Value, bool)> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
     let dir = support::tempdir("tool-parts");
     let (present, missing) = (dir.join("present.txt"), dir.join("missing.txt"));
@@ -886,7 +880,6 @@ async fn tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn permission_interactions_name_tool_and_correlate_call_id() {
     let dir = support::tempdir("tool-perm");
     let provider = FakeProvider::scripted_turns(vec![
@@ -958,7 +951,6 @@ async fn permission_interactions_name_tool_and_correlate_call_id() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn member_updates_reports_and_archival_revival_match_across_sse_grpc_and_replay() {
     let dir = support::tempdir("member-lifecycle");
     let (state, _, engine) = state_with_rules(
@@ -1251,7 +1243,6 @@ fn attachment_parts(message: &Value) -> Vec<Value> {
         .collect()
 }
 
-#[tokio::test]
 async fn prompt_attachments_round_trip_sniff_fork_and_validation() {
     let dir = support::tempdir("attach");
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -1374,7 +1365,6 @@ async fn prompt_attachments_round_trip_sniff_fork_and_validation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
 async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
     let dir = support::tempdir("attach-grpc");
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -1485,7 +1475,6 @@ impl hya_backend::tool::Tool for NestedRead {
     }
 }
 
-#[tokio::test]
 async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
     let dir = support::tempdir("nested-tool-parts");
     let file = dir.join("nested.txt");
@@ -1563,4 +1552,28 @@ async fn nested_tool_results_do_not_stream_phantom_tool_parts() {
         states.iter().all(|state| state["part"] == part),
         "{states:?}"
     );
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn v2_interactions_and_tools_suite_1() {
+    permission_and_question_asks_stream_list_and_resolve_over_http_and_grpc().await;
+    stream_filtering_descendant_questions_interactions_only_and_catalog_notices().await;
+    permission_modes_list_update_replay_and_yolo_approves_tree_asks().await;
+    bypass_rechecks_pending_and_late_asks_against_explicit_denies().await;
+}
+
+#[tokio::test]
+async fn v2_interactions_and_tools_suite_2() {
+    saved_rules_report_allow_time_reload_and_revoke().await;
+    prompt_attachments_round_trip_sniff_fork_and_validation().await;
+    prompt_attachments_five_mib_image_matches_between_http_and_grpc().await;
+    nested_tool_results_do_not_stream_phantom_tool_parts().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_interactions_and_tools_suite_3() {
+    tool_parts_stream_live_args_states_and_match_grpc_reads_and_replay().await;
+    permission_interactions_name_tool_and_correlate_call_id().await;
+    member_updates_reports_and_archival_revival_match_across_sse_grpc_and_replay().await;
 }

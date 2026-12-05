@@ -1,9 +1,12 @@
-//! App-layer [`crate::tool::host_runtime::HostRuntime`] implementation injected into
-//! ABI v2 native bundles (`hya/coding-extras`, `hya/hashline`, `hya/goal`, `hya/loop`, etc.).
+//! App-layer [`HostRuntime`] implementation for native bundles.
 
 use std::collections::BTreeSet;
+use std::fmt::Display;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::task::{Context, Poll};
 
 use crate::bundle::{Bundle, PreparedAgent};
 use crate::core_kernel::CoreError;
@@ -13,22 +16,14 @@ use crate::engine::{
     ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SidecarEnvironment as _,
     StoreHostAdapter, TurnBinding, apply_agent_model_preference, resolve_configured_agent_model,
 };
-use crate::provider::{CompletionRequest, EventStream, ProviderRouter, ReasoningEffort};
+use crate::provider::{CompletionRequest, ReasoningEffort};
 use crate::store::SessionStore;
-use crate::tool::AgentDef;
-use crate::tool::host_runtime::{
-    AgentCallOptions, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
-    BundleClaimLease, BundleClaimRequest, BundleStateEntry, HostError, HostRuntime,
-    ModelCallRequest, ModelCallResponse, ModelCatalogEntry, ModelCatalogSnapshot, ModelRouteEntry,
-    ModelStreamChunk, ModelToolCall, NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate,
-    ScopeCatalogSnapshot, SessionSummaryMeta, TurnAdmission, TurnOutcome, TurnSpawnRequest,
-    TurnStart, TurnStartRequest, TurnStatus,
-};
-use futures::StreamExt as _;
+use crate::tool::{AgentDef, host_runtime::*};
+use futures::{StreamExt as _, future::BoxFuture};
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
     MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
-    SessionId, SessionKind, TokenUsage,
+    SessionId, SessionKind,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -36,10 +31,39 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::bundle_runtime::sidecar::environment::BundleSidecarEnvironment;
-use futures::future::BoxFuture;
 
-/// [`HostRuntime`] backed by `crate::app`'s [`SessionStore`], [`ProviderRouter`],
-/// active `config.toml` path, and late-attached [`SessionEngine`] + native drivers.
+type ModelRx = mpsc::Receiver<Result<ModelStreamChunk, HostError>>;
+
+fn bad(m: impl Into<String>) -> HostError {
+    HostError::InvalidInput(m.into())
+}
+fn unavail(e: impl Display) -> HostError {
+    HostError::Unavailable(e.to_string())
+}
+fn denied(e: impl Display) -> HostError {
+    HostError::PermissionDenied(e.to_string())
+}
+fn map_core(e: CoreError) -> HostError {
+    match e {
+        CoreError::Cancelled => HostError::Cancelled,
+        CoreError::Invalid(m) => HostError::InvalidInput(m),
+        CoreError::Store(err) => HostError::Storage(err.to_string()),
+        CoreError::TurnAlreadyActive { .. } => unavail(e),
+        CoreError::Tool(err) if matches!(&*err, crate::tool::ToolError::Overloaded(_)) => {
+            unavail(err)
+        }
+        other => HostError::Internal(other.to_string()),
+    }
+}
+fn map_turn(e: CoreError) -> HostError {
+    match e {
+        CoreError::Store(crate::store::StoreError::StaleBundleClaim { .. }) => {
+            HostError::StaleClaim(e.to_string())
+        }
+        other => map_core(other),
+    }
+}
+
 pub(crate) struct AppHostRuntime {
     storage: StoreHostAdapter,
     config_file: PathBuf,
@@ -51,22 +75,165 @@ pub(crate) struct AppHostRuntime {
     #[cfg(unix)]
     governor: crate::app::native_v3::governor::Control,
     #[cfg(test)]
-    /// Test drivers, by `<bundle-id>:<name>`.
-    drivers: std::sync::RwLock<std::collections::BTreeMap<String, Arc<dyn NativeDriver>>>,
-    #[cfg(test)]
-    /// Bundle-declared hook points (`<bundle-id>:<point>`) of the loaded bundles.
     declared_hooks: std::sync::RwLock<BTreeSet<String>>,
-    /// Sidecars kept across the fenced turns of each session.
     pub(crate) fenced_sidecars: Arc<FencedSidecars>,
 }
 
+struct HostContextFuture<F> {
+    handle: tokio::runtime::Handle,
+    future: std::mem::ManuallyDrop<F>,
+}
+impl<F: Future> Future for HostContextFuture<F> {
+    type Output = F::Output;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = unsafe { self.get_unchecked_mut() };
+        let _g = this.handle.enter();
+        unsafe { Pin::new_unchecked(&mut *this.future) }.poll(cx)
+    }
+}
+impl<F> Drop for HostContextFuture<F> {
+    fn drop(&mut self) {
+        let _g = self.handle.enter();
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.future) };
+    }
+}
+
+fn empty_outcome(session: SessionId) -> TurnOutcome {
+    TurnOutcome {
+        session,
+        message_id: None,
+        finish_reason: None,
+        output_text: String::new(),
+        error: None,
+        route_outcomes: Vec::new(),
+    }
+}
+
+fn extract_turn_outcome(session: SessionId, proj: &Projection) -> TurnOutcome {
+    let Some(msg) = proj
+        .session
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+    else {
+        return empty_outcome(session);
+    };
+    let output_text = msg
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            PartProjection::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    TurnOutcome {
+        session,
+        message_id: Some(msg.id),
+        finish_reason: msg.finish,
+        output_text,
+        error: None,
+        route_outcomes: Vec::new(),
+    }
+}
+
+fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
+    if lease.bundle != hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS {
+        return None;
+    }
+    Some(ActorClaim {
+        actor_id: lease.resource_key.parse().ok()?,
+        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
+        owner_run_id: serde_json::from_value(Value::String(lease.owner_id.clone())).ok()?,
+    })
+}
+
+async fn open_model_rx(
+    engine: &SessionEngine,
+    default_model: &ModelRef,
+    req: ModelCallRequest,
+    cancel: CancellationToken,
+) -> Result<(ModelRef, ModelRx), HostError> {
+    if cancel.is_cancelled() {
+        return Err(HostError::Cancelled);
+    }
+    let permit = engine.admit_unbound_stream(&cancel).await?;
+    let model = req.model.unwrap_or_else(|| default_model.clone());
+    let comp = CompletionRequest {
+        model: model.clone(),
+        system: req.system,
+        messages: req.messages,
+        tools: req.tools,
+        temperature: req.temperature,
+        max_output_tokens: req.max_tokens,
+        reasoning: req
+            .reasoning_effort
+            .as_deref()
+            .and_then(ReasoningEffort::parse),
+        headers: Default::default(),
+    };
+    let router = engine.provider_router();
+    let mut stream = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(HostError::Cancelled),
+        res = router.stream(comp, SessionId::new(), MessageId::new()) => res.map_err(unavail)?,
+    };
+    let (tx, rx) = mpsc::channel(32);
+    tokio::spawn(async move {
+        let pump = async {
+            while let Some(item) = stream.next().await {
+                let (c1, c2) = match item {
+                    Ok(Event::TextDelta { delta, .. }) => {
+                        (Some(ModelStreamChunk::TextDelta(delta)), None)
+                    }
+                    Ok(Event::ReasoningDelta { delta, .. }) => {
+                        (Some(ModelStreamChunk::ReasoningDelta(delta)), None)
+                    }
+                    Ok(Event::ToolCallRequested {
+                        call, name, input, ..
+                    }) => (
+                        Some(ModelStreamChunk::ToolCall(ModelToolCall {
+                            id: call,
+                            name,
+                            arguments: input,
+                        })),
+                        None,
+                    ),
+                    Ok(Event::UsageRecorded { tokens, .. }) => {
+                        (Some(ModelStreamChunk::Usage(tokens)), None)
+                    }
+                    Ok(Event::MessageFinished { finish, tokens, .. }) => (
+                        tokens.map(ModelStreamChunk::Usage),
+                        Some(ModelStreamChunk::Finished(finish)),
+                    ),
+                    Ok(_) => continue,
+                    Err(e) => {
+                        let _ = tx.send(Err(unavail(e))).await;
+                        break;
+                    }
+                };
+                for c in [c1, c2].into_iter().flatten() {
+                    if tx.send(Ok(c)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        let cancelled = tokio::select! { biased; () = tx.closed() => false, () = cancel.cancelled() => true, () = pump => false };
+        drop((stream, permit));
+        if cancelled {
+            let _ = tx.send(Err(HostError::Cancelled)).await;
+        }
+    });
+    Ok((model, rx))
+}
+
 impl AppHostRuntime {
-    /// Construct a host runtime for native bundles before [`SessionEngine`] is built.
     pub fn new(
         store: SessionStore,
         owner_run_id: OwnerRunId,
         config_file: PathBuf,
-        #[cfg(test)] _router: Arc<ProviderRouter>,
+        #[cfg(test)] _router: Arc<crate::provider::ProviderRouter>,
         default_agent: AgentSpec,
         categories: Arc<CategoryRegistry>,
     ) -> Self {
@@ -81,9 +248,7 @@ impl AppHostRuntime {
             #[cfg(unix)]
             governor: crate::app::native_v3::governor::Control::new(Default::default(), false),
             #[cfg(test)]
-            drivers: std::sync::RwLock::new(std::collections::BTreeMap::new()),
-            #[cfg(test)]
-            declared_hooks: std::sync::RwLock::new(BTreeSet::new()),
+            declared_hooks: Default::default(),
             fenced_sidecars: Arc::default(),
         }
     }
@@ -92,83 +257,51 @@ impl AppHostRuntime {
     pub(crate) fn with_governor(
         mut self,
         policy: crate::engine::StreamGovernorPolicy,
-        override_: bool,
+        ov: bool,
     ) -> Self {
-        self.governor = crate::app::native_v3::governor::Control::new(policy, override_);
+        self.governor = crate::app::native_v3::governor::Control::new(policy, ov);
         self
     }
-
     #[cfg(unix)]
     pub(crate) fn governor(&self) -> &crate::app::native_v3::governor::Control {
         &self.governor
     }
-
-    async fn close_archived_sidecars(&self, appended: &[Envelope]) {
-        for envelope in appended {
-            if let Event::SessionArchived { session, .. } = &envelope.event {
-                self.fenced_sidecars.close_session(*session).await;
-            }
-        }
-    }
-
     #[cfg(all(test, unix))]
-    pub(crate) fn declare_native_v3_hook_points(&self, points: &[String]) {
+    pub(crate) fn declare_native_v3_hook_points(&self, pts: &[String]) {
         self.declared_hooks
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(points.iter().cloned());
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(pts.iter().cloned());
     }
-
-    fn is_declared_hook(&self, engine: &SessionEngine, point: &str) -> bool {
-        #[cfg(test)]
-        if self
-            .declared_hooks
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(point)
-        {
-            return true;
-        }
-        engine.runtime_registry().declares_native_hook(point)
-    }
-
-    /// The chain that answers the declared point `point` for `session`.
-    async fn declared_hook_chain(
+    #[cfg(unix)]
+    pub(crate) fn subscribe_native_events(
         &self,
-        session: Option<SessionId>,
-        point: &str,
-    ) -> Result<HookChain, HostError> {
-        self.on_host(async move {
-            let engine = self.engine()?;
-            let (workdir, agent) = self.resolve_session_scope(session).await?;
-            let binding = match session {
-                Some(session) => engine.bind_session_runtime(session, &workdir).await,
-                None => engine.bind_root_runtime(&workdir).await,
-            }
-            .map_err(map_core_error)?;
-            let hooks = declared_hook_chain(&engine, &binding, &agent, point);
-            if !hooks.declares(point) && !self.is_declared_hook(&engine, point) {
-                return Err(HostError::InvalidInput(format!(
-                    "no loaded bundle declares hook point `{point}`"
-                )));
-            }
-            Ok(hooks)
-        })
-        .await
+        interest: Arc<dyn Fn(&Envelope) -> bool + Send + Sync>,
+    ) -> Result<broadcast::Receiver<Envelope>, HostError> {
+        Ok(self.engine()?.bus().subscribe_filtered(interest))
     }
-
-    /// Poll `future` (and drop it on cancellation) with the host's Tokio runtime
-    /// context entered, so ABI v2 native bundle tasks running on a `cdylib`'s
-    /// internal Tokio pool can safely invoke host `sqlx`/engine futures.
-    /// Keep the host-owned observer runtime for callbacks so spawned engine work
-    /// detects its own FIFO and can make progress without waiting for it.
-    fn on_host<F: std::future::Future>(&self, future: F) -> HostContextFuture<F> {
-        let handle = if self
+    pub(crate) fn attach_engine(&self, engine: &Arc<SessionEngine>) {
+        let _ = self.engine.set(Arc::downgrade(engine));
+    }
+    pub(crate) fn attach_sidecar_environment(&self, sidecar: Arc<BundleSidecarEnvironment>) {
+        let _ = self.sidecar_environment.set(sidecar);
+    }
+    pub(crate) fn driver(&self, name: &str) -> Option<Arc<dyn NativeDriver>> {
+        self.engine().ok()?.runtime_registry().native_driver(name)
+    }
+    pub(crate) fn engine(&self) -> Result<Arc<SessionEngine>, HostError> {
+        self.engine
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| unavail("session engine is not attached"))
+    }
+    fn on_host<F: Future>(&self, future: F) -> HostContextFuture<F> {
+        let obs = self
             .engine
             .get()
             .and_then(Weak::upgrade)
-            .is_some_and(|engine| engine.in_event_observer_context())
-        {
+            .is_some_and(|e| e.in_event_observer_context());
+        let handle = if obs {
             tokio::runtime::Handle::current()
         } else {
             self.tokio_handle.clone()
@@ -178,309 +311,125 @@ impl AppHostRuntime {
             future: std::mem::ManuallyDrop::new(future),
         }
     }
-
-    fn pin_service_projection(
-        &self,
-        session: SessionId,
-    ) -> Option<crate::store::ProjectionPinGuard> {
+    fn pin_proj(&self, session: SessionId) -> Option<crate::store::ProjectionPinGuard> {
         self.engine()
             .ok()
-            .filter(|engine| engine.has_active_service_work(session))
-            .map(|engine| engine.store().pin_projection(session))
+            .filter(|e| e.has_active_service_work(session))
+            .map(|e| e.store().pin_projection(session))
     }
-
-    #[cfg(unix)]
-    pub(crate) fn subscribe_native_events(
-        &self,
-        interest: Arc<dyn Fn(&Envelope) -> bool + Send + Sync>,
-    ) -> Result<broadcast::Receiver<Envelope>, HostError> {
-        Ok(self.engine()?.bus().subscribe_filtered(interest))
-    }
-
-    /// Attach the constructed [`SessionEngine`] via a weak reference (avoiding
-    /// an `Arc` cycle while enabling turn execution, hooks, catalog, and bus).
-    pub(crate) fn attach_engine(&self, engine: &Arc<SessionEngine>) {
-        let _ = self.engine.set(Arc::downgrade(engine));
-    }
-
-    /// Attach the sidecar environment used when spawning bundle-owned agents.
-    pub(crate) fn attach_sidecar_environment(&self, sidecar: Arc<BundleSidecarEnvironment>) {
-        let _ = self.sidecar_environment.set(sidecar);
-    }
-
-    #[cfg(test)]
-    /// Register the drivers `bundle_id` exports as `<bundle-id>:<name>`.
-    pub(crate) fn register_drivers(&self, bundle_id: &str, drivers: Vec<Arc<dyn NativeDriver>>) {
-        let mut registered = self
-            .drivers
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for driver in drivers {
-            registered.insert(format!("{bundle_id}:{}", driver.name()), driver);
+    async fn publish_and_close_archived(&self, appended: &[Envelope]) {
+        if let Ok(e) = self.engine() {
+            e.publish_envelopes(appended.to_vec());
+        }
+        for env in appended {
+            if let Event::SessionArchived { session, .. } = &env.event {
+                self.fenced_sidecars.close_session(*session).await;
+            }
         }
     }
-
-    /// The driver registered as `name` (`<bundle-id>:<name>`).
-    pub(crate) fn driver(&self, name: &str) -> Option<Arc<dyn NativeDriver>> {
+    fn is_declared_hook(&self, engine: &SessionEngine, point: &str) -> bool {
         #[cfg(test)]
-        if let Some(driver) = self
-            .drivers
+        if self
+            .declared_hooks
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(name)
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(point)
         {
-            return Some(Arc::clone(driver));
+            return true;
         }
-        self.engine().ok()?.runtime_registry().native_driver(name)
+        engine.runtime_registry().declares_native_hook(point)
     }
 
-    pub(crate) fn engine(&self) -> Result<Arc<SessionEngine>, HostError> {
-        self.engine
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| HostError::Unavailable("session engine is not attached".into()))
-    }
-
-    async fn bind_or_active(
+    async fn declared_hook_chain(
         &self,
-        engine: &SessionEngine,
-        session: SessionId,
-        workdir: &Path,
-    ) -> Result<TurnBinding, HostError> {
-        if let Some(pinned) = engine.active_turn_binding(session) {
-            return Ok(pinned);
-        }
-        engine
-            .bind_session_runtime(session, workdir)
-            .await
-            .map_err(map_core_error)
-    }
-
-    async fn run_turn_inner(
-        &self,
-        request: TurnStartRequest,
-        admission: Option<Arc<dyn TurnAdmission>>,
-        cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        // Bundles call from their own runtime; the turn runs on the host's.
+        session: Option<SessionId>,
+        point: &str,
+    ) -> Result<HookChain, HostError> {
         self.on_host(async move {
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled);
-            }
             let engine = self.engine()?;
-            let session = request.session;
-            let meta = self.session_metadata(session).await?;
-            let workdir = meta
-                .as_ref()
-                .and_then(|m| m.workdir.as_deref())
-                .filter(|w| !w.is_empty())
-                .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
-            let agent_name = request
-                .agent
-                .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
-                .unwrap_or_else(|| self.default_agent.name.clone());
-            let fenced = request.actor_claim.is_some();
-            let active = || HostError::Conflict(format!("session `{session}` has an active turn"));
-            let has_admission = admission.is_some();
-            let lease = match request.start {
-                TurnStart::Always => engine
-                    .begin_turn(session, &cancel)
-                    .await
-                    .map_err(map_turn_error)?,
-                TurnStart::IfIdle => match engine.try_begin_session_turn(session).await {
-                    Ok(lease) => Some(lease),
-                    // A draining engine still closes an unfenced wake's prompt.
-                    Err(CoreError::Cancelled) if !fenced && request.prompt.is_none() => None,
-                    Err(CoreError::TurnAlreadyActive { .. }) => return Err(active()),
-                    Err(error) => return Err(map_turn_error(error)),
-                },
+            let (wd, agent) = match session {
+                Some(id) => {
+                    let s = &self.read_projection(id).await?.session;
+                    let wd = s
+                        .workdir
+                        .as_deref()
+                        .filter(|w| !w.is_empty())
+                        .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
+                    let ag = s.agent.as_ref().map_or_else(
+                        || self.default_agent.name.as_str().to_owned(),
+                        |a| a.as_str().to_owned(),
+                    );
+                    (wd, ag)
+                }
+                None => (
+                    self.default_agent.workdir.clone(),
+                    self.default_agent.name.as_str().to_owned(),
+                ),
             };
-            if lease.is_none() && (fenced || request.prompt.is_some() || cancel.is_cancelled()) {
-                return Err(HostError::Cancelled);
+            let b = match session {
+                Some(s) => engine.bind_session_runtime(s, &wd).await,
+                None => engine.bind_root_runtime(&wd).await,
             }
-            let (binding, spec, resolved) = match request.actor_claim {
-                // A fenced turn runs as a child of its parent's binding.
-                Some(_) => {
-                    let parent = meta.as_ref().and_then(|m| m.parent).ok_or_else(|| {
-                        HostError::InvalidInput(format!(
-                            "fenced turn on `{session}`, which has no parent session"
-                        ))
-                    })?;
-                    let lease = lease.as_ref().ok_or(HostError::Cancelled)?;
-                    let parent_binding = engine
-                        .prepare_fenced_turn_runtime(lease, parent, &workdir)
-                        .await
-                        .map_err(map_core_error)?;
-                    let (mut spec, roster, resources) = self.resolve_managed_member_runtime(
-                        &engine,
-                        &parent_binding,
-                        &workdir,
-                        None,
-                        &agent_name,
-                        request.route.as_ref(),
-                    )?;
-                    if let Some(system) = request.system_override {
-                        spec.system_prompt = system;
-                    }
-                    if let Some(model) = request.model {
-                        spec.model = model;
-                    }
-                    (parent_binding, spec, Some((roster, resources)))
-                }
-                None => {
-                    let binding = if let Some(lease) = &lease {
-                        engine.prepare_turn_runtime(lease).await
-                    } else {
-                        engine.bind_session_runtime(session, &workdir).await
-                    }
-                    .map_err(map_core_error)?;
-                    let model = request
-                        .model
-                        .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
-                        .unwrap_or_else(|| self.default_agent.model.clone());
-                    let spec = AgentSpec {
-                        name: agent_name.clone(),
-                        model,
-                        system_prompt: request
-                            .system_override
-                            .unwrap_or_else(|| self.default_agent.system_prompt.clone()),
-                        workdir,
-                        reasoning: self.default_agent.reasoning,
-                    };
-                    (binding, spec, None)
-                }
-            };
-            let admitted_prompt = if let Some(prompt) = request.prompt {
-                let prompt = engine
-                    .admit_user_prompt_with_binding(
-                        request.actor_claim.as_ref(),
-                        session,
-                        prompt,
-                        &binding,
-                        agent_name.as_str(),
-                    )
-                    .await
-                    .map_err(map_turn_error)?;
-                fenced.then_some(prompt)
-            } else if fenced || has_admission {
-                None
+            .map_err(map_core)?;
+            let owner = point.split_once(':').map(|(o, _)| o);
+            let is_owner = b
+                .resolve_agent(&agent)
+                .is_some_and(|a| a.origin.bundle_id() == owner);
+            let sel = b.bundle_hooks_for_agent(if is_owner {
+                crate::engine::MAIN_AGENT_ID
             } else {
-                engine
-                    .read_projection_shared(session)
-                    .await
-                    .map_err(map_core_error)?
-                    .session
-                    .messages
-                    .last()
-                    .filter(|message| message.role == hya_native_v3_wire::domain::Role::User)
-                    .map(|message| message.id)
-            };
-            let admission_error: Arc<std::sync::Mutex<Option<HostError>>> = Arc::default();
-            let driven_admission = admission.map(|admission| {
-                let slot = Arc::clone(&admission_error);
-                let callback: DrivenTurnAdmission = Box::new(move || {
-                    Box::pin(async move {
-                        match admission.admit().await {
-                            Ok(prompt) => Ok(prompt),
-                            Err(error) => {
-                                let message = error.to_string();
-                                *slot
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(error);
-                                Err(CoreError::Invalid(message))
-                            }
-                        }
-                    })
-                });
-                callback
+                &agent
             });
-            let route = request.route.as_ref().map(explicit_route_from_resolved);
-            let end = match engine
-                .run_driven_turn_with_admission(
-                    session,
-                    DrivenTurn {
-                        agent: spec,
-                        binding,
-                        resolved,
-                        claim: request.actor_claim,
-                        guidance: request.guidance.map(Arc::from),
-                        route: route.clone(),
-                        lease,
-                        admitted_prompt,
-                    },
-                    &self.fenced_sidecars,
-                    driven_admission,
-                    cancel,
+            let agless: Vec<_> = b
+                .bundle_catalog()
+                .bundles()
+                .iter()
+                .filter(|x| x.agents().is_empty() && Some(x.identity().id.as_str()) != owner)
+                .flat_map(|x| b.bundle_hook_entries(&x.identity().id).iter().cloned())
+                .collect();
+            let mut entries = engine.process_hooks().entries().to_vec();
+            for e in b
+                .native_hooks()
+                .cloned()
+                .chain(b.global_plugin_hooks())
+                .chain(agless)
+                .chain(sel)
+                .chain(
+                    owner
+                        .into_iter()
+                        .flat_map(|o| b.bundle_hook_entries(o).iter().cloned()),
                 )
-                .await
             {
-                Ok(end) => end,
-                Err(error) => {
-                    if let Some(host_error) = admission_error
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                    {
-                        return Err(host_error);
-                    }
-                    return Err(map_turn_error(error));
+                if !entries.iter().any(|x| Arc::ptr_eq(x.hook(), e.hook())) {
+                    entries.push(e);
                 }
-            };
-            match end {
-                DrivenTurnEnd::Skipped => {
-                    return Ok(TurnOutcome {
-                        session,
-                        message_id: None,
-                        finish_reason: None,
-                        output_text: String::new(),
-                        error: None,
-                        route_outcomes: Vec::new(),
-                    });
-                }
-                DrivenTurnEnd::SidecarLost => {
-                    return Err(HostError::Unavailable(
-                        crate::tool::host_runtime::SIDECAR_LOST.into(),
-                    ));
-                }
-                DrivenTurnEnd::SidecarLostStopFailed(stop_error) => {
-                    return Err(HostError::Unavailable(format!(
-                        "{}; sidecar did not stop: {stop_error}",
-                        crate::tool::host_runtime::SIDECAR_LOST
-                    )));
-                }
-                DrivenTurnEnd::Finished(_) => {}
             }
-            let projection = engine
-                .read_projection_shared(session)
-                .await
-                .map_err(map_core_error)?;
-            let mut outcome = extract_turn_outcome(session, &projection);
-            outcome.route_outcomes = route
-                .as_ref()
-                .map_or_else(Vec::new, ExplicitTurnRoute::outcomes);
-            Ok(outcome)
+            let hooks = HookChain::new(entries);
+            if !hooks.declares(point) && !self.is_declared_hook(&engine, point) {
+                return Err(bad(format!(
+                    "no loaded bundle declares hook point `{point}`"
+                )));
+            }
+            Ok(hooks)
         })
         .await
     }
 
     async fn session_workdir_strict(&self, session: SessionId) -> Result<PathBuf, HostError> {
-        let projection = self.read_projection(session).await?;
-        match (projection.session.id, projection.session.workdir.as_deref()) {
-            (Some(_), Some(workdir)) => Ok(PathBuf::from(workdir)),
+        let p = self.read_projection(session).await?;
+        match (p.session.id, p.session.workdir.as_deref()) {
+            (Some(_), Some(wd)) => Ok(PathBuf::from(wd)),
             _ => Err(HostError::NotFound(format!(
                 "Session `{session}` was not found"
             ))),
         }
     }
 
-    /// The spec, roster, and resource policy of `agent` under `binding`, as a
-    /// child of the binding's session runs it.
-    fn resolve_managed_member_runtime(
+    fn resolve_member(
         &self,
-        engine: &SessionEngine,
-        binding: &TurnBinding,
-        workdir: &Path,
+        e: &SessionEngine,
+        b: &TurnBinding,
+        wd: &Path,
         caller: Option<&AgentName>,
         agent: &AgentName,
         route: Option<&ResolvedModelRoute>,
@@ -492,1446 +441,549 @@ impl AppHostRuntime {
         ),
         HostError,
     > {
-        let definition = match caller {
-            Some(caller) => binding
-                .resolve_agent_run(caller.as_str(), agent.as_str())
-                .map_err(|error| HostError::PermissionDenied(error.to_string()))?,
-            None => binding.resolve_agent(agent.as_str()).ok_or_else(|| {
-                HostError::PermissionDenied(format!("unknown agent `{}`", agent.as_str()))
-            })?,
+        let def = match caller {
+            Some(c) => b
+                .resolve_agent_run(c.as_str(), agent.as_str())
+                .map_err(denied)?,
+            None => b
+                .resolve_agent(agent.as_str())
+                .ok_or_else(|| denied(format!("unknown agent `{}`", agent.as_str())))?,
         };
         let mut base = self.default_agent.clone();
-        base.workdir = workdir.to_path_buf();
-        let mut spec = engine
-            .agent_spec_for_binding(binding, &base, definition.stable_id)
-            .map_err(map_core_error)?;
-        let providers = engine.provider_snapshot();
-        let is_servable = |model: &ModelRef| providers.router().resolve(model).is_some();
+        base.workdir = wd.to_path_buf();
+        let mut spec = e
+            .agent_spec_for_binding(b, &base, def.stable_id)
+            .map_err(map_core)?;
+        let prov = e.provider_snapshot();
+        let servable = |m: &ModelRef| prov.router().resolve(m).is_some();
         spec = apply_agent_model_preference(
             spec,
-            &definition,
-            binding.agent_model_preference(definition.stable_id),
-            &is_servable,
+            &def,
+            b.agent_model_preference(def.stable_id),
+            &servable,
         );
-        if let Some(model) =
-            resolve_configured_agent_model(&definition.model_policy, &self.categories, &is_servable)
+        if let Some(m) =
+            resolve_configured_agent_model(&def.model_policy, &self.categories, &servable)
         {
-            // An inherited effort belongs to the replaced model.
-            if model != spec.model && definition.model_policy.reasoning.is_none() {
+            if m != spec.model && def.model_policy.reasoning.is_none() {
                 spec.reasoning = None;
             }
-            spec.model = model;
+            spec.model = m;
         }
-        if let Some(selected) = route.and_then(ResolvedModelRoute::selected) {
-            spec.model = selected.model.clone();
-            spec.reasoning = ReasoningEffort::parse(&selected.reasoning);
+        if let Some(sel) = route.and_then(ResolvedModelRoute::selected) {
+            spec.model = sel.model.clone();
+            spec.reasoning = ReasoningEffort::parse(&sel.reasoning);
         }
-        let roster = engine
-            .agent_roster_for_binding(binding, definition.stable_id)
-            .map_err(map_core_error)?;
-        let resources = engine
-            .agent_resource_policy_for_binding(binding, definition.stable_id)
-            .map_err(map_core_error)?;
-        // The agent's sidecar must resolve before it runs.
+        let roster = e
+            .agent_roster_for_binding(b, def.stable_id)
+            .map_err(map_core)?;
+        let res = e
+            .agent_resource_policy_for_binding(b, def.stable_id)
+            .map_err(map_core)?;
         if let Some(env) = self.sidecar_environment.get() {
-            env.factory_for(binding, definition.stable_id)
-                .map_err(map_core_error)?;
+            env.factory_for(b, def.stable_id).map_err(map_core)?;
         }
-        Ok((spec, roster, resources))
+        Ok((spec, roster, res))
     }
 
-    async fn resolve_session_scope(
+    async fn run_turn_inner(
         &self,
-        session: Option<SessionId>,
-    ) -> Result<(PathBuf, String), HostError> {
-        if let Some(session_id) = session {
-            let projection = self.read_projection(session_id).await?;
-            let workdir = projection
-                .session
-                .workdir
-                .as_deref()
-                .filter(|w| !w.is_empty())
-                .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
-            let agent = projection.session.agent.as_ref().map_or_else(
-                || self.default_agent.name.as_str().to_string(),
-                |a| a.as_str().to_string(),
-            );
-            return Ok((workdir, agent));
+        req: TurnStartRequest,
+        admission: Option<Arc<dyn TurnAdmission>>,
+        cancel: CancellationToken,
+    ) -> Result<TurnOutcome, HostError> {
+        if cancel.is_cancelled() {
+            return Err(HostError::Cancelled);
         }
-        Ok((
-            self.default_agent.workdir.clone(),
-            self.default_agent.name.as_str().to_string(),
-        ))
-    }
-
-    async fn bind_for_workdir(&self, workdir: &Path) -> Result<TurnBinding, HostError> {
-        self.on_host(async move {
-            self.engine()?
-                .bind_root_runtime(workdir)
+        let (engine, session) = (self.engine()?, req.session);
+        let meta = self.session_metadata(session).await?;
+        let wd = meta
+            .as_ref()
+            .and_then(|m| m.workdir.as_deref())
+            .filter(|w| !w.is_empty())
+            .map_or_else(|| self.default_agent.workdir.clone(), PathBuf::from);
+        let agent = req
+            .agent
+            .or_else(|| meta.as_ref().and_then(|m| m.agent.clone()))
+            .unwrap_or_else(|| self.default_agent.name.clone());
+        let (fenced, has_adm) = (req.actor_claim.is_some(), admission.is_some());
+        let lease = match req.start {
+            TurnStart::Always => engine
+                .begin_turn(session, &cancel)
                 .await
-                .map_err(map_core_error)
-        })
-        .await
-    }
-}
-
-struct HostContextFuture<F> {
-    handle: tokio::runtime::Handle,
-    future: std::mem::ManuallyDrop<F>,
-}
-
-impl<F: std::future::Future> std::future::Future for HostContextFuture<F> {
-    type Output = F::Output;
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        // SAFETY: `future` is never moved after pinning and is dropped in-place inside `Drop`.
-        let this = unsafe { self.get_unchecked_mut() };
-        let _guard = this.handle.enter();
-        // SAFETY: `this.future` is structurally pinned while `HostContextFuture` is pinned.
-        let pinned = unsafe { std::pin::Pin::new_unchecked(&mut *this.future) };
-        pinned.poll(cx)
-    }
-}
-
-impl<F> Drop for HostContextFuture<F> {
-    fn drop(&mut self) {
-        let _guard = self.handle.enter();
-        // SAFETY: `future` is only dropped here once.
-        unsafe { std::mem::ManuallyDrop::drop(&mut self.future) };
-    }
-}
-
-fn map_core_error(error: CoreError) -> HostError {
-    match error {
-        CoreError::Cancelled => HostError::Cancelled,
-        CoreError::Invalid(msg) => HostError::InvalidInput(msg),
-        CoreError::Store(err) => HostError::Storage(err.to_string()),
-        CoreError::TurnAlreadyActive { .. } => HostError::Unavailable(error.to_string()),
-        CoreError::Tool(error) if matches!(&*error, crate::tool::ToolError::Overloaded(_)) => {
-            HostError::Unavailable(error.to_string())
-        }
-        other => HostError::Internal(other.to_string()),
-    }
-}
-
-/// [`map_core_error`] for `run_turn`, which reports a superseded fence as
-/// [`HostError::StaleClaim`].
-fn map_turn_error(error: CoreError) -> HostError {
-    match error {
-        CoreError::Store(crate::store::StoreError::StaleBundleClaim { .. }) => {
-            HostError::StaleClaim(error.to_string())
-        }
-        other => map_core_error(other),
-    }
-}
-
-fn explicit_route_from_resolved(route: &ResolvedModelRoute) -> ExplicitTurnRoute {
-    let candidates = route
-        .candidates
-        .iter()
-        .map(|candidate| ExplicitModelRouteCandidate {
-            model: candidate.model.clone(),
-            reasoning: ReasoningEffort::parse(&candidate.reasoning).unwrap_or(ReasoningEffort::Off),
-        })
-        .collect();
-    ExplicitTurnRoute::new(ExplicitModelRoute {
-        candidates,
-        selected_index: route.selected_index,
-    })
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-/// The entries that may answer the declared point `point`: the process-wide
-/// chain, user-global plugins, agent-less bundles, the bound agent's hooks,
-/// then the declaring bundle's own hooks. When the bound agent belongs to the
-/// declaring bundle, the main agent's hooks stand in for its own.
-fn declared_hook_chain(
-    engine: &SessionEngine,
-    binding: &TurnBinding,
-    stable_agent_id: &str,
-    point: &str,
-) -> HookChain {
-    let owner = point.split_once(':').map(|(bundle, _)| bundle);
-    let active_is_owner = binding
-        .resolve_agent(stable_agent_id)
-        .is_some_and(|agent| agent.origin.bundle_id() == owner);
-    let selected = binding.bundle_hooks_for_agent(if active_is_owner {
-        crate::engine::MAIN_AGENT_ID
-    } else {
-        stable_agent_id
-    });
-    let agentless = binding
-        .bundle_catalog()
-        .bundles()
-        .iter()
-        .filter(|bundle| bundle.agents().is_empty() && Some(bundle.identity().id.as_str()) != owner)
-        .flat_map(|bundle| {
-            binding
-                .bundle_hook_entries(&bundle.identity().id)
-                .iter()
-                .cloned()
-        })
-        .collect::<Vec<_>>();
-    let mut entries = engine.process_hooks().entries().to_vec();
-    for entry in binding
-        .native_hooks()
-        .cloned()
-        .chain(binding.global_plugin_hooks())
-        .chain(agentless)
-        .chain(selected)
-        .chain(
-            owner
-                .into_iter()
-                .flat_map(|owner| binding.bundle_hook_entries(owner).iter().cloned()),
-        )
-    {
-        if !entries
-            .iter()
-            .any(|existing| Arc::ptr_eq(existing.hook(), entry.hook()))
-        {
-            entries.push(entry);
-        }
-    }
-    HookChain::new(entries)
-}
-
-fn extract_turn_outcome(session: SessionId, projection: &Projection) -> TurnOutcome {
-    let last_assistant = projection
-        .session
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::Assistant);
-    match last_assistant {
-        Some(message) => {
-            let mut output_text = String::new();
-            for part in &message.parts {
-                if let PartProjection::Text { text, .. } = part {
-                    output_text.push_str(text);
+                .map_err(map_turn)?,
+            TurnStart::IfIdle => match engine.try_begin_session_turn(session).await {
+                Ok(l) => Some(l),
+                Err(CoreError::Cancelled) if !fenced && req.prompt.is_none() => None,
+                Err(CoreError::TurnAlreadyActive { .. }) => {
+                    return Err(HostError::Conflict(format!(
+                        "session `{session}` has an active turn"
+                    )));
                 }
+                Err(e) => return Err(map_turn(e)),
+            },
+        };
+        if lease.is_none() && (fenced || req.prompt.is_some() || cancel.is_cancelled()) {
+            return Err(HostError::Cancelled);
+        }
+        let (binding, spec, resolved) = if fenced {
+            let parent = meta.as_ref().and_then(|m| m.parent).ok_or_else(|| {
+                bad(format!(
+                    "fenced turn on `{session}`, which has no parent session"
+                ))
+            })?;
+            let lr = lease.as_ref().ok_or(HostError::Cancelled)?;
+            let pb = engine
+                .prepare_fenced_turn_runtime(lr, parent, &wd)
+                .await
+                .map_err(map_core)?;
+            let (mut s, r, p) =
+                self.resolve_member(&engine, &pb, &wd, None, &agent, req.route.as_ref())?;
+            if let Some(sys) = req.system_override {
+                s.system_prompt = sys;
             }
-            TurnOutcome {
+            if let Some(m) = req.model {
+                s.model = m;
+            }
+            (pb, s, Some((r, p)))
+        } else {
+            let b = match &lease {
+                Some(l) => engine.prepare_turn_runtime(l).await,
+                None => engine.bind_session_runtime(session, &wd).await,
+            }
+            .map_err(map_core)?;
+            let model = req
+                .model
+                .or_else(|| meta.as_ref().and_then(|m| m.model.clone()))
+                .unwrap_or_else(|| self.default_agent.model.clone());
+            let sys = req
+                .system_override
+                .unwrap_or_else(|| self.default_agent.system_prompt.clone());
+            (
+                b,
+                AgentSpec {
+                    name: agent.clone(),
+                    model,
+                    system_prompt: sys,
+                    workdir: wd,
+                    reasoning: self.default_agent.reasoning,
+                },
+                None,
+            )
+        };
+        let admitted_prompt = if let Some(prompt) = req.prompt {
+            let id = engine
+                .admit_user_prompt_with_binding(
+                    req.actor_claim.as_ref(),
+                    session,
+                    prompt,
+                    &binding,
+                    agent.as_str(),
+                )
+                .await
+                .map_err(map_turn)?;
+            fenced.then_some(id)
+        } else if fenced || has_adm {
+            None
+        } else {
+            let p = engine
+                .read_projection_shared(session)
+                .await
+                .map_err(map_core)?;
+            p.session
+                .messages
+                .last()
+                .filter(|m| m.role == Role::User)
+                .map(|m| m.id)
+        };
+        let adm_err: Arc<Mutex<Option<HostError>>> = Arc::default();
+        let driven_adm = admission.map(|adm| {
+            let slot = Arc::clone(&adm_err);
+            let cb: DrivenTurnAdmission = Box::new(move || {
+                Box::pin(async move {
+                    adm.admit().await.map_err(|e| {
+                        let m = e.to_string();
+                        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+                        CoreError::Invalid(m)
+                    })
+                })
+            });
+            cb
+        });
+        let route = req.route.as_ref().map(|r| {
+            ExplicitTurnRoute::new(ExplicitModelRoute {
+                candidates: r
+                    .candidates
+                    .iter()
+                    .map(|c| ExplicitModelRouteCandidate {
+                        model: c.model.clone(),
+                        reasoning: ReasoningEffort::parse(&c.reasoning)
+                            .unwrap_or(ReasoningEffort::Off),
+                    })
+                    .collect(),
+                selected_index: r.selected_index,
+            })
+        });
+        let turn = DrivenTurn {
+            agent: spec,
+            binding,
+            resolved,
+            claim: req.actor_claim,
+            guidance: req.guidance.map(Arc::from),
+            route: route.clone(),
+            lease,
+            admitted_prompt,
+        };
+        let end = engine
+            .run_driven_turn_with_admission(
                 session,
-                message_id: Some(message.id),
-                finish_reason: message.finish,
-                output_text,
-                error: None,
-                route_outcomes: Vec::new(),
+                turn,
+                &self.fenced_sidecars,
+                driven_adm,
+                cancel,
+            )
+            .await
+            .map_err(|e| {
+                adm_err
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .unwrap_or_else(|| map_turn(e))
+            })?;
+        match end {
+            DrivenTurnEnd::Skipped => return Ok(empty_outcome(session)),
+            DrivenTurnEnd::SidecarLost => return Err(unavail(SIDECAR_LOST)),
+            DrivenTurnEnd::SidecarLostStopFailed(e) => {
+                return Err(unavail(format!(
+                    "{SIDECAR_LOST}; sidecar did not stop: {e}"
+                )));
             }
+            DrivenTurnEnd::Finished(_) => {}
         }
-        None => TurnOutcome {
-            session,
-            message_id: None,
-            finish_reason: None,
-            output_text: String::new(),
-            error: None,
-            route_outcomes: Vec::new(),
-        },
+        let proj = engine
+            .read_projection_shared(session)
+            .await
+            .map_err(map_core)?;
+        let mut out = extract_turn_outcome(session, &proj);
+        out.route_outcomes = route
+            .as_ref()
+            .map_or_else(Vec::new, ExplicitTurnRoute::outcomes);
+        Ok(out)
     }
-}
 
-/// Open one unbound model stream on `router` for a bundle model call.
-async fn open_model_stream(
-    router: &ProviderRouter,
-    default_model: &ModelRef,
-    request: ModelCallRequest,
-    cancel: &CancellationToken,
-) -> Result<(ModelRef, EventStream), HostError> {
-    let model = request.model.unwrap_or_else(|| default_model.clone());
-    let completion = CompletionRequest {
-        model: model.clone(),
-        system: request.system,
-        messages: request.messages,
-        tools: request.tools,
-        temperature: request.temperature,
-        max_output_tokens: request.max_tokens,
-        reasoning: request
-            .reasoning_effort
-            .as_deref()
-            .and_then(ReasoningEffort::parse),
-        headers: Default::default(),
-    };
-    let stream = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(HostError::Cancelled),
-        res = router.stream(completion, SessionId::new(), MessageId::new()) => {
-            res.map_err(|error| HostError::Unavailable(error.to_string()))?
-        }
-    };
-    Ok((model, stream))
-}
-
-async fn complete_with_router(
-    engine: &SessionEngine,
-    router: &ProviderRouter,
-    default_model: &ModelRef,
-    request: ModelCallRequest,
-    cancel: CancellationToken,
-) -> Result<ModelCallResponse, HostError> {
-    if cancel.is_cancelled() {
-        return Err(HostError::Cancelled);
-    }
-    let _permit = engine
-        .admit_unbound_stream(&cancel)
+    async fn invoke_api_with_offers(
+        &self,
+        c: BundleApiInvocation,
+    ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
+        self.on_host(async move {
+            let call = BundleApiCall {
+                bundle: c.bundle,
+                method: c.method,
+                session: c.session,
+                path: c.path,
+                query: c.query,
+                body: c.body,
+            };
+            let out = self
+                .engine()?
+                .invoke_bundle_api(call)
+                .await
+                .map_err(|e| match e {
+                    BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
+                        HostError::NotFound(e.to_string())
+                    }
+                    BundleApiError::BadRequest(m) => bad(m),
+                    BundleApiError::MethodNotAllowed { .. } => bad(e.to_string()),
+                    BundleApiError::Failed { .. } | BundleApiError::Core(_) => {
+                        HostError::Internal(e.to_string())
+                    }
+                })?;
+            Ok((
+                BundleApiResult {
+                    status: out.status,
+                    body: out.body,
+                },
+                out.prepared_events,
+            ))
+        })
         .await
-        .map_err(HostError::from)?;
-    let (model, mut stream) = open_model_stream(router, default_model, request, &cancel).await?;
-    let mut text = String::new();
-    let mut reasoning = String::new();
-    let mut tool_calls = Vec::new();
-    let mut finish_reason = FinishReason::Stop;
-    let mut usage: Option<TokenUsage> = None;
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(HostError::Cancelled),
-            item = stream.next() => item,
-        };
-        let Some(item) = next else {
-            break;
-        };
-        match item.map_err(|error| HostError::Unavailable(error.to_string()))? {
-            Event::TextDelta { delta, .. } => text.push_str(&delta),
-            Event::ReasoningDelta { delta, .. } => reasoning.push_str(&delta),
-            Event::ToolCallRequested {
-                call, name, input, ..
-            } => tool_calls.push(ModelToolCall {
-                id: call,
-                name,
-                arguments: input,
-            }),
-            Event::UsageRecorded { tokens, .. } => usage = Some(tokens),
-            Event::MessageFinished { finish, tokens, .. } => {
-                finish_reason = finish;
-                if let Some(t) = tokens {
-                    usage = Some(t);
-                }
-            }
-            _ => {}
-        }
     }
-    Ok(ModelCallResponse {
-        model,
-        text,
-        reasoning: (!reasoning.is_empty()).then_some(reasoning),
-        tool_calls,
-        finish_reason,
-        usage,
-    })
 }
 
-async fn stream_with_router(
-    engine: &SessionEngine,
-    router: &ProviderRouter,
-    default_model: &ModelRef,
-    request: ModelCallRequest,
-    cancel: CancellationToken,
-) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
-    if cancel.is_cancelled() {
-        return Err(HostError::Cancelled);
-    }
-    let permit = engine
-        .admit_unbound_stream(&cancel)
-        .await
-        .map_err(HostError::from)?;
-    let (_, mut stream) = open_model_stream(router, default_model, request, &cancel).await?;
-    let (tx, rx) = mpsc::channel(32);
-    tokio::spawn(async move {
-        let pump = async {
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(Event::TextDelta { delta, .. }) => {
-                        if tx
-                            .send(Ok(ModelStreamChunk::TextDelta(delta)))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(Event::ReasoningDelta { delta, .. }) => {
-                        if tx
-                            .send(Ok(ModelStreamChunk::ReasoningDelta(delta)))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(Event::ToolCallRequested {
-                        call, name, input, ..
-                    }) => {
-                        if tx
-                            .send(Ok(ModelStreamChunk::ToolCall(ModelToolCall {
-                                id: call,
-                                name,
-                                arguments: input,
-                            })))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(Event::UsageRecorded { tokens, .. }) => {
-                        if tx.send(Ok(ModelStreamChunk::Usage(tokens))).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Event::MessageFinished { finish, tokens, .. }) => {
-                        if let Some(tokens) = tokens
-                            && tx.send(Ok(ModelStreamChunk::Usage(tokens))).await.is_err()
-                        {
-                            break;
-                        }
-                        let _ = tx.send(Ok(ModelStreamChunk::Finished(finish))).await;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        let _ = tx
-                            .send(Err(HostError::Unavailable(error.to_string())))
-                            .await;
-                        break;
-                    }
-                }
-            }
-        };
-        let cancelled = tokio::select! {
-            biased;
-            () = tx.closed() => false,
-            () = cancel.cancelled() => true,
-            () = pump => false,
-        };
-        drop(stream);
-        drop(permit);
-        if cancelled {
-            let _ = tx.send(Err(HostError::Cancelled)).await;
-        }
-    });
-    Ok(rx)
+macro_rules! host_storage {
+    ($($fn_name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty => ($($call:expr),*);)*) => {
+        $(fn $fn_name<'a>(&'a self, $($arg: $ty),*) -> BoxFuture<'a, Result<$ret, HostError>> {
+            Box::pin(async move {
+                $(let $arg = $arg.to_owned();)*
+                self.on_host(async move { self.storage.$fn_name($($call),*).await }).await
+            })
+        })*
+    };
+}
+
+macro_rules! host_on {
+    ($self:ident; $($fn_name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty { $($body:tt)* })*) => {
+        $(fn $fn_name<'a>(&'a $self, $($arg: $ty),*) -> BoxFuture<'a, Result<$ret, HostError>> {
+            Box::pin(async move { $self.on_host(async move { $($body)* }).await })
+        })*
+    };
+}
+
+macro_rules! host_async {
+    ($self:ident; $($fn_name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty { $($body:tt)* })*) => {
+        $(fn $fn_name<'a>(&'a $self, $($arg: $ty),*) -> BoxFuture<'a, Result<$ret, HostError>> {
+            Box::pin(async move { $($body)* })
+        })*
+    };
 }
 
 impl HostRuntime for AppHostRuntime {
-    fn session_exists<'a>(&'a self, session: SessionId) -> BoxFuture<'a, Result<bool, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move { self.storage.session_exists(session).await })
-                .await
-        })
-    }
-
-    fn read_events<'a>(
-        &'a self,
-        session: SessionId,
-        after_seq: Option<EventSeq>,
-        limit: Option<usize>,
-    ) -> BoxFuture<'a, Result<Vec<Envelope>, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move { self.storage.read_events(session, after_seq, limit).await })
-                .await
-        })
-    }
-
-    fn append_events<'a>(
-        &'a self,
-        session: SessionId,
-        claim: Option<ActorClaim>,
-        events: Vec<Event>,
-    ) -> BoxFuture<'a, Result<Vec<Envelope>, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                let _pin = self.pin_service_projection(session);
-                let appended = self.storage.append_events(session, claim, events).await?;
-                if let Ok(engine) = self.engine() {
-                    engine.publish_envelopes(appended.clone());
-                }
-                self.close_archived_sidecars(&appended).await;
-                Ok(appended)
-            })
-            .await
-        })
-    }
-
-    fn append_extension_event<'a>(
-        &'a self,
-        session: SessionId,
-        bundle: &'a str,
-        kind: &'a str,
-        payload: Value,
-        claim: Option<ActorClaim>,
-    ) -> BoxFuture<'a, Result<Envelope, HostError>> {
-        Box::pin(async move {
-            let event = Event::Extension {
-                session,
-                bundle: bundle.to_string(),
-                kind: kind.to_string(),
-                payload,
-            };
-            let mut appended = self.append_events(session, claim, vec![event]).await?;
-            appended.pop().ok_or_else(|| {
-                HostError::Internal("append_extension_event produced no envelope".into())
-            })
-        })
-    }
-
-    fn read_projection<'a>(
-        &'a self,
-        session: SessionId,
-    ) -> BoxFuture<'a, Result<Arc<Projection>, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                let _pin = self.pin_service_projection(session);
-                self.storage.read_projection(session).await
-            })
-            .await
-        })
-    }
-
-    fn session_metadata<'a>(
-        &'a self,
-        session: SessionId,
-    ) -> BoxFuture<'a, Result<Option<SessionSummaryMeta>, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move { self.storage.session_metadata(session).await })
-                .await
-        })
-    }
-
-    fn project_changes<'a>(
-        &'a self,
-        project: ProjectId,
-        since_ms: i64,
-        limit: usize,
-        exclude: Option<SessionId>,
-    ) -> BoxFuture<'a, Result<ProjectChanges, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                self.storage
-                    .project_changes(project, since_ms, limit, exclude)
-                    .await
-            })
-            .await
-        })
+    host_storage! {
+        session_exists(s: SessionId) -> bool => (s);
+        read_events(s: SessionId, a: Option<EventSeq>, l: Option<usize>) -> Vec<Envelope> => (s, a, l);
+        session_metadata(s: SessionId) -> Option<SessionSummaryMeta> => (s);
+        project_changes(p: ProjectId, t: i64, l: usize, x: Option<SessionId>) -> ProjectChanges => (p, t, l, x);
+        find_sessions_with_extension(b: &'a str, k: &'a str) -> Vec<SessionId> => (&b, &k);
+        allowed_workspace_roots() -> Vec<PathBuf> => ();
+        get_state(b: &'a str, s: &'a str, k: &'a str) -> Option<BundleStateEntry> => (&b, &s, &k);
+        put_state(b: &'a str, s: &'a str, k: &'a str, v: Value, ev: Option<u64>) -> BundleStateEntry => (&b, &s, &k, v, ev);
+        acquire_claim(r: BundleClaimRequest) -> BundleClaimLease => (r);
+        renew_claim(l: &'a BundleClaimLease, t: u64) -> BundleClaimLease => (&l, t);
+        read_claim(b: &'a str, k: &'a str) -> Option<BundleClaimLease> => (&b, &k);
+        list_claims(b: &'a str) -> Vec<BundleClaimLease> => (&b);
     }
 
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
         Some(self.storage.runtime_owner())
     }
-
-    fn append_batch<'a>(
-        &'a self,
-        batch: AppendBatch,
-    ) -> BoxFuture<'a, Result<AppendedBatch, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                let fences: Vec<ActorClaim> =
-                    batch.release.iter().filter_map(lease_fence).collect();
-                let appended = self.storage.append_batch(batch).await?;
-                if let Ok(engine) = self.engine() {
-                    engine.publish_envelopes(appended.envelopes.clone());
-                }
-                self.close_archived_sidecars(&appended.envelopes).await;
-                // A released session fence ends the sidecar its fenced turns kept.
-                for fence in &fences {
-                    self.fenced_sidecars.release(fence).await;
-                }
-                Ok(appended)
-            })
-            .await
-        })
-    }
-
-    fn find_sessions_with_extension<'a>(
-        &'a self,
-        bundle: &'a str,
-        kind: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<SessionId>, HostError>> {
-        Box::pin(async move {
-            let bundle = bundle.to_owned();
-            let kind = kind.to_owned();
-            self.on_host(async move {
-                self.storage
-                    .find_sessions_with_extension(&bundle, &kind)
-                    .await
-            })
-            .await
-        })
-    }
-
-    fn allowed_workspace_roots<'a>(&'a self) -> BoxFuture<'a, Result<Vec<PathBuf>, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move { self.storage.allowed_workspace_roots().await })
-                .await
-        })
-    }
-
-    fn get_transient_state(
-        &self,
-        bundle: &str,
-        session: SessionId,
-        key: &str,
-    ) -> Result<Option<Value>, HostError> {
-        Ok(self.engine()?.get_transient_state(bundle, session, key))
-    }
-
-    fn set_transient_state(
-        &self,
-        bundle: &str,
-        session: SessionId,
-        key: &str,
-        value: Option<Value>,
-    ) -> Result<(), HostError> {
-        self.engine()?
-            .set_transient_state(bundle, session, key, value);
-        Ok(())
-    }
-
-    fn subscribe_transient_state(
-        &self,
-        bundle: &str,
-        session: SessionId,
-        key: &str,
-    ) -> Result<watch::Receiver<Option<Value>>, HostError> {
-        Ok(self
-            .engine()?
-            .subscribe_transient_state(bundle, session, key))
-    }
-
-    fn get_state<'a>(
-        &'a self,
-        bundle: &'a str,
-        scope: &'a str,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<BundleStateEntry>, HostError>> {
-        Box::pin(async move {
-            let bundle = bundle.to_owned();
-            let scope = scope.to_owned();
-            let key = key.to_owned();
-            self.on_host(async move { self.storage.get_state(&bundle, &scope, &key).await })
-                .await
-        })
-    }
-
-    fn put_state<'a>(
-        &'a self,
-        bundle: &'a str,
-        scope: &'a str,
-        key: &'a str,
-        value: Value,
-        expected_version: Option<u64>,
-    ) -> BoxFuture<'a, Result<BundleStateEntry, HostError>> {
-        Box::pin(async move {
-            let bundle = bundle.to_owned();
-            let scope = scope.to_owned();
-            let key = key.to_owned();
-            self.on_host(async move {
-                self.storage
-                    .put_state(&bundle, &scope, &key, value, expected_version)
-                    .await
-            })
-            .await
-        })
-    }
-
-    fn acquire_claim<'a>(
-        &'a self,
-        request: BundleClaimRequest,
-    ) -> BoxFuture<'a, Result<BundleClaimLease, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move { self.storage.acquire_claim(request).await })
-                .await
-        })
-    }
-
-    fn renew_claim<'a>(
-        &'a self,
-        lease: &'a BundleClaimLease,
-        ttl_millis: u64,
-    ) -> BoxFuture<'a, Result<BundleClaimLease, HostError>> {
-        Box::pin(async move {
-            let lease = lease.clone();
-            self.on_host(async move { self.storage.renew_claim(&lease, ttl_millis).await })
-                .await
-        })
-    }
-
-    fn release_claim<'a>(
-        &'a self,
-        lease: &'a BundleClaimLease,
-    ) -> BoxFuture<'a, Result<(), HostError>> {
-        Box::pin(async move {
-            let lease = lease.clone();
-            self.on_host(async move {
-                self.storage.release_claim(&lease).await?;
-                // A released session fence ends the sidecar its fenced turns kept.
-                if let Some(fence) = lease_fence(&lease) {
-                    self.fenced_sidecars.release(&fence).await;
-                }
-                Ok(())
-            })
-            .await
-        })
-    }
-
-    fn read_claim<'a>(
-        &'a self,
-        bundle: &'a str,
-        resource_key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<BundleClaimLease>, HostError>> {
-        Box::pin(async move {
-            let bundle = bundle.to_owned();
-            let resource_key = resource_key.to_owned();
-            self.on_host(async move { self.storage.read_claim(&bundle, &resource_key).await })
-                .await
-        })
-    }
-
-    fn list_claims<'a>(
-        &'a self,
-        bundle: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<BundleClaimLease>, HostError>> {
-        Box::pin(async move {
-            let bundle = bundle.to_owned();
-            self.on_host(async move { self.storage.list_claims(&bundle).await })
-                .await
-        })
-    }
-
-    fn run_turn<'a>(
-        &'a self,
-        request: TurnStartRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
-        Box::pin(async move { self.run_turn_inner(request, None, cancel).await })
-    }
-
-    fn run_turn_with_admission<'a>(
-        &'a self,
-        request: TurnStartRequest,
-        admission: Arc<dyn TurnAdmission>,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
-        Box::pin(async move { self.run_turn_inner(request, Some(admission), cancel).await })
-    }
-
-    fn stop_fenced_sidecar<'a>(
-        &'a self,
-        claim: ActorClaim,
-    ) -> BoxFuture<'a, Result<(), HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                self.fenced_sidecars
-                    .release_checked(&claim)
-                    .await
-                    .map_err(map_core_error)
-            })
-            .await
-        })
-    }
-
-    fn spawn_session_and_run<'a>(
-        &'a self,
-        request: TurnSpawnRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                if cancel.is_cancelled() {
-                    return Err(HostError::Cancelled);
-                }
-                let engine = self.engine()?;
-                let parent_meta = match request.parent {
-                    Some(parent) => self.session_metadata(parent).await.ok().flatten(),
-                    None => None,
-                };
-                let workdir = request
-                    .workdir
-                    .or_else(|| {
-                        parent_meta
-                            .as_ref()
-                            .and_then(|meta| meta.workdir.as_ref())
-                            .map(PathBuf::from)
-                    })
-                    .unwrap_or_else(|| self.default_agent.workdir.clone());
-                let model = request
-                    .model
-                    .or_else(|| parent_meta.as_ref().and_then(|meta| meta.model.clone()))
-                    .unwrap_or_else(|| self.default_agent.model.clone());
-                let bind_target = request.parent;
-                let child = engine
-                    .create(CreateSession {
-                        parent: request.parent,
-                        agent: request.agent.clone(),
-                        model: model.clone(),
-                        workdir: workdir.to_string_lossy().into_owned(),
-                        project: None,
-                        kind: SessionKind::Project,
-                    })
-                    .await
-                    .map_err(map_core_error)?;
-                let binding = engine
-                    .bind_session_runtime(bind_target.unwrap_or(child), &workdir)
-                    .await
-                    .map_err(map_core_error)?;
-                engine
-                    .capture_session_bundle_hooks(child, &binding, request.agent.as_str())
-                    .await;
-                engine
-                    .admit_user_prompt_with_binding(
-                        None,
-                        child,
-                        request.prompt,
-                        &binding,
-                        request.agent.as_str(),
-                    )
-                    .await
-                    .map_err(map_core_error)?;
-                let spec = AgentSpec {
-                    name: request.agent,
-                    model,
-                    system_prompt: self.default_agent.system_prompt.clone(),
-                    workdir,
-                    reasoning: self.default_agent.reasoning,
-                };
-                engine
-                    .run_bound_turn(child, &spec, binding, cancel, None)
-                    .await
-                    .map_err(map_core_error)?;
-                let projection = engine
-                    .read_projection_shared(child)
-                    .await
-                    .map_err(map_core_error)?;
-                Ok(extract_turn_outcome(child, &projection))
-            })
-            .await
-        })
-    }
-
-    fn cancel_turn<'a>(
-        &'a self,
-        session: SessionId,
-        reason: Option<String>,
-    ) -> BoxFuture<'a, Result<bool, HostError>> {
-        Box::pin(async move {
-            // A wire `FinishCause` name (`archived`, `leader_failed`, …) records that
-            // cause; other text records `other` and no reason `user_cancel`.
-            let cause = reason.map_or(FinishCause::UserCancel, |reason| {
-                serde_json::from_value(Value::String(reason)).unwrap_or(FinishCause::Other)
-            });
-            Ok(self.engine()?.cancel_turn(session, cause))
-        })
-    }
-
-    fn turn_status<'a>(
-        &'a self,
-        session: SessionId,
-    ) -> BoxFuture<'a, Result<TurnStatus, HostError>> {
-        Box::pin(async move {
-            Ok(if self.engine()?.turn_active(session) {
-                TurnStatus::Running
-            } else {
-                TurnStatus::Idle
-            })
-        })
-    }
-
-    fn user_text<'a>(
-        &'a self,
-        session: SessionId,
-        text: String,
-    ) -> BoxFuture<'a, Result<String, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                self.engine()?
-                    .user_text_for(session, text)
-                    .await
-                    .map_err(map_core_error)
-            })
-            .await
-        })
-    }
-
-    fn drain_cause(&self) -> Option<hya_native_v3_wire::domain::FinishCause> {
+    fn drain_cause(&self) -> Option<FinishCause> {
         self.engine().ok()?.drain_cause()
     }
-
-    fn complete<'a>(
-        &'a self,
-        request: ModelCallRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<ModelCallResponse, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                let engine = self.engine()?;
-                let router = engine.provider_router();
-                complete_with_router(&engine, &router, &self.default_agent.model, request, cancel)
-                    .await
-            })
-            .await
-        })
-    }
-
-    fn stream<'a>(
-        &'a self,
-        request: ModelCallRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'a, Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                let engine = self.engine()?;
-                let router = engine.provider_router();
-                stream_with_router(&engine, &router, &self.default_agent.model, request, cancel)
-                    .await
-            })
-            .await
-        })
-    }
-
-    fn compact_window<'a>(
-        &'a self,
-        _model: &'a ModelRef,
-        _messages: &'a [Message],
-    ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
-        Box::pin(async move { Ok(None) })
-    }
-
-    fn resolve_model_route<'a>(
-        &'a self,
-        entries: &'a [ModelRouteEntry],
-    ) -> BoxFuture<'a, Result<ResolvedModelRoute, HostError>> {
-        Box::pin(async move {
-            if entries.is_empty() {
-                return Err(HostError::InvalidInput(
-                    "explicit model route must declare at least one candidate".into(),
-                ));
-            }
-            let router = self.engine()?.provider_router();
-            let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut candidates = Vec::with_capacity(entries.len());
-            let mut selected_index = None;
-            for entry in entries {
-                let model_str = entry.model.as_str().trim();
-                if model_str.is_empty() {
-                    return Err(HostError::InvalidInput(
-                        "model candidate id must not be empty".into(),
-                    ));
-                }
-                let requested = match entry.reasoning.as_deref() {
-                    Some(raw) => Some(ReasoningEffort::parse(raw).ok_or_else(|| {
-                        HostError::InvalidInput(format!("invalid reasoning effort `{raw}`"))
-                    })?),
-                    None => None,
-                };
-                let resolved_provider = router.resolve(&entry.model);
-                if let Some(effort) = requested
-                    && effort != ReasoningEffort::Off
-                    && let Some(ref provider) = resolved_provider
-                    && provider
-                        .capabilities(&entry.model)
-                        .is_some_and(|caps| !caps.reasoning_request)
-                {
-                    return Err(HostError::InvalidInput(format!(
-                        "model `{}` does not support explicit reasoning effort `{}`",
-                        entry.model,
-                        effort.as_str()
-                    )));
-                }
-                let effective = requested
-                    .or_else(|| router.reasoning_default(&entry.model))
-                    .unwrap_or(ReasoningEffort::Off);
-                let reasoning = effective.as_str().to_string();
-                if !seen.insert((model_str.to_string(), reasoning.clone())) {
-                    return Err(HostError::InvalidInput(format!(
-                        "duplicate model route candidate `{model_str}` with reasoning `{reasoning}`"
-                    )));
-                }
-                if selected_index.is_none() && resolved_provider.is_some() {
-                    selected_index = Some(candidates.len());
-                }
-                candidates.push(ResolvedModelRouteCandidate {
-                    model: entry.model.clone(),
-                    reasoning,
-                });
-            }
-            let Some(selected_index) = selected_index else {
-                return Err(HostError::InvalidInput(
-                    "no candidate in explicit model route is currently servable".into(),
-                ));
-            };
-            Ok(ResolvedModelRoute {
-                candidates,
-                selected_index,
-            })
-        })
-    }
-
-    fn model_catalog<'a>(&'a self) -> BoxFuture<'a, Result<ModelCatalogSnapshot, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                let engine = self.engine()?;
-                let providers = engine.provider_snapshot();
-                let catalog = providers.catalog();
-                let router = providers.router();
-                let models = catalog
-                    .models()
-                    .iter()
-                    .map(|row| {
-                        let full_ref =
-                            ModelRef::new(format!("{}/{}", row.provider_id, row.model_id));
-                        ModelCatalogEntry {
-                            provider_id: row.provider_id.clone(),
-                            model_id: row.model_id.clone(),
-                            servable: router.resolve(&full_ref).is_some(),
-                            reasoning_variants: row.reasoning_variants.clone(),
-                        }
-                    })
-                    .collect();
-                let provider_ids = catalog
-                    .providers()
-                    .iter()
-                    .map(|state| state.provider_id.clone())
-                    .collect();
-                let categories = self
-                    .categories
-                    .resolution_candidates()
-                    .into_iter()
-                    .collect();
-                Ok(ModelCatalogSnapshot {
-                    default_model: self.default_agent.model.clone(),
-                    providers: provider_ids,
-                    models,
-                    categories,
-                })
-            })
-            .await
-        })
-    }
-
     fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
         Ok(self.engine()?.bus().subscribe())
     }
-
-    fn publish_extension<'a>(
-        &'a self,
-        session: SessionId,
-        bundle: &'a str,
-        kind: &'a str,
-        payload: Value,
-    ) -> BoxFuture<'a, Result<(), HostError>> {
-        Box::pin(async move {
-            let _ = self
-                .append_extension_event(session, bundle, kind, payload, None)
-                .await?;
-            Ok(())
-        })
-    }
-
-    fn get_agent<'a>(
-        &'a self,
-        name: &'a AgentName,
-        session: Option<SessionId>,
-    ) -> BoxFuture<'a, Result<Option<PreparedAgent>, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                let binding = match session {
-                    Some(session) => {
-                        let workdir = self.session_workdir_strict(session).await?;
-                        self.engine()?
-                            .bind_session_runtime(session, &workdir)
-                            .await
-                            .map_err(map_core_error)?
-                    }
-                    None => self.bind_for_workdir(&self.default_agent.workdir).await?,
-                };
-                Ok(binding
-                    .bundle_catalog()
-                    .resolve_agent(name.as_str())
-                    .cloned())
-            })
-            .await
-        })
-    }
-
-    fn get_bundle<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Bundle>, HostError>> {
-        Box::pin(async move {
-            let Ok(binding) = self.bind_for_workdir(&self.default_agent.workdir).await else {
-                return Ok(None);
-            };
-            Ok(binding
-                .bundle_catalog()
-                .bundles()
-                .iter()
-                .find(|bundle| bundle.identity().id == id)
-                .map(|bundle| crate::bundle::without_binary_payloads(bundle)))
-        })
-    }
-
-    fn bundle_config<'a>(&'a self, bundle_id: &'a str) -> BoxFuture<'a, Result<Value, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                let project = if let Some(engine) = self.engine.get().and_then(Weak::upgrade) {
-                    let workdir = &self.default_agent.workdir;
-                    let scope = engine
-                        .catalog_scope_for_directory(Some(workdir))
-                        .await
-                        .map_err(map_core_error)?;
-                    engine
-                        .validate_scope_trust(workdir, scope.roots())
-                        .map_err(map_core_error)?;
-                    engine
-                        .runtime_registry()
-                        .scope_overlay(&scope.key())
-                        .map_or_else(Default::default, |overlay| {
-                            overlay.project_bundle_dirs.clone()
-                        })
-                } else {
-                    Default::default()
-                };
-                crate::app::bundle_config::BundleConfigResolver::new(
-                    self.config_file.clone(),
-                    project,
-                )
-                .read(bundle_id)
-                .map_err(|error| HostError::InvalidInput(format!("{error:#}")))
-            })
-            .await
-        })
-    }
-
-    fn global_config<'a>(&'a self) -> BoxFuture<'a, Result<Value, HostError>> {
-        Box::pin(async move {
-            if self
-                .engine()
-                .ok()
-                .is_some_and(|engine| engine.is_pure_context())
-            {
-                return Ok(Value::Null);
-            }
-            self.on_host(async move {
-                let Ok(yaml) = tokio::fs::read_to_string(&self.config_file).await else {
-                    return Ok(Value::Null);
-                };
-                if yaml.trim().is_empty() {
-                    return Ok(Value::Null);
-                }
-                Ok(toml::from_str::<toml::Table>(&yaml)
-                    .ok()
-                    .and_then(|value| serde_json::to_value(value).ok())
-                    .unwrap_or(Value::Null))
-            })
-            .await
-        })
-    }
-
-    fn resolve_scope_catalog<'a>(
-        &'a self,
-        session: Option<SessionId>,
-        directory: Option<&'a Path>,
-    ) -> BoxFuture<'a, Result<ScopeCatalogSnapshot, HostError>> {
-        Box::pin(async move {
-            let directory = directory.map(Path::to_path_buf);
-            self.on_host(async move {
-                let engine = self.engine()?;
-                let (workdir, binding) = match (session, directory.as_deref()) {
-                    (Some(session_id), _) => {
-                        let workdir = self.session_workdir_strict(session_id).await?;
-                        let binding = engine
-                            .bind_session_runtime(session_id, &workdir)
-                            .await
-                            .map_err(map_core_error)?;
-                        (workdir, binding)
-                    }
-                    (None, Some(dir)) => {
-                        let binding = engine
-                            .bind_root_runtime(dir)
-                            .await
-                            .map_err(map_core_error)?;
-                        (dir.to_path_buf(), binding)
-                    }
-                    (None, None) => {
-                        let binding = engine.bind_global_runtime().await.map_err(map_core_error)?;
-                        (PathBuf::new(), binding)
-                    }
-                };
-                // Only these directories can contribute repository catalog assets.
-                let roots = binding.trusted_skill_roots().unwrap_or_default();
-                let trusted_workdir = crate::engine::catalog_scope::trusted_workdir(
-                    &workdir,
-                    binding.scope().roots(),
-                    roots,
-                )
-                .then_some(workdir.as_path());
-                let project_roots =
-                    crate::engine::catalog_scope::inert_catalog_dirs(trusted_workdir, roots)
-                        .into_iter()
-                        .map(Path::to_path_buf)
-                        .collect();
-                let bundles = binding
-                    .bundle_catalog()
-                    .bundles()
-                    .iter()
-                    .filter(|bundle| !bundle.agents().is_empty() || !bundle.extensions().is_empty())
-                    .map(|bundle| crate::bundle::without_binary_payloads(bundle))
-                    .collect();
-                let base_fingerprint = engine
-                    .runtime_semantic_fingerprint_v1(&binding)
-                    .ok_or_else(|| {
-                        HostError::Unavailable("runtime semantic fingerprint is unavailable".into())
-                    })?;
-                let providers = engine.provider_snapshot();
-                let mut hasher = Sha256::new();
-                hasher.update(base_fingerprint);
-                let mut agent_ids: BTreeSet<String> = binding
-                    .agent_catalog()
-                    .spawnable(binding.agent_catalog().default_agent_id())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|def| def.stable_id.to_string())
-                    .collect();
-                for bundle in binding.bundle_catalog().bundles() {
-                    for agent in bundle.agents() {
-                        agent_ids.insert(agent.id.as_str().to_string());
-                    }
-                }
-                for agent_id in &agent_ids {
-                    let Some(def) = binding.resolve_agent(agent_id) else {
-                        continue;
-                    };
-                    if def.model_policy.model.is_none()
-                        && def.model_policy.category.is_none()
-                        && let Some(model) = binding
-                            .agent_model_preference(def.stable_id)
-                            .filter(|model| providers.router().resolve(model).is_some())
-                    {
-                        hasher.update(def.stable_id.as_bytes());
-                        hasher.update(b"=");
-                        hasher.update(model.as_str().as_bytes());
-                        hasher.update(b"\0");
-                    }
-                }
-                let runtime_fingerprint = hex_digest(&hasher.finalize());
-                let diagnostics = engine.catalog_diagnostics(binding.scope()).await;
-                Ok(ScopeCatalogSnapshot {
-                    workdir,
-                    project_roots,
-                    bundles,
-                    runtime_fingerprint,
-                    diagnostics,
-                })
-            })
-            .await
-        })
-    }
-
-    fn agent_call_options<'a>(
-        &'a self,
-        session: SessionId,
-        agent: &'a AgentName,
-    ) -> BoxFuture<'a, Result<Option<AgentCallOptions>, HostError>> {
-        Box::pin(async move {
-            let agent = agent.clone();
-            self.on_host(async move {
-                let options = self
-                    .engine()?
-                    .agent_call_options(session, agent.as_str())
-                    .await
-                    .map_err(map_core_error)?;
-                Ok(options.map(|options| AgentCallOptions {
-                    system: options.system,
-                    model: options.model,
-                    reasoning: options.reasoning.map(|effort| effort.as_str().to_string()),
-                }))
-            })
-            .await
-        })
-    }
-
-    fn authorize_agent_run<'a>(
-        &'a self,
-        session: SessionId,
-        caller: &'a AgentName,
-        agent: &'a AgentName,
-    ) -> BoxFuture<'a, Result<(), HostError>> {
-        Box::pin(async move {
-            let caller = caller.clone();
-            let agent = agent.clone();
-            self.on_host(async move {
-                let engine = self.engine()?;
-                if let Some(meta) = self.session_metadata(session).await?
-                    && let Some(bound) = meta.agent
-                    && bound != caller
-                {
-                    return Err(HostError::PermissionDenied(format!(
-                        "caller `{caller}` does not match session `{session}` agent `{bound}`"
-                    )));
-                }
-                let workdir = self.session_workdir_strict(session).await?;
-                let binding = self.bind_or_active(&engine, session, &workdir).await?;
-                let _ = self.resolve_managed_member_runtime(
-                    &engine,
-                    &binding,
-                    &workdir,
-                    Some(&caller),
-                    &agent,
-                    None,
-                )?;
-                Ok(())
-            })
-            .await
-        })
-    }
-
-    fn authorize_permission<'a>(
-        &'a self,
-        action: crate::tool::Action,
-        resource: crate::tool::Resource,
-        tool: Option<&'a str>,
-        read_only: bool,
-    ) -> BoxFuture<'a, Result<(), HostError>> {
-        Box::pin(async move {
-            let tool = tool.map(str::to_owned);
-            self.on_host(async move {
-                let engine = self.engine()?;
-                let fallback = if read_only {
-                    crate::tool::Mode::Allow
-                } else {
-                    crate::tool::Mode::Ask
-                };
-                let invocation = tool.map(|name| crate::tool::Invocation::tool(name, fallback));
-                let binding = match &resource {
-                    crate::tool::Resource::Path(path) => Some(
-                        engine
-                            .bind_root_runtime(Path::new(path))
-                            .await
-                            .map_err(|error| HostError::PermissionDenied(error.to_string()))?,
-                    ),
-                    _ => None,
-                };
-                let plane = binding
-                    .as_ref()
-                    .and_then(|binding| binding.scoped_permission())
-                    .unwrap_or_else(|| engine.permission_plane());
-                let plane = match &binding {
-                    Some(binding) => plane.with_permission_workdir(binding.workdir().to_path_buf()),
-                    None => plane.clone(),
-                };
-                plane
-                    .check_non_interactive(action, &resource, invocation.as_ref())
-                    .await
-                    .map_err(|error| HostError::PermissionDenied(error.to_string()))
-            })
-            .await
-        })
-    }
-
-    fn has_bundle<'a>(&'a self, bundle_id: &'a str) -> BoxFuture<'a, Result<bool, HostError>> {
-        Box::pin(async move { Ok(self.get_bundle(bundle_id).await?.is_some()) })
-    }
-
-    fn invoke_bundle_api<'a>(
-        &'a self,
-        call: BundleApiInvocation,
-    ) -> BoxFuture<'a, Result<BundleApiResult, HostError>> {
-        Box::pin(async move {
-            self.invoke_api_with_offers(call)
-                .await
-                .map(|(reply, _)| reply)
-        })
-    }
-
-    fn has_hook<'a>(
-        &'a self,
-        session: Option<SessionId>,
-        point: &'a str,
-    ) -> BoxFuture<'a, Result<bool, HostError>> {
-        Box::pin(async move {
-            Ok(self
-                .declared_hook_chain(session, point)
-                .await?
-                .declares(point))
-        })
-    }
-
-    fn invoke_hook<'a>(
-        &'a self,
-        session: Option<SessionId>,
-        point: &'a str,
-        input: Value,
-    ) -> BoxFuture<'a, Result<Option<Value>, HostError>> {
-        Box::pin(async move {
-            self.on_host(async move {
-                Ok(self
-                    .declared_hook_chain(session, point)
-                    .await?
-                    .invoke_declared_in(session, point, input)
-                    .await)
-            })
-            .await
-        })
-    }
-}
-
-/// The session fence `lease` holds, when it is a claim on a session id in
-/// [`hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS`].
-fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
-    if lease.bundle != hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS {
-        return None;
-    }
-    Some(ActorClaim {
-        actor_id: lease.resource_key.parse().ok()?,
-        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
-        owner_run_id: serde_json::from_value(Value::String(lease.owner_id.clone())).ok()?,
-    })
-}
-
-impl AppHostRuntime {
-    async fn invoke_api_with_offers(
+    fn get_transient_state(
         &self,
-        call: BundleApiInvocation,
-    ) -> Result<(BundleApiResult, Vec<Event>), HostError> {
-        self.on_host(async move {
+        b: &str,
+        s: SessionId,
+        k: &str,
+    ) -> Result<Option<Value>, HostError> {
+        Ok(self.engine()?.get_transient_state(b, s, k))
+    }
+    fn set_transient_state(
+        &self,
+        b: &str,
+        s: SessionId,
+        k: &str,
+        v: Option<Value>,
+    ) -> Result<(), HostError> {
+        self.engine()?.set_transient_state(b, s, k, v);
+        Ok(())
+    }
+    fn subscribe_transient_state(
+        &self,
+        b: &str,
+        s: SessionId,
+        k: &str,
+    ) -> Result<watch::Receiver<Option<Value>>, HostError> {
+        Ok(self.engine()?.subscribe_transient_state(b, s, k))
+    }
+
+    host_on! { self;
+        read_projection(session: SessionId) -> Arc<Projection> { let _p = self.pin_proj(session); self.storage.read_projection(session).await }
+        append_events(session: SessionId, claim: Option<ActorClaim>, events: Vec<Event>) -> Vec<Envelope> {
+            let _p = self.pin_proj(session);
+            let app = self.storage.append_events(session, claim, events).await?;
+            self.publish_and_close_archived(&app).await;
+            Ok(app)
+        }
+        append_batch(batch: AppendBatch) -> AppendedBatch {
+            let fences: Vec<_> = batch.release.iter().filter_map(lease_fence).collect();
+            let app = self.storage.append_batch(batch).await?;
+            self.publish_and_close_archived(&app.envelopes).await;
+            for f in &fences { self.fenced_sidecars.release(f).await; }
+            Ok(app)
+        }
+        release_claim(lease: &'a BundleClaimLease) -> () {
+            self.storage.release_claim(lease).await?;
+            if let Some(f) = lease_fence(lease) { self.fenced_sidecars.release(&f).await; }
+            Ok(())
+        }
+        run_turn(req: TurnStartRequest, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, None, cancel).await }
+        run_turn_with_admission(req: TurnStartRequest, adm: Arc<dyn TurnAdmission>, cancel: CancellationToken) -> TurnOutcome { self.run_turn_inner(req, Some(adm), cancel).await }
+        stop_fenced_sidecar(claim: ActorClaim) -> () { self.fenced_sidecars.release_checked(&claim).await.map_err(map_core) }
+        spawn_session_and_run(req: TurnSpawnRequest, cancel: CancellationToken) -> TurnOutcome {
+            if cancel.is_cancelled() { return Err(HostError::Cancelled); }
             let engine = self.engine()?;
-            let outcome = engine
-                .invoke_bundle_api(BundleApiCall {
-                    bundle: call.bundle,
-                    method: call.method,
-                    session: call.session,
-                    path: call.path,
-                    query: call.query,
-                    body: call.body,
-                })
-                .await
-                .map_err(|error| match error {
-                    BundleApiError::NotFound { .. } | BundleApiError::SessionNotFound(_) => {
-                        HostError::NotFound(error.to_string())
-                    }
-                    BundleApiError::BadRequest(msg) => HostError::InvalidInput(msg),
-                    BundleApiError::MethodNotAllowed { .. } => {
-                        HostError::InvalidInput(error.to_string())
-                    }
-                    BundleApiError::Failed { .. } | BundleApiError::Core(_) => {
-                        HostError::Internal(error.to_string())
-                    }
-                })?;
-            Ok((
-                BundleApiResult {
-                    status: outcome.status,
-                    body: outcome.body,
-                },
-                outcome.prepared_events,
-            ))
-        })
-        .await
+            let pm = match req.parent { Some(p) => self.session_metadata(p).await.ok().flatten(), None => None };
+            let wd = req.workdir.or_else(|| pm.as_ref().and_then(|m| m.workdir.as_ref()).map(PathBuf::from)).unwrap_or_else(|| self.default_agent.workdir.clone());
+            let model = req.model.or_else(|| pm.as_ref().and_then(|m| m.model.clone())).unwrap_or_else(|| self.default_agent.model.clone());
+            let child = engine.create(CreateSession { parent: req.parent, agent: req.agent.clone(), model: model.clone(), workdir: wd.to_string_lossy().into_owned(), project: None, kind: SessionKind::Project }).await.map_err(map_core)?;
+            let b = engine.bind_session_runtime(req.parent.unwrap_or(child), &wd).await.map_err(map_core)?;
+            engine.capture_session_bundle_hooks(child, &b, req.agent.as_str()).await;
+            engine.admit_user_prompt_with_binding(None, child, req.prompt, &b, req.agent.as_str()).await.map_err(map_core)?;
+            let spec = AgentSpec { name: req.agent, model, system_prompt: self.default_agent.system_prompt.clone(), workdir: wd, reasoning: self.default_agent.reasoning };
+            engine.run_bound_turn(child, &spec, b, cancel, None).await.map_err(map_core)?;
+            let proj = engine.read_projection_shared(child).await.map_err(map_core)?;
+            Ok(extract_turn_outcome(child, &proj))
+        }
+        user_text(session: SessionId, text: String) -> String { self.engine()?.user_text_for(session, text).await.map_err(map_core) }
+        complete(req: ModelCallRequest, cancel: CancellationToken) -> ModelCallResponse {
+            let (model, mut rx) = open_model_rx(&*self.engine()?, &self.default_agent.model, req, cancel).await?;
+            let (mut text, mut reasoning, mut tool_calls, mut finish_reason, mut usage) = (String::new(), String::new(), Vec::new(), FinishReason::Stop, None);
+            while let Some(c) = rx.recv().await {
+                match c? {
+                    ModelStreamChunk::TextDelta(d) => text.push_str(&d),
+                    ModelStreamChunk::ReasoningDelta(d) => reasoning.push_str(&d),
+                    ModelStreamChunk::ToolCall(t) => tool_calls.push(t),
+                    ModelStreamChunk::Usage(u) => usage = Some(u),
+                    ModelStreamChunk::Finished(f) => finish_reason = f,
+                }
+            }
+            Ok(ModelCallResponse { model, text, reasoning: (!reasoning.is_empty()).then_some(reasoning), tool_calls, finish_reason, usage })
+        }
+        stream(req: ModelCallRequest, cancel: CancellationToken) -> ModelRx {
+            Ok(open_model_rx(&*self.engine()?, &self.default_agent.model, req, cancel).await?.1)
+        }
+        model_catalog() -> ModelCatalogSnapshot {
+            let p = self.engine()?.provider_snapshot();
+            let (cat, router) = (p.catalog(), p.router());
+            let models = cat.models().iter().map(|r| ModelCatalogEntry {
+                provider_id: r.provider_id.clone(), model_id: r.model_id.clone(),
+                servable: router.resolve(&ModelRef::new(format!("{}/{}", r.provider_id, r.model_id))).is_some(),
+                reasoning_variants: r.reasoning_variants.clone(),
+            }).collect();
+            Ok(ModelCatalogSnapshot {
+                default_model: self.default_agent.model.clone(),
+                providers: cat.providers().iter().map(|s| s.provider_id.clone()).collect(),
+                models, categories: self.categories.resolution_candidates().into_iter().collect(),
+            })
+        }
+        get_agent(name: &'a AgentName, session: Option<SessionId>) -> Option<PreparedAgent> {
+            let b = match session {
+                Some(s) => self.engine()?.bind_session_runtime(s, &self.session_workdir_strict(s).await?).await.map_err(map_core)?,
+                None => self.engine()?.bind_root_runtime(&self.default_agent.workdir).await.map_err(map_core)?,
+            };
+            Ok(b.bundle_catalog().resolve_agent(name.as_str()).cloned())
+        }
+        bundle_config(bundle_id: &'a str) -> Value {
+            let project = if let Some(engine) = self.engine.get().and_then(Weak::upgrade) {
+                let wd = &self.default_agent.workdir;
+                let scope = engine.catalog_scope_for_directory(Some(wd)).await.map_err(map_core)?;
+                engine.validate_scope_trust(wd, scope.roots()).map_err(map_core)?;
+                engine.runtime_registry().scope_overlay(&scope.key()).map_or_else(Default::default, |o| o.project_bundle_dirs.clone())
+            } else { Default::default() };
+            crate::app::bundle_config::BundleConfigResolver::new(self.config_file.clone(), project).read(bundle_id).map_err(|e| bad(format!("{e:#}")))
+        }
+        resolve_scope_catalog(session: Option<SessionId>, directory: Option<&'a Path>) -> ScopeCatalogSnapshot {
+            let engine = self.engine()?;
+            let (workdir, binding) = match (session, directory) {
+                (Some(s), _) => { let wd = self.session_workdir_strict(s).await?; let b = engine.bind_session_runtime(s, &wd).await.map_err(map_core)?; (wd, b) }
+                (None, Some(d)) => (d.to_path_buf(), engine.bind_root_runtime(d).await.map_err(map_core)?),
+                (None, None) => (PathBuf::new(), engine.bind_global_runtime().await.map_err(map_core)?),
+            };
+            let roots = binding.trusted_skill_roots().unwrap_or_default();
+            let trusted = crate::engine::catalog_scope::trusted_workdir(&workdir, binding.scope().roots(), roots).then_some(workdir.as_path());
+            let project_roots = crate::engine::catalog_scope::inert_catalog_dirs(trusted, roots).into_iter().map(Path::to_path_buf).collect();
+            let bundles = binding.bundle_catalog().bundles().iter()
+                .filter(|b| !b.agents().is_empty() || !b.extensions().is_empty())
+                .map(|b| crate::bundle::without_binary_payloads(b)).collect();
+            let base_fp = engine.runtime_semantic_fingerprint_v1(&binding).ok_or_else(|| unavail("runtime semantic fingerprint is unavailable"))?;
+            let prov = engine.provider_snapshot();
+            let mut h = Sha256::new();
+            h.update(base_fp);
+            let mut ids: BTreeSet<String> = binding.agent_catalog().spawnable(binding.agent_catalog().default_agent_id()).unwrap_or_default().into_iter().map(|d| d.stable_id.to_string()).collect();
+            ids.extend(binding.bundle_catalog().bundles().iter().flat_map(|b| b.agents()).map(|a| a.id.as_str().to_string()));
+            for id in &ids {
+                if let Some(d) = binding.resolve_agent(id) && d.model_policy.model.is_none() && d.model_policy.category.is_none()
+                    && let Some(m) = binding.agent_model_preference(d.stable_id).filter(|m| prov.router().resolve(m).is_some())
+                {
+                    h.update(d.stable_id.as_bytes()); h.update(b"="); h.update(m.as_str().as_bytes()); h.update(b"\0");
+                }
+            }
+            let runtime_fingerprint = h.finalize().iter().fold(String::with_capacity(64), |mut s, b| { use std::fmt::Write as _; let _ = write!(s, "{b:02x}"); s });
+            let diagnostics = engine.catalog_diagnostics(binding.scope()).await;
+            Ok(ScopeCatalogSnapshot { workdir, project_roots, bundles, runtime_fingerprint, diagnostics })
+        }
+        agent_call_options(session: SessionId, agent: &'a AgentName) -> Option<AgentCallOptions> {
+            let opt = self.engine()?.agent_call_options(session, agent.as_str()).await.map_err(map_core)?;
+            Ok(opt.map(|o| AgentCallOptions { system: o.system, model: o.model, reasoning: o.reasoning.map(|e| e.as_str().into()) }))
+        }
+        authorize_agent_run(session: SessionId, caller: &'a AgentName, agent: &'a AgentName) -> () {
+            let engine = self.engine()?;
+            if let Some(m) = self.session_metadata(session).await? && let Some(bound) = m.agent && bound != *caller {
+                return Err(denied(format!("caller `{caller}` does not match session `{session}` agent `{bound}`")));
+            }
+            let wd = self.session_workdir_strict(session).await?;
+            let b = match engine.active_turn_binding(session) { Some(p) => p, None => engine.bind_session_runtime(session, &wd).await.map_err(map_core)? };
+            self.resolve_member(&engine, &b, &wd, Some(caller), agent, None)?;
+            Ok(())
+        }
+        authorize_permission(action: crate::tool::Action, resource: crate::tool::Resource, tool: Option<&'a str>, read_only: bool) -> () {
+            let engine = self.engine()?;
+            let fb = if read_only { crate::tool::Mode::Allow } else { crate::tool::Mode::Ask };
+            let inv = tool.map(|n| crate::tool::Invocation::tool(n, fb));
+            let binding = match &resource { crate::tool::Resource::Path(p) => Some(engine.bind_root_runtime(Path::new(p)).await.map_err(denied)?), _ => None };
+            let plane = binding.as_ref().and_then(|b| b.scoped_permission()).unwrap_or_else(|| engine.permission_plane());
+            let plane = match &binding { Some(b) => plane.with_permission_workdir(b.workdir().to_path_buf()), None => plane.clone() };
+            plane.check_non_interactive(action, &resource, inv.as_ref()).await.map_err(denied)
+        }
+        invoke_hook(session: Option<SessionId>, point: &'a str, input: Value) -> Option<Value> {
+            Ok(self.declared_hook_chain(session, point).await?.invoke_declared_in(session, point, input).await)
+        }
+    }
+
+    host_async! { self;
+        append_extension_event(session: SessionId, bundle: &'a str, kind: &'a str, payload: Value, claim: Option<ActorClaim>) -> Envelope {
+            let ev = Event::Extension { session, bundle: bundle.into(), kind: kind.into(), payload };
+            self.append_events(session, claim, vec![ev]).await?.pop().ok_or_else(|| HostError::Internal("append_extension_event produced no envelope".into()))
+        }
+        cancel_turn(session: SessionId, reason: Option<String>) -> bool {
+            let cause = reason.map_or(FinishCause::UserCancel, |r| serde_json::from_value(Value::String(r)).unwrap_or(FinishCause::Other));
+            Ok(self.engine()?.cancel_turn(session, cause))
+        }
+        turn_status(session: SessionId) -> TurnStatus { Ok(if self.engine()?.turn_active(session) { TurnStatus::Running } else { TurnStatus::Idle }) }
+        compact_window(_model: &'a ModelRef, _messages: &'a [Message]) -> Option<String> { Ok(None) }
+        resolve_model_route(entries: &'a [ModelRouteEntry]) -> ResolvedModelRoute {
+            if entries.is_empty() { return Err(bad("explicit model route must declare at least one candidate")); }
+            let router = self.engine()?.provider_router();
+            let (mut seen, mut candidates, mut selected_index) = (BTreeSet::new(), Vec::with_capacity(entries.len()), None);
+            for e in entries {
+                let ms = e.model.as_str().trim();
+                if ms.is_empty() { return Err(bad("model candidate id must not be empty")); }
+                let req = e.reasoning.as_deref().map(|r| ReasoningEffort::parse(r).ok_or_else(|| bad(format!("invalid reasoning effort `{r}`")))).transpose()?;
+                let prov = router.resolve(&e.model);
+                if let Some(eff) = req && eff != ReasoningEffort::Off
+                    && let Some(ref p) = prov && p.capabilities(&e.model).is_some_and(|c| !c.reasoning_request)
+                {
+                    return Err(bad(format!("model `{}` does not support explicit reasoning effort `{}`", e.model, eff.as_str())));
+                }
+                let reasoning = req.or_else(|| router.reasoning_default(&e.model)).unwrap_or(ReasoningEffort::Off).as_str().to_string();
+                if !seen.insert((ms.to_string(), reasoning.clone())) { return Err(bad(format!("duplicate model route candidate `{ms}` with reasoning `{reasoning}`"))); }
+                if selected_index.is_none() && prov.is_some() { selected_index = Some(candidates.len()); }
+                candidates.push(ResolvedModelRouteCandidate { model: e.model.clone(), reasoning });
+            }
+            let selected_index = selected_index.ok_or_else(|| bad("no candidate in explicit model route is currently servable"))?;
+            Ok(ResolvedModelRoute { candidates, selected_index })
+        }
+        publish_extension(session: SessionId, bundle: &'a str, kind: &'a str, payload: Value) -> () {
+            let _ = self.append_extension_event(session, bundle, kind, payload, None).await?; Ok(())
+        }
+        get_bundle(id: &'a str) -> Option<Bundle> {
+            let Ok(b) = self.on_host(async move { self.engine()?.bind_root_runtime(&self.default_agent.workdir).await.map_err(map_core) }).await else { return Ok(None); };
+            Ok(b.bundle_catalog().bundles().iter().find(|x| x.identity().id == id).map(|b| crate::bundle::without_binary_payloads(b)))
+        }
+        global_config() -> Value {
+            if self.engine().ok().is_some_and(|e| e.is_pure_context()) { return Ok(Value::Null); }
+            self.on_host(async move {
+                let Ok(raw) = tokio::fs::read_to_string(&self.config_file).await else { return Ok(Value::Null); };
+                if raw.trim().is_empty() { return Ok(Value::Null); }
+                Ok(toml::from_str::<toml::Table>(&raw).ok().and_then(|v| serde_json::to_value(v).ok()).unwrap_or(Value::Null))
+            }).await
+        }
+        has_bundle(bundle_id: &'a str) -> bool { Ok(self.get_bundle(bundle_id).await?.is_some()) }
+        invoke_bundle_api(call: BundleApiInvocation) -> BundleApiResult { self.invoke_api_with_offers(call).await.map(|(r, _)| r) }
+        has_hook(session: Option<SessionId>, point: &'a str) -> bool { Ok(self.declared_hook_chain(session, point).await?.declares(point)) }
     }
 }
 
@@ -1950,10 +1002,12 @@ impl crate::tool_loader::PreparedApi for AppHostRuntime {
 mod tests {
     use super::*;
     use crate::engine::{AgentCatalog, EventBus, RuntimeRegistry};
+    use crate::provider::ProviderRouter;
+    use crate::provider_test_support::{FakeProvider, FakeStep};
     use crate::tool::{PermissionPlane, PermissionRules, ToolRegistry};
 
     #[tokio::test]
-    async fn global_config_reads_toml_and_suppresses_ambient_config_in_pure_mode() {
+    async fn host_runtime_config_catalog_and_model_handoff() {
         let dir = std::env::temp_dir().join(format!("hya-app-host-runtime-{}", SessionId::new()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let config_file = dir.join("config.toml");
@@ -1963,62 +1017,6 @@ mod tests {
         )
         .await
         .unwrap();
-
-        let store = SessionStore::connect_memory().await.unwrap();
-        let router = Arc::new(ProviderRouter::new());
-        let categories = Arc::new(CategoryRegistry::default());
-        let agent = AgentSpec {
-            name: AgentName::new("build"),
-            model: ModelRef::new("offline/echo"),
-            system_prompt: String::new(),
-            workdir: dir.clone(),
-            reasoning: None,
-        };
-
-        let build_host = |pure: bool| {
-            let host = Arc::new(AppHostRuntime::new(
-                store.clone(),
-                OwnerRunId::new(),
-                config_file.clone(),
-                Arc::clone(&router),
-                agent.clone(),
-                Arc::clone(&categories),
-            ));
-            let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
-            let engine = Arc::new(
-                SessionEngine::new(
-                    store.clone(),
-                    Arc::clone(&router),
-                    Arc::new(RuntimeRegistry::from_snapshot(
-                        ToolRegistry::default().snapshot(),
-                        Arc::new(
-                            AgentCatalog::new(Arc::new(
-                                crate::bundle::BundleCatalog::from_prepared(&[]).unwrap(),
-                            ))
-                            .unwrap(),
-                        ),
-                    )),
-                    permission,
-                    EventBus::default(),
-                )
-                .with_pure_context(pure),
-            );
-            host.attach_engine(&engine);
-            (host, engine)
-        };
-
-        let (normal_host, _normal_engine) = build_host(false);
-        let loaded = normal_host.global_config().await.unwrap();
-        assert_eq!(loaded["references"]["docs"]["path"], "./docs");
-
-        let (pure_host, _pure_engine) = build_host(true);
-        let suppressed = pure_host.global_config().await.unwrap();
-        assert_eq!(suppressed, Value::Null);
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-    #[tokio::test]
-    async fn catalog_reads_omit_native_payloads() {
         let prepared = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
             "native",
             vec![
@@ -2030,92 +1028,66 @@ mod tests {
             ],
         ))
         .unwrap();
-        let bundle = &prepared.bundles()[0];
-        let mut expected = bundle.clone();
-        for resource in &mut expected.extensions {
-            resource.binary_base64 = None;
+        let mut expected = prepared.bundles()[0].clone();
+        for r in &mut expected.extensions {
+            r.binary_base64 = None;
         }
-        assert_ne!(&expected, bundle);
-        let store = SessionStore::connect_memory().await.unwrap();
-        let router = Arc::new(ProviderRouter::new());
-        let workdir = std::env::temp_dir();
-        let host = Arc::new(AppHostRuntime::new(
-            store.clone(),
-            OwnerRunId::new(),
-            PathBuf::new(),
-            Arc::clone(&router),
-            AgentSpec {
-                name: AgentName::new(crate::engine::BARE_AGENT_ID),
-                model: ModelRef::new("offline/echo"),
-                workdir: workdir.clone(),
-                system_prompt: String::new(),
-                reasoning: None,
-            },
-            Arc::new(CategoryRegistry::default()),
-        ));
-        let catalog = crate::bundle::BundleCatalog::from_verified_catalogs(&[&prepared]).unwrap();
-        let engine = Arc::new(SessionEngine::new(
-            store,
-            router,
-            Arc::new(RuntimeRegistry::from_snapshot(
-                ToolRegistry::default().snapshot(),
-                Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
-            )),
-            PermissionPlane::new(PermissionRules::default()).0,
-            EventBus::default(),
-        ));
-        host.attach_engine(&engine);
-
-        let reader = &host;
-        assert_eq!(
-            reader.get_bundle("test/native").await.unwrap(),
-            Some(expected.clone())
-        );
-        let scope = reader
-            .resolve_scope_catalog(None, Some(&workdir))
-            .await
-            .unwrap();
-        assert_eq!(scope.bundles, [expected]);
-    }
-
-    #[tokio::test]
-    async fn detached_model_handoffs_use_background_stream_capacity() {
-        use crate::provider_test_support::{FakeProvider, FakeStep};
-
         let store = SessionStore::connect_memory().await.unwrap();
         let router = Arc::new(
             ProviderRouter::new().with(Arc::new(FakeProvider::scripted(vec![FakeStep::Text(
                 "handoff".into(),
             )]))),
         );
-        let agent = AgentSpec {
-            name: AgentName::new(crate::engine::BARE_AGENT_ID),
-            model: ModelRef::new("fake"),
-            workdir: ".".into(),
-            system_prompt: String::new(),
-            reasoning: None,
+        let build = |pure: bool| {
+            let agent = AgentSpec {
+                name: AgentName::new(crate::engine::BARE_AGENT_ID),
+                model: ModelRef::new("fake"),
+                system_prompt: String::new(),
+                workdir: dir.clone(),
+                reasoning: None,
+            };
+            let host = Arc::new(AppHostRuntime::new(
+                store.clone(),
+                OwnerRunId::new(),
+                config_file.clone(),
+                Arc::clone(&router),
+                agent,
+                Arc::new(CategoryRegistry::default()),
+            ));
+            let cat = crate::bundle::BundleCatalog::from_verified_catalogs(&[&prepared]).unwrap();
+            let engine = Arc::new(
+                SessionEngine::new(
+                    store.clone(),
+                    Arc::clone(&router),
+                    Arc::new(RuntimeRegistry::from_snapshot(
+                        ToolRegistry::default().snapshot(),
+                        Arc::new(AgentCatalog::new(Arc::new(cat)).unwrap()),
+                    )),
+                    PermissionPlane::new(PermissionRules::default()).0,
+                    EventBus::default(),
+                )
+                .with_pure_context(pure),
+            );
+            host.attach_engine(&engine);
+            (host, engine)
         };
-        let host = AppHostRuntime::new(
-            store.clone(),
-            OwnerRunId::new(),
-            PathBuf::new(),
-            router.clone(),
-            agent,
-            Arc::new(CategoryRegistry::default()),
+        let (host, engine) = build(false);
+        assert_eq!(
+            host.global_config().await.unwrap()["references"]["docs"]["path"],
+            "./docs"
         );
-        let catalog = crate::bundle::BundleCatalog::from_prepared(&[]).unwrap();
-        let engine = Arc::new(SessionEngine::new(
-            store,
-            router,
-            Arc::new(RuntimeRegistry::from_snapshot(
-                ToolRegistry::default().snapshot(),
-                Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
-            )),
-            PermissionPlane::new(PermissionRules::default()).0,
-            EventBus::default(),
-        ));
-        host.attach_engine(&engine);
-        let request = ModelCallRequest {
+        assert_eq!(
+            host.get_bundle("test/native").await.unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            host.resolve_scope_catalog(None, Some(&dir))
+                .await
+                .unwrap()
+                .bundles,
+            [expected]
+        );
+        let req = ModelCallRequest {
             model: None,
             system: None,
             messages: Vec::new(),
@@ -2126,19 +1098,23 @@ mod tests {
             json_schema: None,
             purpose: None,
         };
-        let response = host
-            .complete(request.clone(), CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(response.text, "handoff");
-        let mut stream = host
-            .stream(request, CancellationToken::new())
-            .await
-            .unwrap();
-        while let Some(chunk) = stream.recv().await {
-            chunk.unwrap();
+        assert_eq!(
+            host.complete(req.clone(), CancellationToken::new())
+                .await
+                .unwrap()
+                .text,
+            "handoff"
+        );
+        let mut stream = host.stream(req, CancellationToken::new()).await.unwrap();
+        while let Some(c) = stream.recv().await {
+            c.unwrap();
         }
-        let metrics = engine.stream_governor_metrics();
-        assert_eq!(metrics.map(|tier| tier.streams.admitted), [0, 2, 0]);
+        assert_eq!(
+            engine.stream_governor_metrics().map(|t| t.streams.admitted),
+            [0, 2, 0]
+        );
+        let (pure_host, _pe) = build(true);
+        assert_eq!(pure_host.global_config().await.unwrap(), Value::Null);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

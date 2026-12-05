@@ -70,7 +70,7 @@ pub(super) fn apply_run(options: &mut CallOptions, run: Option<&RunDeadline>) {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Scope {
     pub session: Option<SessionId>,
     pub run: Option<&'static RunDeadline>,
@@ -249,10 +249,10 @@ impl Controls {
             }
             dispatch::BACKGROUND_JOBS_WAIT_FOR_CANCELLATION => {
                 let req: JobRef = decode(enc, msg)?;
-                let (exit, stop, done) = lock(&self.jobs)
-                    .active
-                    .get(&req.job)
-                    .map(|j| (j.exit.clone(), j.stop.clone(), j.done.clone()))
+                let (exit, stop, done) = self
+                    .job(req.job, |j| {
+                        (j.exit.clone(), j.stop.clone(), j.done.clone())
+                    })
                     .ok_or(ffi::STATUS_NOT_FOUND)?;
                 tokio::select! {
                     _ = exit.cancelled() => {},
@@ -265,11 +265,7 @@ impl Controls {
             }
             dispatch::BACKGROUND_JOBS_COMPLETE => {
                 let req: JobRef = decode(enc, msg)?;
-                let done = lock(&self.jobs)
-                    .active
-                    .get(&req.job)
-                    .map(|j| j.done.clone());
-                if let Some(done) = done {
+                if let Some(done) = self.job(req.job, |j| j.done.clone()) {
                     tokio::select! {
                         _ = done.cancelled() => {},
                         _ = call.cancelled() => return Err(ffi::STATUS_CANCELLED),
@@ -279,10 +275,7 @@ impl Controls {
             }
             dispatch::BACKGROUND_JOBS_CANCEL => {
                 let req: CancelRequest = decode(enc, msg)?;
-                let stop = lock(&self.jobs)
-                    .active
-                    .get(&req.job)
-                    .map(|j| j.stop.clone());
+                let stop = self.job(req.job, |j| j.stop.clone());
                 if let Some(s) = &stop {
                     s.cancel();
                 }
@@ -295,6 +288,9 @@ impl Controls {
             }
             _ => Err(ffi::STATUS_UNIMPLEMENTED),
         }
+    }
+    fn job<T>(&self, id: u64, f: impl FnOnce(&Job) -> T) -> Option<T> {
+        lock(&self.jobs).active.get(&id).map(f)
     }
 }
 

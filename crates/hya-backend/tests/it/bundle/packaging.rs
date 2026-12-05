@@ -153,6 +153,26 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn package_format_limits_and_strict_reader_profile() {
+    package_format_detection_and_size_header_limits();
+    public_metadata_preflight_enforces_referenced_packinfo_expansion_ratio();
+    strict_reader_profile_accepts_copy_lzma2_and_rejects_malformed_headers();
+}
+
+#[test]
+fn public_archive_valid_fixtures_closure_and_directory_parity() {
+    public_archive_valid_fixtures_and_exact_referenced_closure();
+    public_archive_matches_directory_source_and_ignores_undeclared_helper();
+    package_closure_is_exactly_what_the_reader_accepts();
+}
+
+#[test]
+fn public_archive_rejects_unsafe_corrupt_and_traversal_layouts() {
+    public_archive_rejects_unsafe_layouts_and_missing_files();
+    public_archive_rejects_traversal_duplicate_and_directory_entries();
+    public_archive_rejects_corrupt_streams_and_trailing_bytes();
+}
+
 fn package_format_detection_and_size_header_limits() {
     let private = b"HYABNDL\0\x01\0";
     assert_eq!(
@@ -188,7 +208,6 @@ fn package_format_detection_and_size_header_limits() {
     ));
 }
 
-#[test]
 fn public_archive_valid_fixtures_and_exact_referenced_closure() {
     assert!(
         inspect_public_package(include_bytes!(
@@ -218,7 +237,6 @@ fn public_archive_valid_fixtures_and_exact_referenced_closure() {
     assert_eq!(bundle.extensions()[0].digest, bundle.tools()[0].digest);
 }
 
-#[test]
 fn public_archive_matches_directory_source_and_ignores_undeclared_helper() {
     let archive_bytes = public_copy_archive(&[
         ("bundle.hya.md", PUBLIC_ARCHIVE_MANIFEST),
@@ -265,7 +283,6 @@ fn public_archive_matches_directory_source_and_ignores_undeclared_helper() {
     assert_eq!(archive_prepared.index(), dir_prepared.index());
 }
 
-#[test]
 fn public_archive_rejects_unsafe_layouts_and_missing_files() {
     // Non-bundle root copy fixture and upstream extra-entry fixture.
     let non_bundle = include_bytes!("../../fixtures/bundle/packages/non_bundle_root_copy.7z");
@@ -327,7 +344,6 @@ fn public_archive_rejects_unsafe_layouts_and_missing_files() {
     ));
 }
 
-#[test]
 fn public_archive_rejects_traversal_duplicate_and_directory_entries() {
     let traversal = public_copy_archive(&[
         (
@@ -373,7 +389,6 @@ fn public_archive_rejects_traversal_duplicate_and_directory_entries() {
     ));
 }
 
-#[test]
 fn public_archive_rejects_corrupt_streams_and_trailing_bytes() {
     let mut trailing =
         include_bytes!("../../fixtures/bundle/packages/valid_public_bundle_copy.7z").to_vec();
@@ -421,7 +436,6 @@ fn public_archive_rejects_corrupt_streams_and_trailing_bytes() {
     ));
 }
 
-#[test]
 fn public_metadata_preflight_enforces_referenced_packinfo_expansion_ratio() {
     let bytes = PUBLIC_RATIO_PREFLIGHT_LZMA2.as_slice();
     let reader = ArchiveReader::new_with_options(
@@ -461,7 +475,6 @@ fn public_metadata_preflight_enforces_referenced_packinfo_expansion_ratio() {
     ));
 }
 
-#[test]
 fn strict_reader_profile_accepts_copy_lzma2_and_rejects_malformed_headers() {
     let base = include_bytes!("../../fixtures/bundle/packages/non_bundle_root_copy.7z");
     let reader = ArchiveReader::new_with_options(
@@ -527,7 +540,6 @@ fn strict_reader_profile_accepts_copy_lzma2_and_rejects_malformed_headers() {
     );
 }
 
-#[test]
 fn package_closure_is_exactly_what_the_reader_accepts() {
     let manifest = b"kind: Bundle\nschema_version: 2\nidentity: { id: hya/closure, version: 1.0.0, publisher: hya }\nagents: [{ id: closure-lead, role: main, prompt: prompts/lead.md }]\n";
     let undeclared: (&str, &[u8]) = ("notes/undeclared.txt", b"not packaged\n");

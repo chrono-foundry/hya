@@ -1,150 +1,224 @@
-//! `crate::server` — Axum HTTP and SSE surface over `hya-core`.
-//!
-//! Serves the consolidated `hya.v2` contract:
-//!
-//! - **HTTP/JSON + SSE + WebSocket** — the `/v2` routes generated from the
-//!   `hya.v2` IDL (`crates/hya-api`), plus the gRPC binding (`V2Grpc`)
-//!   dispatching through the same router.
-//! - **One listener** — [`build`] makes a [`Server`] that serves both on
-//!   one port (`content-type: application/grpc*` goes to gRPC, everything
-//!   else to the HTTP router) from one shared server state.
-//!
-//! CORS mirrors the request origin and headers and allows any method, behind
-//! a guard that accepts only allowed Host names and refuses browser requests
-//! that arrive through the relay (`host.rs`). See
-//! `docs/protocol/` for the contract, integration guide, and generated
-//! reference/OpenAPI.
+//! `crate::server` — Axum HTTP/SSE/WS and `h2c` gRPC surface over `hya-core` (`hya.v2`).
 
-use axum::Router;
-use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
-
-mod bundle_control;
-mod ephemeral;
-mod host;
-mod mcp_control;
-mod origin;
 mod pending;
-mod permissions_control;
-pub(crate) use hya_api::v2::RulePermission;
-pub use permissions_control::PermissionsControl;
-pub use permissions_control::ProjectTrustView;
-pub use permissions_control::StoredRuleView;
 pub mod relay_host;
-mod runs;
-mod runtime_tasks;
-mod sanitize;
-#[expect(
-    clippy::module_inception,
-    reason = "kept from the former hya-server crate"
-)]
-mod server;
-mod session_list;
-mod state;
-mod streams;
+mod runtime;
 mod support;
-#[cfg(test)]
-#[path = "../../tests/it/server/support/mod.rs"]
-mod test_support;
 mod v2;
 
-pub(crate) use bundle_control::BUNDLE_CONFLICT;
-pub(crate) use bundle_control::BUNDLE_CONTROL_FAILURE;
-pub(crate) use bundle_control::BUNDLE_INVALID_REQUEST;
-pub(crate) use bundle_control::BUNDLE_NOT_FOUND;
-pub use bundle_control::BundleControlError;
-pub use bundle_control::BundleListing;
-pub(crate) use bundle_control::BundleListingComponents;
-pub use ephemeral::EphemeralGrace;
-pub use host::HostPolicy;
-pub use mcp_control::McpControl;
-pub use origin::Origin;
-pub use relay_host::RelayHost;
-pub use relay_host::RelayHostConfig;
-pub use relay_host::RelaySettings;
-pub(crate) use runtime_tasks::RuntimeTaskOwner;
-pub(crate) use sanitize::display_text;
-pub use server::Server;
-pub use server::build;
-pub use state::AppState;
-pub use state::AppStateBuilder;
-pub(crate) use state::ServerState;
-pub use streams::ShutdownReason;
-pub use streams::StreamShutdown;
-pub use support::command_catalog::commands_from_bundles;
-pub use v2::V2Grpc;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// Largest `CreateTurn` HTTP JSON body the server reads: room for the 20 MiB
-/// prompt-attachment budget after base64 (4/3) plus the rest of the request.
-/// A larger body fails in the transport (HTTP 413) before any validation.
+use axum::Router;
+use futures::future::BoxFuture;
+use serde_json::Value;
+use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
+
+use crate::plugin::mcp::{McpServerConfig, McpStatus};
+use crate::tool::{Action, ProjectTrust, ProjectTrustStatus};
+
+pub(crate) use hya_api::v2::RulePermission;
+pub use relay_host::{RelayHost, RelayHostConfig, RelaySettings};
+pub use runtime::{
+    AppState, AppStateBuilder, EphemeralGrace, HostPolicy, Origin, Server, ShutdownReason,
+    StreamShutdown, build,
+};
+pub(crate) use runtime::{RuntimeTaskOwner, ServerState, display_text};
+pub use support::commands_from_bundles;
+pub use v2::{ApiError, V2Grpc};
+
 pub(crate) const MAX_TURN_REQUEST_BYTES: usize = 32 * 1024 * 1024;
-
-/// Largest `CreateTurn` gRPC message (`TurnServer::max_decoding_message_size`):
-/// binary bytes that still fit [`MAX_TURN_REQUEST_BYTES`] once the binding
-/// re-encodes them as protojson (base64) for the shared router. A larger
-/// message fails with gRPC `out_of_range` before any validation.
 pub const MAX_TURN_GRPC_MESSAGE_BYTES: usize = MAX_TURN_REQUEST_BYTES / 4 * 3;
+pub(crate) const BUNDLE_INVALID_REQUEST: &str = "BUNDLE_INVALID_REQUEST";
+pub(crate) const BUNDLE_NOT_FOUND: &str = "BUNDLE_NOT_FOUND";
+pub(crate) const BUNDLE_CONFLICT: &str = "BUNDLE_CONFLICT";
+pub(crate) const BUNDLE_CONTROL_FAILURE: &str = "BUNDLE_CONTROL_FAILURE";
 
-/// Build the full HTTP app: the `/v2` contract routes + CORS, behind the
-/// request admission guard (Host allowlist, no browsers over the relay;
-/// `host.rs`), which runs first — also for CORS preflights.
-///
-/// Every router, gRPC binding ([`V2Grpc::new`]), and combined [`Server`]
-/// ([`build`]) made from one `AppState` (or its clones) shares one server
-/// state and its background drivers. To serve HTTP and gRPC on one listener
-/// use [`build`].
+macro_rules! str_enum {
+    ($(#[$m:meta])* $vis:vis enum $name:ident { $($v:ident => $s:literal),* $(,)? }) => {
+        $(#[$m])*
+        $vis enum $name { $($v,)* }
+        impl $name {
+            pub(crate) fn as_str(self) -> &'static str { match self { $(Self::$v => $s,)* } }
+            pub(crate) fn parse(v: &str) -> Option<Self> { match v { $($s => Some(Self::$v),)* _ => None } }
+        }
+    };
+}
+macro_rules! with_lock {
+    ($ty:ty, |$me:ident| $get:expr => {
+        $($vis:vis fn $name:ident(&$self:ident $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)? |$g:ident| $body:block)*
+    }) => {
+        impl $ty { $(
+            $vis fn $name(&$self $(, $arg: $aty)*) $(-> $ret)? {
+                let $me = $self;
+                #[allow(unused_mut)]
+                let mut $g = crate::server::lock($get);
+                $body
+            }
+        )* }
+    };
+}
+pub(crate) use {str_enum, with_lock};
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct BundleListingComponents {
+    pub agents: Vec<String>,
+    pub skills: Vec<String>,
+    pub tools: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    pub permission_modes: Vec<String>,
+    pub apis: Vec<String>,
+    pub hooks: u32,
+    pub tui: bool,
+    pub tui_permissions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BundleListing {
+    pub id: String,
+    pub version: String,
+    pub publisher: String,
+    pub scope: String,
+    pub kind: String,
+    pub state: String,
+    pub enabled: bool,
+    pub removable: bool,
+    pub description: String,
+    pub prepared_digest: String,
+    pub error: String,
+    pub(crate) components: BundleListingComponents,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundleControlError {
+    pub code: String,
+    pub message: String,
+}
+impl BundleControlError {
+    #[must_use]
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+impl std::fmt::Display for BundleControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for BundleControlError {}
+
+pub struct ProjectTrustView {
+    pub canonical_path: PathBuf,
+    pub trust: ProjectTrustStatus,
+    pub detected_artifacts: Vec<String>,
+}
+
+pub struct StoredRuleView {
+    pub id: String,
+    pub project_path: Option<PathBuf>,
+    pub permission: RulePermission,
+    pub rule: String,
+}
+
+pub trait McpControl: Send + Sync {
+    fn status(&self) -> BoxFuture<'_, BTreeMap<String, McpStatus>>;
+    fn upsert(&self, name: String, config: McpServerConfig) -> BoxFuture<'_, Result<(), String>>;
+    fn set_enabled(&self, name: String, enabled: bool) -> BoxFuture<'_, Result<bool, String>>;
+    fn resources(&self) -> BoxFuture<'_, BTreeMap<String, Value>>;
+    fn tools(&self) -> BoxFuture<'_, BTreeMap<String, Vec<String>>> {
+        Box::pin(async { BTreeMap::new() })
+    }
+}
+
+pub(crate) struct EmptyMcpControl;
+impl McpControl for EmptyMcpControl {
+    fn status(&self) -> BoxFuture<'_, BTreeMap<String, McpStatus>> {
+        Box::pin(async { BTreeMap::new() })
+    }
+    fn upsert(&self, _: String, _: McpServerConfig) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("MCP reconciliation is unavailable".into()) })
+    }
+    fn set_enabled(&self, _: String, _: bool) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(false) })
+    }
+    fn resources(&self) -> BoxFuture<'_, BTreeMap<String, Value>> {
+        Box::pin(async { BTreeMap::new() })
+    }
+}
+
+pub trait PermissionsControl: Send + Sync {
+    fn get_project_trust(&self, path: &Path) -> Result<ProjectTrustView, String>;
+    fn set_project_trust<'a>(
+        &'a self,
+        path: &'a Path,
+        trust: ProjectTrust,
+    ) -> BoxFuture<'a, Result<PathBuf, String>>;
+    fn list_rules(&self) -> Result<Vec<StoredRuleView>, String>;
+    fn add_grant<'a>(
+        &'a self,
+        project_root: Option<&'a Path>,
+        action: Action,
+        pattern: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
+    fn add_remembered_grant<'a>(
+        &'a self,
+        project_root: Option<&'a Path>,
+        action: Action,
+        rule: &'a str,
+        pattern: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
+    fn delete_rule<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+pub(crate) fn rlock<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(PoisonError::into_inner)
+}
+pub(crate) fn wlock<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Build the full HTTP app: `/v2` routes + CORS behind Host/relay admission guard.
 pub fn router(state: AppState) -> Router {
-    let handlers = state.handlers.clone();
-    let hosts = state.hosts.clone();
-    let state = state.server_state();
+    let (handlers, hosts) = (state.handlers.clone(), state.hosts.clone());
     v2::router()
-        .with_state(state)
+        .with_state(state.server_state())
         .layer(axum::Extension(handlers))
         .layer(axum::middleware::from_fn(v2::directory_header_guard))
-        .layer(cors())
-        .layer(axum::middleware::from_fn(move |request, next| {
-            host::guard(hosts.clone(), request, next)
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::mirror_request())
+                .allow_headers(AllowHeaders::mirror_request())
+                .allow_methods(Any),
+        )
+        .layer(axum::middleware::from_fn(move |req, next| {
+            runtime::host_guard(hosts.clone(), req, next)
         }))
 }
 
-/// Start the frame hub, busy tracker, ephemeral reaper, and catalog-scope relay.
-/// HTTP and gRPC share one of each through their [`AppState`].
 pub(crate) fn spawn_background_drivers(
     state: &ServerState,
-    busy_updates: tokio::sync::mpsc::UnboundedReceiver<session_list::BusyUpdate>,
+    busy_updates: tokio::sync::mpsc::UnboundedReceiver<runtime::BusyUpdate>,
 ) {
-    v2::events::spawn_frame_hub(state);
-    session_list::spawn_busy_tracker(state, busy_updates);
-    spawn_catalog_scope_notices(state);
-    ephemeral::spawn_reaper(state.clone());
-}
-
-/// Relay every dropped catalog scope
-/// ([`crate::engine::SessionEngine::invalidate_catalog_scope`]) as one live
-/// `catalogUpdated {projectId}`; a lagged receiver may have missed any
-/// Project, so it publishes one global (empty `projectId`) notice. Holds
-/// only the receiver and the notice sender, so it ends with the engine.
-fn spawn_catalog_scope_notices(state: &ServerState) {
-    use tokio::sync::broadcast::error::RecvError;
-    let mut invalidations = state.engine.subscribe_catalog_scope_invalidations();
+    runtime::spawn_busy_tracker(state, busy_updates);
+    let mut inv = state.engine.subscribe_catalog_scope_invalidations();
     let notices = state.catalog_updates.clone();
     state.spawn_background(async move {
+        use tokio::sync::broadcast::error::RecvError;
         loop {
-            let project = match invalidations.recv().await {
-                Ok(crate::engine::ScopeKey::Project(project)) => Some(project),
+            let project = match inv.recv().await {
+                Ok(crate::engine::ScopeKey::Project(p)) => Some(p),
                 Ok(_) | Err(RecvError::Lagged(_)) => None,
                 Err(RecvError::Closed) => break,
             };
-            crate::server::state::publish_catalog_updated(&notices, project);
+            runtime::publish_catalog_updated(&notices, project);
         }
     });
+    runtime::spawn_reaper(state.clone());
 }
-
-fn cors() -> CorsLayer {
-    CorsLayer::new()
-        .allow_origin(AllowOrigin::mirror_request())
-        .allow_headers(AllowHeaders::mirror_request())
-        .allow_methods(Any)
-}
-
-/// Shared HTTP and gRPC error using the stable v2 code table.
-pub use v2::ApiError;

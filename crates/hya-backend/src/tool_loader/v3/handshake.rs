@@ -24,20 +24,16 @@ static LIBRARIES_V3: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new()
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 const ENCODINGS: [wire::Encoding; 2] = [wire::Encoding::Protobuf, wire::Encoding::Protojson];
 
-pub(super) fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], V3Failure> {
-    if hex.len() != 64 {
+pub(super) fn parse_sha256_hex(hex_str: &str) -> Result<[u8; 32], V3Failure> {
+    if hex_str.len() != 64 {
         return Err(V3Failure::Library(format!(
             "invalid library SHA-256 hex length ({})",
-            hex.len()
+            hex_str.len()
         )));
     }
     let mut out = [0u8; 32];
-    for (dst, chunk) in out.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
-        let s = std::str::from_utf8(chunk)
-            .map_err(|_| V3Failure::Library("invalid hex character in library SHA-256".into()))?;
-        *dst = u8::from_str_radix(s, 16)
-            .map_err(|_| V3Failure::Library("invalid hex character in library SHA-256".into()))?;
-    }
+    hex::decode_to_slice(hex_str, &mut out)
+        .map_err(|_| V3Failure::Library("invalid hex character in library SHA-256".into()))?;
     Ok(out)
 }
 
@@ -91,10 +87,6 @@ pub(super) fn load_from_path(
     load_from_handle(handle, bundle_id, version, providers, rpc, meta)
 }
 
-fn hex_digest(digest: [u8; 32]) -> String {
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 pub(super) fn load(
     payload: &[u8],
     expected_sha256: &str,
@@ -105,7 +97,7 @@ pub(super) fn load(
     meta: Option<&crate::bundle::NativeV3Metadata>,
 ) -> Result<LoadedV3, V3Failure> {
     let digest: [u8; 32] = Sha256::digest(payload).into();
-    let actual = hex_digest(digest);
+    let actual = hex::encode(digest);
     if !expected_sha256.eq_ignore_ascii_case(&actual) {
         return Err(V3Failure::Sha256 {
             expected: expected_sha256.to_owned(),
@@ -118,7 +110,7 @@ pub(super) fn load(
 
 #[cfg(test)]
 fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<usize, V3Failure> {
-    pinned_library_with_hex(payload, digest, &hex_digest(digest))
+    pinned_library_with_hex(payload, digest, &hex::encode(digest))
 }
 
 fn pinned_library_with_hex(

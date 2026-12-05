@@ -109,6 +109,28 @@ fn invalid_detail(source: BundleSource) -> String {
 }
 
 #[test]
+fn catalog_assembly_resolution_and_semantic_identity() {
+    empty_and_verified_catalogs_share_assets_and_semantic_identity();
+    catalog_indexes_mcp_and_rejects_unsupported_hook_or_duplicate_bundle();
+    catalog_resource_resolution_prefers_local_and_parses_nested_kind_segments();
+}
+
+#[test]
+fn apis_prepare_round_trip_and_rejections() {
+    apis_prepare_sorted_round_trip_and_digest_behavior();
+    agent_bearing_bundles_with_explicit_process_may_declare_apis();
+    apis_reject_missing_process_invalid_ids_paths_methods_scopes_and_duplicates();
+    apis_reject_overlapping_templates_and_validate_schema_files();
+    non_canonical_api_rows_are_rejected_on_decode();
+}
+
+#[test]
+fn permission_modes_prepare_round_trip_and_rejections() {
+    permission_modes_prepare_sorted_round_trip_and_digest_behavior();
+    permission_modes_require_process_hook_and_reject_invalid_declarations();
+    non_canonical_permission_mode_rows_are_rejected_on_decode();
+}
+
 fn empty_and_verified_catalogs_share_assets_and_semantic_identity() {
     let empty = BundleCatalog::from_prepared(&[]).expect("empty catalog valid");
     assert!(empty.bundles().is_empty());
@@ -142,7 +164,6 @@ fn empty_and_verified_catalogs_share_assets_and_semantic_identity() {
     assert_eq!(first.bundles()[0].skills()[0].content, "shared asset");
 }
 
-#[test]
 fn catalog_indexes_mcp_and_rejects_unsupported_hook_or_duplicate_bundle() {
     let prepared = prepare_package(skill_bundle(
         "mcp",
@@ -215,7 +236,6 @@ fn catalog_indexes_mcp_and_rejects_unsupported_hook_or_duplicate_bundle() {
     ));
 }
 
-#[test]
 fn catalog_resource_resolution_prefers_local_and_parses_nested_kind_segments() {
     let alpha =
         prepare_package(skill_bundle("alpha", "hya/alpha", "alpha", "alpha docs")).expect("alpha");
@@ -261,7 +281,6 @@ fn catalog_resource_resolution_prefers_local_and_parses_nested_kind_segments() {
     assert_eq!(nested_qual.content, "nested docs");
 }
 
-#[test]
 fn apis_prepare_sorted_round_trip_and_digest_behavior() {
     let block = format!(
         "  - id: usage\n    method: GET\n    scope: session\n    path: /usage\n    description: Token usage\n    response_schema: schemas/in.json\n{}{}",
@@ -312,7 +331,6 @@ fn apis_prepare_sorted_round_trip_and_digest_behavior() {
     );
 }
 
-#[test]
 fn agent_bearing_bundles_with_explicit_process_may_declare_apis() {
     let with_files = prepare_package(api_bundle(
         true,
@@ -343,7 +361,6 @@ fn agent_bearing_bundles_with_explicit_process_may_declare_apis() {
     );
 }
 
-#[test]
 fn apis_reject_missing_process_invalid_ids_paths_methods_scopes_and_duplicates() {
     let missing_proc = invalid_detail(api_bundle(
         false,
@@ -392,7 +409,6 @@ fn apis_reject_missing_process_invalid_ids_paths_methods_scopes_and_duplicates()
     }
 }
 
-#[test]
 fn apis_reject_overlapping_templates_and_validate_schema_files() {
     let overlap_lit = invalid_detail(api_bundle(
         false,
@@ -464,7 +480,6 @@ fn apis_reject_overlapping_templates_and_validate_schema_files() {
     assert!(bad_json.contains("response_schema") && bad_json.contains("JSON"));
 }
 
-#[test]
 fn non_canonical_api_rows_are_rejected_on_decode() {
     let catalog = prepare_package(api_bundle(
         false,
@@ -485,7 +500,6 @@ fn non_canonical_api_rows_are_rejected_on_decode() {
     ));
 }
 
-#[test]
 fn permission_modes_prepare_sorted_round_trip_and_digest_behavior() {
     let block = format!(
         "  - id: careful\n    title: Careful\n    description: Approves read-only commands\n{}",
@@ -539,7 +553,6 @@ fn permission_modes_prepare_sorted_round_trip_and_digest_behavior() {
     assert_eq!(with_agent.bundle_permission_modes("hya/approver").len(), 1);
 }
 
-#[test]
 fn permission_modes_require_process_hook_and_reject_invalid_declarations() {
     let no_proc = invalid_detail(mode_bundle(
         false,
@@ -603,7 +616,6 @@ fn permission_modes_require_process_hook_and_reject_invalid_declarations() {
     );
 }
 
-#[test]
 fn non_canonical_permission_mode_rows_are_rejected_on_decode() {
     let catalog = prepare_package(mode_bundle(
         false,

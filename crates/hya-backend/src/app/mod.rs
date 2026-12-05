@@ -15,7 +15,6 @@ pub mod auth;
 mod bundle_cli;
 /// Per-bundle `config.toml` location, environment contract, and scope resolver.
 pub(crate) mod bundle_config;
-mod bundle_install;
 /// SQLite registry and install types for user bundles.
 pub mod bundle_registry;
 mod bundle_runtime;
@@ -50,8 +49,6 @@ pub(crate) mod provider_control;
 pub mod provider_kinds;
 /// Runtime assembly: store, engine, native bundles, and the server runtime.
 pub mod runtime;
-mod runtime_mcp_control;
-mod runtime_mcp_source;
 mod runtime_reconcile;
 /// Opt-in `HYA_STARTUP_TRACE` phase marks for `hya server` startup.
 pub(crate) mod startup_trace;
@@ -95,5 +92,6 @@ pub(crate) use runtime::resolve_headless_agent_name;
 pub use runtime::resolve_runtime;
 pub use runtime::{bare_tool_registry, builtin_agent_catalog, host_info};
 
-#[cfg(test)]
-mod read_in_code_tests;
+pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}

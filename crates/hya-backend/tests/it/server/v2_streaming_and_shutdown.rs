@@ -117,7 +117,6 @@ fn events_for<'a>(frames: &'a [Value], assistant: &str) -> Vec<&'a Value> {
         .collect()
 }
 
-#[tokio::test]
 async fn live_assistant_deltas_stream_over_sse_and_grpc() {
     let state = state_with_provider(StreamingTextProvider { fail: None })
         .await
@@ -232,7 +231,6 @@ async fn live_assistant_deltas_stream_over_sse_and_grpc() {
     assert_eq!(deltas, CHUNKS.concat());
 }
 
-#[tokio::test]
 async fn provider_failure_exposes_error_on_turn_message_stream_and_replay() {
     let app = router(
         state_with_provider(StreamingTextProvider {
@@ -334,7 +332,6 @@ fn summary(frame: &Value) -> (String, String) {
     (session, kind)
 }
 
-#[tokio::test]
 async fn global_stream_pushes_root_session_list_and_hides_children_over_sse_and_grpc() {
     let (gate, entered) = (Arc::new(Semaphore::new(0)), Arc::new(Notify::new()));
     let state = state_with_provider(GatedProvider::with_notify(
@@ -536,7 +533,6 @@ async fn public_delete(state: AppState, session: SessionId, grpc: bool) -> Resul
     }
 }
 
-#[tokio::test]
 async fn delete_session_settles_inflight_root_turn() {
     for grpc in [false, true] {
         let (gate, entered) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
@@ -601,7 +597,6 @@ fn assert_stopping_last(frames: &[Value], reason: &str, label: &str) {
     );
 }
 
-#[tokio::test]
 async fn shutdown_closes_http_and_grpc_streams_with_reason_and_marks_health_unavailable() {
     let state = base_state().await.build();
     let shutdown = state.streams();
@@ -743,7 +738,6 @@ fn frame_events(frames: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn message_and_session_usage_fold_from_recorded_rounds() {
     let dir = support::tempdir("status-usage");
     std::fs::write(dir.join("a.txt"), "a").unwrap();
@@ -837,7 +831,6 @@ async fn message_and_session_usage_fold_from_recorded_rounds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn todo_tool_calls_stream_and_fold_into_todo_read() {
     let dir = support::tempdir("status-todo");
     let provider = FakeProvider::scripted_turns(vec![
@@ -911,7 +904,6 @@ async fn todo_tool_calls_stream_and_fold_into_todo_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test(flavor = "multi_thread")]
 async fn manual_compaction_streams_and_records_over_http_and_grpc() {
     let dir = support::tempdir("status-compact");
     let provider = FakeProvider::scripted_turns(
@@ -1003,4 +995,25 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
     .unwrap();
     assert!(applied.manual && applied.strategy == "rewrite");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn v2_streaming_and_shutdown_suite_1() {
+    live_assistant_deltas_stream_over_sse_and_grpc().await;
+    provider_failure_exposes_error_on_turn_message_stream_and_replay().await;
+    global_stream_pushes_root_session_list_and_hides_children_over_sse_and_grpc().await;
+    delete_session_settles_inflight_root_turn().await;
+}
+
+#[tokio::test]
+async fn v2_streaming_and_shutdown_suite_2() {
+    shutdown_closes_http_and_grpc_streams_with_reason_and_marks_health_unavailable().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_streaming_and_shutdown_suite_3() {
+    message_and_session_usage_fold_from_recorded_rounds().await;
+    todo_tool_calls_stream_and_fold_into_todo_read().await;
+    manual_compaction_streams_and_records_over_http_and_grpc().await;
 }

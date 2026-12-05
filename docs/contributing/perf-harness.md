@@ -24,13 +24,10 @@ binary if needed. Capture stdout separately for each run.
 
 | Experiment | Command |
 | --- | --- |
-| E4 paired request setup | `HYA_BENCH_WORKSPACE_PACKAGE=/path/to/hya-workspace-files.hyabundle cargo test --release -p hya-backend --lib e4_request_setup -- --ignored --nocapture` |
 | E5a SSE frame decoder | `cargo test --release -p hya-backend --test it perf_decoder_per_frame -- --ignored --nocapture --test-threads=1` |
 | E5b SSE loopback transport | `cargo test --release -p hya-backend --test it perf_sse_loopback -- --ignored --nocapture --test-threads=1` |
-| E6 event hub | `cargo test --release -p hya-backend --lib hub_cost_per_event -- --ignored --nocapture` |
-| Read-in-code writer occupancy | `cargo test --locked --release -p hya-backend --lib read_in_code_writer_fanout -- --ignored --nocapture --test-threads=1` |
 
-The earlier standalone probes from the [baseline verification report](perf-baselines/report.md) — E1/E7 (`perf_fanout`), E2a/E2b (`perf_writer_closed`, `perf_writer_overload`), E3 (`perf_projection_cache`), and the standalone E4 binary (`--test perf_request`) — were retired when the workspace was consolidated. Their recorded measurements remain in the baseline report for historical reference.
+The earlier standalone probes from the [baseline verification report](perf-baselines/report.md) — E1/E7 (`perf_fanout`), E2a/E2b (`perf_writer_closed`, `perf_writer_overload`), E3 (`perf_projection_cache`), E4 (`--test perf_request` and `e4_request_setup`), E6 (`hub_cost_per_event`), and the read-in-code micro-probes (`read_in_code_writer_fanout`) — were retired during the workspace consolidation. Their recorded measurements remain in the baseline reports for historical reference.
 
 The warm E4 check appends 10 KB to an active assistant after stocking the
 render, token, digest, and OpenAI Chat wire caches with 0.64, 1.31 or 2.41 MB of projected text.
@@ -43,16 +40,9 @@ The fixture keeps the large history in earlier messages so the hash can reuse
 that prefix. A change inside a large active assistant requires hashing that
 whole message because its canonical metadata precedes the parts.
 
-The paired E4 setup check uses 0.64, 1.31, and 2.41 MB of projected text with
-a fixed 10 KB assistant delta. It compares full rendering plus an owned
-candidate with incremental rendering plus a borrowed candidate. It runs with
-hooks disabled and with the default profile’s actual `hya/workspace-files`
-native chat-params hook. Supply the ABI v3 workspace-files package.
-
-```sh
-CARGO_TARGET_DIR="$PWD/target" HYA_BENCH_WORKSPACE_PACKAGE=/path/to/hya-workspace-files.hyabundle \
-  cargo test --release -p hya-backend --lib e4_request_setup -- --ignored --nocapture
-```
+The paired E4 setup measurements in the baseline reports used 0.64, 1.31, and 2.41 MB of projected text with
+a fixed 10 KB assistant delta (comparing full rendering plus an owned
+candidate with incremental rendering plus a borrowed candidate; the in-tree `e4_request_setup` probe has since been retired).
 
 Each E4 row reports the median and range over 21 samples after warm-up.
 Allocated bytes are requested bytes on the benchmark thread, including
@@ -68,22 +58,20 @@ new sizes as well as initial allocations. The per-batch denominator counts
 nonempty batches emitted by the stream, including the finish batch. HTTP may
 split a write into multiple body reads.
 
-For example, run E5a or E6 and capture stdout for comparison across revisions:
+For example, run E5a or E5b and capture stdout for comparison across revisions:
 
 ```sh
 PERF_FRAMES=200000 cargo test --release -p hya-backend --test it perf_decoder_per_frame -- --ignored --nocapture --test-threads=1 > e5a.txt
-PERF_SUBS=1,10,100,1000 PERF_EVENTS=50000 cargo test --release -p hya-backend --lib hub_cost_per_event -- --ignored --nocapture > e6.txt
+cargo test --release -p hya-backend --test it perf_sse_loopback -- --ignored --nocapture --test-threads=1 > e5b.txt
 ```
 
 ## Interfaces
 
-Environment variables configure the active probes (`PERF_FRAMES` for E5, `PERF_SUBS` and `PERF_EVENTS` for E6, and `HYA_BENCH_WORKSPACE_PACKAGE` for E4 paired request setup). The historical `bench::phase` counters and E1–E3/E7 environment overrides from the original baseline campaign are preserved in [perf-baselines/report.md](perf-baselines/report.md).
+`PERF_FRAMES` configures the active E5 probes. The historical `bench::phase` counters and E1–E4/E6/E7 environment overrides from the original baseline campaign are preserved in [perf-baselines/report.md](perf-baselines/report.md).
 
 | Environment variable | Experiment and contract |
 | --- | --- |
-| `HYA_BENCH_WORKSPACE_PACKAGE` | E4 paired request setup (`e4_request_setup`). Path to the ABI v3 `hya/workspace-files` package. |
 | `PERF_FRAMES` | E5 (`perf_decoder_per_frame`, `perf_sse_loopback`). Positive frame count, default 200,000. |
-| `PERF_SUBS`, `PERF_EVENTS` | E6 (`hub_cost_per_event`). Comma-separated positive subscriber counts (default `1,10,100,1000`) and a positive event count per run (default 100,000). Five repetitions per subscriber count. |
 
 ## Read-in-code baselines
 
@@ -92,16 +80,9 @@ release measurements for the writer, projection cache, client folds, event
 publication, hook transports, and fixed round and tool costs. It includes
 reproduction commands and five measured samples per scenario.
 
-### Mixed writer occupancy
+### Mixed writer occupancy (historical baseline)
 
-Run the five-sample release fixture serially from a checkout.
-
-```sh
-CARGO_TARGET_DIR="$PWD/target" cargo test --locked --release -p hya-backend \
-  --lib read_in_code_writer_fanout -- --ignored --nocapture --test-threads=1
-```
-
-The fixture includes 1,000 concurrent root producers. In each mixed sample,
+The five-sample release fixture in [HT-0.4 baseline](perf-baselines/read-in-code-baseline.md) (`read_in_code_writer_fanout`, retired during workspace consolidation) measured 1,000 concurrent root producers. In each mixed sample,
 each producer submits 64 ordinary tool results, eight fenced results with
 4 KiB blobs, two parent/child append batches with a claim acquisition and
 release, one snapshot, two scoped state CAS writes, and two standalone claim

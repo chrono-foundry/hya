@@ -2,7 +2,6 @@
 
 use hya_backend::plugin::messages::{PluginInfo, PluginKindWire};
 
-#[test]
 fn claude_kind_round_trips_on_the_wire() {
     for (kind, tag) in [
         (PluginKindWire::Rust, "rust"),
@@ -25,7 +24,6 @@ fn claude_kind_round_trips_on_the_wire() {
     }
 }
 
-#[test]
 fn claude_plugin_info_parses_from_initialize_reply_shape() {
     let info: PluginInfo =
         serde_json::from_str(r#"{"id":"claude-demo","version":"1.0.0","kind":"claude"}"#)
@@ -40,4 +38,10 @@ fn claude_plugin_info_parses_from_initialize_reply_shape() {
         encoded.contains(r#""kind":"claude""#),
         "reserialized info lost the claude kind tag: {encoded}"
     );
+}
+
+#[test]
+fn plugin_kind_wire_roundtrip_and_info_parsing() {
+    claude_kind_round_trips_on_the_wire();
+    claude_plugin_info_parses_from_initialize_reply_shape();
 }

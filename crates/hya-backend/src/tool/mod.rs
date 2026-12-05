@@ -1,61 +1,54 @@
-//! Tool plane for the hya agent runtime.
-//!
-//! This crate owns everything the model calls as a **tool** and the **permission**
-//! checks that gate those calls:
-//!
-//! - **[`Tool`] trait and registry** — name, JSON schema, and async `execute`;
-//!   builtin registration, aliases, and an immutable snapshot for an admitted turn
-//!   ([`tool`]).
-//! - **Permission state machine** — invocation-level policies plus resource-level
-//!   allow/ask/deny rules, remembered grants, optional interceptors, and user-ask
-//!   channels ([`permission`]).
-//! - **Runtime planes** — single-agent core planes (`permission`, `interaction`,
-//!   `skills`, `artifacts`, `schemas`, `nested`) plus optional parent-session,
-//!   agent-roster, and post-write fields on [`ToolCtx`].
-//! - **Native bundle ABI** — shared by the host loader and the first-party
-//!   tool families that ship lockstep dynamic libraries.
-//!
-//! Tool authors implement [`Tool`] and register with [`ToolRegistry`]. Security
-//! reviewers should start with [`PermissionPlane`], [`Action`], and
-//! [`Resource`]. Downstream crates (`hya-engine`, `hya-backend`) wire planes and run
-//! tools; this crate stays free of the session engine.
+macro_rules! str_enum {
+    ($(#[$m:meta])* $v:vis enum $n:ident { $($var:ident => $s:literal),* $(,)? }) => {
+        $(#[$m])* $v enum $n { $($var),* }
+        impl $n {
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $s),* } }
+            #[allow(dead_code)] pub fn parse(v: &str) -> Option<Self> { match v { $($s => Some(Self::$var),)* _ => None } }
+        }
+    };
+}
+macro_rules! getters {
+    ($($v:vis fn $f:ident -> $t:ty : |$s:ident| $b:expr;)*) => {
+        $($v fn $f(&self) -> $t { let $s = self; $b })*
+    };
+}
+macro_rules! withers {
+    ($($f:ident($a:ident: $t:ty) => $field:ident;)*) => {
+        $(pub fn $f(mut self, $a: $t) -> Self { self.$field = $a; self })*
+    };
+}
+macro_rules! clone_setters {
+    ($($v:vis fn $n:ident($($a:ident: $t:ty),*) { $($f:ident = $val:expr);+ $(;)? })*) => {
+        $($v fn $n(&self $(, $a: $t)*) -> Self { let mut p = self.clone(); $(p.$f = $val;)+ p })*
+    };
+}
+macro_rules! async_defaults {
+    ($err:ty; $(fn $n:ident($($a:ident: $t:ty),* $(,)?) -> $r:ty => $b:expr;)*) => {
+        $(fn $n<'a>(&'a self, $($a: $t),*) -> BoxFuture<'a, Result<$r, $err>> { Box::pin(async move { $b }) })*
+    };
+}
 
-mod agents;
-/// Wall-clock budget and staged notices for a headless run.
 pub mod deadline;
-/// TypeScript declarations of tools for Code Mode scripts.
 pub mod declaration;
-/// Host-only per-invocation scheduling metadata.
 pub mod effects;
-/// Internal resource URLs (`artifact://`, `skill://`, `local://`) for
-/// agent-owned payloads. Ordinary filesystem paths are unaffected.
 pub mod handle;
-/// Human interaction channel for structured questions and free-text asks.
+pub mod host_runtime;
 pub mod interaction;
-/// Namespaced tool names (`namespace__local`) and namespaced registration.
 pub mod namespace;
-/// Nested tool calls from inside a tool call.
 pub mod nested;
 pub mod path;
-/// Allow/ask/deny permission plane: invocation policy, resource rules, and asks.
 pub mod permission;
 #[doc(hidden)]
-#[path = "permission/policy/batch_types.rs"]
-pub mod permission_batch;
-/// Generic in-lock post-write file normalization plane.
+pub use permission::batch as permission_batch;
 pub mod post_write;
-/// Project-root path boundary shared by the builtin file tools (ADR-0026).
 pub mod project_scope;
-mod registry;
 pub mod rewrite;
 mod skill;
-/// Tool trait, registry, and permission class metadata.
 #[allow(clippy::module_inception)]
 pub mod tool;
 #[doc(hidden)]
 pub mod tool_host;
 
-pub use agents::AgentDef;
 pub use interaction::{
     InteractionError, InteractionPlane, QuestionAnswer, QuestionInfo, QuestionKind, QuestionOption,
     QuestionPrompt, QuestionReply, QuestionRequest,
@@ -84,7 +77,14 @@ pub use tool::{
     ToolResultPolicy, ToolViewFlags, ToolViewInject, is_reserved_kernel_tool,
 };
 
-/// Serialized byte budget for coding tool attachments.
 pub const MAX_CODING_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
 
-pub mod host_runtime;
+#[derive(Clone, Debug)]
+pub struct AgentDef {
+    pub name: String,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub mode: String,
+    pub effort: Option<String>,
+    pub effort_source: Option<String>,
+}

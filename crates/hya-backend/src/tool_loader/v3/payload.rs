@@ -234,12 +234,8 @@ impl EncodedPayload {
     }
     pub(super) fn attachments(&self) -> ffi::Attachments {
         ffi::Attachments {
-            ptr: out_ptr(&self.descriptors),
+            ptr: self.descriptors.as_ptr(),
             len: self.descriptors.len(),
         }
     }
-}
-
-fn out_ptr<T>(v: &[T]) -> *const T {
-    v.as_ptr()
 }

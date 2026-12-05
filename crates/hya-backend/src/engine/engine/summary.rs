@@ -1,69 +1,65 @@
-use crate::tool::rewrite::RewriteCtx;
-use hya_native_v3_wire::domain::{
-    AgentName, Message, MessageId, ModelRef, PartProjection, Projection, Role, SessionId,
-};
-
 use super::turn::rewrite_host::{HostErrors, TurnLog, TurnModels, WindowTranscript, model_window};
 use super::{SessionEngine, projection_workdir};
 use crate::core_kernel::CoreError;
-
 use crate::provider::COMPACT_CONTEXT_MARKER;
+use crate::tool::rewrite::RewriteCtx;
+use hya_native_v3_wire::domain::{
+    AgentName, Message, MessageId, MessageProjection, ModelRef, PartProjection, Projection, Role,
+    SessionId,
+};
 
 impl SessionEngine {
-    /// Reduce the session's current episode now: the internal bundles'
-    /// extensions (`hya/compaction` tries the route's native compaction),
-    /// otherwise the kernel's own Rewrite. Returns the marker.
     pub async fn summarize_session(&self, session: SessionId) -> Result<MessageId, CoreError> {
         let _lease = self
             .begin_turn(session, &tokio_util::sync::CancellationToken::new())
             .await?
             .ok_or(CoreError::Cancelled)?;
-        let projection = self.store.read_projection_shared(session).await?;
-        // Empty projection has no session id; fail before the workdir lookup.
-        if projection.session.id.is_none() {
-            return Err(CoreError::Invalid("session not found".to_string()));
+        let proj = self.store.read_projection_shared(session).await?;
+        if proj.session.id.is_none() {
+            return Err(CoreError::Invalid("session not found".into()));
         }
-        let workdir = projection_workdir(&projection).ok_or_else(|| {
-            CoreError::Invalid("session workdir required for summarize_session".to_string())
+        let workdir = projection_workdir(&proj).ok_or_else(|| {
+            CoreError::Invalid("session workdir required for summarize_session".into())
         })?;
         let binding = self.bind_session_runtime(session, &workdir).await?;
-        let model = projection
+        let model = proj
             .session
             .model
             .clone()
             .unwrap_or_else(|| ModelRef::new("unknown"));
-        let errors = HostErrors::default();
-        let log = TurnLog {
-            engine: self,
-            actor_claim: None,
-            errors: &errors,
-        };
-        let (_, depth) = self.session_lineage(session).await?;
-        let router = self.provider_router();
-        let models = TurnModels {
-            engine: self,
-            depth,
-            router: &router,
-            resolved: None,
-            cancel: None,
-            errors: &errors,
-        };
-        // The kernel's Rewrite keeps the newest turn's user message; anchored
-        // on a later user or marker message it would cut that message's own
-        // parts.
-        let message = projection
+        let (errors, (_, depth), router) = (
+            HostErrors::default(),
+            self.session_lineage(session).await?,
+            self.provider_router(),
+        );
+        let (log, models) = (
+            TurnLog {
+                engine: self,
+                actor_claim: None,
+                errors: &errors,
+            },
+            TurnModels {
+                engine: self,
+                depth,
+                router: &router,
+                resolved: None,
+                cancel: None,
+                errors: &errors,
+            },
+        );
+        let message = proj
             .session
             .messages
             .iter()
             .rev()
-            .find(|message| message.role == Role::Assistant)
-            .map(|message| message.id)
-            .ok_or_else(|| CoreError::Invalid("nothing to summarize".to_string()))?;
+            .find(|m| m.role == Role::Assistant)
+            .map(|m| m.id)
+            .ok_or_else(|| CoreError::Invalid("nothing to summarize".into()))?;
         let cx = RewriteCtx {
             session,
             message,
             model: &model,
-            projection: &projection,
+            projection: &proj,
             window: model_window(&router, &model, self.compact_max_context),
             overhead_tokens: 0,
             pressure: None,
@@ -75,9 +71,9 @@ impl SessionEngine {
             hooks: Some(self),
             todo_offered: false,
         };
-        let agent = projection.session.agent.as_ref().map_or(
+        let agent = proj.session.agent.as_ref().map_or(
             binding.agent_catalog().default_agent_id(),
-            hya_native_v3_wire::domain::AgentName::as_str,
+            AgentName::as_str,
         );
         let hooks = std::sync::Arc::new(crate::engine::HookChain::new(
             binding.bundle_hooks_for_agent(agent),
@@ -88,11 +84,9 @@ impl SessionEngine {
             crate::core_kernel::kernel::rewrite_now(cx, binding.rewriters()),
         )
         .await;
-        if !changed.map_err(|error| errors.into_error(error))? {
-            return Err(CoreError::Invalid("nothing to summarize".to_string()));
+        if !changed.map_err(|e| errors.into_error(e))? {
+            return Err(CoreError::Invalid("nothing to summarize".into()));
         }
-        // The marker is the newest system message: the turn lease keeps
-        // every other writer out.
         self.store
             .read_projection_shared(session)
             .await?
@@ -100,75 +94,68 @@ impl SessionEngine {
             .messages
             .iter()
             .rev()
-            .find(|message| message.role == Role::System)
-            .map(|message| message.id)
-            .ok_or_else(|| CoreError::Invalid("summary marker missing".to_string()))
+            .find(|m| m.role == Role::System)
+            .map(|m| m.id)
+            .ok_or_else(|| CoreError::Invalid("summary marker missing".into()))
     }
 }
 
-/// The messages of the current context window: everything after the last
-/// prior-handoff marker (a revived session starts a new window there),
-/// including the window's local compactions.
-pub(crate) fn window_messages(
-    projection: &Projection,
-) -> &[hya_native_v3_wire::domain::MessageProjection] {
+pub(crate) fn window_messages(proj: &Projection) -> &[MessageProjection] {
     let prefix = format!("{COMPACT_CONTEXT_MARKER}\nPRIOR HANDOFF (generation ");
-    let start = projection
+    let start = proj
         .session
         .messages
         .iter()
-        .rposition(|message| {
-            message.role == Role::System && collect_text(&message.parts).starts_with(&prefix)
-        })
-        .map_or(0, |index| index + 1);
-    &projection.session.messages[start..]
+        .rposition(|m| m.role == Role::System && collect_text(&m.parts).starts_with(&prefix))
+        .map_or(0, |i| i + 1);
+    &proj.session.messages[start..]
 }
 
-pub(crate) fn summary_messages(projection: &Projection) -> Result<Vec<Message>, CoreError> {
-    if projection.session.id.is_none() {
-        return Err(CoreError::Invalid("session not found".to_string()));
+pub(crate) fn summary_messages(proj: &Projection) -> Result<Vec<Message>, CoreError> {
+    if proj.session.id.is_none() {
+        return Err(CoreError::Invalid("session not found".into()));
     }
-    let agent = projection
+    let agent = proj
         .session
         .agent
         .clone()
         .unwrap_or_else(|| AgentName::new(crate::engine::MAIN_AGENT_ID));
-    let model = projection
+    let model = proj
         .session
         .model
         .clone()
         .unwrap_or_else(|| ModelRef::new("unknown"));
-    Ok(window_messages(projection)
+    Ok(window_messages(proj)
         .iter()
-        .map(|message| match message.role {
+        .map(|m| match m.role {
             Role::User => Message::User {
-                id: message.id,
-                parts: super::turn::messages::map_parts(&message.parts),
+                id: m.id,
+                parts: super::turn::messages::map_parts(&m.parts),
             },
             Role::Assistant => Message::Assistant {
-                id: message.id,
+                id: m.id,
                 agent: agent.clone(),
                 model: model.clone(),
-                parts: super::turn::messages::map_parts(&message.parts),
-                finish: message.finish,
+                parts: super::turn::messages::map_parts(&m.parts),
+                finish: m.finish,
                 tokens: None,
                 last_round: None,
                 last_step_start: None,
             },
             Role::System => Message::System {
-                id: message.id,
-                content: collect_text(&message.parts),
+                id: m.id,
+                content: collect_text(&m.parts),
             },
         })
         .collect())
 }
 
 fn collect_text(parts: &[PartProjection]) -> String {
-    let mut out = String::new();
-    for part in parts {
-        if let PartProjection::Text { text, .. } = part {
-            out.push_str(text);
-        }
-    }
-    out
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            PartProjection::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }

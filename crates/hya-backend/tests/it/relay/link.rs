@@ -24,7 +24,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[test]
 fn room_id_derivation_and_validation() {
     // RFC 8032 test 1 public key; base32(sha256(pk)).lower().rstrip("=")[:26].
     let pk: [u8; 32] = [
@@ -52,7 +51,6 @@ fn room_id_derivation_and_validation() {
     }
 }
 
-#[test]
 fn link_parsing_defaults_ipv6_construction_and_public_part() {
     // Full link round-trip.
     let text = link(&format!(
@@ -130,7 +128,6 @@ fn link_parsing_defaults_ipv6_construction_and_public_part() {
     assert!(RelayLink::parse_public("hya://relay.example.com/").is_err());
 }
 
-#[test]
 fn transport_parameter_parsing() {
     for (t, want) in [
         ("auto", Transport::Auto),
@@ -157,7 +154,6 @@ fn transport_parameter_parsing() {
     assert!(matches!(err, LinkError::InvalidQuery(_)));
 }
 
-#[test]
 fn link_rejection_matrix() {
     let short_key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg"; // 31 bytes
     let cases: Vec<(String, ErrorCheck)> = vec![
@@ -260,7 +256,6 @@ fn link_rejection_matrix() {
     }
 }
 
-#[test]
 fn redaction_and_errors_never_echo_secrets() {
     let text = link(&format!("hya://relay.example.com/hya/{ROOM}?t=grpc"));
     let parsed: RelayLink = text.parse().unwrap();
@@ -301,7 +296,6 @@ fn redaction_and_errors_never_echo_secrets() {
     }
 }
 
-#[test]
 fn binding_endpoints_and_proxy_url_parsing() {
     let parsed: RelayLink = link(&format!("hya://relay.example.com/hya/{ROOM}"))
         .parse()
@@ -341,7 +335,6 @@ fn binding_endpoints_and_proxy_url_parsing() {
     ));
 }
 
-#[test]
 fn open_token_hmac_derivation_and_link_integration() {
     use hya_backend::relay_net::keys::{OpenToken, Psk, open_token_hash};
     let room = RoomId::from_ed25519(&[1; 32]);
@@ -379,4 +372,19 @@ fn open_token_hmac_derivation_and_link_integration() {
         &psk,
     );
     assert_eq!(from_keys, parsed);
+}
+
+#[test]
+fn link_parsing_endpoints_and_open_tokens() {
+    room_id_derivation_and_validation();
+    link_parsing_defaults_ipv6_construction_and_public_part();
+    transport_parameter_parsing();
+    binding_endpoints_and_proxy_url_parsing();
+    open_token_hmac_derivation_and_link_integration();
+}
+
+#[test]
+fn link_rejection_and_secret_redaction() {
+    link_rejection_matrix();
+    redaction_and_errors_never_echo_secrets();
 }

@@ -30,7 +30,6 @@ fn manifest(id: &str, command: &str, enabled: bool) -> Manifest {
     }
 }
 
-#[test]
 fn manifest_parses_process_configuration() {
     let toml = r#"
 id = "remember"
@@ -46,7 +45,6 @@ timeout_ms = 1000
     assert!(m.enabled, "enabled defaults to true");
 }
 
-#[test]
 fn manifest_rejects_missing_required_fields() {
     assert!(
         Manifest::parse("id = \"x\"\n").is_err(),
@@ -54,7 +52,6 @@ fn manifest_rejects_missing_required_fields() {
     );
 }
 
-#[test]
 fn wire_kind_bun_parses_and_serializes() {
     let kind: PluginKindWire = serde_json::from_str("\"bun\"").unwrap();
     assert_eq!(kind, PluginKindWire::Bun);
@@ -64,7 +61,6 @@ fn wire_kind_bun_parses_and_serializes() {
     );
 }
 
-#[test]
 fn wire_kind_rejects_retired_compat_spellings() {
     for retired in ["\"compat\"", "\"opencode\""] {
         let parsed: Result<PluginKindWire, _> = serde_json::from_str(retired);
@@ -72,7 +68,6 @@ fn wire_kind_rejects_retired_compat_spellings() {
     }
 }
 
-#[test]
 fn config_entry_parses_from_yaml() {
     let yaml = r#"
 kind: rust
@@ -88,7 +83,6 @@ env:
     assert_eq!(entry.env.get("KEY"), Some(&"value".to_string()));
 }
 
-#[test]
 fn merge_config_wins_disabled_dropped_manifest_only_kept() {
     let mut config = BTreeMap::new();
     config.insert("a".to_string(), entry("config-a", true));
@@ -116,7 +110,6 @@ fn merge_config_wins_disabled_dropped_manifest_only_kept() {
     );
 }
 
-#[test]
 fn manifest_rejects_removed_hook_overrides() {
     let error = Manifest::parse(
         r#"id = "x"
@@ -128,4 +121,15 @@ posture = "safe"
     )
     .unwrap_err();
     assert!(error.contains("unknown field `hooks`"), "{error}");
+}
+
+#[test]
+fn manifest_config_parsing_wire_kind_and_merge() {
+    manifest_parses_process_configuration();
+    manifest_rejects_missing_required_fields();
+    wire_kind_bun_parses_and_serializes();
+    wire_kind_rejects_retired_compat_spellings();
+    config_entry_parses_from_yaml();
+    merge_config_wins_disabled_dropped_manifest_only_kept();
+    manifest_rejects_removed_hook_overrides();
 }

@@ -180,7 +180,6 @@ fn approver_runtime(seen: Arc<Mutex<Vec<NativePermissionApproveInput>>>) -> Arc<
     registry
 }
 
-#[tokio::test]
 async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     let dir = support::TestDir::new("perm-modes");
     let rt = || support::builtin_test_runtime();
@@ -270,7 +269,6 @@ async fn permission_modes_toggle_danger_default_and_reject_unknown() {
     assert_eq!(join_turn(task).await, FinishReason::Stop);
 }
 
-#[tokio::test]
 async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
     let dir = support::TestDir::new("perm-inherit");
     let rt = || support::builtin_test_runtime();
@@ -354,7 +352,6 @@ async fn permission_modes_subagent_inheritance_and_mid_turn_switch() {
     assert!(asks.try_recv().is_err());
 }
 
-#[tokio::test]
 async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch() {
     let dir = support::TestDir::new("permission-snapshot-race");
     let (permission, mut asks) = PermissionPlane::new(PermissionRules::default());
@@ -422,7 +419,6 @@ async fn root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch()
     }
 }
 
-#[tokio::test]
 async fn bundle_mode_approver_decides_defers_and_direct_shell_bypasses() {
     let dir = support::TestDir::new("perm-approver");
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -622,7 +618,6 @@ async fn capture_request(
     requests.lock().unwrap()[0].clone()
 }
 
-#[tokio::test]
 async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
     // 1. The standard registry holds the registry-backed kernel tools as
     //    `hya/bare`; `rewrite` / `todo` remain kernel-exclusive.
@@ -863,7 +858,6 @@ fn nested_tools() -> ToolRegistry {
     tools
 }
 
-#[tokio::test]
 async fn nested_calls_run_in_callers_view_and_record_against_caller() {
     let workdir = support::TestDir::new("nested-tools");
     let written = workdir.path().join("a.txt");
@@ -956,7 +950,6 @@ async fn nested_calls_run_in_callers_view_and_record_against_caller() {
     assert_eq!(outcome(4)["ok"]["connected"], false);
 }
 
-#[tokio::test]
 async fn nested_workspace_state_is_sessions_file_revision() {
     let workdir = support::TestDir::new("nested-state");
     let written = workdir.path().join("a.txt");
@@ -1067,7 +1060,6 @@ impl NativeHook for FormatAfterWrite {
     }
 }
 
-#[tokio::test]
 async fn after_hook_rewrites_are_stamped_as_the_tools_own_change() {
     let dir = support::TestDir::new("after-hook-stamps");
     let provider = FakeProvider::scripted_turns(vec![
@@ -1144,7 +1136,6 @@ async fn after_hook_rewrites_are_stamped_as_the_tools_own_change() {
     );
 }
 
-#[tokio::test]
 async fn tool_errors_record_structured_payload_for_provider_replay() {
     let dir = support::TestDir::new("tool-err-payload");
     let blocked = dir.path().join("blocked.txt");
@@ -1339,7 +1330,6 @@ async fn setup_overflow_session(engine: &SessionEngine, dir: &Path) -> SessionId
     session
 }
 
-#[tokio::test]
 async fn compaction_hooks_surround_rewrite_and_ignore_overflow_skip() {
     for (decision, check_calls) in [
         (
@@ -1396,7 +1386,6 @@ async fn compaction_hooks_surround_rewrite_and_ignore_overflow_skip() {
     }
 }
 
-#[tokio::test]
 async fn session_lifecycle_hooks_fire_best_effort() {
     let dir = support::TestDir::new("lifecycle-hooks");
     let hooks = Arc::new(CompactionTestHook::default());
@@ -1418,7 +1407,6 @@ async fn session_lifecycle_hooks_fire_best_effort() {
     assert!(hooks.calls().contains(&format!("session.end:{lead}")));
 }
 
-#[tokio::test]
 async fn compaction_commit_is_atomic_single_transaction() {
     use sqlx::Connection;
 
@@ -1504,4 +1492,29 @@ async fn compaction_commit_is_atomic_single_transaction() {
                 Event::ContextCompacted { message, .. } if message == marker
             ))
     );
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn permissions_and_tools_suite_1() {
+    permission_modes_toggle_danger_default_and_reject_unknown().await;
+    permission_modes_subagent_inheritance_and_mid_turn_switch().await;
+    root_mode_switch_revokes_permission_before_two_waiting_turns_dispatch().await;
+    bundle_mode_approver_decides_defers_and_direct_shell_bypasses().await;
+}
+
+#[tokio::test]
+async fn permissions_and_tools_suite_2() {
+    tool_filtering_base_tools_gpt_patch_websearch_human_and_variants().await;
+    nested_calls_run_in_callers_view_and_record_against_caller().await;
+    nested_workspace_state_is_sessions_file_revision().await;
+    after_hook_rewrites_are_stamped_as_the_tools_own_change().await;
+}
+
+#[tokio::test]
+async fn permissions_and_tools_suite_3() {
+    tool_errors_record_structured_payload_for_provider_replay().await;
+    compaction_hooks_surround_rewrite_and_ignore_overflow_skip().await;
+    session_lifecycle_hooks_fire_best_effort().await;
+    compaction_commit_is_atomic_single_transaction().await;
 }

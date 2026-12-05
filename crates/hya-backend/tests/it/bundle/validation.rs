@@ -56,6 +56,30 @@ fn namespace_source(namespace: Option<&str>, id: &str) -> BundleSource {
 }
 
 #[test]
+fn resource_views_can_spawn_and_unsupported_features() {
+    resource_view_aliases_cross_bundle_rejection_and_canonicalization();
+    can_spawn_verbatim_sorting_catalog_id_shadowing_and_duplicates();
+    unsupported_features_unknown_fields_and_missing_references_fail_typed();
+}
+
+#[test]
+fn executable_js_resources_and_hook_ref_validation() {
+    executable_resource_extension_join_ambiguity_and_reachability();
+    js_bundle_resources_prepare_decode_and_resolve_canonically();
+    hook_local_ids_limit_protocol_names_even_when_unreferenced();
+    hook_refs_canonicalization_cross_kind_ambiguity_and_duplicates();
+    hook_refs_reject_unknown_wrong_kind_and_harness_prefixed();
+}
+
+#[test]
+fn namespaces_trust_tiers_and_removed_v2_keys() {
+    spawn_lifecycle_removed_and_old_v3_catalog_requires_reinstall();
+    namespace_defaults_explicit_empty_and_declared_namespace();
+    namespace_rejects_invalid_reserved_and_invalid_default_tokens();
+    v2_bundles_reject_exposure_yaml_undeclared_and_under_assets();
+    only_official_tier_allows_full_tools();
+}
+
 fn resource_view_aliases_cross_bundle_rejection_and_canonicalization() {
     // Alias cannot collide with a bundle-local short name.
     let collision = prepare_package(BundleSource::new(
@@ -110,7 +134,6 @@ fn resource_view_aliases_cross_bundle_rejection_and_canonicalization() {
     assert_eq!(view.deny, ["bundle:hya/canonical-view/skill/docs"]);
 }
 
-#[test]
 fn can_spawn_verbatim_sorting_catalog_id_shadowing_and_duplicates() {
     let prepared = prepare_package(agent_source(
         "alpha",
@@ -173,7 +196,6 @@ fn can_spawn_verbatim_sorting_catalog_id_shadowing_and_duplicates() {
     ));
 }
 
-#[test]
 fn unsupported_features_unknown_fields_and_missing_references_fail_typed() {
     // Unsupported resource_profile.
     assert_eq!(
@@ -253,7 +275,6 @@ fn unsupported_features_unknown_fields_and_missing_references_fail_typed() {
     ));
 }
 
-#[test]
 fn executable_resource_extension_join_ambiguity_and_reachability() {
     let manifest = |tool_path: &str, runtime_entry: &str| {
         format!(
@@ -316,7 +337,6 @@ fn executable_resource_extension_join_ambiguity_and_reachability() {
     );
 }
 
-#[test]
 fn js_bundle_resources_prepare_decode_and_resolve_canonically() {
     let prepared = prepare_package(BundleSource::new(
         "js-resources",
@@ -369,7 +389,6 @@ fn js_bundle_resources_prepare_decode_and_resolve_canonically() {
     );
 }
 
-#[test]
 fn hook_local_ids_limit_protocol_names_even_when_unreferenced() {
     let prep = |local_id: &str, referenced: bool| {
         let refs = if referenced {
@@ -406,7 +425,6 @@ fn hook_local_ids_limit_protocol_names_even_when_unreferenced() {
     }
 }
 
-#[test]
 fn hook_refs_canonicalization_cross_kind_ambiguity_and_duplicates() {
     // Local, alias, and stable spellings all canonicalize to the stable id.
     for hook_ref in ["event", "notify", "bundle:hya/executable/hook/event"] {
@@ -478,7 +496,6 @@ fn hook_refs_canonicalization_cross_kind_ambiguity_and_duplicates() {
     );
 }
 
-#[test]
 fn hook_refs_reject_unknown_wrong_kind_and_harness_prefixed() {
     let err_unknown = prepare_package(BundleSource::new(
         "unknown-hook",
@@ -560,7 +577,6 @@ fn hook_refs_reject_unknown_wrong_kind_and_harness_prefixed() {
     );
 }
 
-#[test]
 fn spawn_lifecycle_removed_and_old_v3_catalog_requires_reinstall() {
     let flow = "---\nkind: Workflow\nname: flow\ndescription: One stage.\nnodes:\n  work:\n    agent: flow-worker\n    directive: Work.\n---\nflowchart TD\n  work\n";
     for (name, manifest) in [
@@ -607,7 +623,6 @@ fn spawn_lifecycle_removed_and_old_v3_catalog_requires_reinstall() {
     assert!(err.to_string().contains("please reinstall"));
 }
 
-#[test]
 fn namespace_defaults_explicit_empty_and_declared_namespace() {
     for (ns, expected) in [
         (None, "acme-tools"),
@@ -636,7 +651,6 @@ fn namespace_defaults_explicit_empty_and_declared_namespace() {
     assert_eq!(wf.bundles()[0].namespace.as_deref(), Some("flow"));
 }
 
-#[test]
 fn namespace_rejects_invalid_reserved_and_invalid_default_tokens() {
     for bad in ["bad__ns", "has.dot", "has/slash", "has space", "__lead"] {
         assert!(matches!(
@@ -656,7 +670,6 @@ fn namespace_rejects_invalid_reserved_and_invalid_default_tokens() {
     ));
 }
 
-#[test]
 fn v2_bundles_reject_exposure_yaml_undeclared_and_under_assets() {
     let exposure = b"schema_version: 1\nidentity: acme/demo\nprotected_names: []\ntools: []\n";
     let undeclared = prepare_package(BundleSource::new(
@@ -694,7 +707,6 @@ fn v2_bundles_reject_exposure_yaml_undeclared_and_under_assets() {
     ));
 }
 
-#[test]
 fn only_official_tier_allows_full_tools() {
     for (tier, value, full) in [
         (TrustTier::Official, "official", true),

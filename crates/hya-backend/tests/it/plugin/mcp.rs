@@ -108,7 +108,6 @@ async fn call_tool(
         .expect("tool call succeeds")
 }
 
-#[tokio::test]
 async fn streamable_http_json_sse_errors_sessionless_404_and_timeout() {
     let (port, _server) = spawn_fixture(STREAMABLE_FIXTURE, &[]);
     let prepared = hya_backend::plugin::mcp::prepare("http".into(), url_config(port))
@@ -168,7 +167,6 @@ async fn streamable_http_json_sse_errors_sessionless_404_and_timeout() {
     assert!(err.to_string().contains("timed out"), "got: {err}");
 }
 
-#[tokio::test]
 async fn streamable_http_stateless_server_connects_without_sessions() {
     let (port, _server) = spawn_fixture(STREAMABLE_FIXTURE, &["--stateless"]);
     let prepared = hya_backend::plugin::mcp::prepare("http".into(), url_config(port))
@@ -179,7 +177,6 @@ async fn streamable_http_stateless_server_connects_without_sessions() {
     assert_eq!(out["output"], "sum:42");
 }
 
-#[tokio::test]
 async fn streamable_http_surfaces_http_500_and_malformed_json() {
     for (flag, expected_substrings) in [
         ("--fail5xx", &["500", "deliberate"][..]),
@@ -200,7 +197,6 @@ async fn streamable_http_surfaces_http_500_and_malformed_json() {
     }
 }
 
-#[tokio::test]
 async fn classic_http_sse_connects_calls_tool_and_surfaces_error_paths() {
     let (port, _server) = spawn_fixture(SSE_FIXTURE, &[]);
     let config = McpServerConfig {
@@ -236,7 +232,6 @@ async fn classic_http_sse_connects_calls_tool_and_surfaces_error_paths() {
     assert!(err.to_string().contains("deliberate failure"));
 }
 
-#[tokio::test]
 async fn http_transports_connection_refused_fail_with_io_error() {
     let port = free_port();
     let streamable_err =
@@ -261,7 +256,6 @@ async fn http_transports_connection_refused_fail_with_io_error() {
     assert!(sse_err.to_string().contains("io"), "got: {sse_err}");
 }
 
-#[tokio::test]
 async fn stdio_server_exit_mid_call_surfaces_closed() {
     use hya_backend::plugin::mcp::McpClient;
     use tokio::process::Command as AsyncCommand;
@@ -306,7 +300,6 @@ async fn read_http_head(socket: &mut tokio::net::TcpStream) -> String {
     head
 }
 
-#[tokio::test]
 async fn classic_sse_uses_the_redirected_url_for_relative_endpoints() {
     use tokio::io::AsyncWriteExt;
 
@@ -363,7 +356,6 @@ async fn classic_sse_uses_the_redirected_url_for_relative_endpoints() {
     .unwrap();
 }
 
-#[tokio::test]
 async fn classic_sse_rejects_endpoint_at_another_origin() {
     use tokio::io::AsyncWriteExt;
 
@@ -398,7 +390,6 @@ async fn classic_sse_rejects_endpoint_at_another_origin() {
     .unwrap();
 }
 
-#[tokio::test]
 async fn streamable_http_rejects_redirect_at_another_origin() {
     use tokio::io::AsyncWriteExt;
 
@@ -435,4 +426,25 @@ async fn streamable_http_rejects_redirect_at_another_origin() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn mcp_streamable_http_lifecycle_and_errors() {
+    streamable_http_json_sse_errors_sessionless_404_and_timeout().await;
+    streamable_http_stateless_server_connects_without_sessions().await;
+    streamable_http_surfaces_http_500_and_malformed_json().await;
+}
+
+#[tokio::test]
+async fn mcp_classic_sse_and_origin_security() {
+    classic_http_sse_connects_calls_tool_and_surfaces_error_paths().await;
+    classic_sse_uses_the_redirected_url_for_relative_endpoints().await;
+    classic_sse_rejects_endpoint_at_another_origin().await;
+    streamable_http_rejects_redirect_at_another_origin().await;
+    http_transports_connection_refused_fail_with_io_error().await;
+}
+
+#[tokio::test]
+async fn mcp_stdio_exit_mid_call() {
+    stdio_server_exit_mid_call_surfaces_closed().await;
 }

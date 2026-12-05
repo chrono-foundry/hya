@@ -1,53 +1,198 @@
-//! The `hya bundle` command line: install, remove, enable, list, search,
-//! inspect, pack, and verify bundles. The `hya` entry dispatches to [`run`].
+//! The `hya bundle` CLI subcommands, pack/verify/smoke, and daemon refresh/Claude adapter glue.
 
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use crate::app::bundle_registry::{LoadedBundleRegistryRecord, NamespaceInstallPolicy};
-use anyhow::Context as _;
+use crate::bundle::prepare::prepare_package;
+use crate::bundle::{
+    Bundle, BundleSource, PreparedCatalog, SourceFile, all_resources, inspect_public_package,
+};
+use crate::bundle_tooling::{admin as bundle_admin, write_public_package};
+use anyhow::{Context as _, bail};
 use clap::{Subcommand, ValueEnum};
 use futures::future::BoxFuture;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
-use crate::bundle_tooling::admin as bundle_admin;
-
-mod claude;
 pub(crate) mod install;
-mod inventory;
-mod registry;
-mod schema;
-mod smoke;
-mod strict;
-mod verify;
+pub(crate) use install::confirm;
 
-use install::{InstallInput, install_dispatch, remove};
-use inventory::{info, info_file, list, search};
-use schema::schema;
-pub(crate) use verify::conformance as verify_conformance;
-use verify::{pack, verify};
-
-/// Target scope for mutating or verifying a bundle (`user` or `project`).
 #[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WriteScope {
-    /// User scope: the installed-bundle registry (default).
     #[default]
     User,
-    /// Project scope: bundle source directories under `./.hya/bundles`.
     Project,
 }
-
-/// Filter scope for read-only bundle inspection (`all`, `builtin`, `user`, `project`).
 #[derive(ValueEnum, Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ReadScope {
-    /// Every scope (default).
     #[default]
     All,
-    /// Built-in first-party and preset bundles only.
     Builtin,
-    /// User-installed bundles only.
     User,
-    /// Project bundles under `./.hya/bundles` only.
     Project,
 }
+#[derive(Subcommand)]
+pub(crate) enum RegistryCommand {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Add {
+        name: String,
+        url: String,
+    },
+    Remove {
+        name: String,
+    },
+    Refresh {
+        name: Option<String>,
+    },
+}
+#[derive(Subcommand)]
+pub(crate) enum BundleCommand {
+    Install {
+        #[arg(value_name = "TARGET", conflicts_with_all = ["claude", "profile"])]
+        package: Option<PathBuf>,
+        #[arg(long, value_name = "SOURCE", conflicts_with_all = ["package", "profile", "registry"])]
+        claude: Option<PathBuf>,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        registry: Option<String>,
+        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
+        require_official: bool,
+        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
+        from_source: bool,
+        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
+        auto_toolchain: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "package",
+            conflicts_with = "claude"
+        )]
+        sigstore: Option<PathBuf>,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long, value_enum, default_value_t = WriteScope::User)]
+        scope: WriteScope,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    #[command(subcommand)]
+    Registry(RegistryCommand),
+    Upgrade {
+        #[arg(
+            value_name = "BUNDLE_ID",
+            required_unless_present = "all",
+            conflicts_with = "all"
+        )]
+        name: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        registry: Option<String>,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    Mirror {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        registry: Option<String>,
+    },
+    Enable {
+        name: String,
+    },
+    Disable {
+        name: String,
+    },
+    Refresh,
+    List {
+        #[arg(long, value_enum, default_value_t = ReadScope::All)]
+        scope: ReadScope,
+        #[arg(long)]
+        json: bool,
+    },
+    Search {
+        #[arg(value_name = "QUERY")]
+        query: String,
+        #[arg(long)]
+        remote: bool,
+        #[arg(long)]
+        installed: bool,
+        #[arg(long)]
+        registry: Option<String>,
+        #[arg(long, value_enum, default_value_t = ReadScope::All)]
+        scope: ReadScope,
+        #[arg(long)]
+        json: bool,
+    },
+    Remove {
+        name: String,
+        #[arg(long, value_enum, default_value_t = WriteScope::User)]
+        scope: WriteScope,
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    Pack {
+        #[arg(value_name = "SOURCE_DIR")]
+        source: PathBuf,
+        #[arg(value_name = "OUTPUT")]
+        output: PathBuf,
+    },
+    Verify {
+        #[arg(value_name = "PACKAGE_OR_LIBRARY")]
+        package: PathBuf,
+        #[arg(long, conflicts_with_all = ["overwrite", "strict", "protocol_smoke", "scope", "json"])]
+        conformance: bool,
+        #[arg(long, hide = true, requires = "conformance")]
+        conformance_worker: bool,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        protocol_smoke: bool,
+        #[arg(long, value_enum, default_value_t = WriteScope::User)]
+        scope: WriteScope,
+        #[arg(long)]
+        json: bool,
+    },
+    Info {
+        #[arg(value_name = "BUNDLE_ID_OR_FILE")]
+        target: String,
+        #[arg(long)]
+        registry: Option<String>,
+        #[arg(long, value_enum, default_value_t = ReadScope::All)]
+        scope: ReadScope,
+        #[arg(long)]
+        json: bool,
+    },
+    Schema {
+        #[arg(value_name = "BUNDLE_ID_OR_FILE")]
+        target: String,
+        #[arg(long, value_enum, default_value_t = ReadScope::All)]
+        scope: ReadScope,
+        #[arg(long)]
+        json: bool,
+    },
+}
+#[derive(Clone, Debug)]
+pub(crate) struct RunningBackend {
+    pub url: String,
+    pub pid: u32,
+}
+pub(crate) type FindBackend =
+    dyn for<'a> Fn(&'a str) -> BoxFuture<'a, Option<RunningBackend>> + Sync;
 
 impl WriteScope {
     fn as_str(self) -> &'static str {
@@ -57,281 +202,364 @@ impl WriteScope {
         }
     }
 }
-
 impl ReadScope {
-    /// Whether rows of `scope` (`builtin`, `user`, `project`) pass this filter.
-    fn admits(self, scope: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Builtin => scope == "builtin",
-            Self::User => scope == "user",
-            Self::Project => scope == "project",
-        }
+    fn admits(self, s: &str) -> bool {
+        matches!(
+            (self, s),
+            (Self::All, _)
+                | (Self::Builtin, "builtin")
+                | (Self::User, "user")
+                | (Self::Project, "project")
+        )
     }
 }
 
-/// `hya bundle` subcommands.
-#[derive(Subcommand)]
-pub(crate) enum BundleCommand {
-    /// Install a bundle package or a Claude Code plugin source. Asks for
-    /// confirmation unless `-y` is given.
-    Install {
-        /// Local package, registry bundle ID with optional @version, or git:<url>#<ref>.
-        #[arg(value_name = "TARGET", conflicts_with_all = ["claude", "profile"])]
-        package: Option<PathBuf>,
-        /// Claude Code plugin source: a local directory or
-        /// `<marketplace-root>#<entry>` translated into a standard bundle.
-        #[arg(
-            long,
-            value_name = "SOURCE",
-            conflicts_with_all = ["package", "profile", "registry"]
-        )]
-        claude: Option<PathBuf>,
-        /// Install all bundles from a named registry profile.
-        #[arg(long)]
-        profile: Option<String>,
-        /// Registry name or direct HTTPS, loopback HTTP, or file:// URL.
-        #[arg(long)]
-        registry: Option<String>,
-        /// Require verified official provenance for every registry bundle in the dependency closure.
-        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
-        require_official: bool,
-        /// Build native bundles from their pinned source when no prebuilt archive matches.
-        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
-        from_source: bool,
-        /// Install and select the exact Rust toolchain for a native source build.
-        #[arg(long, conflicts_with_all = ["claude", "sigstore"])]
-        auto_toolchain: bool,
-        /// Detached Sigstore bundle JSON for a user-scope package install.
-        #[arg(
-            long,
-            value_name = "PATH",
-            requires = "package",
-            conflicts_with = "claude"
-        )]
-        sigstore: Option<PathBuf>,
-        /// Accept a namespace conflict (replacing the incumbent bundle) and
-        /// same-bundle downgrades instead of failing.
-        #[arg(long)]
-        overwrite: bool,
-        /// Target scope (`user` or `project`).
-        #[arg(long, value_enum, default_value_t = WriteScope::User)]
-        scope: WriteScope,
-        /// Install without asking for confirmation.
-        #[arg(short = 'y', long)]
-        yes: bool,
-    },
-    /// Manage the configured static registries.
-    #[command(subcommand)]
-    Registry(registry::RegistryCommand),
-    /// Upgrade installed user bundles from the configured registries.
-    Upgrade {
-        /// Qualified bundle ID.
-        #[arg(
-            value_name = "BUNDLE_ID",
-            required_unless_present = "all",
-            conflicts_with = "all"
-        )]
-        name: Option<String>,
-        /// Check every installed user bundle.
-        #[arg(long)]
-        all: bool,
-        /// Registry name or direct HTTPS, loopback HTTP, or file:// URL.
-        #[arg(long)]
-        registry: Option<String>,
-        /// Install without asking for confirmation.
-        #[arg(short = 'y', long)]
-        yes: bool,
-    },
-    /// Export a registry profile for offline installation.
-    Mirror {
-        /// Profile to export.
-        #[arg(long)]
-        profile: String,
-        /// Rust target triple.
-        #[arg(long)]
-        target: String,
-        /// Output directory.
-        #[arg(long)]
-        out: PathBuf,
-        /// Registry name or direct HTTPS, loopback HTTP, or file:// URL.
-        #[arg(long)]
-        registry: Option<String>,
-    },
-    /// Enable a bundle globally.
-    Enable {
-        /// Bundle id, for example `acme/tools`.
-        name: String,
-    },
-    /// Disable a bundle globally; disabled bundles publish no components.
-    Disable {
-        /// Bundle id, for example `acme/tools`.
-        name: String,
-    },
-    /// Refresh edited bundles and config in the running backend.
-    Refresh,
-    /// List bundles with their scope (builtin, user, project).
-    List {
-        /// Scope filter (`all`, `builtin`, `user`, `project`).
-        #[arg(long, value_enum, default_value_t = ReadScope::All)]
-        scope: ReadScope,
-        /// Emit JSON instead of text.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Search bundles by a case-insensitive substring over bundle, agent, skill,
-    /// and tool ids.
-    Search {
-        /// Substring matched against bundle, agent, skill, and tool ids
-        /// (case-insensitive). Pass an empty string to list a remote catalog.
-        #[arg(value_name = "QUERY")]
-        query: String,
-        /// Search the configured remote registries.
-        #[arg(long)]
-        remote: bool,
-        /// Only include installed user or project bundles.
-        #[arg(long)]
-        installed: bool,
-        /// Search a single registry or direct file:// mirror URL.
-        #[arg(long)]
-        registry: Option<String>,
-        /// Scope filter (`all`, `builtin`, `user`, `project`).
-        #[arg(long, value_enum, default_value_t = ReadScope::All)]
-        scope: ReadScope,
-        /// Emit JSON instead of text.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Remove an installed bundle. Asks for confirmation unless `-y` is given.
-    Remove {
-        /// Bundle id, for example `acme/tools`.
-        name: String,
-        /// Target scope (`user` or `project`).
-        #[arg(long, value_enum, default_value_t = WriteScope::User)]
-        scope: WriteScope,
-        /// Remove without asking for confirmation.
-        #[arg(short = 'y', long)]
-        yes: bool,
-    },
-    /// Deterministically pack a bundle source directory into a `.hyabundle` archive.
-    Pack {
-        /// Bundle source directory containing `bundle.yaml` or `bundle.hya.md`.
-        #[arg(value_name = "SOURCE_DIR")]
-        source: PathBuf,
-        /// Output `.hyabundle` package path.
-        #[arg(value_name = "OUTPUT")]
-        output: PathBuf,
-    },
-    /// Check installability or run the Native ABI v3 conformance profile.
-    Verify {
-        /// Bundle package, source directory, or compiled library with --conformance.
-        #[arg(value_name = "PACKAGE_OR_LIBRARY")]
-        package: PathBuf,
-        /// Run the Native ABI v3 conformance profile against a compiled library.
-        #[arg(long, conflicts_with_all = ["overwrite", "strict", "protocol_smoke", "scope", "json"])]
-        conformance: bool,
-        /// Internal worker entry used by the conformance supervisor.
-        #[arg(long, hide = true, requires = "conformance")]
-        conformance_worker: bool,
-        /// Check as `install --overwrite` would.
-        #[arg(long)]
-        overwrite: bool,
-        /// Validate strict schema, descriptors, determinism, and secret hygiene.
-        #[arg(long)]
-        strict: bool,
-        /// Spawn a process bundle in an isolated copy and verify JSON-RPC 2.0
-        /// `initialize` (matching declared tools/hooks/apis) and `shutdown`.
-        #[arg(long)]
-        protocol_smoke: bool,
-        /// Target scope (`user` or `project`).
-        #[arg(long, value_enum, default_value_t = WriteScope::User)]
-        scope: WriteScope,
-        /// Emit JSON instead of text.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show bundle metadata by bundle id or from a `.hyabundle` package file.
-    Info {
-        /// Bundle id, or a path to a `.hyabundle` package file.
-        #[arg(value_name = "BUNDLE_ID_OR_FILE")]
-        target: String,
-        /// Read the manifest from a named registry or direct file:// mirror URL.
-        #[arg(long)]
-        registry: Option<String>,
-        /// Scope filter (`all`, `builtin`, `user`, `project`).
-        #[arg(long, value_enum, default_value_t = ReadScope::All)]
-        scope: ReadScope,
-        /// Emit JSON instead of text.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show the URI-scheme extensions one bundle declares.
-    Schema {
-        /// Bundle id, or a path to a `.hyabundle` package file.
-        #[arg(value_name = "BUNDLE_ID_OR_FILE")]
-        target: String,
-        /// Scope filter (`all`, `builtin`, `user`, `project`).
-        #[arg(long, value_enum, default_value_t = ReadScope::All)]
-        scope: ReadScope,
-        /// Emit JSON instead of text.
-        #[arg(long)]
-        json: bool,
-    },
+pub(crate) fn check(ok: bool, msg: impl std::fmt::Display) -> anyhow::Result<()> {
+    if ok { Ok(()) } else { bail!("{msg}") }
+}
+fn policy(ov: bool) -> NamespaceInstallPolicy {
+    if ov {
+        NamespaceInstallPolicy::OverwriteConflicts
+    } else {
+        NamespaceInstallPolicy::DenyConflicts
+    }
+}
+fn project_bundles_dir() -> Option<PathBuf> {
+    std::env::current_dir().ok().map(|d| d.join(".hya/bundles"))
+}
+fn project_dir() -> anyhow::Result<PathBuf> {
+    project_bundles_dir().context("resolve cwd for `--scope project`")
+}
+fn report_refresh_errors(
+    id: Option<&str>,
+    errors: &[hya_api::v2::BundleRefreshError],
+) -> anyhow::Result<()> {
+    let mut fail = Vec::new();
+    for e in errors {
+        let msg = format!("{}: {}", e.bundle_id, e.message);
+        if id.is_none_or(|i| e.bundle_id == i) {
+            fail.push(msg);
+        } else {
+            eprintln!("warning: {msg}");
+        }
+    }
+    check(
+        fail.is_empty(),
+        format!("backend bundle refresh failed:\n  {}", fail.join("\n  ")),
+    )
+}
+pub(crate) fn verify_conformance(library: &Path, worker: bool) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        if worker {
+            return crate::tool_loader::conformance::run_worker(library)
+                .map_err(anyhow::Error::msg);
+        }
+        crate::tool_loader::conformance::verify(
+            &["bundle", "verify", "--conformance", "--conformance-worker"],
+            library,
+        )
+        .map_err(anyhow::Error::msg)?;
+        println!("ABI v3 conformance passed");
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (library, worker);
+        bail!("Native ABI v3 conformance requires Unix")
+    }
+}
+fn pack(source: &Path, output: &Path) -> anyhow::Result<()> {
+    check(
+        source.is_dir(),
+        format!(
+            "bundle pack source must be a directory: {}",
+            source.display()
+        ),
+    )?;
+    bundle_admin::validate_package_path(output)?;
+    let bytes = write_public_package(&BundleSource::read_directory(source)?)?;
+    let ins = inspect_public_package(&bytes)?;
+    let [bundle] = ins.bundles() else {
+        bail!("packed package must contain one bundle");
+    };
+    let par = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(par)?;
+    let tmp = par.join(format!(
+        ".{}.tmp-{}",
+        output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bundle.hyabundle"),
+        std::process::id()
+    ));
+    fs::write(&tmp, &bytes)?;
+    if let Err(e) = fs::rename(&tmp, output) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    let id = bundle.identity();
+    println!(
+        "packed {} {}\noutput={}\nbytes={}\nprepared_digest={}",
+        id.id,
+        id.version,
+        output.display(),
+        bytes.len(),
+        ins.digest()
+    );
+    Ok(())
+}
+fn verify_strict(b: &Bundle, dir: Option<&Path>, files: &[SourceFile]) -> anyhow::Result<()> {
+    let id = b.identity();
+    check(
+        !id.publisher.trim().is_empty(),
+        "strict check failed: empty publisher",
+    )?;
+    semver::Version::parse(&id.version).context("strict check failed: invalid SemVer")?;
+    for (k, list) in [("tool", b.tools()), ("hook", b.hooks())] {
+        for r in list {
+            check(
+                !serde_json::from_str::<serde_json::Value>(&r.content)
+                    .ok()
+                    .and_then(|v| v.as_object().map(|m| m.is_empty()))
+                    .unwrap_or(false),
+                format!(
+                    "strict check failed: {k} `{}` is empty `{{}}`",
+                    r.source_path
+                ),
+            )?;
+        }
+    }
+    for (k, list) in [("skill", b.skills()), ("command", b.commands())] {
+        for r in list {
+            check(
+                !r.content.trim().is_empty() && r.content.len() <= 256 * 1024,
+                format!("strict check failed: {k} `{}` invalid size", r.source_path),
+            )?;
+        }
+    }
+    for m in b.mcp() {
+        validate_mcp(&m.source_path, &m.content)?;
+    }
+    let mut scans = Vec::new();
+    if let Some(d) = dir {
+        let n = if d.join("bundle.yaml").is_file() {
+            "bundle.yaml"
+        } else {
+            "bundle.hya.md"
+        };
+        scans.push((n.into(), fs::read_to_string(d.join(n))?));
+        for ex in ["config.example.yml", "config.example.yaml"] {
+            if let Ok(t) = fs::read_to_string(d.join(ex)) {
+                scans.push((ex.into(), t));
+            }
+        }
+    } else {
+        let f = files
+            .iter()
+            .find(|f| matches!(f.path(), "bundle.yaml" | "bundle.hya.md"))
+            .context("missing manifest")?;
+        scans.push((
+            f.path().into(),
+            String::from_utf8_lossy(f.bytes()).into_owned(),
+        ));
+    }
+    for a in b.agents() {
+        if let Some(p) = &a.prompt {
+            scans.push((
+                a.prompt_source
+                    .clone()
+                    .unwrap_or_else(|| format!("agent:{}", a.id)),
+                p.clone(),
+            ));
+        }
+    }
+    for r in all_resources(b) {
+        if r.binary_base64.is_none() {
+            scans.push((r.source_path.clone(), r.content.clone()));
+        }
+    }
+    for (p, t) in &scans {
+        if let Some(why) = find_secret(t) {
+            bail!("strict check failed: potential secret in `{p}` ({why})");
+        }
+    }
+    Ok(())
+}
+fn validate_mcp(path: &str, content: &str) -> anyhow::Result<()> {
+    let val: serde_json::Value = serde_json::from_str(content)?;
+    let obj = val.as_object().context("MCP must be JSON object")?;
+    for a in obj
+        .get("command")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+    {
+        check_ph(path, a)?;
+    }
+    if let Some(u) = obj.get("url").and_then(|v| v.as_str()) {
+        check_ph(path, u)?;
+    }
+    for sec in ["env", "headers"] {
+        for (k, v) in obj
+            .get(sec)
+            .and_then(|v| v.as_object())
+            .into_iter()
+            .flatten()
+        {
+            if let Some(t) = v.as_str() {
+                check_ph(path, t)?;
+                let kl = k.to_ascii_lowercase();
+                let sens = kl == "authorization"
+                    || [
+                        "token", "secret", "api_key", "apikey", "api-key", "password",
+                    ]
+                    .iter()
+                    .any(|w| kl.contains(w));
+                check(
+                    !sens || !hardcoded_secret(t),
+                    format!("strict check failed: MCP `{path}` {sec} `{k}` hardcoded secret"),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+fn check_ph(path: &str, mut rest: &str) -> anyhow::Result<()> {
+    while let Some(i) = rest.find("${") {
+        let after = &rest[i + 2..];
+        let end = after
+            .find('}')
+            .with_context(|| format!("unclosed placeholder in `{path}`"))?;
+        let tok = &after[..end];
+        let ok = matches!(
+            tok,
+            "BUNDLE_ROOT" | "BUNDLE_CONFIG_FILE" | "BUNDLE_CONFIG_DIR" | "CLAUDE_PLUGIN_ROOT"
+        ) || tok.strip_prefix("env:").is_some_and(|v| {
+            !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+        check(
+            ok,
+            format!("strict check failed: unsupported placeholder `${{{tok}}}` in `{path}`"),
+        )?;
+        rest = &after[end + 1..];
+    }
+    Ok(())
+}
+fn hardcoded_secret(v: &str) -> bool {
+    let t = v.trim();
+    if t.is_empty() || t.contains("${") || t.starts_with('$') {
+        return false;
+    }
+    let tok = t
+        .strip_prefix("Bearer ")
+        .or_else(|| t.strip_prefix("bearer "))
+        .unwrap_or(t)
+        .trim();
+    let low = tok.to_ascii_lowercase();
+    tok.len() >= 12
+        && !low.starts_with('<')
+        && ![
+            "example",
+            "placeholder",
+            "your_",
+            "your-",
+            "changeme",
+            "replace",
+        ]
+        .iter()
+        .any(|w| low.contains(w))
+}
+fn find_secret(text: &str) -> Option<&'static str> {
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return Some("PEM private key");
+    }
+    for (pfx, min, lbl) in [
+        ("sk-ant-", 16, "Anthropic key"),
+        ("sk-proj-", 16, "OpenAI key"),
+        ("github_pat_", 20, "GitHub token"),
+        ("ghp_", 20, "GitHub token"),
+        ("gho_", 20, "GitHub token"),
+        ("ghu_", 20, "GitHub token"),
+        ("ghs_", 20, "GitHub token"),
+        ("xoxb-", 16, "Slack token"),
+        ("xoxp-", 16, "Slack token"),
+        ("AIza", 35, "Google key"),
+    ] {
+        let mut s = text;
+        while let Some(i) = s.find(pfx) {
+            let after = &s[i + pfx.len()..];
+            let n = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            let low = after[..n].to_ascii_lowercase();
+            if n >= min && !low.contains("example") && !low.contains("placeholder") {
+                return Some(lbl);
+            }
+            s = after;
+        }
+    }
+    let b = text.as_bytes();
+    for i in 0..b.len().saturating_sub(3) {
+        if &b[i..i + 3] == b"sk-"
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            let n = b[i + 3..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .count();
+            let low = std::str::from_utf8(&b[i + 3..i + 3 + n])
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if n >= 20
+                && !low.starts_with("test")
+                && !low.contains("example")
+                && !low.contains("placeholder")
+            {
+                return Some("API key");
+            }
+        }
+        if i + 20 <= b.len()
+            && &b[i..i + 4] == b"AKIA"
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && b[i + 4..i + 20]
+                .iter()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && (i + 20 == b.len() || !b[i + 20].is_ascii_alphanumeric())
+        {
+            return Some("AWS access key ID");
+        }
+    }
+    None
 }
 
-/// The backend serving a database, as the `hya` entry discovers it.
-#[derive(Clone, Debug)]
-pub(crate) struct RunningBackend {
-    /// Base URL a local client connects to.
-    pub url: String,
-    /// Server process id.
-    pub pid: u32,
-}
-
-/// Find the running backend of a database (`db`), if one answers.
-pub(crate) type FindBackend =
-    dyn for<'a> Fn(&'a str) -> BoxFuture<'a, Option<RunningBackend>> + Sync;
-
-/// Run one `hya bundle` subcommand.
-///
-/// `db`: the backend database whose running daemon (found by `find_backend`)
-/// `install` activates the bundle in and `enable`, `disable`, `remove`, and
-/// `refresh` refresh.
-///
-/// # Errors
-/// The subcommand fails; the message says why.
 #[cfg(test)]
-pub(crate) async fn run(
-    command: BundleCommand,
-    db: String,
-    find_backend: &FindBackend,
-) -> anyhow::Result<()> {
-    run_inner(command, db, find_backend, None, false).await
+pub(crate) async fn run(cmd: BundleCommand, db: String, fb: &FindBackend) -> anyhow::Result<()> {
+    run_inner(cmd, db, fb, None, false).await
 }
-
-/// [`run`] evaluated against an explicit built-in bundle selection (from
-/// `--bare`, `--bundles`, or `HYA_BUILTIN_BUNDLES`) and optional `--pure`.
-///
-/// # Errors
-/// Propagates bundle command errors.
 pub(crate) async fn run_with_selection(
-    command: BundleCommand,
+    cmd: BundleCommand,
     db: String,
-    find_backend: &FindBackend,
-    selection: &crate::bundle::BuiltinBundleSelection,
+    fb: &FindBackend,
+    sel: &crate::bundle::BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<()> {
-    run_inner(command, db, find_backend, Some(selection), pure).await
+    run_inner(cmd, db, fb, Some(sel), pure).await
 }
-
 async fn run_inner(
-    command: BundleCommand,
+    cmd: BundleCommand,
     db: String,
-    find_backend: &FindBackend,
-    selection: Option<&crate::bundle::BuiltinBundleSelection>,
+    fb: &FindBackend,
+    sel: Option<&crate::bundle::BuiltinBundleSelection>,
     pure: bool,
 ) -> anyhow::Result<()> {
-    match command {
+    use crate::bundle_tooling::registry as reg;
+    match cmd {
         BundleCommand::Install {
             package,
             claude,
@@ -345,92 +573,74 @@ async fn run_inner(
             scope,
             yes,
         } => {
-            let install = registry::InstallOptions {
+            let opts = install::RegOpts {
                 policy: policy(overwrite),
                 scope,
                 require_official,
                 yes,
                 db: &db,
-                find_backend,
+                fb,
             };
-            if let Some(git) = package
-                .as_deref()
-                .and_then(Path::to_str)
-                .filter(|value| value.starts_with("git:"))
-            {
-                anyhow::ensure!(sigstore.is_none(), "--sigstore requires a local .hyabundle");
-                anyhow::ensure!(
+            let ts = package.as_deref().and_then(Path::to_str);
+            if let Some(git) = ts.filter(|v| v.starts_with("git:")) {
+                check(sigstore.is_none(), "--sigstore requires a local .hyabundle")?;
+                check(
                     !require_official,
-                    "--require-official requires a registry archive"
-                );
-                return registry::install_git(git, registry.as_deref(), auto_toolchain, &install)
-                    .await;
+                    "--require-official requires a registry archive",
+                )?;
+                return install::install_git(git, registry.as_deref(), auto_toolchain, &opts).await;
             }
-            let remote = package
-                .as_deref()
-                .and_then(Path::to_str)
-                .filter(|target| {
-                    registry.is_some()
-                        || (!target.ends_with(".hyabundle") && !Path::new(target).exists())
+            let remote = ts
+                .filter(|t| {
+                    registry.is_some() || (!t.ends_with(".hyabundle") && !Path::new(t).exists())
                 })
-                .and_then(|target| {
-                    target
-                        .parse::<crate::bundle_tooling::registry::BundleSpec>()
-                        .ok()
-                });
+                .and_then(|t| t.parse::<reg::BundleSpec>().ok());
             if profile.is_some() || remote.is_some() || registry.is_some() {
-                anyhow::ensure!(sigstore.is_none(), "--sigstore requires a local .hyabundle");
-                anyhow::ensure!(
+                check(sigstore.is_none(), "--sigstore requires a local .hyabundle")?;
+                check(
                     profile.is_some() || remote.is_some(),
-                    "expected a bundle ID or --profile"
-                );
-                return registry::install(
+                    "expected a bundle ID or --profile",
+                )?;
+                return install::reg_install(
                     remote,
                     profile.as_deref(),
                     registry.as_deref(),
-                    (from_source, auto_toolchain),
-                    &install,
+                    from_source,
+                    auto_toolchain,
+                    &opts,
                 )
                 .await;
             }
-            anyhow::ensure!(
+            check(
                 !from_source && !auto_toolchain,
-                "source build flags require a registry or Git source"
-            );
-            anyhow::ensure!(
+                "source build flags require a registry or Git source",
+            )?;
+            check(
                 !require_official,
-                "--require-official requires a registry archive"
-            );
-            install_dispatch(
-                InstallInput {
-                    package,
-                    claude,
-                    sigstore,
-                },
-                policy(overwrite),
-                scope,
-                yes,
-                &db,
-                find_backend,
-            )
-            .await
+                "--require-official requires a registry archive",
+            )?;
+            install::install_dispatch(package, claude, sigstore, &opts).await
         }
-        BundleCommand::Registry(command) => registry::manage(command).await,
+        BundleCommand::Registry(c) => install::reg_manage(c).await,
         BundleCommand::Upgrade {
             name,
-            all: _,
             registry,
             yes,
+            ..
         } => {
-            let options = registry::InstallOptions {
-                policy: NamespaceInstallPolicy::UpgradeNativeAbi,
-                scope: WriteScope::User,
-                require_official: false,
-                yes,
-                db: &db,
-                find_backend,
-            };
-            registry::upgrade(name.as_deref(), registry.as_deref(), &options).await
+            install::reg_upgrade(
+                name.as_deref(),
+                registry.as_deref(),
+                &install::RegOpts {
+                    policy: NamespaceInstallPolicy::UpgradeNativeAbi,
+                    scope: WriteScope::User,
+                    require_official: false,
+                    yes,
+                    db: &db,
+                    fb,
+                },
+            )
+            .await
         }
         BundleCommand::Mirror {
             profile,
@@ -438,33 +648,36 @@ async fn run_inner(
             out,
             registry,
         } => {
-            let mut selection = crate::bundle_tooling::registry::ArtifactTarget::current()?;
-            selection.target = target;
-            let clients = crate::bundle_tooling::registry::RegistryConfig::load()?
-                .clients(registry.as_deref())?;
-            crate::bundle_tooling::registry::mirror_profile(&clients, &profile, &selection, &out)
-                .await
+            let mut st = reg::ArtifactTarget::current()?;
+            st.target = target;
+            reg::mirror_profile(
+                &reg::RegistryConfig::load()?.clients(registry.as_deref())?,
+                &profile,
+                &st,
+                &out,
+            )
+            .await
         }
-        BundleCommand::Enable { name } => set_enabled(&name, true, &db, find_backend).await,
-        BundleCommand::Disable { name } => set_enabled(&name, false, &db, find_backend).await,
-        BundleCommand::Refresh => refresh_daemon(&db, None, find_backend).await,
-        BundleCommand::List { scope, json } => list(scope, selection, pure, json).await,
+        BundleCommand::Enable { name } => set_enabled(&name, true, &db, fb).await,
+        BundleCommand::Disable { name } => set_enabled(&name, false, &db, fb).await,
+        BundleCommand::Refresh => refresh_daemon(&db, None, fb).await,
+        BundleCommand::List { scope, json } => install::list(scope, sel, pure, json).await,
         BundleCommand::Search {
             query,
             remote,
             installed,
-            registry: selected,
+            registry,
             scope,
             json,
         } => {
-            if remote || selected.is_some() {
-                registry::search(&query, selected.as_deref(), installed, scope, json).await
+            if remote || registry.is_some() {
+                install::reg_search(&query, registry.as_deref(), installed, scope, json).await
             } else {
-                search(&query, scope, selection, installed, pure, json).await
+                install::search(&query, scope, sel, installed, pure, json).await
             }
         }
         BundleCommand::Remove { name, scope, yes } => {
-            remove(&name, scope, yes, &db, find_backend).await
+            install::remove(&name, scope, yes, &db, fb).await
         }
         BundleCommand::Pack { source, output } => pack(&source, &output),
         BundleCommand::Verify {
@@ -495,153 +708,558 @@ async fn run_inner(
         }
         BundleCommand::Info {
             target,
-            registry: selected,
+            registry,
             scope,
             json,
         } => {
-            let as_file = Path::new(&target);
-            if selected.is_some() {
-                registry::info(&target, selected.as_deref()).await
-            } else if target.ends_with(".hyabundle") && as_file.is_file() {
-                info_file(as_file, json)
-            } else {
-                match info(&target, scope, json).await {
-                    Err(err)
-                        if scope == ReadScope::All
-                            && crate::bundle_tooling::registry::qualified_id(&target).is_ok()
-                            && matches!(
-                                err.downcast_ref(),
-                                Some(
-                                    crate::app::bundle_registry::BundleRegistryError::BundleNotFound { .. }
-                                )
-                            ) =>
-                    {
-                        registry::info(&target, None).await
-                    }
-                    other => other,
+            if registry.is_some() {
+                return install::reg_info(&target, registry.as_deref()).await;
+            }
+            if target.ends_with(".hyabundle") && Path::new(&target).is_file() {
+                return install::info_file(Path::new(&target), json);
+            }
+            match install::info(&target, scope, json).await {
+                Err(e)
+                    if scope == ReadScope::All
+                        && reg::qualified_id(&target).is_ok()
+                        && matches!(
+                            e.downcast_ref(),
+                            Some(
+                                crate::app::bundle_registry::BundleRegistryError::BundleNotFound { .. }
+                            )
+                        ) =>
+                {
+                    install::reg_info(&target, None).await
                 }
+                other => other,
             }
         }
         BundleCommand::Schema {
             target,
             scope,
             json,
-        } => schema(&target, scope, json).await,
+        } => install::schema(&target, scope, json).await,
     }
 }
-
-async fn set_enabled(
-    bundle_id: &str,
-    enabled: bool,
-    db: &str,
-    find_backend: &FindBackend,
-) -> anyhow::Result<()> {
-    bundle_admin::set_enabled(bundle_id, enabled).await?;
-    println!(
-        "{} {bundle_id}",
-        if enabled { "enabled" } else { "disabled" }
-    );
-    refresh_daemon(db, Some(bundle_id), find_backend).await
+async fn set_enabled(id: &str, en: bool, db: &str, fb: &FindBackend) -> anyhow::Result<()> {
+    bundle_admin::set_enabled(id, en).await?;
+    println!("{} {id}", if en { "enabled" } else { "disabled" });
+    refresh_daemon(db, Some(id), fb).await
 }
-
-/// Ask the running backend to refresh the base and the current Project now.
-async fn refresh_daemon(
-    db: &str,
-    bundle_id: Option<&str>,
-    find_backend: &FindBackend,
-) -> anyhow::Result<()> {
-    if let Some(found) = find_backend(db).await {
-        let refreshed = reqwest::Client::new()
-            .post(format!("{}/v2/bundles:refresh", found.url))
-            .json(&serde_json::json!({ "directory": std::env::current_dir()
-                .context("read the current directory")?.to_string_lossy() }))
-            .send()
-            .await
-            .context("ask the backend to refresh its bundles")?
-            .error_for_status()
-            .context("backend rejected the bundle refresh")?
-            .json::<hya_api::v2::RefreshBundlesResponse>()
-            .await
-            .context("read the backend bundle refresh response")?;
-        report_refresh_errors(bundle_id, &refreshed.errors)?;
-        if bundle_id.is_none() {
-            println!("refreshed bundles: generation={}", refreshed.generation);
+async fn post_refresh(url: &str, dir: &str) -> anyhow::Result<hya_api::v2::RefreshBundlesResponse> {
+    let resp = reqwest::Client::new()
+        .post(format!("{url}/v2/bundles:refresh"))
+        .json(&serde_json::json!({ "directory": dir }))
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!(
+            "the backend answered {}: {}",
+            resp.status(),
+            resp.text().await?
+        );
+    }
+    Ok(resp.json().await?)
+}
+async fn refresh_daemon(db: &str, id: Option<&str>, fb: &FindBackend) -> anyhow::Result<()> {
+    let Some(found) = fb(db).await else {
+        if id.is_none() {
+            println!("no backend runs for {db}; nothing to refresh");
         }
-    } else if bundle_id.is_none() {
-        println!("no backend runs for {db}; nothing to refresh");
+        return Ok(());
+    };
+    let r = post_refresh(
+        &found.url,
+        &std::env::current_dir()
+            .context("read cwd")?
+            .to_string_lossy(),
+    )
+    .await?;
+    report_refresh_errors(id, &r.errors)?;
+    if id.is_none() {
+        println!("refreshed bundles: generation={}", r.generation);
     }
     Ok(())
 }
-
-fn report_refresh_errors(
-    id: Option<&str>,
-    errors: &[hya_api::v2::BundleRefreshError],
-) -> anyhow::Result<()> {
-    let mut failures = Vec::new();
-    for error in errors {
-        let message = format!("{}: {}", error.bundle_id, error.message);
-        if id.is_none_or(|id| error.bundle_id == id) {
-            failures.push(message);
-        } else {
-            eprintln!("warning: {message}");
-        }
-    }
-    anyhow::ensure!(
-        failures.is_empty(),
-        "backend bundle refresh failed:\n  {}",
-        failures.join("\n  ")
-    );
-    Ok(())
-}
-
-fn policy(overwrite: bool) -> NamespaceInstallPolicy {
-    if overwrite {
-        NamespaceInstallPolicy::OverwriteConflicts
-    } else {
-        NamespaceInstallPolicy::DenyConflicts
-    }
-}
-
-/// Project bundle directory of the current working directory:
-/// `$CWD/.hya/bundles`. `hya bundle install|remove --scope project` legitimately
-/// uses the caller's cwd directly (unlike the runtime, which loads project
-/// bundles per registered Project from every Project root — see
-/// `crate::app::ProjectScopeRefresh`).
-fn project_bundles_dir() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".hya/bundles"))
-}
-
-/// Project scope root: `.hya/bundles` under the current directory, the same
-/// directory the runtime loads project bundles from.
-fn project_dir() -> anyhow::Result<PathBuf> {
-    project_bundles_dir().context("resolve the current directory for `--scope project`")
-}
-
 async fn installed_record_if_exists(
     id: &str,
 ) -> anyhow::Result<Option<(LoadedBundleRegistryRecord, bool)>> {
-    let Some(registry) = bundle_admin::existing_registry().await? else {
+    let Some(reg) = bundle_admin::existing_registry().await? else {
         return Ok(None);
     };
-    let snapshot = registry
-        .snapshot_with_catalogs()
-        .await
-        .map_err(bundle_admin::store_error)?;
-    let enabled = !registry.disabled_bundle_ids().await?.contains(id);
-    if let Some(row) = snapshot.unreadable.iter().find(|row| row.bundle_id == id) {
-        anyhow::bail!(
+    let (snap, en) = (
+        reg.snapshot_with_catalogs()
+            .await
+            .map_err(bundle_admin::store_error)?,
+        !reg.disabled_bundle_ids().await?.contains(id),
+    );
+    if let Some(row) = snap.unreadable.iter().find(|r| r.bundle_id == id) {
+        bail!(
             "installed bundle {id} is unreadable{}: {}",
-            if enabled { "" } else { " (disabled)" },
+            if en { "" } else { " (disabled)" },
             row.error
         );
     }
-    Ok(snapshot
+    Ok(snap
         .bundles
         .into_iter()
-        .find(|loaded| loaded.record.bundle_id == id)
-        .map(|loaded| (loaded, enabled)))
+        .find(|l| l.record.bundle_id == id)
+        .map(|l| (l, en)))
+}
+async fn stage_claude_source(src: &Path) -> anyhow::Result<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct EmitFile {
+        path: String,
+        content: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Emit {
+        manifest: String,
+        #[serde(default)]
+        files: Vec<EmitFile>,
+    }
+    let txt = src.to_string_lossy();
+    let market = (!src.is_dir())
+        .then(|| {
+            txt.rsplit_once('#')
+                .filter(|(r, e)| !r.is_empty() && !e.is_empty())
+        })
+        .flatten();
+    check(
+        src.is_dir() || market.is_some(),
+        "--claude requires plugin dir or <marketplace>#<entry>",
+    )?;
+    let bun =
+        crate::app::plugins::find_bun().context("BUN_REQUIRED: installing --claude needs Bun")?;
+    let adapter = crate::app::plugins::claude_adapter_dir().join("src/main.ts");
+    check(
+        adapter.is_file(),
+        format!("claude adapter not found at {}", adapter.display()),
+    )?;
+    let mut cmd = tokio::process::Command::new(&bun);
+    cmd.arg("run").arg(&adapter).arg("--emit-bundle-manifest");
+    if let Some((r, e)) = market {
+        cmd.args(["--marketplace", r, "--entry", e]);
+    } else {
+        cmd.arg("--plugin-dir").arg(src);
+    }
+    let out = cmd.output().await?;
+    check(
+        out.status.success(),
+        format!(
+            "claude adapter failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    )?;
+    let emit: Emit = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim())?;
+    let mut files = vec![SourceFile::new("bundle.yaml", emit.manifest.into_bytes())];
+    files.extend(
+        emit.files
+            .into_iter()
+            .map(|f| SourceFile::new(f.path, f.content.into_bytes())),
+    );
+    let bytes = write_public_package(&BundleSource::new(src.display().to_string(), files))?;
+    let staging = crate::app::bundle_registry_path()
+        .parent()
+        .context("no registry parent")?
+        .join("staging");
+    fs::create_dir_all(&staging)?;
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let p = staging.join(format!("claude-install-{ns}.hyabundle"));
+    fs::write(&p, bytes)?;
+    Ok(p)
+}
+async fn verify(
+    pkg: &Path,
+    policy: NamespaceInstallPolicy,
+    scope: WriteScope,
+    strict: bool,
+    smoke: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let (fmt, src_dig, prep_dig, public, smoke_st) = if pkg.is_dir() {
+        let src = BundleSource::read_directory(pkg)?;
+        let prep = prepare_package(src.clone())?;
+        let [b] = prep.bundles() else {
+            bail!("bundle source must contain one bundle");
+        };
+        let arch = write_public_package(&src)?;
+        if crate::tool_loader::is_v3_bundle(b) {
+            crate::tool_loader::load_bundle_v3(b)?;
+        }
+        install::report_self_check(bundle_admin::run_check(pkg, b).await?);
+        if strict {
+            check(
+                arch == write_public_package(&src)?,
+                "strict check failed: non-deterministic pack",
+            )?;
+            verify_strict(b, Some(pkg), &[])?;
+        }
+        let sm = if smoke {
+            Some(run_protocol_smoke(&prep, b, Some(pkg), None).await?)
+        } else {
+            None
+        };
+        (
+            "source",
+            None,
+            prep.digest().to_owned(),
+            bundle_admin::stage_and_inspect(&arch)?,
+            sm,
+        )
+    } else {
+        let public = bundle_admin::inspect_installable(pkg)?;
+        let [b] = public.prepared.bundles() else {
+            bail!("package must contain one bundle");
+        };
+        if let Some(art) = b.runtime().and_then(|r| r.native_artifact.as_ref()) {
+            check(
+                art.target == crate::version::TARGET,
+                format!(
+                    "target mismatch: {} vs {}",
+                    art.target,
+                    crate::version::TARGET
+                ),
+            )?;
+            crate::tool_loader::check_bundle_v3_compatibility(b)?;
+        }
+        install::report_self_check(bundle_admin::run_install_check(&public).await?);
+        if strict {
+            verify_strict(b, None, &public.files)?;
+        }
+        let sm = if smoke {
+            Some(run_protocol_smoke(&public.prepared, b, None, Some(&public.files)).await?)
+        } else {
+            None
+        };
+        (
+            "public-v1",
+            Some(hex::encode(public.source_digest)),
+            public.prepared.digest().to_owned(),
+            public,
+            sm,
+        )
+    };
+    let (b, reg) = (
+        &public.prepared.bundles()[0],
+        if scope == WriteScope::User {
+            bundle_admin::existing_registry().await?
+        } else {
+            None
+        },
+    );
+    let (id, prev) = (
+        b.identity(),
+        install::preview_install(&public, policy, scope, reg.as_ref()).await?,
+    );
+    let act = install::action_label(&prev.action);
+    if json {
+        let mut obj = serde_json::json!({"name": id.id, "version": id.version, "format": fmt, "kind": b.kind().as_str(), "prepared_digest": prep_dig, "scope": scope.as_str(), "target": prev.target, "action": act, "removes": prev.displaced, "strict": strict.then_some("passed"), "protocol_smoke": smoke_st});
+        if let Some(sd) = src_dig {
+            obj["source_digest"] = sd.into();
+        }
+        println!("{}", serde_json::to_string_pretty(&obj)?);
+    } else {
+        println!(
+            "verified {} {}\nformat={fmt}\nkind={}",
+            id.id,
+            id.version,
+            b.kind().as_str()
+        );
+        if let Some(sd) = src_dig {
+            println!("source_digest={sd}");
+        }
+        println!(
+            "prepared_digest={prep_dig}\nscope={}\ntarget={}\naction={act}",
+            scope.as_str(),
+            prev.target
+        );
+        for d in prev.displaced {
+            println!("removes={d}");
+        }
+        if strict {
+            println!("strict=passed");
+        }
+        if let Some(s) = smoke_st {
+            println!("protocol_smoke={s}");
+        }
+    }
+    Ok(())
+}
+async fn run_protocol_smoke(
+    prep: &PreparedCatalog,
+    b: &Bundle,
+    dir: Option<&Path>,
+    files: Option<&[SourceFile]>,
+) -> anyhow::Result<String> {
+    let id = &b.identity().id;
+    let Some(proc) = prep.bundle_process(id) else {
+        return Ok("skipped (no process runtime)".into());
+    };
+    let tmp = tempfile::tempdir()?;
+    let (root, cfg_dir) = (tmp.path().join("bundle"), tmp.path().join("config"));
+    let cfg_file = cfg_dir.join("config.yml");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&cfg_dir)?;
+    fs::write(&cfg_file, b"")?;
+    let execs: BTreeSet<&str> = b
+        .extensions()
+        .iter()
+        .filter(|r| r.binary_base64.is_some() && !r.stable_id.contains("/library/"))
+        .map(|r| r.source_path.as_str())
+        .collect();
+    let put = |rel: &str, data: &[u8]| -> anyhow::Result<()> {
+        let p = root.join(rel);
+        if let Some(par) = p.parent() {
+            fs::create_dir_all(par)?;
+        }
+        fs::write(&p, data)?;
+        if execs.contains(rel) {
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    };
+    if let Some(fs_list) = files {
+        for f in fs_list {
+            put(f.path(), f.bytes())?;
+        }
+    } else {
+        if let Some(d) = dir {
+            for n in ["bundle.yaml", "bundle.hya.md"] {
+                if d.join(n).is_file() {
+                    fs::write(root.join(n), fs::read(d.join(n))?)?;
+                }
+            }
+        }
+        for r in all_resources(b) {
+            put(&r.source_path, &r.source_bytes()?)?;
+        }
+    }
+    let (cmd, _) = crate::app::bundle_config::resolve_process_command(
+        b.namespace(),
+        proc,
+        &root,
+        &cfg_file,
+        &cfg_dir,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (prog, args) = cmd.split_first().context("empty process command")?;
+    let mut envs = vec![
+        ("HYA_BUNDLE_ROOT", root.to_string_lossy().into_owned()),
+        ("CLAUDE_PLUGIN_ROOT", root.to_string_lossy().into_owned()),
+        (
+            "HYA_BUNDLE_CONFIG_FILE",
+            cfg_file.to_string_lossy().into_owned(),
+        ),
+        (
+            "HYA_BUNDLE_CONFIG_DIR",
+            cfg_dir.to_string_lossy().into_owned(),
+        ),
+    ];
+    for k in ["PATH", "HOME"] {
+        if let Ok(v) = std::env::var(k) {
+            envs.push((k, v));
+        }
+    }
+    let mut child = tokio::process::Command::new(prog)
+        .args(args)
+        .current_dir(&root)
+        .env_clear()
+        .envs(envs)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let (mut stdin, mut reader, mut stderr) = (
+        child.stdin.take().context("stdin")?,
+        BufReader::new(child.stdout.take().context("stdout")?),
+        child.stderr.take().context("stderr")?,
+    );
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf).await;
+        if buf.len() > 8192 {
+            buf.drain(..buf.len() - 8192);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let init = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol_version":1,"host":{"name":"hya","version":crate::version::VERSION}}});
+    stdin.write_all(format!("{init}\n").as_bytes()).await?;
+    stdin.flush().await?;
+    let mut line = String::new();
+    if tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .context("initialize timeout")??
+        == 0
+    {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        bail!(
+            "protocol smoke: exited before initialize\nstderr: {}",
+            err_task.await.unwrap_or_default().trim()
+        );
+    }
+    let reply: serde_json::Value = serde_json::from_str(line.trim())?;
+    check(
+        reply["jsonrpc"] == "2.0" && reply["id"] == 1 && reply.get("error").is_none(),
+        format!("invalid reply: {reply}"),
+    )?;
+    let res = reply["result"].as_object().context("missing `result`")?;
+    check(
+        res.get("protocol_version").and_then(|v| v.as_u64()) == Some(1),
+        "expected protocol_version 1",
+    )?;
+    check(
+        !res.get("plugin")
+            .and_then(|p| p["id"].as_str())
+            .unwrap_or_default()
+            .trim()
+            .is_empty(),
+        "missing `plugin.id`",
+    )?;
+    let mut act_tools = BTreeSet::new();
+    for t in res
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let name = t["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("tool missing name")?;
+        check(
+            t["inputSchema"]["type"].as_str() == Some("object"),
+            format!("tool `{name}` schema must be object"),
+        )?;
+        act_tools.insert(name.to_string());
+    }
+    let names = |k| {
+        res.get(k)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["name"].as_str().map(String::from))
+            .collect::<BTreeSet<_>>()
+    };
+    let (dec_tools, dec_hooks, dec_apis): (BTreeSet<_>, BTreeSet<_>, BTreeSet<_>) = (
+        b.tools().iter().map(|t| t.local_id.clone()).collect(),
+        b.hooks().iter().map(|h| h.local_id.clone()).collect(),
+        prep.bundle_apis(id).iter().map(|a| a.id.clone()).collect(),
+    );
+    check(
+        dec_tools == act_tools && dec_hooks == names("hooks") && dec_apis == names("apis"),
+        "protocol smoke declaration mismatch",
+    )?;
+    let _ = stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":{}}\n")
+        .await;
+    let _ = stdin.flush().await;
+    let _ =
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut String::new())).await;
+    drop(stdin);
+    let st = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        Ok(r) => r?,
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            bail!("shutdown timeout");
+        }
+    };
+    check(
+        st.success(),
+        format!(
+            "protocol smoke non-zero exit {st}\nstderr: {}",
+            err_task.await.unwrap_or_default().trim()
+        ),
+    )?;
+    Ok(format!(
+        "passed (tools={} hooks={} apis={})",
+        dec_tools.len(),
+        dec_hooks.len(),
+        dec_apis.len()
+    ))
 }
 
 #[cfg(test)]
-mod tests;
+mod verify_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::bundle_tooling::package::{native_library_fixture, validate_native_library_bytes};
+    #[tokio::test]
+    async fn verify_strict_descriptors_secrets_and_native_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("skills")).unwrap();
+        fs::write(dir.path().join("bundle.yaml"), "schema_version: 2\nkind: Bundle\nidentity: { id: acme/s, version: 1.0.0, publisher: acme }\nresources: { skills: [{ id: sk, path: skills/sk.md }] }\n").unwrap();
+        fs::write(
+            dir.path().join("skills/sk.md"),
+            "---\nname: sk\ndescription: ok\n---\nbody\n",
+        )
+        .unwrap();
+        verify_strict(
+            &prepare_package(BundleSource::read_directory(dir.path()).unwrap())
+                .unwrap()
+                .bundles()[0],
+            Some(dir.path()),
+            &[],
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("skills/sk.md"),
+            "---\nname: sk\ndescription: ok\n---\nsk-ant-1234567890abcdef1234\n",
+        )
+        .unwrap();
+        assert!(
+            verify_strict(
+                &prepare_package(BundleSource::read_directory(dir.path()).unwrap())
+                    .unwrap()
+                    .bundles()[0],
+                Some(dir.path()),
+                &[]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("potential secret")
+        );
+        for t in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+        ] {
+            validate_native_library_bytes(&native_library_fixture(t), t).unwrap();
+        }
+        assert!(
+            validate_native_library_bytes(
+                &native_library_fixture("x86_64-unknown-linux-gnu"),
+                "aarch64-apple-darwin"
+            )
+            .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn verify_protocol_smoke_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("server.sh");
+        fs::write(&script, "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *initialize*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol_version\":1,\"plugin\":{\"id\":\"smoke\"},\"tools\":[{\"name\":\"ping\",\"inputSchema\":{\"type\":\"object\"}}],\"hooks\":[],\"apis\":[]}}\\n' ;;\n    *shutdown*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\\n'; exit 0 ;;\n  esac\ndone\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(dir.path().join("tools")).unwrap();
+        fs::write(
+            dir.path().join("tools/ping.json"),
+            "{\"name\":\"ping\",\"description\":\"ping\",\"parameters\":{\"type\":\"object\"}}",
+        )
+        .unwrap();
+        fs::write(dir.path().join("bundle.yaml"), "schema_version: 2\nkind: Bundle\nidentity: { id: acme/smoke, version: 1.0.0, publisher: acme }\nassets: [{ id: srv, path: server.sh }]\nresources: { tools: [{ id: ping, path: tools/ping.json }] }\nruntime: { kind: js, mode: process, command: [sh, server.sh] }\n").unwrap();
+        let prep = prepare_package(BundleSource::read_directory(dir.path()).unwrap()).unwrap();
+        assert_eq!(
+            run_protocol_smoke(&prep, &prep.bundles()[0], Some(dir.path()), None)
+                .await
+                .unwrap(),
+            "passed (tools=1 hooks=0 apis=0)"
+        );
+    }
+}

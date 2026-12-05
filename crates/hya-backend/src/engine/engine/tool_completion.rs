@@ -1,11 +1,8 @@
-//! Shared staging and after-hook lifecycle for model and nested tool calls.
-
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::path::Path;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::tool::{ToolError, effects::EffectClass};
 use hya_native_v3_wire::domain::{MessageId, SessionId, ToolCallId};
 use serde_json::Value;
 use tokio::sync::OwnedMutexGuard;
@@ -13,23 +10,26 @@ use tokio_util::sync::CancellationToken;
 
 use super::SessionEngine;
 use super::host_runtime::{ACTIVE_STAGED_CALL_KEY, StagedCallKey, StagedEvent, StagedEvents};
+use crate::core_kernel::CoreError;
 use crate::engine::hooks::{
-    HookChain, NativeToolAfterInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
-    NativeToolResult, TurnHookGrants,
+    HookChain, NativeToolAfterInput as AfterIn, NativeToolBeforeInput as BeforeIn,
+    NativeToolBeforeOutcome as BeforeOut, NativeToolResult as Res, TurnHookGrants,
 };
+use crate::tool::{ToolError, effects::EffectClass};
+
+pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 impl SessionEngine {
     pub(super) fn open_staged_events(
         &self,
-        session: SessionId,
+        s: SessionId,
         call: ToolCallId,
     ) -> StagedEventsGuard<'_> {
-        let key = (session, call);
-        let mut events = self
-            .staged_events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Entry::Vacant(slot) = events.entry(key) else {
+        let key = (s, call);
+        let mut evs = lock(&self.staged_events);
+        let Entry::Vacant(slot) = evs.entry(key) else {
             unreachable!("tool call {call} already stages events");
         };
         slot.insert(Vec::new());
@@ -42,31 +42,21 @@ impl SessionEngine {
 
     pub(super) async fn lock_tool_completion(
         &self,
-        session: SessionId,
+        s: SessionId,
         cancel: &CancellationToken,
-    ) -> Result<OwnedMutexGuard<()>, crate::core_kernel::CoreError> {
-        let lock = Arc::clone(
-            self.tool_completion
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(session)
-                .or_default(),
-        );
-        // A completed tool can still record its outcome if the lock is free.
-        match Arc::clone(&lock).try_lock_owned() {
-            Ok(guard) => Ok(guard),
-            Err(_) => {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => Err(crate::core_kernel::CoreError::Cancelled),
-                    guard = lock.lock_owned() => Ok(guard),
-                }
-            }
+    ) -> Result<OwnedMutexGuard<()>, CoreError> {
+        let m = Arc::clone(lock(&self.tool_completion).entry(s).or_default());
+        if let Ok(g) = Arc::clone(&m).try_lock_owned() {
+            return Ok(g);
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(CoreError::Cancelled),
+            g = m.lock_owned() => Ok(g),
         }
     }
 }
 
-/// Drops staged events and callbacks when a call exits before committing.
 pub(super) struct StagedEventsGuard<'a> {
     events: &'a StagedEvents,
     key: (SessionId, StagedCallKey),
@@ -74,28 +64,19 @@ pub(super) struct StagedEventsGuard<'a> {
 }
 
 impl StagedEventsGuard<'_> {
-    pub(super) async fn scope<T>(&self, future: impl Future<Output = T>) -> T {
-        ACTIVE_STAGED_CALL_KEY.scope(self.key, future).await
+    pub(super) async fn scope<T>(&self, fut: impl Future<Output = T>) -> T {
+        ACTIVE_STAGED_CALL_KEY.scope(self.key, fut).await
     }
-
     pub(super) fn take(mut self) -> Vec<StagedEvent> {
         self.taken = true;
-        self.remove()
-    }
-
-    fn remove(&self) -> Vec<StagedEvent> {
-        self.events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.key)
-            .unwrap_or_default()
+        lock(self.events).remove(&self.key).unwrap_or_default()
     }
 }
 
 impl Drop for StagedEventsGuard<'_> {
     fn drop(&mut self) {
         if !self.taken {
-            self.remove();
+            lock(self.events).remove(&self.key);
         }
     }
 }
@@ -109,88 +90,91 @@ pub(super) struct ToolHookContext<'a> {
 }
 
 impl ToolHookContext<'_> {
-    pub(super) async fn apply_tool_execute_before_hooks(
+    pub(super) async fn before(
         &self,
-        hooks: &HookChain,
+        h: &HookChain,
         input: Value,
         grants: &TurnHookGrants,
-        workdir: &Path,
+        wd: &Path,
     ) -> Result<Value, String> {
-        match hooks
-            .dispatch_tool_before(
-                NativeToolBeforeInput {
-                    session: self.session,
-                    message: self.message,
-                    call: self.call,
-                    tool: self.tool.to_owned(),
-                    input,
-                },
-                self.effect,
-                grants,
-                workdir,
-            )
-            .await
-        {
-            NativeToolBeforeOutcome::Continue { input } => Ok(input),
-            NativeToolBeforeOutcome::Veto { reason } => Err(reason),
+        let req = BeforeIn {
+            session: self.session,
+            message: self.message,
+            call: self.call,
+            tool: self.tool.to_owned(),
+            input,
+        };
+        match h.dispatch_tool_before(req, self.effect, grants, wd).await {
+            BeforeOut::Continue { input } => Ok(input),
+            BeforeOut::Veto { reason } => Err(reason),
         }
     }
 
-    /// Return a hook replacement, preserving permission and overload errors.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn apply_tool_execute_after_hooks(
+    pub(super) async fn after(
         &self,
-        hooks: &HookChain,
+        h: &HookChain,
         staged: Option<&StagedEventsGuard<'_>>,
         input: Value,
-        result: &Result<Value, ToolError>,
+        res: &Result<Value, ToolError>,
         time_ms: u64,
         notices: bool,
         cancel: &CancellationToken,
     ) -> Option<Result<Value, ToolError>> {
-        if matches!(result, Err(ToolError::Cancelled)) {
+        if matches!(res, Err(ToolError::Cancelled)) {
             return None;
         }
-        let original = match result {
-            Ok(output) => NativeToolResult::Ok {
+        let original = match res {
+            Ok(output) => Res::Ok {
                 output: output.clone(),
                 time_ms,
             },
-            Err(error) => NativeToolResult::Err {
-                message: error.to_string(),
+            Err(e) => Res::Err {
+                message: e.to_string(),
             },
         };
-        let dispatch = hooks.dispatch_tool_after(
-            NativeToolAfterInput {
-                session: self.session,
-                message: self.message,
-                call: self.call,
-                tool: self.tool.to_owned(),
-                input,
-                result: original,
-                notices,
-            },
-            self.effect,
-        );
+        let req = AfterIn {
+            session: self.session,
+            message: self.message,
+            call: self.call,
+            tool: self.tool.to_owned(),
+            input,
+            result: original,
+            notices,
+        };
+        let d = h.dispatch_tool_after(req, self.effect);
         let next = tokio::select! {
             biased;
             () = cancel.cancelled() => return None,
-            next = async {
-                match staged {
-                    Some(staged) => staged.scope(dispatch).await,
-                    None => dispatch.await,
-                }
-            } => next?,
+            n = async { match staged { Some(s) => s.scope(d).await, None => d.await } } => n?,
         };
         if matches!(
-            result,
+            res,
             Err(ToolError::Permission(_) | ToolError::Overloaded(_))
         ) {
             return None;
         }
         Some(match next {
-            NativeToolResult::Ok { output, .. } => Ok(output),
-            NativeToolResult::Err { message } => Err(ToolError::Other(message)),
+            Res::Ok { output, .. } => Ok(output),
+            Res::Err { message } => Err(ToolError::Other(message)),
         })
+    }
+
+    pub(super) async fn after_parallel(
+        &self,
+        hooks: &mut Option<&HookChain>,
+        input: &mut Option<Value>,
+        res: &Result<Value, ToolError>,
+        time_ms: u64,
+        notices: bool,
+        cancel: &CancellationToken,
+    ) -> Option<Result<Value, ToolError>> {
+        if !hooks.is_some_and(|h| !h.needs_ordered_tool_after(self.tool, self.effect)) {
+            return None;
+        }
+        let (Some(h), Some(i)) = (hooks.take(), input.take()) else {
+            return None;
+        };
+        self.after(h, None, i, res, time_ms, notices, cancel).await
     }
 }

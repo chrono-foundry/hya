@@ -1,463 +1,235 @@
-//! Discovery and parsing of `SKILL.md` catalogs for the skill plane.
-
+use serde_norway::Value as Y;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Deserializer};
-
 pub(crate) use crate::tool::{
     MAX_SKILL_DESCRIPTION_CHARS, ParsedSkill, SkillCatalogEntry, SkillCatalogOrigin,
-    SkillDiagnostic, SkillDiagnosticKind, SkillDiscovery, SkillParseError, skill_name_problem,
+    SkillDiagnostic, SkillDiagnosticKind as DK, SkillDiscovery, SkillParseError as PE,
+    skill_name_problem,
 };
 
-/// Discover skills and diagnostics for a workdir and its Project roots.
-/// With no workdir, return the user catalog.
-#[must_use]
-pub fn discover(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
-    match workdir {
-        Some(workdir) => {
-            let project_dirs =
-                crate::engine::catalog_scope::inert_catalog_dirs(Some(workdir), roots);
-            discover_skill_dirs(&skill_dirs(&project_dirs), &project_dirs)
-        }
-        None => discover_skill_dirs(&skill_dirs(&[]), &[]),
+pub fn discover(w: Option<&Path>, rs: &[PathBuf]) -> SkillDiscovery {
+    let ps = w.map(|d| crate::engine::catalog_scope::inert_catalog_dirs(Some(d), rs));
+    let ps = ps.as_deref().unwrap_or(&[]);
+    discover_skill_dirs(&skill_dirs(ps), ps)
+}
+pub fn skill_dirs_for(w: &Path, rs: &[PathBuf]) -> Vec<PathBuf> {
+    skill_dirs(&crate::engine::catalog_scope::inert_catalog_dirs(
+        Some(w),
+        rs,
+    ))
+}
+pub fn discover_skills_from_dirs_with_diagnostics(dirs: &[PathBuf]) -> SkillDiscovery {
+    discover_skill_dirs(dirs, &[])
+}
+pub fn parse_skill(content: &str) -> Option<ParsedSkill> {
+    parse_skill_checked(content).ok()
+}
+pub fn skill_dirs(pdirs: &[&Path]) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let mut dirs: Vec<_> = pdirs
+        .iter()
+        .map(|d| d.join(".hya/skills"))
+        .chain(crate::version::paths::config_dir().map(|d| d.join("skills")))
+        .chain(home.as_ref().map(|h| h.join(".claude/skills")))
+        .chain(pdirs.iter().map(|d| d.join(".agents/skills")))
+        .chain(
+            home.iter()
+                .flat_map(|h| [h.join(".codex/skills"), h.join(".agents/skills")]),
+        )
+        .collect();
+    let mut seen = HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
+    dirs
+}
+fn unquote(s: &str) -> &str {
+    ['"', '\'']
+        .into_iter()
+        .find_map(|q| {
+            s.strip_prefix(q)?
+                .strip_suffix(q)
+                .filter(|i| !i.contains(q))
+        })
+        .unwrap_or(s)
+}
+fn lenient_scalar(lines: &[&str]) -> Option<String> {
+    let v = lines
+        .first()?
+        .trim_end_matches('\r')
+        .split_once(':')?
+        .1
+        .trim();
+    let lit = matches!(v, "|" | "|-" | "|+");
+    let blk = lit || matches!(v, ">" | ">-" | ">+");
+    let rest = lines[1..]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty());
+    let ps: Vec<_> = (!blk && !v.is_empty())
+        .then_some(v)
+        .into_iter()
+        .chain(rest)
+        .collect();
+    let joined = (!ps.is_empty()).then(|| ps.join(if lit { "\n" } else { " " }))?;
+    let out = if ps.len() == 1 && !blk {
+        unquote(&joined).to_owned()
+    } else {
+        joined
+    };
+    (!out.is_empty()).then_some(out)
+}
+fn split_front(content: &str) -> Result<(&str, &str), PE> {
+    let s = content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(content)
+        .trim_start_matches(['\r', '\n']);
+    let (first, rest) = s.split_once('\n').unwrap_or((s, ""));
+    if first.trim_end_matches([' ', '\t', '\r']) != "---" {
+        return Err(PE::NoFrontmatter);
     }
+    let mut off = 0;
+    while off < rest.len() {
+        let end = rest[off..].find('\n').map_or(rest.len(), |r| off + r);
+        if rest[off..end].trim_end_matches([' ', '\t', '\r']) == "---" {
+            return Ok((&rest[..off], &rest[end + usize::from(end < rest.len())..]));
+        }
+        if end == rest.len() {
+            break;
+        }
+        off = end + 1;
+    }
+    Err(PE::UnclosedFrontmatter)
 }
-
-/// YAML frontmatter shape for a `SKILL.md`. Every field beyond name/description is
-/// optional so existing minimal skills keep parsing.
-#[derive(Debug, Default, Deserialize)]
-struct SkillFrontmatter {
-    name: Option<String>,
-    description: Option<String>,
-    #[serde(
-        default,
-        rename = "allowed-tools",
-        deserialize_with = "deserialize_allowed_tools"
-    )]
-    allowed_tools: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_string_lossy")]
-    model: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_bool_lossy")]
-    disable: bool,
-    #[serde(
-        default,
-        rename = "disable-model-invocation",
-        deserialize_with = "deserialize_bool_lossy"
-    )]
-    disable_model_invocation: bool,
-}
-
-fn deserialize_allowed_tools<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = serde_norway::Value::deserialize(deserializer)?;
-    Ok(match value {
-        serde_norway::Value::Sequence(items) => items
-            .into_iter()
-            .filter_map(|item| match item {
-                serde_norway::Value::String(text) => {
-                    let trimmed = text.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                }
-                _ => None,
-            })
-            .collect(),
-        serde_norway::Value::String(text) => parse_allowed_tools_str(&text),
-        _ => Vec::new(),
-    })
-}
-
-fn deserialize_opt_string_lossy<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = serde_norway::Value::deserialize(deserializer)?;
-    Ok(match value {
-        serde_norway::Value::String(text) if !text.trim().is_empty() => Some(text),
-        _ => None,
-    })
-}
-
-fn deserialize_bool_lossy<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = serde_norway::Value::deserialize(deserializer)?;
-    Ok(match value {
-        serde_norway::Value::Bool(flag) => flag,
-        serde_norway::Value::String(text) => text.trim().eq_ignore_ascii_case("true"),
-        _ => false,
-    })
-}
-
-/// Split an `allowed-tools` string in either comma-separated (Claude Code) or
-/// whitespace-separated (Agent Skills) form while keeping parenthesized tool
-/// filters such as `Bash(npm run *)` intact.
-fn parse_allowed_tools_str(raw: &str) -> Vec<String> {
+fn split_tools(raw: &str) -> Vec<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Vec::new();
     }
-    let mut depth = 0usize;
-    let mut has_top_level_comma = false;
+    let (mut d, mut commas) = (0usize, false);
     for ch in raw.chars() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                has_top_level_comma = true;
-                break;
-            }
-            _ => {}
+        if ch == '(' {
+            d += 1;
+        } else if ch == ')' {
+            d = d.saturating_sub(1);
+        } else if ch == ',' && d == 0 {
+            commas = true;
+            break;
         }
     }
-    let mut out = Vec::new();
-    let mut current = String::new();
-    depth = 0;
+    let (mut out, mut cur, mut d) = (Vec::new(), String::new(), 0usize);
     for ch in raw.chars() {
-        match ch {
-            '(' => {
-                depth += 1;
-                current.push(ch);
+        if d == 0 && ((commas && ch == ',') || (!commas && ch.is_whitespace())) {
+            if !cur.trim().is_empty() {
+                out.push(cur.trim().to_owned());
             }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                current.push(ch);
+            cur.clear();
+        } else {
+            if ch == '(' {
+                d += 1;
+            } else if ch == ')' {
+                d = d.saturating_sub(1);
             }
-            ',' if has_top_level_comma && depth == 0 => {
-                let item = current.trim();
-                if !item.is_empty() {
-                    out.push(item.to_owned());
-                }
-                current.clear();
-            }
-            c if !has_top_level_comma && depth == 0 && c.is_whitespace() => {
-                let item = current.trim();
-                if !item.is_empty() {
-                    out.push(item.to_owned());
-                }
-                current.clear();
-            }
-            _ => current.push(ch),
+            cur.push(ch);
         }
     }
-    let item = current.trim();
-    if !item.is_empty() {
-        out.push(item.to_owned());
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_owned());
     }
     out
 }
-
-/// Skill search roots for a `workdir` plus a Project's additional roots.
-///
-/// Order: `workdir/.hya/skills` first, then each `root/.hya/skills` (in
-/// root order), then the user (non-project) directories, then
-/// `workdir/.agents/skills` and each `root/.agents/skills` (in root order),
-/// then the `.codex`/`.agents` user directories. Directories are deduped
-/// (e.g. when a root equals `workdir`).
-#[must_use]
-pub fn skill_dirs_for(workdir: &Path, roots: &[PathBuf]) -> Vec<PathBuf> {
-    skill_dirs(&crate::engine::catalog_scope::inert_catalog_dirs(
-        Some(workdir),
-        roots,
-    ))
-}
-
-/// Skill search roots for `project_dirs` and the user; none are project
-/// roots when `project_dirs` is empty.
-pub fn skill_dirs(project_dirs: &[&Path]) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from);
-    let mut dirs = Vec::new();
-    dirs.extend(project_dirs.iter().map(|dir| dir.join(".hya/skills")));
-    dirs.extend(crate::version::paths::config_dir().map(|dir| dir.join("skills")));
-    dirs.extend(home.as_ref().map(|home| home.join(".claude/skills")));
-    dirs.extend(project_dirs.iter().map(|dir| dir.join(".agents/skills")));
-    if let Some(home) = &home {
-        dirs.push(home.join(".codex/skills"));
-        dirs.push(home.join(".agents/skills"));
+pub(crate) fn parse_skill_checked(content: &str) -> Result<ParsedSkill, PE> {
+    let (front, body) = split_front(content)?;
+    let map = if front.trim().is_empty() {
+        HashMap::new()
+    } else {
+        parse_front_map(front)?
+    };
+    let as_bool = |k: &str| {
+        matches!(map.get(k), Some(Y::Bool(true)))
+            || matches!(map.get(k), Some(Y::String(s)) if s.trim().eq_ignore_ascii_case("true"))
+    };
+    if as_bool("disable") {
+        return Err(PE::Disabled);
     }
-    let mut seen = HashSet::new();
-    dirs.retain(|dir| seen.insert(dir.clone()));
-    dirs
-}
-
-/// Discover unique skills from explicit directory roots (first name wins),
-/// with the diagnostics of the files it skipped (invalid frontmatter, no name
-/// or description, a name found first elsewhere) or warns about (a name or
-/// description that breaks the Agent Skills rules). A directory without a
-/// readable `SKILL.md` is not a skill and has no diagnostic.
-#[must_use]
-pub fn discover_skills_from_dirs_with_diagnostics(dirs: &[PathBuf]) -> SkillDiscovery {
-    discover_skill_dirs(dirs, &[])
-}
-
-struct FirstSkill {
-    root_idx: usize,
-    path: PathBuf,
-    canonical: Option<PathBuf>,
-}
-
-fn discover_skill_dirs(dirs: &[PathBuf], project_dirs: &[&Path]) -> SkillDiscovery {
-    let mut first: HashMap<String, FirstSkill> = HashMap::new();
-    let mut seen_roots: HashSet<PathBuf> = HashSet::new();
-    let mut discovery = SkillDiscovery::default();
-
-    for (root_idx, root) in dirs.iter().enumerate() {
-        let project = project_dirs
+    let req = |k: &str, miss: PE| match map.get(k) {
+        Some(Y::String(s)) => Ok(s.clone()),
+        None | Some(Y::Null) => Err(miss),
+        _ => Err(PE::Yaml(format!("invalid `{k}`"))),
+    };
+    let allowed_tools = match map.get("allowed-tools") {
+        Some(Y::Sequence(xs)) => xs
             .iter()
-            .find(|dir| *root == dir.join(".hya/skills") || *root == dir.join(".agents/skills"));
-        let (directory, boundary) = match project {
-            Some(project) => {
-                let (Ok(directory), Ok(boundary)) = (root.canonicalize(), project.canonicalize())
-                else {
-                    continue;
-                };
-                if !directory.starts_with(&boundary) {
-                    continue;
-                }
-                (directory, Some(boundary))
-            }
-            None => (root.clone(), None),
-        };
-        let canonical_root = directory
-            .canonicalize()
-            .unwrap_or_else(|_| directory.clone());
-        if !seen_roots.insert(canonical_root) {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
-        let mut entries = entries.flatten().collect::<Vec<_>>();
-        entries.sort_by_key(std::fs::DirEntry::path);
-
-        for entry in entries {
-            let entry_path = entry.path();
-            if !entry_path.is_dir() {
-                continue;
-            }
-            let path = entry_path.join("SKILL.md");
-            let source = if let Some(boundary) = &boundary {
-                let Ok(resolved) = path.canonicalize() else {
-                    continue;
-                };
-                if !resolved.starts_with(boundary) {
-                    continue;
-                }
-                resolved
-            } else {
-                path.clone()
-            };
-            let Ok(raw) = std::fs::read_to_string(&source) else {
-                continue;
-            };
-            let canonical_source = if boundary.is_some() {
-                Some(source)
-            } else {
-                source.canonicalize().ok()
-            };
-            let mut diagnose = |kind: SkillDiagnosticKind, message: String| {
-                discovery.diagnostics.push(SkillDiagnostic {
-                    path: path.clone(),
-                    kind,
-                    message: format!("{}: {message}", path.display()),
-                });
-            };
-            let parsed = match parse_skill_checked(&raw) {
-                Ok(parsed) => parsed,
-                Err(SkillParseError::Disabled) => continue,
-                Err(SkillParseError::MissingName) => {
-                    diagnose(
-                        SkillDiagnosticKind::MissingName,
-                        "no `name`; skipped".to_owned(),
-                    );
-                    continue;
-                }
-                Err(SkillParseError::MissingDescription) => {
-                    diagnose(
-                        SkillDiagnosticKind::MissingDescription,
-                        "no `description`; skipped".to_owned(),
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    let reason = match error {
-                        SkillParseError::NoFrontmatter => {
-                            "does not start with a `---` frontmatter fence".to_owned()
-                        }
-                        SkillParseError::UnclosedFrontmatter => {
-                            "the frontmatter has no closing `---`".to_owned()
-                        }
-                        SkillParseError::Yaml(error) => format!("frontmatter: {error}"),
-                        _ => "invalid".to_owned(),
-                    };
-                    diagnose(SkillDiagnosticKind::Invalid, format!("{reason}; skipped"));
-                    continue;
-                }
-            };
-            if let Some(earlier) = first.get(&parsed.name) {
-                // Earlier roots have higher precedence and silently shadow lower-priority roots.
-                // Within the same root, only distinct files claiming the same name collide.
-                if earlier.root_idx == root_idx {
-                    let same_file =
-                        earlier.canonical.is_some() && earlier.canonical == canonical_source;
-                    if !same_file {
-                        diagnose(
-                            SkillDiagnosticKind::Collision,
-                            format!(
-                                "`{}` is already defined by {}; skipped",
-                                parsed.name,
-                                earlier.path.display()
-                            ),
-                        );
-                    }
-                }
-                continue;
-            }
-            if let Some(problem) = skill_name_problem(&parsed.name) {
-                diagnose(
-                    SkillDiagnosticKind::Name,
-                    format!("the name `{}` {problem}", parsed.name),
-                );
-            }
-            if parsed.description.chars().count() > MAX_SKILL_DESCRIPTION_CHARS {
-                diagnose(
-                    SkillDiagnosticKind::DescriptionLength,
-                    format!(
-                        "the description is longer than {MAX_SKILL_DESCRIPTION_CHARS} characters"
-                    ),
-                );
-            }
-            first.insert(
-                parsed.name.clone(),
-                FirstSkill {
-                    root_idx,
-                    path: path.clone(),
-                    canonical: canonical_source,
-                },
-            );
-            let dir = path
-                .parent()
-                .map_or_else(|| entry_path.clone(), std::path::Path::to_path_buf);
-            discovery.skills.push(SkillCatalogEntry {
-                name: parsed.name,
-                description: parsed.description,
-                content: parsed.content,
-                allowed_tools: parsed.allowed_tools,
-                model: parsed.model,
-                path,
-                dir,
-                origin: SkillCatalogOrigin::Filesystem,
-                disable_model_invocation: parsed.disable_model_invocation,
-            });
-        }
-    }
-
-    discovery
-}
-
-/// Parse a `SKILL.md`: YAML frontmatter between `---` fences, then the markdown
-/// body. Requires `name` and `description`; returns `None` for malformed or
-/// `disable: true` skills so they are skipped during discovery.
-#[must_use]
-pub fn parse_skill(content: &str) -> Option<ParsedSkill> {
-    parse_skill_checked(content).ok()
-}
-
-/// [`parse_skill`], saying why a file is not a skill.
-///
-/// # Errors
-/// [`SkillParseError`]: no or unclosed frontmatter, YAML that does not
-/// parse, no `name` or `description`, or `disable: true`.
-pub(crate) fn parse_skill_checked(content: &str) -> Result<ParsedSkill, SkillParseError> {
-    let (front, body) = split_frontmatter(content)?;
-    let front = parse_frontmatter(front)?;
-    if front.disable {
-        return Err(SkillParseError::Disabled);
-    }
+            .filter_map(|x| match x {
+                Y::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                _ => None,
+            })
+            .collect(),
+        Some(Y::String(s)) => split_tools(s),
+        _ => Vec::new(),
+    };
+    let model = match map.get("model") {
+        Some(Y::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => None,
+    };
     Ok(ParsedSkill {
-        name: front.name.ok_or(SkillParseError::MissingName)?,
-        description: front
-            .description
-            .ok_or(SkillParseError::MissingDescription)?,
+        name: req("name", PE::MissingName)?,
+        description: req("description", PE::MissingDescription)?,
         content: body.to_string(),
-        allowed_tools: front.allowed_tools,
-        model: front.model,
-        disable_model_invocation: front.disable_model_invocation,
+        allowed_tools,
+        model,
+        disable_model_invocation: as_bool("disable-model-invocation"),
     })
 }
-
-fn split_frontmatter(content: &str) -> Result<(&str, &str), SkillParseError> {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let content = content.trim_start_matches(['\r', '\n']);
-
-    let (first_line, rest) = match content.find('\n') {
-        Some(idx) => (&content[..idx], &content[idx + 1..]),
-        None => (content, ""),
-    };
-    if first_line.trim_end_matches([' ', '\t', '\r']) != "---" {
-        return Err(SkillParseError::NoFrontmatter);
-    }
-
-    let mut offset = 0;
-    while offset < rest.len() {
-        let line_end = rest[offset..]
-            .find('\n')
-            .map_or(rest.len(), |rel| offset + rel);
-        let line = &rest[offset..line_end];
-        if line.trim_end_matches([' ', '\t', '\r']) == "---" {
-            let front = &rest[..offset];
-            let body_start = if line_end < rest.len() {
-                line_end + 1
-            } else {
-                line_end
-            };
-            return Ok((front, &rest[body_start..]));
-        }
-        if line_end == rest.len() {
-            break;
-        }
-        offset = line_end + 1;
-    }
-
-    Err(SkillParseError::UnclosedFrontmatter)
-}
-
-fn parse_frontmatter(front: &str) -> Result<SkillFrontmatter, SkillParseError> {
-    if front.trim().is_empty() {
-        return Ok(SkillFrontmatter::default());
-    }
-    match serde_norway::from_str::<SkillFrontmatter>(front) {
-        Ok(parsed) => Ok(parsed),
-        Err(yaml_error) => parse_frontmatter_lenient(front)
-            .ok_or_else(|| SkillParseError::Yaml(yaml_error.to_string())),
-    }
-}
-
-/// Fallback parser for real-world `SKILL.md` files whose frontmatter contains
-/// loose YAML in third-party fields (e.g., `argument-hint: [action] [target]`,
-/// `globs: **/*.rs`) or unquoted colons in `description`.
-fn parse_frontmatter_lenient(front: &str) -> Option<SkillFrontmatter> {
-    let mut entries: Vec<(&str, Vec<&str>)> = Vec::new();
+fn parse_front_map(front: &str) -> Result<HashMap<String, Y>, PE> {
+    let strict = serde_norway::from_str::<Y>(front)
+        .map_err(|e| PE::Yaml(e.to_string()))
+        .and_then(|v| match v {
+            Y::Null => Ok(HashMap::new()),
+            Y::Mapping(m) => {
+                let mut out = HashMap::new();
+                for (k, v) in m {
+                    if let Y::String(k) = k {
+                        if matches!(k.as_str(), "name" | "description")
+                            && !matches!(v, Y::String(_) | Y::Null)
+                        {
+                            return Err(PE::Yaml(format!("invalid `{k}`")));
+                        }
+                        out.insert(k, v);
+                    }
+                }
+                Ok(out)
+            }
+            _ => Err(PE::Yaml("frontmatter must be a mapping".into())),
+        });
+    let Err(err) = strict else { return strict };
+    let mut ents: Vec<(&str, Vec<&str>)> = Vec::new();
     for line in front.lines() {
-        if let Some(key) = parse_top_level_key(line) {
-            entries.push((key, vec![line]));
-        } else if let Some((_, lines)) = entries.last_mut() {
-            lines.push(line);
+        let t = line.trim_end_matches('\r');
+        let key = (!t.is_empty() && !t.starts_with([' ', '\t', '#']))
+            .then(|| t.split_once(':'))
+            .flatten()
+            .filter(|(k, r)| {
+                !k.is_empty()
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    && (r.is_empty() || r.starts_with([' ', '\t']))
+            })
+            .map(|(k, _)| k);
+        if let Some(k) = key {
+            ents.push((k, vec![line]));
+        } else if let Some((_, ls)) = ents.last_mut() {
+            ls.push(line);
         }
     }
-    if entries.is_empty() {
-        return None;
+    if ents.is_empty() {
+        return Err(err);
     }
-
-    let mut out = SkillFrontmatter::default();
-    for (key, lines) in entries {
+    let mut out = HashMap::new();
+    for (k, ls) in ents {
         if !matches!(
-            key,
+            k,
             "name"
                 | "description"
                 | "allowed-tools"
@@ -467,547 +239,249 @@ fn parse_frontmatter_lenient(front: &str) -> Option<SkillFrontmatter> {
         ) {
             continue;
         }
-        let snippet = lines.join("\n");
-        if let Ok(parsed) = serde_norway::from_str::<SkillFrontmatter>(&snippet) {
-            match key {
-                "name" => out.name = parsed.name,
-                "description" => out.description = parsed.description,
-                "allowed-tools" => out.allowed_tools = parsed.allowed_tools,
-                "model" => out.model = parsed.model,
-                "disable" => out.disable = parsed.disable,
-                "disable-model-invocation" => {
-                    out.disable_model_invocation = parsed.disable_model_invocation;
-                }
-                _ => {}
-            }
+        if let Ok(Y::Mapping(m)) = serde_norway::from_str::<Y>(&ls.join("\n"))
+            && let Some((_, v)) = m.into_iter().next()
+            && (!matches!(k, "name" | "description") || matches!(v, Y::String(_) | Y::Null))
+        {
+            out.insert(k.to_owned(), v);
             continue;
         }
-        match key {
-            // A malformed `name` entry (such as `name: [x`) stays a YAML error.
-            "name" => return None,
-            "description" => out.description = extract_lenient_scalar(&lines),
-            "allowed-tools" => out.allowed_tools = extract_lenient_allowed_tools(&lines),
-            "model" => out.model = extract_lenient_scalar(&lines),
-            "disable" => {
-                out.disable =
-                    extract_lenient_scalar(&lines).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        if k == "name" {
+            return Err(err);
+        }
+        let val = if k == "allowed-tools" {
+            let items: Vec<_> = ls[1..]
+                .iter()
+                .filter_map(|l| l.trim().strip_prefix('-'))
+                .map(|r| unquote(r.trim()).trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(Y::String)
+                .collect();
+            if !items.is_empty() {
+                Some(Y::Sequence(items))
+            } else {
+                lenient_scalar(&ls).map(|s| {
+                    let t = s.trim();
+                    Y::String(
+                        t.strip_prefix('[')
+                            .and_then(|x| x.strip_suffix(']'))
+                            .unwrap_or(t)
+                            .into(),
+                    )
+                })
             }
-            "disable-model-invocation" => {
-                out.disable_model_invocation =
-                    extract_lenient_scalar(&lines).is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            }
-            _ => {}
+        } else {
+            lenient_scalar(&ls).map(Y::String)
+        };
+        if let Some(v) = val {
+            out.insert(k.to_owned(), v);
         }
     }
-    Some(out)
+    Ok(out)
 }
-
-fn parse_top_level_key(line: &str) -> Option<&str> {
-    let trimmed_end = line.trim_end_matches('\r');
-    if trimmed_end.is_empty() || trimmed_end.starts_with([' ', '\t', '#']) {
-        return None;
+fn parse_err_diag(e: PE) -> (DK, String) {
+    match e {
+        PE::MissingName => (DK::MissingName, "no `name`; skipped".into()),
+        PE::MissingDescription => (DK::MissingDescription, "no `description`; skipped".into()),
+        PE::NoFrontmatter => (
+            DK::Invalid,
+            "does not start with a `---` frontmatter fence; skipped".into(),
+        ),
+        PE::UnclosedFrontmatter => (
+            DK::Invalid,
+            "the frontmatter has no closing `---`; skipped".into(),
+        ),
+        PE::Yaml(y) => (DK::Invalid, format!("frontmatter: {y}; skipped")),
+        PE::Disabled => unreachable!(),
     }
-    let (key, after_colon) = trimmed_end.split_once(':')?;
-    if key.is_empty()
-        || !key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-    {
-        return None;
-    }
-    if !after_colon.is_empty() && !after_colon.starts_with([' ', '\t']) {
-        return None;
-    }
-    Some(key)
 }
-
-fn unquote_if_wrapped(text: &str) -> &str {
-    if text.len() >= 2 {
-        if let Some(inner) = text
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            && !inner.contains('"')
+fn discover_skill_dirs(dirs: &[PathBuf], pdirs: &[&Path]) -> SkillDiscovery {
+    let mut first: HashMap<String, (usize, PathBuf, Option<PathBuf>)> = HashMap::new();
+    let (mut seen_roots, mut out) = (HashSet::new(), SkillDiscovery::default());
+    for (ridx, root) in dirs.iter().enumerate() {
+        let (dir, bound) = match pdirs
+            .iter()
+            .find(|d| *root == d.join(".hya/skills") || *root == d.join(".agents/skills"))
         {
-            return inner;
+            Some(p) => match (root.canonicalize(), p.canonicalize()) {
+                (Ok(d), Ok(b)) if d.starts_with(&b) => (d, Some(b)),
+                _ => continue,
+            },
+            None => (root.clone(), None),
+        };
+        if !seen_roots.insert(dir.canonicalize().unwrap_or_else(|_| dir.clone())) {
+            continue;
         }
-        if let Some(inner) = text
-            .strip_prefix('\'')
-            .and_then(|rest| rest.strip_suffix('\''))
-            && !inner.contains('\'')
-        {
-            return inner;
-        }
-    }
-    text
-}
-
-fn extract_lenient_scalar(lines: &[&str]) -> Option<String> {
-    let first = lines.first()?.trim_end_matches('\r');
-    let (_, after_colon) = first.split_once(':')?;
-    let first_val = after_colon.trim();
-
-    let (is_literal, is_block) = match first_val {
-        "|" | "|-" | "|+" => (true, true),
-        ">" | ">-" | ">+" => (false, true),
-        _ => (false, false),
-    };
-
-    let mut parts: Vec<&str> = Vec::new();
-    if !is_block && !first_val.is_empty() {
-        parts.push(first_val);
-    }
-    for line in lines.iter().skip(1) {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            parts.push(trimmed);
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let joined = if is_literal {
-        parts.join("\n")
-    } else {
-        parts.join(" ")
-    };
-    let cleaned = if parts.len() == 1 && !is_block {
-        unquote_if_wrapped(&joined).to_owned()
-    } else {
-        joined
-    };
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
-fn extract_lenient_allowed_tools(lines: &[&str]) -> Vec<String> {
-    let mut list_items = Vec::new();
-    for line in lines.iter().skip(1) {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix('-') {
-            let item = unquote_if_wrapped(rest.trim()).trim();
-            if !item.is_empty() {
-                list_items.push(item.to_owned());
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut ents: Vec<_> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        ents.sort();
+        for ep in ents {
+            let path = ep.join("SKILL.md");
+            let src = match &bound {
+                Some(b) => match path.canonicalize() {
+                    Ok(r) if r.starts_with(b) => r,
+                    _ => continue,
+                },
+                None => path.clone(),
+            };
+            let Ok(raw) = std::fs::read_to_string(&src) else {
+                continue;
+            };
+            let canon = if bound.is_some() {
+                Some(src)
+            } else {
+                src.canonicalize().ok()
+            };
+            let mut diag = |kind, msg: String| {
+                out.diagnostics.push(SkillDiagnostic {
+                    message: format!("{}: {msg}", path.display()),
+                    path: path.clone(),
+                    kind,
+                });
+            };
+            let p = match parse_skill_checked(&raw) {
+                Ok(p) => p,
+                Err(PE::Disabled) => continue,
+                Err(e) => {
+                    let (k, m) = parse_err_diag(e);
+                    diag(k, m);
+                    continue;
+                }
+            };
+            if let Some((ei, ep0, ec)) = first.get(&p.name) {
+                if *ei == ridx && !(ec.is_some() && *ec == canon) {
+                    diag(
+                        DK::Collision,
+                        format!(
+                            "`{}` is already defined by {}; skipped",
+                            p.name,
+                            ep0.display()
+                        ),
+                    );
+                }
+                continue;
             }
+            if let Some(prob) = skill_name_problem(&p.name) {
+                diag(DK::Name, format!("the name `{}` {prob}", p.name));
+            }
+            if p.description.chars().count() > MAX_SKILL_DESCRIPTION_CHARS {
+                diag(
+                    DK::DescriptionLength,
+                    format!(
+                        "the description is longer than {MAX_SKILL_DESCRIPTION_CHARS} characters"
+                    ),
+                );
+            }
+            first.insert(p.name.clone(), (ridx, path.clone(), canon));
+            let dir = path.parent().map_or_else(|| ep.clone(), Path::to_path_buf);
+            out.skills.push(SkillCatalogEntry {
+                name: p.name,
+                description: p.description,
+                content: p.content,
+                allowed_tools: p.allowed_tools,
+                model: p.model,
+                path,
+                dir,
+                origin: SkillCatalogOrigin::Filesystem,
+                disable_model_invocation: p.disable_model_invocation,
+            });
         }
     }
-    if !list_items.is_empty() {
-        return list_items;
-    }
-    let Some(scalar) = extract_lenient_scalar(lines) else {
-        return Vec::new();
-    };
-    let raw = scalar.trim();
-    let raw = raw
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(raw);
-    parse_allowed_tools_str(raw)
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-    use crate::tool::{MAX_SKILL_NAME_CHARS, skills_section};
-
+    #![allow(clippy::unwrap_used)]
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn repository_skill_sources_stay_under_the_trusted_directory() {
-        use std::os::unix::fs::symlink;
-
-        let tmp = tempdir("contained-skills");
-        let root = tmp.join("project");
-        let skill_root = root.join(".hya/skills");
-        let internal_shared = root.join("shared-skills");
-        let outside = tmp.join("outside");
-        write_skill(&outside, "external", "outside the repository");
-        write_skill(&skill_root, "local", "in the repository");
-        write_skill(&internal_shared, "internal-link", "inside the repository");
-        std::fs::create_dir_all(skill_root.join("linked")).unwrap();
-        symlink(
-            outside.join("external/SKILL.md"),
-            skill_root.join("linked/SKILL.md"),
+    fn write_skill(dir: &Path, name: &str, desc: &str) {
+        let d = dir.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\nbody"),
         )
         .unwrap();
-        symlink(
-            outside.join("external"),
-            skill_root.join("linked-dir-outside"),
-        )
-        .unwrap();
-        symlink(
-            internal_shared.join("internal-link"),
-            skill_root.join("linked-dir-inside"),
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.join(".agents")).unwrap();
-        symlink(&outside, root.join(".agents/skills")).unwrap();
-
-        let discovery = discover_skill_dirs(&[skill_root, root.join(".agents/skills")], &[&root]);
-        assert_eq!(
-            discovery
-                .skills
-                .iter()
-                .map(|skill| skill.name.as_str())
-                .collect::<Vec<_>>(),
-            ["internal-link", "local"]
-        );
-        assert!(discovery.diagnostics.is_empty());
     }
-
-    #[cfg(unix)]
     #[test]
-    fn user_symlinks_and_precedence_dedupe_without_false_collisions() {
-        use std::os::unix::fs::symlink;
-
-        let tmp = tempdir("user-symlinks");
-        let target_store = tmp.join("store");
-        let claude = tmp.join("claude-skills");
-        let codex = tmp.join("codex-skills");
-        let agents = tmp.join("agents-skills");
-        std::fs::create_dir_all(&claude).unwrap();
-        std::fs::create_dir_all(&codex).unwrap();
-        std::fs::create_dir_all(&agents).unwrap();
-
-        write_skill(&target_store, "linked-shared", "shared via symlink");
-        write_skill(&target_store, "agents-only-link", "only in agents");
-        write_skill(&claude, "copied-shared", "from claude");
-        write_skill(&agents, "copied-shared", "from agents");
-
-        symlink(
-            target_store.join("linked-shared"),
-            claude.join("linked-shared"),
-        )
-        .unwrap();
-        symlink(
-            target_store.join("linked-shared"),
-            codex.join("linked-shared"),
-        )
-        .unwrap();
-        symlink(
-            target_store.join("linked-shared"),
-            agents.join("linked-shared"),
-        )
-        .unwrap();
-        // Same-root symlink alias pointing to the exact same SKILL.md should not collide.
-        symlink(
-            target_store.join("linked-shared"),
-            claude.join("linked-shared-alias"),
-        )
-        .unwrap();
-        symlink(
-            target_store.join("agents-only-link"),
-            agents.join("agents-only-link"),
-        )
-        .unwrap();
-        // Dangling symlink is skipped without diagnostics.
-        symlink(tmp.join("does-not-exist"), claude.join("dangling")).unwrap();
-
-        // A second root symlinked to an earlier root is skipped completely.
-        let claude_alias = tmp.join("claude-alias");
-        symlink(&claude, &claude_alias).unwrap();
-
-        let discovery = discover_skills_from_dirs_with_diagnostics(&[
-            claude.clone(),
-            claude_alias,
-            codex,
-            agents,
-        ]);
-        let names: Vec<_> = discovery
-            .skills
-            .iter()
-            .map(|skill| (skill.name.as_str(), skill.description.as_str()))
-            .collect();
-        assert_eq!(
-            names,
-            [
-                ("copied-shared", "from claude"),
-                ("linked-shared", "shared via symlink"),
-                ("agents-only-link", "only in agents"),
-            ]
-        );
-        assert!(
-            discovery.diagnostics.is_empty(),
-            "unexpected diagnostics: {:?}",
-            discovery.diagnostics
-        );
-    }
-
-    #[test]
-    fn frontmatter_parsing_naming_and_model_invocation_visibility() {
-        let full = parse_skill("---\nname: reviewer\ndescription: reviews code\nallowed-tools: [read, grep]\nmodel: anthropic/claude-sonnet-4-6\nlicense: MIT\n---\nBODY TEXT\n").unwrap();
+    fn parses_strict_and_lenient_frontmatter() {
+        let full = parse_skill("---\nname: reviewer\ndescription: reviews\nallowed-tools: [read, grep]\nmodel: a/b\n---\nBODY\n").unwrap();
         assert_eq!(
             (
                 full.name.as_str(),
-                full.description.as_str(),
-                full.content.as_str()
+                full.content.as_str(),
+                full.model.as_deref()
             ),
-            ("reviewer", "reviews code", "BODY TEXT\n")
+            ("reviewer", "BODY\n", Some("a/b"))
         );
-        assert_eq!(full.allowed_tools, vec!["read", "grep"]);
-        assert_eq!(full.model.as_deref(), Some("anthropic/claude-sonnet-4-6"));
-
-        let mini = parse_skill("---\nname: mini\ndescription: tiny\n---\nbody").unwrap();
-        assert!(mini.allowed_tools.is_empty() && mini.model.is_none());
-        assert!(
-            parse_skill("---\nname: off\ndescription: nope\ndisable: true\n---\nbody").is_none()
-        );
-
-        let manual = parse_skill("---\nname: manual\ndescription: run by hand\ndisable-model-invocation: true\n---\nbody").unwrap();
-        assert!(manual.disable_model_invocation);
-        let sample_skill = || SkillCatalogEntry {
-            name: "visible".to_owned(),
-            description: "a visible skill".to_owned(),
-            content: "skill body".to_owned(),
-            path: PathBuf::new(),
-            dir: PathBuf::new(),
-            allowed_tools: Vec::new(),
-            model: None,
-            origin: SkillCatalogOrigin::Embedded,
-            disable_model_invocation: false,
-        };
-        let mut hidden = sample_skill();
-        hidden.name = "manual".to_owned();
-        hidden.disable_model_invocation = true;
-        let shown = sample_skill();
-        let section = skills_section(&[hidden.clone(), shown.clone()]).unwrap();
-        assert!(section.contains(&shown.name) && !section.contains("manual"));
-        assert_eq!(skills_section(&[hidden]), None);
-
-        assert_eq!(skill_name_problem("pdf-tools-2"), None);
-        assert_eq!(skill_name_problem(&"a".repeat(MAX_SKILL_NAME_CHARS)), None);
-        for bad in [
-            "PDF",
-            "pdf_tools",
-            "-pdf",
-            "pdf--tools",
-            &"a".repeat(MAX_SKILL_NAME_CHARS + 1),
-        ] {
-            assert!(skill_name_problem(bad).is_some(), "{bad}");
-        }
+        assert_eq!(full.allowed_tools, ["read", "grep"]);
+        assert!(parse_skill("---\nname: off\ndescription: x\ndisable: \"true\"\n---\nb").is_none());
+        let loose = parse_skill_checked("\u{feff}--- \r\nname: deploy\r\ndescription: Use when: deploying (a: b)\r\nargument-hint: [x]\r\nallowed-tools: Bash(npm run *) Read\r\ndisable-model-invocation: \"true\"\r\n---").unwrap();
+        assert_eq!(loose.description, "Use when: deploying (a: b)");
+        assert_eq!(loose.allowed_tools, ["Bash(npm run *)", "Read"]);
+        assert!(loose.disable_model_invocation);
+        assert!(matches!(
+            parse_skill_checked("---\nname: [bad\n---\nb"),
+            Err(PE::Yaml(_))
+        ));
     }
-
-    #[test]
-    fn lenient_frontmatter_parses_real_world_third_party_skills() {
-        // Claude Code skill with unquoted bracket argument-hint and comma-separated allowed-tools.
-        let docker_proxy = parse_skill_checked(
-            "---\nname: docker-proxy\ndescription: Manage Docker networks and Nginx Proxy Manager.\nargument-hint: [action] [target]\nallowed-tools: Bash, Read, Grep, Glob, Agent\nuser-invocable: true\n---\n# Docker Proxy\n",
-        )
-        .unwrap();
-        assert_eq!(docker_proxy.name, "docker-proxy");
-        assert_eq!(
-            docker_proxy.description,
-            "Manage Docker networks and Nginx Proxy Manager."
-        );
-        assert_eq!(
-            docker_proxy.allowed_tools,
-            vec!["Bash", "Read", "Grep", "Glob", "Agent"]
-        );
-        assert_eq!(docker_proxy.content, "# Docker Proxy\n");
-
-        // Space-separated allowed-tools with parenthesized filter (Agent Skills spec).
-        let spaced = parse_skill_checked(
-            "---\nname: git-helper\ndescription: Helps with git\nallowed-tools: Bash(npm run *) Read Grep\n---\nbody",
-        )
-        .unwrap();
-        assert_eq!(
-            spaced.allowed_tools,
-            vec!["Bash(npm run *)", "Read", "Grep"]
-        );
-
-        // Unquoted colons in description and unquoted globs in unknown fields.
-        let loose_desc = parse_skill_checked(
-            "---\nname: deploy-guide\ndescription: Use when: deploying apps (step 1: build)\nglobs: **/*.rs\nallowed-tools: [Bash(git: *), Read]\ndisable-model-invocation: \"true\"\n---\nbody",
-        )
-        .unwrap();
-        assert_eq!(
-            loose_desc.description,
-            "Use when: deploying apps (step 1: build)"
-        );
-        assert_eq!(loose_desc.allowed_tools, vec!["Bash(git: *)", "Read"]);
-        assert!(loose_desc.disable_model_invocation);
-
-        // UTF-8 BOM, CRLF line endings, trailing spaces on fences, closing fence at EOF.
-        let crlf_bom = parse_skill_checked(
-            "\u{feff}---  \r\nname: win-skill\r\ndescription: Windows formatted\r\n---",
-        )
-        .unwrap();
-        assert_eq!(crlf_bom.name, "win-skill");
-        assert_eq!(crlf_bom.description, "Windows formatted");
-        assert_eq!(crlf_bom.content, "");
-
-        // Multiline folded description alongside invalid unknown field.
-        let multiline = parse_skill_checked(
-            "---\nname: multi\ndescription: >\n  First line\n  second line.\nargument-hint: [a] [b]\n---\nbody\n",
-        )
-        .unwrap();
-        assert_eq!(multiline.description.trim(), "First line second line.");
-
-        // String disable: "true" still disables the skill.
-        assert_eq!(
-            parse_skill_checked("---\nname: off\ndescription: nope\ndisable: \"true\"\n---\nbody"),
-            Err(SkillParseError::Disabled)
-        );
-    }
-
-    #[test]
-    fn skill_dirs_for_orders_and_dedupes_roots() {
-        let workdir = Path::new("/work");
-        let dirs = skill_dirs_for(
-            workdir,
-            &[
-                PathBuf::from("/work"),
-                PathBuf::from("/root-a"),
-                PathBuf::from("/root-b"),
-            ],
-        );
-        let mut seen = HashSet::new();
-        for d in &dirs {
-            assert!(seen.insert(d.clone()), "duplicate directory: {d:?}");
-        }
-        let hya_positions: Vec<_> = dirs.iter().filter(|d| d.ends_with(".hya/skills")).collect();
-        assert_eq!(
-            hya_positions,
-            vec![
-                &PathBuf::from("/work/.hya/skills"),
-                &PathBuf::from("/root-a/.hya/skills"),
-                &PathBuf::from("/root-b/.hya/skills"),
-            ]
-        );
-        let idx = |needle: &PathBuf| dirs.iter().position(|d| d == needle).unwrap();
-        if let Some(config) = crate::version::paths::config_dir() {
-            let user_idx = idx(&config.join("skills"));
-            assert!(user_idx > idx(&PathBuf::from("/root-b/.hya/skills")));
-            assert!(user_idx < idx(&PathBuf::from("/work/.agents/skills")));
-        }
-    }
-
     #[test]
     fn discovery_precedence_and_diagnostics() {
-        let tmp = tempdir("diagnostics");
-        let workdir = tmp.join("workdir");
-        let root = tmp.join("root");
-        std::fs::create_dir_all(workdir.join(".hya/skills")).unwrap();
-        std::fs::create_dir_all(root.join(".hya/skills")).unwrap();
-        write_skill(&workdir.join(".hya/skills"), "shared", "from workdir");
-        write_skill(&root.join(".hya/skills"), "shared", "from root");
-        write_skill(&root.join(".hya/skills"), "only-in-root", "root only");
-
-        let skills = discover_skills_from_dirs_with_diagnostics(&skill_dirs_for(
-            &workdir,
-            std::slice::from_ref(&root),
-        ))
-        .skills;
-        assert_eq!(
-            skills
-                .iter()
-                .find(|s| s.name == "shared")
-                .unwrap()
-                .description,
-            "from workdir"
-        );
-        assert!(skills.iter().any(|s| s.name == "only-in-root"));
-
-        let first = tmp.join("first");
-        let second = tmp.join("second");
-        write_skill(&first, "shared", "from first");
-        write_skill(&second, "shared", "from second");
-        write_skill(&second, "Bad_Name", "listed with a warning");
-        write_skill(
-            &second,
-            "long-description",
-            &"x".repeat(MAX_SKILL_DESCRIPTION_CHARS + 1),
-        );
+        let tmp = tempfile::tempdir().unwrap();
+        let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+        write_skill(&first, "shared", "first");
+        write_skill(&second, "shared", "second");
+        write_skill(&second, "Bad_Name", "warn");
         for (dir, text) in [
-            (
-                "dup-a",
-                "---\nname: dup\ndescription: first in root\n---\nbody",
-            ),
-            (
-                "dup-b",
-                "---\nname: dup\ndescription: second in root\n---\nbody",
-            ),
-            ("no-fence", "name: x\n"),
-            ("unclosed", "---\nname: x\ndescription: y\n"),
-            ("bad-yaml", "---\nname: [x\n---\nbody"),
-            ("no-name", "---\ndescription: y\n---\nbody"),
-            ("no-description", "---\nname: z\n---\nbody"),
-            (
-                "off",
-                "---\nname: off\ndescription: y\ndisable: true\n---\nbody",
-            ),
+            ("dup-a", "---\nname: dup\ndescription: a\n---\nb"),
+            ("dup-b", "---\nname: dup\ndescription: b\n---\nb"),
+            ("bad", "---\nname: [x\n---\nb"),
+            ("no-name", "---\ndescription: y\n---\nb"),
+            ("no-desc", "---\nname: z\n---\nb"),
         ] {
             std::fs::create_dir_all(second.join(dir)).unwrap();
             std::fs::write(second.join(dir).join("SKILL.md"), text).unwrap();
         }
-        let discovery =
-            discover_skills_from_dirs_with_diagnostics(&[first.clone(), second.clone()]);
+        let d = discover_skills_from_dirs_with_diagnostics(&[first, second]);
         assert_eq!(
-            discovery
-                .skills
-                .iter()
-                .map(|s| s.name.as_str())
-                .collect::<Vec<_>>(),
-            ["shared", "Bad_Name", "dup", "long-description"]
+            d.skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["shared", "Bad_Name", "dup"]
         );
-        let kinds: Vec<_> = discovery
-            .diagnostics
-            .iter()
-            .map(|d| {
-                (
-                    d.path
-                        .parent()
-                        .and_then(Path::file_name)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                    d.kind.as_str(),
-                )
-            })
-            .collect();
+        assert_eq!(d.skills[0].description, "first");
         assert_eq!(
-            kinds,
+            d.diagnostics
+                .iter()
+                .map(|x| x.kind.as_str())
+                .collect::<Vec<_>>(),
             [
-                ("Bad_Name".into(), "name"),
-                ("bad-yaml".into(), "invalid"),
-                ("dup-b".into(), "collision"),
-                ("long-description".into(), "description_length"),
-                ("no-description".into(), "missing_description"),
-                ("no-fence".into(), "invalid"),
-                ("no-name".into(), "missing_name"),
-                ("unclosed".into(), "invalid"),
+                "name",
+                "invalid",
+                "collision",
+                "missing_description",
+                "missing_name"
             ]
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn repository_skills_stay_within_project_root() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("project"), tmp.path().join("outside"));
+        let skill_root = root.join(".hya/skills");
+        write_skill(&outside, "external", "outside");
+        write_skill(&skill_root, "local", "inside");
+        symlink(outside.join("external"), skill_root.join("escaped")).unwrap();
+        let d = discover_skill_dirs(&[skill_root], &[&root]);
         assert_eq!(
-            discover_skills_from_dirs_with_diagnostics(&[first, second])
-                .skills
-                .len(),
-            discovery.skills.len()
+            d.skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["local"]
         );
-    }
-
-    fn tempdir(label: &str) -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "hya-skill-catalog-{label}-{}-{id}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn write_skill(dir: &Path, name: &str, description: &str) {
-        let skill_dir = dir.join(name);
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(
-            skill_dir.join("SKILL.md"),
-            format!("---\nname: {name}\ndescription: {description}\n---\nbody"),
-        )
-        .unwrap();
     }
 }

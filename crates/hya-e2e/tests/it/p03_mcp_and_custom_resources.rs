@@ -8,7 +8,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hya_e2e::{E2eEnv, E2eEnvBuilder, fake_requests_from, text_step, tool_step};
+use crate::common::{
+    BackendExt as _, E2eEnv, E2eEnvBuilder, EnvExt as _, FakeExt as _, fake_requests_from,
+    http_error_step, text_step, tool_step,
+};
 use hya_native_v3_wire::domain::{Envelope, Event};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -162,11 +165,7 @@ fn write_command(root: &Path, relative: &str, body: &str) {
 }
 
 fn private_home(env: &E2eEnv) -> PathBuf {
-    env.backend
-        .xdg_config_home
-        .parent()
-        .expect("backend root")
-        .join("home")
+    env.backend.root.join("home")
 }
 
 fn array_data(value: &Value) -> &[Value] {
@@ -320,8 +319,14 @@ fn assert_one_tool_terminal(events: &[Envelope], name: &str) {
     assert_eq!(terms, 1, "expected 1 terminal event for {name}");
 }
 
-/// T1.10, T1.16, T1.17, T1.18, T1.21 (MCP), T1.22 (Skill + MCP reload).
-#[tokio::test]
+/// T1.10, T1.16–T1.19, T1.21–T1.23, T2.55 — MCP, custom slash/skills, plugins, and ACP stdio.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_custom_resources_plugins_and_acp() {
+    mcp_and_custom_slash_skill_expansion_and_reload().await;
+    plugin_tool_conflicts_errors_respawn_and_hot_reload().await;
+    acp_stdio_permissions_and_session_mcp_lifecycle().await;
+}
+
 async fn mcp_and_custom_slash_skill_expansion_and_reload() {
     let env = E2eEnvBuilder::new()
         .with_mcp_echo()
@@ -374,7 +379,7 @@ async fn mcp_and_custom_slash_skill_expansion_and_reload() {
         "GLOBAL_IGNORED",
     );
     write_command(
-        &env.backend.project,
+        &env.backend.project(),
         ".opencode/commands/legacy.md",
         "LEGACY_IGNORED",
     );
@@ -386,7 +391,7 @@ async fn mcp_and_custom_slash_skill_expansion_and_reload() {
         "DUPLICATE_HOME",
     );
     write_skill(
-        &env.backend.project.join(".hya/skills"),
+        &env.backend.project().join(".hya/skills"),
         "duplicate-playbook",
         "duplicate-playbook",
         "project dup",
@@ -703,9 +708,6 @@ async fn mcp_and_custom_slash_skill_expansion_and_reload() {
     );
 }
 
-/// T1.19, T1.21 (plugin qualification & builtin protection), T1.22 (plugin hot reload),
-/// T1.23 (structured custom Tool errors, replay immutability, same-session recovery).
-#[tokio::test]
 async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     let env = E2eEnvBuilder::new()
         .project_file(
@@ -902,7 +904,6 @@ async fn plugin_tool_conflicts_errors_respawn_and_hot_reload() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
     let env = E2eEnvBuilder::new()
         .yolo(false)
@@ -918,7 +919,7 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
             text_step("RESUMED"),
             tool_step("mcp__peer__alpha", json!({})),
             text_step("SURVIVED"),
-            hya_e2e::http_error_step(401),
+            http_error_step(401),
             tool_step("mcp__web__gamma", json!({})),
             text_step("LOADED"),
             text_step("TITLE"),
@@ -931,11 +932,11 @@ async fn acp_stdio_permissions_and_session_mcp_lifecycle() {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/acp_editor.py"
         ))
-        .arg(&env.backend.binary)
-        .arg(&env.backend.db)
-        .current_dir(&env.backend.project)
-        .env("XDG_CONFIG_HOME", &env.backend.xdg_config_home)
-        .env("XDG_DATA_HOME", &env.backend.xdg_data_home)
+        .arg(&env.backend.spec.binary)
+        .arg(env.backend.db())
+        .current_dir(env.backend.project())
+        .env("XDG_CONFIG_HOME", env.backend.xdg_config_home())
+        .env("XDG_DATA_HOME", env.backend.xdg_data_home())
         .output()
         .await
         .unwrap();

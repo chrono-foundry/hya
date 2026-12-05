@@ -12,15 +12,15 @@ use std::{
     time::Duration,
 };
 
+use crate::provider::helpers::{
+    captured_request, catalog_headers, credential, fast_retry, json_ok, sse_ok, start_sse_server,
+};
 use futures::StreamExt as _;
 use hya_backend::provider::{
     CatalogDiscoveryRequest, CompletionRequest, HttpProvider, OpenAiChatProtocol, Protocol,
     Provider as _, ProviderError, ProviderRouter, ReasoningEffort, RetryConfig, discover_models,
 };
-use hya_e2e::provider_test_support::{
-    captured_request, catalog_headers, credential, fast_retry, json_ok, request as req, sse_ok,
-    start_scripted_server, start_sse_server,
-};
+use hya_e2e::provider_test_support::{request as req, start_scripted_server};
 use hya_native_v3_wire::domain::{
     Event, Message, MessageId, ModelRef, Part, PartId, SessionId, ToolName, ToolSchema,
 };
@@ -611,11 +611,8 @@ async fn http_provider_routes_request_headers_and_chat_body() {
             |e| matches!(e, Ok(Event::TextDelta { delta, .. }) if delta == "mock openai delta")
         )
     );
-}
 
-#[tokio::test]
-async fn compaction_bounds_multibyte_errors_parses_retry_after_and_honors_header_deadline() {
-    // 1. A multibyte 429 body is bounded to 500 chars and its retry-after is kept.
+    // 2. A multibyte 429 body is bounded to 500 chars and its retry-after is kept.
     let body_429 = "界".repeat(600);
     let err_429 = format!(
         "HTTP/1.1 429 Too Many Requests\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nretry-after: 2\r\nconnection: close\r\n\r\n{body_429}",
@@ -764,10 +761,7 @@ async fn compact_responses_uses_protocol_compact_wire() {
             .unwrap()
             .is_none()
     );
-}
 
-#[tokio::test]
-async fn discovery_loop_follows_protocol_pagination_within_bounds() {
     let pages = vec![
         json_ok(r#"{"data":[{"id":"a"}],"next":"2"}"#),
         json_ok(r#"{"data":[{"id":"b"},{"id":"a"}],"next":"3"}"#),
@@ -1011,10 +1005,7 @@ async fn custom_openai_kind_uses_its_own_decoder() {
     assert!(
         matches!(events.next().await.unwrap().unwrap(), Event::TextDelta { delta, .. } if delta == "custom decoded")
     );
-}
 
-#[tokio::test]
-async fn escaped_error_key_does_not_trip_http_error_precheck() {
     let body = "data: {\"\\u0065rror\":{\"code\":429},\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
     let (url, _) = start_sse_server(body).await;
     let provider = route("openai", "openai", &url, None, ["gpt-5".into()]).unwrap();

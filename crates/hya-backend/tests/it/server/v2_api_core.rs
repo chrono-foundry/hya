@@ -29,7 +29,6 @@ async fn hello_state() -> AppStateBuilder {
     .await
 }
 
-#[tokio::test]
 async fn process_config_catalog_and_logs_answer() {
     let app = router(hello_state().await.build());
     assert_eq!(ok_get(&app, "/v2/health").await["ok"], json!(true));
@@ -62,7 +61,6 @@ async fn process_config_catalog_and_logs_answer() {
     .await;
 }
 
-#[tokio::test]
 async fn session_crud_defaults_and_error_model() {
     let app = router(hello_state().await.build());
     let workdir = std::env::temp_dir().to_string_lossy().into_owned();
@@ -187,7 +185,6 @@ async fn session_crud_defaults_and_error_model() {
     let _ = ok_get(&app, "/v2/interactions").await;
 }
 
-#[tokio::test]
 async fn turn_lifecycle_busy_cancel_and_replay() {
     let state = hello_state().await.build();
     let engine = Arc::clone(&state.engine);
@@ -268,7 +265,6 @@ async fn turn_lifecycle_busy_cancel_and_replay() {
     assert_ne!(ok_get(&app, &uri).await["busy"], json!(true));
 }
 
-#[tokio::test]
 async fn grpc_bundle_api_enforces_directory_header_host_and_relay_guards() {
     use hya_api::v2::{
         InvokeGlobalBundleApiRequest, InvokeSessionBundleApiRequest,
@@ -381,7 +377,6 @@ impl hya_backend::engine::BundleApiProvider for RecordingWorkflowApiHandler {
     }
 }
 
-#[tokio::test]
 async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
     let wf_api = Arc::new(RecordingWorkflowApiHandler::default());
     let mcp_control =
@@ -520,7 +515,6 @@ async fn catalog_mcp_vcs_workflows_pty_and_runtime_schemas() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[tokio::test]
 async fn pagination_preserves_contents_and_cursors() {
     let app = router(hello_state().await.build());
     let mut session = String::new();
@@ -619,7 +613,6 @@ async fn pagination_preserves_contents_and_cursors() {
     }
 }
 
-#[tokio::test]
 async fn refresh_bundles_activates_only_the_named_session_tree() {
     use hya_backend::bundle::{BundleCatalog, BundleSource, SourceFile};
     use hya_backend::engine::AgentCatalog;
@@ -748,7 +741,6 @@ async fn refresh_bundles_activates_only_the_named_session_tree() {
     );
 }
 
-#[tokio::test]
 async fn tui_hydrate_and_tail_before_message_pagination() {
     let provider = FakeProvider::scripted_turns(vec![
         vec![
@@ -909,4 +901,21 @@ async fn tui_hydrate_and_tail_before_message_pagination() {
     assert!(remote.get("initialSession").is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn v2_api_core_suite_1() {
+    process_config_catalog_and_logs_answer().await;
+    session_crud_defaults_and_error_model().await;
+    turn_lifecycle_busy_cancel_and_replay().await;
+    grpc_bundle_api_enforces_directory_header_host_and_relay_guards().await;
+}
+
+#[tokio::test]
+async fn v2_api_core_suite_2() {
+    catalog_mcp_vcs_workflows_pty_and_runtime_schemas().await;
+    pagination_preserves_contents_and_cursors().await;
+    refresh_bundles_activates_only_the_named_session_tree().await;
+    tui_hydrate_and_tail_before_message_pagination().await;
 }
