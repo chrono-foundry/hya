@@ -10,7 +10,7 @@ mod fixture_catalogs;
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::{
     AliasVisibility, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry, ToolViewFlags,
@@ -46,7 +46,6 @@ const TURN_ENDING_TOOLS: [&str; 1] = ["report"];
 /// A tool that answers every call with `{"stand_in": <name>}`.
 struct StandIn(ToolSchema);
 
-#[async_trait]
 impl Tool for StandIn {
     fn name(&self) -> &str {
         self.0.name.as_str()
@@ -60,8 +59,12 @@ impl Tool for StandIn {
         TURN_ENDING_TOOLS.contains(&self.name())
     }
 
-    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        Ok(json!({ "stand_in": self.0.name.as_str() }))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { Ok(json!({ "stand_in": self.0.name.as_str() })) })
     }
 }
 

@@ -297,7 +297,6 @@ impl hya_engine::BoundSidecarFactory for HookedSidecar {
         Ok(Box::new(HookedSidecar))
     }
 }
-#[async_trait]
 impl hya_engine::NativeHook for HookedSidecar {
     fn id(&self) -> &str {
         "test-sidecar"

@@ -443,7 +443,7 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
-    use async_trait::async_trait;
+    use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::context::{COMPACT_CONTEXT_MARKER, ReasoningReplayPolicy};
     use hya_native_v3_wire::domain::context_tokens::TokenAccountingMode;
     use hya_native_v3_wire::domain::{
@@ -482,47 +482,49 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl SessionLog for MemLog {
-        async fn projection(
-            &self,
+        fn projection<'a>(
+            &'a self,
             _session: SessionId,
-        ) -> Result<Arc<Projection>, hya_tool::rewrite::ToolError> {
-            Ok(self.snapshot())
+        ) -> BoxFuture<'a, Result<Arc<Projection>, hya_tool::rewrite::ToolError>> {
+            Box::pin(async move { Ok(self.snapshot()) })
         }
 
-        async fn append(
-            &self,
+        fn append<'a>(
+            &'a self,
             _session: SessionId,
             events: Vec<Event>,
-        ) -> Result<(), hya_tool::rewrite::ToolError> {
-            let mut proj = self.projection.lock().unwrap();
-            for event in events {
-                let seq = EventSeq(proj.last_seq + 1);
-                proj.apply(&Envelope {
-                    seq,
-                    ts_millis: 0,
-                    event,
-                });
-            }
-            Ok(())
+        ) -> BoxFuture<'a, Result<(), hya_tool::rewrite::ToolError>> {
+            Box::pin(async move {
+                let mut proj = self.projection.lock().unwrap();
+                for event in events {
+                    let seq = EventSeq(proj.last_seq + 1);
+                    proj.apply(&Envelope {
+                        seq,
+                        ts_millis: 0,
+                        event,
+                    });
+                }
+                Ok(())
+            })
         }
     }
 
     struct SimpleTranscript(ModelRef);
 
-    #[async_trait]
     impl Transcript for SimpleTranscript {
-        async fn messages(
-            &self,
-            projection: &Projection,
-        ) -> Result<Vec<Message>, hya_tool::rewrite::ToolError> {
-            Ok(projection_to_messages(
-                &AgentName::new("hya-bare"),
-                projection,
-                &self.0,
-                &AttachmentData::new(),
-            ))
+        fn messages<'a>(
+            &'a self,
+            projection: &'a Projection,
+        ) -> BoxFuture<'a, Result<Vec<Message>, hya_tool::rewrite::ToolError>> {
+            Box::pin(async move {
+                Ok(projection_to_messages(
+                    &AgentName::new("hya-bare"),
+                    projection,
+                    &self.0,
+                    &AttachmentData::new(),
+                ))
+            })
         }
     }
 
@@ -532,14 +534,17 @@ mod tests {
         after: Mutex<Vec<usize>>,
     }
 
-    #[async_trait]
     impl CompactionHooks for RecordingHooks {
-        async fn before(&self, _session: SessionId, tokens: usize) {
-            self.before.lock().unwrap().push(tokens);
+        fn before<'a>(&'a self, _session: SessionId, tokens: usize) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.before.lock().unwrap().push(tokens);
+            })
         }
 
-        async fn after(&self, _session: SessionId, summary_tokens: usize) {
-            self.after.lock().unwrap().push(summary_tokens);
+        fn after<'a>(&'a self, _session: SessionId, summary_tokens: usize) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.after.lock().unwrap().push(summary_tokens);
+            })
         }
     }
 
@@ -741,25 +746,70 @@ mod tests {
         handle_now: bool,
     }
 
-    #[async_trait]
     impl Rewriter for StubRewriter {
-        async fn before_round(
-            &self,
-            cx: RewriteCtx<'_>,
-        ) -> Result<bool, hya_tool::rewrite::ToolError> {
-            assert!(
-                cx.hooks.is_none(),
-                "kernel owns compaction.before/after; extensions receive hooks: None"
-            );
-            if !self.change_in_before {
-                return Ok(false);
-            }
-            if self.fold_in_before {
+        fn before_round<'a>(
+            &'a self,
+            cx: RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, hya_tool::rewrite::ToolError>> {
+            Box::pin(async move {
+                assert!(
+                    cx.hooks.is_none(),
+                    "kernel owns compaction.before/after; extensions receive hooks: None"
+                );
+                if !self.change_in_before {
+                    return Ok(false);
+                }
+                if self.fold_in_before {
+                    let marker = MessageId::new();
+                    let mut events = system_message_events(
+                        cx.session,
+                        marker,
+                        format!("{COMPACT_CONTEXT_MARKER}short summary"),
+                    );
+                    events.push(Event::ContextCompacted {
+                        session: cx.session,
+                        message: marker,
+                        strategy: hya_native_v3_wire::domain::CompactionStrategy::Native,
+                        from_message: cx.projection.session.messages[0].id,
+                        to_message: cx.projection.session.messages[1].id,
+                        folded_count: 2,
+                        input_tokens_est: 0,
+                        threshold: 0,
+                        step_cut: None,
+                    });
+                    cx.log.append(cx.session, events).await?;
+                } else {
+                    // Append a non-compacting extension event (like shake or oversized remote).
+                    cx.log
+                        .append(
+                            cx.session,
+                            vec![Event::Extension {
+                                session: cx.session,
+                                bundle: "test/stub".into(),
+                                kind: "shook".into(),
+                                payload: serde_json::json!({}),
+                            }],
+                        )
+                        .await?;
+                }
+                Ok(true)
+            })
+        }
+
+        fn rewrite_now<'a>(
+            &'a self,
+            cx: RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, hya_tool::rewrite::ToolError>> {
+            Box::pin(async move {
+                assert!(cx.hooks.is_none());
+                if !self.handle_now {
+                    return Ok(false);
+                }
                 let marker = MessageId::new();
                 let mut events = system_message_events(
                     cx.session,
                     marker,
-                    format!("{COMPACT_CONTEXT_MARKER}short summary"),
+                    format!("{COMPACT_CONTEXT_MARKER}manual summary body"),
                 );
                 events.push(Event::ContextCompacted {
                     session: cx.session,
@@ -773,50 +823,8 @@ mod tests {
                     step_cut: None,
                 });
                 cx.log.append(cx.session, events).await?;
-            } else {
-                // Append a non-compacting extension event (like shake or oversized remote).
-                cx.log
-                    .append(
-                        cx.session,
-                        vec![Event::Extension {
-                            session: cx.session,
-                            bundle: "test/stub".into(),
-                            kind: "shook".into(),
-                            payload: serde_json::json!({}),
-                        }],
-                    )
-                    .await?;
-            }
-            Ok(true)
-        }
-
-        async fn rewrite_now(
-            &self,
-            cx: RewriteCtx<'_>,
-        ) -> Result<bool, hya_tool::rewrite::ToolError> {
-            assert!(cx.hooks.is_none());
-            if !self.handle_now {
-                return Ok(false);
-            }
-            let marker = MessageId::new();
-            let mut events = system_message_events(
-                cx.session,
-                marker,
-                format!("{COMPACT_CONTEXT_MARKER}manual summary body"),
-            );
-            events.push(Event::ContextCompacted {
-                session: cx.session,
-                message: marker,
-                strategy: hya_native_v3_wire::domain::CompactionStrategy::Native,
-                from_message: cx.projection.session.messages[0].id,
-                to_message: cx.projection.session.messages[1].id,
-                folded_count: 2,
-                input_tokens_est: 0,
-                threshold: 0,
-                step_cut: None,
-            });
-            cx.log.append(cx.session, events).await?;
-            Ok(true)
+                Ok(true)
+            })
         }
     }
 

@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
+use futures::future::BoxFuture;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, Weak};
 use std::time::Duration;
@@ -1354,7 +1355,6 @@ impl Default for StageHook {
     }
 }
 
-#[async_trait::async_trait]
 impl NativeHook for StageHook {
     fn id(&self) -> &str {
         "native-v3-stage-test"
@@ -1369,41 +1369,47 @@ impl NativeHook for StageHook {
     fn declared_points(&self) -> &[String] {
         &self.points
     }
-    async fn invoke_declared(&self, _: &str, _: Value) -> Result<Option<Value>, HostError> {
-        Ok(Some(json!({"hook":true})))
+    fn invoke_declared<'a>(
+        &'a self,
+        _: &'a str,
+        _: Value,
+    ) -> BoxFuture<'a, Result<Option<Value>, HostError>> {
+        Box::pin(async move { Ok(Some(json!({"hook":true}))) })
     }
 
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'a>(
+        &'a self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        let (engine, peer) = self.peer.get().unwrap();
-        let stage = engine
-            .upgrade()
-            .unwrap()
-            .capture_event_stager(input.session)
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            let (engine, peer) = self.peer.get().unwrap();
+            let stage = engine
+                .upgrade()
+                .unwrap()
+                .capture_event_stager(input.session)
+                .unwrap();
+            let packet = Packet::new(h::StageExtensionEventRequest {
+                target_session: input.session.to_string(),
+                bundle: ID.into(),
+                kind: "stage".into(),
+                receipt_id: Some(42),
+                ..Default::default()
+            })
+            .encode(ENCODING_PROTOBUF)
             .unwrap();
-        let packet = Packet::new(h::StageExtensionEventRequest {
-            target_session: input.session.to_string(),
-            bundle: ID.into(),
-            kind: "stage".into(),
-            receipt_id: Some(42),
-            ..Default::default()
-        })
-        .encode(ENCODING_PROTOBUF)
-        .unwrap();
-        let call = peer
-            .invoke_with_staging_token(
-                input.session,
-                options(702, 4, ENCODING_PROTOBUF),
-                Arc::new(stage),
-                |_| Ok(packet),
-            )
-            .unwrap();
-        let reply = call.wait().await;
-        assert_eq!(reply.code, STATUS_OK, "{reply:?}");
-        Ok(NativeToolAfterOutcome::Continue {
-            result: input.result,
+            let call = peer
+                .invoke_with_staging_token(
+                    input.session,
+                    options(702, 4, ENCODING_PROTOBUF),
+                    Arc::new(stage),
+                    |_| Ok(packet),
+                )
+                .unwrap();
+            let reply = call.wait().await;
+            assert_eq!(reply.code, STATUS_OK, "{reply:?}");
+            Ok(NativeToolAfterOutcome::Continue {
+                result: input.result,
+            })
         })
     }
 }
@@ -1630,7 +1636,6 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
     use tokio_util::sync::CancellationToken;
 
     struct ClaimProbe(ActorClaim);
-    #[async_trait::async_trait]
     impl Tool for ClaimProbe {
         fn name(&self) -> &str {
             "claim_probe"
@@ -1643,29 +1648,34 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
                 output_schema: None,
             }
         }
-        async fn execute(&self, ctx: &ToolCtx, _: Value) -> Result<Value, ToolError> {
-            assert_eq!(ctx.operation.actor_claim(), Some(self.0));
-            assert_eq!(
-                ctx.handles()
-                    .resolve_uri(ctx.session, "fixture://data")
-                    .await
-                    .unwrap()
-                    .body,
-                "fixture URI"
-            );
-            assert_eq!(
-                ctx.handles()
-                    .write_uri(ctx.session, "fixture://data", "sample")
-                    .await
-                    .unwrap(),
-                hya_tool::handle::WriteHandleOutcome::Handled(json!({"ok":true})),
-            );
-            Ok(json!("nested-before-hook"))
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            _: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                assert_eq!(ctx.operation.actor_claim(), Some(self.0));
+                assert_eq!(
+                    ctx.handles()
+                        .resolve_uri(ctx.session, "fixture://data")
+                        .await
+                        .unwrap()
+                        .body,
+                    "fixture URI"
+                );
+                assert_eq!(
+                    ctx.handles()
+                        .write_uri(ctx.session, "fixture://data", "sample")
+                        .await
+                        .unwrap(),
+                    hya_tool::handle::WriteHandleOutcome::Handled(json!({"ok":true})),
+                );
+                Ok(json!("nested-before-hook"))
+            })
         }
     }
 
     struct After(OnceLock<Weak<SessionEngine>>);
-    #[async_trait::async_trait]
     impl NativeHook for After {
         fn id(&self) -> &str {
             "after"
@@ -1673,50 +1683,57 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
         fn hook_points(&self) -> &[HookPoint] {
             &[HookPoint::ToolExecuteAfter]
         }
-        async fn tool_execute_after(
-            &self,
+        fn tool_execute_after<'a>(
+            &'a self,
             input: NativeToolAfterInput,
-        ) -> Result<NativeToolAfterOutcome, HostError> {
-            if input.tool != "claim_probe" {
-                return Ok(NativeToolAfterOutcome::Continue {
-                    result: input.result,
-                });
-            }
-            assert!(
-                matches!(input.result, NativeToolResult::Ok { output, .. } if output == "nested-before-hook")
-            );
-            self.0
-                .get()
-                .unwrap()
-                .upgrade()
-                .unwrap()
-                .stage_extension_event(
-                    input.session,
-                    input.session,
-                    "acme/v3-demo",
-                    "nested-stage",
-                    json!({"verified": true}),
-                    None,
-                )?;
-            Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok {
-                    output: json!("nested-after-hook"),
-                    time_ms: 0,
-                },
+        ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+            Box::pin(async move {
+                if input.tool != "claim_probe" {
+                    return Ok(NativeToolAfterOutcome::Continue {
+                        result: input.result,
+                    });
+                }
+                assert!(
+                    matches!(input.result, NativeToolResult::Ok { output, .. } if output == "nested-before-hook")
+                );
+                self.0
+                    .get()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap()
+                    .stage_extension_event(
+                        input.session,
+                        input.session,
+                        "acme/v3-demo",
+                        "nested-stage",
+                        json!({"verified": true}),
+                        None,
+                    )?;
+                Ok(NativeToolAfterOutcome::Continue {
+                    result: NativeToolResult::Ok {
+                        output: json!("nested-after-hook"),
+                        time_ms: 0,
+                    },
+                })
             })
         }
     }
 
     struct Normalize;
-    #[async_trait::async_trait]
     impl hya_tool::PostWriteNormalizer for Normalize {
-        async fn normalize(&self, _: &std::path::Path, path: &std::path::Path) -> PostWriteOutcome {
-            assert_eq!(path.file_name().unwrap(), "owned.txt");
-            tokio::fs::write(path, "normalized").await.unwrap();
-            PostWriteOutcome {
-                modified: true,
-                warnings: vec![],
-            }
+        fn normalize<'a>(
+            &'a self,
+            _: &'a std::path::Path,
+            path: &'a std::path::Path,
+        ) -> BoxFuture<'a, PostWriteOutcome> {
+            Box::pin(async move {
+                assert_eq!(path.file_name().unwrap(), "owned.txt");
+                tokio::fs::write(path, "normalized").await.unwrap();
+                PostWriteOutcome {
+                    modified: true,
+                    warnings: vec![],
+                }
+            })
         }
     }
 

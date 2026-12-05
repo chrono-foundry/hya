@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::ToolSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,7 +53,6 @@ pub struct NestedAgentRunOutcome {
 }
 
 /// Host side of [`NestedToolPlane`], implemented by the engine.
-#[async_trait]
 pub trait NestedTools: Send + Sync {
     /// Schemas of the tools the calling tool may invoke.
     fn list(&self) -> Vec<ToolSchema>;
@@ -62,19 +61,21 @@ pub trait NestedTools: Send + Sync {
         Vec::new()
     }
     /// Run one tool as part of the calling tool call.
-    async fn call(&self, name: &str, input: Value) -> Result<Value, ToolError>;
+    fn call<'a>(&'a self, name: &'a str, input: Value) -> BoxFuture<'a, Result<Value, ToolError>>;
     /// Reconcile the calling session's workspace record and return its
     /// session-scoped revision; `None` when the record cannot see new files.
-    async fn workspace_state(&self) -> Result<Option<String>, ToolError>;
+    fn workspace_state<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>>;
     /// Run one child agent turn through the host's generic child-execution
     /// contract.
-    async fn run_agent(
-        &self,
+    fn run_agent<'a>(
+        &'a self,
         _request: NestedAgentRunRequest,
-    ) -> Result<NestedAgentRunOutcome, ToolError> {
-        Err(ToolError::Other(
-            "child agent execution is unavailable".to_string(),
-        ))
+    ) -> BoxFuture<'a, Result<NestedAgentRunOutcome, ToolError>> {
+        Box::pin(async move {
+            Err(ToolError::Other(
+                "child agent execution is unavailable".to_string(),
+            ))
+        })
     }
 }
 

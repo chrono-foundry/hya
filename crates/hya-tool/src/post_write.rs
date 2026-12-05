@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 
 /// Result of running one or more [`PostWriteNormalizer`] callbacks against a
 /// written file.
@@ -24,11 +24,14 @@ pub struct PostWriteOutcome {
 /// Callback that normalizes a freshly written regular filesystem file in place
 /// before the writing tool reloads final bytes and computes snapshots, diffs,
 /// or anchors.
-#[async_trait]
 pub trait PostWriteNormalizer: Send + Sync {
     /// Normalize `path` (always a regular filesystem file, never an internal
     /// scratch handle or custom URI) relative to `workdir`.
-    async fn normalize(&self, workdir: &Path, path: &Path) -> PostWriteOutcome;
+    fn normalize<'a>(
+        &'a self,
+        workdir: &'a Path,
+        path: &'a Path,
+    ) -> BoxFuture<'a, PostWriteOutcome>;
 }
 
 /// Ordered chain of [`PostWriteNormalizer`] callbacks attached to

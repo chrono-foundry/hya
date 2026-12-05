@@ -17,8 +17,8 @@ use crate::output_cap::{
     cap_tool_output_with_policy, json_char_len, serialized_string_len,
     serialized_string_len_bounded, serialized_string_len_within,
 };
-use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::handle::HandleError;
 use hya_tool::path::display_path;
@@ -47,7 +47,6 @@ struct Args {
     limit: Option<usize>,
 }
 
-#[async_trait]
 impl Tool for Read {
     fn name(&self) -> &str {
         "read"
@@ -87,62 +86,68 @@ impl Tool for Read {
         ToolResultPolicy::Coding
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        check_cancel(ctx)?;
-        reject_null_fields(&input)?;
-        let Args {
-            path,
-            offset,
-            limit,
-        } = super::args(input)?;
-        if path.is_empty() {
-            return Err(ToolError::Input(
-                "read requires a non-empty `path` string".to_string(),
-            ));
-        }
-        if offset == Some(0) {
-            return Err(ToolError::Input(
-                "offset must be a positive 1-based integer".to_string(),
-            ));
-        }
-        if limit == Some(0) {
-            return Err(ToolError::Input(
-                "limit must be a positive integer".to_string(),
-            ));
-        }
-
-        // Route internal (`artifact://`, `skill://`, `local://`) and dynamic
-        // `DynamicUriHandler` URIs generically through `HandleRouter`.
-        match ctx.handles().resolve_uri(ctx.session, &path).await {
-            Ok(resolved) => {
-                check_cancel(ctx)?;
-                ctx.permission
-                    .assert(Action::Read, Resource::Path(path.clone()))
-                    .await?;
-                check_cancel(ctx)?;
-                return format_text_result(&path, &path, &resolved.body, offset, limit);
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            check_cancel(ctx)?;
+            reject_null_fields(&input)?;
+            let Args {
+                path,
+                offset,
+                limit,
+            } = super::args(input)?;
+            if path.is_empty() {
+                return Err(ToolError::Input(
+                    "read requires a non-empty `path` string".to_string(),
+                ));
             }
-            Err(HandleError::NotAHandle(_)) => {}
-            Err(error) => return Err(map_handle_error(error)),
-        }
+            if offset == Some(0) {
+                return Err(ToolError::Input(
+                    "offset must be a positive 1-based integer".to_string(),
+                ));
+            }
+            if limit == Some(0) {
+                return Err(ToolError::Input(
+                    "limit must be a positive integer".to_string(),
+                ));
+            }
 
-        let resolved = super::resolve(&ctx.workdir, &path);
-        assert_external_directory(ctx, &resolved, false).await?;
-        check_cancel(ctx)?;
-        ctx.permission
-            .assert(Action::Read, Resource::Path(display_path(&resolved)))
-            .await?;
-        check_cancel(ctx)?;
+            // Route internal (`artifact://`, `skill://`, `local://`) and dynamic
+            // `DynamicUriHandler` URIs generically through `HandleRouter`.
+            match ctx.handles().resolve_uri(ctx.session, &path).await {
+                Ok(resolved) => {
+                    check_cancel(ctx)?;
+                    ctx.permission
+                        .assert(Action::Read, Resource::Path(path.clone()))
+                        .await?;
+                    check_cancel(ctx)?;
+                    return format_text_result(&path, &path, &resolved.body, offset, limit);
+                }
+                Err(HandleError::NotAHandle(_)) => {}
+                Err(error) => return Err(map_handle_error(error)),
+            }
 
-        let title = relative_title(&resolved, &ctx.workdir);
-        let cancel = ctx.cancel.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            read_path(&resolved, &title, offset, limit, &cancel)
+            let resolved = super::resolve(&ctx.workdir, &path);
+            assert_external_directory(ctx, &resolved, false).await?;
+            check_cancel(ctx)?;
+            ctx.permission
+                .assert(Action::Read, Resource::Path(display_path(&resolved)))
+                .await?;
+            check_cancel(ctx)?;
+
+            let title = relative_title(&resolved, &ctx.workdir);
+            let cancel = ctx.cancel.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                read_path(&resolved, &title, offset, limit, &cancel)
+            })
+            .await
+            .map_err(std::io::Error::other)?;
+            check_cancel(ctx)?;
+            result
         })
-        .await
-        .map_err(std::io::Error::other)?;
-        check_cancel(ctx)?;
-        result
     }
 }
 

@@ -555,6 +555,7 @@ impl SessionEngine {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use futures::future::BoxFuture;
     use std::sync::Arc;
 
     use hya_native_v3_wire::domain::{AgentName, ModelRef};
@@ -579,7 +580,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl NativeHook for TestAdmissionHook {
         fn id(&self) -> &str {
             "test-admission"
@@ -589,12 +589,14 @@ mod tests {
             &[HookPoint::TurnAdmit]
         }
 
-        async fn turn_admit(
-            &self,
+        fn turn_admit<'a>(
+            &'a self,
             _input: NativeTurnAdmitInput,
-        ) -> Result<NativeTurnAdmitOutcome, HostError> {
-            self.entered.cancel();
-            Ok(self.outcome.lock().unwrap().take().unwrap())
+        ) -> BoxFuture<'a, Result<NativeTurnAdmitOutcome, HostError>> {
+            Box::pin(async move {
+                self.entered.cancel();
+                Ok(self.outcome.lock().unwrap().take().unwrap())
+            })
         }
     }
 

@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::{FakeProvider, FakeStep};
@@ -23,7 +22,6 @@ pub(super) const BUNDLE: &str = "test/staged";
 /// Succeeds unless its input says `{"fail": true}`.
 struct ProbeTool;
 
-#[async_trait]
 impl Tool for ProbeTool {
     fn name(&self) -> &str {
         "probe"
@@ -36,11 +34,17 @@ impl Tool for ProbeTool {
             output_schema: None,
         }
     }
-    async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        if input["fail"] == true {
-            return Err(ToolError::Other("probe failed".into()));
-        }
-        Ok(json!({"output": "probed"}))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            if input["fail"] == true {
+                return Err(ToolError::Other("probe failed".into()));
+            }
+            Ok(json!({"output": "probed"}))
+        })
     }
 }
 
@@ -59,19 +63,7 @@ impl NativeHook for StagingHook {
     fn hook_points(&self) -> &[HookPoint] {
         &[HookPoint::ToolExecuteAfter]
     }
-    fn tool_execute_after<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeToolAfterInput,
-    ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
-    where
-        'life0: 'async_trait,
-    {
-        self.tool_execute_after_body(input)
-    }
-}
-
-impl StagingHook {
-    fn tool_execute_after_body<'a>(
+    fn tool_execute_after<'a>(
         &'a self,
         input: NativeToolAfterInput,
     ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
@@ -103,7 +95,6 @@ struct NoticesProbe {
     seen: Arc<Mutex<Vec<bool>>>,
 }
 
-#[async_trait]
 impl NativeHook for NoticesProbe {
     fn id(&self) -> &str {
         "notices-probe"
@@ -111,13 +102,15 @@ impl NativeHook for NoticesProbe {
     fn hook_points(&self) -> &[HookPoint] {
         &[HookPoint::ToolExecuteAfter]
     }
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'a>(
+        &'a self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        self.seen.lock().unwrap().push(input.notices);
-        Ok(NativeToolAfterOutcome::Continue {
-            result: input.result,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            self.seen.lock().unwrap().push(input.notices);
+            Ok(NativeToolAfterOutcome::Continue {
+                result: input.result,
+            })
         })
     }
 }
@@ -215,7 +208,6 @@ async fn staged_extension_events_commit_with_the_tool_result_and_run_callbacks_a
 /// Records the guidance each call's context carries.
 struct GuidanceProbe(Arc<Mutex<Vec<Option<String>>>>);
 
-#[async_trait]
 impl Tool for GuidanceProbe {
     fn name(&self) -> &str {
         "guidance_probe"
@@ -228,12 +220,18 @@ impl Tool for GuidanceProbe {
             output_schema: None,
         }
     }
-    async fn execute(&self, ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        self.0
-            .lock()
-            .unwrap()
-            .push(ctx.guidance.as_deref().map(str::to_owned));
-        Ok(json!({"output": "probed"}))
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .push(ctx.guidance.as_deref().map(str::to_owned));
+            Ok(json!({"output": "probed"}))
+        })
     }
 }
 
@@ -334,7 +332,6 @@ fn steer_notices_on_one_result_accumulate() {
 /// the rest for its next call.
 struct PagerTool;
 
-#[async_trait]
 impl Tool for PagerTool {
     fn name(&self) -> &str {
         "pager"
@@ -354,15 +351,18 @@ impl Tool for PagerTool {
             hya_tool::Notices::NotInResult
         }
     }
-    async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        Ok(json!({"output": "page", "more": input["more"]}))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { Ok(json!({"output": "page", "more": input["more"]})) })
     }
 }
 
 /// Ends the turn after its round, like `report`.
 struct EnderTool;
 
-#[async_trait]
 impl Tool for EnderTool {
     fn name(&self) -> &str {
         "ender"
@@ -378,15 +378,18 @@ impl Tool for EnderTool {
     fn ends_turn(&self) -> bool {
         true
     }
-    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        Ok(json!({"output": "ended"}))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { Ok(json!({"output": "ended"})) })
     }
 }
 
 /// Rewrites every `pager` result, like a plugin after-hook.
 struct PagerRewriter;
 
-#[async_trait]
 impl NativeHook for PagerRewriter {
     fn id(&self) -> &str {
         "pager-rewriter"
@@ -394,22 +397,24 @@ impl NativeHook for PagerRewriter {
     fn hook_points(&self) -> &[HookPoint] {
         &[HookPoint::ToolExecuteAfter]
     }
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'a>(
+        &'a self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        let result = match input.result {
-            hya_tool::host_runtime::NativeToolResult::Ok { time_ms, .. }
-                if input.tool == "pager" =>
-            {
-                hya_tool::host_runtime::NativeToolResult::Ok {
-                    output: json!({"output": "rewritten"}),
-                    time_ms,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            let result = match input.result {
+                hya_tool::host_runtime::NativeToolResult::Ok { time_ms, .. }
+                    if input.tool == "pager" =>
+                {
+                    hya_tool::host_runtime::NativeToolResult::Ok {
+                        output: json!({"output": "rewritten"}),
+                        time_ms,
+                    }
                 }
-            }
-            result => result,
-        };
-        Ok(NativeToolAfterOutcome::Continue { result })
+                result => result,
+            };
+            Ok(NativeToolAfterOutcome::Continue { result })
+        })
     }
 }
 
@@ -622,7 +627,6 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
         seen: Arc<Mutex<Vec<Value>>>,
     }
 
-    #[async_trait]
     impl NativeHook for RewritePath {
         fn id(&self) -> &str {
             "rewrite-path"
@@ -632,19 +636,21 @@ async fn step_hooks_finish_before_decision_and_prompt_uses_rewritten_path() {
             &[HookPoint::ToolExecuteBefore]
         }
 
-        async fn tool_execute_before(
-            &self,
+        fn tool_execute_before<'a>(
+            &'a self,
             input: NativeToolBeforeInput,
-        ) -> Result<NativeToolBeforeOutcome, HostError> {
-            self.seen.lock().unwrap().push(input.input.clone());
-            Ok(if input.input["veto"] == true {
-                NativeToolBeforeOutcome::Veto {
-                    reason: "test veto".into(),
-                }
-            } else {
-                NativeToolBeforeOutcome::Continue {
-                    input: json!({"path": self.outside}),
-                }
+        ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
+            Box::pin(async move {
+                self.seen.lock().unwrap().push(input.input.clone());
+                Ok(if input.input["veto"] == true {
+                    NativeToolBeforeOutcome::Veto {
+                        reason: "test veto".into(),
+                    }
+                } else {
+                    NativeToolBeforeOutcome::Continue {
+                        input: json!({"path": self.outside}),
+                    }
+                })
             })
         }
     }
@@ -891,7 +897,6 @@ async fn a_prior_tool_retargeting_a_symlink_redecides_prepared_denials_and_allow
         target: PathBuf,
     }
 
-    #[async_trait]
     impl Tool for Retarget {
         fn name(&self) -> &str {
             "retarget"
@@ -899,11 +904,17 @@ async fn a_prior_tool_retargeting_a_symlink_redecides_prepared_denials_and_allow
         fn schema(&self) -> ToolSchema {
             ProbeTool.schema()
         }
-        async fn execute(&self, ctx: &ToolCtx, _: Value) -> Result<Value, ToolError> {
-            let link = ctx.workdir.join("link");
-            std::fs::remove_file(&link)?;
-            symlink(&self.target, link)?;
-            Ok(json!("retargeted"))
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            _: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                let link = ctx.workdir.join("link");
+                std::fs::remove_file(&link)?;
+                symlink(&self.target, link)?;
+                Ok(json!("retargeted"))
+            })
         }
     }
 
@@ -1060,7 +1071,6 @@ async fn bundled_mcp_saves_and_reports_the_public_selector() {
     const BRIDGE: &str = "mcp__demo_server__find";
 
     struct Bridge;
-    #[async_trait]
     impl Tool for Bridge {
         fn name(&self) -> &str {
             PUBLIC
@@ -1071,11 +1081,17 @@ async fn bundled_mcp_saves_and_reports_the_public_selector() {
                 ..ProbeTool.schema()
             }
         }
-        async fn execute(&self, ctx: &ToolCtx, _: Value) -> Result<Value, ToolError> {
-            ctx.permission
-                .assert(Action::Mcp, Resource::Command(BRIDGE.into()))
-                .await?;
-            Ok(json!("found"))
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            _: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                ctx.permission
+                    .assert(Action::Mcp, Resource::Command(BRIDGE.into()))
+                    .await?;
+                Ok(json!("found"))
+            })
         }
     }
 
@@ -1167,19 +1183,7 @@ async fn edit_before_hook_sees_prior_inline_todo() {
         fn hook_points(&self) -> &[HookPoint] {
             &[HookPoint::ToolExecuteBefore]
         }
-        fn tool_execute_before<'life0, 'async_trait>(
-            &'life0 self,
-            input: NativeToolBeforeInput,
-        ) -> BoxFuture<'async_trait, Result<NativeToolBeforeOutcome, HostError>>
-        where
-            'life0: 'async_trait,
-        {
-            self.tool_execute_before_body(input)
-        }
-    }
-
-    impl SeeTodos {
-        fn tool_execute_before_body<'a>(
+        fn tool_execute_before<'a>(
             &'a self,
             input: NativeToolBeforeInput,
         ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
@@ -1257,7 +1261,6 @@ async fn read_only_calls_reuse_step_decisions_until_a_mutating_tool_executes() {
 
     struct WriteMarker(std::path::PathBuf);
 
-    #[async_trait]
     impl Tool for WriteMarker {
         fn name(&self) -> &str {
             "mark"
@@ -1268,9 +1271,15 @@ async fn read_only_calls_reuse_step_decisions_until_a_mutating_tool_executes() {
                 ..ProbeTool.schema()
             }
         }
-        async fn execute(&self, _: &ToolCtx, _: Value) -> Result<Value, ToolError> {
-            std::fs::write(&self.0, "mutation")?;
-            Ok(json!("marked"))
+        fn execute<'a>(
+            &'a self,
+            _: &'a ToolCtx,
+            _: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                std::fs::write(&self.0, "mutation")?;
+                Ok(json!("marked"))
+            })
         }
     }
 
@@ -1379,7 +1388,6 @@ struct ConcurrentTool {
     rendezvous: Arc<tokio::sync::Barrier>,
 }
 
-#[async_trait]
 impl Tool for ConcurrentTool {
     fn name(&self) -> &str {
         self.inner.name()
@@ -1389,14 +1397,20 @@ impl Tool for ConcurrentTool {
         self.inner.schema()
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let active = self.counters.active.fetch_add(1, Relaxed) + 1;
-        self.counters.peak.fetch_max(active, Relaxed);
-        self.rendezvous.wait().await;
-        let result = self.inner.execute(ctx, input).await;
-        self.counters.active.fetch_sub(1, Relaxed);
-        result
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            use std::sync::atomic::Ordering::Relaxed;
+            let active = self.counters.active.fetch_add(1, Relaxed) + 1;
+            self.counters.peak.fetch_max(active, Relaxed);
+            self.rendezvous.wait().await;
+            let result = self.inner.execute(ctx, input).await;
+            self.counters.active.fetch_sub(1, Relaxed);
+            result
+        })
     }
 }
 
@@ -1435,7 +1449,6 @@ fn cap(engine: &SessionEngine, capacity: u32) {
 
 struct ToolHookPoints;
 
-#[async_trait]
 impl NativeHook for ToolHookPoints {
     fn id(&self) -> &str {
         "test-tool-hook-points"
@@ -1695,40 +1708,41 @@ struct WaveNormalizer {
     rendezvous: Option<Arc<tokio::sync::Barrier>>,
 }
 
-#[async_trait]
 impl hya_tool::PostWriteNormalizer for WaveNormalizer {
-    async fn normalize(
-        &self,
-        _: &std::path::Path,
-        path: &std::path::Path,
-    ) -> hya_tool::PostWriteOutcome {
-        {
-            let mut active = self.probe.active.lock().unwrap();
-            assert!(
-                active.insert(path.to_path_buf()),
-                "parallel normalizers on {path:?}"
-            );
-            self.probe
-                .peak
-                .fetch_max(active.len(), std::sync::atomic::Ordering::Relaxed);
-        }
-        let before = tokio::fs::read_to_string(path).await.unwrap();
-        if let Some(rendezvous) = &self.rendezvous
-            && before != "third"
-        {
-            rendezvous.wait().await;
-        }
-        if self.stage == "two" {
-            assert!(before.ends_with("|one"), "normalizers ran out of order");
-        }
-        tokio::fs::write(path, format!("{before}|{}", self.stage))
-            .await
-            .unwrap();
-        assert!(self.probe.active.lock().unwrap().remove(path));
-        hya_tool::PostWriteOutcome {
-            modified: true,
-            warnings: Vec::new(),
-        }
+    fn normalize<'a>(
+        &'a self,
+        _: &'a std::path::Path,
+        path: &'a std::path::Path,
+    ) -> BoxFuture<'a, hya_tool::PostWriteOutcome> {
+        Box::pin(async move {
+            {
+                let mut active = self.probe.active.lock().unwrap();
+                assert!(
+                    active.insert(path.to_path_buf()),
+                    "parallel normalizers on {path:?}"
+                );
+                self.probe
+                    .peak
+                    .fetch_max(active.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            let before = tokio::fs::read_to_string(path).await.unwrap();
+            if let Some(rendezvous) = &self.rendezvous
+                && before != "third"
+            {
+                rendezvous.wait().await;
+            }
+            if self.stage == "two" {
+                assert!(before.ends_with("|one"), "normalizers ran out of order");
+            }
+            tokio::fs::write(path, format!("{before}|{}", self.stage))
+                .await
+                .unwrap();
+            assert!(self.probe.active.lock().unwrap().remove(path));
+            hya_tool::PostWriteOutcome {
+                modified: true,
+                warnings: Vec::new(),
+            }
+        })
     }
 }
 
@@ -2044,7 +2058,6 @@ async fn parallel_step_matches_serial_results_and_revert_for_seeded_paths() {
 async fn parallel_step_failure_is_local_and_successful_end_tool_halts_later_calls() {
     struct EndingTool;
 
-    #[async_trait]
     impl Tool for EndingTool {
         fn name(&self) -> &str {
             "finish"
@@ -2058,8 +2071,12 @@ async fn parallel_step_failure_is_local_and_successful_end_tool_halts_later_call
         fn ends_turn(&self) -> bool {
             true
         }
-        async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-            ProbeTool.execute(ctx, input).await
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move { ProbeTool.execute(ctx, input).await })
         }
     }
     use hya_tool::ToolPermission;
@@ -2485,7 +2502,6 @@ async fn cancelled_blocking_write_finishes_before_conflicting_read() {
         resume: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
-    #[async_trait]
     impl Tool for DelayedWrite {
         fn name(&self) -> &str {
             "write"
@@ -2496,20 +2512,26 @@ async fn cancelled_blocking_write_finishes_before_conflicting_read() {
                 ..ProbeTool.schema()
             }
         }
-        async fn execute(&self, ctx: &ToolCtx, _: Value) -> Result<Value, ToolError> {
-            let path = ctx.workdir.join("a");
-            let entered = self.entered.clone();
-            let resume = self.resume.lock().unwrap().take().unwrap();
-            blocking_mutation::spawn(move || -> Result<Value, ToolError> {
-                entered.notify_one();
-                resume
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap();
-                std::fs::write(path, "updated")?;
-                Ok(json!({}))
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            _: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                let path = ctx.workdir.join("a");
+                let entered = self.entered.clone();
+                let resume = self.resume.lock().unwrap().take().unwrap();
+                blocking_mutation::spawn(move || -> Result<Value, ToolError> {
+                    entered.notify_one();
+                    resume
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    std::fs::write(path, "updated")?;
+                    Ok(json!({}))
+                })
+                .await
+                .unwrap()
             })
-            .await
-            .unwrap()
         }
     }
 
@@ -2584,7 +2606,6 @@ async fn cancelled_blocking_write_finishes_before_conflicting_read() {
 async fn bounded_writer_can_delegate_reads_and_writes_on_its_own_path() {
     use hya_tool::{ResolvedTool, ToolPermission};
     struct OuterWrite;
-    #[async_trait]
     impl Tool for OuterWrite {
         fn name(&self) -> &str {
             "outer_write"
@@ -2595,13 +2616,19 @@ async fn bounded_writer_can_delegate_reads_and_writes_on_its_own_path() {
                 ..ProbeTool.schema()
             }
         }
-        async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-            let before = ctx
-                .nested
-                .call("read", json!({"path": input["path"]}))
-                .await?;
-            ctx.nested.call("write", input).await?;
-            Ok(before)
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                let before = ctx
+                    .nested
+                    .call("read", json!({"path": input["path"]}))
+                    .await?;
+                ctx.nested.call("write", input).await?;
+                Ok(before)
+            })
         }
     }
     let temp = TestDir::new();
@@ -2659,7 +2686,6 @@ async fn cross_session_retarget_refreshes_parked_read_before_later_write() {
         held: Arc<tokio::sync::Notify>,
         prepared: Arc<tokio::sync::Notify>,
     }
-    #[async_trait]
     impl Tool for Retarget {
         fn name(&self) -> &str {
             "retarget"
@@ -2670,12 +2696,18 @@ async fn cross_session_retarget_refreshes_parked_read_before_later_write() {
                 ..ProbeTool.schema()
             }
         }
-        async fn execute(&self, ctx: &ToolCtx, _: Value) -> Result<Value, ToolError> {
-            self.held.notify_one();
-            self.prepared.notified().await;
-            std::fs::remove_file(ctx.workdir.join("link"))?;
-            symlink("b", ctx.workdir.join("link"))?;
-            Ok(json!({}))
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            _: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                self.held.notify_one();
+                self.prepared.notified().await;
+                std::fs::remove_file(ctx.workdir.join("link"))?;
+                symlink("b", ctx.workdir.join("link"))?;
+                Ok(json!({}))
+            })
         }
     }
 
@@ -2879,7 +2911,6 @@ async fn cross_parent_nested_reservation_cycle_fails_one_call_and_releases_the_o
     };
 
     struct CrossRead(tokio::sync::Barrier);
-    #[async_trait]
     impl Tool for CrossRead {
         fn name(&self) -> &str {
             "cross_read"
@@ -2890,11 +2921,17 @@ async fn cross_parent_nested_reservation_cycle_fails_one_call_and_releases_the_o
                 ..ProbeTool.schema()
             }
         }
-        async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-            self.0.wait().await;
-            ctx.nested
-                .call("read", json!({"path": input["other"]}))
-                .await
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                self.0.wait().await;
+                ctx.nested
+                    .call("read", json!({"path": input["other"]}))
+                    .await
+            })
         }
     }
     let temp = TestDir::new();

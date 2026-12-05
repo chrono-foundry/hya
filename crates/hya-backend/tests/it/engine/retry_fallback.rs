@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use futures::future::BoxFuture;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -631,7 +632,6 @@ impl FallbackHook {
     }
 }
 
-#[async_trait]
 impl NativeHook for FallbackHook {
     fn id(&self) -> &str {
         "FallbackHook"
@@ -643,29 +643,33 @@ impl NativeHook for FallbackHook {
         ]
     }
 
-    async fn chat_params(
-        &self,
+    fn chat_params<'a>(
+        &'a self,
         input: NativeChatParamsInput,
-    ) -> Result<serde_json::Value, hya_tool::host_runtime::HostError> {
-        let mut params = input.params;
-        if self.expand_request {
-            params["system"] = json!("expanded instructions ".repeat(200_000));
-        }
-        Ok(params)
+    ) -> BoxFuture<'a, Result<serde_json::Value, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            let mut params = input.params;
+            if self.expand_request {
+                params["system"] = json!("expanded instructions ".repeat(200_000));
+            }
+            Ok(params)
+        })
     }
 
-    async fn model_fallback(
-        &self,
+    fn model_fallback<'a>(
+        &'a self,
         input: NativeModelFallbackInput,
-    ) -> Result<Option<ModelRef>, hya_tool::host_runtime::HostError> {
-        let attempt = input.attempt;
-        self.consults.lock().unwrap().push(input);
-        if let Some(answer) = self.answers.lock().unwrap().pop_front() {
-            return Ok(answer);
-        }
-        Ok(self
-            .endless_prefix
-            .map(|prefix| ModelRef::new(format!("{prefix}-{attempt}"))))
+    ) -> BoxFuture<'a, Result<Option<ModelRef>, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            let attempt = input.attempt;
+            self.consults.lock().unwrap().push(input);
+            if let Some(answer) = self.answers.lock().unwrap().pop_front() {
+                return Ok(answer);
+            }
+            Ok(self
+                .endless_prefix
+                .map(|prefix| ModelRef::new(format!("{prefix}-{attempt}"))))
+        })
     }
 }
 

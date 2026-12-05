@@ -1,3 +1,4 @@
+use futures::future::BoxFuture;
 use super::*;
 use hya_native_v3_wire::domain::ToolCallId;
 
@@ -500,14 +501,14 @@ async fn batch_matches_serial_authorize_and_resource_assertions() {
         response: Option<Decision>,
         trace: Arc<Mutex<Vec<Trace>>>,
     }
-    #[async_trait::async_trait]
     impl PermissionInterceptor for Hook {
-        async fn intercept(
-            &self,
+        fn intercept<'a>(
+            &'a self,
             _: Option<SessionId>,
             action: Action,
-            resource: &Resource,
-        ) -> Option<Decision> {
+            resource: &'a Resource,
+        ) -> BoxFuture<'a, Option<Decision>> {
+ Box::pin(async move {
             let response = if action == Action::Edit {
                 self.response.clone()
             } else {
@@ -519,7 +520,8 @@ async fn batch_matches_serial_authorize_and_resource_assertions() {
                 response.clone(),
             ));
             response
-        }
+        })
+}
     }
 
     let temp = std::env::temp_dir().join(format!("hya-batch-serial-{}", SessionId::new()));

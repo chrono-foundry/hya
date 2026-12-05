@@ -4,6 +4,7 @@ use std::future::pending;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use futures::{FutureExt, future::BoxFuture};
 use hya_native_v3_wire::domain::SessionId;
 use hya_tool::{
@@ -98,7 +99,6 @@ impl Host {
     }
 }
 
-#[async_trait]
 impl NestedTools for Host {
     fn list(&self) -> Vec<ToolSchema> {
         self.methods.lock().unwrap().push("tools.list".into());
@@ -109,22 +109,28 @@ impl NestedTools for Host {
         self.namespaces.clone()
     }
 
-    async fn call(&self, name: &str, input: Value) -> Result<Value, ToolError> {
-        self.methods.lock().unwrap().push(name.into());
-        (self.call)(name.into(), input).await
+    fn call<'a>(&'a self, name: &'a str, input: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            self.methods.lock().unwrap().push(name.into());
+            (self.call)(name.into(), input).await
+        })
     }
 
-    async fn workspace_state(&self) -> Result<Option<String>, ToolError> {
-        self.methods.lock().unwrap().push("workspace.state".into());
-        Ok(Some("rev-1".into()))
+    fn workspace_state<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+        Box::pin(async move {
+            self.methods.lock().unwrap().push("workspace.state".into());
+            Ok(Some("rev-1".into()))
+        })
     }
 
-    async fn run_agent(
-        &self,
+    fn run_agent<'a>(
+        &'a self,
         params: NestedAgentRunRequest,
-    ) -> Result<NestedAgentRunOutcome, ToolError> {
-        self.methods.lock().unwrap().push("agent.run".into());
-        (self.agent)(params).await
+    ) -> BoxFuture<'a, Result<NestedAgentRunOutcome, ToolError>> {
+        Box::pin(async move {
+            self.methods.lock().unwrap().push("agent.run".into());
+            (self.agent)(params).await
+        })
     }
 }
 

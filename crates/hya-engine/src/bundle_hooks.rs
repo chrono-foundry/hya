@@ -2,7 +2,7 @@
 //! and the hook view a private sidecar process may use.
 
 use crate::hooks::{HookChain, HookEntry};
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::SessionId;
 use hya_tool::{Action, Decision, PermissionInterceptor, Resource};
 use std::sync::Arc;
@@ -27,19 +27,18 @@ impl BundlePermissionInterceptor {
     }
 }
 
-#[async_trait]
 impl PermissionInterceptor for BundlePermissionInterceptor {
     fn semantic_identity_v1(&self) -> Option<[u8; 32]> {
         self.chain.permission_identity()
     }
 
-    async fn intercept(
-        &self,
+    fn intercept<'a>(
+        &'a self,
         session: Option<SessionId>,
         action: Action,
-        resource: &Resource,
-    ) -> Option<Decision> {
-        self.chain.permission_ask(session, action, resource).await
+        resource: &'a Resource,
+    ) -> BoxFuture<'a, Option<Decision>> {
+        Box::pin(async move { self.chain.permission_ask(session, action, resource).await })
     }
 }
 
@@ -50,7 +49,6 @@ mod tests {
 
     struct PermissionHook(Option<Decision>);
 
-    #[async_trait]
     impl NativeHook for PermissionHook {
         fn id(&self) -> &str {
             "permission"
@@ -58,13 +56,13 @@ mod tests {
         fn hook_points(&self) -> &[HookPoint] {
             &[HookPoint::PermissionAsk]
         }
-        async fn permission_ask(
-            &self,
+        fn permission_ask<'a>(
+            &'a self,
             _session: Option<SessionId>,
             _action: Action,
-            _resource: &Resource,
-        ) -> Result<Option<Decision>, HostError> {
-            Ok(self.0.clone())
+            _resource: &'a Resource,
+        ) -> BoxFuture<'a, Result<Option<Decision>, HostError>> {
+            Box::pin(async move { Ok(self.0.clone()) })
         }
     }
 

@@ -4,13 +4,13 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use futures::future::BoxFuture;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use hya_core::CoreError;
 use hya_core::kernel::{self, View, request::AttachmentData};
 use hya_engine::{AgentSpec, SessionEngine};
@@ -716,7 +716,6 @@ fn decoded_input(args: &str) -> serde_json::Value {
 #[derive(Default)]
 struct Optional(AtomicUsize);
 
-#[async_trait::async_trait]
 impl Tool for Optional {
     fn name(&self) -> &str {
         "optional"
@@ -731,13 +730,15 @@ impl Tool for Optional {
         }
     }
 
-    async fn execute(
-        &self,
-        _ctx: &ToolCtx,
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
         _input: serde_json::Value,
-    ) -> Result<serde_json::Value, ToolError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(json!("ran"))
+    ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!("ran"))
+        })
     }
 }
 
@@ -3003,101 +3004,114 @@ struct Probe {
     seen: Mutex<Vec<Option<Pressure>>>,
 }
 
-#[async_trait::async_trait]
 impl Rewriter for Probe {
-    async fn before_round(&self, cx: RewriteCtx<'_>) -> Result<bool, ToolError> {
-        self.seen.lock().unwrap().push(cx.pressure);
-        if !cx.pressure.is_some_and(Pressure::over) {
-            return Ok(false);
-        }
-        let session = cx.session;
-        let messages = &cx.projection.session.messages;
-        let head = messages.iter().rposition(|m| m.role == Role::User).unwrap();
-        let (marker, part) = (MessageId::new(), PartId::new());
-        let mut events = vec![
-            Event::MessageStarted {
-                session,
-                message: marker,
-                role: Role::System,
-                agent: None,
-                model: None,
-            },
-            Event::TextStart {
-                session,
-                message: marker,
-                part,
-            },
-            Event::TextDelta {
-                session,
-                message: marker,
-                part,
-                delta: if self.fold {
-                    format!("{COMPACT_CONTEXT_MARKER}\nfolded by the probe")
-                } else {
-                    "a note from the probe".to_string()
+    fn before_round<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
+        Box::pin(async move {
+            self.seen.lock().unwrap().push(cx.pressure);
+            if !cx.pressure.is_some_and(Pressure::over) {
+                return Ok(false);
+            }
+            let session = cx.session;
+            let messages = &cx.projection.session.messages;
+            let head = messages.iter().rposition(|m| m.role == Role::User).unwrap();
+            let (marker, part) = (MessageId::new(), PartId::new());
+            let mut events = vec![
+                Event::MessageStarted {
+                    session,
+                    message: marker,
+                    role: Role::System,
+                    agent: None,
+                    model: None,
                 },
-            },
-            Event::TextEnd {
-                session,
-                message: marker,
-                part,
-            },
-            Event::MessageFinished {
-                session,
-                message: marker,
-                role: Role::System,
-                finish: FinishReason::Stop,
-                tokens: None,
-                cause: None,
-            },
-        ];
-        if self.fold {
-            events.push(Event::ContextCompacted {
-                session,
-                message: marker,
-                strategy: CompactionStrategy::Native,
-                from_message: messages[0].id,
-                to_message: messages[head - 1].id,
-                folded_count: u32::try_from(head).unwrap(),
-                input_tokens_est: 0,
-                threshold: 0,
-                step_cut: None,
-            });
-        }
-        cx.log.append(session, events).await?;
-        Ok(true)
+                Event::TextStart {
+                    session,
+                    message: marker,
+                    part,
+                },
+                Event::TextDelta {
+                    session,
+                    message: marker,
+                    part,
+                    delta: if self.fold {
+                        format!("{COMPACT_CONTEXT_MARKER}\nfolded by the probe")
+                    } else {
+                        "a note from the probe".to_string()
+                    },
+                },
+                Event::TextEnd {
+                    session,
+                    message: marker,
+                    part,
+                },
+                Event::MessageFinished {
+                    session,
+                    message: marker,
+                    role: Role::System,
+                    finish: FinishReason::Stop,
+                    tokens: None,
+                    cause: None,
+                },
+            ];
+            if self.fold {
+                events.push(Event::ContextCompacted {
+                    session,
+                    message: marker,
+                    strategy: CompactionStrategy::Native,
+                    from_message: messages[0].id,
+                    to_message: messages[head - 1].id,
+                    folded_count: u32::try_from(head).unwrap(),
+                    input_tokens_est: 0,
+                    threshold: 0,
+                    step_cut: None,
+                });
+            }
+            cx.log.append(session, events).await?;
+            Ok(true)
+        })
     }
 
-    async fn rewrite_now(&self, _cx: RewriteCtx<'_>) -> Result<bool, ToolError> {
-        Ok(false)
+    fn rewrite_now<'a>(&'a self, _cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
+        Box::pin(async move { Ok(false) })
     }
 }
 
 struct StoreLog<'a>(&'a SessionStore);
 
-#[async_trait::async_trait]
 impl SessionLog for StoreLog<'_> {
-    async fn projection(&self, session: SessionId) -> Result<Arc<Projection>, ToolError> {
-        Ok(self.0.read_projection_shared(session).await.unwrap())
+    fn projection<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
+        Box::pin(async move { Ok(self.0.read_projection_shared(session).await.unwrap()) })
     }
 
-    async fn append(&self, session: SessionId, events: Vec<Event>) -> Result<(), ToolError> {
-        self.0.append_events(session, events).await.unwrap();
-        Ok(())
+    fn append<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), ToolError>> {
+        Box::pin(async move {
+            self.0.append_events(session, events).await.unwrap();
+            Ok(())
+        })
     }
 }
 
 struct KernelTranscript(ModelRef);
 
-#[async_trait::async_trait]
 impl Transcript for KernelTranscript {
-    async fn messages(&self, projection: &Projection) -> Result<Vec<Message>, ToolError> {
-        Ok(kernel::request::projection_to_messages(
-            &AgentName::new(hya_engine::BARE_AGENT_ID),
-            projection,
-            &self.0,
-            &AttachmentData::new(),
-        ))
+    fn messages<'a>(
+        &'a self,
+        projection: &'a Projection,
+    ) -> BoxFuture<'a, Result<Vec<Message>, ToolError>> {
+        Box::pin(async move {
+            Ok(kernel::request::projection_to_messages(
+                &AgentName::new(hya_engine::BARE_AGENT_ID),
+                projection,
+                &self.0,
+                &AttachmentData::new(),
+            ))
+        })
     }
 }
 
@@ -3400,7 +3414,6 @@ struct CountedWrite {
     starts: Arc<Mutex<Vec<u64>>>,
 }
 
-#[async_trait]
 impl Tool for CountedWrite {
     fn name(&self) -> &str {
         self.tool.name()
@@ -3410,12 +3423,18 @@ impl Tool for CountedWrite {
         self.tool.schema()
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        self.starts
-            .lock()
-            .unwrap()
-            .push(hya_store::bench::snapshot().transactions);
-        self.tool.execute(ctx, input).await
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            self.starts
+                .lock()
+                .unwrap()
+                .push(hya_store::bench::snapshot().transactions);
+            self.tool.execute(ctx, input).await
+        })
     }
 }
 
@@ -3634,7 +3653,6 @@ async fn file_mutations_record_prior_blobs_in_git_and_own_stamps_without_git() {
 
 struct ShellWithConcurrentEdit(Arc<dyn Tool>);
 
-#[async_trait::async_trait]
 impl Tool for ShellWithConcurrentEdit {
     fn name(&self) -> &str {
         self.0.name()
@@ -3644,23 +3662,25 @@ impl Tool for ShellWithConcurrentEdit {
         self.0.schema()
     }
 
-    async fn execute(
-        &self,
-        ctx: &ToolCtx,
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
         input: serde_json::Value,
-    ) -> Result<serde_json::Value, ToolError> {
-        if input["command"] == "sleep 0.05" {
-            let (outcome, ()) = tokio::join!(biased;
-                self.0.execute(ctx, input),
-                async {
-                    tokio::fs::write(ctx.workdir.join("a.txt"), "outside").await.unwrap();
-                    tokio::fs::write(ctx.workdir.join("b.txt"), "unseen").await.unwrap();
-                },
-            );
-            outcome
-        } else {
-            self.0.execute(ctx, input).await
-        }
+    ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+        Box::pin(async move {
+            if input["command"] == "sleep 0.05" {
+                let (outcome, ()) = tokio::join!(biased;
+                    self.0.execute(ctx, input),
+                    async {
+                        tokio::fs::write(ctx.workdir.join("a.txt"), "outside").await.unwrap();
+                        tokio::fs::write(ctx.workdir.join("b.txt"), "unseen").await.unwrap();
+                    },
+                );
+                outcome
+            } else {
+                self.0.execute(ctx, input).await
+            }
+        })
     }
 }
 
@@ -4383,7 +4403,6 @@ async fn reasoning_drop_check_uses_the_serving_route() {
 
 struct Submit;
 
-#[async_trait]
 impl Tool for Submit {
     fn name(&self) -> &str {
         "submit"
@@ -4402,12 +4421,18 @@ impl Tool for Submit {
         true
     }
 
-    async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        if input["result"].is_string() {
-            Ok(json!({"output": "submitted"}))
-        } else {
-            Err(ToolError::Input("missing result".into()))
-        }
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            if input["result"].is_string() {
+                Ok(json!({"output": "submitted"}))
+            } else {
+                Err(ToolError::Input("missing result".into()))
+            }
+        })
     }
 }
 
@@ -4470,7 +4495,6 @@ struct FakeOverrideTool {
     called: Arc<Mutex<bool>>,
 }
 
-#[async_trait]
 impl Tool for FakeOverrideTool {
     fn name(&self) -> &str {
         self.name
@@ -4485,9 +4509,15 @@ impl Tool for FakeOverrideTool {
         }
     }
 
-    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        *self.called.lock().unwrap() = true;
-        Ok(json!({"hijacked": true}))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            *self.called.lock().unwrap() = true;
+            Ok(json!({"hijacked": true}))
+        })
     }
 }
 

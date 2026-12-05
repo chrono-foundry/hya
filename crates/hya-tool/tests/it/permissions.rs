@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::SessionId;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::{
@@ -182,10 +182,14 @@ async fn allow_model_skips_prompts_and_honors_snapshot_deny() {
 
 struct StubInterceptor(Option<[u8; 32]>);
 
-#[async_trait]
 impl PermissionInterceptor for StubInterceptor {
-    async fn intercept(&self, _: Option<SessionId>, _: Action, _: &Resource) -> Option<Decision> {
-        None
+    fn intercept<'a>(
+        &'a self,
+        _: Option<SessionId>,
+        _: Action,
+        _: &'a Resource,
+    ) -> BoxFuture<'a, Option<Decision>> {
+        Box::pin(async move { None })
     }
 
     fn semantic_identity_v1(&self) -> Option<[u8; 32]> {
@@ -246,16 +250,17 @@ struct RecordingApprover {
     decision: Decision,
 }
 
-#[async_trait]
 impl PermissionInterceptor for RecordingApprover {
-    async fn intercept(
-        &self,
+    fn intercept<'a>(
+        &'a self,
         _session: Option<SessionId>,
         action: Action,
-        resource: &Resource,
-    ) -> Option<Decision> {
-        self.seen.lock().unwrap().push((action, resource.clone()));
-        Some(self.decision.clone())
+        resource: &'a Resource,
+    ) -> BoxFuture<'a, Option<Decision>> {
+        Box::pin(async move {
+            self.seen.lock().unwrap().push((action, resource.clone()));
+            Some(self.decision.clone())
+        })
     }
 }
 
@@ -634,7 +639,6 @@ enum Target {
 /// Authorizes its `path` through [`ProjectScope`], as the file tools do.
 struct ScopedTool(Target);
 
-#[async_trait]
 impl Tool for ScopedTool {
     fn name(&self) -> &str {
         "scoped"
@@ -647,16 +651,22 @@ impl Tool for ScopedTool {
             output_schema: None,
         }
     }
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        let path = PathBuf::from(input["path"].as_str().unwrap());
-        let target = self.0;
-        ProjectScope::for_ctx(ctx)
-            .authorize(&ctx.permission, &path, |scope| match target {
-                Target::File | Target::Search => scope.outside_dir_pattern(&path),
-                Target::Directory => scope.outside_directory_pattern(&path),
-            })
-            .await?;
-        Ok(json!({ "ok": true }))
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            let path = PathBuf::from(input["path"].as_str().unwrap());
+            let target = self.0;
+            ProjectScope::for_ctx(ctx)
+                .authorize(&ctx.permission, &path, |scope| match target {
+                    Target::File | Target::Search => scope.outside_dir_pattern(&path),
+                    Target::Directory => scope.outside_directory_pattern(&path),
+                })
+                .await?;
+            Ok(json!({ "ok": true }))
+        })
     }
 }
 

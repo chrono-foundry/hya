@@ -16,6 +16,7 @@
 //! approved directory never extends to its subdirectories or, through a
 //! literal `*` in a path, to its siblings (ADR-0026).
 
+use futures::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -485,7 +486,6 @@ pub enum GrantScope {
 ///
 /// Used by the plugin permission bridge. Returning `Some` short-circuits the
 /// interactive prompt; `None` defers to the host ask channel.
-#[async_trait::async_trait]
 pub trait PermissionInterceptor: Send + Sync {
     /// Optional digest mixed into [`PermissionPlane::semantic_identity_v1`].
     #[must_use]
@@ -494,12 +494,12 @@ pub trait PermissionInterceptor: Send + Sync {
     }
 
     /// Decide for this action/resource, or defer with `None`.
-    async fn intercept(
-        &self,
+    fn intercept<'a>(
+        &'a self,
         session: Option<SessionId>,
         action: Action,
-        resource: &Resource,
-    ) -> Option<Decision>;
+        resource: &'a Resource,
+    ) -> BoxFuture<'a, Option<Decision>>;
 }
 
 /// Opaque policy engine boundary backing [`PermissionPlane`].
@@ -573,7 +573,6 @@ struct PrependInterceptor {
     next: Arc<dyn PermissionInterceptor>,
 }
 
-#[async_trait::async_trait]
 impl PermissionInterceptor for PrependInterceptor {
     fn semantic_identity_v1(&self) -> Option<[u8; 32]> {
         let mut bytes = Vec::new();
@@ -583,20 +582,22 @@ impl PermissionInterceptor for PrependInterceptor {
         Some(Sha256::digest(bytes).into())
     }
 
-    async fn intercept(
-        &self,
+    fn intercept<'a>(
+        &'a self,
         session: Option<SessionId>,
         action: Action,
-        resource: &Resource,
-    ) -> Option<Decision> {
-        match self
-            .first
-            .intercept(session, action.clone(), resource)
-            .await
-        {
-            Some(decision) => Some(decision),
-            None => self.next.intercept(session, action, resource).await,
-        }
+        resource: &'a Resource,
+    ) -> BoxFuture<'a, Option<Decision>> {
+        Box::pin(async move {
+            match self
+                .first
+                .intercept(session, action.clone(), resource)
+                .await
+            {
+                Some(decision) => Some(decision),
+                None => self.next.intercept(session, action, resource).await,
+            }
+        })
     }
 }
 
@@ -1691,15 +1692,14 @@ mod tests {
 
     struct AlwaysInterceptor(Option<Decision>);
 
-    #[async_trait::async_trait]
     impl PermissionInterceptor for AlwaysInterceptor {
-        async fn intercept(
-            &self,
+        fn intercept<'a>(
+            &'a self,
             _session: Option<SessionId>,
             _action: Action,
-            _resource: &Resource,
-        ) -> Option<Decision> {
-            self.0.clone()
+            _resource: &'a Resource,
+        ) -> BoxFuture<'a, Option<Decision>> {
+            Box::pin(async move { self.0.clone() })
         }
     }
 

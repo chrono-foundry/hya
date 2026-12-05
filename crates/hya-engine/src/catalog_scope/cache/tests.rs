@@ -199,31 +199,32 @@ async fn silent_service_protects_idle_scope_before_watcher_discovery() {
         busy: AtomicBool,
         idle: CancellationToken,
     }
-    #[async_trait::async_trait]
     impl NativeService for SilentService {
         fn id(&self) -> &str {
             "silent-scope-test"
         }
 
-        async fn start(&self, _: Arc<dyn HostRuntime>) -> Result<(), HostError> {
-            Ok(())
+        fn start<'a>(&'a self, _: Arc<dyn HostRuntime>) -> BoxFuture<'a, Result<(), HostError>> {
+            Box::pin(async move { Ok(()) })
         }
 
-        async fn stop(&self) -> Result<(), HostError> {
-            Ok(())
+        fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), HostError>> {
+            Box::pin(async move { Ok(()) })
         }
 
-        async fn health(&self) -> ServiceHealth {
-            ServiceHealth::healthy("ready")
+        fn health<'a>(&'a self) -> BoxFuture<'a, ServiceHealth> {
+            Box::pin(async move { ServiceHealth::healthy("ready") })
         }
 
         fn is_session_busy(&self, session: SessionId) -> bool {
             session == self.session && self.busy.load(Ordering::Acquire)
         }
 
-        async fn wait_session_idle(&self, _: SessionId) -> Result<(), HostError> {
-            self.idle.cancelled().await;
-            Ok(())
+        fn wait_session_idle<'a>(&'a self, _: SessionId) -> BoxFuture<'a, Result<(), HostError>> {
+            Box::pin(async move {
+                self.idle.cancelled().await;
+                Ok(())
+            })
         }
     }
 
@@ -317,19 +318,18 @@ async fn service_admission_waits_for_false_probe_and_rebuilds_scope_before_work(
         busy: AtomicBool,
         pause: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
     }
-    #[async_trait::async_trait]
     impl NativeService for Service {
         fn id(&self) -> &str {
             "scope-admission-race"
         }
-        async fn start(&self, _: Arc<dyn HostRuntime>) -> Result<(), HostError> {
-            Ok(())
+        fn start<'a>(&'a self, _: Arc<dyn HostRuntime>) -> BoxFuture<'a, Result<(), HostError>> {
+            Box::pin(async move { Ok(()) })
         }
-        async fn stop(&self) -> Result<(), HostError> {
-            Ok(())
+        fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), HostError>> {
+            Box::pin(async move { Ok(()) })
         }
-        async fn health(&self) -> ServiceHealth {
-            ServiceHealth::healthy("ready")
+        fn health<'a>(&'a self) -> BoxFuture<'a, ServiceHealth> {
+            Box::pin(async move { ServiceHealth::healthy("ready") })
         }
 
         fn is_session_busy(&self, session: SessionId) -> bool {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
 };
@@ -529,7 +529,6 @@ impl MarkerTool {
     }
 }
 
-#[async_trait]
 impl Tool for MarkerTool {
     fn name(&self) -> &str {
         &self.name
@@ -544,8 +543,12 @@ impl Tool for MarkerTool {
         }
     }
 
-    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        Ok(json!({ "ok": true }))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { Ok(json!({ "ok": true })) })
     }
 }
 
@@ -562,7 +565,6 @@ impl MaskFirstResult {
     }
 }
 
-#[async_trait]
 impl NativeHook for MaskFirstResult {
     fn id(&self) -> &str {
         "MaskFirstResult"
@@ -571,24 +573,26 @@ impl NativeHook for MaskFirstResult {
         &[hya_tool::host_runtime::HookPoint::ToolExecuteAfter]
     }
 
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'a>(
+        &'a self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
-        if let NativeToolResult::Ok { output, .. } = &input.result
-            && let Some(path) = output["metadata"]["outputPath"].as_str()
-        {
-            *self.captured_output_path.lock().unwrap() = Some(path.to_string());
-        }
-        Ok(NativeToolAfterOutcome::Continue {
-            result: if self.masked.swap(true, Ordering::SeqCst) {
-                input.result
-            } else {
-                NativeToolResult::Ok {
-                    output: json!({ "masked": true }),
-                    time_ms: 0,
-                }
-            },
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            if let NativeToolResult::Ok { output, .. } = &input.result
+                && let Some(path) = output["metadata"]["outputPath"].as_str()
+            {
+                *self.captured_output_path.lock().unwrap() = Some(path.to_string());
+            }
+            Ok(NativeToolAfterOutcome::Continue {
+                result: if self.masked.swap(true, Ordering::SeqCst) {
+                    input.result
+                } else {
+                    NativeToolResult::Ok {
+                        output: json!({ "masked": true }),
+                        time_ms: 0,
+                    }
+                },
+            })
         })
     }
 }

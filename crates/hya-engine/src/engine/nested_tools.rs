@@ -127,47 +127,7 @@ impl NestedTools for TurnNestedTools {
             .collect()
     }
 
-    fn call<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        name: &'life1 str,
-        input: Value,
-    ) -> BoxFuture<'async_trait, Result<Value, ToolError>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-    {
-        self.run_call(name, input)
-    }
-
-    /// `"<session>:<file revision>"` after reconciling the session's record
-    /// under the turn's actor claim. Stamps of earlier nested calls are not in
-    /// the log yet; they count as known so they are not reported as external.
-    fn workspace_state<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> BoxFuture<'async_trait, Result<Option<String>, ToolError>>
-    where
-        'life0: 'async_trait,
-    {
-        self.workspace_revision()
-    }
-
-    fn run_agent<'life0, 'async_trait>(
-        &'life0 self,
-        request: NestedAgentRunRequest,
-    ) -> BoxFuture<'async_trait, Result<NestedAgentRunOutcome, ToolError>>
-    where
-        'life0: 'async_trait,
-    {
-        self.run_child_agent(request)
-    }
-}
-
-impl TurnNestedTools {
-    fn run_call<'a>(
-        &'a self,
-        name: &'a str,
-        input: Value,
-    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+    fn call<'a>(&'a self, name: &'a str, input: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
             let resolved = self
                 .resources
@@ -465,7 +425,10 @@ impl TurnNestedTools {
         })
     }
 
-    fn workspace_revision<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+    /// `"<session>:<file revision>"` after reconciling the session's record
+    /// under the turn's actor claim. Stamps of earlier nested calls are not in
+    /// the log yet; they count as known so they are not reported as external.
+    fn workspace_state<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
         Box::pin(async move {
             let pending = self.stamps.lock().await.clone();
             let emit = super::stream_round::TurnEmit::new(
@@ -483,7 +446,7 @@ impl TurnNestedTools {
         })
     }
 
-    fn run_child_agent<'a>(
+    fn run_agent<'a>(
         &'a self,
         request: NestedAgentRunRequest,
     ) -> BoxFuture<'a, Result<NestedAgentRunOutcome, ToolError>> {
@@ -719,7 +682,6 @@ mod tests {
 
     struct DummyTaskTool;
 
-    #[async_trait::async_trait]
     impl Tool for DummyTaskTool {
         fn name(&self) -> &str {
             "task"
@@ -734,8 +696,12 @@ mod tests {
             }
         }
 
-        async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-            Ok(json!({}))
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            _input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move { Ok(json!({})) })
         }
     }
 
@@ -810,7 +776,6 @@ mod tests {
         release_first: Notify,
     }
 
-    #[async_trait::async_trait]
     impl Tool for BlockingTool {
         fn name(&self) -> &str {
             "probe_effects"
@@ -825,20 +790,26 @@ mod tests {
             }
         }
 
-        async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-            if input["write"] == true {
-                std::fs::write(
-                    ctx.workdir.join(input["path"].as_str().unwrap()),
-                    b"updated",
-                )?;
-            }
-            if input["first"] == true {
-                self.first_entered.notify_one();
-                self.release_first.notified().await;
-            } else {
-                self.second_entered.notify_one();
-            }
-            Ok(Value::Null)
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                if input["write"] == true {
+                    std::fs::write(
+                        ctx.workdir.join(input["path"].as_str().unwrap()),
+                        b"updated",
+                    )?;
+                }
+                if input["first"] == true {
+                    self.first_entered.notify_one();
+                    self.release_first.notified().await;
+                } else {
+                    self.second_entered.notify_one();
+                }
+                Ok(Value::Null)
+            })
         }
     }
 

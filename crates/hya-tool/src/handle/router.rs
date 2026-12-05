@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{ActorClaim, SessionId};
 use serde_json::Value;
 
@@ -43,7 +43,6 @@ pub struct DynamicUriContent {
 }
 
 /// Async handler for a non-internal URI scheme registered on [`HandleRouter`].
-#[async_trait]
 pub trait DynamicUriHandler: Send + Sync {
     /// URI scheme token before `://` (e.g. `"custom"`).
     fn scheme(&self) -> &str;
@@ -54,20 +53,20 @@ pub trait DynamicUriHandler: Send + Sync {
     }
 
     /// Resolve a full URI reference (e.g. `custom://item/1`).
-    async fn read(
-        &self,
-        ctx: DynamicUriCtx<'_>,
-        uri: &str,
-    ) -> Result<DynamicUriContent, HandleError>;
+    fn read<'a>(
+        &'a self,
+        ctx: DynamicUriCtx<'a>,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<DynamicUriContent, HandleError>>;
 
     /// Write content to a URI reference when [`DynamicUriHandler::writable`] is `true`.
-    async fn write(
-        &self,
-        _ctx: DynamicUriCtx<'_>,
-        _uri: &str,
-        _content: &str,
-    ) -> Result<Value, HandleError> {
-        Err(HandleError::SchemeNotWritable(self.scheme().to_string()))
+    fn write<'a>(
+        &'a self,
+        _ctx: DynamicUriCtx<'a>,
+        _uri: &'a str,
+        _content: &'a str,
+    ) -> BoxFuture<'a, Result<Value, HandleError>> {
+        Box::pin(async move { Err(HandleError::SchemeNotWritable(self.scheme().to_string())) })
     }
 }
 

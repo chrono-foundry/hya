@@ -99,7 +99,7 @@ fn resolve_toml_judge(judge: &CodeJudgeConfig) -> anyhow::Result<JudgeConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
+    use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
     use hya_tool::{
         NestedAgentRunOutcome, NestedAgentRunRequest, NestedToolPlane, NestedTools,
@@ -141,7 +141,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl NestedTools for MockNested {
         fn list(&self) -> Vec<ToolSchema> {
             vec![ToolSchema {
@@ -156,31 +155,39 @@ mod tests {
             }]
         }
 
-        async fn call(&self, name: &str, input: Value) -> Result<Value, ToolError> {
-            self.calls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((name.to_string(), input.clone()));
-            Ok(json!({ "echoed": input }))
+        fn call<'a>(
+            &'a self,
+            name: &'a str,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((name.to_string(), input.clone()));
+                Ok(json!({ "echoed": input }))
+            })
         }
 
-        async fn workspace_state(&self) -> Result<Option<String>, ToolError> {
-            Ok(Some("rev-test".into()))
+        fn workspace_state<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+            Box::pin(async move { Ok(Some("rev-test".into())) })
         }
 
-        async fn run_agent(
-            &self,
+        fn run_agent<'a>(
+            &'a self,
             request: NestedAgentRunRequest,
-        ) -> Result<NestedAgentRunOutcome, ToolError> {
-            self.agent_runs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(request);
-            Ok(NestedAgentRunOutcome {
-                handle: "hysec_child".into(),
-                session: "hysec_child".into(),
-                status: "done".into(),
-                report: "worker finished".into(),
+        ) -> BoxFuture<'a, Result<NestedAgentRunOutcome, ToolError>> {
+            Box::pin(async move {
+                self.agent_runs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(request);
+                Ok(NestedAgentRunOutcome {
+                    handle: "hysec_child".into(),
+                    session: "hysec_child".into(),
+                    status: "done".into(),
+                    report: "worker finished".into(),
+                })
             })
         }
     }

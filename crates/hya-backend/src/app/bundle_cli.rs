@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_bundle::{
     ApiScope, BuiltinBundleSelection, Bundle, BundleCatalog, CliCommand, PreparedCatalog,
     PreparedRuntimeKind,
@@ -444,32 +444,35 @@ struct ReadOnlyCliHostRuntime {
     snapshot: ScopeCatalogSnapshot,
 }
 
-#[async_trait]
 impl HostRuntime for ReadOnlyCliHostRuntime {
-    async fn get_bundle(&self, id: &str) -> Result<Option<Bundle>, HostError> {
-        Ok(self
-            .snapshot
-            .bundles
-            .iter()
-            .find(|bundle| bundle.identity().id == id)
-            .cloned())
+    fn get_bundle<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Bundle>, HostError>> {
+        Box::pin(async move {
+            Ok(self
+                .snapshot
+                .bundles
+                .iter()
+                .find(|bundle| bundle.identity().id == id)
+                .cloned())
+        })
     }
 
-    async fn bundle_config(&self, bundle_id: &str) -> Result<Value, HostError> {
-        crate::app::bundle_config::BundleConfigResolver::new(
-            self.config_file.clone(),
-            Default::default(),
-        )
-        .read(bundle_id)
-        .map_err(|error| HostError::InvalidInput(format!("{error:#}")))
+    fn bundle_config<'a>(&'a self, bundle_id: &'a str) -> BoxFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move {
+            crate::app::bundle_config::BundleConfigResolver::new(
+                self.config_file.clone(),
+                Default::default(),
+            )
+            .read(bundle_id)
+            .map_err(|error| HostError::InvalidInput(format!("{error:#}")))
+        })
     }
 
-    async fn resolve_scope_catalog(
-        &self,
+    fn resolve_scope_catalog<'a>(
+        &'a self,
         _session: Option<SessionId>,
-        _directory: Option<&Path>,
-    ) -> Result<ScopeCatalogSnapshot, HostError> {
-        Ok(self.snapshot.clone())
+        _directory: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<ScopeCatalogSnapshot, HostError>> {
+        Box::pin(async move { Ok(self.snapshot.clone()) })
     }
 }
 

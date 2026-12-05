@@ -1,4 +1,4 @@
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::tool::obj_schema;
 use hya_tool::{Tool, ToolCtx, ToolError};
@@ -18,7 +18,6 @@ pub(in crate::kernel) fn check(input: &Value) -> Result<(), ToolError> {
     }
 }
 
-#[async_trait]
 impl Tool for Rewrite {
     fn name(&self) -> &str {
         super::REWRITE
@@ -33,9 +32,15 @@ impl Tool for Rewrite {
         )
     }
 
-    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        Err(ToolError::Other(
-            "rewrite runs only inside the kernel loop".to_string(),
-        ))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            Err(ToolError::Other(
+                "rewrite runs only inside the kernel loop".to_string(),
+            ))
+        })
     }
 }

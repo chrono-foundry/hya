@@ -5,6 +5,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use futures::future::BoxFuture;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -126,7 +127,6 @@ struct Approver {
     seen: Arc<Mutex<Vec<NativePermissionApproveInput>>>,
 }
 
-#[async_trait]
 impl NativeHook for Approver {
     fn id(&self) -> &str {
         "Approver"
@@ -135,13 +135,15 @@ impl NativeHook for Approver {
         &[hya_tool::host_runtime::HookPoint::PermissionApprove]
     }
 
-    async fn permission_approve(
-        &self,
+    fn permission_approve<'a>(
+        &'a self,
         input: NativePermissionApproveInput,
-    ) -> Result<Option<Decision>, hya_tool::host_runtime::HostError> {
-        let allow = input.resource == hya_tool::Resource::Command("printf ok".into());
-        self.seen.lock().unwrap().push(input);
-        Ok(allow.then_some(Decision::AllowOnce))
+    ) -> BoxFuture<'a, Result<Option<Decision>, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            let allow = input.resource == hya_tool::Resource::Command("printf ok".into());
+            self.seen.lock().unwrap().push(input);
+            Ok(allow.then_some(Decision::AllowOnce))
+        })
     }
 }
 
@@ -554,7 +556,6 @@ impl Provider for RequestCaptureProvider {
 /// human can answer, as a bundle's `tool.visibility` hook would.
 struct HideHumanAnswerToolsWhenAlone;
 
-#[async_trait]
 impl NativeHook for HideHumanAnswerToolsWhenAlone {
     fn id(&self) -> &str {
         "test.hide-human-answer-tools"
@@ -564,16 +565,18 @@ impl NativeHook for HideHumanAnswerToolsWhenAlone {
         &[hya_tool::host_runtime::HookPoint::ToolVisibility]
     }
 
-    async fn tool_visibility(
-        &self,
+    fn tool_visibility<'a>(
+        &'a self,
         input: ToolVisibilityInput,
-    ) -> Result<ToolVisibilityOutcome, hya_tool::host_runtime::HostError> {
-        Ok(if input.interactive {
-            ToolVisibilityOutcome::Preserve
-        } else {
-            ToolVisibilityOutcome::Hide {
-                tools: vec!["ask_user".to_string(), "plan_exit".to_string()],
-            }
+    ) -> BoxFuture<'a, Result<ToolVisibilityOutcome, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            Ok(if input.interactive {
+                ToolVisibilityOutcome::Preserve
+            } else {
+                ToolVisibilityOutcome::Hide {
+                    tools: vec!["ask_user".to_string(), "plan_exit".to_string()],
+                }
+            })
         })
     }
 }
@@ -682,7 +685,6 @@ async fn tool_filtering_base_tools_gpt_patch_websearch_human_and_variants() {
 }
 
 struct Nester;
-#[async_trait]
 impl Tool for Nester {
     fn name(&self) -> &str {
         "nester"
@@ -695,38 +697,43 @@ impl Tool for Nester {
             output_schema: None,
         }
     }
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        let listed: Vec<_> = ctx
-            .nested
-            .list()
-            .into_iter()
-            .map(|s| s.name.to_string())
-            .collect();
-        let outcome = match ctx
-            .nested
-            .call(
-                input["name"].as_str().unwrap_or_default(),
-                input["input"].clone(),
-            )
-            .await
-        {
-            Ok(output) => json!({ "ok": output }),
-            Err(error) => {
-                let kind = match &error {
-                    ToolError::Permission(_) => "permission",
-                    ToolError::Input(_) => "input",
-                    ToolError::Other(_) => "other",
-                    _ => "unexpected",
-                };
-                json!({ "error": { "kind": kind, "message": error.to_string() } })
-            }
-        };
-        Ok(json!({ "listed": listed, "outcome": outcome }))
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            let listed: Vec<_> = ctx
+                .nested
+                .list()
+                .into_iter()
+                .map(|s| s.name.to_string())
+                .collect();
+            let outcome = match ctx
+                .nested
+                .call(
+                    input["name"].as_str().unwrap_or_default(),
+                    input["input"].clone(),
+                )
+                .await
+            {
+                Ok(output) => json!({ "ok": output }),
+                Err(error) => {
+                    let kind = match &error {
+                        ToolError::Permission(_) => "permission",
+                        ToolError::Input(_) => "input",
+                        ToolError::Other(_) => "other",
+                        _ => "unexpected",
+                    };
+                    json!({ "error": { "kind": kind, "message": error.to_string() } })
+                }
+            };
+            Ok(json!({ "listed": listed, "outcome": outcome }))
+        })
     }
 }
 
 struct Probe;
-#[async_trait]
 impl Tool for Probe {
     fn name(&self) -> &str {
         "probe"
@@ -739,13 +746,16 @@ impl Tool for Probe {
             output_schema: None,
         }
     }
-    async fn execute(&self, ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        Ok(json!({ "connected": ctx.nested.is_connected() }))
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { Ok(json!({ "connected": ctx.nested.is_connected() })) })
     }
 }
 
 struct Stater;
-#[async_trait]
 impl Tool for Stater {
     fn name(&self) -> &str {
         "stater"
@@ -758,18 +768,24 @@ impl Tool for Stater {
             output_schema: None,
         }
     }
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        ctx.nested
-            .call(
-                "write",
-                json!({ "path": input["write"], "content": "nested\n" }),
-            )
-            .await?;
-        let first = ctx.nested.workspace_state().await?;
-        let second = ctx.nested.workspace_state().await?;
-        std::fs::write(input["outside"].as_str().unwrap(), "outside\n").unwrap();
-        let third = ctx.nested.workspace_state().await?;
-        Ok(json!([first, second, third]))
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            ctx.nested
+                .call(
+                    "write",
+                    json!({ "path": input["write"], "content": "nested\n" }),
+                )
+                .await?;
+            let first = ctx.nested.workspace_state().await?;
+            let second = ctx.nested.workspace_state().await?;
+            std::fs::write(input["outside"].as_str().unwrap(), "outside\n").unwrap();
+            let third = ctx.nested.workspace_state().await?;
+            Ok(json!([first, second, third]))
+        })
     }
 }
 
@@ -1020,7 +1036,6 @@ struct FormatAfterWrite {
     workdir: std::path::PathBuf,
 }
 
-#[async_trait]
 impl NativeHook for FormatAfterWrite {
     fn id(&self) -> &str {
         "test.format-after-write"
@@ -1030,17 +1045,19 @@ impl NativeHook for FormatAfterWrite {
         &[hya_tool::host_runtime::HookPoint::ToolExecuteAfter]
     }
 
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'a>(
+        &'a self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
-        if input.tool == "write" && matches!(input.result, NativeToolResult::Ok { .. }) {
-            let path = self.workdir.join(input.input["path"].as_str().unwrap());
-            let text = std::fs::read_to_string(&path).unwrap();
-            std::fs::write(&path, format!("{FORMATTED_HEADER}{text}")).unwrap();
-        }
-        Ok(NativeToolAfterOutcome::Continue {
-            result: input.result,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            if input.tool == "write" && matches!(input.result, NativeToolResult::Ok { .. }) {
+                let path = self.workdir.join(input.input["path"].as_str().unwrap());
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, format!("{FORMATTED_HEADER}{text}")).unwrap();
+            }
+            Ok(NativeToolAfterOutcome::Continue {
+                result: input.result,
+            })
         })
     }
 }
@@ -1208,7 +1225,6 @@ impl CompactionTestHook {
     }
 }
 
-#[async_trait]
 impl NativeHook for CompactionTestHook {
     fn id(&self) -> &str {
         "CompactionTestHook"
@@ -1222,53 +1238,61 @@ impl NativeHook for CompactionTestHook {
         ]
     }
 
-    async fn compaction_before(
-        &self,
+    fn compaction_before<'a>(
+        &'a self,
         input: NativeCompactionBeforeInput,
-    ) -> Result<NativeCompactionDecision, hya_tool::host_runtime::HostError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("compaction.before:{:?}", input.trigger));
-        Ok(self
-            .decisions
-            .lock()
-            .unwrap()
-            .pop()
-            .unwrap_or(NativeCompactionDecision::Proceed))
+    ) -> BoxFuture<'a, Result<NativeCompactionDecision, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("compaction.before:{:?}", input.trigger));
+            Ok(self
+                .decisions
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or(NativeCompactionDecision::Proceed))
+        })
     }
 
-    async fn compaction_after(
-        &self,
+    fn compaction_after<'a>(
+        &'a self,
         input: NativeCompactionAfterInput,
-    ) -> Result<(), hya_tool::host_runtime::HostError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("compaction.after:{}", input.summary_tokens));
-        Ok(())
+    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("compaction.after:{}", input.summary_tokens));
+            Ok(())
+        })
     }
 
-    async fn session_start(
-        &self,
+    fn session_start<'a>(
+        &'a self,
         input: hya_engine::hooks::NativeSessionLifecycleInput,
-    ) -> Result<(), hya_tool::host_runtime::HostError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("session.start:{}", input.session));
-        Ok(())
+    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("session.start:{}", input.session));
+            Ok(())
+        })
     }
 
-    async fn session_end(
-        &self,
+    fn session_end<'a>(
+        &'a self,
         input: hya_engine::hooks::NativeSessionLifecycleInput,
-    ) -> Result<(), hya_tool::host_runtime::HostError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("session.end:{}", input.session));
-        Ok(())
+    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("session.end:{}", input.session));
+            Ok(())
+        })
     }
 }
 

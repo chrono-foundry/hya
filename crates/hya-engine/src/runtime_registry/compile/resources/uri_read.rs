@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::{Tool, ToolCtx, ToolError, ToolResultPolicy};
 use serde_json::{Value, json};
@@ -30,7 +30,6 @@ impl UriReadTool {
     }
 }
 
-#[async_trait]
 impl Tool for UriReadTool {
     fn name(&self) -> &str {
         "read"
@@ -65,24 +64,30 @@ impl Tool for UriReadTool {
         self.inner.result_policy()
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        let path = input
-            .get("path")
-            .or_else(|| input.get("filePath"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        let registered = path
-            .split_once("://")
-            .is_some_and(|(scheme, _)| self.schemes.contains_key(scheme));
-        if !registered {
-            return Err(ToolError::Input(format!(
-                "`{path}` is not a URI this agent can read: its `read` serves only {} and has no \
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            let path = input
+                .get("path")
+                .or_else(|| input.get("filePath"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            let registered = path
+                .split_once("://")
+                .is_some_and(|(scheme, _)| self.schemes.contains_key(scheme));
+            if !registered {
+                return Err(ToolError::Input(format!(
+                    "`{path}` is not a URI this agent can read: its `read` serves only {} and has no \
                  file access",
-                self.scheme_list()
-            )));
-        }
-        self.inner.execute(ctx, json!({ "path": path })).await
+                    self.scheme_list()
+                )));
+            }
+            self.inner.execute(ctx, json!({ "path": path })).await
+        })
     }
 }
 
@@ -95,7 +100,6 @@ mod tests {
     /// Returns the path it was asked to read.
     struct Echo;
 
-    #[async_trait]
     impl Tool for Echo {
         fn name(&self) -> &str {
             "read"
@@ -108,8 +112,12 @@ mod tests {
                 output_schema: None,
             }
         }
-        async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-            Ok(input["path"].clone())
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move { Ok(input["path"].clone()) })
         }
     }
 

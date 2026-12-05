@@ -1,3 +1,4 @@
+use futures::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, Weak};
@@ -296,55 +297,56 @@ struct Driver {
     name: String,
 }
 
-#[async_trait]
 impl NativeDriver for Driver {
     fn name(&self) -> &str {
         &self.name
     }
 
-    async fn run(
-        &self,
+    fn run<'a>(
+        &'a self,
         request: DriverRequest,
         cancel: CancellationToken,
-    ) -> Result<DriverReport, HostError> {
-        let mut packet = Packet::new(b::RunRequest {
-            handle: self.handle,
-            session: request.session.to_string(),
-            agent: request.agent.map(|agent| agent.to_string()),
-            model: request
-                .model
-                .as_ref()
-                .map(|model| {
-                    let (provider, name) = model
-                        .as_str()
-                        .split_once('/')
-                        .filter(|(provider, name)| !provider.is_empty() && !name.is_empty())
-                        .ok_or_else(|| {
-                            HostError::InvalidInput(format!(
-                                "driver model `{model}` must have the form provider/model"
-                            ))
-                        })?;
-                    Ok::<_, HostError>(w::ModelRef {
-                        provider: provider.into(),
-                        model: name.into(),
-                        reasoning: None,
+    ) -> BoxFuture<'a, Result<DriverReport, HostError>> {
+        Box::pin(async move {
+            let mut packet = Packet::new(b::RunRequest {
+                handle: self.handle,
+                session: request.session.to_string(),
+                agent: request.agent.map(|agent| agent.to_string()),
+                model: request
+                    .model
+                    .as_ref()
+                    .map(|model| {
+                        let (provider, name) = model
+                            .as_str()
+                            .split_once('/')
+                            .filter(|(provider, name)| !provider.is_empty() && !name.is_empty())
+                            .ok_or_else(|| {
+                                HostError::InvalidInput(format!(
+                                    "driver model `{model}` must have the form provider/model"
+                                ))
+                            })?;
+                        Ok::<_, HostError>(w::ModelRef {
+                            provider: provider.into(),
+                            model: name.into(),
+                            reasoning: None,
+                        })
                     })
-                })
-                .transpose()?,
-            workdir: request.workdir.as_os_str().as_bytes().to_vec(),
-            args: None,
-            read_only: false,
-        });
-        packet.message.args = attach_json(&mut packet, &request.args)?;
-        let reply = self
-            .peer
-            .call(driver::RUN, packet, Some(request.session), Some(&cancel))
-            .await?
-            .message;
-        Ok(DriverReport {
-            stdout: reply.stdout,
-            stderr: reply.stderr,
-            exit_code: reply.exit_code,
+                    .transpose()?,
+                workdir: request.workdir.as_os_str().as_bytes().to_vec(),
+                args: None,
+                read_only: false,
+            });
+            packet.message.args = attach_json(&mut packet, &request.args)?;
+            let reply = self
+                .peer
+                .call(driver::RUN, packet, Some(request.session), Some(&cancel))
+                .await?
+                .message;
+            Ok(DriverReport {
+                stdout: reply.stdout,
+                stderr: reply.stderr,
+                exit_code: reply.exit_code,
+            })
         })
     }
 }
@@ -439,7 +441,6 @@ impl Uri {
     }
 }
 
-#[async_trait]
 impl DynamicUriHandler for Uri {
     fn scheme(&self) -> &str {
         &self.descriptor.scheme
@@ -449,23 +450,25 @@ impl DynamicUriHandler for Uri {
         self.descriptor.writable
     }
 
-    async fn read(
-        &self,
-        ctx: DynamicUriCtx<'_>,
-        uri: &str,
-    ) -> Result<DynamicUriContent, HandleError> {
-        Uri::read(self, ctx, uri).await.map_err(handle_error)
+    fn read<'a>(
+        &'a self,
+        ctx: DynamicUriCtx<'a>,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<DynamicUriContent, HandleError>> {
+        Box::pin(async move { Uri::read(self, ctx, uri).await.map_err(handle_error) })
     }
 
-    async fn write(
-        &self,
-        ctx: DynamicUriCtx<'_>,
-        uri: &str,
-        content: &str,
-    ) -> Result<Value, HandleError> {
-        Uri::write(self, ctx, uri, content)
-            .await
-            .map_err(handle_error)
+    fn write<'a>(
+        &'a self,
+        ctx: DynamicUriCtx<'a>,
+        uri: &'a str,
+        content: &'a str,
+    ) -> BoxFuture<'a, Result<Value, HandleError>> {
+        Box::pin(async move {
+            Uri::write(self, ctx, uri, content)
+                .await
+                .map_err(handle_error)
+        })
     }
 }
 

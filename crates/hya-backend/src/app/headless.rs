@@ -51,28 +51,29 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    use async_trait::async_trait;
+    use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
     use hya_provider::{DevProvider, ProviderRouter};
     use serde_json::json;
 
     struct ProbingDriver;
 
-    #[async_trait]
     impl NativeDriver for ProbingDriver {
         fn name(&self) -> &str {
             "probe"
         }
 
-        async fn run(
-            &self,
+        fn run<'a>(
+            &'a self,
             _request: DriverRequest,
             _cancel: CancellationToken,
-        ) -> Result<DriverReport, HostError> {
-            Ok(DriverReport {
-                stdout: "ran".into(),
-                stderr: String::new(),
-                exit_code: 0,
+        ) -> BoxFuture<'a, Result<DriverReport, HostError>> {
+            Box::pin(async move {
+                Ok(DriverReport {
+                    stdout: "ran".into(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                })
             })
         }
     }

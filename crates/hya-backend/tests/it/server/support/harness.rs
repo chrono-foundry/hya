@@ -2,6 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, dead_code)]
 
+use futures::future::BoxFuture;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -171,7 +172,6 @@ pub fn default_agent(workdir: PathBuf) -> Arc<AgentSpec> {
 #[derive(Default)]
 pub struct DirectShellStandIn;
 
-#[async_trait]
 impl hya_engine::NativeHook for DirectShellStandIn {
     fn id(&self) -> &str {
         "direct-shell-stand-in"
@@ -179,18 +179,25 @@ impl hya_engine::NativeHook for DirectShellStandIn {
     fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
         &[hya_tool::host_runtime::HookPoint::CommandExecuteBefore]
     }
-    async fn command_execute_before(
-        &self,
+    fn command_execute_before<'a>(
+        &'a self,
         input: hya_tool::host_runtime::NativeCommandBeforeInput,
-    ) -> Result<hya_tool::host_runtime::NativeCommandBeforeOutcome, hya_tool::host_runtime::HostError>
-    {
-        use hya_tool::host_runtime::NativeCommandBeforeOutcome;
-        if input.command != hya_tool::host_runtime::SHELL_COMMAND {
-            return Ok(NativeCommandBeforeOutcome::Continue { text: input.text });
-        }
-        Ok(NativeCommandBeforeOutcome::ExecuteUserTool {
-            tool: "bash".to_owned(),
-            input: json!({ "command": input.text }),
+    ) -> BoxFuture<
+        'a,
+        Result<
+            hya_tool::host_runtime::NativeCommandBeforeOutcome,
+            hya_tool::host_runtime::HostError,
+        >,
+    > {
+        Box::pin(async move {
+            use hya_tool::host_runtime::NativeCommandBeforeOutcome;
+            if input.command != hya_tool::host_runtime::SHELL_COMMAND {
+                return Ok(NativeCommandBeforeOutcome::Continue { text: input.text });
+            }
+            Ok(NativeCommandBeforeOutcome::ExecuteUserTool {
+                tool: "bash".to_owned(),
+                input: json!({ "command": input.text }),
+            })
         })
     }
 }

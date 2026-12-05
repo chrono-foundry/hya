@@ -1,3 +1,4 @@
+use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -414,21 +415,22 @@ impl LivePermissionAsk {
     }
 }
 
-#[async_trait::async_trait]
 impl hya_tool::PermissionInterceptor for LivePermissionAsk {
     fn semantic_identity_v1(&self) -> Option<[u8; 32]> {
         self.interceptor()?.semantic_identity_v1()
     }
 
-    async fn intercept(
-        &self,
+    fn intercept<'a>(
+        &'a self,
         session: Option<SessionId>,
         action: Action,
-        resource: &hya_tool::Resource,
-    ) -> Option<hya_tool::Decision> {
-        self.interceptor()?
-            .intercept(session, action, resource)
-            .await
+        resource: &'a hya_tool::Resource,
+    ) -> BoxFuture<'a, Option<hya_tool::Decision>> {
+        Box::pin(async move {
+            self.interceptor()?
+                .intercept(session, action, resource)
+                .await
+        })
     }
 }
 
@@ -440,28 +442,29 @@ struct LiveModeApprover {
     agent: AgentName,
 }
 
-#[async_trait::async_trait]
 impl hya_tool::PermissionInterceptor for LiveModeApprover {
-    async fn intercept(
-        &self,
+    fn intercept<'a>(
+        &'a self,
         _session: Option<SessionId>,
         action: Action,
-        resource: &hya_tool::Resource,
-    ) -> Option<hya_tool::Decision> {
-        let (_, Some(SessionPermissionMode::Bundle { bundle, mode })) =
-            self.modes.mode(self.session, self.root)
-        else {
-            return None;
-        };
-        let hooks = self
-            .policy
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .binding
-            .permission_mode_hooks(&bundle, &mode)?;
-        ModeApprover::new(hooks, self.root, Some(self.agent.clone()), bundle, mode)
-            .intercept(Some(self.session), action, resource)
-            .await
+        resource: &'a hya_tool::Resource,
+    ) -> BoxFuture<'a, Option<hya_tool::Decision>> {
+        Box::pin(async move {
+            let (_, Some(SessionPermissionMode::Bundle { bundle, mode })) =
+                self.modes.mode(self.session, self.root)
+            else {
+                return None;
+            };
+            let hooks = self
+                .policy
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .binding
+                .permission_mode_hooks(&bundle, &mode)?;
+            ModeApprover::new(hooks, self.root, Some(self.agent.clone()), bundle, mode)
+                .intercept(Some(self.session), action, resource)
+                .await
+        })
     }
 }
 
@@ -1492,7 +1495,6 @@ mod tests {
 
     struct AllowPermissionAsk;
 
-    #[async_trait::async_trait]
     impl hya_tool::host_runtime::NativeHook for AllowPermissionAsk {
         fn id(&self) -> &str {
             "allow-before-rebind"
@@ -1500,13 +1502,14 @@ mod tests {
         fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
             &[hya_tool::host_runtime::HookPoint::PermissionAsk]
         }
-        async fn permission_ask(
-            &self,
+        fn permission_ask<'a>(
+            &'a self,
             _: Option<SessionId>,
             _: Action,
-            _: &hya_tool::Resource,
-        ) -> Result<Option<hya_tool::Decision>, hya_tool::host_runtime::HostError> {
-            Ok(Some(hya_tool::Decision::AllowOnce))
+            _: &'a hya_tool::Resource,
+        ) -> BoxFuture<'a, Result<Option<hya_tool::Decision>, hya_tool::host_runtime::HostError>>
+        {
+            Box::pin(async move { Ok(Some(hya_tool::Decision::AllowOnce)) })
         }
     }
 

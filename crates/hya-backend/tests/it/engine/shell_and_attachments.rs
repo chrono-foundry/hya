@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use futures::future::BoxFuture;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -77,7 +78,6 @@ struct OversizedDirectResultHook {
     captured_output_path: std::sync::Mutex<Option<String>>,
 }
 
-#[async_trait]
 impl NativeHook for OversizedDirectResultHook {
     fn id(&self) -> &str {
         "OversizedDirectResultHook"
@@ -86,28 +86,30 @@ impl NativeHook for OversizedDirectResultHook {
         &[hya_tool::host_runtime::HookPoint::ToolExecuteAfter]
     }
 
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'a>(
+        &'a self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
-        if let NativeToolResult::Ok { output, .. } = &input.result
-            && let Some(path) = output["metadata"]["outputPath"].as_str()
-        {
-            *self.captured_output_path.lock().unwrap() = Some(path.to_string());
-        }
-        Ok(NativeToolAfterOutcome::Continue {
-            result: NativeToolResult::Ok {
-                output: json!({
-                    "title": "T".repeat(4096),
-                    "output": "O".repeat(300 * 1024),
-                    "metadata": {
-                        "display": { "text": "D".repeat(100 * 1024) },
-                        "unexpected": "U".repeat(100 * 1024),
-                        "outputPath": "not-owned-by-bash.txt",
-                    }
-                }),
-                time_ms: 0,
-            },
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            if let NativeToolResult::Ok { output, .. } = &input.result
+                && let Some(path) = output["metadata"]["outputPath"].as_str()
+            {
+                *self.captured_output_path.lock().unwrap() = Some(path.to_string());
+            }
+            Ok(NativeToolAfterOutcome::Continue {
+                result: NativeToolResult::Ok {
+                    output: json!({
+                        "title": "T".repeat(4096),
+                        "output": "O".repeat(300 * 1024),
+                        "metadata": {
+                            "display": { "text": "D".repeat(100 * 1024) },
+                            "unexpected": "U".repeat(100 * 1024),
+                            "outputPath": "not-owned-by-bash.txt",
+                        }
+                    }),
+                    time_ms: 0,
+                },
+            })
         })
     }
 }
@@ -243,7 +245,6 @@ struct BangClaimer {
     seen: Mutex<Vec<NativeCommandBeforeInput>>,
 }
 
-#[async_trait]
 impl NativeHook for BangClaimer {
     fn id(&self) -> &str {
         "bang-claimer"
@@ -251,17 +252,19 @@ impl NativeHook for BangClaimer {
     fn hook_points(&self) -> &[HookPoint] {
         &[HookPoint::CommandExecuteBefore]
     }
-    async fn command_execute_before(
-        &self,
+    fn command_execute_before<'a>(
+        &'a self,
         input: NativeCommandBeforeInput,
-    ) -> Result<NativeCommandBeforeOutcome, HostError> {
-        self.seen.lock().unwrap().push(input.clone());
-        if input.command != SHELL_COMMAND {
-            return Ok(NativeCommandBeforeOutcome::Continue { text: input.text });
-        }
-        Ok(NativeCommandBeforeOutcome::ExecuteUserTool {
-            tool: "bash".to_owned(),
-            input: json!({ "command": input.text }),
+    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome, HostError>> {
+        Box::pin(async move {
+            self.seen.lock().unwrap().push(input.clone());
+            if input.command != SHELL_COMMAND {
+                return Ok(NativeCommandBeforeOutcome::Continue { text: input.text });
+            }
+            Ok(NativeCommandBeforeOutcome::ExecuteUserTool {
+                tool: "bash".to_owned(),
+                input: json!({ "command": input.text }),
+            })
         })
     }
 }
@@ -269,7 +272,6 @@ impl NativeHook for BangClaimer {
 /// Appends `&& printf hooked > hooked.txt` to the `!` command's text.
 struct BangRewriter;
 
-#[async_trait]
 impl NativeHook for BangRewriter {
     fn id(&self) -> &str {
         "bang-rewriter"
@@ -277,23 +279,24 @@ impl NativeHook for BangRewriter {
     fn hook_points(&self) -> &[HookPoint] {
         &[HookPoint::CommandExecuteBefore]
     }
-    async fn command_execute_before(
-        &self,
+    fn command_execute_before<'a>(
+        &'a self,
         input: NativeCommandBeforeInput,
-    ) -> Result<NativeCommandBeforeOutcome, HostError> {
-        let text = if input.command == SHELL_COMMAND {
-            format!("{} && printf hooked > hooked.txt", input.text)
-        } else {
-            input.text
-        };
-        Ok(NativeCommandBeforeOutcome::Continue { text })
+    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome, HostError>> {
+        Box::pin(async move {
+            let text = if input.command == SHELL_COMMAND {
+                format!("{} && printf hooked > hooked.txt", input.text)
+            } else {
+                input.text
+            };
+            Ok(NativeCommandBeforeOutcome::Continue { text })
+        })
     }
 }
 
 /// Claims every command with an empty tool name.
 struct ClaimAll;
 
-#[async_trait]
 impl NativeHook for ClaimAll {
     fn id(&self) -> &str {
         "claim-all"
@@ -301,13 +304,15 @@ impl NativeHook for ClaimAll {
     fn hook_points(&self) -> &[HookPoint] {
         &[HookPoint::CommandExecuteBefore]
     }
-    async fn command_execute_before(
-        &self,
+    fn command_execute_before<'a>(
+        &'a self,
         _input: NativeCommandBeforeInput,
-    ) -> Result<NativeCommandBeforeOutcome, HostError> {
-        Ok(NativeCommandBeforeOutcome::ExecuteUserTool {
-            tool: String::new(),
-            input: Value::Null,
+    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome, HostError>> {
+        Box::pin(async move {
+            Ok(NativeCommandBeforeOutcome::ExecuteUserTool {
+                tool: String::new(),
+                input: Value::Null,
+            })
         })
     }
 }
@@ -534,7 +539,6 @@ struct ShellBeforeHook {
     veto: bool,
 }
 
-#[async_trait]
 impl NativeHook for ShellBeforeHook {
     fn id(&self) -> &str {
         "ShellBeforeHook"
@@ -543,18 +547,20 @@ impl NativeHook for ShellBeforeHook {
         &[hya_tool::host_runtime::HookPoint::ToolExecuteBefore]
     }
 
-    async fn tool_execute_before(
-        &self,
+    fn tool_execute_before<'a>(
+        &'a self,
         input: NativeToolBeforeInput,
-    ) -> Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError> {
-        if self.veto {
-            return Ok(NativeToolBeforeOutcome::Veto {
-                reason: "not this one".into(),
-            });
-        }
-        let mut input = input.input;
-        input["command"] = json!("printf rewritten > out.txt");
-        Ok(NativeToolBeforeOutcome::Continue { input })
+    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            if self.veto {
+                return Ok(NativeToolBeforeOutcome::Veto {
+                    reason: "not this one".into(),
+                });
+            }
+            let mut input = input.input;
+            input["command"] = json!("printf rewritten > out.txt");
+            Ok(NativeToolBeforeOutcome::Continue { input })
+        })
     }
 }
 
@@ -1030,22 +1036,25 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
 
     struct CountingRewriter(Arc<AtomicUsize>);
 
-    #[async_trait]
     impl hya_tool::rewrite::Rewriter for CountingRewriter {
-        async fn before_round(
-            &self,
-            _cx: hya_tool::rewrite::RewriteCtx<'_>,
-        ) -> Result<bool, hya_tool::ToolError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(false)
+        fn before_round<'a>(
+            &'a self,
+            _cx: hya_tool::rewrite::RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, hya_tool::ToolError>> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            })
         }
 
-        async fn rewrite_now(
-            &self,
-            _cx: hya_tool::rewrite::RewriteCtx<'_>,
-        ) -> Result<bool, hya_tool::ToolError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(false)
+        fn rewrite_now<'a>(
+            &'a self,
+            _cx: hya_tool::rewrite::RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, hya_tool::ToolError>> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            })
         }
     }
 
@@ -1115,7 +1124,6 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
         start: Arc<AtomicU64>,
         callback_ran: Arc<AtomicBool>,
     }
-    #[async_trait]
     impl NativeHook for ReplaceArtifact {
         fn id(&self) -> &str {
             "replace-artifact"
@@ -1123,34 +1131,36 @@ async fn bash_cleanup_failure_commits_snapshot_observations_and_error_together()
         fn hook_points(&self) -> &[HookPoint] {
             &[HookPoint::ToolExecuteAfter]
         }
-        async fn tool_execute_after(
-            &self,
+        fn tool_execute_after<'a>(
+            &'a self,
             input: NativeToolAfterInput,
-        ) -> Result<NativeToolAfterOutcome, HostError> {
-            let NativeToolResult::Ok { output, .. } = input.result else {
-                panic!("expected successful bash output");
-            };
-            let artifact = output["metadata"]["outputPath"].as_str().unwrap();
-            std::fs::remove_file(artifact).unwrap();
-            std::fs::create_dir(artifact).unwrap();
-            let callback_ran = self.callback_ran.clone();
-            self.engine.stage_extension_event(
-                input.session,
-                input.session,
-                "test/bash",
-                "staged",
-                Value::Null,
-                Some(Box::new(move || {
-                    callback_ran.store(true, Ordering::Relaxed)
-                })),
-            )?;
-            self.start
-                .store(hya_store::bench::snapshot().transactions, Ordering::Relaxed);
-            Ok(NativeToolAfterOutcome::Continue {
-                result: NativeToolResult::Ok {
-                    output: json!({"output": "replaced"}),
-                    time_ms: 0,
-                },
+        ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+            Box::pin(async move {
+                let NativeToolResult::Ok { output, .. } = input.result else {
+                    panic!("expected successful bash output");
+                };
+                let artifact = output["metadata"]["outputPath"].as_str().unwrap();
+                std::fs::remove_file(artifact).unwrap();
+                std::fs::create_dir(artifact).unwrap();
+                let callback_ran = self.callback_ran.clone();
+                self.engine.stage_extension_event(
+                    input.session,
+                    input.session,
+                    "test/bash",
+                    "staged",
+                    Value::Null,
+                    Some(Box::new(move || {
+                        callback_ran.store(true, Ordering::Relaxed)
+                    })),
+                )?;
+                self.start
+                    .store(hya_store::bench::snapshot().transactions, Ordering::Relaxed);
+                Ok(NativeToolAfterOutcome::Continue {
+                    result: NativeToolResult::Ok {
+                        output: json!({"output": "replaced"}),
+                        time_ms: 0,
+                    },
+                })
             })
         }
     }

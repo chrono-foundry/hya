@@ -406,7 +406,6 @@ impl Provider for RecordingProvider {
 
 struct CountingTool(&'static str, Arc<AtomicUsize>);
 
-#[async_trait]
 impl Tool for CountingTool {
     fn name(&self) -> &str {
         self.0
@@ -419,9 +418,11 @@ impl Tool for CountingTool {
             output_schema: None,
         }
     }
-    async fn execute(&self, _: &ToolCtx, _: Value) -> Result<Value, ToolError> {
-        self.1.fetch_add(1, Ordering::SeqCst);
-        Ok(json!({ "ok": true }))
+    fn execute<'a>(&'a self, _: &'a ToolCtx, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true }))
+        })
     }
 }
 
@@ -1258,7 +1259,6 @@ type HookBoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 struct BetweenRoundsTool(&'static str, Arc<dyn Fn() -> HookBoxFuture + Send + Sync>);
 
-#[async_trait]
 impl Tool for BetweenRoundsTool {
     fn name(&self) -> &str {
         self.0
@@ -1271,9 +1271,11 @@ impl Tool for BetweenRoundsTool {
             output_schema: None,
         }
     }
-    async fn execute(&self, _: &ToolCtx, _: Value) -> Result<Value, ToolError> {
-        (self.1)().await;
-        Ok(json!({ "ok": true }))
+    fn execute<'a>(&'a self, _: &'a ToolCtx, _: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            (self.1)().await;
+            Ok(json!({ "ok": true }))
+        })
     }
 }
 
@@ -3892,7 +3894,6 @@ impl HookProbe {
     }
 }
 
-#[async_trait]
 impl NativeHook for HookProbe {
     fn id(&self) -> &str {
         "HookProbe"
@@ -3916,34 +3917,40 @@ impl NativeHook for HookProbe {
     fn is_healthy(&self) -> bool {
         self.healthy.load(Ordering::SeqCst)
     }
-    async fn chat_params(
-        &self,
+    fn chat_params<'a>(
+        &'a self,
         mut i: NativeChatParamsInput,
-    ) -> Result<serde_json::Value, hya_tool::host_runtime::HostError> {
-        if let Some(t) = self.temperature {
-            i.params["temperature"] = json!(t);
-        }
-        Ok(i.params)
+    ) -> BoxFuture<'a, Result<serde_json::Value, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            if let Some(t) = self.temperature {
+                i.params["temperature"] = json!(t);
+            }
+            Ok(i.params)
+        })
     }
-    async fn tool_execute_before(
-        &self,
+    fn tool_execute_before<'a>(
+        &'a self,
         i: NativeToolBeforeInput,
-    ) -> Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError> {
-        if let Some(c) = &self.fail_before {
-            c.fetch_add(1, Ordering::SeqCst);
-            self.healthy.store(false, Ordering::SeqCst);
-        }
-        Ok(NativeToolBeforeOutcome::Continue { input: i.input })
+    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            if let Some(c) = &self.fail_before {
+                c.fetch_add(1, Ordering::SeqCst);
+                self.healthy.store(false, Ordering::SeqCst);
+            }
+            Ok(NativeToolBeforeOutcome::Continue { input: i.input })
+        })
     }
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'a>(
+        &'a self,
         i: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
-        if let Some(c) = &self.fail_after {
-            c.fetch_add(1, Ordering::SeqCst);
-            self.healthy.store(false, Ordering::SeqCst);
-        }
-        Ok(NativeToolAfterOutcome::Continue { result: i.result })
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            if let Some(c) = &self.fail_after {
+                c.fetch_add(1, Ordering::SeqCst);
+                self.healthy.store(false, Ordering::SeqCst);
+            }
+            Ok(NativeToolAfterOutcome::Continue { result: i.result })
+        })
     }
 }
 

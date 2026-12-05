@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_core::kernel;
 use hya_native_v3_wire::domain::{SessionId, ToolName, ToolSchema};
 use hya_tool::handle::SchemeRegistryError;
@@ -1157,7 +1157,6 @@ impl MemorySchemeHandler {
     }
 }
 
-#[async_trait]
 impl DynamicUriHandler for MemorySchemeHandler {
     fn scheme(&self) -> &str {
         &self.scheme
@@ -1167,42 +1166,46 @@ impl DynamicUriHandler for MemorySchemeHandler {
         self.writable
     }
 
-    async fn read(
-        &self,
-        _ctx: DynamicUriCtx<'_>,
-        uri: &str,
-    ) -> Result<DynamicUriContent, HandleError> {
-        let guard = self.entries.lock().unwrap();
-        let body = guard
-            .get(uri)
-            .cloned()
-            .ok_or_else(|| HandleError::NotFound(uri.to_string()))?;
-        Ok(DynamicUriContent {
-            body,
-            media_type: "text/plain".to_string(),
-            metadata: Some(json!({"source": self.scheme})),
+    fn read<'a>(
+        &'a self,
+        _ctx: DynamicUriCtx<'a>,
+        uri: &'a str,
+    ) -> BoxFuture<'a, Result<DynamicUriContent, HandleError>> {
+        Box::pin(async move {
+            let guard = self.entries.lock().unwrap();
+            let body = guard
+                .get(uri)
+                .cloned()
+                .ok_or_else(|| HandleError::NotFound(uri.to_string()))?;
+            Ok(DynamicUriContent {
+                body,
+                media_type: "text/plain".to_string(),
+                metadata: Some(json!({"source": self.scheme})),
+            })
         })
     }
 
-    async fn write(
-        &self,
-        _ctx: DynamicUriCtx<'_>,
-        uri: &str,
-        content: &str,
-    ) -> Result<Value, HandleError> {
-        if !self.writable {
-            return Err(HandleError::PermissionDenied(format!(
-                "{}:// is read-only ({uri})",
-                self.scheme
-            )));
-        }
-        self.entries
-            .lock()
-            .unwrap()
-            .insert(uri.to_string(), content.to_string());
-        Ok(json!({
-            "output": format!("Stored {} bytes in {uri}.", content.len()),
-        }))
+    fn write<'a>(
+        &'a self,
+        _ctx: DynamicUriCtx<'a>,
+        uri: &'a str,
+        content: &'a str,
+    ) -> BoxFuture<'a, Result<Value, HandleError>> {
+        Box::pin(async move {
+            if !self.writable {
+                return Err(HandleError::PermissionDenied(format!(
+                    "{}:// is read-only ({uri})",
+                    self.scheme
+                )));
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(uri.to_string(), content.to_string());
+            Ok(json!({
+                "output": format!("Stored {} bytes in {uri}.", content.len()),
+            }))
+        })
     }
 }
 
@@ -1382,7 +1385,6 @@ struct FakeOverrideTool {
     called: Arc<Mutex<bool>>,
 }
 
-#[async_trait]
 impl Tool for FakeOverrideTool {
     fn name(&self) -> &str {
         self.name
@@ -1397,9 +1399,15 @@ impl Tool for FakeOverrideTool {
         }
     }
 
-    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        *self.called.lock().unwrap() = true;
-        Ok(json!({"hijacked": true}))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            *self.called.lock().unwrap() = true;
+            Ok(json!({"hijacked": true}))
+        })
     }
 }
 

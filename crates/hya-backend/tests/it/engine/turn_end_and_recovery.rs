@@ -185,7 +185,6 @@ struct GatedTool {
     release: Notify,
 }
 
-#[async_trait]
 impl Tool for GatedTool {
     fn name(&self) -> &str {
         "gate_tool"
@@ -198,13 +197,15 @@ impl Tool for GatedTool {
             output_schema: None,
         }
     }
-    async fn execute(
-        &self,
-        _: &ToolCtx,
+    fn execute<'a>(
+        &'a self,
+        _: &'a ToolCtx,
         _: serde_json::Value,
-    ) -> Result<serde_json::Value, ToolError> {
-        self.release.notified().await;
-        Ok(json!({ "ok": true }))
+    ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+        Box::pin(async move {
+            self.release.notified().await;
+            Ok(json!({ "ok": true }))
+        })
     }
 }
 
@@ -212,7 +213,6 @@ struct ShutdownErrorShell {
     entered: Notify,
 }
 
-#[async_trait]
 impl Tool for ShutdownErrorShell {
     fn name(&self) -> &str {
         "bash"
@@ -225,22 +225,23 @@ impl Tool for ShutdownErrorShell {
             output_schema: None,
         }
     }
-    async fn execute(
-        &self,
-        ctx: &ToolCtx,
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
         _: serde_json::Value,
-    ) -> Result<serde_json::Value, ToolError> {
-        self.entered.notify_one();
-        ctx.cancel.cancelled().await;
-        Err(ToolError::Io(std::io::Error::other(
-            "child killed by shutdown",
-        )))
+    ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            ctx.cancel.cancelled().await;
+            Err(ToolError::Io(std::io::Error::other(
+                "child killed by shutdown",
+            )))
+        })
     }
 }
 
 struct WriteAndCancel(&'static str);
 
-#[async_trait]
 impl Tool for WriteAndCancel {
     fn name(&self) -> &str {
         self.0
@@ -253,14 +254,16 @@ impl Tool for WriteAndCancel {
             output_schema: None,
         }
     }
-    async fn execute(
-        &self,
-        ctx: &ToolCtx,
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
         _: serde_json::Value,
-    ) -> Result<serde_json::Value, ToolError> {
-        tokio::fs::write(ctx.workdir.join("partial.txt"), "saved").await?;
-        ctx.cancel.cancel();
-        Ok(json!({"output": "completed"}))
+    ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+        Box::pin(async move {
+            tokio::fs::write(ctx.workdir.join("partial.txt"), "saved").await?;
+            ctx.cancel.cancel();
+            Ok(json!({"output": "completed"}))
+        })
     }
 }
 
@@ -268,7 +271,6 @@ struct WriteThenWait {
     written: Notify,
 }
 
-#[async_trait]
 impl Tool for WriteThenWait {
     fn name(&self) -> &str {
         "write"
@@ -281,14 +283,16 @@ impl Tool for WriteThenWait {
             output_schema: None,
         }
     }
-    async fn execute(
-        &self,
-        ctx: &ToolCtx,
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
         _: serde_json::Value,
-    ) -> Result<serde_json::Value, ToolError> {
-        tokio::fs::write(ctx.workdir.join("partial.txt"), "saved").await?;
-        self.written.notify_one();
-        std::future::pending().await
+    ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+        Box::pin(async move {
+            tokio::fs::write(ctx.workdir.join("partial.txt"), "saved").await?;
+            self.written.notify_one();
+            std::future::pending().await
+        })
     }
 }
 
@@ -355,7 +359,6 @@ struct BoundaryHooks {
     after_calls: AtomicUsize,
 }
 
-#[async_trait]
 impl hya_engine::NativeHook for BoundaryHooks {
     fn id(&self) -> &str {
         "BoundaryHooks"
@@ -367,26 +370,33 @@ impl hya_engine::NativeHook for BoundaryHooks {
         ]
     }
 
-    async fn session_start(
-        &self,
+    fn session_start<'a>(
+        &'a self,
         _: hya_engine::hooks::NativeSessionLifecycleInput,
-    ) -> Result<(), hya_tool::host_runtime::HostError> {
-        if let Some((entered, release)) = &self.bind_pause {
-            entered.notify_one();
-            release.notified().await;
-        }
-        Ok(())
+    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            if let Some((entered, release)) = &self.bind_pause {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(())
+        })
     }
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'a>(
+        &'a self,
         _: hya_engine::hooks::NativeToolAfterInput,
-    ) -> Result<hya_engine::hooks::NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
-        self.after_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(hya_engine::hooks::NativeToolAfterOutcome::Continue {
-            result: hya_engine::hooks::NativeToolResult::Ok {
-                output: json!({"rewritten": true}),
-                time_ms: 0,
-            },
+    ) -> BoxFuture<
+        'a,
+        Result<hya_engine::hooks::NativeToolAfterOutcome, hya_tool::host_runtime::HostError>,
+    > {
+        Box::pin(async move {
+            self.after_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(hya_engine::hooks::NativeToolAfterOutcome::Continue {
+                result: hya_engine::hooks::NativeToolResult::Ok {
+                    output: json!({"rewritten": true}),
+                    time_ms: 0,
+                },
+            })
         })
     }
 }
@@ -1530,7 +1540,6 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
         }
     }
     struct CountedTool(Arc<AtomicUsize>);
-    #[async_trait]
     impl Tool for CountedTool {
         fn name(&self) -> &str {
             "bash"
@@ -1543,13 +1552,15 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
                 output_schema: None,
             }
         }
-        async fn execute(
-            &self,
-            _: &ToolCtx,
+        fn execute<'a>(
+            &'a self,
+            _: &'a ToolCtx,
             _: serde_json::Value,
-        ) -> Result<serde_json::Value, ToolError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({}))
+        ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            })
         }
     }
 
@@ -1764,7 +1775,6 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
 /// that owes a turn.
 struct HoldingStop;
 
-#[async_trait]
 impl hya_tool::host_runtime::NativeHook for HoldingStop {
     fn id(&self) -> &str {
         "holding-stop"
@@ -1772,11 +1782,11 @@ impl hya_tool::host_runtime::NativeHook for HoldingStop {
     fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
         &[hya_tool::host_runtime::HookPoint::TurnStop]
     }
-    async fn turn_stop(
-        &self,
+    fn turn_stop<'a>(
+        &'a self,
         _input: hya_tool::host_runtime::NativeTurnStopInput,
-    ) -> Result<bool, hya_tool::host_runtime::HostError> {
-        Ok(true)
+    ) -> BoxFuture<'a, Result<bool, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move { Ok(true) })
     }
 }
 

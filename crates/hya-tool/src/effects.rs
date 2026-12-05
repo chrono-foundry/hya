@@ -1,5 +1,6 @@
 //! Host-only scheduling metadata. Effect declarations never grant permission.
 
+use futures::future::BoxFuture;
 use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -313,12 +314,11 @@ impl ReportedEffects {
 }
 
 /// Optional host-only query attached to a native registration.
-#[async_trait::async_trait]
 pub trait EffectQuery: Send + Sync {
     /// Compute footprints in candidate order without executing the calls.
-    async fn query(
-        &self,
-        workdir: &Path,
-        candidates: &[Candidate<'_>],
-    ) -> Result<Vec<ReportedEffects>, crate::ToolError>;
+    fn query<'a>(
+        &'a self,
+        workdir: &'a Path,
+        candidates: &'a [Candidate<'a>],
+    ) -> BoxFuture<'a, Result<Vec<ReportedEffects>, crate::ToolError>>;
 }

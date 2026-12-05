@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use futures::future::BoxFuture;
 use hya_bundle::prepare::prepare_package;
 use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
@@ -117,7 +116,6 @@ impl ScriptedHook {
     }
 }
 
-#[async_trait]
 impl NativeHook for ScriptedHook {
     fn id(&self) -> &str {
         "ScriptedHook"
@@ -143,98 +141,115 @@ impl NativeHook for ScriptedHook {
         }
     }
 
-    async fn command_execute_before(
-        &self,
+    fn command_execute_before<'a>(
+        &'a self,
         mut input: NativeCommandBeforeInput,
-    ) -> Result<NativeCommandBeforeOutcome, hya_tool::host_runtime::HostError> {
-        if let Some((cmd, args)) = self.command_expect {
-            assert_eq!(input.command, cmd);
-            assert_eq!(input.arguments, args);
-        }
-        if let Some(suffix) = self.command_suffix {
-            input.text.push_str(suffix);
-        }
-        Ok(NativeCommandBeforeOutcome::Continue { text: input.text })
-    }
-
-    async fn text_complete(
-        &self,
-        input: NativeTextCompleteInput,
-    ) -> Result<String, hya_tool::host_runtime::HostError> {
-        let text = match self.text_replace {
-            Some((from, to)) if input.text == from => to.to_string(),
-            _ => input.text,
-        };
-        Ok(text)
-    }
-
-    async fn message_user_before(
-        &self,
-        mut input: NativeMessageUserBeforeInput,
-    ) -> Result<String, hya_tool::host_runtime::HostError> {
-        self.counts.user_before.fetch_add(1, Ordering::SeqCst);
-        if let Some(suffix) = self.user_suffix {
-            input.text.push_str(suffix);
-        }
-        Ok(input.text)
-    }
-
-    async fn chat_params(
-        &self,
-        input: NativeChatParamsInput,
-    ) -> Result<serde_json::Value, hya_tool::host_runtime::HostError> {
-        self.counts.chat_params.fetch_add(1, Ordering::SeqCst);
-        self.lineage
-            .lock()
-            .unwrap()
-            .push((input.session, input.root_session, input.agent.clone()));
-        Ok(input.params)
-    }
-
-    async fn tool_execute_before(
-        &self,
-        input: NativeToolBeforeInput,
-    ) -> Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError> {
-        self.counts.tool_before.fetch_add(1, Ordering::SeqCst);
-        let mut value = input.input;
-        if let Some(cmd) = self.rewrite_bash_to
-            && input.tool == "bash"
-        {
-            value["command"] = json!(cmd);
-        }
-        Ok(NativeToolBeforeOutcome::Continue { input: value })
-    }
-
-    async fn tool_execute_after(
-        &self,
-        input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError> {
-        self.counts.tool_after.fetch_add(1, Ordering::SeqCst);
-        Ok(NativeToolAfterOutcome::Continue {
-            result: input.result,
+    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            if let Some((cmd, args)) = self.command_expect {
+                assert_eq!(input.command, cmd);
+                assert_eq!(input.arguments, args);
+            }
+            if let Some(suffix) = self.command_suffix {
+                input.text.push_str(suffix);
+            }
+            Ok(NativeCommandBeforeOutcome::Continue { text: input.text })
         })
     }
 
-    async fn session_start(
-        &self,
-        input: NativeSessionLifecycleInput,
-    ) -> Result<(), hya_tool::host_runtime::HostError> {
-        self.counts.starts.fetch_add(1, Ordering::SeqCst);
-        if let Some(g) = &self.scope_probe {
-            ScopeProbe::bump(&g.0.starts, input.session);
-        }
-        Ok(())
+    fn text_complete<'a>(
+        &'a self,
+        input: NativeTextCompleteInput,
+    ) -> BoxFuture<'a, Result<String, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            let text = match self.text_replace {
+                Some((from, to)) if input.text == from => to.to_string(),
+                _ => input.text,
+            };
+            Ok(text)
+        })
     }
 
-    async fn session_end(
-        &self,
+    fn message_user_before<'a>(
+        &'a self,
+        mut input: NativeMessageUserBeforeInput,
+    ) -> BoxFuture<'a, Result<String, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.counts.user_before.fetch_add(1, Ordering::SeqCst);
+            if let Some(suffix) = self.user_suffix {
+                input.text.push_str(suffix);
+            }
+            Ok(input.text)
+        })
+    }
+
+    fn chat_params<'a>(
+        &'a self,
+        input: NativeChatParamsInput,
+    ) -> BoxFuture<'a, Result<serde_json::Value, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.counts.chat_params.fetch_add(1, Ordering::SeqCst);
+            self.lineage.lock().unwrap().push((
+                input.session,
+                input.root_session,
+                input.agent.clone(),
+            ));
+            Ok(input.params)
+        })
+    }
+
+    fn tool_execute_before<'a>(
+        &'a self,
+        input: NativeToolBeforeInput,
+    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.counts.tool_before.fetch_add(1, Ordering::SeqCst);
+            let mut value = input.input;
+            if let Some(cmd) = self.rewrite_bash_to
+                && input.tool == "bash"
+            {
+                value["command"] = json!(cmd);
+            }
+            Ok(NativeToolBeforeOutcome::Continue { input: value })
+        })
+    }
+
+    fn tool_execute_after<'a>(
+        &'a self,
+        input: NativeToolAfterInput,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.counts.tool_after.fetch_add(1, Ordering::SeqCst);
+            Ok(NativeToolAfterOutcome::Continue {
+                result: input.result,
+            })
+        })
+    }
+
+    fn session_start<'a>(
+        &'a self,
         input: NativeSessionLifecycleInput,
-    ) -> Result<(), hya_tool::host_runtime::HostError> {
-        self.counts.ends.fetch_add(1, Ordering::SeqCst);
-        if let Some(g) = &self.scope_probe {
-            ScopeProbe::bump(&g.0.ends, input.session);
-        }
-        Ok(())
+    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.counts.starts.fetch_add(1, Ordering::SeqCst);
+            if let Some(g) = &self.scope_probe {
+                ScopeProbe::bump(&g.0.starts, input.session);
+            }
+            Ok(())
+        })
+    }
+
+    fn session_end<'a>(
+        &'a self,
+        input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.counts.ends.fetch_add(1, Ordering::SeqCst);
+            if let Some(g) = &self.scope_probe {
+                ScopeProbe::bump(&g.0.ends, input.session);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1038,7 +1053,6 @@ struct ContextSample {
 
 struct ContextProbe(Arc<Mutex<Vec<ContextSample>>>);
 
-#[async_trait]
 impl Tool for ContextProbe {
     fn name(&self) -> &str {
         "context_probe"
@@ -1051,13 +1065,19 @@ impl Tool for ContextProbe {
             output_schema: None,
         }
     }
-    async fn execute(&self, ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        self.0.lock().unwrap().push(ContextSample {
-            workdir: ctx.workdir.clone(),
-            roots: ctx.roots.clone(),
-            grant_scope: ctx.permission.grant_scope(),
-        });
-        Ok(json!({ "ok": true }))
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(ContextSample {
+                workdir: ctx.workdir.clone(),
+                roots: ctx.roots.clone(),
+                grant_scope: ctx.permission.grant_scope(),
+            });
+            Ok(json!({ "ok": true }))
+        })
     }
 }
 

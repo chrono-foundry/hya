@@ -7,6 +7,7 @@
 #[path = "support/restart_fixture.rs"]
 mod restart_fixture;
 
+use futures::future::BoxFuture;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -257,7 +258,6 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
         veto_prefix: &'static str,
     }
 
-    #[async_trait]
     impl hya_engine::NativeHook for VetoHook {
         fn id(&self) -> &str {
             "veto-hook"
@@ -265,22 +265,25 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
         fn hook_points(&self) -> &[HookPoint] {
             &[HookPoint::ToolExecuteBefore]
         }
-        async fn tool_execute_before(
-            &self,
+        fn tool_execute_before<'a>(
+            &'a self,
             input: NativeToolBeforeInput,
-        ) -> Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError> {
-            if input.input["command"].as_str() == Some("bad-input") {
-                return Ok(NativeToolBeforeOutcome::Continue { input: json!({}) });
-            }
-            if input.input["command"]
-                .as_str()
-                .is_some_and(|cmd| cmd.starts_with(self.veto_prefix))
-            {
-                return Ok(NativeToolBeforeOutcome::Veto {
-                    reason: "vetoed by hook".into(),
-                });
-            }
-            Ok(NativeToolBeforeOutcome::Continue { input: input.input })
+        ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError>>
+        {
+            Box::pin(async move {
+                if input.input["command"].as_str() == Some("bad-input") {
+                    return Ok(NativeToolBeforeOutcome::Continue { input: json!({}) });
+                }
+                if input.input["command"]
+                    .as_str()
+                    .is_some_and(|cmd| cmd.starts_with(self.veto_prefix))
+                {
+                    return Ok(NativeToolBeforeOutcome::Veto {
+                        reason: "vetoed by hook".into(),
+                    });
+                }
+                Ok(NativeToolBeforeOutcome::Continue { input: input.input })
+            })
         }
     }
 
@@ -869,7 +872,6 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
         finish: Notify,
     }
 
-    #[async_trait]
     impl hya_engine::NativeHook for LifecycleHook {
         fn id(&self) -> &str {
             "temp-chat-lifecycle"
@@ -879,26 +881,36 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
             &[HookPoint::SessionStart, HookPoint::SessionClose]
         }
 
-        async fn session_start(&self, input: NativeSessionLifecycleInput) -> Result<(), HostError> {
-            let projection = self
-                .store
-                .read_projection_shared(input.session)
-                .await
-                .unwrap();
-            let temp_chat = projection
-                .session
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("tempChat"))
-                == Some(&Value::Bool(true));
-            *self.initial.lock().unwrap() = Some((temp_chat, projection.session.ephemeral));
-            Ok(())
+        fn session_start<'a>(
+            &'a self,
+            input: NativeSessionLifecycleInput,
+        ) -> BoxFuture<'a, Result<(), HostError>> {
+            Box::pin(async move {
+                let projection = self
+                    .store
+                    .read_projection_shared(input.session)
+                    .await
+                    .unwrap();
+                let temp_chat = projection
+                    .session
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("tempChat"))
+                    == Some(&Value::Bool(true));
+                *self.initial.lock().unwrap() = Some((temp_chat, projection.session.ephemeral));
+                Ok(())
+            })
         }
 
-        async fn session_close(&self, _: NativeSessionCloseInput) -> Result<(), HostError> {
-            self.deleting.notify_one();
-            self.finish.notified().await;
-            Ok(())
+        fn session_close<'a>(
+            &'a self,
+            _: NativeSessionCloseInput,
+        ) -> BoxFuture<'a, Result<(), HostError>> {
+            Box::pin(async move {
+                self.deleting.notify_one();
+                self.finish.notified().await;
+                Ok(())
+            })
         }
     }
 

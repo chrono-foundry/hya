@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+use futures::future::BoxFuture;
 use hya_tool::ToolRegistry;
 
 use super::*;
@@ -59,7 +60,6 @@ fn agent_bundles(bundles: impl IntoIterator<Item = Bundle>) -> Vec<Bundle> {
 
 struct RuntimeMarker(&'static str);
 
-#[async_trait]
 impl Tool for RuntimeMarker {
     fn name(&self) -> &str {
         self.0
@@ -74,8 +74,12 @@ impl Tool for RuntimeMarker {
         }
     }
 
-    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        Ok(json!({ "ok": true }))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { Ok(json!({ "ok": true })) })
     }
 }
 

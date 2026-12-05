@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError};
 use serde_json::{Value, json};
@@ -83,7 +83,6 @@ pub fn namespaced_tool_name(server: &str, tool: &str) -> Option<String> {
     Some(format!("mcp__{server}__{tool}"))
 }
 
-#[async_trait]
 impl Tool for McpTool {
     fn name(&self) -> &str {
         self.schema.name.as_str()
@@ -93,25 +92,31 @@ impl Tool for McpTool {
         self.schema.clone()
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        ctx.permission
-            .assert(Action::Mcp, Resource::Command(self.name().to_string()))
-            .await?;
-        let value = self
-            .client
-            .call(
-                "tools/call",
-                json!({ "name": self.tool, "arguments": input }),
-                self.timeout,
-            )
-            .await
-            .map_err(|e| ToolError::Other(e.to_string()))?;
-        let result: ToolCallResult =
-            serde_json::from_value(value).map_err(|e| ToolError::Other(e.to_string()))?;
-        if result.is_error {
-            return Err(ToolError::Other(result.content.to_string()));
-        }
-        Ok(normalize_output(result.content))
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            ctx.permission
+                .assert(Action::Mcp, Resource::Command(self.name().to_string()))
+                .await?;
+            let value = self
+                .client
+                .call(
+                    "tools/call",
+                    json!({ "name": self.tool, "arguments": input }),
+                    self.timeout,
+                )
+                .await
+                .map_err(|e| ToolError::Other(e.to_string()))?;
+            let result: ToolCallResult =
+                serde_json::from_value(value).map_err(|e| ToolError::Other(e.to_string()))?;
+            if result.is_error {
+                return Err(ToolError::Other(result.content.to_string()));
+            }
+            Ok(normalize_output(result.content))
+        })
     }
 }
 

@@ -10,7 +10,7 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 
 use crate::output_cap::cap_tool_output_with_policy;
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
 use hya_tool::path::display_path;
@@ -31,7 +31,6 @@ struct Args {
     content: String,
 }
 
-#[async_trait]
 impl Tool for Write {
     fn name(&self) -> &str {
         "write"
@@ -63,157 +62,167 @@ impl Tool for Write {
         ToolResultPolicy::Coding
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        check_cancel(ctx)?;
-        let Args { path, content } = super::args(input)?;
-        if path.is_empty() {
-            return Err(ToolError::Input(
-                "write requires a non-empty `path` string".to_string(),
-            ));
-        }
-
-        // Route URI handles (`local://`, read-only `artifact://`/`skill://`, and
-        // dynamic `DynamicUriHandler` schemes) generically through `HandleRouter`.
-        if let Some((scheme, _)) = path.split_once("://") {
-            let router = ctx.handles();
-            if SchemeRegistry::is_internal_scheme(scheme) {
-                let reference: HandleRef = path.parse().map_err(map_handle_error)?;
-                let target = router.write_target(&reference).map_err(map_handle_error)?;
-                check_cancel(ctx)?;
-                ctx.permission
-                    .assert(Action::Edit, Resource::Path(display_path(&target)))
-                    .await?;
-                check_cancel(ctx)?;
-                let bytes = content.len();
-                let (existed, _) = write_file(target.clone(), content).await?;
-                return Ok(cap_tool_output_with_policy(
-                    json!({
-                        "title": path,
-                        "output": format!("Wrote {bytes} bytes to {path}."),
-                        "ok": true,
-                        "bytes": bytes,
-                        "created": !existed,
-                        "metadata": {
-                            "path": display_path(&target),
-                            "handle": path,
-                            "bytes": bytes,
-                            "existed": existed,
-                            "created": !existed,
-                        },
-                    }),
-                    ToolResultPolicy::Coding,
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            check_cancel(ctx)?;
+            let Args { path, content } = super::args(input)?;
+            if path.is_empty() {
+                return Err(ToolError::Input(
+                    "write requires a non-empty `path` string".to_string(),
                 ));
             }
 
-            let Some(handler) = router.uri_handler(scheme) else {
-                return Err(map_handle_error(HandleError::UnknownScheme(
-                    scheme.to_string(),
-                )));
-            };
-            if !handler.writable() {
-                return Err(map_handle_error(HandleError::SchemeNotWritable(
-                    scheme.to_string(),
-                )));
-            }
-            ctx.permission
-                .assert(Action::Edit, Resource::Path(path.clone()))
-                .await?;
-            check_cancel(ctx)?;
-            return match router.write_uri(ctx.session, &path, &content).await {
-                Ok(WriteHandleOutcome::Handled(reply)) => {
-                    let output = reply
-                        .get("output")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("Wrote {} bytes to {path}.", content.len()));
-                    Ok(cap_tool_output_with_policy(
+            // Route URI handles (`local://`, read-only `artifact://`/`skill://`, and
+            // dynamic `DynamicUriHandler` schemes) generically through `HandleRouter`.
+            if let Some((scheme, _)) = path.split_once("://") {
+                let router = ctx.handles();
+                if SchemeRegistry::is_internal_scheme(scheme) {
+                    let reference: HandleRef = path.parse().map_err(map_handle_error)?;
+                    let target = router.write_target(&reference).map_err(map_handle_error)?;
+                    check_cancel(ctx)?;
+                    ctx.permission
+                        .assert(Action::Edit, Resource::Path(display_path(&target)))
+                        .await?;
+                    check_cancel(ctx)?;
+                    let bytes = content.len();
+                    let (existed, _) = write_file(target.clone(), content).await?;
+                    return Ok(cap_tool_output_with_policy(
                         json!({
                             "title": path,
-                            "output": output,
+                            "output": format!("Wrote {bytes} bytes to {path}."),
                             "ok": true,
-                            "bytes": content.len(),
+                            "bytes": bytes,
+                            "created": !existed,
                             "metadata": {
-                                "path": path,
-                                "bytes": content.len(),
+                                "path": display_path(&target),
+                                "handle": path,
+                                "bytes": bytes,
+                                "existed": existed,
+                                "created": !existed,
                             },
                         }),
                         ToolResultPolicy::Coding,
-                    ))
+                    ));
                 }
-                Ok(WriteHandleOutcome::LocalPath(_)) => unreachable!("checked non-internal scheme"),
-                Err(error) => Err(map_handle_error(error)),
-            };
-        }
 
-        let resolved = super::resolve(&ctx.workdir, &path);
-        assert_external_directory(ctx, &resolved, false).await?;
-        check_cancel(ctx)?;
-        ctx.permission
-            .assert(Action::Edit, Resource::Path(display_path(&resolved)))
-            .await?;
-        check_cancel(ctx)?;
+                let Some(handler) = router.uri_handler(scheme) else {
+                    return Err(map_handle_error(HandleError::UnknownScheme(
+                        scheme.to_string(),
+                    )));
+                };
+                if !handler.writable() {
+                    return Err(map_handle_error(HandleError::SchemeNotWritable(
+                        scheme.to_string(),
+                    )));
+                }
+                ctx.permission
+                    .assert(Action::Edit, Resource::Path(path.clone()))
+                    .await?;
+                check_cancel(ctx)?;
+                return match router.write_uri(ctx.session, &path, &content).await {
+                    Ok(WriteHandleOutcome::Handled(reply)) => {
+                        let output = reply
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("Wrote {} bytes to {path}.", content.len()));
+                        Ok(cap_tool_output_with_policy(
+                            json!({
+                                "title": path,
+                                "output": output,
+                                "ok": true,
+                                "bytes": content.len(),
+                                "metadata": {
+                                    "path": path,
+                                    "bytes": content.len(),
+                                },
+                            }),
+                            ToolResultPolicy::Coding,
+                        ))
+                    }
+                    Ok(WriteHandleOutcome::LocalPath(_)) => {
+                        unreachable!("checked non-internal scheme")
+                    }
+                    Err(error) => Err(map_handle_error(error)),
+                };
+            }
 
-        let (existed, content) = write_file(resolved.clone(), content).await?;
-        let mut final_bytes = content.len();
-        let mut final_text: Option<String> = None;
-        let mut post_write_warnings = Vec::new();
-        let mut post_write_normalized = false;
-        if let Some(plane) = &ctx.post_write
-            && !plane.is_empty()
-        {
-            let outcome = hya_tool::tool_host::with_post_write_cancel(
-                &ctx.cancel,
-                plane.normalize(&ctx.workdir, &resolved),
-            )
-            .await;
+            let resolved = super::resolve(&ctx.workdir, &path);
+            assert_external_directory(ctx, &resolved, false).await?;
             check_cancel(ctx)?;
-            post_write_warnings = outcome.warnings;
-            post_write_normalized = true;
-            if let Ok(reloaded) = tokio::fs::read(&resolved).await {
-                final_bytes = reloaded.len();
-                if let Ok(text) = String::from_utf8(reloaded)
-                    && text != content
-                {
-                    final_text = Some(text);
+            ctx.permission
+                .assert(Action::Edit, Resource::Path(display_path(&resolved)))
+                .await?;
+            check_cancel(ctx)?;
+
+            let (existed, content) = write_file(resolved.clone(), content).await?;
+            let mut final_bytes = content.len();
+            let mut final_text: Option<String> = None;
+            let mut post_write_warnings = Vec::new();
+            let mut post_write_normalized = false;
+            if let Some(plane) = &ctx.post_write
+                && !plane.is_empty()
+            {
+                let outcome = hya_tool::tool_host::with_post_write_cancel(
+                    &ctx.cancel,
+                    plane.normalize(&ctx.workdir, &resolved),
+                )
+                .await;
+                check_cancel(ctx)?;
+                post_write_warnings = outcome.warnings;
+                post_write_normalized = true;
+                if let Ok(reloaded) = tokio::fs::read(&resolved).await {
+                    final_bytes = reloaded.len();
+                    if let Ok(text) = String::from_utf8(reloaded)
+                        && text != content
+                    {
+                        final_text = Some(text);
+                    }
                 }
             }
-        }
-        let title = relative_title(&resolved, &ctx.workdir);
-        let mut output = format!("Wrote {final_bytes} bytes to {title}.");
-        if let Some(ref on_disk) = final_text {
-            output.push_str("\n\nThe file on disk differs from the content you sent:\n<content>\n");
-            output.push_str(on_disk);
-            output.push_str("\n</content>");
-        }
-        for warning in &post_write_warnings {
-            output.push_str("\n\nWarning: ");
-            output.push_str(warning);
-        }
-        let mut metadata = json!({
-            "path": display_path(&resolved),
-            "bytes": final_bytes,
-            "existed": existed,
-            "created": !existed,
-        });
-        if let Some(map) = metadata.as_object_mut() {
-            if post_write_normalized {
-                map.insert("postWriteNormalized".to_string(), Value::Bool(true));
+            let title = relative_title(&resolved, &ctx.workdir);
+            let mut output = format!("Wrote {final_bytes} bytes to {title}.");
+            if let Some(ref on_disk) = final_text {
+                output.push_str(
+                    "\n\nThe file on disk differs from the content you sent:\n<content>\n",
+                );
+                output.push_str(on_disk);
+                output.push_str("\n</content>");
             }
-            if !post_write_warnings.is_empty() {
-                map.insert("warnings".to_string(), json!(post_write_warnings));
+            for warning in &post_write_warnings {
+                output.push_str("\n\nWarning: ");
+                output.push_str(warning);
             }
-        }
-        Ok(cap_tool_output_with_policy(
-            json!({
-                "title": title,
-                "output": output,
-                "ok": true,
+            let mut metadata = json!({
+                "path": display_path(&resolved),
                 "bytes": final_bytes,
+                "existed": existed,
                 "created": !existed,
-                "metadata": metadata,
-            }),
-            ToolResultPolicy::Coding,
-        ))
+            });
+            if let Some(map) = metadata.as_object_mut() {
+                if post_write_normalized {
+                    map.insert("postWriteNormalized".to_string(), Value::Bool(true));
+                }
+                if !post_write_warnings.is_empty() {
+                    map.insert("warnings".to_string(), json!(post_write_warnings));
+                }
+            }
+            Ok(cap_tool_output_with_policy(
+                json!({
+                    "title": title,
+                    "output": output,
+                    "ok": true,
+                    "bytes": final_bytes,
+                    "created": !existed,
+                    "metadata": metadata,
+                }),
+                ToolResultPolicy::Coding,
+            ))
+        })
     }
 }
 

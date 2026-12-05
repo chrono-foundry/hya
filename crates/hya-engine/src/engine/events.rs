@@ -632,6 +632,7 @@ mod tests {
     use super::*;
     use crate::engine::read_in_code_tests::engine;
     use crate::hooks::{HookEntry, HookPoint};
+    use futures::future::BoxFuture;
     use hya_tool::host_runtime::NativeHook;
     use std::future::{Future, poll_fn};
     use std::sync::Mutex;
@@ -818,31 +819,38 @@ mod tests {
             finish: CancellationToken,
         }
 
-        #[async_trait::async_trait]
         impl NativeService for Service {
             fn id(&self) -> &str {
                 "scope-test"
             }
 
-            async fn start(&self, _: Arc<dyn HostRuntime>) -> Result<(), HostError> {
-                Ok(())
+            fn start<'a>(
+                &'a self,
+                _: Arc<dyn HostRuntime>,
+            ) -> BoxFuture<'a, Result<(), HostError>> {
+                Box::pin(async move { Ok(()) })
             }
 
-            async fn stop(&self) -> Result<(), HostError> {
-                Ok(())
+            fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), HostError>> {
+                Box::pin(async move { Ok(()) })
             }
 
-            async fn health(&self) -> ServiceHealth {
-                ServiceHealth::healthy("ready")
+            fn health<'a>(&'a self) -> BoxFuture<'a, ServiceHealth> {
+                Box::pin(async move { ServiceHealth::healthy("ready") })
             }
 
             fn is_session_busy(&self, _: SessionId) -> bool {
                 self.started.is_cancelled() && !self.finish.is_cancelled()
             }
 
-            async fn wait_session_idle(&self, _: SessionId) -> Result<(), HostError> {
-                self.finish.cancelled().await;
-                Ok(())
+            fn wait_session_idle<'a>(
+                &'a self,
+                _: SessionId,
+            ) -> BoxFuture<'a, Result<(), HostError>> {
+                Box::pin(async move {
+                    self.finish.cancelled().await;
+                    Ok(())
+                })
             }
         }
 

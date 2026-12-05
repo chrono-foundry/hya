@@ -15,6 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
 use hya_native_v3_wire::domain::{
     FinishReason, Message, ModelRef, Part, PartId, Projection, Role, ToolCallId, ToolPartState,
@@ -1026,42 +1027,52 @@ struct StoreTranscript {
     messages: Vec<Message>,
 }
 
-#[async_trait]
 impl Transcript for StoreTranscript {
-    async fn messages(&self, _: &Projection) -> Result<Vec<Message>, ToolError> {
-        Ok(self.messages.clone())
+    fn messages<'a>(&'a self, _: &'a Projection) -> BoxFuture<'a, Result<Vec<Message>, ToolError>> {
+        Box::pin(async move { Ok(self.messages.clone()) })
     }
 }
 
-#[async_trait]
 impl SessionLog for StoreTranscript {
-    async fn projection(&self, session: SessionId) -> Result<Arc<Projection>, ToolError> {
-        self.store
-            .read_projection_shared(session)
-            .await
-            .map_err(|error| ToolError::Other(error.to_string()))
+    fn projection<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
+        Box::pin(async move {
+            self.store
+                .read_projection_shared(session)
+                .await
+                .map_err(|error| ToolError::Other(error.to_string()))
+        })
     }
-    async fn append(&self, session: SessionId, events: Vec<Event>) -> Result<(), ToolError> {
-        self.store
-            .append_events(session, events)
-            .await
-            .map(|_| ())
-            .map_err(|error| ToolError::Other(error.to_string()))
+    fn append<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), ToolError>> {
+        Box::pin(async move {
+            self.store
+                .append_events(session, events)
+                .await
+                .map(|_| ())
+                .map_err(|error| ToolError::Other(error.to_string()))
+        })
     }
 }
 
-#[async_trait]
 impl hya_tool::rewrite::ModelHost for StoreTranscript {
-    async fn compact_window(
-        &self,
-        model: &ModelRef,
-        messages: &[Message],
-    ) -> Result<Option<String>, ToolError> {
-        assert_eq!(model.as_str(), "fixture");
-        assert_eq!(messages, self.messages);
-        Ok(Some(hya_provider::format_responses_compact_system(&[
-            json!({"type":"compaction","encrypted_content":"summary"}),
-        ])))
+    fn compact_window<'a>(
+        &'a self,
+        model: &'a ModelRef,
+        messages: &'a [Message],
+    ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+        Box::pin(async move {
+            assert_eq!(model.as_str(), "fixture");
+            assert_eq!(messages, self.messages);
+            Ok(Some(hya_provider::format_responses_compact_system(&[
+                json!({"type":"compaction","encrypted_content":"summary"}),
+            ])))
+        })
     }
 }
 

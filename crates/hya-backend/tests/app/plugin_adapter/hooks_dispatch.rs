@@ -448,13 +448,12 @@ for line in sys.stdin:
 /// ordered chain: each sees the previous entry's output, in registration order.
 #[tokio::test]
 async fn native_and_plugin_hooks_dispatch_through_one_ordered_chain() {
-    use async_trait::async_trait;
+    use futures::future::BoxFuture;
     use hya_engine::hooks::{HookChain, HookPoint, NativeMessageUserBeforeInput};
     use hya_tool::host_runtime::HostError;
 
     struct Suffix(&'static str);
 
-    #[async_trait]
     impl NativeHook for Suffix {
         fn id(&self) -> &str {
             self.0
@@ -462,11 +461,11 @@ async fn native_and_plugin_hooks_dispatch_through_one_ordered_chain() {
         fn hook_points(&self) -> &[HookPoint] {
             &[HookPoint::MessageUserBefore]
         }
-        async fn message_user_before(
-            &self,
+        fn message_user_before<'a>(
+            &'a self,
             input: NativeMessageUserBeforeInput,
-        ) -> Result<String, HostError> {
-            Ok(format!("{} {}", input.text, self.0))
+        ) -> BoxFuture<'a, Result<String, HostError>> {
+            Box::pin(async move { Ok(format!("{} {}", input.text, self.0)) })
         }
     }
 
@@ -659,6 +658,7 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
+    use futures::future::BoxFuture;
     use hya_engine::hooks::{HookChain, HookEntry};
     use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
     use hya_native_v3_wire::domain::{SessionKind, ToolSchema};
@@ -671,7 +671,6 @@ async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
     use tokio::sync::Barrier;
 
     struct ParallelReads(Barrier);
-    #[async_trait::async_trait]
     impl Tool for ParallelReads {
         fn name(&self) -> &str {
             "read"
@@ -686,9 +685,15 @@ async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
             }
         }
 
-        async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-            self.0.wait().await;
-            Ok(input)
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                self.0.wait().await;
+                Ok(input)
+            })
         }
     }
 

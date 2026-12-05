@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use crate::engine::support;
+use futures::future::BoxFuture;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -550,7 +551,6 @@ async fn invalid_tool_argument_json_fails_without_running() {
 
     #[derive(Default)]
     struct Optional(AtomicUsize);
-    #[async_trait]
     impl hya_tool::Tool for Optional {
         fn name(&self) -> &str {
             "optional"
@@ -563,13 +563,15 @@ async fn invalid_tool_argument_json_fails_without_running() {
                 output_schema: None,
             }
         }
-        async fn execute(
-            &self,
-            _: &hya_tool::ToolCtx,
+        fn execute<'a>(
+            &'a self,
+            _: &'a hya_tool::ToolCtx,
             _: serde_json::Value,
-        ) -> Result<serde_json::Value, hya_tool::ToolError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(json!("ran"))
+        ) -> BoxFuture<'a, Result<serde_json::Value, hya_tool::ToolError>> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(json!("ran"))
+            })
         }
     }
 
@@ -1499,7 +1501,6 @@ async fn slow_event_observer_does_not_block_append_events() {
         release_rx: Mutex<mpsc::Receiver<()>>,
     }
 
-    #[async_trait]
     impl hya_engine::NativeHook for BlockingObserver {
         fn id(&self) -> &str {
             "blocking-observer"
@@ -1583,22 +1584,21 @@ async fn active_sessions_keeps_known_native_work_when_persistence_or_listing_is_
 
     struct BusyService(SessionId);
 
-    #[async_trait]
     impl NativeService for BusyService {
         fn id(&self) -> &str {
             "busy-test"
         }
 
-        async fn start(&self, _: Arc<dyn HostRuntime>) -> Result<(), HostError> {
-            Ok(())
+        fn start<'a>(&'a self, _: Arc<dyn HostRuntime>) -> BoxFuture<'a, Result<(), HostError>> {
+            Box::pin(async move { Ok(()) })
         }
 
-        async fn stop(&self) -> Result<(), HostError> {
-            Ok(())
+        fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), HostError>> {
+            Box::pin(async move { Ok(()) })
         }
 
-        async fn health(&self) -> ServiceHealth {
-            ServiceHealth::healthy("running")
+        fn health<'a>(&'a self) -> BoxFuture<'a, ServiceHealth> {
+            Box::pin(async move { ServiceHealth::healthy("running") })
         }
 
         fn is_session_busy(&self, session: SessionId) -> bool {

@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use futures::future::BoxFuture;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -474,7 +475,6 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
 /// Records the depth `tool.visibility` sees.
 struct DepthProbe(Arc<std::sync::Mutex<Vec<String>>>);
 
-#[async_trait]
 impl hya_tool::host_runtime::NativeHook for DepthProbe {
     fn id(&self) -> &str {
         "depth-probe"
@@ -484,16 +484,20 @@ impl hya_tool::host_runtime::NativeHook for DepthProbe {
         &[hya_tool::host_runtime::HookPoint::ToolVisibility]
     }
 
-    async fn tool_visibility(
-        &self,
+    fn tool_visibility<'a>(
+        &'a self,
         input: hya_tool::host_runtime::ToolVisibilityInput,
-    ) -> Result<hya_tool::host_runtime::ToolVisibilityOutcome, hya_tool::host_runtime::HostError>
-    {
-        self.0
-            .lock()
-            .unwrap()
-            .push(format!("visibility depth {}", input.depth));
-        Ok(hya_tool::host_runtime::ToolVisibilityOutcome::Preserve)
+    ) -> BoxFuture<
+        'a,
+        Result<hya_tool::host_runtime::ToolVisibilityOutcome, hya_tool::host_runtime::HostError>,
+    > {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("visibility depth {}", input.depth));
+            Ok(hya_tool::host_runtime::ToolVisibilityOutcome::Preserve)
+        })
     }
 }
 

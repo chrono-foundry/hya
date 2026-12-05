@@ -5,6 +5,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain as v2;
 use hya_native_v3_wire::{
     dispatch::*,
@@ -435,7 +436,6 @@ impl DirectReducer {
 
 pub struct DirectTool;
 
-#[async_trait::async_trait]
 impl hya_tool::Tool for DirectTool {
     fn name(&self) -> &str {
         "bench"
@@ -451,12 +451,12 @@ impl hya_tool::Tool for DirectTool {
     }
 
     #[inline(never)]
-    async fn execute(
-        &self,
-        _: &hya_tool::ToolCtx,
+    fn execute<'a>(
+        &'a self,
+        _: &'a hya_tool::ToolCtx,
         input: Value,
-    ) -> Result<Value, hya_tool::ToolError> {
-        Ok(input)
+    ) -> BoxFuture<'a, Result<Value, hya_tool::ToolError>> {
+        Box::pin(async move { Ok(input) })
     }
 }
 

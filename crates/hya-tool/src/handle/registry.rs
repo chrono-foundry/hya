@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::ToolSchema;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -295,7 +295,6 @@ impl SchemeReadTool {
     }
 }
 
-#[async_trait]
 impl Tool for SchemeReadTool {
     fn name(&self) -> &str {
         self.inner.name()
@@ -309,11 +308,17 @@ impl Tool for SchemeReadTool {
         self.inner.result_policy()
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        match try_scheme_dispatch(&self.dispatch, ctx, &input, false).await {
-            Some(result) => result,
-            None => self.inner.execute(ctx, input).await,
-        }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            match try_scheme_dispatch(&self.dispatch, ctx, &input, false).await {
+                Some(result) => result,
+                None => self.inner.execute(ctx, input).await,
+            }
+        })
     }
 }
 
@@ -333,7 +338,6 @@ impl SchemeWriteTool {
     }
 }
 
-#[async_trait]
 impl Tool for SchemeWriteTool {
     fn name(&self) -> &str {
         self.inner.name()
@@ -347,11 +351,17 @@ impl Tool for SchemeWriteTool {
         self.inner.result_policy()
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        match try_scheme_dispatch(&self.dispatch, ctx, &input, true).await {
-            Some(result) => result,
-            None => self.inner.execute(ctx, input).await,
-        }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            match try_scheme_dispatch(&self.dispatch, ctx, &input, true).await {
+                Some(result) => result,
+                None => self.inner.execute(ctx, input).await,
+            }
+        })
     }
 }
 
@@ -386,7 +396,6 @@ mod tests {
 
     struct StubTool;
 
-    #[async_trait]
     impl Tool for StubTool {
         fn name(&self) -> &str {
             "stub__tool"
@@ -401,8 +410,12 @@ mod tests {
             }
         }
 
-        async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-            Ok(json!({}))
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            _input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move { Ok(json!({})) })
         }
     }
 }

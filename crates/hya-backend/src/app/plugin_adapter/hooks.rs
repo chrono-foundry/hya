@@ -3,7 +3,6 @@
 //! load order, and applies fixed failure behavior (guards fail safe,
 //! enrichment fails open).
 
-use async_trait::async_trait;
 use hya_engine::{HookPoint, NativeHook};
 use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId};
 use hya_tool::host_runtime::{
@@ -252,7 +251,6 @@ impl HostHook for PluginToolHook {
     }
 }
 
-#[async_trait]
 impl NativeHook for PluginHostAdapter {
     fn id(&self) -> &str {
         "plugin-host"
@@ -278,250 +276,291 @@ impl NativeHook for PluginHostAdapter {
         self.host.permission_semantic_identity_v1()
     }
 
-    async fn permission_ask(
-        &self,
+    fn permission_ask<'a>(
+        &'a self,
         session: Option<SessionId>,
         action: Action,
-        resource: &Resource,
-    ) -> Result<Option<Decision>, HostError> {
-        Ok(self.host.permission_ask(session, action, resource).await)
+        resource: &'a Resource,
+    ) -> BoxFuture<'a, Result<Option<Decision>, HostError>> {
+        Box::pin(async move { Ok(self.host.permission_ask(session, action, resource).await) })
     }
 
-    async fn permission_approve(
-        &self,
+    fn permission_approve<'a>(
+        &'a self,
         input: NativePermissionApproveInput,
-    ) -> Result<Option<Decision>, HostError> {
-        Ok(self
-            .host
-            .permission_approve(PermissionApproveParams {
-                session: input.session,
-                root_session: input.root_session,
-                agent: input.agent,
-                mode: input.mode,
-                action: input.action,
-                resource: (&input.resource).into(),
-            })
-            .await)
-    }
-
-    async fn command_execute_before(
-        &self,
-        input: NativeCommandBeforeInput,
-    ) -> Result<NativeCommandBeforeOutcome, HostError> {
-        let mut text = input.text;
-        for conn in self.with_hook(HookName::CommandExecuteBefore) {
-            let params = CommandExecuteBeforeParams {
-                session: input.session,
-                command: input.command.clone(),
-                arguments: input.arguments.clone(),
-                text: text.clone(),
-            };
-            if let Some(CommandBeforeOutcomeWire::Continue { text: next }) =
-                enrich(conn, HookName::CommandExecuteBefore, &params).await
-            {
-                text = next;
-            }
-        }
-        Ok(NativeCommandBeforeOutcome::Continue { text })
-    }
-
-    async fn text_complete(&self, input: NativeTextCompleteInput) -> Result<String, HostError> {
-        let mut text = input.text;
-        for conn in self.with_hook(HookName::TextComplete) {
-            let params = TextCompleteParams {
-                session: input.session,
-                message: input.message,
-                part: input.part,
-                text: text.clone(),
-            };
-            if let Some(TextCompleteOutcomeWire::Continue { text: next }) =
-                enrich(conn, HookName::TextComplete, &params).await
-            {
-                text = next;
-            }
-        }
-        Ok(text)
-    }
-
-    async fn message_user_before(
-        &self,
-        input: NativeMessageUserBeforeInput,
-    ) -> Result<String, HostError> {
-        let mut text = input.text;
-        for conn in self.with_hook(HookName::MessageUserBefore) {
-            let params = MessageUserBeforeParams {
-                session: input.session,
-                text: text.clone(),
-            };
-            if let Some(MessageUserBeforeOutcomeWire::Continue { text: next }) =
-                enrich(conn, HookName::MessageUserBefore, &params).await
-            {
-                text = next;
-            }
-        }
-        Ok(text)
-    }
-
-    async fn tool_execute_before(
-        &self,
-        input: NativeToolBeforeInput,
-    ) -> Result<NativeToolBeforeOutcome, HostError> {
-        Ok(self.tool_hook_chain().tool_execute_before(input).await)
-    }
-
-    async fn tool_execute_after(
-        &self,
-        input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        Ok(NativeToolAfterOutcome::Continue {
-            result: self.tool_hook_chain().tool_execute_after(input).await,
+    ) -> BoxFuture<'a, Result<Option<Decision>, HostError>> {
+        Box::pin(async move {
+            Ok(self
+                .host
+                .permission_approve(PermissionApproveParams {
+                    session: input.session,
+                    root_session: input.root_session,
+                    agent: input.agent,
+                    mode: input.mode,
+                    action: input.action,
+                    resource: (&input.resource).into(),
+                })
+                .await)
         })
     }
 
-    async fn model_fallback(
-        &self,
-        input: NativeModelFallbackInput,
-    ) -> Result<Option<ModelRef>, HostError> {
-        let class: ModelFailureClassWire =
-            serde_json::from_value(Value::String(input.error_class.clone()))
-                .unwrap_or(ModelFailureClassWire::Other);
-        let params = ModelFallbackParams {
-            session: input.session,
-            root_session: input.root_session,
-            agent: input.agent,
-            message: input.message,
-            model: input.model,
-            error: ModelFallbackErrorWire {
-                class,
-                message: input.error_message,
-            },
-            attempt: input.attempt,
-            tried: input.tried,
-        };
-        for conn in self.with_hook(HookName::ModelFallback) {
-            match conn
-                .call_hook::<_, ModelFallbackOutcomeWire>(HookName::ModelFallback, &params)
-                .await
-            {
-                Ok(ModelFallbackOutcomeWire::Retry { model })
-                    if !model.as_str().trim().is_empty() =>
+    fn command_execute_before<'a>(
+        &'a self,
+        input: NativeCommandBeforeInput,
+    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome, HostError>> {
+        Box::pin(async move {
+            let mut text = input.text;
+            for conn in self.with_hook(HookName::CommandExecuteBefore) {
+                let params = CommandExecuteBeforeParams {
+                    session: input.session,
+                    command: input.command.clone(),
+                    arguments: input.arguments.clone(),
+                    text: text.clone(),
+                };
+                if let Some(CommandBeforeOutcomeWire::Continue { text: next }) =
+                    enrich(conn, HookName::CommandExecuteBefore, &params).await
                 {
-                    return Ok(Some(model));
-                }
-                Ok(ModelFallbackOutcomeWire::Retry { .. }) => {
-                    tracing::warn!(
-                        plugin = %conn.id(),
-                        hook = HookName::ModelFallback.as_str(),
-                        "model.fallback retry named an empty model; treating it as give_up"
-                    );
-                }
-                Ok(ModelFallbackOutcomeWire::GiveUp) => {}
-                Err(failed) => {
-                    // Fail-open: a broken hook reads as give_up and the next
-                    // plugin still gets the consult.
-                    tracing::warn!(
-                        plugin = %conn.id(),
-                        hook = HookName::ModelFallback.as_str(),
-                        "model.fallback hook failed; treating it as give_up: {failed}"
-                    );
+                    text = next;
                 }
             }
-        }
-        Ok(None)
+            Ok(NativeCommandBeforeOutcome::Continue { text })
+        })
     }
 
-    async fn compaction_before(
-        &self,
-        input: NativeCompactionBeforeInput,
-    ) -> Result<NativeCompactionDecision, HostError> {
-        let trigger = match input.trigger {
-            NativeCompactionTrigger::Overflow => {
-                hya_plugin::messages::CompactionTriggerWire::Overflow
+    fn text_complete<'a>(
+        &'a self,
+        input: NativeTextCompleteInput,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move {
+            let mut text = input.text;
+            for conn in self.with_hook(HookName::TextComplete) {
+                let params = TextCompleteParams {
+                    session: input.session,
+                    message: input.message,
+                    part: input.part,
+                    text: text.clone(),
+                };
+                if let Some(TextCompleteOutcomeWire::Continue { text: next }) =
+                    enrich(conn, HookName::TextComplete, &params).await
+                {
+                    text = next;
+                }
             }
-            NativeCompactionTrigger::Proactive => {
-                hya_plugin::messages::CompactionTriggerWire::Proactive
+            Ok(text)
+        })
+    }
+
+    fn message_user_before<'a>(
+        &'a self,
+        input: NativeMessageUserBeforeInput,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move {
+            let mut text = input.text;
+            for conn in self.with_hook(HookName::MessageUserBefore) {
+                let params = MessageUserBeforeParams {
+                    session: input.session,
+                    text: text.clone(),
+                };
+                if let Some(MessageUserBeforeOutcomeWire::Continue { text: next }) =
+                    enrich(conn, HookName::MessageUserBefore, &params).await
+                {
+                    text = next;
+                }
             }
-        };
-        for conn in self.with_hook(HookName::CompactionBefore) {
-            let params = CompactionBeforeParams {
+            Ok(text)
+        })
+    }
+
+    fn tool_execute_before<'a>(
+        &'a self,
+        input: NativeToolBeforeInput,
+    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
+        Box::pin(async move { Ok(self.tool_hook_chain().tool_execute_before(input).await) })
+    }
+
+    fn tool_execute_after<'a>(
+        &'a self,
+        input: NativeToolAfterInput,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            Ok(NativeToolAfterOutcome::Continue {
+                result: self.tool_hook_chain().tool_execute_after(input).await,
+            })
+        })
+    }
+
+    fn model_fallback<'a>(
+        &'a self,
+        input: NativeModelFallbackInput,
+    ) -> BoxFuture<'a, Result<Option<ModelRef>, HostError>> {
+        Box::pin(async move {
+            let class: ModelFailureClassWire =
+                serde_json::from_value(Value::String(input.error_class.clone()))
+                    .unwrap_or(ModelFailureClassWire::Other);
+            let params = ModelFallbackParams {
                 session: input.session,
-                trigger,
-                messages_token_estimate: u64::try_from(input.messages_token_estimate)
-                    .unwrap_or(u64::MAX),
+                root_session: input.root_session,
+                agent: input.agent,
+                message: input.message,
+                model: input.model,
+                error: ModelFallbackErrorWire {
+                    class,
+                    message: input.error_message,
+                },
+                attempt: input.attempt,
+                tried: input.tried,
             };
-            match conn
-                .call_hook::<_, CompactionBeforeOutcomeWire>(HookName::CompactionBefore, &params)
-                .await
-            {
-                Ok(CompactionBeforeOutcomeWire::Proceed) => {}
-                Ok(CompactionBeforeOutcomeWire::Skip { reason }) => {
-                    return Ok(NativeCompactionDecision::Skip { reason });
-                }
-                Ok(CompactionBeforeOutcomeWire::Replace { instructions }) => {
-                    return Ok(NativeCompactionDecision::Replace { instructions });
-                }
-                Err(failed) => {
-                    // Fail-open: compaction guards against context overflow,
-                    // so a broken hook must never block it.
-                    tracing::warn!(
-                        plugin = %conn.id(),
-                        hook = HookName::CompactionBefore.as_str(),
-                        "compaction.before hook failed; proceeding with built-in compaction: {failed}"
-                    );
+            for conn in self.with_hook(HookName::ModelFallback) {
+                match conn
+                    .call_hook::<_, ModelFallbackOutcomeWire>(HookName::ModelFallback, &params)
+                    .await
+                {
+                    Ok(ModelFallbackOutcomeWire::Retry { model })
+                        if !model.as_str().trim().is_empty() =>
+                    {
+                        return Ok(Some(model));
+                    }
+                    Ok(ModelFallbackOutcomeWire::Retry { .. }) => {
+                        tracing::warn!(
+                            plugin = %conn.id(),
+                            hook = HookName::ModelFallback.as_str(),
+                            "model.fallback retry named an empty model; treating it as give_up"
+                        );
+                    }
+                    Ok(ModelFallbackOutcomeWire::GiveUp) => {}
+                    Err(failed) => {
+                        // Fail-open: a broken hook reads as give_up and the next
+                        // plugin still gets the consult.
+                        tracing::warn!(
+                            plugin = %conn.id(),
+                            hook = HookName::ModelFallback.as_str(),
+                            "model.fallback hook failed; treating it as give_up: {failed}"
+                        );
+                    }
                 }
             }
-        }
-        Ok(NativeCompactionDecision::Proceed)
+            Ok(None)
+        })
     }
 
-    async fn compaction_after(&self, input: NativeCompactionAfterInput) -> Result<(), HostError> {
-        let params = CompactionAfterParams {
-            session: input.session,
-            summary_tokens: u64::try_from(input.summary_tokens).unwrap_or(u64::MAX),
-        };
-        for conn in self.with_hook(HookName::CompactionAfter) {
-            conn.notify_hook(HookName::CompactionAfter, &params).await;
-        }
-        Ok(())
+    fn compaction_before<'a>(
+        &'a self,
+        input: NativeCompactionBeforeInput,
+    ) -> BoxFuture<'a, Result<NativeCompactionDecision, HostError>> {
+        Box::pin(async move {
+            let trigger = match input.trigger {
+                NativeCompactionTrigger::Overflow => {
+                    hya_plugin::messages::CompactionTriggerWire::Overflow
+                }
+                NativeCompactionTrigger::Proactive => {
+                    hya_plugin::messages::CompactionTriggerWire::Proactive
+                }
+            };
+            for conn in self.with_hook(HookName::CompactionBefore) {
+                let params = CompactionBeforeParams {
+                    session: input.session,
+                    trigger,
+                    messages_token_estimate: u64::try_from(input.messages_token_estimate)
+                        .unwrap_or(u64::MAX),
+                };
+                match conn
+                    .call_hook::<_, CompactionBeforeOutcomeWire>(
+                        HookName::CompactionBefore,
+                        &params,
+                    )
+                    .await
+                {
+                    Ok(CompactionBeforeOutcomeWire::Proceed) => {}
+                    Ok(CompactionBeforeOutcomeWire::Skip { reason }) => {
+                        return Ok(NativeCompactionDecision::Skip { reason });
+                    }
+                    Ok(CompactionBeforeOutcomeWire::Replace { instructions }) => {
+                        return Ok(NativeCompactionDecision::Replace { instructions });
+                    }
+                    Err(failed) => {
+                        // Fail-open: compaction guards against context overflow,
+                        // so a broken hook must never block it.
+                        tracing::warn!(
+                            plugin = %conn.id(),
+                            hook = HookName::CompactionBefore.as_str(),
+                            "compaction.before hook failed; proceeding with built-in compaction: {failed}"
+                        );
+                    }
+                }
+            }
+            Ok(NativeCompactionDecision::Proceed)
+        })
     }
 
-    async fn session_start(&self, input: NativeSessionLifecycleInput) -> Result<(), HostError> {
-        let params = SessionLifecycleParams {
-            session: input.session,
-        };
-        for conn in self.with_hook(HookName::SessionStart) {
-            conn.notify_hook(HookName::SessionStart, &params).await;
-        }
-        Ok(())
+    fn compaction_after<'a>(
+        &'a self,
+        input: NativeCompactionAfterInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let params = CompactionAfterParams {
+                session: input.session,
+                summary_tokens: u64::try_from(input.summary_tokens).unwrap_or(u64::MAX),
+            };
+            for conn in self.with_hook(HookName::CompactionAfter) {
+                conn.notify_hook(HookName::CompactionAfter, &params).await;
+            }
+            Ok(())
+        })
     }
 
-    async fn session_end(&self, input: NativeSessionLifecycleInput) -> Result<(), HostError> {
-        let params = SessionLifecycleParams {
-            session: input.session,
-        };
-        for conn in self.with_hook(HookName::SessionEnd) {
-            conn.notify_hook(HookName::SessionEnd, &params).await;
-        }
-        Ok(())
+    fn session_start<'a>(
+        &'a self,
+        input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let params = SessionLifecycleParams {
+                session: input.session,
+            };
+            for conn in self.with_hook(HookName::SessionStart) {
+                conn.notify_hook(HookName::SessionStart, &params).await;
+            }
+            Ok(())
+        })
+    }
+
+    fn session_end<'a>(
+        &'a self,
+        input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let params = SessionLifecycleParams {
+                session: input.session,
+            };
+            for conn in self.with_hook(HookName::SessionEnd) {
+                conn.notify_hook(HookName::SessionEnd, &params).await;
+            }
+            Ok(())
+        })
     }
 
     /// The first plugin (in load order) that answers wins; a failing plugin
     /// is skipped so a broken provider never decides by itself.
-    async fn invoke_declared(&self, point: &str, input: Value) -> Result<Option<Value>, HostError> {
-        for conn in self.plugins.iter().filter(|conn| conn.declares(point)) {
-            match conn.call_declared(point, input.clone()).await {
-                Ok(Value::Null) => {}
-                Ok(reply) => return Ok(Some(reply)),
-                Err(failed) => {
-                    tracing::warn!(
-                        plugin = %conn.id(),
-                        hook = point,
-                        "declared hook failed; trying the next provider: {failed}"
-                    );
+    fn invoke_declared<'a>(
+        &'a self,
+        point: &'a str,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Option<Value>, HostError>> {
+        Box::pin(async move {
+            for conn in self.plugins.iter().filter(|conn| conn.declares(point)) {
+                match conn.call_declared(point, input.clone()).await {
+                    Ok(Value::Null) => {}
+                    Ok(reply) => return Ok(Some(reply)),
+                    Err(failed) => {
+                        tracing::warn!(
+                            plugin = %conn.id(),
+                            hook = point,
+                            "declared hook failed; trying the next provider: {failed}"
+                        );
+                    }
                 }
             }
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 }
 

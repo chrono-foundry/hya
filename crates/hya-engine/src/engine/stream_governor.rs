@@ -615,6 +615,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use futures::future::BoxFuture;
     use std::task::Poll;
 
     fn governor(streams: u32, queue_capacity: u32) -> Arc<StreamGovernor> {
@@ -808,7 +809,6 @@ mod tests {
 
     struct TestTool(&'static str);
 
-    #[async_trait::async_trait]
     impl hya_tool::Tool for TestTool {
         fn name(&self) -> &str {
             self.0
@@ -823,26 +823,28 @@ mod tests {
             }
         }
 
-        async fn execute(
-            &self,
-            ctx: &hya_tool::ToolCtx,
+        fn execute<'a>(
+            &'a self,
+            ctx: &'a hya_tool::ToolCtx,
             _input: serde_json::Value,
-        ) -> Result<serde_json::Value, ToolError> {
-            if self.0 == "code-mode__run" {
-                let child = ctx
-                    .nested
-                    .run_agent(hya_tool::NestedAgentRunRequest {
-                        agent: "hya-main".into(),
-                        prompt: "descend".into(),
-                        description: None,
-                        model: None,
-                        effort: None,
-                        timeout_secs: Some(3),
-                    })
-                    .await?;
-                assert_eq!(child.status, "done", "{child:?}");
-            }
-            Ok(serde_json::json!({"ok": true}))
+        ) -> BoxFuture<'a, Result<serde_json::Value, ToolError>> {
+            Box::pin(async move {
+                if self.0 == "code-mode__run" {
+                    let child = ctx
+                        .nested
+                        .run_agent(hya_tool::NestedAgentRunRequest {
+                            agent: "hya-main".into(),
+                            prompt: "descend".into(),
+                            description: None,
+                            model: None,
+                            effort: None,
+                            timeout_secs: Some(3),
+                        })
+                        .await?;
+                    assert_eq!(child.status, "done", "{child:?}");
+                }
+                Ok(serde_json::json!({"ok": true}))
+            })
         }
     }
 

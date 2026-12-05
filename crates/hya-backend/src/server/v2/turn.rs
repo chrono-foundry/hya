@@ -734,6 +734,7 @@ async fn cancel_turn(
 mod admission_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use futures::future::BoxFuture;
     use hya_engine::{
         AgentCatalog, AgentSpec, CreateSession, EventBus, RuntimeRegistry, SessionEngine,
     };
@@ -834,7 +835,6 @@ mod admission_tests {
 
     struct SlowStop(tokio::sync::Notify);
 
-    #[async_trait::async_trait]
     impl hya_tool::host_runtime::NativeHook for SlowStop {
         fn id(&self) -> &str {
             "slow-stop"
@@ -842,12 +842,14 @@ mod admission_tests {
         fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
             &[hya_tool::host_runtime::HookPoint::TurnStop]
         }
-        async fn turn_stop(
-            &self,
+        fn turn_stop<'a>(
+            &'a self,
             _: hya_tool::host_runtime::NativeTurnStopInput,
-        ) -> Result<bool, hya_tool::host_runtime::HostError> {
-            self.0.notify_one();
-            std::future::pending().await
+        ) -> BoxFuture<'a, Result<bool, hya_tool::host_runtime::HostError>> {
+            Box::pin(async move {
+                self.0.notify_one();
+                std::future::pending().await
+            })
         }
     }
 
@@ -1118,7 +1120,6 @@ mod admission_tests {
         resume: tokio::sync::Notify,
     }
 
-    #[async_trait::async_trait]
     impl hya_tool::host_runtime::NativeHook for HeldStop {
         fn id(&self) -> &str {
             "held-stop"
@@ -1126,13 +1127,15 @@ mod admission_tests {
         fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
             &[hya_tool::host_runtime::HookPoint::TurnStop]
         }
-        async fn turn_stop(
-            &self,
+        fn turn_stop<'a>(
+            &'a self,
             _: hya_tool::host_runtime::NativeTurnStopInput,
-        ) -> Result<bool, hya_tool::host_runtime::HostError> {
-            self.entered.notify_one();
-            self.resume.notified().await;
-            Ok(false)
+        ) -> BoxFuture<'a, Result<bool, hya_tool::host_runtime::HostError>> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.resume.notified().await;
+                Ok(false)
+            })
         }
     }
 

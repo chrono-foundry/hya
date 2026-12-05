@@ -738,179 +738,7 @@ impl NativeHook for Hook {
         self.permission_identity
     }
 
-    fn permission_ask<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        session: Option<SessionId>,
-        action: Action,
-        resource: &'life1 Resource,
-    ) -> BoxFuture<'async_trait, Result<Option<Decision>>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-    {
-        self.native_permission_ask(session, action, resource)
-    }
-
-    fn permission_approve<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativePermissionApproveInput,
-    ) -> BoxFuture<'async_trait, Result<Option<Decision>>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_permission_approve(input)
-    }
-
-    fn tool_visibility<'life0, 'async_trait>(
-        &'life0 self,
-        input: ToolVisibilityInput,
-    ) -> BoxFuture<'async_trait, Result<ToolVisibilityOutcome>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_tool_visibility(input)
-    }
-
-    fn turn_admit<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeTurnAdmitInput,
-    ) -> BoxFuture<'async_trait, Result<NativeTurnAdmitOutcome>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_turn_admit(input)
-    }
-
-    fn command_execute_before<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeCommandBeforeInput,
-    ) -> BoxFuture<'async_trait, Result<NativeCommandBeforeOutcome>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_command_execute_before(input)
-    }
-
-    fn message_user_before<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeMessageUserBeforeInput,
-    ) -> BoxFuture<'async_trait, Result<String>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_message_user_before(input)
-    }
-
-    fn text_complete<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeTextCompleteInput,
-    ) -> BoxFuture<'async_trait, Result<String>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_text_complete(input)
-    }
-
-    fn model_fallback<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeModelFallbackInput,
-    ) -> BoxFuture<'async_trait, Result<Option<ModelRef>>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_model_fallback(input)
-    }
-
-    fn compaction_before<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeCompactionBeforeInput,
-    ) -> BoxFuture<'async_trait, Result<NativeCompactionDecision>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_compaction_before(input)
-    }
-
-    fn compaction_after<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeCompactionAfterInput,
-    ) -> BoxFuture<'async_trait, Result<()>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_compaction_after(input)
-    }
-
-    fn session_start<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeSessionLifecycleInput,
-    ) -> BoxFuture<'async_trait, Result<()>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_session_start(input)
-    }
-
-    fn session_end<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeSessionLifecycleInput,
-    ) -> BoxFuture<'async_trait, Result<()>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_session_end(input)
-    }
-
-    fn turn_stop<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeTurnStopInput,
-    ) -> BoxFuture<'async_trait, Result<bool>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_turn_stop(input)
-    }
-
-    fn session_close<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeSessionCloseInput,
-    ) -> BoxFuture<'async_trait, Result<()>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_session_close(input)
-    }
-
-    fn headless_run<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeHeadlessRunInput,
-    ) -> BoxFuture<'async_trait, Result<Option<String>>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_headless_run(input)
-    }
-
-    fn session_restore<'life0, 'async_trait>(
-        &'life0 self,
-        input: NativeSessionRestoreInput,
-    ) -> BoxFuture<'async_trait, Result<Option<String>>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_session_restore(input)
-    }
-
-    fn runtime_restored<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, Result<()>>
-    where
-        'life0: 'async_trait,
-    {
-        self.native_runtime_restored()
-    }
-}
-
-impl Hook {
-    fn native_permission_ask<'a>(
+    fn permission_ask<'a>(
         &'a self,
         session: Option<SessionId>,
         action: Action,
@@ -933,7 +761,7 @@ impl Hook {
         })
     }
 
-    fn native_permission_approve<'a>(
+    fn permission_approve<'a>(
         &'a self,
         input: NativePermissionApproveInput,
     ) -> BoxFuture<'a, Result<Option<Decision>>> {
@@ -960,7 +788,7 @@ impl Hook {
         })
     }
 
-    fn native_tool_visibility<'a>(
+    fn tool_visibility<'a>(
         &'a self,
         input: ToolVisibilityInput,
     ) -> BoxFuture<'a, Result<ToolVisibilityOutcome>> {
@@ -987,7 +815,7 @@ impl Hook {
         })
     }
 
-    fn native_turn_admit<'a>(
+    fn turn_admit<'a>(
         &'a self,
         input: NativeTurnAdmitInput,
     ) -> BoxFuture<'a, Result<NativeTurnAdmitOutcome>> {
@@ -1027,7 +855,7 @@ impl Hook {
         })
     }
 
-    fn native_command_execute_before<'a>(
+    fn command_execute_before<'a>(
         &'a self,
         input: NativeCommandBeforeInput,
     ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome>> {
@@ -1067,7 +895,7 @@ impl Hook {
         })
     }
 
-    fn native_message_user_before<'a>(
+    fn message_user_before<'a>(
         &'a self,
         input: NativeMessageUserBeforeInput,
     ) -> BoxFuture<'a, Result<String>> {
@@ -1088,7 +916,7 @@ impl Hook {
         })
     }
 
-    fn native_text_complete<'a>(
+    fn text_complete<'a>(
         &'a self,
         input: NativeTextCompleteInput,
     ) -> BoxFuture<'a, Result<String>> {
@@ -1114,7 +942,7 @@ impl Hook {
         })
     }
 
-    fn native_model_fallback<'a>(
+    fn model_fallback<'a>(
         &'a self,
         input: NativeModelFallbackInput,
     ) -> BoxFuture<'a, Result<Option<ModelRef>>> {
@@ -1145,7 +973,7 @@ impl Hook {
         })
     }
 
-    fn native_compaction_before<'a>(
+    fn compaction_before<'a>(
         &'a self,
         input: NativeCompactionBeforeInput,
     ) -> BoxFuture<'a, Result<NativeCompactionDecision>> {
@@ -1182,7 +1010,7 @@ impl Hook {
         })
     }
 
-    fn native_compaction_after<'a>(
+    fn compaction_after<'a>(
         &'a self,
         input: NativeCompactionAfterInput,
     ) -> BoxFuture<'a, Result<()>> {
@@ -1197,7 +1025,7 @@ impl Hook {
         })
     }
 
-    fn native_session_start<'a>(
+    fn session_start<'a>(
         &'a self,
         input: NativeSessionLifecycleInput,
     ) -> BoxFuture<'a, Result<()>> {
@@ -1212,10 +1040,7 @@ impl Hook {
         })
     }
 
-    fn native_session_end<'a>(
-        &'a self,
-        input: NativeSessionLifecycleInput,
-    ) -> BoxFuture<'a, Result<()>> {
+    fn session_end<'a>(&'a self, input: NativeSessionLifecycleInput) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.decisions
                 .lock()
@@ -1231,7 +1056,7 @@ impl Hook {
         })
     }
 
-    fn native_turn_stop<'a>(&'a self, input: NativeTurnStopInput) -> BoxFuture<'a, Result<bool>> {
+    fn turn_stop<'a>(&'a self, input: NativeTurnStopInput) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             let point = HookPoint::TurnStop;
             let session = Some(input.session);
@@ -1258,10 +1083,7 @@ impl Hook {
         })
     }
 
-    fn native_session_close<'a>(
-        &'a self,
-        input: NativeSessionCloseInput,
-    ) -> BoxFuture<'a, Result<()>> {
+    fn session_close<'a>(&'a self, input: NativeSessionCloseInput) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let point = HookPoint::SessionClose;
             let session = Some(input.session);
@@ -1275,7 +1097,7 @@ impl Hook {
         })
     }
 
-    fn native_headless_run<'a>(
+    fn headless_run<'a>(
         &'a self,
         input: NativeHeadlessRunInput,
     ) -> BoxFuture<'a, Result<Option<String>>> {
@@ -1317,7 +1139,7 @@ impl Hook {
         })
     }
 
-    fn native_session_restore<'a>(
+    fn session_restore<'a>(
         &'a self,
         input: NativeSessionRestoreInput,
     ) -> BoxFuture<'a, Result<Option<String>>> {
@@ -1338,7 +1160,7 @@ impl Hook {
         })
     }
 
-    fn native_runtime_restored<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
+    fn runtime_restored<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let point = HookPoint::RuntimeRestored;
             if self.selected(point, None, None, &json!({})) {

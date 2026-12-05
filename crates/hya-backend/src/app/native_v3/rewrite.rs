@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
     Event, Message, MessageId, Part, PartId, Role, ToolPartState,
     context::ReasoningReplayPolicy,
@@ -110,13 +110,12 @@ pub(super) struct NativeRewriter {
     pub(super) scopes: Arc<Scopes>,
 }
 
-#[async_trait]
 impl Rewriter for NativeRewriter {
-    async fn before_round(&self, cx: RewriteCtx<'_>) -> Result<bool, ToolError> {
-        self.run(cx, false).await
+    fn before_round<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
+        Box::pin(async move { self.run(cx, false).await })
     }
-    async fn rewrite_now(&self, cx: RewriteCtx<'_>) -> Result<bool, ToolError> {
-        self.run(cx, true).await
+    fn rewrite_now<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
+        Box::pin(async move { self.run(cx, true).await })
     }
 }
 
@@ -623,70 +622,75 @@ pub(super) struct Normalizer {
     pub(super) handle: u64,
 }
 
-#[async_trait]
 impl PostWriteNormalizer for Normalizer {
-    async fn normalize(&self, workdir: &Path, path: &Path) -> PostWriteOutcome {
-        let cancel = hya_tool::tool_host::post_write_cancel().unwrap_or_default();
-        let timeout = hya_tool::deadline::current().map_or(Duration::from_secs(30), |run| {
-            run.remaining().min(Duration::from_secs(30))
-        });
-        let request = Packet::new(b::NormalizeRequest {
-            handle: self.handle,
-            reservation_token: scope_token(),
-            workdir: workdir.as_os_str().as_bytes().to_vec(),
-            path: path.as_os_str().as_bytes().to_vec(),
-        });
-        let peer = self.peer.clone();
-        let guard = hya_tool::tool_host::CONTEXT
-            .try_with(|metadata| (metadata.tasks.clone(), (metadata.reserve)(path)))
-            .ok();
-        let run = async move {
-            let operation = CancellationToken::new();
-            if cancel.is_cancelled() || timeout.is_zero() {
-                return Err(hya_tool::host_runtime::HostError::Cancelled);
-            }
-            let call = peer.call(post_write::NORMALIZE, request, None, Some(&operation));
-            tokio::pin!(call);
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    operation.cancel();
-                    call.await
+    fn normalize<'a>(
+        &'a self,
+        workdir: &'a Path,
+        path: &'a Path,
+    ) -> BoxFuture<'a, PostWriteOutcome> {
+        Box::pin(async move {
+            let cancel = hya_tool::tool_host::post_write_cancel().unwrap_or_default();
+            let timeout = hya_tool::deadline::current().map_or(Duration::from_secs(30), |run| {
+                run.remaining().min(Duration::from_secs(30))
+            });
+            let request = Packet::new(b::NormalizeRequest {
+                handle: self.handle,
+                reservation_token: scope_token(),
+                workdir: workdir.as_os_str().as_bytes().to_vec(),
+                path: path.as_os_str().as_bytes().to_vec(),
+            });
+            let peer = self.peer.clone();
+            let guard = hya_tool::tool_host::CONTEXT
+                .try_with(|metadata| (metadata.tasks.clone(), (metadata.reserve)(path)))
+                .ok();
+            let run = async move {
+                let operation = CancellationToken::new();
+                if cancel.is_cancelled() || timeout.is_zero() {
+                    return Err(hya_tool::host_runtime::HostError::Cancelled);
                 }
-                () = tokio::time::sleep(timeout) => {
-                    operation.cancel();
-                    call.await?;
-                    Err(hya_tool::host_runtime::HostError::Cancelled)
+                let call = peer.call(post_write::NORMALIZE, request, None, Some(&operation));
+                tokio::pin!(call);
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        operation.cancel();
+                        call.await
+                    }
+                    () = tokio::time::sleep(timeout) => {
+                        operation.cancel();
+                        call.await?;
+                        Err(hya_tool::host_runtime::HostError::Cancelled)
+                    }
+                    result = &mut call => result,
                 }
-                result = &mut call => result,
+            };
+            let response = match guard {
+                Some((tasks, Some(reservation))) => tasks
+                    .spawn(async move {
+                        let _reservation = reservation;
+                        run.await
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(hya_tool::host_runtime::HostError::Internal(
+                            error.to_string(),
+                        ))
+                    }),
+                Some((_, None)) => Err(hya_tool::host_runtime::HostError::PermissionDenied(
+                    "post-write path is outside the live reservation".into(),
+                )),
+                None => run.await,
+            };
+            match response {
+                Ok(reply) => PostWriteOutcome {
+                    modified: reply.message.modified,
+                    warnings: reply.message.warnings,
+                },
+                Err(error) => PostWriteOutcome {
+                    modified: false,
+                    warnings: vec![error.to_string()],
+                },
             }
-        };
-        let response = match guard {
-            Some((tasks, Some(reservation))) => tasks
-                .spawn(async move {
-                    let _reservation = reservation;
-                    run.await
-                })
-                .await
-                .unwrap_or_else(|error| {
-                    Err(hya_tool::host_runtime::HostError::Internal(
-                        error.to_string(),
-                    ))
-                }),
-            Some((_, None)) => Err(hya_tool::host_runtime::HostError::PermissionDenied(
-                "post-write path is outside the live reservation".into(),
-            )),
-            None => run.await,
-        };
-        match response {
-            Ok(reply) => PostWriteOutcome {
-                modified: reply.message.modified,
-                warnings: reply.message.warnings,
-            },
-            Err(error) => PostWriteOutcome {
-                modified: false,
-                warnings: vec![error.to_string()],
-            },
-        }
+        })
     }
 }

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_bundle::prepare::prepare_package;
 use hya_bundle::{
     AgentRole, Bundle, BundleIdentity, BundleSource, ModelPolicy, PreparedAgent, PreparedResource,
@@ -166,7 +166,6 @@ impl StubTool {
     }
 }
 
-#[async_trait]
 impl Tool for StubTool {
     fn name(&self) -> &str {
         &self.name
@@ -179,8 +178,12 @@ impl Tool for StubTool {
             output_schema: None,
         }
     }
-    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        Ok(json!({ "ok": true }))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { Ok(json!({ "ok": true })) })
     }
 }
 
@@ -201,7 +204,6 @@ impl ReferenceRecordingTool {
     }
 }
 
-#[async_trait]
 impl Tool for ReferenceRecordingTool {
     fn name(&self) -> &str {
         &self.name
@@ -214,11 +216,17 @@ impl Tool for ReferenceRecordingTool {
             output_schema: None,
         }
     }
-    async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        if let Some(r) = input.get("reference").and_then(Value::as_str) {
-            self.seen.lock().unwrap().push(r.to_string());
-        }
-        Ok(json!({ "output": "owner body" }))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            if let Some(r) = input.get("reference").and_then(Value::as_str) {
+                self.seen.lock().unwrap().push(r.to_string());
+            }
+            Ok(json!({ "output": "owner body" }))
+        })
     }
 }
 

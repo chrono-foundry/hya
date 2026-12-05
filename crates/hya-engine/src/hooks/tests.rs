@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use hya_native_v3_wire::domain::{MessageId, ModelRef, SessionId};
 use hya_tool::host_runtime::HostError;
 use serde_json::{Value, json};
@@ -37,7 +36,6 @@ impl PrefixHook {
     }
 }
 
-#[async_trait]
 impl NativeHook for PrefixHook {
     fn id(&self) -> &str {
         self.name
@@ -51,33 +49,32 @@ impl NativeHook for PrefixHook {
         &self.declared
     }
 
-    async fn message_user_before(
-        &self,
+    fn message_user_before<'a>(
+        &'a self,
         input: NativeMessageUserBeforeInput,
-    ) -> Result<String, HostError> {
-        Ok(format!("{}{}", self.name, input.text))
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move { Ok(format!("{}{}", self.name, input.text)) })
     }
 
-    async fn model_fallback(
-        &self,
+    fn model_fallback<'a>(
+        &'a self,
         _input: NativeModelFallbackInput,
-    ) -> Result<Option<ModelRef>, HostError> {
-        Ok(Some(ModelRef::new(self.name)))
+    ) -> BoxFuture<'a, Result<Option<ModelRef>, HostError>> {
+        Box::pin(async move { Ok(Some(ModelRef::new(self.name))) })
     }
 
-    async fn invoke_declared(
-        &self,
-        _point: &str,
+    fn invoke_declared<'a>(
+        &'a self,
+        _point: &'a str,
         _input: Value,
-    ) -> Result<Option<Value>, HostError> {
-        Ok(Some(json!(self.name)))
+    ) -> BoxFuture<'a, Result<Option<Value>, HostError>> {
+        Box::pin(async move { Ok(Some(json!(self.name))) })
     }
 }
 
 /// Implements every point and declares nothing, answering with defaults.
 struct DeferHook;
 
-#[async_trait]
 impl NativeHook for DeferHook {
     fn id(&self) -> &str {
         "defer"
@@ -91,7 +88,6 @@ impl NativeHook for DeferHook {
 /// Fails every call.
 struct FailingHook;
 
-#[async_trait]
 impl NativeHook for FailingHook {
     fn id(&self) -> &str {
         "failing"
@@ -101,11 +97,11 @@ impl NativeHook for FailingHook {
         &[HookPoint::MessageUserBefore]
     }
 
-    async fn message_user_before(
-        &self,
+    fn message_user_before<'a>(
+        &'a self,
         _input: NativeMessageUserBeforeInput,
-    ) -> Result<String, HostError> {
-        Err(HostError::Internal("boom".into()))
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move { Err(HostError::Internal("boom".into())) })
     }
 }
 
@@ -238,7 +234,6 @@ impl LifecycleHook {
     }
 }
 
-#[async_trait]
 impl NativeHook for LifecycleHook {
     fn id(&self) -> &str {
         self.name
@@ -254,42 +249,56 @@ impl NativeHook for LifecycleHook {
         ]
     }
 
-    async fn turn_stop(&self, _input: NativeTurnStopInput) -> Result<bool, HostError> {
-        self.record("stop");
-        Ok(self.refuse)
+    fn turn_stop<'a>(
+        &'a self,
+        _input: NativeTurnStopInput,
+    ) -> BoxFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move {
+            self.record("stop");
+            Ok(self.refuse)
+        })
     }
 
-    async fn session_close(&self, _input: NativeSessionCloseInput) -> Result<(), HostError> {
-        self.record("close");
-        if self.refuse {
-            return Err(HostError::InvalidInput(format!("{} refuses", self.name)));
-        }
-        Ok(())
+    fn session_close<'a>(
+        &'a self,
+        _input: NativeSessionCloseInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            self.record("close");
+            if self.refuse {
+                return Err(HostError::InvalidInput(format!("{} refuses", self.name)));
+            }
+            Ok(())
+        })
     }
 
-    async fn headless_run(
-        &self,
+    fn headless_run<'a>(
+        &'a self,
         input: NativeHeadlessRunInput,
-    ) -> Result<Option<String>, HostError> {
-        Ok((input.phase == HeadlessRunPhase::End).then(|| format!("{} pending", self.name)))
+    ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
+        Box::pin(async move {
+            Ok((input.phase == HeadlessRunPhase::End).then(|| format!("{} pending", self.name)))
+        })
     }
 
-    async fn session_restore(
-        &self,
+    fn session_restore<'a>(
+        &'a self,
         _input: NativeSessionRestoreInput,
-    ) -> Result<Option<String>, HostError> {
-        Ok(Some(format!("{} restored", self.name)))
+    ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
+        Box::pin(async move { Ok(Some(format!("{} restored", self.name))) })
     }
 
-    async fn runtime_restored(&self) -> Result<(), HostError> {
-        self.record("restored");
-        if self.refuse {
-            return Err(HostError::Unavailable(format!(
-                "{} cannot restore",
-                self.name
-            )));
-        }
-        Ok(())
+    fn runtime_restored<'a>(&'a self) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            self.record("restored");
+            if self.refuse {
+                return Err(HostError::Unavailable(format!(
+                    "{} cannot restore",
+                    self.name
+                )));
+            }
+            Ok(())
+        })
     }
 }
 

@@ -17,7 +17,7 @@ use std::task::Poll;
 
 use crate::output_cap::{cap_tool_output_with_policy, serialized_string_len};
 use crate::{line_window::BUFFER_BYTES, scan_pool};
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::path::{display_path, resolve_file};
 use hya_tool::permission_batch::BatchSnapshot;
@@ -71,7 +71,6 @@ struct GrepArgs {
 
 pub(super) struct Grep;
 
-#[async_trait]
 impl Tool for Grep {
     fn name(&self) -> &str {
         "grep"
@@ -124,33 +123,40 @@ impl Tool for Grep {
         ToolResultPolicy::Coding
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        check_cancel(ctx)?;
-        reject_null_fields(&input)?;
-        let input: GrepArgs = super::args(input)?;
-        let (context, context_note) = clamp_context(input.context);
-        let limit = validate_limit(input.limit)?;
-        validate_glob_pattern(input.glob.as_deref())?;
-        let ignore_case = input.ignore_case.unwrap_or(false);
-        let literal = input.literal.unwrap_or(false);
-        let expression = if literal {
-            regex::escape(&input.pattern)
-        } else {
-            input.pattern.clone()
-        };
-        let matcher = RegexBuilder::new(&expression)
-            .case_insensitive(ignore_case)
-            .build()
-            .map_err(|error| regex_input_error(literal, &error))?;
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            check_cancel(ctx)?;
+            reject_null_fields(&input)?;
+            let input: GrepArgs = super::args(input)?;
+            let (context, context_note) = clamp_context(input.context);
+            let limit = validate_limit(input.limit)?;
+            validate_glob_pattern(input.glob.as_deref())?;
+            let ignore_case = input.ignore_case.unwrap_or(false);
+            let literal = input.literal.unwrap_or(false);
+            let expression = if literal {
+                regex::escape(&input.pattern)
+            } else {
+                input.pattern.clone()
+            };
+            let matcher = RegexBuilder::new(&expression)
+                .case_insensitive(ignore_case)
+                .build()
+                .map_err(|error| regex_input_error(literal, &error))?;
 
-        // A match on a logical line also matches the enclosing block if the
-        // regex has no anchors or look assertions. ASCII literals also survive
-        // lossy decoding unchanged.
-        let ascii_literal = !ignore_case
-            && expression.is_ascii()
-            && (literal
-                || !expression.contains(['^', '$', '\\', '.', '[', '(', '*', '+', '?', '{', '|']));
-        let block_matcher = (context == 0 && (literal || !expression.contains(['^', '$', '\\'])))
+            // A match on a logical line also matches the enclosing block if the
+            // regex has no anchors or look assertions. ASCII literals also survive
+            // lossy decoding unchanged.
+            let ascii_literal = !ignore_case
+                && expression.is_ascii()
+                && (literal
+                    || !expression
+                        .contains(['^', '$', '\\', '.', '[', '(', '*', '+', '?', '{', '|']));
+            let block_matcher = (context == 0
+                && (literal || !expression.contains(['^', '$', '\\'])))
             .then(|| {
                 regex::bytes::RegexBuilder::new(&expression)
                     .case_insensitive(ignore_case)
@@ -159,236 +165,240 @@ impl Tool for Grep {
             })
             .flatten();
 
-        let workdir = workdir_normalized(&ctx.workdir);
-        let root = input
-            .path
-            .as_deref()
-            .map_or_else(|| workdir.clone(), |path| resolve_file(&workdir, path));
+            let workdir = workdir_normalized(&ctx.workdir);
+            let root = input
+                .path
+                .as_deref()
+                .map_or_else(|| workdir.clone(), |path| resolve_file(&workdir, path));
 
-        let permission = ctx.permission.with_permission_workdir(workdir.clone());
-        let target = PermissionPolicy::resolve_subject_path(&root).unwrap_or_else(|| root.clone());
-        let mut scope = ProjectScope::for_ctx(ctx).roots().to_vec();
-        // Authorize the pinned target before probing its type, with the same
-        // kind-blind parent pattern used for all search targets.
-        let external = (!scope.iter().any(|base| target.starts_with(base))).then(|| ExternalScan {
-            approved_directory: target
-                .parent()
-                .unwrap_or_else(|| Path::new("/"))
-                .to_path_buf(),
-            project_roots: scope.clone(),
-        });
-        if let Some(external) = &external {
-            ctx.permission
-                .assert(
-                    Action::ExternalDirectory,
-                    Resource::Path(display_path(&external.approved_directory.join("*"))),
-                )
-                .await?;
-        }
-        check_cancel(ctx)?;
-
-        let metadata_path = target.clone();
-        let metadata = scan_pool::schedule(move || Poll::Ready(fs::metadata(&metadata_path)))
-            .await
-            .map_err(std::io::Error::other)??;
-        check_cancel(ctx)?;
-        let (search_root, explicit_file) = if metadata.is_dir() {
-            permission
-                .assert(Action::Grep, Resource::Glob(input.pattern.clone()))
-                .await?;
-            if external.is_some() {
-                scope.push(target.clone());
-            }
-            (root.clone(), None)
-        } else if metadata.is_file() {
-            permission
-                .assert(Action::Grep, file_resource(&root))
-                .await?;
-            let parent = root
-                .parent()
-                .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+            let permission = ctx.permission.with_permission_workdir(workdir.clone());
+            let target =
+                PermissionPolicy::resolve_subject_path(&root).unwrap_or_else(|| root.clone());
+            let mut scope = ProjectScope::for_ctx(ctx).roots().to_vec();
+            // Authorize the pinned target before probing its type, with the same
+            // kind-blind parent pattern used for all search targets.
+            let external =
+                (!scope.iter().any(|base| target.starts_with(base))).then(|| ExternalScan {
+                    approved_directory: target
+                        .parent()
+                        .unwrap_or_else(|| Path::new("/"))
+                        .to_path_buf(),
+                    project_roots: scope.clone(),
+                });
             if let Some(external) = &external {
-                scope.push(external.approved_directory.clone());
+                ctx.permission
+                    .assert(
+                        Action::ExternalDirectory,
+                        Resource::Path(display_path(&external.approved_directory.join("*"))),
+                    )
+                    .await?;
             }
-            (parent, Some((root, target)))
-        } else {
-            return Err(ToolError::Input(format!(
-                "grep path is not a file or directory: {}",
-                display_path(&root)
-            )));
-        };
-        let ignore_base = if search_root.starts_with(&workdir) {
-            workdir.clone()
-        } else {
-            search_root.clone()
-        };
-
-        let source = GREP_POLICY.try_with(Arc::clone).ok();
-        let permission = ScanPermission::new(source, &permission, &workdir, external).await;
-        let mut search = run_native_search(SearchRequest {
-            permission: permission.clone(),
-            scope,
-            search_root,
-            explicit_file,
-            ignore_base,
-            glob: input.glob,
-            matcher,
-            block_matcher,
-            ascii_literal,
-            limit,
-            context,
-            cancel: ctx.cancel.clone(),
-        })
-        .await?;
-        check_cancel(ctx)?;
-
-        let mut permission = permission;
-        permission.refresh();
-        search.filter_results(&permission);
-
-        let mut warnings: Vec<_> = search
-            .warnings
-            .into_iter()
-            .map(|warning| warning.text)
-            .collect();
-        if let Some(note) = &context_note {
-            warnings.insert(0, note.clone());
-        }
-        if search.total == 0 {
-            return Ok(cap_tool_output_with_policy(
-                no_matches(&input.pattern, warnings, context_note.as_deref()),
-                ToolResultPolicy::Coding,
-            ));
-        }
-
-        let mut output_parts = Vec::new();
-        let mut output_bytes = 0usize;
-        let mut display_bytes = 0usize;
-        let mut total_rows = 0usize;
-        let mut groups = Vec::new();
-        let mut rendered_files = 0usize;
-        let mut rendered_matches = Vec::new();
-        let mut display_truncated = false;
-
-        for hit in search.matches {
             check_cancel(ctx)?;
-            let FileHit { path, file, .. } = hit;
-            if file.matches.is_empty() {
-                continue;
-            }
-            if groups.len() >= MAX_DISPLAY_GROUPS || total_rows >= MAX_DISPLAY_ROWS {
-                display_truncated = true;
-                break;
-            }
-            if file.first_omitted.is_some() {
-                display_truncated = true;
-                continue;
-            }
 
-            let display = display_path_for(&path, &workdir);
-            let formatted_body = format_standard_rows(&file.rows, &file.matches);
-            let group_text = format!("{display}:\n{formatted_body}\n---");
-            let group_serialized = serialized_string_len(&group_text).saturating_sub(2);
-            let group_separator = if output_parts.is_empty() { 0 } else { 2 };
-            let mut summary_with_file = summary_text(
-                search.total,
-                rendered_files.saturating_add(1),
-                search.truncated,
+            let metadata_path = target.clone();
+            let metadata = scan_pool::schedule(move || Poll::Ready(fs::metadata(&metadata_path)))
+                .await
+                .map_err(std::io::Error::other)??;
+            check_cancel(ctx)?;
+            let (search_root, explicit_file) = if metadata.is_dir() {
+                permission
+                    .assert(Action::Grep, Resource::Glob(input.pattern.clone()))
+                    .await?;
+                if external.is_some() {
+                    scope.push(target.clone());
+                }
+                (root.clone(), None)
+            } else if metadata.is_file() {
+                permission
+                    .assert(Action::Grep, file_resource(&root))
+                    .await?;
+                let parent = root
+                    .parent()
+                    .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+                if let Some(external) = &external {
+                    scope.push(external.approved_directory.clone());
+                }
+                (parent, Some((root, target)))
+            } else {
+                return Err(ToolError::Input(format!(
+                    "grep path is not a file or directory: {}",
+                    display_path(&root)
+                )));
+            };
+            let ignore_base = if search_root.starts_with(&workdir) {
+                workdir.clone()
+            } else {
+                search_root.clone()
+            };
+
+            let source = GREP_POLICY.try_with(Arc::clone).ok();
+            let permission = ScanPermission::new(source, &permission, &workdir, external).await;
+            let mut search = run_native_search(SearchRequest {
+                permission: permission.clone(),
+                scope,
+                search_root,
+                explicit_file,
+                ignore_base,
+                glob: input.glob,
+                matcher,
+                block_matcher,
+                ascii_literal,
                 limit,
-            );
-            summary_with_file.push_str(DISPLAY_TRUNCATION_NOTICE);
+                context,
+                cancel: ctx.cancel.clone(),
+            })
+            .await?;
+            check_cancel(ctx)?;
+
+            let mut permission = permission;
+            permission.refresh();
+            search.filter_results(&permission);
+
+            let mut warnings: Vec<_> = search
+                .warnings
+                .into_iter()
+                .map(|warning| warning.text)
+                .collect();
             if let Some(note) = &context_note {
-                summary_with_file.push_str(&format!(" ({note})"));
+                warnings.insert(0, note.clone());
             }
-            let summary_serialized = serialized_string_len(&summary_with_file).saturating_sub(2);
-            if 2usize
-                .saturating_add(output_bytes)
-                .saturating_add(group_separator)
-                .saturating_add(group_serialized)
-                .saturating_add(2)
-                .saturating_add(summary_serialized)
-                > MAX_CODING_OUTPUT_BYTES
-            {
-                display_truncated = true;
-                continue;
+            if search.total == 0 {
+                return Ok(cap_tool_output_with_policy(
+                    no_matches(&input.pattern, warnings, context_note.as_deref()),
+                    ToolResultPolicy::Coding,
+                ));
             }
 
-            let row_budget = MAX_DISPLAY_ROWS.saturating_sub(total_rows);
-            let (rows, rows_truncated) =
-                display_rows(&file.rows, &file.matches, row_budget, &ctx.cancel)?;
-            if rows_truncated {
-                display_truncated = true;
+            let mut output_parts = Vec::new();
+            let mut output_bytes = 0usize;
+            let mut display_bytes = 0usize;
+            let mut total_rows = 0usize;
+            let mut groups = Vec::new();
+            let mut rendered_files = 0usize;
+            let mut rendered_matches = Vec::new();
+            let mut display_truncated = false;
+
+            for hit in search.matches {
+                check_cancel(ctx)?;
+                let FileHit { path, file, .. } = hit;
+                if file.matches.is_empty() {
+                    continue;
+                }
+                if groups.len() >= MAX_DISPLAY_GROUPS || total_rows >= MAX_DISPLAY_ROWS {
+                    display_truncated = true;
+                    break;
+                }
+                if file.first_omitted.is_some() {
+                    display_truncated = true;
+                    continue;
+                }
+
+                let display = display_path_for(&path, &workdir);
+                let formatted_body = format_standard_rows(&file.rows, &file.matches);
+                let group_text = format!("{display}:\n{formatted_body}\n---");
+                let group_serialized = serialized_string_len(&group_text).saturating_sub(2);
+                let group_separator = if output_parts.is_empty() { 0 } else { 2 };
+                let mut summary_with_file = summary_text(
+                    search.total,
+                    rendered_files.saturating_add(1),
+                    search.truncated,
+                    limit,
+                );
+                summary_with_file.push_str(DISPLAY_TRUNCATION_NOTICE);
+                if let Some(note) = &context_note {
+                    summary_with_file.push_str(&format!(" ({note})"));
+                }
+                let summary_serialized =
+                    serialized_string_len(&summary_with_file).saturating_sub(2);
+                if 2usize
+                    .saturating_add(output_bytes)
+                    .saturating_add(group_separator)
+                    .saturating_add(group_serialized)
+                    .saturating_add(2)
+                    .saturating_add(summary_serialized)
+                    > MAX_CODING_OUTPUT_BYTES
+                {
+                    display_truncated = true;
+                    continue;
+                }
+
+                let row_budget = MAX_DISPLAY_ROWS.saturating_sub(total_rows);
+                let (rows, rows_truncated) =
+                    display_rows(&file.rows, &file.matches, row_budget, &ctx.cancel)?;
+                if rows_truncated {
+                    display_truncated = true;
+                }
+                let group_matches = rows
+                    .iter()
+                    .filter(|row| row["isMatch"].as_bool() == Some(true))
+                    .filter_map(|row| {
+                        Some(json!({
+                            "file": display.clone(),
+                            "line": row["line"].as_u64()?,
+                            "text": row["text"].as_str()?,
+                        }))
+                    })
+                    .collect::<Vec<_>>();
+                let row_count = rows.len();
+                let group = json!({
+                    "path": display,
+                    "rows": rows,
+                });
+                let group_bytes = serde_json::to_vec(&group).map_err(ToolError::Json)?;
+                if display_bytes.saturating_add(group_bytes.len()) > MAX_CODING_OUTPUT_BYTES {
+                    display_truncated = true;
+                    continue;
+                }
+                display_bytes = display_bytes.saturating_add(group_bytes.len());
+                total_rows = total_rows.saturating_add(row_count);
+                groups.push(group);
+                output_bytes = output_bytes
+                    .saturating_add(group_separator)
+                    .saturating_add(group_serialized);
+                output_parts.push(group_text);
+                rendered_files += 1;
+                rendered_matches.extend(group_matches);
             }
-            let group_matches = rows
-                .iter()
-                .filter(|row| row["isMatch"].as_bool() == Some(true))
-                .filter_map(|row| {
-                    Some(json!({
-                        "file": display.clone(),
-                        "line": row["line"].as_u64()?,
-                        "text": row["text"].as_str()?,
-                    }))
-                })
-                .collect::<Vec<_>>();
-            let row_count = rows.len();
-            let group = json!({
-                "path": display,
-                "rows": rows,
+            check_cancel(ctx)?;
+
+            let mut summary = summary_text(search.total, rendered_files, search.truncated, limit);
+            if display_truncated {
+                summary.push_str(DISPLAY_TRUNCATION_NOTICE);
+            }
+            if let Some(note) = &context_note {
+                summary.push_str(&format!(" ({note})"));
+            }
+            let output = if output_parts.is_empty() {
+                summary
+            } else {
+                output_parts.push(summary);
+                output_parts.join("\n")
+            };
+            let mut metadata = json!({
+                "matches": search.total,
+                "files": rendered_files,
+                "truncated": search.truncated || display_truncated,
+                "display": {
+                    "groups": groups,
+                },
             });
-            let group_bytes = serde_json::to_vec(&group).map_err(ToolError::Json)?;
-            if display_bytes.saturating_add(group_bytes.len()) > MAX_CODING_OUTPUT_BYTES {
-                display_truncated = true;
-                continue;
+            if display_truncated {
+                metadata["displayTruncated"] = json!(true);
             }
-            display_bytes = display_bytes.saturating_add(group_bytes.len());
-            total_rows = total_rows.saturating_add(row_count);
-            groups.push(group);
-            output_bytes = output_bytes
-                .saturating_add(group_separator)
-                .saturating_add(group_serialized);
-            output_parts.push(group_text);
-            rendered_files += 1;
-            rendered_matches.extend(group_matches);
-        }
-        check_cancel(ctx)?;
+            let warnings = bound_warnings(warnings);
+            if !warnings.is_empty() {
+                metadata["warnings"] = json!(warnings);
+            }
 
-        let mut summary = summary_text(search.total, rendered_files, search.truncated, limit);
-        if display_truncated {
-            summary.push_str(DISPLAY_TRUNCATION_NOTICE);
-        }
-        if let Some(note) = &context_note {
-            summary.push_str(&format!(" ({note})"));
-        }
-        let output = if output_parts.is_empty() {
-            summary
-        } else {
-            output_parts.push(summary);
-            output_parts.join("\n")
-        };
-        let mut metadata = json!({
-            "matches": search.total,
-            "files": rendered_files,
-            "truncated": search.truncated || display_truncated,
-            "display": {
-                "groups": groups,
-            },
-        });
-        if display_truncated {
-            metadata["displayTruncated"] = json!(true);
-        }
-        let warnings = bound_warnings(warnings);
-        if !warnings.is_empty() {
-            metadata["warnings"] = json!(warnings);
-        }
-
-        let raw = json!({
-            "title": input.pattern,
-            "output": output,
-            "metadata": metadata,
-            "matches": rendered_matches,
-            "total": search.total,
-        });
-        Ok(cap_tool_output_with_policy(raw, ToolResultPolicy::Coding))
+            let raw = json!({
+                "title": input.pattern,
+                "output": output,
+                "metadata": metadata,
+                "matches": rendered_matches,
+                "total": search.total,
+            });
+            Ok(cap_tool_output_with_policy(raw, ToolResultPolicy::Coding))
+        })
     }
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use futures::future::BoxFuture;
 use hya_api::v2::turn_client::TurnClient;
 use hya_native_v3_wire::domain::Role;
 use hya_store::count_projection_reads;
@@ -76,7 +77,6 @@ struct RefuseAfterPrompt {
     resume: Notify,
 }
 
-#[async_trait::async_trait]
 impl hya_tool::host_runtime::NativeHook for RefuseAfterPrompt {
     fn id(&self) -> &str {
         "refuse-after-prompt"
@@ -86,15 +86,19 @@ impl hya_tool::host_runtime::NativeHook for RefuseAfterPrompt {
         &[hya_tool::host_runtime::HookPoint::TurnAdmit]
     }
 
-    async fn turn_admit(
-        &self,
+    fn turn_admit<'a>(
+        &'a self,
         _: hya_tool::host_runtime::NativeTurnAdmitInput,
-    ) -> Result<hya_tool::host_runtime::NativeTurnAdmitOutcome, hya_tool::host_runtime::HostError>
-    {
-        self.entered.notify_one();
-        self.resume.notified().await;
-        Ok(hya_tool::host_runtime::NativeTurnAdmitOutcome::Refuse {
-            reason: "refused before starting the assistant".into(),
+    ) -> BoxFuture<
+        'a,
+        Result<hya_tool::host_runtime::NativeTurnAdmitOutcome, hya_tool::host_runtime::HostError>,
+    > {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            Ok(hya_tool::host_runtime::NativeTurnAdmitOutcome::Refuse {
+                reason: "refused before starting the assistant".into(),
+            })
         })
     }
 }
@@ -266,25 +270,24 @@ struct HeldContinuation {
     finished: tokio_util::sync::CancellationToken,
 }
 
-#[async_trait::async_trait]
 impl hya_tool::host_runtime::NativeService for HeldContinuation {
     fn id(&self) -> &str {
         "held-continuation"
     }
 
-    async fn start(
-        &self,
+    fn start<'a>(
+        &'a self,
         _: Arc<dyn hya_tool::host_runtime::HostRuntime>,
-    ) -> Result<(), hya_tool::host_runtime::HostError> {
-        Ok(())
+    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 
-    async fn stop(&self) -> Result<(), hya_tool::host_runtime::HostError> {
-        Ok(())
+    fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 
-    async fn health(&self) -> hya_tool::host_runtime::ServiceHealth {
-        hya_tool::host_runtime::ServiceHealth::healthy("ready")
+    fn health<'a>(&'a self) -> BoxFuture<'a, hya_tool::host_runtime::ServiceHealth> {
+        Box::pin(async move { hya_tool::host_runtime::ServiceHealth::healthy("ready") })
     }
 
     fn is_session_busy(&self, _: SessionId) -> bool {
@@ -296,13 +299,15 @@ impl hya_tool::host_runtime::NativeService for HeldContinuation {
         true
     }
 
-    async fn wait_session_idle(
-        &self,
+    fn wait_session_idle<'a>(
+        &'a self,
         _: SessionId,
-    ) -> Result<(), hya_tool::host_runtime::HostError> {
-        self.entered.notify_one();
-        self.finished.cancelled().await;
-        Ok(())
+    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.finished.cancelled().await;
+            Ok(())
+        })
     }
 }
 
@@ -409,25 +414,24 @@ struct HandoffOnIdleCheck {
     release_inline: bool,
 }
 
-#[async_trait::async_trait]
 impl hya_tool::host_runtime::NativeService for HandoffOnIdleCheck {
     fn id(&self) -> &str {
         "handoff-on-idle-check"
     }
 
-    async fn start(
-        &self,
+    fn start<'a>(
+        &'a self,
         _: Arc<dyn hya_tool::host_runtime::HostRuntime>,
-    ) -> Result<(), hya_tool::host_runtime::HostError> {
-        Ok(())
+    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 
-    async fn stop(&self) -> Result<(), hya_tool::host_runtime::HostError> {
-        Ok(())
+    fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 
-    async fn health(&self) -> hya_tool::host_runtime::ServiceHealth {
-        hya_tool::host_runtime::ServiceHealth::healthy("ready")
+    fn health<'a>(&'a self) -> BoxFuture<'a, hya_tool::host_runtime::ServiceHealth> {
+        Box::pin(async move { hya_tool::host_runtime::ServiceHealth::healthy("ready") })
     }
 
     fn is_session_busy(&self, session: SessionId) -> bool {

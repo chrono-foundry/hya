@@ -26,7 +26,6 @@ mod wire_tests;
 
 struct Probe(Option<Arc<Notify>>);
 
-#[async_trait::async_trait]
 impl Tool for Probe {
     fn name(&self) -> &str {
         "probe"
@@ -41,11 +40,17 @@ impl Tool for Probe {
         }
     }
 
-    async fn execute(&self, _: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        if input["command"] == "ready barrier" {
-            self.0.as_ref().unwrap().notified().await;
-        }
-        Ok(input)
+    fn execute<'a>(
+        &'a self,
+        _: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            if input["command"] == "ready barrier" {
+                self.0.as_ref().unwrap().notified().await;
+            }
+            Ok(input)
+        })
     }
 }
 

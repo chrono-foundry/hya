@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::tool::obj_schema;
 use hya_tool::{Action, Resource, SkillCatalogOrigin, Tool, ToolCtx, ToolError};
@@ -19,7 +19,6 @@ struct SkillInput {
     name: String,
 }
 
-#[async_trait]
 impl Tool for SkillTool {
     fn name(&self) -> &str {
         "skill"
@@ -39,17 +38,22 @@ impl Tool for SkillTool {
         )
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        let input: SkillInput =
-            serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
-        ctx.permission
-            .assert(Action::Skill, Resource::Skill(input.name.clone()))
-            .await?;
-        let info = ctx
-            .skills
-            .require(&ctx.workdir, &input.name)
-            .map_err(|e| ToolError::Other(e.to_string()))?;
-        let (base, files) = match info.origin {
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            let input: SkillInput =
+                serde_json::from_value(input).map_err(|e| ToolError::Input(e.to_string()))?;
+            ctx.permission
+                .assert(Action::Skill, Resource::Skill(input.name.clone()))
+                .await?;
+            let info = ctx
+                .skills
+                .require(&ctx.workdir, &input.name)
+                .map_err(|e| ToolError::Other(e.to_string()))?;
+            let (base, files) = match info.origin {
             SkillCatalogOrigin::Embedded => (
                 "This skill is embedded in hya; it has no filesystem base directory or sampled files."
                     .to_string(),
@@ -74,28 +78,29 @@ impl Tool for SkillTool {
                 )
             }
         };
-        let origin = match info.origin {
-            SkillCatalogOrigin::Filesystem => "filesystem",
-            SkillCatalogOrigin::Embedded => "embedded",
-            SkillCatalogOrigin::Virtual => "virtual",
-        };
-        let output = format!(
-            "<skill_content name=\"{}\">\n# Skill: {}\n\n{}\n\n{}{}\n</skill_content>",
-            info.name,
-            info.name,
-            info.content.trim(),
-            base,
-            files
-        );
-        Ok(json!({
-            "title": format!("Loaded skill: {}", info.name),
-            "output": output,
-            "metadata": {
-                "name": info.name,
-                "origin": origin,
-                "dir": info.dir,
-            },
-        }))
+            let origin = match info.origin {
+                SkillCatalogOrigin::Filesystem => "filesystem",
+                SkillCatalogOrigin::Embedded => "embedded",
+                SkillCatalogOrigin::Virtual => "virtual",
+            };
+            let output = format!(
+                "<skill_content name=\"{}\">\n# Skill: {}\n\n{}\n\n{}{}\n</skill_content>",
+                info.name,
+                info.name,
+                info.content.trim(),
+                base,
+                files
+            );
+            Ok(json!({
+                "title": format!("Loaded skill: {}", info.name),
+                "output": output,
+                "metadata": {
+                    "name": info.name,
+                    "origin": origin,
+                    "dir": info.dir,
+                },
+            }))
+        })
     }
 }
 

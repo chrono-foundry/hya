@@ -643,7 +643,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use async_trait::async_trait;
+    use futures::future::BoxFuture;
     use hya_bundle::{
         AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
     };
@@ -663,7 +663,6 @@ mod tests {
 
     struct MarkerTool(&'static str);
 
-    #[async_trait]
     impl Tool for MarkerTool {
         fn name(&self) -> &str {
             self.0
@@ -678,8 +677,12 @@ mod tests {
             }
         }
 
-        async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-            Ok(json!({ "source": self.0 }))
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            _input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move { Ok(json!({ "source": self.0 })) })
         }
     }
 

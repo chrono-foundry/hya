@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use hya_code_mode::{CodeModeConfig, CodeModeTool};
 use hya_native_v3_wire::domain::{
     Envelope, Event, MessageId, PartId, SessionId, ToolCallId, ToolName, ToolSchema,
@@ -81,21 +80,7 @@ impl Tool for ParallelProbe {
         }
     }
 
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        ctx: &'life1 ToolCtx,
-        input: Value,
-    ) -> BoxFuture<'async_trait, Result<Value, ToolError>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-    {
-        self.execute_body(ctx, input)
-    }
-}
-
-impl ParallelProbe {
-    fn execute_body<'a>(
+    fn execute<'a>(
         &'a self,
         ctx: &'a ToolCtx,
         input: Value,
@@ -120,13 +105,10 @@ impl NativeHook for ParallelProbe {
         &[HookPoint::ToolExecuteAfter]
     }
 
-    fn tool_execute_after<'life0, 'async_trait>(
-        &'life0 self,
+    fn tool_execute_after<'a>(
+        &'a self,
         input: NativeToolAfterInput,
-    ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
-    where
-        'life0: 'async_trait,
-    {
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
         self.tool_execute_after_body(input)
     }
 }
@@ -451,7 +433,6 @@ async fn code_mode_nested_before_hook_rewrites_and_vetoes() {
 
     struct BeforeHook;
 
-    #[async_trait]
     impl NativeHook for BeforeHook {
         fn id(&self) -> &str {
             "nested-before"
@@ -461,27 +442,28 @@ async fn code_mode_nested_before_hook_rewrites_and_vetoes() {
             &[HookPoint::ToolExecuteBefore]
         }
 
-        async fn tool_execute_before(
-            &self,
+        fn tool_execute_before<'a>(
+            &'a self,
             input: NativeToolBeforeInput,
-        ) -> Result<NativeToolBeforeOutcome, HostError> {
-            Ok(if input.tool != "echo_input" {
-                NativeToolBeforeOutcome::Continue { input: input.input }
-            } else if input.input["path"] == "veto" {
-                NativeToolBeforeOutcome::Veto {
-                    reason: "nested veto".into(),
-                }
-            } else {
-                NativeToolBeforeOutcome::Continue {
-                    input: json!({"path": "rewritten"}),
-                }
+        ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
+            Box::pin(async move {
+                Ok(if input.tool != "echo_input" {
+                    NativeToolBeforeOutcome::Continue { input: input.input }
+                } else if input.input["path"] == "veto" {
+                    NativeToolBeforeOutcome::Veto {
+                        reason: "nested veto".into(),
+                    }
+                } else {
+                    NativeToolBeforeOutcome::Continue {
+                        input: json!({"path": "rewritten"}),
+                    }
+                })
             })
         }
     }
 
     struct Echo(Arc<Mutex<Vec<Value>>>);
 
-    #[async_trait]
     impl Tool for Echo {
         fn name(&self) -> &str {
             "echo_input"
@@ -496,9 +478,15 @@ async fn code_mode_nested_before_hook_rewrites_and_vetoes() {
             }
         }
 
-        async fn execute(&self, _: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-            self.0.lock().unwrap().push(input.clone());
-            Ok(input)
+        fn execute<'a>(
+            &'a self,
+            _: &'a ToolCtx,
+            input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push(input.clone());
+                Ok(input)
+            })
         }
     }
 
@@ -596,13 +584,10 @@ impl NativeHook for PauseAfterStaging {
         &[HookPoint::ToolExecuteAfter]
     }
 
-    fn tool_execute_after<'life0, 'async_trait>(
-        &'life0 self,
+    fn tool_execute_after<'a>(
+        &'a self,
         input: NativeToolAfterInput,
-    ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
-    where
-        'life0: 'async_trait,
-    {
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
         self.tool_execute_after_body(input)
     }
 }
@@ -687,13 +672,10 @@ impl NativeHook for WatermarkHook {
         &[HookPoint::ToolExecuteAfter]
     }
 
-    fn tool_execute_after<'life0, 'async_trait>(
-        &'life0 self,
+    fn tool_execute_after<'a>(
+        &'a self,
         input: NativeToolAfterInput,
-    ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
-    where
-        'life0: 'async_trait,
-    {
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
         self.tool_execute_after_body(input)
     }
 }
@@ -821,7 +803,6 @@ async fn cancelled_completion_waiter_drops_staging_while_sibling_holds_lock() {
 #[derive(Default)]
 struct CommitObserver(AtomicBool);
 
-#[async_trait]
 impl NativeHook for CommitObserver {
     fn id(&self) -> &str {
         "commit-observer"

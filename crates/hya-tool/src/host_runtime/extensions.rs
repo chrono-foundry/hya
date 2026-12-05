@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::{Action, Decision, Resource};
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, FinishCause, FinishReason, MessageId, ModelRef, PartId,
     SessionId, ToolCallId,
@@ -58,19 +58,18 @@ impl ServiceHealth {
 }
 
 /// Long-lived background service managed by the host lifecycle.
-#[async_trait]
 pub trait NativeService: Send + Sync {
     /// Stable service identifier within its bundle (e.g. `"lsp"`, `"supervisor"`).
     fn id(&self) -> &str;
 
     /// Start the service with access to the host runtime.
-    async fn start(&self, runtime: Arc<dyn HostRuntime>) -> Result<(), HostError>;
+    fn start<'a>(&'a self, runtime: Arc<dyn HostRuntime>) -> BoxFuture<'a, Result<(), HostError>>;
 
     /// Gracefully stop the service and release any background tasks.
-    async fn stop(&self) -> Result<(), HostError>;
+    fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), HostError>>;
 
     /// Query current service health.
-    async fn health(&self) -> ServiceHealth;
+    fn health<'a>(&'a self) -> BoxFuture<'a, ServiceHealth>;
 
     /// Return `true` if this service currently owns active background work on `session`.
     fn is_session_busy(&self, _session: SessionId) -> bool {
@@ -85,8 +84,11 @@ pub trait NativeService: Send + Sync {
     }
 
     /// Wait until any active service work on `session` has fully stopped.
-    async fn wait_session_idle(&self, _session: SessionId) -> Result<(), HostError> {
-        Ok(())
+    fn wait_session_idle<'a>(
+        &'a self,
+        _session: SessionId,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -578,7 +580,6 @@ pub enum NativeTurnAdmitOutcome {
 }
 
 /// Hook implementation registered by a native bundle.
-#[async_trait]
 pub trait NativeHook: Send + Sync {
     /// Unique hook identifier within the bundle.
     fn id(&self) -> &str;
@@ -587,113 +588,130 @@ pub trait NativeHook: Send + Sync {
     fn hook_points(&self) -> &[HookPoint];
 
     /// Intercept or veto tool execution before running (`tool.execute.before`).
-    async fn tool_execute_before(
-        &self,
+    fn tool_execute_before<'a>(
+        &'a self,
         input: NativeToolBeforeInput,
-    ) -> Result<NativeToolBeforeOutcome, HostError> {
-        Ok(NativeToolBeforeOutcome::Continue { input: input.input })
+    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
+        Box::pin(async move { Ok(NativeToolBeforeOutcome::Continue { input: input.input }) })
     }
 
     /// Rewrite tool results or errors after running (`tool.execute.after`).
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'a>(
+        &'a self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        Ok(NativeToolAfterOutcome::Continue {
-            result: input.result,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            Ok(NativeToolAfterOutcome::Continue {
+                result: input.result,
+            })
         })
     }
 
     /// Filter visible tools for a turn (`tool.visibility`).
-    async fn tool_visibility(
-        &self,
+    fn tool_visibility<'a>(
+        &'a self,
         _input: ToolVisibilityInput,
-    ) -> Result<ToolVisibilityOutcome, HostError> {
-        Ok(ToolVisibilityOutcome::Preserve)
+    ) -> BoxFuture<'a, Result<ToolVisibilityOutcome, HostError>> {
+        Box::pin(async move { Ok(ToolVisibilityOutcome::Preserve) })
     }
 
     /// Consulted before context compaction (`compaction.before`).
-    async fn compaction_before(
-        &self,
+    fn compaction_before<'a>(
+        &'a self,
         _input: NativeCompactionBeforeInput,
-    ) -> Result<NativeCompactionDecision, HostError> {
-        Ok(NativeCompactionDecision::Proceed)
+    ) -> BoxFuture<'a, Result<NativeCompactionDecision, HostError>> {
+        Box::pin(async move { Ok(NativeCompactionDecision::Proceed) })
     }
 
     /// Notified after context compaction (`compaction.after`).
-    async fn compaction_after(&self, _input: NativeCompactionAfterInput) -> Result<(), HostError> {
-        Ok(())
+    fn compaction_after<'a>(
+        &'a self,
+        _input: NativeCompactionAfterInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 
     /// Notified on session start (`session.start`).
-    async fn session_start(&self, _input: NativeSessionLifecycleInput) -> Result<(), HostError> {
-        Ok(())
+    fn session_start<'a>(
+        &'a self,
+        _input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 
     /// Notified on session end (`session.end`).
-    async fn session_end(&self, _input: NativeSessionLifecycleInput) -> Result<(), HostError> {
-        Ok(())
+    fn session_end<'a>(
+        &'a self,
+        _input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 
     /// Rewrite command text before admission, or claim and run the command
     /// (`command.execute.before`).
-    async fn command_execute_before(
-        &self,
+    fn command_execute_before<'a>(
+        &'a self,
         input: NativeCommandBeforeInput,
-    ) -> Result<NativeCommandBeforeOutcome, HostError> {
-        Ok(NativeCommandBeforeOutcome::Continue { text: input.text })
+    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome, HostError>> {
+        Box::pin(async move { Ok(NativeCommandBeforeOutcome::Continue { text: input.text }) })
     }
 
     /// Rewrite user text before message admission (`message.user.before`).
-    async fn message_user_before(
-        &self,
+    fn message_user_before<'a>(
+        &'a self,
         input: NativeMessageUserBeforeInput,
-    ) -> Result<String, HostError> {
-        Ok(input.text)
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move { Ok(input.text) })
     }
 
     /// Inspect turn admission before the provider starts.
-    async fn turn_admit(
-        &self,
+    fn turn_admit<'a>(
+        &'a self,
         _input: NativeTurnAdmitInput,
-    ) -> Result<NativeTurnAdmitOutcome, HostError> {
-        Ok(NativeTurnAdmitOutcome::Admit)
+    ) -> BoxFuture<'a, Result<NativeTurnAdmitOutcome, HostError>> {
+        Box::pin(async move { Ok(NativeTurnAdmitOutcome::Admit) })
     }
 
     /// Rewrite completed assistant text (`text.complete`).
-    async fn text_complete(&self, input: NativeTextCompleteInput) -> Result<String, HostError> {
-        Ok(input.text)
+    fn text_complete<'a>(
+        &'a self,
+        input: NativeTextCompleteInput,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move { Ok(input.text) })
     }
 
     /// Adjust completion request JSON parameters (`chat.params`).
-    async fn chat_params(&self, input: NativeChatParamsInput) -> Result<Value, HostError> {
-        Ok(input.params)
+    fn chat_params<'a>(
+        &'a self,
+        input: NativeChatParamsInput,
+    ) -> BoxFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move { Ok(input.params) })
     }
 
     /// Propose a fallback model after a pre-stream failure (`model.fallback`).
-    async fn model_fallback(
-        &self,
+    fn model_fallback<'a>(
+        &'a self,
         _input: NativeModelFallbackInput,
-    ) -> Result<Option<ModelRef>, HostError> {
-        Ok(None)
+    ) -> BoxFuture<'a, Result<Option<ModelRef>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Intercept a permission ask (`permission.ask`).
-    async fn permission_ask(
-        &self,
+    fn permission_ask<'a>(
+        &'a self,
         _session: Option<SessionId>,
         _action: Action,
-        _resource: &Resource,
-    ) -> Result<Option<Decision>, HostError> {
-        Ok(None)
+        _resource: &'a Resource,
+    ) -> BoxFuture<'a, Result<Option<Decision>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Approve under a bundle-declared permission mode (`permission.approve`).
-    async fn permission_approve(
-        &self,
+    fn permission_approve<'a>(
+        &'a self,
         _input: NativePermissionApproveInput,
-    ) -> Result<Option<Decision>, HostError> {
-        Ok(None)
+    ) -> BoxFuture<'a, Result<Option<Decision>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Bundle-declared hook points (`<bundle-id>:<point>`) this hook implements.
@@ -705,9 +723,15 @@ pub trait NativeHook: Send + Sync {
     ///
     /// `Ok(None)` defers to the next implementer. The declaring bundle owns
     /// the payload shapes.
-    async fn invoke_declared(&self, point: &str, input: Value) -> Result<Option<Value>, HostError> {
-        let _ = (point, input);
-        Ok(None)
+    fn invoke_declared<'a>(
+        &'a self,
+        point: &'a str,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Option<Value>, HostError>> {
+        Box::pin(async move {
+            let _ = (point, input);
+            Ok(None)
+        })
     }
 
     /// Whether the hook's process can still serve calls; an unhealthy hook
@@ -732,35 +756,41 @@ pub trait NativeHook: Send + Sync {
     /// Notified before the host cancels a user-stopped turn (`turn.stop`).
     /// `true` when the stop held back work of the bundle's own (a member's
     /// owed turn), so it took effect even with no turn active.
-    async fn turn_stop(&self, _input: NativeTurnStopInput) -> Result<bool, HostError> {
-        Ok(false)
+    fn turn_stop<'a>(
+        &'a self,
+        _input: NativeTurnStopInput,
+    ) -> BoxFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move { Ok(false) })
     }
 
     /// Consulted before a session tree is deleted (`session.close.before`);
     /// an error refuses the deletion.
-    async fn session_close(&self, _input: NativeSessionCloseInput) -> Result<(), HostError> {
-        Ok(())
+    fn session_close<'a>(
+        &'a self,
+        _input: NativeSessionCloseInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 
     /// Report a line of pending work for a headless run (`run.headless`).
-    async fn headless_run(
-        &self,
+    fn headless_run<'a>(
+        &'a self,
         _input: NativeHeadlessRunInput,
-    ) -> Result<Option<String>, HostError> {
-        Ok(None)
+    ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Text appended to a session's restore prompt (`session.restore`).
-    async fn session_restore(
-        &self,
+    fn session_restore<'a>(
+        &'a self,
         _input: NativeSessionRestoreInput,
-    ) -> Result<Option<String>, HostError> {
-        Ok(None)
+    ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Notified once restore prompts have been admitted (`runtime.restored`).
-    async fn runtime_restored(&self) -> Result<(), HostError> {
-        Ok(())
+    fn runtime_restored<'a>(&'a self) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -797,15 +827,14 @@ pub struct DriverReport {
 /// A run that owns a session until it returns: an iteration strategy such as
 /// goal mode or loop mode. The host knows only that a driver of this name
 /// exists (`<bundle-id>:<name>`).
-#[async_trait]
 pub trait NativeDriver: Send + Sync {
     /// Driver name, local to its bundle.
     fn name(&self) -> &str;
 
     /// Run to completion.
-    async fn run(
-        &self,
+    fn run<'a>(
+        &'a self,
         request: DriverRequest,
         cancel: CancellationToken,
-    ) -> Result<DriverReport, HostError>;
+    ) -> BoxFuture<'a, Result<DriverReport, HostError>>;
 }

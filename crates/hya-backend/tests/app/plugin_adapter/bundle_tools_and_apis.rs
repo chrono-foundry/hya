@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use hya_backend::app::plugin_adapter::{PluginHostAdapter, session_usage_reader};
 use hya_core::CoreError;
 use hya_engine::bundle_apis::{SessionUsageReport, UsageReport};
@@ -50,7 +49,6 @@ impl HostSessionReads for FakeReads {
 
 struct FakeNested;
 
-#[async_trait]
 impl hya_tool::NestedTools for FakeNested {
     fn list(&self) -> Vec<ToolSchema> {
         vec![ToolSchema {
@@ -61,19 +59,21 @@ impl hya_tool::NestedTools for FakeNested {
         }]
     }
 
-    async fn call(&self, name: &str, input: Value) -> Result<Value, ToolError> {
-        match name {
-            "echo" => Ok(json!({"echo": input})),
-            "denied" => Err(ToolError::Permission(
-                hya_tool::PermissionError::Unavailable,
-            )),
-            "big" => Ok(json!("x".repeat(800 * 1024))),
-            _ => Err(ToolError::Other(format!("unknown tool: {name}"))),
-        }
+    fn call<'a>(&'a self, name: &'a str, input: Value) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            match name {
+                "echo" => Ok(json!({"echo": input})),
+                "denied" => Err(ToolError::Permission(
+                    hya_tool::PermissionError::Unavailable,
+                )),
+                "big" => Ok(json!("x".repeat(800 * 1024))),
+                _ => Err(ToolError::Other(format!("unknown tool: {name}"))),
+            }
+        })
     }
 
-    async fn workspace_state(&self) -> Result<Option<String>, ToolError> {
-        Ok(Some("session:7".into()))
+    fn workspace_state<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+        Box::pin(async move { Ok(Some("session:7".into())) })
     }
 }
 

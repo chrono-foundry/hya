@@ -9,7 +9,6 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use async_trait::async_trait;
 use hya_native_v3_wire::domain::{ActorClaim, Event, Message, ModelRef, Projection, SessionId};
 use hya_provider::{ProviderError, ProviderRouter, router::ResolvedRoute};
 use hya_tool::rewrite::{
@@ -74,30 +73,7 @@ pub(in crate::engine) struct TurnLog<'a> {
 }
 
 impl SessionLog for TurnLog<'_> {
-    fn projection<'life0, 'async_trait>(
-        &'life0 self,
-        session: SessionId,
-    ) -> BoxFuture<'async_trait, Result<Arc<Projection>, ToolError>>
-    where
-        'life0: 'async_trait,
-    {
-        self.log_projection(session)
-    }
-
-    fn append<'life0, 'async_trait>(
-        &'life0 self,
-        session: SessionId,
-        events: Vec<Event>,
-    ) -> BoxFuture<'async_trait, Result<(), ToolError>>
-    where
-        'life0: 'async_trait,
-    {
-        self.log_append(session, events)
-    }
-}
-
-impl TurnLog<'_> {
-    fn log_projection<'a>(
+    fn projection<'a>(
         &'a self,
         session: SessionId,
     ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
@@ -110,7 +86,7 @@ impl TurnLog<'_> {
         })
     }
 
-    fn log_append<'a>(
+    fn append<'a>(
         &'a self,
         session: SessionId,
         events: Vec<Event>,
@@ -128,35 +104,7 @@ impl TurnLog<'_> {
 /// reduction runs only on overflow and has no summarizer prompt to replace,
 /// so a hook's reply is ignored.
 impl CompactionHooks for SessionEngine {
-    fn before<'life0, 'async_trait>(
-        &'life0 self,
-        session: SessionId,
-        tokens: usize,
-    ) -> BoxFuture<'async_trait, ()>
-    where
-        'life0: 'async_trait,
-    {
-        self.compaction_hooks_before(session, tokens)
-    }
-
-    fn after<'life0, 'async_trait>(
-        &'life0 self,
-        session: SessionId,
-        summary_tokens: usize,
-    ) -> BoxFuture<'async_trait, ()>
-    where
-        'life0: 'async_trait,
-    {
-        self.compaction_hooks_after(session, summary_tokens)
-    }
-}
-
-impl SessionEngine {
-    fn compaction_hooks_before<'a>(
-        &'a self,
-        session: SessionId,
-        tokens: usize,
-    ) -> BoxFuture<'a, ()> {
+    fn before<'a>(&'a self, session: SessionId, tokens: usize) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if let Some(hooks) = self.active_hook_dispatcher(session) {
                 hooks
@@ -170,11 +118,7 @@ impl SessionEngine {
         })
     }
 
-    fn compaction_hooks_after<'a>(
-        &'a self,
-        session: SessionId,
-        summary_tokens: usize,
-    ) -> BoxFuture<'a, ()> {
+    fn after<'a>(&'a self, session: SessionId, summary_tokens: usize) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             if let Some(hooks) = self.active_hook_dispatcher(session) {
                 hooks
@@ -195,28 +139,29 @@ pub(in crate::engine) struct TurnModels<'a> {
     pub(in crate::engine) errors: &'a HostErrors,
 }
 
-#[async_trait]
 impl ModelHost for TurnModels<'_> {
-    async fn compact_window(
-        &self,
-        model: &ModelRef,
-        messages: &[Message],
-    ) -> Result<Option<String>, ToolError> {
-        let window = match self.resolved {
-            Some((current, Some(route))) if current == model => {
-                route.compact(model, messages, None).await
+    fn compact_window<'a>(
+        &'a self,
+        model: &'a ModelRef,
+        messages: &'a [Message],
+    ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+        Box::pin(async move {
+            let window = match self.resolved {
+                Some((current, Some(route))) if current == model => {
+                    route.compact(model, messages, None).await
+                }
+                Some((current, None)) if current == model => {
+                    Err(ProviderError::UnknownModel(model.to_string()))
+                }
+                _ => {
+                    self.router
+                        .compact_if_supported(model, messages, None)
+                        .await
+                }
             }
-            Some((current, None)) if current == model => {
-                Err(ProviderError::UnknownModel(model.to_string()))
-            }
-            _ => {
-                self.router
-                    .compact_if_supported(model, messages, None)
-                    .await
-            }
-        }
-        .map_err(|error| self.errors.record(error.into()))?;
-        Ok(window.map(|window| hya_provider::format_responses_compact_system(&window.items)))
+            .map_err(|error| self.errors.record(error.into()))?;
+            Ok(window.map(|window| hya_provider::format_responses_compact_system(&window.items)))
+        })
     }
 }
 
@@ -229,24 +174,32 @@ pub(in crate::engine) struct TurnTranscript<'a> {
     pub(in crate::engine) attachments: &'a AttachmentData,
 }
 
-#[async_trait]
 impl Transcript for TurnTranscript<'_> {
-    async fn messages(&self, projection: &Projection) -> Result<Vec<Message>, ToolError> {
-        Ok(projection_to_messages(
-            &self.agent.name,
-            projection,
-            self.model,
-            self.attachments,
-        ))
+    fn messages<'a>(
+        &'a self,
+        projection: &'a Projection,
+    ) -> BoxFuture<'a, Result<Vec<Message>, ToolError>> {
+        Box::pin(async move {
+            Ok(projection_to_messages(
+                &self.agent.name,
+                projection,
+                self.model,
+                self.attachments,
+            ))
+        })
     }
 }
 
 /// What `/summarize` folds: the session's current context window.
 pub(in crate::engine) struct WindowTranscript;
 
-#[async_trait]
 impl Transcript for WindowTranscript {
-    async fn messages(&self, projection: &Projection) -> Result<Vec<Message>, ToolError> {
-        summary_messages(projection).map_err(|error| ToolError::Other(error.to_string()))
+    fn messages<'a>(
+        &'a self,
+        projection: &'a Projection,
+    ) -> BoxFuture<'a, Result<Vec<Message>, ToolError>> {
+        Box::pin(async move {
+            summary_messages(projection).map_err(|error| ToolError::Other(error.to_string()))
+        })
     }
 }

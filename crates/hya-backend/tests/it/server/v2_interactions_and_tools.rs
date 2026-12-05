@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use futures::future::BoxFuture;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1461,7 +1462,6 @@ async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
 
 struct NestedRead;
 
-#[async_trait]
 impl hya_tool::Tool for NestedRead {
     fn name(&self) -> &str {
         "nested_read"
@@ -1476,12 +1476,12 @@ impl hya_tool::Tool for NestedRead {
         }
     }
 
-    async fn execute(
-        &self,
-        ctx: &hya_tool::ToolCtx,
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a hya_tool::ToolCtx,
         input: Value,
-    ) -> Result<Value, hya_tool::ToolError> {
-        ctx.nested.call("read", input).await
+    ) -> BoxFuture<'a, Result<Value, hya_tool::ToolError>> {
+        Box::pin(async move { ctx.nested.call("read", input).await })
     }
 }
 

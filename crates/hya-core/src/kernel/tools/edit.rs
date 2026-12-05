@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use super::literal_span::{UniqueSpanError, find_unique_span};
 use crate::output_cap::cap_tool_output_with_policy;
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::handle::{HandleError, HandleRef, SchemeRegistry};
 use hya_tool::path::display_path;
@@ -31,7 +31,6 @@ struct Args {
     new: String,
 }
 
-#[async_trait]
 impl Tool for Edit {
     fn name(&self) -> &str {
         "edit"
@@ -54,37 +53,42 @@ impl Tool for Edit {
         ToolResultPolicy::CodingWithDiff
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        check_cancel(ctx)?;
-        let Args { path, old, new } = super::args(input)?;
-        if path.is_empty() {
-            return Err(ToolError::Input(
-                "edit requires a non-empty `path` string".to_string(),
-            ));
-        }
-        if old == new {
-            return Err(ToolError::Input(
-                "`old` and `new` are identical. The file was not changed".into(),
-            ));
-        }
-        if old.is_empty() {
-            return Err(ToolError::Input("`old` must be non-empty".into()));
-        }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            check_cancel(ctx)?;
+            let Args { path, old, new } = super::args(input)?;
+            if path.is_empty() {
+                return Err(ToolError::Input(
+                    "edit requires a non-empty `path` string".to_string(),
+                ));
+            }
+            if old == new {
+                return Err(ToolError::Input(
+                    "`old` and `new` are identical. The file was not changed".into(),
+                ));
+            }
+            if old.is_empty() {
+                return Err(ToolError::Input("`old` must be non-empty".into()));
+            }
 
-        let (file, is_handle) = resolve_edit_target(ctx, &path)?;
-        if !is_handle {
-            assert_external_directory(ctx, &file, false).await?;
-        }
-        check_cancel(ctx)?;
-        ctx.permission
-            .assert(Action::Edit, Resource::Path(display_path(&file)))
-            .await?;
-        check_cancel(ctx)?;
+            let (file, is_handle) = resolve_edit_target(ctx, &path)?;
+            if !is_handle {
+                assert_external_directory(ctx, &file, false).await?;
+            }
+            check_cancel(ctx)?;
+            ctx.permission
+                .assert(Action::Edit, Resource::Path(display_path(&file)))
+                .await?;
+            check_cancel(ctx)?;
 
-        let edit_file = file.clone();
-        let edit_path = path.clone();
-        let cancel = ctx.cancel.clone();
-        let (mut bytes, start_line, old, new) = super::blocking_mutation::spawn(move || {
+            let edit_file = file.clone();
+            let edit_path = path.clone();
+            let cancel = ctx.cancel.clone();
+            let (mut bytes, start_line, old, new) = super::blocking_mutation::spawn(move || {
             let mut text = std::fs::read_to_string(&edit_file)?;
             let span = find_unique_span(&text, &old).map_err(|error| {
                 let count = match error {
@@ -118,68 +122,69 @@ impl Tool for Edit {
         .await
         .map_err(std::io::Error::other)??;
 
-        let mut post_write_warnings = Vec::new();
-        let mut post_write_normalized = false;
-        if !is_handle
-            && let Some(plane) = &ctx.post_write
-            && !plane.is_empty()
-        {
-            let outcome = hya_tool::tool_host::with_post_write_cancel(
-                &ctx.cancel,
-                plane.normalize(&ctx.workdir, &file),
-            )
-            .await;
-            check_cancel(ctx)?;
-            post_write_warnings = outcome.warnings;
-            post_write_normalized = true;
-            if let Ok(reloaded) = tokio::fs::read_to_string(&file).await {
-                bytes = reloaded.len();
+            let mut post_write_warnings = Vec::new();
+            let mut post_write_normalized = false;
+            if !is_handle
+                && let Some(plane) = &ctx.post_write
+                && !plane.is_empty()
+            {
+                let outcome = hya_tool::tool_host::with_post_write_cancel(
+                    &ctx.cancel,
+                    plane.normalize(&ctx.workdir, &file),
+                )
+                .await;
+                check_cancel(ctx)?;
+                post_write_warnings = outcome.warnings;
+                post_write_normalized = true;
+                if let Ok(reloaded) = tokio::fs::read_to_string(&file).await {
+                    bytes = reloaded.len();
+                }
             }
-        }
 
-        let title = if is_handle {
-            path
-        } else {
-            relative_title(&file, &ctx.workdir)
-        };
-        let (patch, additions, deletions) = build_simple_diff(&title, start_line, &old, &new);
-        let mut output = format!("Replaced 1 occurrence in {title}.");
-        for warning in &post_write_warnings {
-            output.push_str("\n\nWarning: ");
-            output.push_str(warning);
-        }
-        let mut metadata = json!({
-            "path": display_path(&file),
-            "bytes": bytes,
-            "diff": patch,
-            "filediff": {
-                "file": display_path(&file),
-                "patch": patch,
-                "additions": additions,
-                "deletions": deletions,
-            },
-        });
-        if let Some(map) = metadata.as_object_mut() {
-            if is_handle {
-                map.insert("handle".to_string(), Value::String(title.clone()));
+            let title = if is_handle {
+                path
+            } else {
+                relative_title(&file, &ctx.workdir)
+            };
+            let (patch, additions, deletions) = build_simple_diff(&title, start_line, &old, &new);
+            let mut output = format!("Replaced 1 occurrence in {title}.");
+            for warning in &post_write_warnings {
+                output.push_str("\n\nWarning: ");
+                output.push_str(warning);
             }
-            if post_write_normalized {
-                map.insert("postWriteNormalized".to_string(), Value::Bool(true));
+            let mut metadata = json!({
+                "path": display_path(&file),
+                "bytes": bytes,
+                "diff": patch,
+                "filediff": {
+                    "file": display_path(&file),
+                    "patch": patch,
+                    "additions": additions,
+                    "deletions": deletions,
+                },
+            });
+            if let Some(map) = metadata.as_object_mut() {
+                if is_handle {
+                    map.insert("handle".to_string(), Value::String(title.clone()));
+                }
+                if post_write_normalized {
+                    map.insert("postWriteNormalized".to_string(), Value::Bool(true));
+                }
+                if !post_write_warnings.is_empty() {
+                    map.insert("warnings".to_string(), json!(post_write_warnings));
+                }
             }
-            if !post_write_warnings.is_empty() {
-                map.insert("warnings".to_string(), json!(post_write_warnings));
-            }
-        }
-        Ok(cap_tool_output_with_policy(
-            json!({
-                "title": title,
-                "output": output,
-                "replaced": 1,
-                "created": false,
-                "metadata": metadata,
-            }),
-            ToolResultPolicy::CodingWithDiff,
-        ))
+            Ok(cap_tool_output_with_policy(
+                json!({
+                    "title": title,
+                    "output": output,
+                    "replaced": 1,
+                    "created": false,
+                    "metadata": metadata,
+                }),
+                ToolResultPolicy::CodingWithDiff,
+            ))
+        })
     }
 }
 

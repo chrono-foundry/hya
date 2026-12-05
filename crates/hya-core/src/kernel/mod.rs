@@ -342,30 +342,7 @@ pub struct Scope<'a> {
 }
 
 impl SessionLog for Scope<'_> {
-    fn projection<'life0, 'async_trait>(
-        &'life0 self,
-        session: SessionId,
-    ) -> BoxFuture<'async_trait, Result<Arc<Projection>, ToolError>>
-    where
-        'life0: 'async_trait,
-    {
-        self.log_projection(session)
-    }
-
-    fn append<'life0, 'async_trait>(
-        &'life0 self,
-        session: SessionId,
-        events: Vec<Event>,
-    ) -> BoxFuture<'async_trait, Result<(), ToolError>>
-    where
-        'life0: 'async_trait,
-    {
-        self.log_append(session, events)
-    }
-}
-
-impl Scope<'_> {
-    fn log_projection<'a>(
+    fn projection<'a>(
         &'a self,
         session: SessionId,
     ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
@@ -377,7 +354,7 @@ impl Scope<'_> {
         })
     }
 
-    fn log_append<'a>(
+    fn append<'a>(
         &'a self,
         session: SessionId,
         events: Vec<Event>,

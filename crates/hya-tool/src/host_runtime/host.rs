@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::bundle::{ApiMethod, Bundle, PreparedAgent};
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, FinishReason, Message, MessageId, ModelRef,
@@ -307,12 +307,11 @@ pub struct TurnRouteOutcome {
 /// [`HostRuntime::run_turn_with_admission`] under the session's turn lease
 /// and after any fenced sidecar reaches readiness, right before the turn loop
 /// starts.
-#[async_trait]
 pub trait TurnAdmission: Send + Sync {
     /// Persist the turn's prompt and state transitions under the active lease
     /// and ready sidecar. Returning `Ok(None)` skips the turn cleanly without
     /// running a model round.
-    async fn admit(&self) -> Result<Option<MessageId>, HostError>;
+    fn admit<'a>(&'a self) -> BoxFuture<'a, Result<Option<MessageId>, HostError>>;
 }
 
 /// Model completion request routed through the host's configured providers.
@@ -472,56 +471,58 @@ fn unavailable<T>(what: &str) -> Result<T, HostError> {
 /// Host services a native bundle reaches through its scoped ABI v3 reverse
 /// RPCs. Every method defaults to the behavior of a host without a session
 /// runtime: reads see nothing and writes are unavailable.
-#[async_trait]
 pub trait HostRuntime: Send + Sync {
     /// Whether `session` exists.
-    async fn session_exists(&self, _session: SessionId) -> Result<bool, HostError> {
-        Ok(false)
+    fn session_exists<'a>(&'a self, _session: SessionId) -> BoxFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move { Ok(false) })
     }
 
     /// Events after `after_seq`, at most `limit`.
-    async fn read_events(
-        &self,
+    fn read_events<'a>(
+        &'a self,
         _session: SessionId,
         _after_seq: Option<EventSeq>,
         _limit: Option<usize>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        Ok(Vec::new())
+    ) -> BoxFuture<'a, Result<Vec<Envelope>, HostError>> {
+        Box::pin(async move { Ok(Vec::new()) })
     }
 
     /// Append events, fenced by `claim` when set.
-    async fn append_events(
-        &self,
+    fn append_events<'a>(
+        &'a self,
         _session: SessionId,
         _claim: Option<ActorClaim>,
         _events: Vec<Event>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        unavailable("session store unavailable")
+    ) -> BoxFuture<'a, Result<Vec<Envelope>, HostError>> {
+        Box::pin(async move { unavailable("session store unavailable") })
     }
 
     /// Append one extension event.
-    async fn append_extension_event(
-        &self,
+    fn append_extension_event<'a>(
+        &'a self,
         _session: SessionId,
-        _bundle: &str,
-        _kind: &str,
+        _bundle: &'a str,
+        _kind: &'a str,
         _payload: Value,
         _claim: Option<ActorClaim>,
-    ) -> Result<Envelope, HostError> {
-        unavailable("session store unavailable")
+    ) -> BoxFuture<'a, Result<Envelope, HostError>> {
+        Box::pin(async move { unavailable("session store unavailable") })
     }
 
     /// The session projection.
-    async fn read_projection(&self, _session: SessionId) -> Result<Arc<Projection>, HostError> {
-        unavailable("session store unavailable")
+    fn read_projection<'a>(
+        &'a self,
+        _session: SessionId,
+    ) -> BoxFuture<'a, Result<Arc<Projection>, HostError>> {
+        Box::pin(async move { unavailable("session store unavailable") })
     }
 
     /// Summary metadata of `session`.
-    async fn session_metadata(
-        &self,
+    fn session_metadata<'a>(
+        &'a self,
         _session: SessionId,
-    ) -> Result<Option<SessionSummaryMeta>, HostError> {
-        Ok(None)
+    ) -> BoxFuture<'a, Result<Option<SessionSummaryMeta>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Owner id of this runtime, used for session fences.
@@ -530,33 +531,36 @@ pub trait HostRuntime: Send + Sync {
     }
 
     /// Sessions holding a `bundle` extension event of `kind`.
-    async fn find_sessions_with_extension(
-        &self,
-        _bundle: &str,
-        _kind: &str,
-    ) -> Result<Vec<SessionId>, HostError> {
-        Ok(Vec::new())
+    fn find_sessions_with_extension<'a>(
+        &'a self,
+        _bundle: &'a str,
+        _kind: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SessionId>, HostError>> {
+        Box::pin(async move { Ok(Vec::new()) })
     }
 
     /// Atomically check `expect`, append events and mutate claims.
-    async fn append_batch(&self, _batch: AppendBatch) -> Result<AppendedBatch, HostError> {
-        unavailable("batch append is unavailable")
+    fn append_batch<'a>(
+        &'a self,
+        _batch: AppendBatch,
+    ) -> BoxFuture<'a, Result<AppendedBatch, HostError>> {
+        Box::pin(async move { unavailable("batch append is unavailable") })
     }
 
     /// File changes recorded in `project` since `since_ms`.
-    async fn project_changes(
-        &self,
+    fn project_changes<'a>(
+        &'a self,
         _project: ProjectId,
         _since_ms: i64,
         _limit: usize,
         _exclude: Option<SessionId>,
-    ) -> Result<ProjectChanges, HostError> {
-        unavailable("project changes are unavailable")
+    ) -> BoxFuture<'a, Result<ProjectChanges, HostError>> {
+        Box::pin(async move { unavailable("project changes are unavailable") })
     }
 
     /// Roots a bundle may name as a workspace.
-    async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
-        Ok(Vec::new())
+    fn allowed_workspace_roots<'a>(&'a self) -> BoxFuture<'a, Result<Vec<PathBuf>, HostError>> {
+        Box::pin(async move { Ok(Vec::new()) })
     }
 
     /// Read in-memory per-session bundle state.
@@ -591,135 +595,153 @@ pub trait HostRuntime: Send + Sync {
     }
 
     /// Read a durable bundle state entry.
-    async fn get_state(
-        &self,
-        _bundle: &str,
-        _scope: &str,
-        _key: &str,
-    ) -> Result<Option<BundleStateEntry>, HostError> {
-        Ok(None)
+    fn get_state<'a>(
+        &'a self,
+        _bundle: &'a str,
+        _scope: &'a str,
+        _key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<BundleStateEntry>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Compare-and-set write; `expected_version` `Some(0)` means "absent".
-    async fn put_state(
-        &self,
-        _bundle: &str,
-        _scope: &str,
-        _key: &str,
+    fn put_state<'a>(
+        &'a self,
+        _bundle: &'a str,
+        _scope: &'a str,
+        _key: &'a str,
         _value: Value,
         _expected_version: Option<u64>,
-    ) -> Result<BundleStateEntry, HostError> {
-        unavailable("bundle storage unavailable")
+    ) -> BoxFuture<'a, Result<BundleStateEntry, HostError>> {
+        Box::pin(async move { unavailable("bundle storage unavailable") })
     }
 
     /// Acquire a leased claim.
-    async fn acquire_claim(
-        &self,
+    fn acquire_claim<'a>(
+        &'a self,
         _request: BundleClaimRequest,
-    ) -> Result<BundleClaimLease, HostError> {
-        unavailable("bundle storage unavailable")
+    ) -> BoxFuture<'a, Result<BundleClaimLease, HostError>> {
+        Box::pin(async move { unavailable("bundle storage unavailable") })
     }
 
     /// Extend a held claim.
-    async fn renew_claim(
-        &self,
-        _lease: &BundleClaimLease,
+    fn renew_claim<'a>(
+        &'a self,
+        _lease: &'a BundleClaimLease,
         _ttl_millis: u64,
-    ) -> Result<BundleClaimLease, HostError> {
-        unavailable("bundle storage unavailable")
+    ) -> BoxFuture<'a, Result<BundleClaimLease, HostError>> {
+        Box::pin(async move { unavailable("bundle storage unavailable") })
     }
 
     /// Release a held claim.
-    async fn release_claim(&self, _lease: &BundleClaimLease) -> Result<(), HostError> {
-        unavailable("bundle storage unavailable")
+    fn release_claim<'a>(
+        &'a self,
+        _lease: &'a BundleClaimLease,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { unavailable("bundle storage unavailable") })
     }
 
     /// The live claim on `resource_key`.
-    async fn read_claim(
-        &self,
-        _bundle: &str,
-        _resource_key: &str,
-    ) -> Result<Option<BundleClaimLease>, HostError> {
-        Ok(None)
+    fn read_claim<'a>(
+        &'a self,
+        _bundle: &'a str,
+        _resource_key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<BundleClaimLease>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// The live claims in `bundle`.
-    async fn list_claims(&self, _bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
-        Ok(Vec::new())
+    fn list_claims<'a>(
+        &'a self,
+        _bundle: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<BundleClaimLease>, HostError>> {
+        Box::pin(async move { Ok(Vec::new()) })
     }
 
     /// Run one turn to completion.
-    async fn run_turn(
-        &self,
+    fn run_turn<'a>(
+        &'a self,
         _request: TurnStartRequest,
         _cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        unavailable("turn runner unavailable")
+    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
+        Box::pin(async move { unavailable("turn runner unavailable") })
     }
 
     /// Run a turn after `admission` publishes its prompt; `TurnStart::IfIdle`
     /// refuses a session with an active turn.
-    async fn run_turn_with_admission(
-        &self,
+    fn run_turn_with_admission<'a>(
+        &'a self,
         request: TurnStartRequest,
         admission: Arc<dyn TurnAdmission>,
         cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        if request.start == TurnStart::IfIdle
-            && matches!(
-                self.turn_status(request.session).await?,
-                TurnStatus::Running
-            )
-        {
-            return Err(HostError::Conflict(format!(
-                "session `{}` has an active turn",
-                request.session
-            )));
-        }
-        let Some(_prompt) = admission.admit().await? else {
-            return Ok(TurnOutcome {
-                session: request.session,
-                message_id: None,
-                finish_reason: None,
-                output_text: String::new(),
-                error: None,
-                route_outcomes: Vec::new(),
-            });
-        };
-        self.run_turn(request, cancel).await
+    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
+        Box::pin(async move {
+            if request.start == TurnStart::IfIdle
+                && matches!(
+                    self.turn_status(request.session).await?,
+                    TurnStatus::Running
+                )
+            {
+                return Err(HostError::Conflict(format!(
+                    "session `{}` has an active turn",
+                    request.session
+                )));
+            }
+            let Some(_prompt) = admission.admit().await? else {
+                return Ok(TurnOutcome {
+                    session: request.session,
+                    message_id: None,
+                    finish_reason: None,
+                    output_text: String::new(),
+                    error: None,
+                    route_outcomes: Vec::new(),
+                });
+            };
+            self.run_turn(request, cancel).await
+        })
     }
 
     /// Stop the sidecar fenced by `claim`.
-    async fn stop_fenced_sidecar(&self, _claim: ActorClaim) -> Result<(), HostError> {
-        Ok(())
+    fn stop_fenced_sidecar<'a>(
+        &'a self,
+        _claim: ActorClaim,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 
     /// Create a child session and run its first turn.
-    async fn spawn_session_and_run(
-        &self,
+    fn spawn_session_and_run<'a>(
+        &'a self,
         _request: TurnSpawnRequest,
         _cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        unavailable("turn runner unavailable")
+    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
+        Box::pin(async move { unavailable("turn runner unavailable") })
     }
 
     /// Cancel the active turn of `session`.
-    async fn cancel_turn(
-        &self,
+    fn cancel_turn<'a>(
+        &'a self,
         _session: SessionId,
         _reason: Option<String>,
-    ) -> Result<bool, HostError> {
-        unavailable("turn runner unavailable")
+    ) -> BoxFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move { unavailable("turn runner unavailable") })
     }
 
     /// Turn status of `session`.
-    async fn turn_status(&self, _session: SessionId) -> Result<TurnStatus, HostError> {
-        Ok(TurnStatus::Idle)
+    fn turn_status<'a>(
+        &'a self,
+        _session: SessionId,
+    ) -> BoxFuture<'a, Result<TurnStatus, HostError>> {
+        Box::pin(async move { Ok(TurnStatus::Idle) })
     }
 
     /// Expand a user prompt the way the session's turn would.
-    async fn user_text(&self, _session: SessionId, text: String) -> Result<String, HostError> {
-        Ok(text)
+    fn user_text<'a>(
+        &'a self,
+        _session: SessionId,
+        text: String,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move { Ok(text) })
     }
 
     /// The finish cause of a host drain in progress.
@@ -728,43 +750,47 @@ pub trait HostRuntime: Send + Sync {
     }
 
     /// One non-streaming model call.
-    async fn complete(
-        &self,
+    fn complete<'a>(
+        &'a self,
         _request: ModelCallRequest,
         _cancel: CancellationToken,
-    ) -> Result<ModelCallResponse, HostError> {
-        unavailable("model caller unavailable")
+    ) -> BoxFuture<'a, Result<ModelCallResponse, HostError>> {
+        Box::pin(async move { unavailable("model caller unavailable") })
     }
 
     /// One streaming model call.
-    async fn stream(
-        &self,
+    fn stream<'a>(
+        &'a self,
         _request: ModelCallRequest,
         _cancel: CancellationToken,
-    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
-        unavailable("model caller unavailable")
+    ) -> BoxFuture<'a, Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError>> {
+        Box::pin(async move { unavailable("model caller unavailable") })
     }
 
     /// Summarize `messages` to fit the window of `model`.
-    async fn compact_window(
-        &self,
-        _model: &ModelRef,
-        _messages: &[Message],
-    ) -> Result<Option<String>, HostError> {
-        Ok(None)
+    fn compact_window<'a>(
+        &'a self,
+        _model: &'a ModelRef,
+        _messages: &'a [Message],
+    ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Resolve an explicit model route.
-    async fn resolve_model_route(
-        &self,
-        _entries: &[ModelRouteEntry],
-    ) -> Result<ResolvedModelRoute, HostError> {
-        unavailable("explicit model route resolution is unavailable in this runtime")
+    fn resolve_model_route<'a>(
+        &'a self,
+        _entries: &'a [ModelRouteEntry],
+    ) -> BoxFuture<'a, Result<ResolvedModelRoute, HostError>> {
+        Box::pin(async move {
+            unavailable("explicit model route resolution is unavailable in this runtime")
+        })
     }
 
     /// Snapshot of configured providers and models.
-    async fn model_catalog(&self) -> Result<ModelCatalogSnapshot, HostError> {
-        unavailable("model catalog snapshot is unavailable in this runtime")
+    fn model_catalog<'a>(&'a self) -> BoxFuture<'a, Result<ModelCatalogSnapshot, HostError>> {
+        Box::pin(
+            async move { unavailable("model catalog snapshot is unavailable in this runtime") },
+        )
     }
 
     /// Subscribe to live envelopes.
@@ -773,107 +799,115 @@ pub trait HostRuntime: Send + Sync {
     }
 
     /// Publish a live (not persisted) extension event.
-    async fn publish_extension(
-        &self,
+    fn publish_extension<'a>(
+        &'a self,
         _session: SessionId,
-        _bundle: &str,
-        _kind: &str,
+        _bundle: &'a str,
+        _kind: &'a str,
         _payload: Value,
-    ) -> Result<(), HostError> {
-        unavailable("event bus unavailable")
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { unavailable("event bus unavailable") })
     }
 
     /// The prepared agent `name`.
-    async fn get_agent(
-        &self,
-        _name: &AgentName,
+    fn get_agent<'a>(
+        &'a self,
+        _name: &'a AgentName,
         _session: Option<SessionId>,
-    ) -> Result<Option<PreparedAgent>, HostError> {
-        Ok(None)
+    ) -> BoxFuture<'a, Result<Option<PreparedAgent>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// The loaded bundle `id`.
-    async fn get_bundle(&self, _id: &str) -> Result<Option<Bundle>, HostError> {
-        Ok(None)
+    fn get_bundle<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<Option<Bundle>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     /// Configuration of `bundle_id`.
-    async fn bundle_config(&self, _bundle_id: &str) -> Result<Value, HostError> {
-        Ok(Value::Null)
+    fn bundle_config<'a>(&'a self, _bundle_id: &'a str) -> BoxFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move { Ok(Value::Null) })
     }
 
     /// The global configuration.
-    async fn global_config(&self) -> Result<Value, HostError> {
-        Ok(Value::Null)
+    fn global_config<'a>(&'a self) -> BoxFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move { Ok(Value::Null) })
     }
 
     /// The catalog in scope for `session` or `directory`.
-    async fn resolve_scope_catalog(
-        &self,
+    fn resolve_scope_catalog<'a>(
+        &'a self,
         _session: Option<SessionId>,
-        _directory: Option<&Path>,
-    ) -> Result<ScopeCatalogSnapshot, HostError> {
-        unavailable("scope catalog resolution is unavailable in this runtime")
+        _directory: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<ScopeCatalogSnapshot, HostError>> {
+        Box::pin(
+            async move { unavailable("scope catalog resolution is unavailable in this runtime") },
+        )
     }
 
     /// Prompt, model and reasoning `agent` runs with in `session`.
-    async fn agent_call_options(
-        &self,
+    fn agent_call_options<'a>(
+        &'a self,
         _session: SessionId,
-        _agent: &AgentName,
-    ) -> Result<Option<AgentCallOptions>, HostError> {
-        unavailable("agent call options are unavailable in this runtime")
+        _agent: &'a AgentName,
+    ) -> BoxFuture<'a, Result<Option<AgentCallOptions>, HostError>> {
+        Box::pin(async move { unavailable("agent call options are unavailable in this runtime") })
     }
 
     /// Whether `caller` in `session` may run `agent`.
-    async fn authorize_agent_run(
-        &self,
+    fn authorize_agent_run<'a>(
+        &'a self,
         _session: SessionId,
-        _caller: &AgentName,
-        _agent: &AgentName,
-    ) -> Result<(), HostError> {
-        Ok(())
+        _caller: &'a AgentName,
+        _agent: &'a AgentName,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
     }
 
     /// Check a permission without asking; fails closed.
-    async fn authorize_permission(
-        &self,
+    fn authorize_permission<'a>(
+        &'a self,
         _action: crate::Action,
         _resource: crate::Resource,
-        _tool: Option<&str>,
+        _tool: Option<&'a str>,
         _read_only: bool,
-    ) -> Result<(), HostError> {
-        Err(HostError::PermissionDenied(
-            "permission authorization unavailable".into(),
-        ))
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            Err(HostError::PermissionDenied(
+                "permission authorization unavailable".into(),
+            ))
+        })
     }
 
     /// Whether `bundle_id` is loaded.
-    async fn has_bundle(&self, _bundle_id: &str) -> Result<bool, HostError> {
-        Ok(false)
+    fn has_bundle<'a>(&'a self, _bundle_id: &'a str) -> BoxFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move { Ok(false) })
     }
 
     /// Call a bundle API endpoint.
-    async fn invoke_bundle_api(
-        &self,
+    fn invoke_bundle_api<'a>(
+        &'a self,
         _call: BundleApiInvocation,
-    ) -> Result<BundleApiResult, HostError> {
-        unavailable("extension registry unavailable")
+    ) -> BoxFuture<'a, Result<BundleApiResult, HostError>> {
+        Box::pin(async move { unavailable("extension registry unavailable") })
     }
 
     /// Whether a bundle declares hook `point`.
-    async fn has_hook(&self, _session: Option<SessionId>, _point: &str) -> Result<bool, HostError> {
-        Ok(false)
+    fn has_hook<'a>(
+        &'a self,
+        _session: Option<SessionId>,
+        _point: &'a str,
+    ) -> BoxFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move { Ok(false) })
     }
 
     /// Invoke the bundle-declared hook `point`.
-    async fn invoke_hook(
-        &self,
+    fn invoke_hook<'a>(
+        &'a self,
         _session: Option<SessionId>,
-        _point: &str,
+        _point: &'a str,
         _input: Value,
-    ) -> Result<Option<Value>, HostError> {
-        Ok(None)
+    ) -> BoxFuture<'a, Result<Option<Value>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 }
 

@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::context::ReasoningReplayPolicy;
 use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, Projection, SessionId};
 
@@ -16,21 +16,29 @@ use hya_native_v3_wire::domain::context_tokens::TokenAccountingMode;
 pub use hya_native_v3_wire::domain::tool_error::ToolError;
 
 /// A session's event log: the projection and batch appends.
-#[async_trait]
 pub trait SessionLog: Send + Sync {
     /// The session's current projection.
-    async fn projection(&self, session: SessionId) -> Result<Arc<Projection>, ToolError>;
+    fn projection<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>>;
     /// Append `events` as one batch; the host applies its actor claim and
     /// publishes them.
-    async fn append(&self, session: SessionId, events: Vec<Event>) -> Result<(), ToolError>;
+    fn append<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), ToolError>>;
 }
 
 /// The messages a round sends for a projection. Only the host can build them:
 /// they depend on the turn's agent and on prompt images in its blob store.
-#[async_trait]
 pub trait Transcript: Send + Sync {
     /// The request messages `projection` yields for the turn's model.
-    async fn messages(&self, projection: &Projection) -> Result<Vec<Message>, ToolError>;
+    fn messages<'a>(
+        &'a self,
+        projection: &'a Projection,
+    ) -> BoxFuture<'a, Result<Vec<Message>, ToolError>>;
 }
 
 /// The window of the model a round runs on.
@@ -47,25 +55,23 @@ pub struct ModelWindow {
 }
 
 /// Model calls a rewriter makes through the host.
-#[async_trait]
 pub trait ModelHost: Send + Sync {
     /// Compact `messages` with `model`'s route-native compaction
     /// (`/responses/compact`), as the marker body to commit; `None` when the
     /// route has none.
-    async fn compact_window(
-        &self,
-        model: &ModelRef,
-        messages: &[Message],
-    ) -> Result<Option<String>, ToolError>;
+    fn compact_window<'a>(
+        &'a self,
+        model: &'a ModelRef,
+        messages: &'a [Message],
+    ) -> BoxFuture<'a, Result<Option<String>, ToolError>>;
 }
 
 /// The two compaction hook points of the host's hook chain.
-#[async_trait]
 pub trait CompactionHooks: Send + Sync {
     /// `compaction.before` for an overflow at `tokens`.
-    async fn before(&self, session: SessionId, tokens: usize);
+    fn before<'a>(&'a self, session: SessionId, tokens: usize) -> BoxFuture<'a, ()>;
     /// `compaction.after` with the committed marker's estimated size.
-    async fn after(&self, session: SessionId, summary_tokens: usize);
+    fn after<'a>(&'a self, session: SessionId, summary_tokens: usize) -> BoxFuture<'a, ()>;
 }
 
 /// The size of the request a round would send against the rewrite threshold.
@@ -124,11 +130,10 @@ pub struct RewriteCtx<'a> {
 /// A context-reduction extension a native bundle registers. The kernel calls
 /// every extension, in registration order, before its own rewrite.
 /// Stateless: everything it needs is in the log or the context.
-#[async_trait]
 pub trait Rewriter: Send + Sync {
     /// Runs before every round; reduces only when `cx.pressure` is over the
     /// threshold. `true` when the log changed.
-    async fn before_round(&self, cx: RewriteCtx<'_>) -> Result<bool, ToolError>;
+    fn before_round<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>>;
     /// Reduce now, on request (`/summarize`); `true` when the log changed.
-    async fn rewrite_now(&self, cx: RewriteCtx<'_>) -> Result<bool, ToolError>;
+    fn rewrite_now<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>>;
 }

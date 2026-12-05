@@ -1,4 +1,4 @@
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{TodoItem, TodoStatus, ToolSchema};
 use hya_tool::tool::obj_schema;
 use hya_tool::{Tool, ToolCtx, ToolError};
@@ -164,7 +164,6 @@ fn checked_content(content: String) -> Result<String, ToolError> {
     Ok(content)
 }
 
-#[async_trait]
 impl Tool for Todo {
     fn name(&self) -> &str {
         super::TODO
@@ -213,10 +212,16 @@ impl Tool for Todo {
         schema
     }
 
-    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        Err(ToolError::Other(
-            "todo runs only inside the kernel loop".to_string(),
-        ))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            Err(ToolError::Other(
+                "todo runs only inside the kernel loop".to_string(),
+            ))
+        })
     }
 }
 

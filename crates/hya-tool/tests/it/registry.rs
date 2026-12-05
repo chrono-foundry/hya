@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::{
     AliasVisibility, DuplicateName, ResolvedTool, Tool, ToolCtx, ToolError, ToolPermission,
@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 
 struct NamedTestTool(&'static str);
 
-#[async_trait]
 impl Tool for NamedTestTool {
     fn name(&self) -> &str {
         self.0
@@ -30,8 +29,12 @@ impl Tool for NamedTestTool {
         }
     }
 
-    async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-        Ok(json!({ "ok": true }))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        _input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { Ok(json!({ "ok": true })) })
     }
 }
 

@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::process_group::{BudgetGroup, GroupOutcome};
 use crate::output_cap::cap_tool_output_with_policy;
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::ToolSchema;
 use hya_tool::path::display_path;
 use hya_tool::{Action, Resource, Tool, ToolCtx, ToolError, ToolResultPolicy, deadline};
@@ -73,7 +73,6 @@ struct Args {
     cwd: Option<String>,
 }
 
-#[async_trait]
 impl Tool for Bash {
     fn name(&self) -> &str {
         "bash"
@@ -96,200 +95,206 @@ impl Tool for Bash {
         ToolResultPolicy::Coding
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        check_cancel(ctx)?;
-        let Args {
-            command,
-            timeout,
-            cwd: requested_cwd,
-        } = super::args(input)?;
-        if timeout.is_some_and(|seconds| !(1..=MAX_TIMEOUT_SECS).contains(&seconds)) {
-            return Err(ToolError::Input(format!(
-                "timeout must be between 1 and {MAX_TIMEOUT_SECS} seconds"
-            )));
-        }
-
-        // Per ADR-0026, Bash is exempt from ProjectScope path boundaries;
-        // authorization passes the original command to the `Action::Bash` policy.
-        tokio::select! {
-            biased;
-            () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            result = ctx.permission.assert(Action::Bash, Resource::Command(command.clone())) => result?,
-        }
-        check_cancel(ctx)?;
-
-        let cwd = match requested_cwd.as_deref() {
-            Some(path) => super::resolve(&ctx.workdir, path),
-            None => workdir_normalized(&ctx.workdir),
-        };
-        let requested = Duration::from_secs(timeout.unwrap_or(DEFAULT_TIMEOUT_SECS));
-        // A private directory per call: a fixed name in a shared temp root could be pre-created by
-        // another user. It is created before the budget check so that check covers everything after it.
-        let mut template = std::env::temp_dir()
-            .join("hya-bash-XXXXXX")
-            .into_os_string()
-            .into_vec();
-        template.push(0);
-        // SAFETY: the template is a writable NUL-terminated path ending in XXXXXX, as mkdtemp requires.
-        if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
-            return Err(io::Error::last_os_error().into());
-        }
-        template.pop();
-        let dir = PathBuf::from(OsString::from_vec(template));
-        let mut job = Job {
-            dir: Some(dir.clone()),
-            runtime: Handle::current(),
-        };
-        let path = dir.join("output");
-        // One descriptor for both streams keeps their interleaving.
-        let file = std::fs::OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .open(&path)?;
-        // The shared cap has a floor. A call cannot use more than the run has left.
-        let deadline = deadline::current();
-        let (limit, capped) = match deadline {
-            Some(deadline) => {
-                let wait = requested.min(deadline.budget() / 10);
-                let (cap, capped) = deadline.cap(Some(wait));
-                let left = deadline.remaining();
-                (cap.min(left), capped || left < cap)
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            check_cancel(ctx)?;
+            let Args {
+                command,
+                timeout,
+                cwd: requested_cwd,
+            } = super::args(input)?;
+            if timeout.is_some_and(|seconds| !(1..=MAX_TIMEOUT_SECS).contains(&seconds)) {
+                return Err(ToolError::Input(format!(
+                    "timeout must be between 1 and {MAX_TIMEOUT_SECS} seconds"
+                )));
             }
-            None => (requested, false),
-        };
-        if limit.is_zero() {
-            // A command started now could still change files after the budget ended.
-            let note = "The command was not started: the run's time budget has no time left.";
-            return Ok(cap_tool_output_with_policy(
-                json!({
-                    "title": command,
-                    "exit_code": null,
-                    "output": with_status(String::new(), &format!("not started: {note}")),
-                    "timed_out": note,
-                    "metadata": {
-                        "timedOut": true,
-                        "cwd": display_path(&cwd),
-                        "truncated": false,
-                    },
-                }),
-                ToolResultPolicy::Coding,
-            ));
-        }
-        // Creating the timer here starts the clock before spawning the shell.
-        let timer = tokio::time::sleep(limit);
-        let mut process = Command::new(SHELL.as_path());
-        process
-            .arg("-c")
-            .arg(&command)
-            .current_dir(&cwd)
-            .env("PYTHONUNBUFFERED", "1")
-            .stdin(Stdio::null())
-            .stdout(file.try_clone()?)
-            .stderr(file);
-        let exit = dir.join("exit_code");
-        let cancel = ctx.cancel.child_token();
-        let abandoned = cancel.clone().drop_guard();
-        let status =
-            BudgetGroup::run(process, deadline, &cancel, timer, capped, exit.clone()).await?;
-        let pgid = match status {
-            GroupOutcome::Yielded(pgid) => pgid,
-            GroupOutcome::Finished(_) | GroupOutcome::Stopped => {
-                let workdir = workdir_normalized(&ctx.workdir);
-                let (output, spilled) = tokio::task::spawn_blocking(move || {
-                    let printed = std::fs::metadata(&path)?.len();
-                    let spilled = if printed > MAX_OUTPUT_BYTES {
-                        Some(
-                            spill_output_to_workdir(&path, &workdir, printed).unwrap_or_else(
-                                |_| {
-                                    job.dir = None;
-                                    path.clone()
-                                },
-                            ),
-                        )
-                    } else {
-                        None
-                    };
-                    let output = read_output(spilled.as_deref().unwrap_or(&path), printed)?;
-                    job.clean();
-                    Ok::<_, io::Error>((output, spilled))
-                })
-                .await
-                .map_err(io::Error::other)??;
 
-                let mut metadata = json!({
-                    "cwd": display_path(&cwd),
-                    "truncated": spilled.is_some(),
-                });
-                if let Some(spilled_path) = spilled {
-                    metadata["outputPath"] = json!(display_path(&spilled_path));
+            // Per ADR-0026, Bash is exempt from ProjectScope path boundaries;
+            // authorization passes the original command to the `Action::Bash` policy.
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
+                result = ctx.permission.assert(Action::Bash, Resource::Command(command.clone())) => result?,
+            }
+            check_cancel(ctx)?;
+
+            let cwd = match requested_cwd.as_deref() {
+                Some(path) => super::resolve(&ctx.workdir, path),
+                None => workdir_normalized(&ctx.workdir),
+            };
+            let requested = Duration::from_secs(timeout.unwrap_or(DEFAULT_TIMEOUT_SECS));
+            // A private directory per call: a fixed name in a shared temp root could be pre-created by
+            // another user. It is created before the budget check so that check covers everything after it.
+            let mut template = std::env::temp_dir()
+                .join("hya-bash-XXXXXX")
+                .into_os_string()
+                .into_vec();
+            template.push(0);
+            // SAFETY: the template is a writable NUL-terminated path ending in XXXXXX, as mkdtemp requires.
+            if unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) }.is_null() {
+                return Err(io::Error::last_os_error().into());
+            }
+            template.pop();
+            let dir = PathBuf::from(OsString::from_vec(template));
+            let mut job = Job {
+                dir: Some(dir.clone()),
+                runtime: Handle::current(),
+            };
+            let path = dir.join("output");
+            // One descriptor for both streams keeps their interleaving.
+            let file = std::fs::OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .open(&path)?;
+            // The shared cap has a floor. A call cannot use more than the run has left.
+            let deadline = deadline::current();
+            let (limit, capped) = match deadline {
+                Some(deadline) => {
+                    let wait = requested.min(deadline.budget() / 10);
+                    let (cap, capped) = deadline.cap(Some(wait));
+                    let left = deadline.remaining();
+                    (cap.min(left), capped || left < cap)
                 }
-                let result = if let GroupOutcome::Finished(status) = status {
-                    let code = json!(exit_code(status));
-                    metadata["exit"] = code.clone();
-                    json!({
-                        "title": command,
-                        "exit_code": code,
-                        "output": with_status(output, &format!("exit code: {code}")),
-                        "metadata": metadata,
-                    })
-                } else {
-                    let note = format!(
-                        "The command was still running after {limit:?} (the run's time budget capped the timeout). Bash killed its process group."
-                    );
-                    metadata["timedOut"] = json!(true);
+                None => (requested, false),
+            };
+            if limit.is_zero() {
+                // A command started now could still change files after the budget ended.
+                let note = "The command was not started: the run's time budget has no time left.";
+                return Ok(cap_tool_output_with_policy(
                     json!({
                         "title": command,
                         "exit_code": null,
-                        "output": with_status(output, &format!("stopped: {note}")),
+                        "output": with_status(String::new(), &format!("not started: {note}")),
                         "timed_out": note,
-                        "metadata": metadata,
-                    })
-                };
-                abandoned.disarm();
-                return Ok(cap_tool_output_with_policy(
-                    result,
+                        "metadata": {
+                            "timedOut": true,
+                            "cwd": display_path(&cwd),
+                            "truncated": false,
+                        },
+                    }),
                     ToolResultPolicy::Coding,
                 ));
             }
-        };
-        let preview_path = path.clone();
-        let (output, truncated, mut job) = tokio::task::spawn_blocking(move || {
-            let printed = std::fs::metadata(&preview_path)?.len();
-            let output = read_output(&preview_path, printed)?;
-            Ok::<_, io::Error>((output, printed > MAX_OUTPUT_BYTES, job))
+            // Creating the timer here starts the clock before spawning the shell.
+            let timer = tokio::time::sleep(limit);
+            let mut process = Command::new(SHELL.as_path());
+            process
+                .arg("-c")
+                .arg(&command)
+                .current_dir(&cwd)
+                .env("PYTHONUNBUFFERED", "1")
+                .stdin(Stdio::null())
+                .stdout(file.try_clone()?)
+                .stderr(file);
+            let exit = dir.join("exit_code");
+            let cancel = ctx.cancel.child_token();
+            let abandoned = cancel.clone().drop_guard();
+            let status =
+                BudgetGroup::run(process, deadline, &cancel, timer, capped, exit.clone()).await?;
+            let pgid = match status {
+                GroupOutcome::Yielded(pgid) => pgid,
+                GroupOutcome::Finished(_) | GroupOutcome::Stopped => {
+                    let workdir = workdir_normalized(&ctx.workdir);
+                    let (output, spilled) = tokio::task::spawn_blocking(move || {
+                        let printed = std::fs::metadata(&path)?.len();
+                        let spilled = if printed > MAX_OUTPUT_BYTES {
+                            Some(
+                                spill_output_to_workdir(&path, &workdir, printed).unwrap_or_else(
+                                    |_| {
+                                        job.dir = None;
+                                        path.clone()
+                                    },
+                                ),
+                            )
+                        } else {
+                            None
+                        };
+                        let output = read_output(spilled.as_deref().unwrap_or(&path), printed)?;
+                        job.clean();
+                        Ok::<_, io::Error>((output, spilled))
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+
+                    let mut metadata = json!({
+                        "cwd": display_path(&cwd),
+                        "truncated": spilled.is_some(),
+                    });
+                    if let Some(spilled_path) = spilled {
+                        metadata["outputPath"] = json!(display_path(&spilled_path));
+                    }
+                    let result = if let GroupOutcome::Finished(status) = status {
+                        let code = json!(exit_code(status));
+                        metadata["exit"] = code.clone();
+                        json!({
+                            "title": command,
+                            "exit_code": code,
+                            "output": with_status(output, &format!("exit code: {code}")),
+                            "metadata": metadata,
+                        })
+                    } else {
+                        let note = format!(
+                            "The command was still running after {limit:?} (the run's time budget capped the timeout). Bash killed its process group."
+                        );
+                        metadata["timedOut"] = json!(true);
+                        json!({
+                            "title": command,
+                            "exit_code": null,
+                            "output": with_status(output, &format!("stopped: {note}")),
+                            "timed_out": note,
+                            "metadata": metadata,
+                        })
+                    };
+                    abandoned.disarm();
+                    return Ok(cap_tool_output_with_policy(
+                        result,
+                        ToolResultPolicy::Coding,
+                    ));
+                }
+            };
+            let preview_path = path.clone();
+            let (output, truncated, mut job) = tokio::task::spawn_blocking(move || {
+                let printed = std::fs::metadata(&preview_path)?.len();
+                let output = read_output(&preview_path, printed)?;
+                Ok::<_, io::Error>((output, printed > MAX_OUTPUT_BYTES, job))
+            })
+            .await
+            .map_err(io::Error::other)??;
+            abandoned.disarm();
+            job.dir = None;
+            let reason = if limit < requested {
+                "the run's time budget lets one call wait at most a tenth of it"
+            } else if timeout.is_some() {
+                "the `timeout` this call passed"
+            } else {
+                "the default; pass `timeout` in seconds to request a longer wait"
+            };
+            let (out, exit_quoted) = (quoted(&path), quoted(&exit));
+            let note = format!(
+                "This call waited {limit:?} ({reason}). The command was still running then and was left running in the background as process group {pgid}; it was not stopped. All its output, what is shown above and whatever it prints from now on, goes to {out}. Its exit code is written to {exit_quoted} when it finishes or the run stops it. To follow it, run for example `tail -n 20 {out}` and `cat {exit_quoted}`. To wait again, sleep briefly in another call before reading the output. To stop it if it is no longer needed, run `kill -- -{pgid}`."
+            );
+            Ok(cap_tool_output_with_policy(
+                json!({
+                    "title": command,
+                    "exit_code": null,
+                    "output": with_status(output, &format!("still running: {note}")),
+                    "still_running": note,
+                    "metadata": {
+                        "stillRunning": true,
+                        "pgid": pgid,
+                        "outputPath": display_path(&path),
+                        "exitPath": display_path(&exit),
+                        "cwd": display_path(&cwd),
+                        "truncated": truncated,
+                    },
+                }),
+                ToolResultPolicy::Coding,
+            ))
         })
-        .await
-        .map_err(io::Error::other)??;
-        abandoned.disarm();
-        job.dir = None;
-        let reason = if limit < requested {
-            "the run's time budget lets one call wait at most a tenth of it"
-        } else if timeout.is_some() {
-            "the `timeout` this call passed"
-        } else {
-            "the default; pass `timeout` in seconds to request a longer wait"
-        };
-        let (out, exit_quoted) = (quoted(&path), quoted(&exit));
-        let note = format!(
-            "This call waited {limit:?} ({reason}). The command was still running then and was left running in the background as process group {pgid}; it was not stopped. All its output, what is shown above and whatever it prints from now on, goes to {out}. Its exit code is written to {exit_quoted} when it finishes or the run stops it. To follow it, run for example `tail -n 20 {out}` and `cat {exit_quoted}`. To wait again, sleep briefly in another call before reading the output. To stop it if it is no longer needed, run `kill -- -{pgid}`."
-        );
-        Ok(cap_tool_output_with_policy(
-            json!({
-                "title": command,
-                "exit_code": null,
-                "output": with_status(output, &format!("still running: {note}")),
-                "still_running": note,
-                "metadata": {
-                    "stillRunning": true,
-                    "pgid": pgid,
-                    "outputPath": display_path(&path),
-                    "exitPath": display_path(&exit),
-                    "cwd": display_path(&cwd),
-                    "truncated": truncated,
-                },
-            }),
-            ToolResultPolicy::Coding,
-        ))
     }
 }
 

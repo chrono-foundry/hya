@@ -1,5 +1,6 @@
 //! Adapts plugin process handles to the runtime engine's interfaces.
 
+use futures::future::BoxFuture;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -100,7 +101,6 @@ struct PluginSourceTool {
     inner: NamedTool,
 }
 
-#[async_trait]
 impl Tool for PluginSourceTool {
     fn name(&self) -> &str {
         self.inner.name()
@@ -114,8 +114,12 @@ impl Tool for PluginSourceTool {
         self.inner.result_policy()
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        self.inner.execute(ctx, input).await
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { self.inner.execute(ctx, input).await })
     }
 }
 

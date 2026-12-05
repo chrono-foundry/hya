@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::{Tool, ToolCtx, ToolError};
 use input::{Input, Options};
@@ -204,7 +204,6 @@ fn call_effects(_: &Value, _: &Path) -> hya_tool::effects::ToolCallEffects {
     ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Exclusive)
 }
 
-#[async_trait]
 impl Tool for CodeModeTool {
     fn name(&self) -> &str {
         TOOL_NAME
@@ -219,15 +218,21 @@ impl Tool for CodeModeTool {
         }
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        let input = Input::parse(&input)?;
-        let ctx = ctx.clone();
-        let tool = self.clone();
-        let cancel = ctx.cancel.child_token();
-        let _cancel_on_drop = cancel.clone().drop_guard();
-        tokio::task::spawn_blocking(move || tool.call(ctx, input, cancel))
-            .await
-            .map_err(|error| ToolError::Other(format!("Code Mode worker: {error}")))?
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            let input = Input::parse(&input)?;
+            let ctx = ctx.clone();
+            let tool = self.clone();
+            let cancel = ctx.cancel.child_token();
+            let _cancel_on_drop = cancel.clone().drop_guard();
+            tokio::task::spawn_blocking(move || tool.call(ctx, input, cancel))
+                .await
+                .map_err(|error| ToolError::Other(format!("Code Mode worker: {error}")))?
+        })
     }
 }
 

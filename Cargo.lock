@@ -1692,8 +1692,8 @@ dependencies = [
 name = "hya-native-v3-wire"
 version = "0.0.0"
 dependencies = [
- "async-trait",
  "base64 0.22.1",
+ "futures",
  "hya-provider",
  "hya-tool",
  "indexmap 2.14.2",
@@ -1857,7 +1857,7 @@ dependencies = [
 name = "hya-tool"
 version = "0.0.0"
 dependencies = [
- "async-trait",
+ "futures",
  "hya-native-v3-wire",
  "libc",
  "regex",
@@ -1875,7 +1875,6 @@ dependencies = [
 name = "hya-tool-loader"
 version = "0.0.0"
 dependencies = [
- "async-trait",
  "futures",
  "hashlink",
  "hya-bundle",

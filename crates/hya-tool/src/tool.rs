@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{
     ActorClaim, OperationId, SessionId, ToolCallId, ToolName, ToolSchema,
 };
@@ -215,7 +215,6 @@ pub enum Notices {
 /// Implementations must not assume a particular UI. They assert permissions on
 /// [`ToolCtx::permission`], use planes for side effects, and return JSON values
 /// the engine bounds according to [`Tool::result_policy`].
-#[async_trait]
 pub trait Tool: Send + Sync {
     /// Canonical tool name as registered and advertised to the model.
     fn name(&self) -> &str;
@@ -242,7 +241,11 @@ pub trait Tool: Send + Sync {
         Notices::Allowed
     }
     /// Run the tool body with validated (or raw) `input` and the call context.
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError>;
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>>;
 }
 
 /// A tool exposed under a different provider-facing name than its inner
@@ -264,7 +267,6 @@ impl NamedTool {
     }
 }
 
-#[async_trait]
 impl Tool for NamedTool {
     fn name(&self) -> &str {
         &self.name
@@ -288,8 +290,12 @@ impl Tool for NamedTool {
         self.inner.notices(output)
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        self.inner.execute(ctx, input).await
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move { self.inner.execute(ctx, input).await })
     }
 }
 
@@ -310,7 +316,6 @@ mod result_policy_tests {
 
     struct ExplicitPolicyTool;
 
-    #[async_trait]
     impl Tool for ExplicitPolicyTool {
         fn name(&self) -> &str {
             "wrapped"
@@ -329,14 +334,17 @@ mod result_policy_tests {
             ToolResultPolicy::CodingWithDiff
         }
 
-        async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-            Ok(Value::Null)
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            _input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move { Ok(Value::Null) })
         }
     }
 
     struct DefaultPolicyTool;
 
-    #[async_trait]
     impl Tool for DefaultPolicyTool {
         fn name(&self) -> &str {
             "read"
@@ -351,8 +359,12 @@ mod result_policy_tests {
             }
         }
 
-        async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-            Ok(Value::Null)
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            _input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move { Ok(Value::Null) })
         }
     }
 

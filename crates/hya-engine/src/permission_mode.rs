@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{AgentName, SessionId};
 use hya_tool::{
     Action, Decision, PermissionInterceptor, PermissionModel, PermissionPlane, Resource,
@@ -251,7 +251,6 @@ impl ModeApprover {
 
 const MODE_APPROVER_IDENTITY_DOMAIN_V1: &[u8] = b"hya.permission.mode-approver/v1";
 
-#[async_trait]
 impl PermissionInterceptor for ModeApprover {
     fn semantic_identity_v1(&self) -> Option<[u8; 32]> {
         let mut bytes = MODE_APPROVER_IDENTITY_DOMAIN_V1.to_vec();
@@ -262,22 +261,24 @@ impl PermissionInterceptor for ModeApprover {
         Some(Sha256::digest(bytes).into())
     }
 
-    async fn intercept(
-        &self,
+    fn intercept<'a>(
+        &'a self,
         session: Option<SessionId>,
         action: Action,
-        resource: &Resource,
-    ) -> Option<Decision> {
-        self.hooks
-            .permission_approve(NativePermissionApproveInput {
-                session: session.unwrap_or(self.root_session),
-                root_session: self.root_session,
-                agent: self.agent.clone(),
-                mode: self.mode.clone(),
-                action,
-                resource: resource.clone(),
-            })
-            .await
+        resource: &'a Resource,
+    ) -> BoxFuture<'a, Option<Decision>> {
+        Box::pin(async move {
+            self.hooks
+                .permission_approve(NativePermissionApproveInput {
+                    session: session.unwrap_or(self.root_session),
+                    root_session: self.root_session,
+                    agent: self.agent.clone(),
+                    mode: self.mode.clone(),
+                    action,
+                    resource: resource.clone(),
+                })
+                .await
+        })
     }
 }
 

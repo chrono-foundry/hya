@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use hya_tool::handle::{
     ArtifactId, HandleError, HandleRef, HandleRouter, HandleScheme, Projection, SchemeBinding,
@@ -309,7 +309,6 @@ struct RecordingTool {
     seen: Mutex<Vec<String>>,
 }
 
-#[async_trait]
 impl Tool for RecordingTool {
     fn name(&self) -> &str {
         &self.name
@@ -325,11 +324,17 @@ impl Tool for RecordingTool {
     fn result_policy(&self) -> ToolResultPolicy {
         ToolResultPolicy::Coding
     }
-    async fn execute(&self, _ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        if let Some(r) = input.get("reference").and_then(Value::as_str) {
-            self.seen.lock().unwrap().push(r.to_string());
-        }
-        Ok(json!({ "output": self.body }))
+    fn execute<'a>(
+        &'a self,
+        _ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            if let Some(r) = input.get("reference").and_then(Value::as_str) {
+                self.seen.lock().unwrap().push(r.to_string());
+            }
+            Ok(json!({ "output": self.body }))
+        })
     }
 }
 

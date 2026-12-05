@@ -318,13 +318,12 @@ fn chat_context(bytes: usize) -> hya_provider::CompletionRequest {
 
 #[tokio::test]
 async fn native_params_only_keeps_large_context_in_place() {
-    use async_trait::async_trait;
+    use futures::future::BoxFuture;
     use hya_engine::{HookChain, HookPoint, NativeHook};
     use hya_tool::host_runtime::{HostError, NativeChatParamsInput};
     use serde_json::{Value, json};
 
     struct References;
-    #[async_trait]
     impl NativeHook for References {
         fn id(&self) -> &str {
             "references-test"
@@ -334,16 +333,21 @@ async fn native_params_only_keeps_large_context_in_place() {
             &[HookPoint::ChatParams]
         }
 
-        async fn chat_params(&self, mut input: NativeChatParamsInput) -> Result<Value, HostError> {
-            assert!(input.params.get("messages").is_none());
-            assert!(input.params.get("tools").is_none());
-            let incoming = serde_json::to_vec(&input.params).unwrap().len();
-            // workspace-files uses this ABI pattern, updating system on the input object.
-            input.params["system"] = json!("<available_references>docs</available_references>");
-            let outgoing = serde_json::to_vec(&input.params).unwrap().len();
-            println!("native params_only payload bytes={incoming}/{outgoing}");
-            assert!(incoming < 4096 && outgoing < 4096);
-            Ok(input.params)
+        fn chat_params<'a>(
+            &'a self,
+            mut input: NativeChatParamsInput,
+        ) -> BoxFuture<'a, Result<Value, HostError>> {
+            Box::pin(async move {
+                assert!(input.params.get("messages").is_none());
+                assert!(input.params.get("tools").is_none());
+                let incoming = serde_json::to_vec(&input.params).unwrap().len();
+                // workspace-files uses this ABI pattern, updating system on the input object.
+                input.params["system"] = json!("<available_references>docs</available_references>");
+                let outgoing = serde_json::to_vec(&input.params).unwrap().len();
+                println!("native params_only payload bytes={incoming}/{outgoing}");
+                assert!(incoming < 4096 && outgoing < 4096);
+                Ok(input.params)
+            })
         }
     }
 

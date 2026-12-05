@@ -381,13 +381,12 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use async_trait::async_trait;
+    use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::{ToolName, ToolSchema};
     use hya_tool::{ToolCtx, ToolError};
 
     struct Named(&'static str);
 
-    #[async_trait]
     impl Tool for Named {
         fn name(&self) -> &str {
             self.0
@@ -400,8 +399,12 @@ mod tests {
                 output_schema: None,
             }
         }
-        async fn execute(&self, _ctx: &ToolCtx, _input: Value) -> Result<Value, ToolError> {
-            Ok(Value::Null)
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            _input: Value,
+        ) -> BoxFuture<'a, Result<Value, ToolError>> {
+            Box::pin(async move { Ok(Value::Null) })
         }
     }
 

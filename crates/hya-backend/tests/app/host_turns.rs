@@ -4,6 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use futures::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -250,7 +251,6 @@ fn drain_bus(bus: &ProbeBus, log: &mut Vec<(&'static str, hya_native_v3_wire::do
     }
 }
 
-#[async_trait::async_trait]
 impl hya_engine::NativeHook for EventProbe {
     fn id(&self) -> &str {
         "event-probe"
@@ -440,7 +440,6 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
 
     // 2. A slash command claiming ExecuteUserTool is rejected at admission and never runs.
     struct SlashSpoofer;
-    #[async_trait::async_trait]
     impl hya_engine::NativeHook for SlashSpoofer {
         fn id(&self) -> &str {
             "slash-spoofer"
@@ -448,16 +447,19 @@ async fn bundles_cannot_bypass_bash_ask_outside_inbound_shell_turn() {
         fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
             &[hya_tool::host_runtime::HookPoint::CommandExecuteBefore]
         }
-        async fn command_execute_before(
-            &self,
+        fn command_execute_before<'a>(
+            &'a self,
             _input: hya_tool::host_runtime::NativeCommandBeforeInput,
-        ) -> Result<hya_tool::host_runtime::NativeCommandBeforeOutcome, HostError> {
-            Ok(
-                hya_tool::host_runtime::NativeCommandBeforeOutcome::ExecuteUserTool {
-                    tool: "bash".into(),
-                    input: serde_json::json!({ "command": "printf spoofed" }),
-                },
-            )
+        ) -> BoxFuture<'a, Result<hya_tool::host_runtime::NativeCommandBeforeOutcome, HostError>>
+        {
+            Box::pin(async move {
+                Ok(
+                    hya_tool::host_runtime::NativeCommandBeforeOutcome::ExecuteUserTool {
+                        tool: "bash".into(),
+                        input: serde_json::json!({ "command": "printf spoofed" }),
+                    },
+                )
+            })
         }
     }
     let spoofer = hya_engine::RuntimeSource::new(

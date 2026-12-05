@@ -1,3 +1,4 @@
+use futures::future::BoxFuture;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1296,18 +1297,20 @@ struct BoundDriver {
     _owner: Arc<dyn RuntimeSourceOwner>,
 }
 
-#[async_trait::async_trait]
 impl hya_tool::host_runtime::NativeDriver for BoundDriver {
     fn name(&self) -> &str {
         self.driver.name()
     }
 
-    async fn run(
-        &self,
+    fn run<'a>(
+        &'a self,
         request: hya_tool::host_runtime::DriverRequest,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<hya_tool::host_runtime::DriverReport, hya_tool::host_runtime::HostError> {
-        self.driver.run(request, cancel).await
+    ) -> BoxFuture<
+        'a,
+        Result<hya_tool::host_runtime::DriverReport, hya_tool::host_runtime::HostError>,
+    > {
+        Box::pin(async move { self.driver.run(request, cancel).await })
     }
 }
 

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::SessionId;
 use hya_tool::{Action, Decision, PermissionInterceptor, Resource};
 use sha2::{Digest, Sha256};
@@ -34,19 +34,18 @@ impl PermissionBridge {
     }
 }
 
-#[async_trait]
 impl PermissionInterceptor for PermissionBridge {
     fn semantic_identity_v1(&self) -> Option<[u8; 32]> {
         self.host.permission_semantic_identity_v1()
     }
 
-    async fn intercept(
-        &self,
+    fn intercept<'a>(
+        &'a self,
         session: Option<SessionId>,
         action: Action,
-        resource: &Resource,
-    ) -> Option<Decision> {
-        self.host.permission_ask(session, action, resource).await
+        resource: &'a Resource,
+    ) -> BoxFuture<'a, Option<Decision>> {
+        Box::pin(async move { self.host.permission_ask(session, action, resource).await })
     }
 }
 

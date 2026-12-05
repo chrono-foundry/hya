@@ -1,4 +1,5 @@
 use super::*;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{MessageId, SessionId};
 use hya_native_v3_wire::{
     dispatch::bundle::{admission, commit_observer},
@@ -30,40 +31,43 @@ struct Admission {
     session: SessionId,
 }
 
-#[async_trait::async_trait]
 impl abi::TurnAdmission for Admission {
-    async fn admit(&self) -> std::result::Result<Option<MessageId>, abi::HostError> {
-        let response = async {
-            let peer = self.call.peer(admission::ID, self.request.handle)?;
-            let (outbound, running) = peer.invoke(
-                admission::ADMIT,
-                self.call.options,
-                Packet::new(self.request.clone()),
-                Some(self.session),
-            )?;
-            let id = running.id();
-            let reply = tokio::select! {
-                reply = running.wait() => reply,
-                _ = self.call.cancelled() => {
-                    outbound.cancel(id);
-                    return Err(STATUS_CANCELLED.into());
-                }
-            };
-            bounded(Result::<Encoded<Attachment>>::from(reply)?)?
-                .decode::<bundle::AdmitResponse>(self.call.options.encoding)?
-                .message
-                .message_id
-                .as_deref()
-                .map(parse)
-                .transpose()
-        }
-        .await;
-        response.map_err(|err: CallError| match err.code {
-            STATUS_CANCELLED => abi::HostError::Cancelled,
-            STATUS_INVALID_ARGUMENT => abi::HostError::InvalidInput(err.to_string()),
-            STATUS_ABORTED => abi::HostError::Conflict(err.to_string()),
-            STATUS_PERMISSION_DENIED => abi::HostError::PermissionDenied(err.to_string()),
-            _ => abi::HostError::Unavailable(err.to_string()),
+    fn admit<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, std::result::Result<Option<MessageId>, abi::HostError>> {
+        Box::pin(async move {
+            let response = async {
+                let peer = self.call.peer(admission::ID, self.request.handle)?;
+                let (outbound, running) = peer.invoke(
+                    admission::ADMIT,
+                    self.call.options,
+                    Packet::new(self.request.clone()),
+                    Some(self.session),
+                )?;
+                let id = running.id();
+                let reply = tokio::select! {
+                    reply = running.wait() => reply,
+                    _ = self.call.cancelled() => {
+                        outbound.cancel(id);
+                        return Err(STATUS_CANCELLED.into());
+                    }
+                };
+                bounded(Result::<Encoded<Attachment>>::from(reply)?)?
+                    .decode::<bundle::AdmitResponse>(self.call.options.encoding)?
+                    .message
+                    .message_id
+                    .as_deref()
+                    .map(parse)
+                    .transpose()
+            }
+            .await;
+            response.map_err(|err: CallError| match err.code {
+                STATUS_CANCELLED => abi::HostError::Cancelled,
+                STATUS_INVALID_ARGUMENT => abi::HostError::InvalidInput(err.to_string()),
+                STATUS_ABORTED => abi::HostError::Conflict(err.to_string()),
+                STATUS_PERMISSION_DENIED => abi::HostError::PermissionDenied(err.to_string()),
+                _ => abi::HostError::Unavailable(err.to_string()),
+            })
         })
     }
 }

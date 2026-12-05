@@ -25,7 +25,7 @@ time.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
+futures.workspace = true
 hya-provider = { workspace = true }
 hya-tool.workspace = true
 libc.workspace = true
