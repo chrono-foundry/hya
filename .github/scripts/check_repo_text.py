@@ -28,6 +28,7 @@ STALE = {
     "crates/hya-runtime-abi/src/abi.rs",
     "crates/hya-proto/build.rs",
     "crates/hya-proto/src/abi_norm.rs",
+    "crates/hya-tool/src/host_runtime/scoped.rs",
 }
 SUBJECT = re.compile(r"^(feat|fix|docs|chore|refactor|test|perf|ci|build|style|revert|release|bench)(\([^)]+\))?!?: \S")
 ATTRIBUTION = re.compile(r"co-authored-by: .*(claude|codex|gpt|copilot|cursor|gemini)|generated with|🤖", re.I)
