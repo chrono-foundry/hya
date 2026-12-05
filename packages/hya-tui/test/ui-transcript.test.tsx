@@ -16,7 +16,8 @@ import type { StreamEvent } from "../src/client"
 import { titleFromState } from "../src/title"
 import { customKeybindings } from "../src/keys/custom"
 import { themeSetting, themes } from "../src/theme"
-import { errorResponse, loadBasicComponents, renderApp, resetBasicComponents, type RenderedApp } from "./support/appHarness"
+import { errorResponse } from "../dev/mock/backend"
+import { loadBasicComponents, renderApp, resetBasicComponents, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
 const temps: string[] = []

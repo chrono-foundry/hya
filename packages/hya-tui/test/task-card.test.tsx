@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { extensionManager } from "../src/extensions/manager"
-import { builtinTuiCatalogEntry, renderApp, type FakeBackendSeed, type RenderedApp } from "./support/appHarness"
+import type { FakeBackendSeed } from "../dev/mock/backend"
+import { builtinTuiCatalogEntry, renderApp, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
 afterEach(async () => { await app?.dispose(); app = undefined })

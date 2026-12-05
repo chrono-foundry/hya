@@ -18,6 +18,8 @@ interface SubscriptionOptions {
   refreshVcs: () => Promise<void>
   newSession: () => Promise<void>
   grantsChanged: (session?: string) => void
+  /** Re-read the scope's bundle TUI catalog; unchanged digests keep running. */
+  refreshExtensions: () => Promise<void>
 }
 
 /** Overlay flush interval: coalesces stream deltas into one render per display frame. */
@@ -30,7 +32,7 @@ const refreshMaxWaitMs = 400
 const globalRetryMs = 800
 const globalRetryMaxMs = 15_000
 
-export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged }: SubscriptionOptions) {
+export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged, refreshExtensions }: SubscriptionOptions) {
 
   let streamAbort: AbortController | undefined
   let globalAbort: AbortController | undefined
@@ -153,10 +155,12 @@ export function createSubscriptions({ client, store, backend, turns, status, not
    * stream and on the open session's own stream, so it is debounced here:
    * one at most every `refreshWaitMs`, coalescing a burst from both streams
    * (or from this client's own Provider View write, which also re-reads the
-   * catalog directly) into a single re-read.
+   * catalog directly) into a single re-read. The scope's bundle TUI catalog
+   * is one of those catalogs: only extensions whose digest changed restart.
    */
   const catalogRefreshLater = createDebounce(() => {
     void refreshCatalogOnly().catch(() => undefined)
+    void refreshExtensions()
   }, { wait: refreshWaitMs, maxWait: refreshMaxWaitMs })
 
   function scheduleCatalogRefresh(): void {

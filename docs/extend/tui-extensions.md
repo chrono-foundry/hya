@@ -99,6 +99,8 @@ export default defineTuiExtension({
 
 Package and install the bundle (`hya bundle install ...`), or place the folder under `<project>/.hya/bundles/<name>/` and run **`/reload-bundles`**.
 
+An open TUI re-reads the extension catalog whenever the server sends a `catalogUpdated` frame. Only an extension whose prepared digest changed restarts with its new code; the others keep running.
+
 ### Tool call cards
 
 Use `api.registerToolRenderer` to present a tool your bundle supplies. The
