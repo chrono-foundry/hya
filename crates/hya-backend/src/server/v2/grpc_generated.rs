@@ -56,6 +56,7 @@ routes! {
     "/hya.v2.Process/GetConfig" GET "/v2/config" GetConfigRequest GetConfigResponse;
     "/hya.v2.Process/UpdateConfig" PATCH "/v2/config" UpdateConfigRequest GetConfigResponse;
     "/hya.v2.Process/GetBootstrap" GET "/v2/bootstrap" GetBootstrapRequest Bootstrap;
+    "/hya.v2.Process/HydrateTui" POST "/v2/tui-hydrate" HydrateTuiRequest HydrateTuiResponse;
     "/hya.v2.Project/ListProjects" GET "/v2/projects" ListProjectsRequest ListProjectsResponse;
     "/hya.v2.Project/GetCurrentProject" GET "/v2/projects/current" GetCurrentProjectRequest ProjectInfo;
     "/hya.v2.Project/ResolveProject" GET "/v2/projects/resolve" ResolveProjectRequest ResolveProjectResponse;

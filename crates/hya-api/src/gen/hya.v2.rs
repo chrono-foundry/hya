@@ -3486,6 +3486,17 @@ pub struct ListMessagesRequest {
     /// Standard pagination controls.
     #[prost(message, optional, tag = "2")]
     pub page: ::core::option::Option<PageRequest>,
+    /// When non-zero, return up to this many trailing messages (clamped to 500)
+    /// in append order; `PageInfo.next_cursor` carries an opaque `before` cursor
+    /// for loading older pages.
+    #[prost(uint32, tag = "3")]
+    pub tail: u32,
+    /// Opaque cursor from `HydrateTuiResponse.older_messages_cursor` or a prior
+    /// tail/reverse `ListMessagesResponse.page.next_cursor`: return up to
+    /// `page.limit` (or `tail`, default 50) messages strictly preceding this
+    /// position, in append order.
+    #[prost(string, tag = "4")]
+    pub before: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListMessagesResponse {
@@ -5495,346 +5506,6 @@ pub mod mcp_client {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct GetHealthRequest {}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetHealthResponse {
-    /// Always `true` when the endpoint answers successfully.
-    #[prost(bool, tag = "1")]
-    pub ok: bool,
-    /// Backend aggregate release version.
-    #[prost(string, tag = "2")]
-    pub version: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetLocationRequest {
-    /// Directory scope (absolute), echoed in `LocationInfo.directory`.
-    /// Optional: empty answers an empty `directory`.
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-}
-/// Where this backend runs and which directory it serves.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct LocationInfo {
-    /// The request's directory scope, empty when it named none: the backend
-    /// has no working directory of its own.
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-    /// Hostname of the machine running the backend.
-    #[prost(string, tag = "2")]
-    pub hostname: ::prost::alloc::string::String,
-    /// OS process id of the backend.
-    #[prost(uint32, tag = "3")]
-    pub pid: u32,
-    /// Backend aggregate release version.
-    #[prost(string, tag = "4")]
-    pub version: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetConfigRequest {
-    /// Ignored: this rpc does not depend on a directory.
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetConfigResponse {
-    /// Effective merged configuration as a JSON object.
-    #[prost(message, optional, tag = "1")]
-    pub values: ::core::option::Option<crate::protobuf::Struct>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct UpdateConfigRequest {
-    /// Ignored: this rpc does not depend on a directory.
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-    /// JSON object deep-merged into the stored config.
-    #[prost(message, optional, tag = "2")]
-    pub patch: ::core::option::Option<crate::protobuf::Struct>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetBootstrapRequest {
-    /// Directory scope (absolute). Optional:
-    /// empty lists the global view (no project sources).
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-}
-/// One-round-trip startup snapshot for frontends.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct Bootstrap {
-    /// Process identity (directory, hostname, pid, version).
-    #[prost(message, optional, tag = "1")]
-    pub location: ::core::option::Option<LocationInfo>,
-    /// Effective runtime configuration for the directory.
-    #[prost(message, optional, tag = "2")]
-    pub config: ::core::option::Option<crate::protobuf::Struct>,
-    /// Available agents bound to this directory.
-    #[prost(message, repeated, tag = "3")]
-    pub agents: ::prost::alloc::vec::Vec<AgentSummary>,
-    /// Available models across providers.
-    #[prost(message, repeated, tag = "4")]
-    pub models: ::prost::alloc::vec::Vec<ModelSummary>,
-    /// Provider catalog with per-provider auth status.
-    #[prost(message, repeated, tag = "5")]
-    pub providers: ::prost::alloc::vec::Vec<ProviderSummary>,
-    /// Slash-command catalog.
-    #[prost(message, repeated, tag = "6")]
-    pub commands: ::prost::alloc::vec::Vec<CommandSummary>,
-    /// Skill catalog.
-    #[prost(message, repeated, tag = "7")]
-    pub skills: ::prost::alloc::vec::Vec<SkillSummary>,
-    /// Tool catalog including hidden aliases for completion UIs.
-    #[prost(message, repeated, tag = "8")]
-    pub tools: ::prost::alloc::vec::Vec<ToolSummary>,
-    /// Pending permission/question requests across sessions.
-    #[prost(message, repeated, tag = "9")]
-    pub interactions: ::prost::alloc::vec::Vec<Interaction>,
-    /// Saved permission rules.
-    #[prost(message, repeated, tag = "10")]
-    pub saved_rules: ::prost::alloc::vec::Vec<SavedRule>,
-    /// Cursor for the session list; fetch sessions with `Session.List`.
-    #[prost(string, tag = "12")]
-    pub sessions_cursor: ::prost::alloc::string::String,
-    /// `AGENTS.md` files a full-mode session in this directory reads into its
-    /// initial context, parent first (from the directory up to `$HOME`).
-    /// Empty without a directory scope and with `hya server run --pure`.
-    #[prost(message, repeated, tag = "13")]
-    pub context_files: ::prost::alloc::vec::Vec<ContextFile>,
-}
-/// One context file (`AGENTS.md`) of `Bootstrap.context_files`.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ContextFile {
-    /// Absolute path on the backend machine.
-    #[prost(string, tag = "1")]
-    pub path: ::prost::alloc::string::String,
-    /// `project` (in the directory itself), `parent` (an ancestor directory),
-    /// or `user` (`$HOME/AGENTS.md`).
-    #[prost(string, tag = "2")]
-    pub scope: ::prost::alloc::string::String,
-    /// File size in bytes.
-    #[prost(uint64, tag = "3")]
-    pub bytes: u64,
-}
-/// Generated client implementations.
-#[cfg(feature = "client")]
-pub mod process_client {
-    #![allow(
-        unused_variables,
-        dead_code,
-        missing_docs,
-        clippy::wildcard_imports,
-        clippy::let_unit_value,
-    )]
-    use tonic::codegen::*;
-    use tonic::codegen::http::Uri;
-    /// Process-wide surface: health, location metadata, the runtime config bag,
-    /// process disposal/upgrade, and the one-round-trip bootstrap snapshot.
-    #[derive(Debug, Clone)]
-    pub struct ProcessClient<T> {
-        inner: tonic::client::Grpc<T>,
-    }
-    impl ProcessClient<tonic::transport::Channel> {
-        /// Attempt to create a new client by connecting to a given endpoint.
-        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
-        where
-            D: TryInto<tonic::transport::Endpoint>,
-            D::Error: Into<StdError>,
-        {
-            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
-            Ok(Self::new(conn))
-        }
-    }
-    impl<T> ProcessClient<T>
-    where
-        T: tonic::client::GrpcService<tonic::body::Body>,
-        T::Error: Into<StdError>,
-        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
-        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
-    {
-        pub fn new(inner: T) -> Self {
-            let inner = tonic::client::Grpc::new(inner);
-            Self { inner }
-        }
-        pub fn with_origin(inner: T, origin: Uri) -> Self {
-            let inner = tonic::client::Grpc::with_origin(inner, origin);
-            Self { inner }
-        }
-        pub fn with_interceptor<F>(
-            inner: T,
-            interceptor: F,
-        ) -> ProcessClient<InterceptedService<T, F>>
-        where
-            F: tonic::service::Interceptor,
-            T::ResponseBody: Default,
-            T: tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-                Response = http::Response<
-                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
-                >,
-            >,
-            <T as tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
-        {
-            ProcessClient::new(InterceptedService::new(inner, interceptor))
-        }
-        /// Compress requests with the given encoding.
-        ///
-        /// This requires the server to support it otherwise it might respond with an
-        /// error.
-        #[must_use]
-        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.send_compressed(encoding);
-            self
-        }
-        /// Enable decompressing responses.
-        #[must_use]
-        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.accept_compressed(encoding);
-            self
-        }
-        /// Limits the maximum size of a decoded message.
-        ///
-        /// Default: `4MB`
-        #[must_use]
-        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_decoding_message_size(limit);
-            self
-        }
-        /// Limits the maximum size of an encoded message.
-        ///
-        /// Default: `usize::MAX`
-        #[must_use]
-        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_encoding_message_size(limit);
-            self
-        }
-        /// Liveness and version probe.
-        ///
-        /// hya.http: GET /v2/health
-        pub async fn get_health(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetHealthRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetHealthResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/hya.v2.Process/GetHealth");
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "GetHealth"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Identity of this backend process and the directory it serves.
-        ///
-        /// hya.http: GET /v2/location
-        pub async fn get_location(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetLocationRequest>,
-        ) -> std::result::Result<tonic::Response<super::LocationInfo>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Process/GetLocation",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Process", "GetLocation"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Read the effective runtime configuration bag for a directory.
-        ///
-        /// hya.http: GET /v2/config
-        pub async fn get_config(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetConfigRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetConfigResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/hya.v2.Process/GetConfig");
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "GetConfig"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Deep-merge a JSON object into the runtime configuration bag.
-        ///
-        /// hya.http: PATCH /v2/config
-        pub async fn update_config(
-            &mut self,
-            request: impl tonic::IntoRequest<super::UpdateConfigRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::GetConfigResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Process/UpdateConfig",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Process", "UpdateConfig"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Aggregated startup snapshot: config, catalogs, pending interactions,
-        /// and session summaries in a single round trip. Frontends call this once
-        /// at launch instead of fanning out over every list rpc.
-        ///
-        /// hya.http: GET /v2/bootstrap
-        pub async fn get_bootstrap(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetBootstrapRequest>,
-        ) -> std::result::Result<tonic::Response<super::Bootstrap>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Process/GetBootstrap",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Process", "GetBootstrap"));
-            self.inner.unary(req, path, codec).await
-        }
-    }
-}
 /// One Project.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProjectInfo {
@@ -6635,839 +6306,6 @@ pub mod project_client {
             );
             let mut req = request.into_request();
             req.extensions_mut().insert(GrpcMethod::new("hya.v2.Project", "ApplyPatch"));
-            self.inner.unary(req, path, codec).await
-        }
-    }
-}
-/// State snapshot of one PTY session.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PtySession {
-    /// PTY session identifier.
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-    /// Shell binary the session runs.
-    #[prost(string, tag = "2")]
-    pub shell: ::prost::alloc::string::String,
-    /// Current terminal width in columns.
-    #[prost(uint32, tag = "3")]
-    pub cols: u32,
-    /// Current terminal height in rows.
-    #[prost(uint32, tag = "4")]
-    pub rows: u32,
-    /// Working directory the session started in.
-    #[prost(string, tag = "5")]
-    pub cwd: ::prost::alloc::string::String,
-}
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct ListShellsRequest {}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ListShellsResponse {
-    /// Absolute paths of available shell binaries.
-    #[prost(string, repeated, tag = "1")]
-    pub shells: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CreatePtyRequest {
-    /// Directory scope (absolute). Required
-    /// when `cwd` is empty: without either the rpc fails with invalid_argument.
-    #[prost(string, tag = "1")]
-    pub directory: ::prost::alloc::string::String,
-    /// Shell binary name or path; empty picks the default shell.
-    #[prost(string, tag = "2")]
-    pub shell: ::prost::alloc::string::String,
-    /// Initial terminal width in columns.
-    #[prost(uint32, tag = "3")]
-    pub cols: u32,
-    /// Initial terminal height in rows.
-    #[prost(uint32, tag = "4")]
-    pub rows: u32,
-    /// Absolute working directory for the shell; defaults to the scope
-    /// directory.
-    #[prost(string, tag = "5")]
-    pub cwd: ::prost::alloc::string::String,
-    /// Extra environment variables for the shell process.
-    #[prost(map = "string, string", tag = "6")]
-    pub env: ::std::collections::HashMap<
-        ::prost::alloc::string::String,
-        ::prost::alloc::string::String,
-    >,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetPtyRequest {
-    /// PTY session identifier.
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct UpdatePtyRequest {
-    /// PTY session identifier.
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-    /// New terminal width in columns when resizing.
-    #[prost(uint32, optional, tag = "2")]
-    pub cols: ::core::option::Option<u32>,
-    /// New terminal height in rows when resizing.
-    #[prost(uint32, optional, tag = "3")]
-    pub rows: ::core::option::Option<u32>,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct DeletePtyRequest {
-    /// PTY session identifier.
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-}
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct DeletePtyResponse {}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CreateConnectTokenRequest {
-    /// PTY session identifier.
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct CreateConnectTokenResponse {
-    /// One-time connection token.
-    #[prost(string, tag = "1")]
-    pub token: ::prost::alloc::string::String,
-    /// WebSocket URL to connect to with the token.
-    #[prost(string, tag = "2")]
-    pub url: ::prost::alloc::string::String,
-}
-/// Client-to-server terminal frame.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PtyClientFrame {
-    /// Frame payload; exactly one kind is set.
-    #[prost(oneof = "pty_client_frame::Frame", tags = "4, 1, 2, 3, 5")]
-    pub frame: ::core::option::Option<pty_client_frame::Frame>,
-}
-/// Nested message and enum types in `PtyClientFrame`.
-pub mod pty_client_frame {
-    /// Frame payload; exactly one kind is set.
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Frame {
-        /// First frame on the gRPC `StreamPty` rpc: which session to attach to.
-        #[prost(message, tag = "4")]
-        Attach(super::PtyAttach),
-        /// Terminal input bytes (keystrokes, paste).
-        #[prost(bytes, tag = "1")]
-        Input(::prost::alloc::vec::Vec<u8>),
-        /// Terminal resize.
-        #[prost(message, tag = "2")]
-        Resize(super::PtyResize),
-        /// Liveness ping.
-        #[prost(bool, tag = "3")]
-        Ping(bool),
-        /// A file pasted or dropped into a WebUI tab (ADR-0037). The WebUI host
-        /// stores it and answers `uploaded` with its path or `upload_failed`;
-        /// `hya server` PTY sessions always answer `upload_failed`.
-        #[prost(message, tag = "5")]
-        Upload(super::PtyUpload),
-    }
-}
-/// One file uploaded from the browser.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PtyUpload {
-    /// Client-chosen id, echoed in the answer.
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-    /// File name as the browser reported it; the host sanitizes it.
-    #[prost(string, tag = "2")]
-    pub name: ::prost::alloc::string::String,
-    /// MIME type the browser reported; may be empty.
-    #[prost(string, tag = "3")]
-    pub mime: ::prost::alloc::string::String,
-    /// File bytes.
-    #[prost(bytes = "vec", tag = "4")]
-    pub data: ::prost::alloc::vec::Vec<u8>,
-}
-/// An upload stored on the host.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PtyUploaded {
-    /// The `PtyUpload.id` it answers.
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-    /// Absolute path of the stored file on the host machine.
-    #[prost(string, tag = "2")]
-    pub path: ::prost::alloc::string::String,
-}
-/// An upload the host refused.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PtyUploadFailed {
-    /// The `PtyUpload.id` it answers.
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-    /// Why, for the user.
-    #[prost(string, tag = "2")]
-    pub reason: ::prost::alloc::string::String,
-}
-/// Session attachment envelope for the gRPC terminal stream.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PtyAttach {
-    /// PTY session identifier to attach.
-    #[prost(string, tag = "1")]
-    pub id: ::prost::alloc::string::String,
-    /// Optional one-time connect token.
-    #[prost(string, tag = "2")]
-    pub token: ::prost::alloc::string::String,
-}
-/// Terminal resize request.
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct PtyResize {
-    /// New width in columns.
-    #[prost(uint32, tag = "1")]
-    pub cols: u32,
-    /// New height in rows.
-    #[prost(uint32, tag = "2")]
-    pub rows: u32,
-}
-/// Server-to-client terminal frame.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct PtyServerFrame {
-    /// Frame payload; exactly one kind is set.
-    #[prost(oneof = "pty_server_frame::Frame", tags = "1, 2, 3, 4, 5")]
-    pub frame: ::core::option::Option<pty_server_frame::Frame>,
-}
-/// Nested message and enum types in `PtyServerFrame`.
-pub mod pty_server_frame {
-    /// Frame payload; exactly one kind is set.
-    #[derive(Clone, PartialEq, ::prost::Oneof)]
-    pub enum Frame {
-        /// Terminal output bytes.
-        #[prost(bytes, tag = "1")]
-        Output(::prost::alloc::vec::Vec<u8>),
-        /// Session exit with the shell's exit code.
-        #[prost(int32, tag = "2")]
-        Exit(i32),
-        /// Liveness pong.
-        #[prost(bool, tag = "3")]
-        Pong(bool),
-        /// An upload was stored (answer to `PtyClientFrame.upload`).
-        #[prost(message, tag = "4")]
-        Uploaded(super::PtyUploaded),
-        /// An upload was refused.
-        #[prost(message, tag = "5")]
-        UploadFailed(super::PtyUploadFailed),
-    }
-}
-/// Generated client implementations.
-#[cfg(feature = "client")]
-pub mod pty_client {
-    #![allow(
-        unused_variables,
-        dead_code,
-        missing_docs,
-        clippy::wildcard_imports,
-        clippy::let_unit_value,
-    )]
-    use tonic::codegen::*;
-    use tonic::codegen::http::Uri;
-    /// PTY session surface for embedded terminals.
-    #[derive(Debug, Clone)]
-    pub struct PtyClient<T> {
-        inner: tonic::client::Grpc<T>,
-    }
-    impl PtyClient<tonic::transport::Channel> {
-        /// Attempt to create a new client by connecting to a given endpoint.
-        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
-        where
-            D: TryInto<tonic::transport::Endpoint>,
-            D::Error: Into<StdError>,
-        {
-            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
-            Ok(Self::new(conn))
-        }
-    }
-    impl<T> PtyClient<T>
-    where
-        T: tonic::client::GrpcService<tonic::body::Body>,
-        T::Error: Into<StdError>,
-        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
-        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
-    {
-        pub fn new(inner: T) -> Self {
-            let inner = tonic::client::Grpc::new(inner);
-            Self { inner }
-        }
-        pub fn with_origin(inner: T, origin: Uri) -> Self {
-            let inner = tonic::client::Grpc::with_origin(inner, origin);
-            Self { inner }
-        }
-        pub fn with_interceptor<F>(
-            inner: T,
-            interceptor: F,
-        ) -> PtyClient<InterceptedService<T, F>>
-        where
-            F: tonic::service::Interceptor,
-            T::ResponseBody: Default,
-            T: tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-                Response = http::Response<
-                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
-                >,
-            >,
-            <T as tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
-        {
-            PtyClient::new(InterceptedService::new(inner, interceptor))
-        }
-        /// Compress requests with the given encoding.
-        ///
-        /// This requires the server to support it otherwise it might respond with an
-        /// error.
-        #[must_use]
-        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.send_compressed(encoding);
-            self
-        }
-        /// Enable decompressing responses.
-        #[must_use]
-        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.accept_compressed(encoding);
-            self
-        }
-        /// Limits the maximum size of a decoded message.
-        ///
-        /// Default: `4MB`
-        #[must_use]
-        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_decoding_message_size(limit);
-            self
-        }
-        /// Limits the maximum size of an encoded message.
-        ///
-        /// Default: `usize::MAX`
-        #[must_use]
-        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_encoding_message_size(limit);
-            self
-        }
-        /// List available shell binaries on the host.
-        ///
-        /// hya.http: GET /v2/pty/shells
-        pub async fn list_shells(
-            &mut self,
-            request: impl tonic::IntoRequest<super::ListShellsRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::ListShellsResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/ListShells");
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "ListShells"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Create a PTY session.
-        ///
-        /// hya.http: POST /v2/pty
-        pub async fn create_pty(
-            &mut self,
-            request: impl tonic::IntoRequest<super::CreatePtyRequest>,
-        ) -> std::result::Result<tonic::Response<super::PtySession>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/CreatePty");
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "CreatePty"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Read one PTY session's state.
-        ///
-        /// hya.http: GET /v2/pty/{id}
-        pub async fn get_pty(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetPtyRequest>,
-        ) -> std::result::Result<tonic::Response<super::PtySession>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/GetPty");
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "GetPty"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Resize or otherwise update a PTY session.
-        ///
-        /// hya.http: PUT /v2/pty/{id}
-        pub async fn update_pty(
-            &mut self,
-            request: impl tonic::IntoRequest<super::UpdatePtyRequest>,
-        ) -> std::result::Result<tonic::Response<super::PtySession>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/UpdatePty");
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "UpdatePty"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Terminate a PTY session.
-        ///
-        /// hya.http: DELETE /v2/pty/{id}
-        pub async fn delete_pty(
-            &mut self,
-            request: impl tonic::IntoRequest<super::DeletePtyRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::DeletePtyResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/DeletePty");
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "DeletePty"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Mint a one-time token authorizing a terminal connection.
-        ///
-        /// hya.http: POST /v2/pty/{id}/connect-token
-        pub async fn create_connect_token(
-            &mut self,
-            request: impl tonic::IntoRequest<super::CreateConnectTokenRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::CreateConnectTokenResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.Pty/CreateConnectToken",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.Pty", "CreateConnectToken"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Bidirectional terminal stream: client sends input/resize/ping,
-        /// server replies output/exit/pong.
-        ///
-        /// hya.http: GET /v2/pty/{id}/connect
-        pub async fn stream_pty(
-            &mut self,
-            request: impl tonic::IntoStreamingRequest<Message = super::PtyClientFrame>,
-        ) -> std::result::Result<
-            tonic::Response<tonic::codec::Streaming<super::PtyServerFrame>>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/StreamPty");
-            let mut req = request.into_streaming_request();
-            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "StreamPty"));
-            self.inner.streaming(req, path, codec).await
-        }
-    }
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ConnectRelayRequest {
-    /// The relay's public URL: `<https://host[:port][/prefix]`> (TLS to the
-    /// first hop) or `<http://…`> (plaintext, LAN/tailnet/dev). The same forms
-    /// with `hya://` and `hya+insecure://` are accepted.
-    #[prost(string, tag = "1")]
-    pub proxy_url: ::prost::alloc::string::String,
-    /// Relay binding: `auto` (default when empty), `grpc`, or `ws`. Also the
-    /// link's `t=` hint.
-    #[prost(string, tag = "2")]
-    pub transport: ::prost::alloc::string::String,
-    /// A PEM file of extra trusted CA certificates (private CAs). Optional.
-    #[prost(string, tag = "3")]
-    pub extra_ca_path: ::prost::alloc::string::String,
-    /// Use a throwaway identity for this connection instead of the database's
-    /// identity file: the link dies with the connection.
-    #[prost(bool, tag = "4")]
-    pub ephemeral: bool,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct ConnectRelayResponse {
-    /// The connector's state right after starting.
-    #[prost(message, optional, tag = "1")]
-    pub status: ::core::option::Option<RelayStatus>,
-    /// The full relay link (secret).
-    #[prost(string, tag = "2")]
-    pub link: ::prost::alloc::string::String,
-}
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct DisconnectRelayRequest {}
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct GetRelayStatusRequest {}
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct GetRelayLinkRequest {}
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct RotateRelayKeyRequest {}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RelayStatus {
-    /// Connector state.
-    #[prost(enumeration = "RelayState", tag = "1")]
-    pub state: i32,
-    /// The relay's public URL (`<https://host[:port][/prefix]`>), empty while
-    /// disconnected.
-    #[prost(string, tag = "2")]
-    pub proxy: ::prost::alloc::string::String,
-    /// The room this backend owns on the relay (26 base32 characters).
-    #[prost(string, tag = "3")]
-    pub room_id: ::prost::alloc::string::String,
-    /// The link without its secret part: `hya\[+insecure\]://host[:port][/prefix]/<room>`.
-    #[prost(string, tag = "4")]
-    pub redacted_link: ::prost::alloc::string::String,
-    /// The configured binding: `auto`, `grpc`, or `ws`.
-    #[prost(string, tag = "5")]
-    pub transport: ::prost::alloc::string::String,
-    /// The binding in use (`grpc` or `ws`), empty before the first
-    /// negotiation.
-    #[prost(string, tag = "6")]
-    pub binding: ::prost::alloc::string::String,
-    /// Why that binding: pinned, gRPC works, or why gRPC failed.
-    #[prost(string, tag = "7")]
-    pub binding_reason: ::prost::alloc::string::String,
-    /// The last connection or registration failure, empty after success.
-    #[prost(string, tag = "8")]
-    pub last_error: ::prost::alloc::string::String,
-    /// When the room was registered (unset unless connected).
-    #[prost(message, optional, tag = "9")]
-    pub connected_since: ::core::option::Option<crate::protobuf::Timestamp>,
-    /// Relay streams (client connections) currently served.
-    #[prost(uint32, tag = "10")]
-    pub active_streams: u32,
-    /// Whether the identity is a throwaway one (no identity file).
-    #[prost(bool, tag = "11")]
-    pub ephemeral: bool,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct RelayLinkResponse {
-    /// The full relay link (secret); empty while not connected.
-    #[prost(string, tag = "1")]
-    pub link: ::prost::alloc::string::String,
-    /// The connector's state.
-    #[prost(message, optional, tag = "2")]
-    pub status: ::core::option::Option<RelayStatus>,
-}
-/// The host connector's state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
-#[repr(i32)]
-pub enum RelayState {
-    Unspecified = 0,
-    /// Not joined to any relay.
-    Disconnected = 1,
-    /// Opening the control stream or registering the room.
-    Connecting = 2,
-    /// The room is registered: clients holding the link can connect.
-    Connected = 3,
-    /// The last attempt failed; waiting before the next (`last_error`).
-    Backoff = 4,
-}
-impl RelayState {
-    /// String value of the enum field names used in the ProtoBuf definition.
-    ///
-    /// The values are not transformed in any way and thus are considered stable
-    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-    pub fn as_str_name(&self) -> &'static str {
-        match self {
-            Self::Unspecified => "RELAY_STATE_UNSPECIFIED",
-            Self::Disconnected => "RELAY_STATE_DISCONNECTED",
-            Self::Connecting => "RELAY_STATE_CONNECTING",
-            Self::Connected => "RELAY_STATE_CONNECTED",
-            Self::Backoff => "RELAY_STATE_BACKOFF",
-        }
-    }
-    /// Creates an enum from field names used in the ProtoBuf definition.
-    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-        match value {
-            "RELAY_STATE_UNSPECIFIED" => Some(Self::Unspecified),
-            "RELAY_STATE_DISCONNECTED" => Some(Self::Disconnected),
-            "RELAY_STATE_CONNECTING" => Some(Self::Connecting),
-            "RELAY_STATE_CONNECTED" => Some(Self::Connected),
-            "RELAY_STATE_BACKOFF" => Some(Self::Backoff),
-            _ => None,
-        }
-    }
-}
-/// Generated client implementations.
-#[cfg(feature = "client")]
-pub mod relay_control_client {
-    #![allow(
-        unused_variables,
-        dead_code,
-        missing_docs,
-        clippy::wildcard_imports,
-        clippy::let_unit_value,
-    )]
-    use tonic::codegen::*;
-    use tonic::codegen::http::Uri;
-    /// Joins, leaves, inspects, and re-keys the relay this backend is hosted on.
-    /// Not to be confused with `hya.relay.v1.Relay`, the proxy's own protocol.
-    ///
-    /// Loopback only: every rpc answers `permission_denied` to a request that
-    /// arrived through the relay (a link holder may not change the relay or
-    /// read or rotate the link away from the local owner), to a TCP peer that is
-    /// not a loopback address, and to a browser request (one with an `Origin`
-    /// or `Sec-Fetch-Site` header).
-    #[derive(Debug, Clone)]
-    pub struct RelayControlClient<T> {
-        inner: tonic::client::Grpc<T>,
-    }
-    impl RelayControlClient<tonic::transport::Channel> {
-        /// Attempt to create a new client by connecting to a given endpoint.
-        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
-        where
-            D: TryInto<tonic::transport::Endpoint>,
-            D::Error: Into<StdError>,
-        {
-            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
-            Ok(Self::new(conn))
-        }
-    }
-    impl<T> RelayControlClient<T>
-    where
-        T: tonic::client::GrpcService<tonic::body::Body>,
-        T::Error: Into<StdError>,
-        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
-        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
-    {
-        pub fn new(inner: T) -> Self {
-            let inner = tonic::client::Grpc::new(inner);
-            Self { inner }
-        }
-        pub fn with_origin(inner: T, origin: Uri) -> Self {
-            let inner = tonic::client::Grpc::with_origin(inner, origin);
-            Self { inner }
-        }
-        pub fn with_interceptor<F>(
-            inner: T,
-            interceptor: F,
-        ) -> RelayControlClient<InterceptedService<T, F>>
-        where
-            F: tonic::service::Interceptor,
-            T::ResponseBody: Default,
-            T: tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-                Response = http::Response<
-                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
-                >,
-            >,
-            <T as tonic::codegen::Service<
-                http::Request<tonic::body::Body>,
-            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
-        {
-            RelayControlClient::new(InterceptedService::new(inner, interceptor))
-        }
-        /// Compress requests with the given encoding.
-        ///
-        /// This requires the server to support it otherwise it might respond with an
-        /// error.
-        #[must_use]
-        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.send_compressed(encoding);
-            self
-        }
-        /// Enable decompressing responses.
-        #[must_use]
-        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
-            self.inner = self.inner.accept_compressed(encoding);
-            self
-        }
-        /// Limits the maximum size of a decoded message.
-        ///
-        /// Default: `4MB`
-        #[must_use]
-        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_decoding_message_size(limit);
-            self
-        }
-        /// Limits the maximum size of an encoded message.
-        ///
-        /// Default: `usize::MAX`
-        #[must_use]
-        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
-            self.inner = self.inner.max_encoding_message_size(limit);
-            self
-        }
-        /// Join a relay: load (or create) the relay identity and keep a host
-        /// control stream to `proxy_url`, reconnecting with backoff. Replaces any
-        /// current relay connection. Returns once the connector runs, before the
-        /// room is registered (see `GetRelayStatus`). `invalid_argument` for an
-        /// unparsable `proxy_url` or `transport`, or an unreadable CA file.
-        ///
-        /// hya.http: POST /v2/relay/connect
-        pub async fn connect_relay(
-            &mut self,
-            request: impl tonic::IntoRequest<super::ConnectRelayRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::ConnectRelayResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.RelayControl/ConnectRelay",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.RelayControl", "ConnectRelay"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Leave the relay: close the control stream (the proxy releases the room)
-        /// and every open relay stream. Disconnecting while disconnected is not an
-        /// error.
-        ///
-        /// hya.http: POST /v2/relay/disconnect
-        pub async fn disconnect_relay(
-            &mut self,
-            request: impl tonic::IntoRequest<super::DisconnectRelayRequest>,
-        ) -> std::result::Result<tonic::Response<super::RelayStatus>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.RelayControl/DisconnectRelay",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.RelayControl", "DisconnectRelay"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// The connector's state. Never contains key material.
-        ///
-        /// hya.http: GET /v2/relay/status
-        pub async fn get_relay_status(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetRelayStatusRequest>,
-        ) -> std::result::Result<tonic::Response<super::RelayStatus>, tonic::Status> {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.RelayControl/GetRelayStatus",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.RelayControl", "GetRelayStatus"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// The full relay link — a secret: whoever holds it controls this backend.
-        /// `failed_precondition` while not connected to a relay.
-        ///
-        /// hya.http: GET /v2/relay/link
-        pub async fn get_relay_link(
-            &mut self,
-            request: impl tonic::IntoRequest<super::GetRelayLinkRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::RelayLinkResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.RelayControl/GetRelayLink",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.RelayControl", "GetRelayLink"));
-            self.inner.unary(req, path, codec).await
-        }
-        /// Issue a new pre-shared key: every earlier link fails its next
-        /// handshake, and every open relay stream is closed. Persisted to the
-        /// identity file unless the identity is ephemeral. `link` is empty while
-        /// not connected. `failed_precondition` when there is no identity to
-        /// rotate (an in-memory database that never connected).
-        ///
-        /// hya.http: POST /v2/relay/rotate
-        pub async fn rotate_relay_key(
-            &mut self,
-            request: impl tonic::IntoRequest<super::RotateRelayKeyRequest>,
-        ) -> std::result::Result<
-            tonic::Response<super::RelayLinkResponse>,
-            tonic::Status,
-        > {
-            self.inner
-                .ready()
-                .await
-                .map_err(|e| {
-                    tonic::Status::unknown(
-                        format!("Service was not ready: {}", e.into()),
-                    )
-                })?;
-            let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/hya.v2.RelayControl/RotateRelayKey",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("hya.v2.RelayControl", "RotateRelayKey"));
             self.inner.unary(req, path, codec).await
         }
     }
@@ -8308,6 +7146,1333 @@ pub mod session_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.Session", "RevertSession"));
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct GetHealthRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetHealthResponse {
+    /// Always `true` when the endpoint answers successfully.
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    /// Backend aggregate release version.
+    #[prost(string, tag = "2")]
+    pub version: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetLocationRequest {
+    /// Directory scope (absolute), echoed in `LocationInfo.directory`.
+    /// Optional: empty answers an empty `directory`.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+}
+/// Where this backend runs and which directory it serves.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LocationInfo {
+    /// The request's directory scope, empty when it named none: the backend
+    /// has no working directory of its own.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+    /// Hostname of the machine running the backend.
+    #[prost(string, tag = "2")]
+    pub hostname: ::prost::alloc::string::String,
+    /// OS process id of the backend.
+    #[prost(uint32, tag = "3")]
+    pub pid: u32,
+    /// Backend aggregate release version.
+    #[prost(string, tag = "4")]
+    pub version: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetConfigRequest {
+    /// Ignored: this rpc does not depend on a directory.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetConfigResponse {
+    /// Effective merged configuration as a JSON object.
+    #[prost(message, optional, tag = "1")]
+    pub values: ::core::option::Option<crate::protobuf::Struct>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateConfigRequest {
+    /// Ignored: this rpc does not depend on a directory.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+    /// JSON object deep-merged into the stored config.
+    #[prost(message, optional, tag = "2")]
+    pub patch: ::core::option::Option<crate::protobuf::Struct>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetBootstrapRequest {
+    /// Directory scope (absolute). Optional:
+    /// empty lists the global view (no project sources).
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+}
+/// One-round-trip startup snapshot for frontends.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Bootstrap {
+    /// Process identity (directory, hostname, pid, version).
+    #[prost(message, optional, tag = "1")]
+    pub location: ::core::option::Option<LocationInfo>,
+    /// Effective runtime configuration for the directory.
+    #[prost(message, optional, tag = "2")]
+    pub config: ::core::option::Option<crate::protobuf::Struct>,
+    /// Available agents bound to this directory.
+    #[prost(message, repeated, tag = "3")]
+    pub agents: ::prost::alloc::vec::Vec<AgentSummary>,
+    /// Available models across providers.
+    #[prost(message, repeated, tag = "4")]
+    pub models: ::prost::alloc::vec::Vec<ModelSummary>,
+    /// Provider catalog with per-provider auth status.
+    #[prost(message, repeated, tag = "5")]
+    pub providers: ::prost::alloc::vec::Vec<ProviderSummary>,
+    /// Slash-command catalog.
+    #[prost(message, repeated, tag = "6")]
+    pub commands: ::prost::alloc::vec::Vec<CommandSummary>,
+    /// Skill catalog.
+    #[prost(message, repeated, tag = "7")]
+    pub skills: ::prost::alloc::vec::Vec<SkillSummary>,
+    /// Tool catalog including hidden aliases for completion UIs.
+    #[prost(message, repeated, tag = "8")]
+    pub tools: ::prost::alloc::vec::Vec<ToolSummary>,
+    /// Pending permission/question requests across sessions.
+    #[prost(message, repeated, tag = "9")]
+    pub interactions: ::prost::alloc::vec::Vec<Interaction>,
+    /// Saved permission rules.
+    #[prost(message, repeated, tag = "10")]
+    pub saved_rules: ::prost::alloc::vec::Vec<SavedRule>,
+    /// Cursor for the session list; fetch sessions with `Session.List`.
+    #[prost(string, tag = "12")]
+    pub sessions_cursor: ::prost::alloc::string::String,
+    /// `AGENTS.md` files a full-mode session in this directory reads into its
+    /// initial context, parent first (from the directory up to `$HOME`).
+    /// Empty without a directory scope and with `hya server run --pure`.
+    #[prost(message, repeated, tag = "13")]
+    pub context_files: ::prost::alloc::vec::Vec<ContextFile>,
+}
+/// One context file (`AGENTS.md`) of `Bootstrap.context_files`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextFile {
+    /// Absolute path on the backend machine.
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+    /// `project` (in the directory itself), `parent` (an ancestor directory),
+    /// or `user` (`$HOME/AGENTS.md`).
+    #[prost(string, tag = "2")]
+    pub scope: ::prost::alloc::string::String,
+    /// File size in bytes.
+    #[prost(uint64, tag = "3")]
+    pub bytes: u64,
+}
+/// Request for one-round-trip TUI startup hydration.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HydrateTuiRequest {
+    /// Absolute working directory on the backend machine; empty for remote or
+    /// global startup.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+    /// Whether the frontend is connecting in remote mode (skips local trust
+    /// enforcement and automatic project ensure).
+    #[prost(bool, tag = "2")]
+    pub remote: bool,
+    /// Explicit session identifier to open (`--session <id>`).
+    #[prost(string, tag = "3")]
+    pub session: ::prost::alloc::string::String,
+    /// Explicit session identifier to resume (`--resume <id>`).
+    #[prost(string, tag = "4")]
+    pub resume_session: ::prost::alloc::string::String,
+    /// Whether `--resume` picker mode is active (do not auto-select or
+    /// auto-create an initial session).
+    #[prost(bool, tag = "5")]
+    pub resume_picker: bool,
+    /// Whether `--continue` was passed (select newest non-archived root
+    /// session of the active project).
+    #[prost(bool, tag = "6")]
+    pub continue_session: bool,
+    /// Maximum trailing messages to include for `initial_session` (0 defaults
+    /// to 50; clamped to 500).
+    #[prost(uint32, tag = "7")]
+    pub tail_messages: u32,
+    /// Known TUI extension prepared digests (64-character lowercase hex);
+    /// matching descriptors omit `files` and set `cached = true`.
+    #[prost(string, repeated, tag = "8")]
+    pub known_extensions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// When true, `!remote`, and the directory is trusted, ensure a Project
+    /// exists for `directory`.
+    #[prost(bool, tag = "9")]
+    pub ensure_project: bool,
+    /// When true, `!remote`, trusted, `!resume_picker`, `!continue_session`,
+    /// and no session was selected, create an initial ephemeral session in the
+    /// active project so cold startup finishes in one round trip.
+    #[prost(bool, tag = "10")]
+    pub create_ephemeral_if_none: bool,
+    /// When true, unarchive `initial_session` if it was selected as an
+    /// archived prior session to resume.
+    #[prost(bool, tag = "11")]
+    pub unarchive_initial: bool,
+}
+/// One-round-trip TUI startup hydration snapshot.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HydrateTuiResponse {
+    /// Process identity (directory, hostname, pid, version); always populated.
+    #[prost(message, optional, tag = "1")]
+    pub location: ::core::option::Option<LocationInfo>,
+    /// Whether the requested local directory (and any enclosing project's
+    /// roots) is trusted. Always true for `remote = true` or empty `directory`.
+    /// When false, project-scoped catalogs and sessions are omitted and `trust`
+    /// holds the entries to prompt or report on.
+    #[prost(bool, tag = "2")]
+    pub trusted: bool,
+    /// Resolved project for `directory` (or ensured project when trusted).
+    #[prost(message, optional, tag = "3")]
+    pub active_project: ::core::option::Option<ProjectInfo>,
+    /// Whether `ensure_project` created `active_project` during this call.
+    #[prost(bool, tag = "4")]
+    pub project_created: bool,
+    /// Project trust views for `\[directory, ...resolved_project.roots\]`
+    /// (deduplicated by canonical path).
+    #[prost(message, repeated, tag = "5")]
+    pub trust: ::prost::alloc::vec::Vec<GetProjectTrustResponse>,
+    /// Full scoped bootstrap snapshot (populated when `trusted = true`).
+    #[prost(message, optional, tag = "6")]
+    pub bootstrap: ::core::option::Option<Bootstrap>,
+    /// Non-archived projects, most recently updated first.
+    #[prost(message, repeated, tag = "7")]
+    pub projects: ::prost::alloc::vec::Vec<ProjectInfo>,
+    /// Registered provider protocols (same as `ListProvidersResponse.protocols`).
+    #[prost(message, repeated, tag = "8")]
+    pub protocols: ::prost::alloc::vec::Vec<ProviderProtocol>,
+    /// Permission modes for the active scope (or `initial_session` when set).
+    #[prost(message, repeated, tag = "9")]
+    pub permission_modes: ::prost::alloc::vec::Vec<PermissionModeSummary>,
+    /// Slash-command catalog diagnostics for the active scope.
+    #[prost(message, repeated, tag = "10")]
+    pub command_diagnostics: ::prost::alloc::vec::Vec<CatalogDiagnostic>,
+    /// Skill catalog diagnostics for the active scope.
+    #[prost(message, repeated, tag = "11")]
+    pub skill_diagnostics: ::prost::alloc::vec::Vec<CatalogDiagnostic>,
+    /// Non-archived sessions list.
+    #[prost(message, repeated, tag = "12")]
+    pub sessions: ::prost::alloc::vec::Vec<SessionInfo>,
+    /// Selected or newly created initial session, if any.
+    #[prost(message, optional, tag = "13")]
+    pub initial_session: ::core::option::Option<SessionInfo>,
+    /// Whether `initial_session` was freshly created as an ephemeral session.
+    #[prost(bool, tag = "14")]
+    pub initial_session_created: bool,
+    /// Whether `initial_session` was resumed from an existing prior or explicit
+    /// session.
+    #[prost(bool, tag = "15")]
+    pub initial_session_resumed: bool,
+    /// Diagnostic notice when an explicit `session`, `resume_session`, or
+    /// `continue_session` target was not found.
+    #[prost(string, tag = "16")]
+    pub initial_session_missing: ::prost::alloc::string::String,
+    /// Trailing messages of `initial_session` in append order.
+    #[prost(message, repeated, tag = "17")]
+    pub initial_messages: ::prost::alloc::vec::Vec<MessageInfo>,
+    /// Whether `initial_session` has older messages preceding
+    /// `initial_messages\[0\]`.
+    #[prost(bool, tag = "18")]
+    pub has_older_messages: bool,
+    /// Opaque `before` cursor for `Messages.ListMessages` to load the page
+    /// preceding `initial_messages`.
+    #[prost(string, tag = "19")]
+    pub older_messages_cursor: ::prost::alloc::string::String,
+    /// Todo list projection of `initial_session`.
+    #[prost(message, optional, tag = "20")]
+    pub initial_todos: ::core::option::Option<TodoList>,
+    /// Verified TUI extension descriptors for the active scope.
+    #[prost(message, repeated, tag = "21")]
+    pub tui_extensions: ::prost::alloc::vec::Vec<TuiExtensionDescriptor>,
+    /// Bundle inventory for the active scope.
+    #[prost(message, repeated, tag = "22")]
+    pub bundles: ::prost::alloc::vec::Vec<BundleSummary>,
+}
+/// Generated client implementations.
+#[cfg(feature = "client")]
+pub mod process_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// Process-wide surface: health, location metadata, the runtime config bag,
+    /// process disposal/upgrade, and the one-round-trip bootstrap snapshot.
+    #[derive(Debug, Clone)]
+    pub struct ProcessClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl ProcessClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> ProcessClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> ProcessClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            ProcessClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// Liveness and version probe.
+        ///
+        /// hya.http: GET /v2/health
+        pub async fn get_health(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetHealthRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetHealthResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/hya.v2.Process/GetHealth");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "GetHealth"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Identity of this backend process and the directory it serves.
+        ///
+        /// hya.http: GET /v2/location
+        pub async fn get_location(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetLocationRequest>,
+        ) -> std::result::Result<tonic::Response<super::LocationInfo>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/GetLocation",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Process", "GetLocation"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Read the effective runtime configuration bag for a directory.
+        ///
+        /// hya.http: GET /v2/config
+        pub async fn get_config(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetConfigRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetConfigResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/hya.v2.Process/GetConfig");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "GetConfig"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Deep-merge a JSON object into the runtime configuration bag.
+        ///
+        /// hya.http: PATCH /v2/config
+        pub async fn update_config(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UpdateConfigRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetConfigResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/UpdateConfig",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Process", "UpdateConfig"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Aggregated startup snapshot: config, catalogs, pending interactions,
+        /// and session summaries in a single round trip. Frontends call this once
+        /// at launch instead of fanning out over every list rpc.
+        ///
+        /// hya.http: GET /v2/bootstrap
+        pub async fn get_bootstrap(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetBootstrapRequest>,
+        ) -> std::result::Result<tonic::Response<super::Bootstrap>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/GetBootstrap",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Process", "GetBootstrap"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// One-round-trip TUI startup hydration: process identity, project trust
+        /// check, optional project ensure, scoped catalogs with diagnostics,
+        /// sessions, initial session selection (or ephemeral creation) with
+        /// trailing messages and todos, TUI extensions, and bundle inventory.
+        ///
+        /// hya.http: POST /v2/tui-hydrate
+        pub async fn hydrate_tui(
+            &mut self,
+            request: impl tonic::IntoRequest<super::HydrateTuiRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::HydrateTuiResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Process/HydrateTui",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Process", "HydrateTui"));
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// State snapshot of one PTY session.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PtySession {
+    /// PTY session identifier.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// Shell binary the session runs.
+    #[prost(string, tag = "2")]
+    pub shell: ::prost::alloc::string::String,
+    /// Current terminal width in columns.
+    #[prost(uint32, tag = "3")]
+    pub cols: u32,
+    /// Current terminal height in rows.
+    #[prost(uint32, tag = "4")]
+    pub rows: u32,
+    /// Working directory the session started in.
+    #[prost(string, tag = "5")]
+    pub cwd: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListShellsRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListShellsResponse {
+    /// Absolute paths of available shell binaries.
+    #[prost(string, repeated, tag = "1")]
+    pub shells: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreatePtyRequest {
+    /// Directory scope (absolute). Required
+    /// when `cwd` is empty: without either the rpc fails with invalid_argument.
+    #[prost(string, tag = "1")]
+    pub directory: ::prost::alloc::string::String,
+    /// Shell binary name or path; empty picks the default shell.
+    #[prost(string, tag = "2")]
+    pub shell: ::prost::alloc::string::String,
+    /// Initial terminal width in columns.
+    #[prost(uint32, tag = "3")]
+    pub cols: u32,
+    /// Initial terminal height in rows.
+    #[prost(uint32, tag = "4")]
+    pub rows: u32,
+    /// Absolute working directory for the shell; defaults to the scope
+    /// directory.
+    #[prost(string, tag = "5")]
+    pub cwd: ::prost::alloc::string::String,
+    /// Extra environment variables for the shell process.
+    #[prost(map = "string, string", tag = "6")]
+    pub env: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetPtyRequest {
+    /// PTY session identifier.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdatePtyRequest {
+    /// PTY session identifier.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// New terminal width in columns when resizing.
+    #[prost(uint32, optional, tag = "2")]
+    pub cols: ::core::option::Option<u32>,
+    /// New terminal height in rows when resizing.
+    #[prost(uint32, optional, tag = "3")]
+    pub rows: ::core::option::Option<u32>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeletePtyRequest {
+    /// PTY session identifier.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct DeletePtyResponse {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreateConnectTokenRequest {
+    /// PTY session identifier.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreateConnectTokenResponse {
+    /// One-time connection token.
+    #[prost(string, tag = "1")]
+    pub token: ::prost::alloc::string::String,
+    /// WebSocket URL to connect to with the token.
+    #[prost(string, tag = "2")]
+    pub url: ::prost::alloc::string::String,
+}
+/// Client-to-server terminal frame.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PtyClientFrame {
+    /// Frame payload; exactly one kind is set.
+    #[prost(oneof = "pty_client_frame::Frame", tags = "4, 1, 2, 3, 5")]
+    pub frame: ::core::option::Option<pty_client_frame::Frame>,
+}
+/// Nested message and enum types in `PtyClientFrame`.
+pub mod pty_client_frame {
+    /// Frame payload; exactly one kind is set.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Frame {
+        /// First frame on the gRPC `StreamPty` rpc: which session to attach to.
+        #[prost(message, tag = "4")]
+        Attach(super::PtyAttach),
+        /// Terminal input bytes (keystrokes, paste).
+        #[prost(bytes, tag = "1")]
+        Input(::prost::alloc::vec::Vec<u8>),
+        /// Terminal resize.
+        #[prost(message, tag = "2")]
+        Resize(super::PtyResize),
+        /// Liveness ping.
+        #[prost(bool, tag = "3")]
+        Ping(bool),
+        /// A file pasted or dropped into a WebUI tab (ADR-0037). The WebUI host
+        /// stores it and answers `uploaded` with its path or `upload_failed`;
+        /// `hya server` PTY sessions always answer `upload_failed`.
+        #[prost(message, tag = "5")]
+        Upload(super::PtyUpload),
+    }
+}
+/// One file uploaded from the browser.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PtyUpload {
+    /// Client-chosen id, echoed in the answer.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// File name as the browser reported it; the host sanitizes it.
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    /// MIME type the browser reported; may be empty.
+    #[prost(string, tag = "3")]
+    pub mime: ::prost::alloc::string::String,
+    /// File bytes.
+    #[prost(bytes = "vec", tag = "4")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+}
+/// An upload stored on the host.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PtyUploaded {
+    /// The `PtyUpload.id` it answers.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// Absolute path of the stored file on the host machine.
+    #[prost(string, tag = "2")]
+    pub path: ::prost::alloc::string::String,
+}
+/// An upload the host refused.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PtyUploadFailed {
+    /// The `PtyUpload.id` it answers.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// Why, for the user.
+    #[prost(string, tag = "2")]
+    pub reason: ::prost::alloc::string::String,
+}
+/// Session attachment envelope for the gRPC terminal stream.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PtyAttach {
+    /// PTY session identifier to attach.
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// Optional one-time connect token.
+    #[prost(string, tag = "2")]
+    pub token: ::prost::alloc::string::String,
+}
+/// Terminal resize request.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct PtyResize {
+    /// New width in columns.
+    #[prost(uint32, tag = "1")]
+    pub cols: u32,
+    /// New height in rows.
+    #[prost(uint32, tag = "2")]
+    pub rows: u32,
+}
+/// Server-to-client terminal frame.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PtyServerFrame {
+    /// Frame payload; exactly one kind is set.
+    #[prost(oneof = "pty_server_frame::Frame", tags = "1, 2, 3, 4, 5")]
+    pub frame: ::core::option::Option<pty_server_frame::Frame>,
+}
+/// Nested message and enum types in `PtyServerFrame`.
+pub mod pty_server_frame {
+    /// Frame payload; exactly one kind is set.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Frame {
+        /// Terminal output bytes.
+        #[prost(bytes, tag = "1")]
+        Output(::prost::alloc::vec::Vec<u8>),
+        /// Session exit with the shell's exit code.
+        #[prost(int32, tag = "2")]
+        Exit(i32),
+        /// Liveness pong.
+        #[prost(bool, tag = "3")]
+        Pong(bool),
+        /// An upload was stored (answer to `PtyClientFrame.upload`).
+        #[prost(message, tag = "4")]
+        Uploaded(super::PtyUploaded),
+        /// An upload was refused.
+        #[prost(message, tag = "5")]
+        UploadFailed(super::PtyUploadFailed),
+    }
+}
+/// Generated client implementations.
+#[cfg(feature = "client")]
+pub mod pty_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// PTY session surface for embedded terminals.
+    #[derive(Debug, Clone)]
+    pub struct PtyClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl PtyClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> PtyClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> PtyClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            PtyClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// List available shell binaries on the host.
+        ///
+        /// hya.http: GET /v2/pty/shells
+        pub async fn list_shells(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListShellsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListShellsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/ListShells");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "ListShells"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Create a PTY session.
+        ///
+        /// hya.http: POST /v2/pty
+        pub async fn create_pty(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CreatePtyRequest>,
+        ) -> std::result::Result<tonic::Response<super::PtySession>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/CreatePty");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "CreatePty"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Read one PTY session's state.
+        ///
+        /// hya.http: GET /v2/pty/{id}
+        pub async fn get_pty(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetPtyRequest>,
+        ) -> std::result::Result<tonic::Response<super::PtySession>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/GetPty");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "GetPty"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Resize or otherwise update a PTY session.
+        ///
+        /// hya.http: PUT /v2/pty/{id}
+        pub async fn update_pty(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UpdatePtyRequest>,
+        ) -> std::result::Result<tonic::Response<super::PtySession>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/UpdatePty");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "UpdatePty"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Terminate a PTY session.
+        ///
+        /// hya.http: DELETE /v2/pty/{id}
+        pub async fn delete_pty(
+            &mut self,
+            request: impl tonic::IntoRequest<super::DeletePtyRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DeletePtyResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/DeletePty");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "DeletePty"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Mint a one-time token authorizing a terminal connection.
+        ///
+        /// hya.http: POST /v2/pty/{id}/connect-token
+        pub async fn create_connect_token(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CreateConnectTokenRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CreateConnectTokenResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Pty/CreateConnectToken",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Pty", "CreateConnectToken"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Bidirectional terminal stream: client sends input/resize/ping,
+        /// server replies output/exit/pong.
+        ///
+        /// hya.http: GET /v2/pty/{id}/connect
+        pub async fn stream_pty(
+            &mut self,
+            request: impl tonic::IntoStreamingRequest<Message = super::PtyClientFrame>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::PtyServerFrame>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/hya.v2.Pty/StreamPty");
+            let mut req = request.into_streaming_request();
+            req.extensions_mut().insert(GrpcMethod::new("hya.v2.Pty", "StreamPty"));
+            self.inner.streaming(req, path, codec).await
+        }
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConnectRelayRequest {
+    /// The relay's public URL: `<https://host[:port][/prefix]`> (TLS to the
+    /// first hop) or `<http://…`> (plaintext, LAN/tailnet/dev). The same forms
+    /// with `hya://` and `hya+insecure://` are accepted.
+    #[prost(string, tag = "1")]
+    pub proxy_url: ::prost::alloc::string::String,
+    /// Relay binding: `auto` (default when empty), `grpc`, or `ws`. Also the
+    /// link's `t=` hint.
+    #[prost(string, tag = "2")]
+    pub transport: ::prost::alloc::string::String,
+    /// A PEM file of extra trusted CA certificates (private CAs). Optional.
+    #[prost(string, tag = "3")]
+    pub extra_ca_path: ::prost::alloc::string::String,
+    /// Use a throwaway identity for this connection instead of the database's
+    /// identity file: the link dies with the connection.
+    #[prost(bool, tag = "4")]
+    pub ephemeral: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConnectRelayResponse {
+    /// The connector's state right after starting.
+    #[prost(message, optional, tag = "1")]
+    pub status: ::core::option::Option<RelayStatus>,
+    /// The full relay link (secret).
+    #[prost(string, tag = "2")]
+    pub link: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct DisconnectRelayRequest {}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct GetRelayStatusRequest {}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct GetRelayLinkRequest {}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RotateRelayKeyRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RelayStatus {
+    /// Connector state.
+    #[prost(enumeration = "RelayState", tag = "1")]
+    pub state: i32,
+    /// The relay's public URL (`<https://host[:port][/prefix]`>), empty while
+    /// disconnected.
+    #[prost(string, tag = "2")]
+    pub proxy: ::prost::alloc::string::String,
+    /// The room this backend owns on the relay (26 base32 characters).
+    #[prost(string, tag = "3")]
+    pub room_id: ::prost::alloc::string::String,
+    /// The link without its secret part: `hya\[+insecure\]://host[:port][/prefix]/<room>`.
+    #[prost(string, tag = "4")]
+    pub redacted_link: ::prost::alloc::string::String,
+    /// The configured binding: `auto`, `grpc`, or `ws`.
+    #[prost(string, tag = "5")]
+    pub transport: ::prost::alloc::string::String,
+    /// The binding in use (`grpc` or `ws`), empty before the first
+    /// negotiation.
+    #[prost(string, tag = "6")]
+    pub binding: ::prost::alloc::string::String,
+    /// Why that binding: pinned, gRPC works, or why gRPC failed.
+    #[prost(string, tag = "7")]
+    pub binding_reason: ::prost::alloc::string::String,
+    /// The last connection or registration failure, empty after success.
+    #[prost(string, tag = "8")]
+    pub last_error: ::prost::alloc::string::String,
+    /// When the room was registered (unset unless connected).
+    #[prost(message, optional, tag = "9")]
+    pub connected_since: ::core::option::Option<crate::protobuf::Timestamp>,
+    /// Relay streams (client connections) currently served.
+    #[prost(uint32, tag = "10")]
+    pub active_streams: u32,
+    /// Whether the identity is a throwaway one (no identity file).
+    #[prost(bool, tag = "11")]
+    pub ephemeral: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RelayLinkResponse {
+    /// The full relay link (secret); empty while not connected.
+    #[prost(string, tag = "1")]
+    pub link: ::prost::alloc::string::String,
+    /// The connector's state.
+    #[prost(message, optional, tag = "2")]
+    pub status: ::core::option::Option<RelayStatus>,
+}
+/// The host connector's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RelayState {
+    Unspecified = 0,
+    /// Not joined to any relay.
+    Disconnected = 1,
+    /// Opening the control stream or registering the room.
+    Connecting = 2,
+    /// The room is registered: clients holding the link can connect.
+    Connected = 3,
+    /// The last attempt failed; waiting before the next (`last_error`).
+    Backoff = 4,
+}
+impl RelayState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "RELAY_STATE_UNSPECIFIED",
+            Self::Disconnected => "RELAY_STATE_DISCONNECTED",
+            Self::Connecting => "RELAY_STATE_CONNECTING",
+            Self::Connected => "RELAY_STATE_CONNECTED",
+            Self::Backoff => "RELAY_STATE_BACKOFF",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "RELAY_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "RELAY_STATE_DISCONNECTED" => Some(Self::Disconnected),
+            "RELAY_STATE_CONNECTING" => Some(Self::Connecting),
+            "RELAY_STATE_CONNECTED" => Some(Self::Connected),
+            "RELAY_STATE_BACKOFF" => Some(Self::Backoff),
+            _ => None,
+        }
+    }
+}
+/// Generated client implementations.
+#[cfg(feature = "client")]
+pub mod relay_control_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// Joins, leaves, inspects, and re-keys the relay this backend is hosted on.
+    /// Not to be confused with `hya.relay.v1.Relay`, the proxy's own protocol.
+    ///
+    /// Loopback only: every rpc answers `permission_denied` to a request that
+    /// arrived through the relay (a link holder may not change the relay or
+    /// read or rotate the link away from the local owner), to a TCP peer that is
+    /// not a loopback address, and to a browser request (one with an `Origin`
+    /// or `Sec-Fetch-Site` header).
+    #[derive(Debug, Clone)]
+    pub struct RelayControlClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl RelayControlClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> RelayControlClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> RelayControlClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            RelayControlClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// Join a relay: load (or create) the relay identity and keep a host
+        /// control stream to `proxy_url`, reconnecting with backoff. Replaces any
+        /// current relay connection. Returns once the connector runs, before the
+        /// room is registered (see `GetRelayStatus`). `invalid_argument` for an
+        /// unparsable `proxy_url` or `transport`, or an unreadable CA file.
+        ///
+        /// hya.http: POST /v2/relay/connect
+        pub async fn connect_relay(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ConnectRelayRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ConnectRelayResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RelayControl/ConnectRelay",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RelayControl", "ConnectRelay"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Leave the relay: close the control stream (the proxy releases the room)
+        /// and every open relay stream. Disconnecting while disconnected is not an
+        /// error.
+        ///
+        /// hya.http: POST /v2/relay/disconnect
+        pub async fn disconnect_relay(
+            &mut self,
+            request: impl tonic::IntoRequest<super::DisconnectRelayRequest>,
+        ) -> std::result::Result<tonic::Response<super::RelayStatus>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RelayControl/DisconnectRelay",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RelayControl", "DisconnectRelay"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// The connector's state. Never contains key material.
+        ///
+        /// hya.http: GET /v2/relay/status
+        pub async fn get_relay_status(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetRelayStatusRequest>,
+        ) -> std::result::Result<tonic::Response<super::RelayStatus>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RelayControl/GetRelayStatus",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RelayControl", "GetRelayStatus"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// The full relay link — a secret: whoever holds it controls this backend.
+        /// `failed_precondition` while not connected to a relay.
+        ///
+        /// hya.http: GET /v2/relay/link
+        pub async fn get_relay_link(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetRelayLinkRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RelayLinkResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RelayControl/GetRelayLink",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RelayControl", "GetRelayLink"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Issue a new pre-shared key: every earlier link fails its next
+        /// handshake, and every open relay stream is closed. Persisted to the
+        /// identity file unless the identity is ephemeral. `link` is empty while
+        /// not connected. `failed_precondition` when there is no identity to
+        /// rotate (an in-memory database that never connected).
+        ///
+        /// hya.http: POST /v2/relay/rotate
+        pub async fn rotate_relay_key(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RotateRelayKeyRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RelayLinkResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.RelayControl/RotateRelayKey",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.RelayControl", "RotateRelayKey"));
             self.inner.unary(req, path, codec).await
         }
     }
