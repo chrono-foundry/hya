@@ -8,7 +8,7 @@
 import type { RGBA } from "@opentui/core"
 import type { KeyInput, MouseButton } from "@opentui/core/testing"
 import { testRender } from "@opentui/solid"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { App } from "../../src/app/App"
@@ -25,6 +25,7 @@ import { createAppStore, type AppStore } from "../../src/state/store"
 import { autoThemeSetting, setTerminalThemeMode, setThemeSetting } from "../../src/theme"
 import { tuiCatalogEntry, type TuiCatalogEntry } from "../../dev/bundles"
 import { FakeBackend, type FakeBackendSeed } from "../../dev/mock/backend"
+import { scenarioBackend, type Scenario, type ScenarioContext } from "../../dev/scenario"
 
 export type KeyModifiers = { shift?: boolean; ctrl?: boolean; meta?: boolean; super?: boolean; hyper?: boolean }
 
@@ -66,6 +67,8 @@ export interface RenderAppOptions {
   width?: number
   height?: number
   seed?: FakeBackendSeed
+  /** Start in this scenario's world (`seed` fills what it leaves unset); its `bundles` load from test/fixtures/registry-bundles. */
+  scenario?: Scenario
   /** TUI preset written to isolated `tui.toml` (e.g. `"workspace"`, `"statusline"`, `"minimal"`, `"compact"`). */
   preset?: string
   /** Raw `tui.toml` text (overrides `preset`). */
@@ -103,6 +106,8 @@ export interface RenderedApp {
   controller: Controller
   client: HyaClient
   backend: FakeBackend
+  /** Set with `options.scenario`: run its actions and timeline steps, or helpers directly. */
+  scenario: ScenarioContext | undefined
   terminal: FakeTerminal
   structure: StructureControl
   configDir: string
@@ -129,7 +134,10 @@ export interface RenderedApp {
 export async function renderApp(options: RenderAppOptions = {}): Promise<RenderedApp> {
   const width = options.width ?? 156
   const height = options.height ?? 41
-  const backend = new FakeBackend(options.seed)
+  const { backend, ctx: scenario } = options.scenario ? scenarioBackend(options.scenario, options.seed) : { backend: new FakeBackend(options.seed), ctx: undefined }
+  const bundles = options.scenario?.bundles ?? []
+  if (bundles.length && !options.seed?.tuiExtensions) backend.tuiExtensions = bundles.map(fixtureCatalogEntry)
+  const loadExtensions = options.loadExtensions ?? bundles.length > 0
   const ownConfigDir = !options.configDir
   const configDir = options.configDir ?? mkdtempSync(join(tmpdir(), "hya-tui-harness-"))
   const preferencesPath = join(configDir, "tui.json")
@@ -155,7 +163,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
   const terminal = createFakeTerminal(options.copyAccepts ?? true)
   const quitCalls: Array<"archive" | "background"> = []
 
-  if (options.loadExtensions) {
+  if (loadExtensions) {
     extensionManager.configure({
       cacheRoot: join(configDir, "ext-cache"),
       sdk: locateSdk(),
@@ -166,7 +174,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
     })
   }
 
-  const refreshExtensions = options.loadExtensions
+  const refreshExtensions = loadExtensions
     ? async (): Promise<void> => {
       try {
         const catalog = await client.listTuiExtensions()
@@ -251,7 +259,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
   }
 
   return {
-    setup, store, controller, client, backend, terminal, structure, configDir, preferencesPath, tuiConfigPath: tomlPath, quitCalls,
+    setup, store, controller, client, backend, scenario, terminal, structure, configDir, preferencesPath, tuiConfigPath: tomlPath, quitCalls,
     render: async () => { await setup.renderOnce() },
     frame,
     lines,
@@ -304,7 +312,7 @@ export async function renderApp(options: RenderAppOptions = {}): Promise<Rendere
       backend.closeAllStreams()
       controller.dispose()
       if (!setup.renderer.isDestroyed) setup.renderer.destroy()
-      if (options.loadExtensions) await extensionManager.reset()
+      if (loadExtensions) await extensionManager.reset()
       setThemeSetting(autoThemeSetting)
       setTerminalThemeMode("dark")
       setCustomKeybindings({})
@@ -318,6 +326,13 @@ let basicComponentsDir: string | undefined
 /** The `ListTuiExtensions` row of an offline fixture bundle (test/fixtures/registry-bundles/<name>). */
 export function builtinTuiCatalogEntry(name: string): TuiCatalogEntry {
   return tuiCatalogEntry(join(import.meta.dir, "../fixtures/registry-bundles", name))
+}
+
+/** The fixture catalog row for bundle `id` (`hya/<name>` → test/fixtures/registry-bundles/<name>). */
+function fixtureCatalogEntry(id: string): TuiCatalogEntry {
+  const [owner, name] = id.split("/")
+  if (owner !== "hya" || !existsSync(join(import.meta.dir, "../fixtures/registry-bundles", name!))) throw new Error(`renderApp: no fixture for bundle ${id} in test/fixtures/registry-bundles`)
+  return builtinTuiCatalogEntry(name!)
 }
 
 /** Load the fixture for `hya/basic-tui-components` extension once for suites testing Sessions/Projects/Todos/Context panes. */

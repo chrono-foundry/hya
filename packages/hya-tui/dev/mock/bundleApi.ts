@@ -46,7 +46,7 @@ export async function bundleApiRoutes(b: FakeBackend, { method, url, pathname, b
   }
   const handler = b.bundleApi.get(bundleId)?.[`${method} ${path}`]
   if (!handler) {
-    return errorResponse(404, "not_found", `no mock for ${method} ${path} of bundle ${bundleId}${session ? " (session-scoped)" : ""}: register it with backend.mockBundleApi(${JSON.stringify(bundleId)}, { ${JSON.stringify(`${method} ${path}`)}: handler })`)
+    return errorResponse(404, "not_found", `no mock for ${method} ${path} of bundle ${bundleId}${session ? " (session-scoped)" : ""}: add it to a scenario's mocks[${JSON.stringify(bundleId)}].api, or register it with backend.mockBundleApi(${JSON.stringify(bundleId)}, { ${JSON.stringify(`${method} ${path}`)}: handler })`)
   }
   const result = await handler({ method, path, query: url.searchParams, body, ...(session ? { session } : {}) }, b)
   return result instanceof Response ? result : jsonResponse(result ?? {})
