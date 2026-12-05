@@ -87,13 +87,11 @@ IGNORED_EXACT_FILES = {
     "opencode.json",
 }
 
-# Directories that never affect the main `ci.yml` gate (meta-docs or covered by
-# independent bundle verification).
+# Directories that never affect the main `ci.yml` gate (meta-docs).
 IGNORED_PREFIXES = (
     ".agent-docs/",
     ".agents/",
     ".planning/",
-    "scripts/bundle-ci/",
 )
 
 # Generated docs checked by both `xtask gen-api` drift check and the docs site.

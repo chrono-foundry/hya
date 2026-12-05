@@ -1,9 +1,0 @@
-projection_cache_budget_bytes = 1610612736
-
-[admission]
-streams = [900, 50, 50]
-steps = [900, 50, 50]
-tools = [2560, 50, 50]
-session_tools = 2560
-queue_capacity = 0
-wait_timeout_ms = 10000

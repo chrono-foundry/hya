@@ -1,0 +1,220 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import {
+  maxUploadBytes, maxUploadsPerConnection, parseArgs, sanitizeUploadName,
+  startHost, uploadRoot, UploadStore, type Host,
+} from "../src/main"
+import {
+  createNotificationDeduper, decodeClientFrame, decodeServerFrame, encodeClientFrame,
+  encodeServerFrame, notificationTag, osc777Notification, osc9Notification, pageTitle,
+  pastedPathsText, shouldShowNotification, type ServerFrame,
+} from "../src/protocol"
+
+const pkgRoot = fileURLToPath(new URL("..", import.meta.url))
+let host: Host | undefined
+afterEach(async () => { await host?.stop(); host = undefined })
+
+function collect(ws: WebSocket) {
+  const state = { text: "", exit: null as number | null, frames: [] as ServerFrame[] }
+  const decoder = new TextDecoder()
+  ws.addEventListener("message", (ev) => {
+    const f = decodeServerFrame(String(ev.data))
+    if (!f) return
+    state.frames.push(f)
+    if ("output" in f) state.text += decoder.decode(f.output, { stream: true })
+    if ("exit" in f) state.exit = f.exit
+  })
+  return state
+}
+
+async function until(check: () => boolean, ms = 5000) {
+  const deadline = Date.now() + ms
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out")
+    await Bun.sleep(20)
+  }
+}
+
+describe("hya-tui-web protocol, host, uploads, and CLI", () => {
+  test("frames: client/server protojson round-trip and malformed rejection", () => {
+    const out = new TextEncoder().encode("\x1b[1mhé\x1b[0m")
+    const outText = encodeServerFrame({ output: out })
+    expect(JSON.parse(outText)).toEqual({ output: Buffer.from(out).toString("base64") })
+    expect(decodeServerFrame(outText)).toEqual({ output: out })
+
+    const input = new TextEncoder().encode("q\r")
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+    for (const frame of [{ input }, { resize: { cols: 120, rows: 40 } }, { ping: true as const }, { upload: { id: "u1", name: "shot 1.png", mime: "image/png", data: png } }]) {
+      expect(decodeClientFrame(encodeClientFrame(frame))).toEqual(frame)
+    }
+    expect(JSON.parse(encodeClientFrame({ upload: { id: "u1", name: "shot 1.png", mime: "image/png", data: png } }))).toEqual({
+      upload: { id: "u1", name: "shot 1.png", mime: "image/png", data: "iVBORw==" },
+    })
+    expect(decodeClientFrame(JSON.stringify({ upload: { id: "u2", data: "" } }))).toEqual({
+      upload: { id: "u2", name: "", mime: "", data: new Uint8Array() },
+    })
+
+    for (const frame of [{ exit: 3 }, { pong: true as const }, { uploaded: { id: "u1", path: "/tmp/x/shot 1.png" } }, { uploadFailed: { id: "u1", reason: "too large" } }]) {
+      expect(decodeServerFrame(encodeServerFrame(frame))).toEqual(frame)
+    }
+    for (const bad of ["not json", JSON.stringify({ attach: { id: "x" } }), JSON.stringify({ resize: { cols: 0, rows: 10 } }), JSON.stringify({ upload: { id: 3, data: "" } })]) {
+      expect(decodeClientFrame(bad)).toBeNull()
+    }
+    expect(decodeServerFrame("[]")).toBeNull()
+  })
+
+  test("notify & title: OSC 9/777 parsing, visibility gate, tag isolation, deduper, and pageTitle", () => {
+    expect(osc9Notification("Turn finished · demo")).toEqual({ title: "", body: "Turn finished · demo" })
+    expect(osc9Notification("")).toEqual({ title: "", body: "" })
+    expect(osc777Notification("notify;hya;Turn finished · demo")).toEqual({ title: "hya", body: "Turn finished · demo" })
+    expect(osc777Notification("notify;hya;a;b;c")).toEqual({ title: "hya", body: "a;b;c" })
+    for (const bad of ["other;x;y", "notify", ""]) expect(osc777Notification(bad)).toBeUndefined()
+
+    for (const [page, show] of [
+      [{ hidden: true, focused: false }, true],
+      [{ hidden: true, focused: true }, true],
+      [{ hidden: false, focused: false }, true],
+      [{ hidden: false, focused: true }, false],
+    ] as const) expect(shouldShowNotification(page)).toBe(show)
+
+    expect(notificationTag({ title: "hya", body: "Done" })).toBe(notificationTag({ title: "hya", body: "Done" }))
+    expect(notificationTag({ title: "", body: "Done" })).not.toBe(notificationTag({ title: "hya", body: "Done" }))
+
+    const deduper = createNotificationDeduper(250)
+    expect(deduper.shouldShow("Turn finished", 1000)).toBe(true)
+    expect(deduper.shouldShow("Turn finished", 1010)).toBe(false)
+    expect(deduper.shouldShow("Turn failed", 1010)).toBe(true)
+    expect(deduper.shouldShow("Turn finished", 1200)).toBe(false)
+    expect(deduper.shouldShow("Turn finished", 1300)).toBe(true)
+
+    expect(pageTitle("● Fix login bug · web", "hya")).toBe("● Fix login bug · web")
+    expect(pageTitle("", "hya")).toBe("hya")
+    expect(pageTitle("   ", "hya")).toBe("hya")
+  })
+
+  test("uploads: sanitizeUploadName, pastedPathsText, and UploadStore limits/isolation/clear", () => {
+    for (const [raw, expected] of [
+      ["shot 1.png", "shot 1.png"],
+      ["../../etc/passwd", "passwd"],
+      ["C:\\\\Users\\\\me\\\\a b.png", "a b.png"],
+      [".hidden", "hidden"],
+      ["it's $(rm).png", "it_s __rm_.png"],
+      ["", "upload"],
+    ] as const) expect(sanitizeUploadName(raw)).toBe(expected)
+    expect(sanitizeUploadName("x".repeat(300) + ".png").length).toBe(120)
+    expect(pastedPathsText(["/tmp/a b.png", "/tmp/c'd.png"])).toBe(`'/tmp/a b.png' '/tmp/c'\\''d.png'`)
+
+    const root = mkdtempSync(join(tmpdir(), "uploads-"))
+    try {
+      const store = new UploadStore(root, 7)
+      expect(store.store({ id: "a", name: "shot.png", mime: "image/png", data: new Uint8Array([1, 2, 3]) })).toEqual({ uploaded: { id: "a", path: join(root, "7", "shot.png") } })
+      expect(statSync(join(root, "7")).mode & 0o777).toBe(0o700)
+      expect([...readFileSync(join(root, "7", "shot.png"))]).toEqual([1, 2, 3])
+      expect(store.store({ id: "b", name: "shot.png", mime: "", data: new Uint8Array([4]) })).toEqual({ uploaded: { id: "b", path: join(root, "7", "2-shot.png") } })
+      expect(store.store({ id: "c", name: "big.bin", mime: "", data: new Uint8Array(maxUploadBytes + 1) })).toEqual({ uploadFailed: { id: "c", reason: "larger than 20 MiB" } })
+      expect(store.store({ id: "d", name: "empty", mime: "", data: new Uint8Array() })).toEqual({ uploadFailed: { id: "d", reason: "empty file" } })
+      for (let n = 2; n < maxUploadsPerConnection; n++) store.store({ id: `x${n}`, name: "f", mime: "", data: new Uint8Array([n]) })
+      expect(store.store({ id: "over", name: "f", mime: "", data: new Uint8Array([1]) })).toEqual({ uploadFailed: { id: "over", reason: `at most ${maxUploadsPerConnection} files per tab` } })
+      store.clear()
+      expect(existsSync(join(root, "7"))).toBe(false)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+  test("CLI parseArgs and entrypoint startup URL, SIGTERM cleanup, and exit 2 on bad args", async () => {
+    expect(parseArgs(["--help"])).toBeNull()
+    expect(parseArgs(["-h"])).toBeNull()
+    expect(parseArgs(["--host", "0.0.0.0", "--port", "0", "--cwd", "/tmp", "--shift-enter-lf", "--", "sh", "-c", "true"])).toEqual({
+      hostname: "0.0.0.0", port: 0, cwd: resolve("/tmp"), shiftEnterLf: true, command: ["sh", "-c", "true"],
+    })
+    for (const bad of [[], ["--port", "abc", "--", "true"], ["--bogus", "--", "true"], ["--host"]]) {
+      expect(() => parseArgs(bad)).toThrow()
+    }
+
+    const badProc = Bun.spawn([process.execPath, join(pkgRoot, "src/main.ts"), "--bogus"], { stdout: "pipe", stderr: "pipe" })
+    expect(await badProc.exited).toBe(2)
+    expect(await new Response(badProc.stderr).text()).toContain("Usage:")
+
+    const proc = Bun.spawn([process.execPath, join(pkgRoot, "src/main.ts"), "--port", "0", "--", "sh", "-c", "true"], { stdout: "pipe", stderr: "pipe" })
+    const reader = proc.stdout.getReader()
+    const line = new TextDecoder().decode((await reader.read()).value ?? new Uint8Array())
+    reader.releaseLock()
+    expect(line).toMatch(/^hya-tui-web listening on http:\/\/127\.0\.0\.1:\d+\/\n$/)
+    proc.kill("SIGTERM")
+    expect(await proc.exited).toBe(0)
+  })
+
+  test("host HTTP routes: page, /input-config shiftEnterLf toggle, 404, and cross-origin 403", async () => {
+    host = startHost({ command: ["sh", "-c", "true"], port: 0 })
+    const pageRes = await fetch(host.url)
+    expect(pageRes.status).toBe(200)
+    expect(await pageRes.text()).toContain('<div id="terminal"')
+    expect(await (await fetch(`${host.url}input-config`)).json()).toEqual({ shiftEnterLf: false })
+    expect((await fetch(`${host.url}missing`)).status).toBe(404)
+    expect((await fetch(`${host.url}pty`, {
+      headers: { upgrade: "websocket", connection: "upgrade", origin: "https://evil.example", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-version": "13" },
+    })).status).toBe(403)
+    await host.stop()
+
+    host = startHost({ command: ["sh", "-c", "true"], port: 0, shiftEnterLf: true })
+    expect(await (await fetch(`${host.url}input-config`)).json()).toEqual({ shiftEnterLf: true })
+  })
+
+  test("host PTY lifecycle: sized real PTY, exit code, input, resize, and ping/pong", async () => {
+    host = startHost({ command: ["sh", "-c", "test -t 0 && echo tty; stty size; read line; stty size; echo got:$line; exit 3"], port: 0 })
+    const ws = new WebSocket(`${host.url.replace("http", "ws")}pty?cols=91&rows=17`)
+    const state = collect(ws)
+    await new Promise((r) => ws.addEventListener("open", r))
+    ws.send(encodeClientFrame({ ping: true }))
+    await until(() => state.text.includes("17 91") && state.frames.some((f) => "pong" in f))
+    ws.send(encodeClientFrame({ resize: { cols: 132, rows: 43 } }))
+    ws.send(encodeClientFrame({ input: new TextEncoder().encode("hello\r") }))
+    await until(() => state.exit !== null)
+    expect(state.text).toContain("tty")
+    expect(state.text).toContain("43 132")
+    expect(state.text).toContain("got:hello")
+    expect(state.exit).toBe(3)
+  })
+
+  test("host uploads: stores upload frame, replies with path, and clears on close", async () => {
+    host = startHost({ command: ["sh", "-c", "sleep 30"], port: 0 })
+    const ws = new WebSocket(`${host.url.replace("http", "ws")}pty?cols=80&rows=24`)
+    const state = collect(ws)
+    await new Promise((r) => ws.addEventListener("open", r))
+    ws.send(encodeClientFrame({ upload: { id: "u1", name: "drop me.txt", mime: "text/plain", data: new TextEncoder().encode("hi\n") } }))
+    await until(() => state.frames.some((f) => "uploaded" in f || "uploadFailed" in f))
+    const answer = state.frames.find((f) => "uploaded" in f || "uploadFailed" in f)
+    if (!answer || !("uploaded" in answer)) throw new Error(`no upload answer: ${JSON.stringify(state.frames)}`)
+    expect(answer.uploaded.id).toBe("u1")
+    expect(answer.uploaded.path.startsWith(uploadRoot())).toBe(true)
+    expect(readFileSync(answer.uploaded.path, "utf8")).toBe("hi\n")
+    ws.close()
+    await until(() => !existsSync(answer.uploaded.path))
+  })
+
+  test("host stop() kills PTY processes that ignore SIGHUP after stopGraceMs", async () => {
+    host = startHost({ command: ["sh", "-c", "trap '' HUP; echo pid:$$; while :; do sleep 1; done"], port: 0, stopGraceMs: 300 })
+    const ws = new WebSocket(`${host.url.replace("http", "ws")}pty?cols=80&rows=24`)
+    const state = collect(ws)
+    await until(() => /pid:\d+/.test(state.text))
+    const pid = Number(/pid:(\d+)/.exec(state.text)![1])
+    const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+    expect(alive()).toBe(true)
+    await host.stop()
+    host = undefined
+    expect(alive()).toBe(false)
+  })
+
+  test("self-contained: no src/ or web/ file imports outside packages/hya-tui-web", () => {
+    const escaping: string[] = []
+    for (const file of new Bun.Glob("{src,web}/**/*.{ts,tsx,html,css}").scanSync({ cwd: pkgRoot })) {
+      const text = readFileSync(join(pkgRoot, file), "utf8")
+      for (const match of text.matchAll(/(?:from|import|src=|href=)\s*\(?\s*["'](\.{1,2}\/[^"']*)["']/g)) {
+        if (!resolve(dirname(join(pkgRoot, file)), match[1]!).startsWith(`${resolve(pkgRoot)}/`)) escaping.push(`${file}: ${match[1]}`)
+      }
+    }
+    expect(escaping).toEqual([])
+  })
+})
