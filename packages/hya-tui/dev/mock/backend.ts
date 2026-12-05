@@ -385,7 +385,8 @@ export class FakeBackend {
     this.emitSession(sessionId, { partStarted: { message: asstId, part: `${asstId}_t`, kind: "text" } })
     this.emitSession(sessionId, { partAppended: { message: asstId, part: `${asstId}_t`, textDelta: reply.text } })
     this.emitSession(sessionId, { messageFinished: { message: asstId, finish } })
-    if (finish !== "FINISH_REASON_TOOL_CALLS") this.busy.delete(sessionId)
+    // Only the running turn's own reply ends it; a cancelled one may already have been replaced.
+    if (finish !== "FINISH_REASON_TOOL_CALLS" && this.busy.get(sessionId) === userId) this.busy.delete(sessionId)
   }
 
   /** Append and announce a finished user message (a turn's first message; its ID is the turn ID). */

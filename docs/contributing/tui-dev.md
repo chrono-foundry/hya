@@ -128,9 +128,11 @@ optional:
 | `actions` | `{ [label]: (ctx) => … }` | Buttons on the page. |
 | `timeline` | `{ label, delayMs?, run(ctx) }[]` | Steps that **Play** runs in order, waiting `delayMs` before each one. **Step** runs the next one now. |
 
-`ctx` is a `ScenarioContext` (`dev/scenarioContext.ts`). Its helpers act on
-the session the TUI last prompted, or else the newest session; pass
-`{ session }` to choose another one.
+`ctx` is a `ScenarioContext` (`dev/scenarioContext.ts`). In `onPrompt`, its
+helpers act on the prompt's session. In actions and timeline steps, they act
+on the session the TUI last prompted, or else the newest session. Pass
+`{ session }` to choose another one. When the TUI cancels a turn, the turn's
+handler stops at its next helper call, as the real server stops the turn.
 
 | Helper | What the TUI sees |
 | --- | --- |

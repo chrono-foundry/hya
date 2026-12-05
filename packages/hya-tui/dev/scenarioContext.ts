@@ -38,29 +38,42 @@ export interface PermissionAsk {
   options?: string[]
 }
 
+/** Thrown by a prompt's helpers once its turn is over (cancelled); it ends the prompt handler quietly. */
+export class TurnEnded extends Error {}
+
+/** State every context of one scenario shares. */
+interface Shared {
+  lastPrompted?: string
+  waiting: Map<string, (body: Record<string, unknown>) => void>
+  asks: number
+}
+
 export class ScenarioContext {
-  private lastPrompted: string | undefined
-  private waiting = new Map<string, (body: Record<string, unknown>) => void>()
-  private asks = 0
+  constructor(
+    readonly backend: FakeBackend,
+    private readonly onError: (error: unknown) => void = (error) => { throw error },
+    private readonly shared: Shared = { waiting: new Map(), asks: 0 },
+    /** Set for the context an `onPrompt` gets: its helpers default to the prompt's session and stop when its turn ends. */
+    private readonly turn?: { session: string; id: string },
+  ) {}
 
-  constructor(readonly backend: FakeBackend, private readonly onError: (error: unknown) => void = (error) => { throw error }) {}
-
-  /** The session scenario helpers act on by default: the last one prompted, else the newest. */
+  /** The session helpers act on by default: the prompt's own in `onPrompt`, else the last one prompted, else the newest. */
   get session(): string {
-    const id = this.lastPrompted ?? this.backend.sessions.at(-1)?.id
+    const id = this.turn?.session ?? this.shared.lastPrompted ?? this.backend.sessions.at(-1)?.id
     if (!id) throw new Error("scenario: no session yet; seed one in seed.sessions or send a prompt first")
     return id
   }
 
-  /** @internal Called by the mock turn route. */
-  prompted(session: string): void {
-    this.lastPrompted = session
+  /** @internal The context for one prompt's handler. */
+  forTurn(session: string, id: string): ScenarioContext {
+    this.shared.lastPrompted = session
+    return new ScenarioContext(this.backend, this.onError, this.shared, { session, id })
   }
 
   /** @internal Called when the TUI answers an interaction. */
   answered(id: string, body: Record<string, unknown>): void {
-    this.waiting.get(id)?.(body)
-    this.waiting.delete(id)
+    this.shared.waiting.get(id)?.(body)
+    this.shared.waiting.delete(id)
   }
 
   /** Run scenario code; a failure goes to the error handler with `label`. */
@@ -68,8 +81,14 @@ export class ScenarioContext {
     try {
       await fn()
     } catch (error) {
+      if (error instanceof TurnEnded) return
       this.onError(new Error(`${label}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }))
     }
+  }
+
+  /** In a prompt's context, stop before touching its session once its turn is no longer the running one. */
+  private live(session: string): void {
+    if (this.turn?.session === session && this.backend.busy.get(session) !== this.turn.id) throw new TurnEnded(`turn ${this.turn.id} ended`)
   }
 
   sleep(ms: number): Promise<void> {
@@ -77,6 +96,7 @@ export class ScenarioContext {
   }
 
   private startAssistant(session: string, parts: Part[] = []): MessageInfo {
+    this.live(session)
     const b = this.backend
     const row = b.sessions.find((s) => s.id === session)
     if (!row) throw new Error(`scenario: no session ${session}`)
@@ -92,9 +112,11 @@ export class ScenarioContext {
   }
 
   private finish(session: string, message: MessageInfo, finish: string): void {
+    this.live(session)
     message.finish = finish
     this.backend.emitSession(session, { messageFinished: { message: message.id, finish } })
-    if (finish !== "FINISH_REASON_TOOL_CALLS") this.backend.busy.delete(session)
+    // Only a prompt's own reply ends its turn.
+    if (finish !== "FINISH_REASON_TOOL_CALLS" && this.turn?.session === session) this.backend.busy.delete(session)
   }
 
   private async streamPart(session: string, message: MessageInfo, kind: "text" | "reasoning", text: string, chunk: number, delayMs: number): Promise<void> {
@@ -102,6 +124,7 @@ export class ScenarioContext {
     message.parts!.push(part)
     this.backend.emitSession(session, { partStarted: { message: message.id, part: part.id, kind } })
     for (let at = 0; at < text.length; at += chunk) {
+      this.live(session)
       const delta = text.slice(at, at + chunk)
       const body = kind === "text" ? part.text! : part.reasoning!
       body.text += delta
@@ -129,6 +152,7 @@ export class ScenarioContext {
     this.backend.emitSession(session, { partStarted: { message: message.id, part: id, kind: "tool_call", tool, callId: call.callId } })
     this.backend.emitSession(session, { toolStateChanged: { message: message.id, part: id, ...call } })
     await this.sleep(runMs)
+    this.live(session)
     Object.assign(call, error === undefined
       ? { state: "TOOL_EXECUTION_STATE_OK", outputJson: JSON.stringify(output ?? {}), durationMs: String(runMs) }
       : { state: "TOOL_EXECUTION_STATE_ERROR", errorCode: "tool_error", errorMessage: error })
@@ -137,9 +161,10 @@ export class ScenarioContext {
   }
 
   private ask(session: string, interaction: Omit<Interaction, "id" | "session">, event: "permissionRequested" | "questionRequested"): Promise<Record<string, unknown>> {
-    const full: Interaction = { id: `ask_${++this.asks}`, session, ...interaction }
+    this.live(session)
+    const full: Interaction = { id: `ask_${++this.shared.asks}`, session, ...interaction }
     this.backend.interactions.push(full)
-    const answer = new Promise<Record<string, unknown>>((resolve) => this.waiting.set(full.id, resolve))
+    const answer = new Promise<Record<string, unknown>>((resolve) => this.shared.waiting.set(full.id, resolve))
     this.backend.emitSession(session, { [event]: { interaction: full } })
     this.backend.emitGlobal({ session, [event]: { interaction: full } })
     return answer

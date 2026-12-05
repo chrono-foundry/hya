@@ -203,8 +203,8 @@ export function scenarioBackend(scenario: Scenario, base: FakeBackendSeed = {}, 
       backend.busy.set(session, turn)
       queueMicrotask(() => {
         backend.emitUserMessage(session, text, turn)
-        ctx.prompted(session)
-        void ctx.run(`onPrompt(${JSON.stringify(text)})`, () => onPrompt(ctx, { session, turn, text }))
+        const own = ctx.forTurn(session, turn)
+        void own.run(`onPrompt(${JSON.stringify(text)})`, () => onPrompt(own, { session, turn, text }))
       })
       return { id: turn, state: "TURN_STATE_RUNNING" }
     }

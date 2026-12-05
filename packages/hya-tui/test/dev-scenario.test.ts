@@ -96,3 +96,45 @@ test("onPrompt answers a prompt and the session is busy until the reply finishes
   expect(messages.map((m) => m.finish)).toEqual(["FINISH_REASON_STOP", "FINISH_REASON_TOOL_CALLS", "FINISH_REASON_STOP"])
   expect(messages.at(-1)!.parts![0]!.text!.text).toBe("read it")
 })
+
+test("a cancelled turn's handler stops and cannot end the next turn; each prompt replies in its own session", async () => {
+  const gates = new Map<string, () => void>()
+  const scenario: Scenario = {
+    name: "gated",
+    description: "each prompt waits for its gate",
+    seed: { sessions: [{ id: "hysec_1", agent: "hya-main", workdir: "/workspace" }, { id: "hysec_2", agent: "hya-main", workdir: "/workspace" }] },
+    async onPrompt(ctx, prompt) {
+      await new Promise<void>((resolve) => gates.set(prompt.text, resolve))
+      await ctx.streamReply(`reply to ${prompt.text}`, { delayMs: 0 })
+    },
+  }
+  const { backend } = scenarioBackend(scenario)
+  const turn = async (session: string, text: string) => {
+    const response = await backend.fetcher(`http://mock/v2/sessions/${session}/turns`, { method: "POST", body: JSON.stringify({ prompt: { text } }) })
+    await Bun.sleep(0)
+    return response
+  }
+  const replies = (session: string) => backend.messages.get(session)!.filter((m) => m.role === "ROLE_ASSISTANT" && m.parts?.[0]?.text).map((m) => m.parts![0]!.text!.text)
+
+  // Cancel A, start B in the same session, then let A go on: A emits nothing and B stays busy.
+  const a = (await (await turn("hysec_1", "a")).json()).turn.id
+  await backend.fetcher(`http://mock/v2/sessions/hysec_1/turns/${a}/cancel`, { method: "POST" })
+  expect((await turn("hysec_1", "b")).status).toBe(200)
+  gates.get("a")!()
+  await Bun.sleep(5)
+  expect(replies("hysec_1")).toEqual([])
+  expect((await turn("hysec_1", "c")).status).toBe(409)
+  gates.get("b")!()
+  await Bun.sleep(5)
+  expect(replies("hysec_1")).toEqual(["reply to b"])
+
+  // A prompt in another session meanwhile does not take over the first one's replies.
+  expect((await turn("hysec_1", "d")).status).toBe(200)
+  expect((await turn("hysec_2", "e")).status).toBe(200)
+  gates.get("d")!()
+  gates.get("e")!()
+  await Bun.sleep(5)
+  expect(replies("hysec_1")).toEqual(["reply to b", "reply to d"])
+  expect(replies("hysec_2")).toEqual(["reply to e"])
+  expect(backend.busy.size).toBe(0)
+})
