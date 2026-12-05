@@ -1,4 +1,4 @@
-import { BoxRenderable, RGBA, StyledText, SyntaxStyle, TextAttributes, TextRenderable, type MarkdownOptions, type MarkdownRenderable, type Renderable, type RenderContext, type ScrollBoxRenderable, type TextChunk } from "@opentui/core"
+import { BoxRenderable, RGBA, StyledText, SyntaxStyle, TextAttributes, TextRenderable, type MarkdownOptions, type MarkdownRenderable, type MouseEvent, type Renderable, type RenderContext, type ScrollBoxRenderable, type TextChunk } from "@opentui/core"
 import { useRenderer } from "@opentui/solid"
 import hljs from "highlight.js/lib/common"
 import type { Token, Tokens } from "marked"
@@ -7,7 +7,7 @@ import { startupInput, useApp, type TranscriptScroller } from "../app/controller
 import { foldAttachments, foldedAttachments, formatBytes } from "../composer/input"
 import { extensionManager, type HookCard, type ToolCallInput } from "../extensions/manager"
 import { hooked } from "../extensions/renderTree"
-import { messageBlockGap, pageStep, parseSkillBlock, reasoningExpanded, reasoningLabel, ScrollFollow, skillBlockLabel, toolExpanded, transcriptViews, type Block, type MessageView, type Tone, type ToolStatus, mainContent, startupLines, type LineTone } from "../state/store"
+import { pageStep, parseSkillBlock, reasoningExpanded, reasoningLabel, reasoningPreview, sameRun, ScrollFollow, speakerLabel, skillBlockLabel, toolExpanded, transcriptViews, type Block, type MessageView, type Tone, type ToolStatus, mainContent, startupLines, type LineTone } from "../state/store"
 import { colors, currentTheme, diffColors, syntaxColors, syntaxStylesFor, themeName, toolColors } from "../theme"
 
 export const spinnerFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const
@@ -18,6 +18,8 @@ export function useSpinner(): () => string {
   return () => spinnerFrames[spinnerFrame()]!
 }
 const paintedNodes = new WeakMap<Renderable, string>()
+/** Mouse props acting on a left click released where it was pressed: a press anchors a text selection, so acting on it would move the layout under the anchor and the release would select text; a drag selects and does not act. */
+export function useClick(action: () => void) { const renderer = useRenderer(); let at: { x: number; y: number } | undefined; return { onMouseDown: (e: MouseEvent) => { at = e.button === 0 ? { x: e.x, y: e.y } : undefined }, onMouseUp: (e: MouseEvent) => { const p = at; at = undefined; if (!p || e.button !== 0 || e.x !== p.x || e.y !== p.y) return; renderer.clearSelection(); action() } } }
 export function paintSelection(root: Renderable, color: string) { for (const stack: Renderable[] = [root]; stack.length;) { const n = stack.pop()!; if ("selectionBg" in n && paintedNodes.get(n) !== color) { (n as Renderable & { selectionBg: string | undefined }).selectionBg = color; paintedNodes.set(n, color) }; stack.push(...n.getChildren()) } }
 
 const sharedSyntax = new Map<string, SyntaxStyle>()
@@ -100,12 +102,15 @@ const StatusIcon = (p: { status: ToolStatus | "waiting" }) => p.status === "runn
 function BaseToolCard(props: { presentation?: HookCard | undefined; block: Extract<Block, { kind: "tool" }> }) {
   const { store } = useApp(), card = () => props.block.card, expanded = () => toolExpanded(store.state, props.block, props.presentation?.expandedByDefault)
   const waiting = () => card().status !== "done" && card().status !== "failed" && props.block.callId !== undefined && store.state.interactions.some((i) => i.payload?.callId === props.block.callId)
+  const summary = () => props.presentation?.summary ?? (card().summary || card().displayArgs || card().args || "{}"), chip = () => waiting() ? "awaiting approval" : props.presentation?.statusChip
+  // Expanded: the complete arguments when the summary does not already say them, then the output.
+  const args = () => props.presentation ? undefined : card().command ?? card().displayArgs ?? card().args, error = () => expanded() ? card().error : card().error?.split("\n", 1)[0], output = () => props.presentation?.body ? [] : card().output ?? card().body
   return (
-    <box width="100%" flexDirection="column" paddingLeft={1} paddingRight={1} onMouseDown={() => store.toggleTool(props.block.id, expanded())}>
-      <text height={1} wrapMode="none" fg={colors.fg}>{card().tool}</text>
-      <box width="100%" height={1} flexDirection="row"><text flexShrink={0} height={1} wrapMode="none"><StatusIcon status={waiting() ? "waiting" : card().status} /><span style={{ fg: colors.fg }}> </span></text><text flexGrow={1} flexShrink={1} height={1} wrapMode="none" fg={colors.muted}>{waiting() ? "awaiting approval" : props.presentation?.statusChip ?? ""}</text><text flexShrink={0} height={1} wrapMode="none" fg={colors.muted}>{card().duration ? ` ${card().duration}` : ""}</text></box>
-      <Show when={!expanded()} fallback={<text width="100%" wrapMode="word" fg={colors.muted}>{props.presentation?.summary ?? (card().displayArgs || card().args || "{}")}</text>}><text width="100%" height={1} wrapMode="none" fg={colors.muted}>{props.presentation?.summary ?? (card().summary || card().displayArgs || card().args || "{}")}</text></Show>
-      <Show when={expanded() && Boolean(props.presentation?.body || (!props.presentation && (card().output ?? card().body).length) || card().error)}><box width="100%" flexDirection="column" border={["left"]} borderColor={colors.border} paddingLeft={1}><text width="100%" height={1} wrapMode="none" fg={colors.border}>────────────────</text><Show keyed when={props.presentation?.body} fallback={<For each={props.presentation ? [] : card().output ?? card().body}>{(l) => <text width="100%" wrapMode="none" fg={toneColor(l.tone)}>{l.text || " "}</text>}</For>}>{(body) => hooked({ replace: body, decorators: [] }, () => null)}</Show><Show when={card().error}><text width="100%" wrapMode="word" fg={colors.error}>{card().error}</text></Show></box></Show>
+    <box width="100%" flexDirection="column" {...useClick(() => store.toggleTool(props.block.id, expanded()))}>
+      <box width="100%" height={1} flexDirection="row"><text flexShrink={0} height={1} wrapMode="none"><StatusIcon status={waiting() ? "waiting" : card().status} /><span style={{ fg: colors.fg }}> </span></text><box flexGrow={1} flexShrink={1} flexBasis={0} height={1} overflow="hidden"><text height={1} wrapMode="none" fg={colors.fg}>{summary()}</text></box><text flexShrink={0} height={1} wrapMode="none"><span style={{ fg: waiting() ? colors.warning : colors.muted }}>{chip() ? ` ${chip()}` : ""}</span><span style={{ fg: colors.muted }}>{card().duration ? ` ${card().duration}` : ""}</span></text></box>
+      <Show when={error()}><text width="100%" wrapMode="word" fg={colors.error}>{error()}</text></Show>
+      <Show when={expanded() && args() && args() !== summary()}><text width="100%" wrapMode="word" fg={colors.muted}>{args()}</text></Show>
+      <Show when={expanded() && Boolean(props.presentation?.body || output().length)}><box width="100%" flexDirection="column" border={["left"]} borderColor={colors.border} paddingLeft={1}><text width="100%" height={1} wrapMode="none" fg={colors.border}>────────────────</text><Show keyed when={props.presentation?.body} fallback={<For each={output()}>{(l) => <text width="100%" wrapMode="none" fg={toneColor(l.tone)}>{l.text || " "}</text>}</For>}>{(body) => hooked({ replace: body, decorators: [] }, () => null)}</Show></box></Show>
     </box>
   )
 }
@@ -114,40 +119,40 @@ function ToolCard(props: { block: Extract<Block, { kind: "tool" }> }) {
   createEffect(() => { const id = blockId(); extensionManager.retainToolSlot(id); onCleanup(() => extensionManager.releaseToolSlot(id)) })
   const input = createMemo((): ToolCallInput => { const c = props.block.card; let args: ToolCallInput["input"]; try { args = c.args ? JSON.parse(c.args) : undefined } catch { args = c.args }; const output = (c.output ?? c.body).map((l) => l.text).join("\n"); return { id: props.block.id, tool: c.tool, summary: c.summary, status: c.status === "done" ? "completed" : c.status === "failed" ? "error" : c.status, ...(args === undefined ? {} : { input: args }), ...(output ? { output } : {}), ...(c.error ? { error: c.error } : {}) } })
   const trees = createMemo(() => extensionManager.toolCall(input(), props.block.card.resultJson)), base = () => <BaseToolCard {...props} presentation={trees().card} />
-  return <Show when={Boolean(trees().replace || trees().decorators.length)} fallback={base()}>{hooked(trees(), base)}</Show>
+  // A box titled with the tool name, its border colored by state, around the built-in card or what extension renderers make of it.
+  return <box width="100%" flexDirection="column" border borderStyle="single" borderColor={props.block.card.status === "failed" ? colors.error : props.block.card.status === "running" ? colors.activity : colors.border} title={` ${props.block.card.tool} `} titleColor={colors.fg} paddingX={1}><Show when={Boolean(trees().replace || trees().decorators.length)} fallback={base()}>{hooked(trees(), base)}</Show></box>
 }
 function UserMessage(props: { view: MessageView }) {
   const raw = () => props.view.blocks.map((b) => b.kind === "text" ? b.text : "").filter(Boolean).join("\n"), [unfolded, setUnfolded] = createSignal(false)
   const skill = createMemo(() => parseSkillBlock(raw())), plain = () => skill() ? (skill()?.request ?? "") : raw(), folds = createMemo(() => foldedAttachments(plain()).length > 0), text = () => folds() && !unfolded() ? foldAttachments(plain()) : plain()
   return (
-    <box width="100%" flexDirection="column" border={["left"]} borderStyle="heavy" borderColor={props.view.queued ? colors.muted : colors.border} backgroundColor={colors.panel} paddingLeft={1} paddingRight={1}>
-      <Show when={skill()}>{(b) => <box width="100%" flexDirection="column" onMouseDown={() => setUnfolded(!unfolded())}><text height={1} wrapMode="none" fg={colors.heading}>{skillBlockLabel(b(), unfolded())}</text><Show when={unfolded()}><text width="100%" wrapMode="word" fg={colors.muted}>{b().content}</text></Show></box>}</Show>
-      <box width="100%" flexDirection="row" onMouseDown={() => { if (folds()) setUnfolded(!unfolded()) }}><Show when={text()}><text flexGrow={1} wrapMode="word" fg={props.view.queued ? colors.muted : colors.fg}>{text()}</text></Show><Show when={props.view.queued}><text flexShrink={0} fg={colors.muted}> queued</text></Show></box>
+    <box width="100%" flexDirection="column" border={["left"]} borderStyle="heavy" borderColor={props.view.queued ? colors.muted : colors.border} backgroundColor={colors.panel} paddingX={1} paddingY={1}>
+      <Show when={skill()}>{(b) => <box width="100%" flexDirection="column" {...useClick(() => setUnfolded(!unfolded()))}><text height={1} wrapMode="none" fg={colors.heading}>{skillBlockLabel(b(), unfolded())}</text><Show when={unfolded()}><text width="100%" wrapMode="word" fg={colors.muted}>{b().content}</text></Show></box>}</Show>
+      <box width="100%" flexDirection="row" {...useClick(() => { if (folds()) setUnfolded(!unfolded()) })}><Show when={props.view.queued} fallback={<Show when={text()}><Markdown text={text()} /></Show>}><text flexGrow={1} wrapMode="word" fg={colors.muted}>{text()}</text><text flexShrink={0} fg={colors.muted}> queued</text></Show></box>
       <For each={props.view.blocks.filter((b): b is Extract<Block, { kind: "attachment" }> => b.kind === "attachment")}>{(b) => <text wrapMode="word" fg={colors.muted}>{attachText(b)}</text>}</For>
     </box>
   )
 }
-export function MessageItem(props: { view: MessageView; first: boolean }) {
-  const { store } = useApp(), cardGap = (prev: Block | undefined, b: Block) => Boolean(prev && (messageBlockGap(prev, b) || ((prev.kind === "tool") !== (b.kind === "tool") && (prev.kind === "text" || b.kind === "text"))))
+/** A message; model output by one agent and model runs on without gaps, and its last message closes the run with an `● agent · model` footer (spinning while the reply has no body yet). */
+export function MessageItem(props: { view: MessageView; gap: boolean; footer: boolean }) {
+  const { store } = useApp()
   return (
-    <box width="100%" flexDirection="column" flexShrink={0} marginTop={props.first ? 0 : 1}>
+    <box width="100%" flexDirection="column" flexShrink={0} marginTop={props.gap ? 1 : 0}>
       <Switch>
         <Match when={props.view.role === "user"}><UserMessage view={props.view} /></Match>
         <Match when={props.view.role === "system" || props.view.role === "divider"}><text width="100%" wrapMode="word" fg={props.view.tone === "warning" ? colors.warning : colors.muted}>{props.view.blocks.map((b) => b.kind === "text" ? b.text : "").filter(Boolean).join("\n")}</text></Match>
         <Match when={props.view.role !== "user" && props.view.role !== "system" && props.view.role !== "divider"}>
           <box width="100%" flexDirection="column">
-            <text height={1} wrapMode="none"><Show when={props.view.streaming && props.view.blocks.length === 0} fallback={<span style={{ fg: colors.muted }}>● </span>}><RunningIcon /><span style={{ fg: colors.muted }}> </span></Show><b style={{ fg: colors.heading }}>{props.view.role === "assistant" ? props.view.agent || "assistant" : props.view.role}</b><span style={{ fg: colors.muted }}>{props.view.role === "assistant" && props.view.model ? ` · ${props.view.model}` : ""}</span></text>
-            <KeyedFor each={props.view.blocks}>{(block, index) => (
-              <box width="100%" flexDirection="column" marginTop={cardGap(props.view.blocks[index() - 1], block()) ? 1 : 0}>
-                <Switch>
-                  <Match when={block().kind === "text" && block()}>{(b) => <Markdown text={(b() as Extract<Block, { kind: "text" }>).text} streaming={props.view.streaming} />}</Match>
-                  <Match when={block().kind === "reasoning" && block()}>{(b) => { const r = () => b() as Extract<Block, { kind: "reasoning" }>, exp = () => reasoningExpanded(store.state, r().id); return <box width="100%" flexDirection="column" marginBottom={exp() ? 1 : 0} onMouseDown={() => store.toggleReasoning(r().id)}><text height={1} wrapMode="none" fg={colors.muted}>{reasoningLabel(r(), exp())}</text><Show when={exp()}><box width="100%" border={["left"]} borderColor={colors.border} paddingLeft={1}><text wrapMode="word" fg={colors.muted} attributes={TextAttributes.ITALIC}>{r().text}</text></box></Show></box> }}</Match>
-                  <Match when={block().kind === "tool" && block()}>{(b) => <ToolCard block={b() as Extract<Block, { kind: "tool" }>} />}</Match>
-                  <Match when={block().kind === "attachment" && block()}>{(b) => <text fg={colors.muted}>{attachText(b() as Extract<Block, { kind: "attachment" }>)}</text>}</Match>
-                </Switch>
-              </box>
+            <KeyedFor each={props.view.blocks}>{(block) => (
+              <Switch>
+                <Match when={block().kind === "text" && block()}>{(b) => <box width="100%" border borderStyle="rounded" borderColor={colors.border} paddingX={1}><Markdown text={(b() as Extract<Block, { kind: "text" }>).text} streaming={props.view.streaming} /></box>}</Match>
+                <Match when={block().kind === "reasoning" && block()}>{(b) => { const r = () => b() as Extract<Block, { kind: "reasoning" }>, exp = () => reasoningExpanded(store.state, r().id); return <box width="100%" flexDirection="column" marginBottom={exp() ? 1 : 0} {...useClick(() => store.toggleReasoning(r().id))}><text height={1} wrapMode="none" fg={colors.muted}>{reasoningLabel(r(), exp())}<Show when={!exp() && reasoningPreview(r().text)}>{(p) => <span style={{ fg: colors.muted, attributes: TextAttributes.ITALIC | TextAttributes.DIM }}> · {p()}</span>}</Show></text><Show when={exp()}><box width="100%" border={["left"]} borderColor={colors.border} paddingLeft={1}><Markdown text={r().text} streaming={r().active} tone="muted" /></box></Show></box> }}</Match>
+                <Match when={block().kind === "tool" && block()}>{(b) => <ToolCard block={b() as Extract<Block, { kind: "tool" }>} />}</Match>
+                <Match when={block().kind === "attachment" && block()}>{(b) => <text fg={colors.muted}>{attachText(b() as Extract<Block, { kind: "attachment" }>)}</text>}</Match>
+              </Switch>
             )}</KeyedFor>
-            <Show when={props.view.notice}>{(n) => <text wrapMode="word" fg={n().kind === "error" ? colors.error : colors.warning}>{n().text}</text>}</Show>
+            <Show when={props.view.notice}>{(n) => <box width="100%" border={["left"]} borderStyle="heavy" borderColor={n().kind === "error" ? colors.error : colors.warning} paddingLeft={1}><text wrapMode="word" fg={n().kind === "error" ? colors.error : colors.warning} attributes={TextAttributes.BOLD}>{n().text}</text></box>}</Show>
+            <Show when={props.footer}><text height={1} wrapMode="none"><Show when={props.view.streaming && props.view.blocks.length === 0} fallback={<span style={{ fg: colors.muted }}>● </span>}><RunningIcon /><span style={{ fg: colors.muted }}> </span></Show><span style={{ fg: colors.muted }}>{speakerLabel(props.view)}</span></text></Show>
           </box>
         </Match>
       </Switch>
@@ -177,7 +182,7 @@ export function Transcript(props: { secondary?: boolean; scroller?: (scroller: T
         <Show when={!props.secondary}><StartupBlock /></Show>
         <Show when={empty()}><text width="100%" fg={colors.muted}>{empty()}</text></Show>
         <Show when={!props.secondary && store.state.hasOlderMessages}><text width="100%" fg={colors.muted}>↑ Scroll up for earlier messages</text></Show>
-        <KeyedFor each={views()}>{(view, index) => <MessageItem view={view()} first={index() === 0} />}</KeyedFor>
+        <KeyedFor each={views()}>{(view, index) => <MessageItem view={view()} gap={index() > 0 && !sameRun(views()[index() - 1]!, view())} footer={!views()[index() + 1] || !sameRun(view(), views()[index() + 1]!)} />}</KeyedFor>
       </scrollbox>
       <Show when={unseen()}><box position="absolute" bottom={0} right={2} height={1} backgroundColor={colors.panel} paddingX={1}><text fg={colors.muted} wrapMode="none">↓ New messages below · End jumps</text></box></Show>
     </box>

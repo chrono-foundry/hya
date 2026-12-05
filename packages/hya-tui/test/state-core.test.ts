@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { HttpError, type MessageInfo, type ToolCallPart } from "../src/client"
 import { defaultSegments } from "../src/config/tuiConfig"
-import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageBlockGap, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, workingLineText } from "../src/state/store"
+import { activityText, atBottom, bandRule, borderInfoText, childDockRows, clipLines, compactedMarker, contextBar, contextUsage, createAppStore, diffLines, dividerView, dockRowCount, errorLine, finishNotice, fitStatusLine, formatDuration, formatElapsed, formatTokens, lastReplyText, mainTitle, messageView, modelEffortLabel, modelReference, parseSkillBlock, partialField, promptTokens, queuedView, reasoningExpanded, reasoningLabel, reasoningPreview, sameRun, relativeTime, ScrollFollow, secretMask, sessionTokens, shownServer, skillBlockLabel, startupLines, statusLine, statusLineShown, statusLineText, stripTerminalControls, todoDockRows, toolCard, toolExpanded, toolStatus, TranscriptOverlay, transcriptViews, truncate, truncateStart, workingLineText } from "../src/state/store"
 
 describe("TranscriptOverlay and streaming projection merge", () => {
   test("merges live deltas over persisted messages and prunes once projection finishes", () => {
@@ -57,6 +57,9 @@ describe("Tool cards, diffs, skill blocks, and transcript views", () => {
     expect(card.status).toBe("done")
     expect(card.duration).toBe("1.2s")
     expect(toolStatus("TOOL_EXECUTION_STATE_RUNNING")).toBe("running")
+    const bash = toolCard({ callId: "c2", tool: "bash", state: "TOOL_EXECUTION_STATE_OK", inputJson: JSON.stringify({ command: "cargo test" }), outputJson: JSON.stringify({ output: "running 3 tests\nerror: test failed, to rerun pass `--lib`\ndone", metadata: { exit: 101 } }), durationMs: "900" })
+    expect([bash.status, bash.summary, bash.error, bash.duration]).toEqual(["failed", "cargo test", "exit 101 · error: test failed, to rerun pass `--lib`", "900ms"])
+    expect(toolCard({ callId: "c3", tool: "mcp_lookup", state: "TOOL_EXECUTION_STATE_OK", inputJson: JSON.stringify({ repo: "a/b", number: 7 }) }).summary).toBe("repo: a/b · number: 7")
     expect(diffLines("-a\n+b\n c").map((l) => l.tone)).toEqual(["remove", "add", "muted"])
     expect(formatDuration(850)).toBe("850ms")
     expect(formatDuration(2500)).toBe("2.5s")
@@ -84,7 +87,8 @@ describe("Tool cards, diffs, skill blocks, and transcript views", () => {
     expect(dividerView({ id: "d1", text: "compacted" }).role).toBe("divider")
     expect(compactedMarker).toBe("HYA_COMPACTED_CONTEXT")
     expect(finishNotice({ id: "m3", role: "ROLE_ASSISTANT", finish: "FINISH_REASON_LENGTH", parts: [] })?.kind).toBe("length")
-    expect(messageBlockGap(v1.blocks[0], v2.blocks[0]!)).toBe(true)
+    expect([sameRun(v1, v2), sameRun(v2, v2), sameRun(v2, { ...v2, model: "a/n" })]).toEqual([false, true, false])
+    expect(reasoningPreview("\n## **Plan** the `fix`\nmore")).toBe("Plan the fix")
 
     const store = createAppStore()
     store.set("messages", msgs)

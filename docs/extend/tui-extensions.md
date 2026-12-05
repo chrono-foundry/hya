@@ -325,6 +325,8 @@ values as strings. Without `tui.transcript.read`, the summary is empty and
 the arguments, result, and error are omitted. `RenderContext` supplies
 `{ context, width, height, now }` using the same permission-scoped context
 as other renderers. `MaybePromise<T>` accepts `T` or `Promise<T>`.
+A command that ran but exited non-zero has status `error`, and its `error`
+names the exit status and the output line that says why.
 Return `null` or `undefined` to leave the default card in place. Summary
 and chip text appear on one line, capped at 512 and 64 characters respectively.
 The body accepts normal render nodes and supports clicks through `onAction`
