@@ -2,6 +2,7 @@ import {
   asRecord, unwrapToolOutput,
   type ExtensionContext, type RenderNode, type ToolCallInput, type ToolCardPresentation, type TuiExtensionApi,
 } from "@hya/tui-sdk";
+import { buildSubagentRows, type MultiAgentUiState, type SubagentRow } from "./state";
 
 function text(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
@@ -12,7 +13,15 @@ function preview(raw: string, max: number): string {
   return single.length <= max ? single : `${single.slice(0, max - 1)}…`;
 }
 
-function taskCard(call: ToolCallInput, context: ExtensionContext): ToolCardPresentation {
+const statusColors: Record<string, string> = { running: "activity", starting: "activity", waiting: "warning", done: "success", failed: "error", cancelled: "warning" };
+const statusGlyphs: Record<string, string> = { running: "●", starting: "●", waiting: "◌", done: "✓", failed: "✗", cancelled: "!" };
+
+/**
+ * A `task` card: per subagent, its session's title (a click opens the
+ * session) and, below, its status and what it reports doing (selectable text). Both follow the
+ * subagent live: the renderer watches the session list and the bundle state.
+ */
+function taskCard(call: ToolCallInput, context: ExtensionContext, rows: readonly SubagentRow[]): ToolCardPresentation {
   const input = asRecord(call.input);
   const output = asRecord(call.output);
   const metadata = asRecord(output.metadata);
@@ -28,25 +37,43 @@ function taskCard(call: ToolCallInput, context: ExtensionContext): ToolCardPrese
     const outcome = count ? outcomes[index] ?? {} : metadata;
     const child = text(outcome.sessionId) || text(outcome.session) || (!count ? text(output.child_session_id) : undefined);
     const handle = text(outcome.handle) || text(outcome.member);
-    const label = handle || (count ? text(outcome.subagent_type) || text(spec.subagent_type) || "hya-task" : agent);
+    const who = handle || (count ? text(outcome.subagent_type) || text(spec.subagent_type) || "hya-task" : agent);
     const detail = count ? text(outcome.description) ?? text(spec.description) : description;
-    const session = child ? context.sessions?.items.find((row) => row.id === child) : undefined;
-    const reported = count ? text(outcome.status) : undefined;
-    const status = reported === "completed" ? "done" : reported === "error" ? "failed"
-      : reported ?? (session ? session.busy ? "running" : "idle" : call.status === "completed" ? "done" : call.status === "pending" ? "starting" : call.status);
-    const badge = session?.waiting ? "waiting for approval or an answer" : status;
-    const color = session?.waiting || status === "cancelled" ? "warning" : status === "running" ? "activity"
-      : status === "done" ? "success" : status === "failed" ? "error" : "muted";
-    const summary = count ? text(outcome.summary) : undefined;
-    const action = child ? { name: "open-child", data: child } : undefined;
+    const session = child ? context.sessions?.items.find((item) => item.id === child) : undefined;
+    const row = child ? rows.find((item) => item.sessionId === child) : undefined;
+    const title = session?.title || detail || who;
+    // A member's live state wins; an idle row (also what a bare session yields) yields to a final report
+    // (completed, error); a launch report ("running") stands in only until the session says more.
+    const reported = text(outcome.status);
+    const launched = reported === "running" || reported === "starting";
+    const active = row?.status && row.status !== "idle" ? row.status : undefined;
+    const raw = session?.waiting ? "waiting"
+      : active ?? (reported && !launched ? reported
+        : session ? session.busy ? "running" : "idle"
+        : row?.status ?? reported ?? (call.status === "pending" ? "starting" : call.status));
+    const status = raw === "completed" ? "done" : raw === "error" ? "failed" : raw;
+    const color = statusColors[status] ?? "muted";
+    const badge = status === "waiting" ? "waiting for approval or an answer" : status;
+    // The member's summary falls back to its task, which the title already says.
+    const live = row?.summary && row.summary !== title && row.summary !== detail ? row.summary : undefined;
+    const summary = live ?? (count ? text(outcome.summary) : undefined);
+    const action = child ? { action: { name: "open-child", data: child } } : {};
     children.push(
-      { kind: "text", text: [label, detail].filter(Boolean).join(" · "), ...(action ? { action } : {}) },
-      { kind: "text", text: summary ? `${badge}  ↳ ${summary}` : badge, style: { color } },
+      { kind: "row", children: [
+        { kind: "text", text: `${statusGlyphs[status] ?? "○"} `, style: { color }, ...action },
+        { kind: "text", text: title, style: { bold: true }, ...action },
+        ...(who !== title ? [{ kind: "text", text: ` · ${who}`, style: { color: "muted" }, ...action } as const] : []),
+        ...(child ? [{ kind: "text", text: "  open ↗", style: { color: "focus" }, ...action } as const] : []),
+      ] },
+      { kind: "row", children: [
+        { kind: "text", text: `  ${badge}`, style: { color } },
+        ...(summary ? [{ kind: "text", text: ` · ${summary}`, style: { color: "muted" } } as const] : []),
+      ] },
     );
-    if (action) children.push({ kind: "text", text: `click to view · /open ${child}`, action });
   }
   return {
-    summary: [agent, description, specs.length > 1 ? `${specs.length} members` : ""].filter(Boolean).join(" · "),
+    // A batch lists each task below; the header counts them.
+    summary: [agent, count > 1 ? `${count} subagents` : description].filter(Boolean).join(" · "),
     expandedByDefault: true,
     body: { kind: "column", children },
   };
@@ -67,11 +94,13 @@ function reportCard(call: ToolCallInput): ToolCardPresentation {
   };
 }
 
-export function registerToolCards(api: TuiExtensionApi): void {
+export function registerToolCards(api: TuiExtensionApi, ui: MultiAgentUiState): void {
   api.registerToolRenderer({
     id: "task-card",
     tools: ["task", "multi-agent__task"],
-    render: (call, { context }) => taskCard(call, context),
+    watch: ["sessions", "extension_state"],
+    // The bundle state, which follows each member live, not the /subagents pane's last `/members` snapshot.
+    render: (call, { context }) => taskCard(call, context, buildSubagentRows(context, api.extensionState.get(), { ...ui, apiSnapshot: undefined, showArchived: true })),
     onAction: ({ name, data }) => {
       if (name === "open-child" && typeof data === "string") {
         return { commands: [{ command: "session.open", id: data, exact: true }] };

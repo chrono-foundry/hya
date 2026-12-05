@@ -43,7 +43,7 @@ Behind the scenes:
 
 ## Watching and steering helpers (`/subagents`)
 
-Whenever a `task` tool card appears in your chat, click it (or run **`/subagents`**) to open the **Subagents panes** right beside your conversation.
+A `task` tool card in your chat lists the helpers it started: each one's session title, its live status (running, waiting for approval, done, failed), and what it reports doing. Click a helper to open its session; **Esc** brings you back. Run **`/subagents`** to open the **Subagents panes** right beside your conversation.
 
 - **Browse live & finished helpers:** Use **Up/Down** in the selector pane to read any helper's live transcript on the right. Press **`Ctrl+A`** (or `/subagents archived`) to show helpers that already finished and archived.
 - **Steer a helper directly:** Press **`s`** (or run `/subagents steer <session> <message>`) to send a direct instruction to a helper—this works even if the helper already finished and went to sleep!

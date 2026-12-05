@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, watch, type FSWatcher } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { reloadFileEnv, supervisorEnv } from "../src/reload"
-import { discoverTuiBundles, FakeBackend, tuiCatalogEntry } from "../test/support/mockBackend"
+import { discoverTuiBundles, FakeBackend, tuiCatalogEntry, type FakeBackendSeed } from "../test/support/mockBackend"
 
 const root = resolve(import.meta.dir, ".."), defaultBundles = resolve(root, "../../../hya-bundles/bundles")
 const sessionStreamRe = /^\/v2\/sessions\/([^/]+)\/events\/stream$/
@@ -88,8 +88,8 @@ if (import.meta.main) {
     }
     startChild()
   } else {
-    const usage = "Usage: bun run dev [--terminal] [--port 7680] [--tui-port PORT] [--bundles DIR] [--bundle DIR]... [--dir DIR]\n"
-    let port = 7680, tuiPort: number | undefined, bundlesRoot: string | undefined, dir = process.cwd(), terminal = false
+    const usage = "Usage: bun run dev [--terminal] [--port 7680] [--tui-port PORT] [--bundles DIR] [--bundle DIR]... [--dir DIR] [--seed FILE]\n"
+    let port = 7680, tuiPort: number | undefined, bundlesRoot: string | undefined, seedFile: string | undefined, dir = process.cwd(), terminal = false
     const bundleDirs: string[] = []
     for (let i = 2; i < process.argv.length; i++) {
       const f = process.argv[i]
@@ -101,12 +101,15 @@ if (import.meta.main) {
       else if (f === "--bundles") bundlesRoot = resolve(v)
       else if (f === "--bundle") bundleDirs.push(resolve(v))
       else if (f === "--dir") dir = resolve(v)
+      else if (f === "--seed") seedFile = resolve(v)
       else { process.stderr.write(`unknown option ${f}\n${usage}`); process.exit(2) }
     }
     tuiPort ??= port + 1
     const bRoot = bundlesRoot ?? (existsSync(defaultBundles) ? defaultBundles : undefined)
     const bundles = bundleDirs.length ? bundleDirs.flatMap((d) => discoverTuiBundles(d)) : bRoot ? discoverTuiBundles(bRoot) : []
-    const backend = new FakeBackend({ directory: dir, autoReply: (text) => `(mock reply) ${text}`, tuiExtensions: bundles.map((b) => tuiCatalogEntry(b.dir)) })
+    // A seed module's default export (sessions, transcripts, turn handlers) replaces the empty workspace.
+    const seed: FakeBackendSeed = seedFile ? (await import(seedFile)).default : {}
+    const backend = new FakeBackend({ directory: dir, autoReply: (text) => `(mock reply) ${text}`, ...seed, tuiExtensions: bundles.map((b) => tuiCatalogEntry(b.dir)) })
     const server = Bun.serve({ port, hostname: "127.0.0.1", idleTimeout: 0, fetch: createDevHandler(backend) })
     const home = mkdtempSync(join(tmpdir(), "hya-tui-dev-")), env = { ...process.env, HYA_HOME: home, HYA_TUI_SOURCE: "1" }
     const superCmd = [process.execPath, import.meta.path, "--supervise", "--server", server.url.toString().replace(/\/$/, ""), "--dir", dir]

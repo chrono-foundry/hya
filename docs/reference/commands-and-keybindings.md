@@ -24,6 +24,7 @@ Press **`?`** on an empty input box (or run **`/help`**) anytime inside Hya to o
 | `Home` / `End` | Empty composer | Jump to top of transcript / jump to bottom and follow live output |
 | `Alt+Left/Right/Up/Down` | `workspace` preset | Move keyboard focus between tiled panes |
 | Mouse drag | Transcript | Select text and copy it to the clipboard automatically on release (OSC 52) |
+| Mouse click | Transcript | Expand or collapse a tool card, a thinking block, or a folded paste, on release; a drag over one selects its text instead |
 | `Ctrl+C` twice (within 2s) | Composer | Quit Hya and archive the current session (first press clears input) |
 | `Ctrl+D` | Empty composer | Terminal only: quit Hya and leave the session running in the background |
 

@@ -27,6 +27,7 @@ on `--tui-port` (default `--port + 1`, i.e., `7681`). Ctrl+C stops everything.
 | `--bundles DIR` | `hya-bundles/bundles` beside this checkout, if present | Load every bundle under `DIR` whose `bundle.yaml` has a `tui` section. |
 | `--bundle DIR` | none | Load the bundle(s) under `DIR`. Repeatable; replaces the `--bundles` default. |
 | `--dir DIR` | current directory | Working directory passed to the TUI and used as the mock project directory. |
+| `--seed FILE` | none | Start the mock backend from the `FakeBackendSeed` that `FILE` exports as default: sessions, transcripts, extension state, and `onTurn` handlers for live turns. |
 
 ## What reloads
 
