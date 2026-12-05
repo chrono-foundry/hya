@@ -156,7 +156,7 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
         messages: {
           s1: [
             { id: "u1", role: "ROLE_USER", parts: [{ id: "u1p", text: { text: "Fix **the build**" } }] },
-            reply("a1", "FINISH_REASON_TOOL_CALLS", [{ id: "a1c", toolCall: { tool: "bash", callId: "c1", inputJson: JSON.stringify({ command: "ls missing" }), state: "TOOL_EXECUTION_STATE_OK", outputJson: JSON.stringify({ output: "ls: missing: No such file or directory", metadata: { exit: 2 } }), durationMs: "40" } }, { id: "a1d", toolCall: { tool: "bash", callId: "c2", inputJson: JSON.stringify({ command: `echo ${"x".repeat(300)}` }), state: "TOOL_EXECUTION_STATE_OK", outputJson: "{}", durationMs: "7" } }]),
+            reply("a1", "FINISH_REASON_TOOL_CALLS", [{ id: "a1c", toolCall: { tool: "bash", callId: "c1", inputJson: JSON.stringify({ command: "ls missing" }), state: "TOOL_EXECUTION_STATE_OK", outputJson: JSON.stringify({ output: "ls: missing: No such file or directory", metadata: { exit: 2 } }), durationMs: "40" } }, { id: "a1d", toolCall: { tool: "bash", callId: "c2", inputJson: JSON.stringify({ command: `echo ${"x".repeat(300)}` }), state: "TOOL_EXECUTION_STATE_OK", outputJson: "{}", durationMs: "7" } }, { id: "a1e", toolCall: { tool: "mcp_note", callId: "c3", inputJson: JSON.stringify({ text: "first line\nsecond line" }), state: "TOOL_EXECUTION_STATE_OK", outputJson: "{}" } }]),
             reply("a2", "FINISH_REASON_STOP", [{ id: "a2t", text: { text: "Done:\n\n```ts\nconst answer = 42\n```" } }]),
           ],
         },
@@ -168,6 +168,9 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
     expect(lines.some((l) => /✗ ls missing +40ms/.test(l))).toBe(true)
     // A summary wider than the card is cut at its own edge, short of the duration and the border.
     expect(lines.some((l) => /x 7ms │ *$/.test(l))).toBe(true)
+    // Collapsed, a summary keeps to one row even with line breaks in it.
+    expect(lines.some((l) => l.includes("text: first line"))).toBe(true)
+    expect(app.frame()).not.toContain("second line")
     // Expanded, the header wraps the whole command.
     await runCmd(app, "/tools on")
     await app.waitFor(() => (app!.frame().match(/x/g) ?? []).length >= 300, "the whole command")
