@@ -109,20 +109,11 @@ pub(crate) fn stage(root: &Path, binaries: &Path, package: &Path, bun: &Path) ->
     Ok(())
 }
 
-/// Copy `bin/hya` and hard-link `bin/hya-migration` to it: `hya` runs the
-/// migration CLI when invoked under that name.
+/// Copy `bin/hya` into the release package tree.
 fn stage_binaries(binaries: &Path, package: &Path) -> Result<()> {
     let backend = package.join("bin/hya");
     copy_file(&binaries.join("hya"), &backend)?;
-    set_executable(&backend)?;
-    let migration = package.join("bin/hya-migration");
-    // Re-staging into an existing tree replaces the previous link.
-    if let Err(error) = fs::remove_file(&migration)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error).with_context(|| format!("remove {}", migration.display()));
-    }
-    fs::hard_link(&backend, &migration).with_context(|| format!("link {}", migration.display()))
+    set_executable(&backend)
 }
 
 /// Stage the Bun programs in an isolated package tree for the source installer.
@@ -279,25 +270,17 @@ fn set_executable(_path: &Path) -> Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::os::unix::fs::MetadataExt as _;
-
     use super::*;
 
     #[test]
-    fn restaging_binaries_relinks_hya_migration() {
+    fn restaging_binaries_replaces_hya() {
         let dir = tempfile::tempdir().unwrap();
         let (binaries, package) = (dir.path().join("binaries"), dir.path().join("package"));
         fs::create_dir(&binaries).unwrap();
         for build in ["first", "second"] {
             fs::write(binaries.join("hya"), build).unwrap();
             stage_binaries(&binaries, &package).unwrap();
-            let hya = fs::metadata(package.join("bin/hya")).unwrap();
-            let migration = fs::metadata(package.join("bin/hya-migration")).unwrap();
-            assert_eq!((hya.ino(), hya.nlink()), (migration.ino(), 2), "{build}");
-            assert_eq!(
-                fs::read_to_string(package.join("bin/hya-migration")).unwrap(),
-                build
-            );
+            assert_eq!(fs::read_to_string(package.join("bin/hya")).unwrap(), build);
         }
     }
 }

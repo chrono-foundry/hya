@@ -7,9 +7,6 @@
 //! NOTE: PRAGMAs (WAL etc.) are set via connect options, NOT a migration — `WAL`
 //! cannot run inside the transaction sqlx wraps migrations in.
 
-/// Runtime-gated lifecycle benchmark instrumentation (disabled by default).
-pub mod bench;
-
 mod bundle_claim;
 mod bundle_state;
 mod connect;
@@ -719,10 +716,7 @@ impl SessionStore {
             Some((base, generation)) if generation == epoch => Some(base),
             _ => match self.projections.get(session) {
                 Some(base) => Some(base),
-                None => {
-                    hya_domain::bench::phase::count(hya_domain::bench::phase::CACHE_MISS, 1);
-                    projection_cache::load_base(conn, session, &signature, &registry).await?
-                }
+                None => projection_cache::load_base(conn, session, &signature, &registry).await?,
             },
         };
         let (persisted_seq, unpersisted) = base
@@ -797,9 +791,7 @@ impl SessionStore {
         let deadline = tokio::time::Instant::now() + timeout;
         let result = tokio::time::timeout_at(deadline, async {
             let pool = self.read_pool_checked()?;
-            let started = bench::start_read_pool_acquire();
             let mut conn = pool.acquire().await?;
-            bench::record_read_pool_acquire(started);
             if self.write_queue.is_some() || self.read_only {
                 // Cancelling an async wait does not stop SQLite's worker in
                 // the middle of a long step. Interrupt VM work at the same deadline.
@@ -858,10 +850,7 @@ impl SessionStore {
 
     async fn cached_base(&self, session: SessionId) -> Result<projection_cache::Base, StoreError> {
         let _ = PROJECTION_READS.try_with(|reads| reads.set(reads.get() + 1));
-        let read_t = hya_domain::bench::phase::start();
-        let projection = self.cached_projection_inner(session).await;
-        hya_domain::bench::phase::end(hya_domain::bench::phase::READ_PROJECTION, read_t);
-        projection
+        self.cached_projection_inner(session).await
     }
 
     async fn cached_projection_inner(

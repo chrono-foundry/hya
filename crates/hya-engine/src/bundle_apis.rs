@@ -48,7 +48,7 @@ pub enum UsageScope {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct UsageTotalsReport {
     /// The folded counters (`input`, `cache_read`, `cache_write`, `output`,
-    /// `reasoning`, `reasoning_unknown_output`, `rounds`, `legacy_messages`).
+    /// `reasoning`, `reasoning_unknown_output`, `rounds`).
     #[serde(flatten)]
     pub totals: UsageTotals,
     /// `output` split per [`UsageTotals::output_split`];

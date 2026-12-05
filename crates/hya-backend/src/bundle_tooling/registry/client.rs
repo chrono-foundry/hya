@@ -1,12 +1,4 @@
-use std::{
-    io::Read as _,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{io::Read as _, path::PathBuf, sync::Arc, time::Duration};
 
 use crate::app::bundle_registry::{BundleInstallProvenance, load_bundle_trusted_root};
 use anyhow::Context as _;
@@ -19,7 +11,7 @@ use tokio::sync::OnceCell;
 
 use super::{
     RegistryArtifact, RegistryBundleManifest, RegistryDiscovery, RegistryEntry, RegistryIndex,
-    RegistryProfile, atomic_json, config::validate_url, digest, qualified_id, schema::v1, segment,
+    RegistryProfile, atomic_json, config::validate_url, digest, qualified_id, segment,
 };
 
 const METADATA_LIMIT: usize = 8 * 1024 * 1024;
@@ -31,7 +23,6 @@ pub(crate) struct RegistryClient {
     name: String,
     http: reqwest::Client,
     discovery: Arc<OnceCell<RegistryDiscovery>>,
-    warned_v1: Arc<AtomicBool>,
     advisories: Arc<OnceCell<Option<Advisories>>>,
 }
 
@@ -95,7 +86,6 @@ impl RegistryClient {
             name: entry.name,
             http,
             discovery: Arc::default(),
-            warned_v1: Arc::default(),
             advisories: Arc::default(),
         })
     }
@@ -136,14 +126,7 @@ impl RegistryClient {
         Ok(url)
     }
 
-    fn warn_for_v1_url(&self, url: &Url) {
-        if url.path().contains("/v1/") || url.path().ends_with("/.well-known/hya-registry.json") {
-            self.warn_v1();
-        }
-    }
-
     async fn fetch(&self, url: &Url, etag: Option<&str>, limit: usize) -> anyhow::Result<Fetch> {
-        self.warn_for_v1_url(url);
         if url.scheme() == "file" {
             let path = url
                 .to_file_path()
@@ -180,7 +163,6 @@ impl RegistryClient {
             request = request.header(header::IF_NONE_MATCH, etag);
         }
         let mut response = request.send().await.with_context(|| format!("GET {url}"))?;
-        self.warn_for_v1_url(response.url());
         match response.status() {
             StatusCode::NOT_FOUND => return Ok(Fetch::Missing),
             StatusCode::NOT_MODIFIED if etag.is_some() => return Ok(Fetch::Unchanged),
@@ -218,28 +200,7 @@ impl RegistryClient {
             .transpose()
     }
 
-    fn warn_v1(&self) {
-        if !self.warned_v1.swap(true, Ordering::Relaxed) {
-            eprintln!(
-                "warning: registry {} uses deprecated Registry v1 (/.well-known/hya-registry.json or /v1/); migrate to Registry v2. Official Registry v1 routes are scheduled for removal in Hya 0.59.0",
-                self.name
-            );
-        }
-    }
-
-    async fn versioned_json<T: DeserializeOwned, V1: DeserializeOwned>(
-        &self,
-        path: &str,
-        protocol: u32,
-    ) -> anyhow::Result<Option<T>> {
-        let url = self.url(path)?;
-        self.bytes(&url, METADATA_LIMIT)
-            .await?
-            .map(|bytes| decode_versioned::<T, V1>(&url, &bytes, protocol))
-            .transpose()
-    }
-
-    /// Prefer Registry v2 discovery, falling back to deprecated Registry v1 on absence.
+    /// Load Registry v2 discovery (or default v2 routes for local/custom registries).
     ///
     /// # Errors
     /// The document cannot be read or uses an unsupported protocol.
@@ -258,16 +219,7 @@ impl RegistryClient {
                         != super::OFFICIAL_REGISTRY_URL.trim_end_matches('/'),
                     "official registry requires /.well-known/hya-registry-v2.json"
                 );
-                self.warn_v1();
-                let discovery = self
-                    .versioned_json::<RegistryDiscovery, v1::RegistryDiscovery>(
-                        ".well-known/hya-registry.json",
-                        1,
-                    )
-                    .await?
-                    .unwrap_or_else(|| default_discovery(self.name.clone(), 1));
-                version(discovery.protocol_version, 1)?;
-                Ok(discovery)
+                Ok(default_discovery(self.name.clone()))
             })
             .await
     }
@@ -278,7 +230,6 @@ impl RegistryClient {
     /// The index cannot be read, decoded or cached.
     pub(crate) async fn index(&self) -> anyhow::Result<RegistryIndex> {
         let discovery = self.discovery().await?;
-        let protocol = discovery.protocol_version;
         let url = self.url(&discovery.index_url)?;
         let cache = (url.scheme() != "file")
             .then(|| self.cache_dir().map(|dir| dir.join("index.json")))
@@ -309,14 +260,13 @@ impl RegistryClient {
         {
             Fetch::Unchanged => {
                 let index = cached.context("304 without a cached index")?.index;
-                version(index.schema_version, protocol)?;
+                version(index.schema_version, 2)?;
                 Ok(index)
             }
             Fetch::Missing => anyhow::bail!("registry index not found: {url}"),
             Fetch::Data(bytes, etag) => {
-                let index =
-                    decode_versioned::<RegistryIndex, v1::RegistryIndex>(&url, &bytes, protocol)?;
-                version(index.schema_version, protocol)?;
+                let index: RegistryIndex = decode(&url, &bytes)?;
+                version(index.schema_version, 2)?;
                 if let (Some(path), Some(etag)) = (cache, etag) {
                     let entry = CachedIndex {
                         url: url.into(),
@@ -338,17 +288,14 @@ impl RegistryClient {
     pub(crate) async fn bundle(&self, id: &str) -> anyhow::Result<Option<RegistryBundleManifest>> {
         let (publisher, name) = qualified_id(id)?;
         let discovery = self.discovery().await?;
-        let protocol = discovery.protocol_version;
         let path = discovery
             .bundle_url_template
             .replace("{id}", id)
             .replace("{publisher}", publisher)
             .replace("{name}", name);
-        let manifest = self
-            .versioned_json::<RegistryBundleManifest, v1::RegistryBundleManifest>(&path, protocol)
-            .await?;
+        let manifest = self.json::<RegistryBundleManifest>(&path).await?;
         if let Some(manifest) = &manifest {
-            version(manifest.schema_version, protocol)?;
+            version(manifest.schema_version, 2)?;
             anyhow::ensure!(
                 manifest.id == id && manifest.publisher == publisher,
                 "manifest identity does not match {id}"
@@ -364,18 +311,14 @@ impl RegistryClient {
     pub(crate) async fn profile(&self, name: &str) -> anyhow::Result<Option<RegistryProfile>> {
         segment(name)?;
         let discovery = self.discovery().await?;
-        let protocol = discovery.protocol_version;
         let Some(template) = &discovery.profile_url_template else {
             return Ok(None);
         };
         let profile = self
-            .versioned_json::<RegistryProfile, v1::RegistryProfile>(
-                &template.replace("{name}", name),
-                protocol,
-            )
+            .json::<RegistryProfile>(&template.replace("{name}", name))
             .await?;
         if let Some(profile) = &profile {
-            version(profile.schema_version, protocol)?;
+            version(profile.schema_version, 2)?;
             anyhow::ensure!(
                 profile.name == name,
                 "profile identity does not match {name}"
@@ -398,13 +341,10 @@ impl RegistryClient {
         let advisories = self
             .advisories
             .get_or_try_init(|| async {
-                let path = discovery.advisories_url.as_deref().unwrap_or(
-                    if discovery.protocol_version == 2 {
-                        "v2/advisories.json"
-                    } else {
-                        "v1/advisories.json"
-                    },
-                );
+                let path = discovery
+                    .advisories_url
+                    .as_deref()
+                    .unwrap_or("v2/advisories.json");
                 let url = self.url(path)?;
                 let signature_url = sigstore_sidecar(&url);
                 let Some(bytes) = self.bytes(&url, METADATA_LIMIT).await? else {
@@ -637,15 +577,14 @@ pub(super) fn sigstore_sidecar(url: &Url) -> Url {
     sidecar
 }
 
-pub(super) fn default_discovery(name: String, protocol: u32) -> RegistryDiscovery {
+pub(super) fn default_discovery(name: String) -> RegistryDiscovery {
     RegistryDiscovery {
-        protocol_version: protocol,
+        protocol_version: 2,
         name,
         display_name: None,
-        index_url: format!("v{protocol}/index.json"),
-        bundle_url_template: format!("v{protocol}/bundles/{{publisher}}/{{name}}.json"),
-        profile_url_template: Some(format!("v{protocol}/profiles/{{name}}.json")),
-        abi_url_template: None,
+        index_url: "v2/index.json".into(),
+        bundle_url_template: "v2/bundles/{publisher}/{name}.json".into(),
+        profile_url_template: Some("v2/profiles/{name}.json".into()),
         advisories_url: None,
         search_api_url: None,
     }
@@ -659,18 +598,6 @@ fn version(version: u32, expected: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn decode_versioned<T: DeserializeOwned, V1: DeserializeOwned>(
-    url: &Url,
-    bytes: &[u8],
-    protocol: u32,
-) -> anyhow::Result<T> {
-    if protocol == 1 {
-        // Validate against the original strict schema before adapting to the shared view.
-        decode::<V1>(url, bytes)?;
-    }
-    decode(url, bytes)
-}
-
 fn decode<T: DeserializeOwned>(url: &Url, bytes: &[u8]) -> anyhow::Result<T> {
     serde_json::from_slice(bytes).with_context(|| format!("decode registry document {url}"))
 }
@@ -681,51 +608,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_v1_rejects_unknown_fields_while_v2_accepts_them() {
+    fn registry_v2_accepts_unknown_extension_fields() {
         let url = Url::parse("file:///registry/index.json").unwrap();
         let bytes =
-            br#"{"schema_version":1,"generated_at":"","profiles":[],"bundles":[],"extra":true}"#;
-        let error =
-            decode_versioned::<RegistryIndex, v1::RegistryIndex>(&url, bytes, 1).unwrap_err();
-        assert!(format!("{error:#}").contains("unknown field `extra`"));
-        let bytes =
             br#"{"schema_version":2,"generated_at":"","profiles":[],"bundles":[],"extra":true}"#;
-        assert!(decode_versioned::<RegistryIndex, v1::RegistryIndex>(&url, bytes, 2).is_ok());
-    }
-
-    #[tokio::test]
-    async fn warns_when_discovery_falls_back_to_registry_v1() {
-        const CHILD: &str = "HYA_TEST_REGISTRY_V1_WARNING_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let root = tempfile::tempdir().unwrap();
-            let url = Url::from_directory_path(root.path()).unwrap();
-            let client = RegistryClient::new(RegistryEntry {
-                name: "legacy-fixture".into(),
-                url: url.into(),
-            })
-            .unwrap();
-            assert_eq!(client.discovery().await.unwrap().protocol_version, 1);
-            client.discovery().await.unwrap();
-            return;
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "bundle_tooling::registry::client::tests::warns_when_discovery_falls_back_to_registry_v1",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{stderr}");
-        assert_eq!(
-            stderr
-                .matches("registry legacy-fixture uses deprecated Registry v1")
-                .count(),
-            1,
-            "{stderr}"
-        );
+        assert!(decode::<RegistryIndex>(&url, bytes).is_ok());
     }
 
     #[test]
@@ -768,8 +655,8 @@ mod tests {
             );
         }
         assert_eq!(
-            client.url("v1/index.json").unwrap().as_str(),
-            "https://registry.example.com/v1/index.json"
+            client.url("v2/index.json").unwrap().as_str(),
+            "https://registry.example.com/v2/index.json"
         );
         assert_eq!(
             client

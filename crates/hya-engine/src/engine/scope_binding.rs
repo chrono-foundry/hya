@@ -153,7 +153,6 @@ struct ServiceScopeWait {
     waiters: Arc<Mutex<HashSet<(SessionId, ScopeKey)>>>,
     key: (SessionId, ScopeKey),
     _pin: ScopePin,
-    _bundle_work: Option<super::bundle_sessions::BundleWork>,
 }
 
 impl Drop for ServiceScopeWait {
@@ -226,9 +225,6 @@ impl SessionEngine {
             waiters: Arc::clone(waiters),
             key,
             _pin: pin,
-            _bundle_work: self
-                .has_legacy_service_work(session)
-                .then(|| self.turn_gate.bundle_sessions.start(session, false)),
         };
         let engine = self.clone();
         runtime.spawn(async move {
@@ -799,42 +795,10 @@ impl SessionEngine {
     }
 
     fn evict_catalog_scopes(&self) {
-        let retired = self.runtime.scope_cache.evict(|victims, admission| {
-            if victims.is_empty() {
-                return Vec::new();
-            }
-            let has_services = !self
-                .native_services
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty();
+        let retired = self.runtime.scope_cache.evict(|victims, _admission| {
             victims
                 .into_iter()
-                .filter_map(|key| {
-                    if has_services {
-                        let sessions = self
-                            .scope_invalidations
-                            .bound
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .by_scope
-                            .get(&key)
-                            .map(|sessions| sessions.iter().copied().collect::<Vec<_>>())
-                            .unwrap_or_default();
-                        let mut retained = false;
-                        for session in sessions {
-                            if self.has_native_service_work(session)
-                                && let Some(pin) =
-                                    self.runtime.scope_cache.pin_victim(key.clone(), admission)
-                            {
-                                self.hold_scope_for_service(session, pin);
-                                retained = true;
-                            }
-                        }
-                        if retained {
-                            return None;
-                        }
-                    }
+                .map(|key| {
                     tracing::debug!(scope = %key, "evicting cached catalog scope");
                     let overlay = self.runtime.detach_scope(&key);
                     let hooks = self.detach_scope_session_hooks(&key, true);
@@ -842,7 +806,7 @@ impl SessionEngine {
                         .catalog_refresh
                         .as_ref()
                         .and_then(|refresh| refresh.detach_scope(&key));
-                    Some((overlay, hooks, extensions))
+                    (overlay, hooks, extensions)
                 })
                 .collect::<Vec<_>>()
         });

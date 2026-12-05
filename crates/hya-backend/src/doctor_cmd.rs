@@ -60,7 +60,7 @@ pub(crate) async fn run(
             name: "config",
             ok: false,
             detail: format!("{}: {error}", config_path.display()),
-            hint: Some("fix TOML syntax or schema errors in config.toml (or run `hya-migration run` for legacy config.yaml)".into()),
+            hint: Some("fix TOML syntax or schema errors in config.toml".into()),
         },
     };
     checks.push(config_check);

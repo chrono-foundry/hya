@@ -40,38 +40,3 @@ impl TodoStatus {
         }
     }
 }
-
-/// Recover snapshots from pre-TodosUpdated tool results.
-pub(crate) fn legacy_result(name: &str, output: &serde_json::Value) -> Option<Vec<TodoItem>> {
-    if !matches!(
-        name,
-        "todo__update_status" | "todo__update_content" | "todowrite" | "todo"
-    ) {
-        return None;
-    }
-    let value = output.get("metadata")?.get("todos")?;
-    if let Ok(items) = serde_json::from_value(value.clone()) {
-        return Some(items);
-    }
-    #[derive(Deserialize)]
-    struct LegacyItem {
-        content: String,
-        status: String,
-    }
-    let items = serde_json::from_value::<Vec<LegacyItem>>(value.clone()).ok()?;
-    Some(
-        items
-            .into_iter()
-            .enumerate()
-            .map(|(index, item)| TodoItem {
-                id: format!("todo-{index}"),
-                content: item.content,
-                status: match item.status.as_str() {
-                    "in_progress" => TodoStatus::InProgress,
-                    "completed" => TodoStatus::Completed,
-                    _ => TodoStatus::Pending,
-                },
-            })
-            .collect(),
-    )
-}

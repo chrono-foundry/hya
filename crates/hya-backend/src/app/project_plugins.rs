@@ -211,12 +211,7 @@ impl ProjectPlugins {
 
 /// Publish one connected single-plugin host as a Plugin-kind source carrying
 /// its tools, Skills, and (when it registers any) hooks.
-fn plugin_source(host: PluginHost, id: &str) -> Result<RuntimeSource, String> {
-    for plugin in host.prepared_plugins() {
-        if !plugin.contributions().workspace_adapters.is_empty() {
-            tracing::warn!(plugin = %id, "ignoring workspace adapters declared by a project plugin (unsupported)");
-        }
-    }
+fn plugin_source(host: PluginHost, _id: &str) -> Result<RuntimeSource, String> {
     prepared_plugin_host(host)
         .map(|prepared| prepared.into_runtime_source())
         .map_err(|error| error.to_string())

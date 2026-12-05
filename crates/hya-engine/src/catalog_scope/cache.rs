@@ -112,8 +112,6 @@ impl ScopePin {
 
 impl ScopeCache {
     pub(crate) fn admit(&self) -> RwLockReadGuard<'_, ()> {
-        #[cfg(test)]
-        tests::notify_admission_attempt(&self.admission);
         self.admission
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -124,18 +122,6 @@ impl ScopeCache {
         key: ScopeKey,
         _admission: &RwLockReadGuard<'_, ()>,
     ) -> Option<ScopePin> {
-        self.pin_inner(key)
-    }
-
-    pub(crate) fn pin_victim(
-        self: &Arc<Self>,
-        key: ScopeKey,
-        _admission: &RwLockWriteGuard<'_, ()>,
-    ) -> Option<ScopePin> {
-        self.pin_inner(key)
-    }
-
-    fn pin_inner(self: &Arc<Self>, key: ScopeKey) -> Option<ScopePin> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let tier = state.tier(&key)?;
         let count = tier.pinned.entry(key.clone()).or_insert_with(|| {

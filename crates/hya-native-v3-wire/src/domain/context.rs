@@ -42,10 +42,6 @@ const NO_CRITERIA: &str = "No todo list is recorded. Use the todo tool now to re
 
 const KEPT_RESULTS: &str = "Completed items below stand: do not redo them unless a tool result contradicts one. Record further results in the list as you obtain them.";
 
-/// Historical [`KEPT_RESULTS`] text still stripped by [`without_marker_criteria`]
-/// when replaying older session logs.
-const LEGACY_KEPT_RESULTS: &str = "Results recorded in this list are still valid: do not redo that work. Record each further result in the list as you obtain it.";
-
 /// The goal section of a rewrite or compaction marker: the list verbatim, or,
 /// when none is recorded, a request to record it now.
 #[must_use]
@@ -70,7 +66,6 @@ pub fn without_marker_criteria(body: &str) -> &str {
     .map_or(body, |at| {
         let kept = &body[..at];
         kept.strip_suffix(KEPT_RESULTS)
-            .or_else(|| kept.strip_suffix(LEGACY_KEPT_RESULTS))
             .and_then(|rest| rest.strip_suffix("\n\n"))
             .unwrap_or(kept)
     })
@@ -87,9 +82,6 @@ pub const RESPONSES_COMPACT_ITEMS_MARKER: &str = "<<<RESPONSES_COMPACT_ITEMS>>>"
 /// `provider_data` type marking a reasoning part streamed as chat
 /// `delta.reasoning_content`; the chat encoder replays exactly these parts.
 pub const REASONING_CONTENT_TYPE: &str = "reasoning_content";
-
-/// Marker written by older chat decoders; historical sessions still replay it.
-pub const LEGACY_CHAT_REASONING_MARKER: &str = "openai_chat_reasoning_content";
 
 /// `provider_data` type marking a Google Gemini `thought: true` reasoning part.
 pub const GOOGLE_THOUGHT_TYPE: &str = "google_thought";
@@ -202,10 +194,6 @@ impl ReasoningReplayPolicy {
             }
             Self::ReasoningContent => provider_data.as_ref().is_some_and(|data| {
                 data.get("type").and_then(serde_json::Value::as_str) == Some(REASONING_CONTENT_TYPE)
-                    || data
-                        .get(LEGACY_CHAT_REASONING_MARKER)
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
             }),
             Self::GoogleThought => provider_data.as_ref().is_some_and(is_google_reasoning),
         }
@@ -506,8 +494,8 @@ mod tests {
     }
 
     #[test]
-    fn without_marker_criteria_strips_current_and_legacy_kept_results() {
-        use super::{LEGACY_KEPT_RESULTS, marker_criteria, render_todos, without_marker_criteria};
+    fn without_marker_criteria_strips_kept_results() {
+        use super::{marker_criteria, without_marker_criteria};
         use crate::domain::{TodoItem, TodoStatus};
 
         let items = vec![TodoItem {
@@ -517,12 +505,6 @@ mod tests {
         }];
         let current = format!("summary body\n\n{}", marker_criteria(&items));
         assert_eq!(without_marker_criteria(&current), "summary body");
-
-        let legacy = format!(
-            "summary body\n\n{LEGACY_KEPT_RESULTS}\n\n{}",
-            render_todos(&items)
-        );
-        assert_eq!(without_marker_criteria(&legacy), "summary body");
 
         let empty = format!("summary body\n\n{}", marker_criteria(&[]));
         assert_eq!(without_marker_criteria(&empty), "summary body");

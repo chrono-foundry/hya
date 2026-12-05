@@ -9,7 +9,6 @@ use sqlx::error::BoxDynError;
 use sqlx::migrate::{MigrateError, Migration, MigrationSource, MigrationType, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
-use crate::bench;
 use crate::runtime_owner::{
     RuntimeOwnerLock, RuntimeOwnerState, acquire_runtime_owner_lock, runtime_owner_lock_error,
 };
@@ -214,7 +213,6 @@ impl SessionStore {
     }
 
     fn read_pool_options(max_connections: u32) -> SqlitePoolOptions {
-        let trace = bench::is_enabled();
         SqlitePoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
@@ -224,26 +222,21 @@ impl SessionStore {
             .idle_timeout(Some(Duration::from_secs(60)))
             .after_connect(move |conn, _| {
                 Box::pin(async move {
-                    {
-                        let mut handle = conn.lock_handle().await?;
-                        // A retiring read-only connection must not attempt WAL
-                        // checkpointing or take the database's exclusive lock.
-                        let rc = unsafe {
-                            libsqlite3_sys::sqlite3_db_config(
-                                handle.as_raw_handle().as_ptr(),
-                                libsqlite3_sys::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-                                1_i32,
-                                std::ptr::null_mut::<i32>(),
-                            )
-                        };
-                        if rc != libsqlite3_sys::SQLITE_OK {
-                            return Err(sqlx::Error::Protocol(format!(
-                                "disable reader checkpoint-on-close: SQLite code {rc}"
-                            )));
-                        }
-                    }
-                    if trace {
-                        bench::install(conn, true, false).await?;
+                    let mut handle = conn.lock_handle().await?;
+                    // A retiring read-only connection must not attempt WAL
+                    // checkpointing or take the database's exclusive lock.
+                    let rc = unsafe {
+                        libsqlite3_sys::sqlite3_db_config(
+                            handle.as_raw_handle().as_ptr(),
+                            libsqlite3_sys::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                            1_i32,
+                            std::ptr::null_mut::<i32>(),
+                        )
+                    };
+                    if rc != libsqlite3_sys::SQLITE_OK {
+                        return Err(sqlx::Error::Protocol(format!(
+                            "disable reader checkpoint-on-close: SQLite code {rc}"
+                        )));
                     }
                     Ok(())
                 })
@@ -347,17 +340,12 @@ impl SessionStore {
         };
         let writer_opts = progress.writer_options(writer_opts)?;
         let install_progress = Arc::clone(&progress);
-        let trace = bench::is_enabled();
-        let time_commit = bench::commit_timing_enabled();
         let writer_pool_options = Self::writer_pool_options()
             .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
             .after_connect(move |connection, _| {
                 let progress = Arc::clone(&install_progress);
                 Box::pin(async move {
                     progress.install(connection).await?;
-                    if trace || time_commit {
-                        bench::install(connection, trace, time_commit).await?;
-                    }
                     Ok(())
                 })
             });

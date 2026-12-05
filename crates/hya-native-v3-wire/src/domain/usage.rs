@@ -54,9 +54,6 @@ pub struct UsageTotals {
     /// Provider calls folded from `UsageRecorded` records.
     #[serde(default)]
     pub rounds: u64,
-    /// Legacy messages folded from `MessageFinished.tokens`.
-    #[serde(default)]
-    pub legacy_messages: u64,
 }
 
 /// Output tokens split into thinking and visible text, preserving what is known.
@@ -91,12 +88,6 @@ impl UsageTotals {
         self.rounds = self.rounds.saturating_add(1);
     }
 
-    /// Fold one legacy `MessageFinished.tokens` sum; its thinking split is unknown.
-    pub fn add_legacy(&mut self, tokens: &TokenUsage) {
-        self.add_usage(tokens, true);
-        self.legacy_messages = self.legacy_messages.saturating_add(1);
-    }
-
     fn add_usage(&mut self, tokens: &TokenUsage, reasoning_unknown: bool) {
         self.input = self.input.saturating_add(tokens.input);
         self.cache_read = self.cache_read.saturating_add(tokens.cache_read);
@@ -124,7 +115,6 @@ impl UsageTotals {
             .reasoning_unknown_output
             .saturating_add(other.reasoning_unknown_output);
         self.rounds = self.rounds.saturating_add(other.rounds);
-        self.legacy_messages = self.legacy_messages.saturating_add(other.legacy_messages);
     }
 
     /// Whole prompt: `input + cache_read + cache_write`.
@@ -181,18 +171,6 @@ impl SessionUsage {
             .entry(purpose)
             .or_default()
             .add_round(tokens);
-    }
-
-    /// Fold one legacy `MessageFinished.tokens` sum under [`UNATTRIBUTED_MODEL`].
-    pub fn record_legacy(&mut self, tokens: &TokenUsage) {
-        self.by_model
-            .entry(ModelRef::new(UNATTRIBUTED_MODEL))
-            .or_default()
-            .add_legacy(tokens);
-        self.by_purpose
-            .entry(UsagePurpose::Turn)
-            .or_default()
-            .add_legacy(tokens);
     }
 
     /// Grand total over every model.
@@ -304,18 +282,6 @@ mod tests {
         totals.add_round(&known(5, 9));
         assert_eq!(totals.reasoning, 5);
         assert_eq!(totals.output_split().visible, 0);
-    }
-
-    #[test]
-    fn legacy_usage_is_unattributed_and_unknown_split() {
-        let mut usage = SessionUsage::default();
-        usage.record_legacy(&known(40, 10));
-        let totals = usage.by_model[&ModelRef::new(UNATTRIBUTED_MODEL)];
-        assert_eq!(totals.legacy_messages, 1);
-        assert_eq!(totals.rounds, 0);
-        assert_eq!(totals.reasoning, 0);
-        assert_eq!(totals.reasoning_unknown_output, 40);
-        assert_eq!(usage.by_purpose[&UsagePurpose::Turn].output, 40);
     }
 
     #[test]

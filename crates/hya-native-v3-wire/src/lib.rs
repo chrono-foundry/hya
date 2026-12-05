@@ -1,6 +1,8 @@
 //! Native ABI v3 wire types and C layouts, the domain model, and the codec
 //! between them, shared by the host and the bundle SDK.
 
+#![deny(missing_docs)]
+
 // Lets `codec.rs` name this crate the same way in every crate that compiles it.
 extern crate self as hya_native_v3_wire;
 #[cfg(feature = "bundle-runtime")]

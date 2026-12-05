@@ -1,5 +1,7 @@
 //! Rust authoring SDK for the native ABI v3 C boundary.
 
+#![deny(missing_docs)]
+
 pub use hya_native_v3_wire::domain::*;
 
 pub mod conduit;

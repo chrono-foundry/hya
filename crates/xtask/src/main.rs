@@ -13,14 +13,10 @@ mod gen_native;
 mod gen_plugin;
 #[cfg(feature = "codegen")]
 mod gen_relay;
-#[cfg(feature = "perf")]
-mod load_driver;
 mod matrix_check;
 mod package_abi_v3_kit;
 mod package_abi_v3_sdk;
 mod package_bundle;
-#[cfg(feature = "perf")]
-mod perf_gate;
 mod profiles;
 mod release_staging;
 #[cfg(test)]
@@ -36,7 +32,7 @@ type Task = fn(Vec<String>) -> anyhow::Result<()>;
 /// A task this build runs, or the cargo feature that builds it.
 enum Entry {
     Run(Task),
-    #[cfg_attr(all(feature = "codegen", feature = "perf"), expect(dead_code))]
+    #[cfg_attr(feature = "codegen", expect(dead_code))]
     Needs(&'static str),
 }
 
@@ -51,8 +47,6 @@ macro_rules! gated {
 }
 
 const TASKS: &[(&str, Entry)] = &[
-    ("load-driver", gated!("perf", load_driver::run)),
-    ("perf-gate", gated!("perf", perf_gate::run)),
     ("matrix-check", Entry::Run(matrix_check::run)),
     ("package-abi-v3-sdk", Entry::Run(package_abi_v3_sdk::run)),
     ("package-abi-v3-kit", Entry::Run(package_abi_v3_kit::run)),

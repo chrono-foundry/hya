@@ -17,6 +17,8 @@
 //! stack: business logic lives behind the engine/app control handles, and
 //! both transport bindings call the same service implementations.
 
+#![deny(missing_docs)]
+
 pub mod cursor;
 pub mod error;
 pub mod protobuf;

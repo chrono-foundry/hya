@@ -766,15 +766,6 @@ fn resolve_backend_bin(
         .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/hya"))
 }
 
-/// A `hya-migration` symlink to [`default_backend_bin`] in `dir`: `hya` runs the
-/// migration CLI when invoked under that name.
-pub fn migration_bin(dir: &Path) -> PathBuf {
-    let link = dir.join("hya-migration");
-    std::os::unix::fs::symlink(default_backend_bin(), &link)
-        .unwrap_or_else(|error| panic!("link {}: {error}", link.display()));
-    link
-}
-
 /// Relative project path for the stdio MCP echo fixture written by the harness.
 pub const MCP_ECHO_SCRIPT_REL: &str = "fixtures/mcp_echo.py";
 

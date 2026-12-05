@@ -18,7 +18,6 @@ mod engine;
 mod installed_cli;
 mod loop_cli;
 mod lsp_runtime;
-mod migration;
 mod permissions_cli;
 mod profiles;
 mod provider_cli;

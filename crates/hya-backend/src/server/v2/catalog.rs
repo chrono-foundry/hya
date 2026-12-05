@@ -183,7 +183,7 @@ fn bundle_error(error: crate::server::BundleControlError) -> V2Error {
         crate::server::BUNDLE_NOT_FOUND => {
             V2Error::new(hya_api::error::Code::NotFound, error.message)
         }
-        crate::server::BUNDLE_IMMUTABLE | crate::server::BUNDLE_CONFLICT => {
+        crate::server::BUNDLE_CONFLICT => {
             V2Error::new(hya_api::error::Code::FailedPrecondition, error.message)
         }
         _ => V2Error::internal(error.message),

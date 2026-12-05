@@ -60,8 +60,6 @@ pub struct ProfileConfig {
     pub reasoning: Option<String>,
     /// Named model roles.
     pub roles: Option<toml::Table>,
-    /// Legacy named model categories.
-    pub categories: Option<toml::Table>,
     /// Agent overrides.
     pub agents: Option<toml::Table>,
     /// Built-in selection and bundle settings.

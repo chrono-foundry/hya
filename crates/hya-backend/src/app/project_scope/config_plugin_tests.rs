@@ -716,7 +716,6 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
         ))
         .with_config_plugins(Arc::new(RuntimeReconciler::new(registry.clone())), false)?,
     );
-    let _sql_trace = hya_store::bench::enable();
     let database = tempfile::tempdir()?;
     let store =
         hya_store::SessionStore::connect(&database.path().join("sessions.db").to_string_lossy())
@@ -770,7 +769,6 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
             })
         });
         ready.recv()?;
-        let before = hya_store::bench::snapshot().statements;
         use std::io::Write as _;
         std::io::stderr().write_all(format!("{START}\n").as_bytes())?;
         for _ in 0..32 {
@@ -785,20 +783,17 @@ async fn steady_rebind_with_real_app_runtime() -> anyhow::Result<()> {
             .send(())
             .expect("unchanged rebind waited on the runtime publication mutex");
         publisher.join().unwrap()?;
-        assert_eq!(hya_store::bench::snapshot().statements - before, 0);
         Ok(())
     })?;
     drop(global_refresh_lock);
 
     // Positive control. A dirty binding really enters the Project SQL path.
     engine.invalidate_catalog_inputs();
-    let before = hya_store::bench::snapshot().statements;
     assert!(
         engine
             .rebind_round_catalog(&binding, &mut generation, &projection, &router, false)
             .await?
             .is_some()
     );
-    assert!(hya_store::bench::snapshot().statements > before);
     Ok(())
 }

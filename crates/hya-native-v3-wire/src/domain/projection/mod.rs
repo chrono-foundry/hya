@@ -28,21 +28,8 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-impl Clone for Projection {
-    fn clone(&self) -> Self {
-        if crate::domain::bench::is_enabled() {
-            crate::domain::bench::projection_clone(self);
-        }
-        Self {
-            session: self.session.clone(),
-            extensions: self.extensions.clone(),
-            last_seq: self.last_seq,
-        }
-    }
-}
-
 /// Full folded view: one session transcript plus per-bundle extension state.
-#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Projection {
     /// Session transcript and metadata.
     pub session: SessionProjection,

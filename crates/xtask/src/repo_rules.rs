@@ -82,8 +82,7 @@ fn dev_profile_stays_slim() {
     }
 }
 
-/// Every crate inherits the workspace lints (`missing_docs`, `unwrap_used`,
-/// `expect_used` deny).
+/// Every crate inherits the workspace lints (`unwrap_used`, `expect_used` deny).
 #[test]
 fn every_crate_uses_workspace_lints() {
     for file in tracked_files() {
@@ -111,14 +110,11 @@ fn integration_tests_are_consolidated() {
         "crates/hya-backend/tests/app/main.rs",
         "crates/hya-backend/tests/bundle_registry_fault_injection.rs",
         "crates/hya-backend/tests/bundle_trust_verification.rs",
-        "crates/hya-backend/tests/counters/main.rs",
         "crates/hya-backend/tests/http_retry_body.rs",
-        "crates/hya-backend/tests/perf_request.rs",
         "crates/hya-backend/tests/update_abi.rs",
         "crates/hya-backend/tests/v2_no_process_cwd.rs",
         "crates/hya-bundle-sdk/tests/contract.rs",
         "crates/hya-bundle/tests/prepared_only_runtime.rs",
-        "crates/hya-native-v3-wire/tests/abi_v3_prototype.rs",
         "crates/hya-native-v3-wire/tests/protojson.rs",
         "crates/hya-store/tests/fault_injection.rs",
         "crates/hya-tool-loader/tests/v3_conformance.rs",

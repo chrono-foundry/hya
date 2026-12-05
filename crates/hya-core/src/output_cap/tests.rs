@@ -392,36 +392,6 @@ fn coding_policy_synchronizes_read_rows_and_is_idempotent() {
     assert_eq!(capped_again, capped);
 }
 
-/// Keep the hidden legacy numbered Read wrapper synchronized after capping.
-#[test]
-fn coding_policy_synchronizes_legacy_read_rows() {
-    let result = json!({
-        "title": "notes.txt",
-        "output": "<path>notes.txt</path>\n<type>file</type>\n<content>\n1: one\n2: two\n3: three\n\n(End of file - total 4 lines)\n</content>",
-        "content": "one\ntwo",
-        "metadata": {
-            "nextOffset": null,
-            "display": {
-                "type": "file",
-                "text": "one\ntwo\nthree",
-                "lineStart": 1,
-                "lineEnd": 3,
-                "totalLines": 4,
-                "truncated": false
-            }
-        }
-    });
-
-    let capped = cap_tool_output_with_policy(result, ToolResultPolicy::Coding);
-    let output = capped["output"].as_str().expect("legacy Read output");
-    assert!(output.contains("1: one\n2: two"));
-    assert!(!output.contains("3: three"));
-    assert!(output.contains("(Showing lines 1-2 of 4"));
-    assert_eq!(capped["content"], "one\ntwo");
-    assert_eq!(capped["metadata"]["display"]["lineEnd"], 2);
-    assert_eq!(capped["metadata"]["nextOffset"], 3);
-}
-
 /// Charge serialized array delimiters before accepting a complete Grep row.
 #[test]
 fn grep_row_budget_omits_a_whole_row_that_only_fits_without_its_container() {

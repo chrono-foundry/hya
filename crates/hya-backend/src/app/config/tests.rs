@@ -296,47 +296,6 @@ fn parses_provider_kinds_aliases_empty_and_no_apikey() {
 }
 
 #[test]
-fn retired_codex_provider_kind_and_oauth_credential_show_the_upgrade_command() {
-    let provider = parse_providers(
-        "[providers.chatgpt]\nkind = 'openai-codex'\nbase_url = 'https://chatgpt.com/backend-api/codex'\nmodels = ['m']",
-    ).unwrap().remove(0);
-    let no_auth = ProviderCredential {
-        saved: false,
-        token: None,
-        account_id: None,
-        oauth_type: None,
-    };
-    let kinds = ProviderKinds::core();
-    let Err(reason) = super::provider::provider_support(&provider, &no_auth, &kinds) else {
-        panic!("the retired kind was accepted");
-    };
-    for text in [
-        "hya/openai-oauth",
-        "hya auth login chatgpt --oauth chatgpt-plan",
-    ] {
-        assert!(reason.contains(text), "{reason}");
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let models_path = dir.path().join("models.toml");
-    std::fs::write(&models_path, "schema_version = 1\n[providers.chatgpt]\nkind = 'openai-codex'\nbase_url = 'https://chatgpt.com/backend-api/codex'\nmodels = ['m']\n").unwrap();
-    assert_eq!(
-        super::validate_models_file(&models_path)
-            .unwrap_err()
-            .to_string(),
-        reason
-    );
-    std::fs::write(
-        crate::app::auth::auth_file_in(dir.path()),
-        r#"{"chatgpt":{"type":"oauth","oauth_type":"openai-codex","access_token":"retired-access","refresh_token":"retired-refresh","expires_at":"2030-01-01T00:00:00Z"}}"#,
-    ).unwrap();
-    let err = crate::app::auth::load_credential_in(dir.path(), "chatgpt")
-        .unwrap_err()
-        .to_string();
-    assert_eq!(err, reason);
-    assert!(!err.contains("retired-access") && !err.contains("retired-refresh"));
-}
-
-#[test]
 fn provider_retry_precedence_defaults_global_per_provider_and_env() {
     let mut env = EnvGuard::new();
     for p in parse_providers(FIXTURE).unwrap() {
@@ -1306,13 +1265,8 @@ limit = { output = 8192 }
 }
 
 #[test]
-fn rejects_legacy_provider_table_with_migration_guidance() {
-    let error = parse_config("schema_version = 3\n[providers]\n").unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("move [providers] from config.toml to models.toml")
-    );
+fn rejects_provider_table_in_config_toml() {
+    assert!(parse_config("schema_version = 3\n[providers]\n").is_err());
 }
 
 #[test]

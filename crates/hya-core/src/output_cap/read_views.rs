@@ -55,15 +55,9 @@ pub(super) fn synchronize_read_views(
     let initial_content_changed = initial_keep_count < content_count;
     let output_rows_mismatch = output_end.is_some_and(|end| end != content_end);
     let had_next_offset = metadata.get("nextOffset").and_then(Value::as_u64).is_some();
-    let retained_continuation = output.as_deref().is_some_and(|text| {
-        [
-            "\n\n[Showing lines ",
-            "\n\n(Showing lines ",
-            "\n\n(Output capped at ",
-        ]
-        .iter()
-        .any(|marker| text.contains(marker))
-    });
+    let retained_continuation = output
+        .as_deref()
+        .is_some_and(|text| text.contains("\n\n[Showing lines "));
     let raw_needs_notice = output_end.is_none()
         && output
             .as_deref()
@@ -171,7 +165,7 @@ fn take_complete_content_lines(content: &str, count: usize) -> String {
         .join("\n")
 }
 
-/// Return the last complete numbered row in a canonical or legacy Read wrapper.
+/// Return the last complete numbered row in a canonical Read wrapper.
 fn last_read_row_line(output: &str) -> Option<usize> {
     const OPEN: &str = "<content>\n";
     const CLOSE: &str = "\n</content>";
@@ -180,14 +174,9 @@ fn last_read_row_line(output: &str) -> Option<usize> {
     output[body_start..close_start]
         .lines()
         .filter_map(|row| {
-            if let Some(hash) = row.find('#')
-                && row[hash + 1..].find(':').is_some_and(|colon| colon > 0)
-                && let Ok(line) = row[..hash].trim().parse::<usize>()
-            {
-                return Some(line);
-            }
-            let (line, _) = row.split_once(':')?;
-            line.trim().parse::<usize>().ok()
+            let hash = row.find('#')?;
+            row[hash + 1..].find(':').filter(|&colon| colon > 0)?;
+            row[..hash].trim().parse::<usize>().ok()
         })
         .next_back()
 }
@@ -205,30 +194,13 @@ fn rewrite_read_continuation(
     let body_start = output.find(OPEN)?.saturating_add(OPEN.len());
     let close_start = output[body_start..].find(CLOSE)?.saturating_add(body_start);
     let body = &output[body_start..close_start];
-    let marker = [
-        "\n\n[Showing lines ",
-        "\n\n(Showing lines ",
-        "\n\n(Output capped at ",
-    ]
-    .iter()
-    .filter_map(|marker| body.rfind(marker).map(|index| (index, *marker)))
-    .max_by_key(|(index, _)| *index);
-    let inferred_legacy = body.lines().next().is_some_and(|row| {
-        !row.contains('#')
-            && row
-                .split_once(':')
-                .is_some_and(|(line, _)| line.trim().parse::<usize>().is_ok())
+    let marker = body.rfind("\n\n[Showing lines ");
+    let (rows_end, byte_limited) = marker.map_or((body.len(), true), |marker_start| {
+        (
+            marker_start,
+            body[marker_start + 2..].contains("byte limit"),
+        )
     });
-    let (rows_end, legacy, byte_limited) = marker.map_or(
-        (body.len(), inferred_legacy, true),
-        |(marker_start, marker)| {
-            (
-                marker_start,
-                marker.starts_with("\n\n("),
-                marker.contains("Output capped") || body[marker_start + 2..].contains("byte limit"),
-            )
-        },
-    );
     let rows = body[..rows_end].lines().collect::<Vec<_>>();
     let requested_count = if line_end >= line_start {
         line_end.saturating_sub(line_start).saturating_add(1)
@@ -256,15 +228,9 @@ fn rewrite_read_continuation(
                 String::new()
             };
             let next_offset = retained_end.saturating_add(1);
-            if legacy {
-                rewritten.push_str(&format!(
-                    "(Showing lines {line_start}-{retained_end} of {total_lines}{reason}. Use offset={next_offset} to continue.)"
-                ));
-            } else {
-                rewritten.push_str(&format!(
-                    "[Showing lines {line_start}-{retained_end} of {total_lines}{reason}. Use offset={next_offset} to continue.]"
-                ));
-            }
+            rewritten.push_str(&format!(
+                "[Showing lines {line_start}-{retained_end} of {total_lines}{reason}. Use offset={next_offset} to continue.]"
+            ));
         }
         rewritten.push_str(&output[close_start..]);
         if serialized_string_len(&rewritten) <= MAX_CODING_OUTPUT_BYTES {
@@ -326,14 +292,7 @@ pub(super) fn bound_read_output(
     let prefix = &text[..body_start];
     let body = &text[body_start..close_start];
     let warning_suffix = &text[close_end..];
-    let continuation_start = [
-        "\n\n[Showing lines ",
-        "\n\n(Showing lines ",
-        "\n\n(Output capped at ",
-    ]
-    .iter()
-    .filter_map(|marker| body.rfind(marker))
-    .max();
+    let continuation_start = body.rfind("\n\n[Showing lines ");
     let (rows_text, continuation) = continuation_start.map_or((body, None), |start| {
         (&body[..start], Some(body[start + 2..].to_owned()))
     });

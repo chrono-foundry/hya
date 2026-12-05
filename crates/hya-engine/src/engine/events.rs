@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use tokio::runtime::{Builder, Handle, Id};
@@ -8,7 +8,6 @@ use tokio_util::sync::CancellationToken;
 
 use hya_domain::{ActorClaim, Envelope, Event, EventSeq, Projection, SessionId, now_millis};
 use hya_store::StoreHealth;
-use hya_tool::host_runtime::NativeService;
 
 use super::SessionEngine;
 use super::host_runtime::StagedEvent;
@@ -69,13 +68,8 @@ impl ObserverChains {
     }
 }
 
-struct ServiceScope {
-    pin: ScopePin,
-    services: Arc<RwLock<Vec<Arc<dyn NativeService>>>>,
-}
-
 enum ObserverTask {
-    Deliver(ObserverChains, Box<Envelope>, Option<ServiceScope>),
+    Deliver(ObserverChains, Box<Envelope>),
     Flush(oneshot::Sender<()>),
 }
 
@@ -106,17 +100,7 @@ impl EventObserverDispatcher {
                 runtime.block_on(async {
                     while let Some(task) = receiver.recv().await {
                         match task {
-                            ObserverTask::Deliver(chains, envelope, service_scope) => {
-                                // A native observer can start background work after
-                                // the original turn boundary was published.
-                                let probe = match envelope.event {
-                                    Event::MessageStarted {
-                                        session,
-                                        role: hya_domain::Role::Assistant,
-                                        ..
-                                    } => Some(session),
-                                    _ => None,
-                                };
+                            ObserverTask::Deliver(chains, envelope) => {
                                 // Keep the runtime driving tasks spawned and awaited by callbacks.
                                 let callback = tokio::task::spawn_blocking(move || {
                                     let _pin = chains.scope_pin;
@@ -126,24 +110,6 @@ impl EventObserverDispatcher {
                                 });
                                 if let Err(error) = callback.await {
                                     tracing::warn!(%error, "event observer callback failed");
-                                }
-                                if let Some(session) = probe
-                                    && let Some(ServiceScope { pin, services }) = service_scope
-                                {
-                                    let services = services
-                                        .read()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .clone();
-                                    if services.iter().any(|service| service.is_session_busy(session)) {
-                                        tokio::spawn(async move {
-                                            let _pin = pin;
-                                            for service in services {
-                                                if let Err(error) = service.wait_session_idle(session).await {
-                                                    tracing::warn!(%session, %error, "could not await scoped service work");
-                                                }
-                                            }
-                                        });
-                                    }
                                 }
                             }
                             ObserverTask::Flush(done) => {
@@ -557,25 +523,7 @@ impl SessionEngine {
     }
 
     fn observer_task(&self, chains: ObserverChains, envelope: Envelope) -> ObserverTask {
-        // A MessageStarted observer can launch a service after the turn has
-        // released its binding. Carry the lease through the callback and hand
-        // it to the service's idle waiter before releasing it.
-        let service_scope = match &envelope.event {
-            Event::MessageStarted {
-                session,
-                role: hya_domain::Role::Assistant,
-                ..
-            } => chains
-                .scope_pin
-                .clone()
-                .or_else(|| self.active_turn_binding(*session)?.scope_pin())
-                .map(|pin| ServiceScope {
-                    pin,
-                    services: Arc::clone(&self.native_services),
-                }),
-            _ => None,
-        };
-        ObserverTask::Deliver(chains, Box::new(envelope), service_scope)
+        ObserverTask::Deliver(chains, Box::new(envelope))
     }
 
     pub(super) fn observer_chains(&self, session: Option<SessionId>, live: bool) -> ObserverChains {
@@ -630,7 +578,6 @@ mod tests {
     use super::*;
     use crate::engine::read_in_code_tests::engine;
     use crate::hooks::{HookEntry, HookPoint};
-    use futures::future::BoxFuture;
     use hya_tool::host_runtime::NativeHook;
     use std::future::{Future, poll_fn};
     use std::sync::Mutex;
@@ -800,116 +747,6 @@ mod tests {
                 title(session, "callback broadcast")
             );
             assert!(engine.replay(session).await.unwrap().contains(&callback));
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn observer_hands_off_scope_lease_to_native_service() {
-        use hya_domain::{MessageId, Role};
-        use hya_tool::host_runtime::{HostError, HostRuntime, ServiceHealth};
-        use tokio_util::sync::CancellationToken;
-
-        #[derive(Default)]
-        struct Service {
-            started: CancellationToken,
-            finish: CancellationToken,
-        }
-
-        impl NativeService for Service {
-            fn id(&self) -> &str {
-                "scope-test"
-            }
-
-            fn start<'a>(
-                &'a self,
-                _: Arc<dyn HostRuntime>,
-            ) -> BoxFuture<'a, Result<(), HostError>> {
-                Box::pin(async move { Ok(()) })
-            }
-
-            fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), HostError>> {
-                Box::pin(async move { Ok(()) })
-            }
-
-            fn health<'a>(&'a self) -> BoxFuture<'a, ServiceHealth> {
-                Box::pin(async move { ServiceHealth::healthy("ready") })
-            }
-
-            fn is_session_busy(&self, _: SessionId) -> bool {
-                self.started.is_cancelled() && !self.finish.is_cancelled()
-            }
-
-            fn wait_session_idle<'a>(
-                &'a self,
-                _: SessionId,
-            ) -> BoxFuture<'a, Result<(), HostError>> {
-                Box::pin(async move {
-                    self.finish.cancelled().await;
-                    Ok(())
-                })
-            }
-        }
-
-        impl NativeHook for Service {
-            fn id(&self) -> &str {
-                "scope-test"
-            }
-
-            fn hook_points(&self) -> &[HookPoint] {
-                &[HookPoint::EventObserve]
-            }
-
-            fn on_event(&self, _: &Envelope) {
-                self.started.cancel();
-            }
-        }
-
-        tokio::time::timeout(DEADLINE, async {
-            let service = Arc::new(Service::default());
-            let engine = engine().await.with_hooks(service.clone());
-            engine.register_native_services(vec![service.clone()]);
-            engine.set_catalog_scope_cache_config(crate::CatalogScopeCacheConfig {
-                idle_ttl: Duration::ZERO,
-                ..Default::default()
-            });
-            let scope = crate::CatalogScope::Directory("service-scope".into());
-            let runtime = engine.runtime_registry();
-            runtime
-                .publish_scope(
-                    scope.key(),
-                    crate::ScopeOverlay::new(runtime.base_catalog()),
-                )
-                .unwrap();
-            let session = SessionId::new();
-            let lease = engine.try_begin_turn(session).unwrap();
-            let binding = engine
-                .bind_scope_runtime(&scope, std::path::Path::new(""))
-                .await
-                .unwrap();
-            lease.set_binding(binding);
-            engine.publish_envelope(Envelope {
-                seq: EventSeq(1),
-                ts_millis: 0,
-                event: Event::MessageStarted {
-                    session,
-                    message: MessageId::new(),
-                    role: Role::Assistant,
-                    agent: None,
-                    model: None,
-                },
-            });
-            drop(lease);
-            service.started.cancelled().await;
-            engine.flush_event_observers().await;
-            engine.sweep_catalog_scopes();
-            assert!(runtime.scope_overlay(&scope.key()).is_some());
-            service.finish.cancel();
-            while runtime.scope_overlay(&scope.key()).is_some() {
-                tokio::task::yield_now().await;
-                engine.sweep_catalog_scopes();
-            }
         })
         .await
         .unwrap();

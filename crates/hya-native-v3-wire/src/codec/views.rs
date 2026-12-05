@@ -120,7 +120,6 @@ pub fn decode_projection<M>(
             reasoning: usage.reasoning,
             reasoning_unknown_output: usage.reasoning_unknown_output,
             rounds: usage.calls,
-            legacy_messages: 0,
         };
         session
             .usage

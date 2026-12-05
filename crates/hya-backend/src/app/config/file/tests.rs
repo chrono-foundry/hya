@@ -8,12 +8,11 @@ use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
 #[test]
 fn permission_catalog_scopes_and_v1_rejection() {
     let _env = StableEnvGuard::new();
-    let file =
-        parse_config("schema_version = 3\n\n[catalog_scopes]\nmax = 4\nidle_ttl_secs = 90\n")
-            .unwrap();
-    let error = parse_config("schema_version = 3\n[permission]\nmodel = 'default'\n").unwrap_err();
-    assert!(error.to_string().contains("move [permission]"));
-    assert!(error.to_string().contains("hya-migration run"));
+    let file = parse_config(
+        "schema_version = 3\n\n[catalog_scopes]\ndirectory_max = 4\nproject_max = 4\nidle_ttl_secs = 90\n",
+    )
+    .unwrap();
+    assert!(parse_config("schema_version = 3\n[permission]\nmodel = 'default'\n").is_err());
 
     let cache = resolve_catalog_scope_cache(file.catalog_scopes.as_ref());
     assert_eq!(
@@ -30,7 +29,7 @@ fn permission_catalog_scopes_and_v1_rejection() {
     );
 
     let file = parse_config(
-        "schema_version = 3\n[catalog_scopes]\nmax = 7\ndirectory_max = 2048\nproject_max = 0\n",
+        "schema_version = 3\n[catalog_scopes]\ndirectory_max = 2048\nproject_max = 0\n",
     )
     .unwrap();
     let split = resolve_catalog_scope_cache(file.catalog_scopes.as_ref());
@@ -50,7 +49,7 @@ fn permission_catalog_scopes_and_v1_rejection() {
 
     for bad_cfg in ["default_model = 'hya/offline'\n", "schema_version = 2\n"] {
         let err = parse_config(bad_cfg).expect_err("legacy schema must be rejected");
-        assert!(err.to_string().contains("hya-migration"), "{err:#}");
+        assert!(err.to_string().contains("schema_version = 3"), "{err:#}");
     }
     for bad_cfg in [
         "schema_version = 3\nlsp = false\n",
@@ -194,7 +193,7 @@ fn tools_categories_and_plugins_sections_parse_and_validate() {
     );
 
     let f = parse_config(
-        "schema_version = 3\n\n[categories]\ndeep = [\"primary/opus\", \"backup/sonnet\"]\nempty = []\n\n[plugins.memory]\ncommand = [\"python3\", \"memory.py\"]\ntimeout_ms = 500\n\n[plugins.memory.env]\nTOKEN = \"literal\"\n\n[plugins.off]\nenabled = false\ncommand = [\"nope\"]\n\n[plugins.ext]\nkind = \"bun\"\n\n[plugins.cc]\nkind = \"claude\"\nplugin_dir = \"/plugins/cc-demo\"\n",
+        "schema_version = 3\n\n[roles]\ndeep = [\"primary/opus\", \"backup/sonnet\"]\nempty = []\n\n[plugins.memory]\ncommand = [\"python3\", \"memory.py\"]\ntimeout_ms = 500\n\n[plugins.memory.env]\nTOKEN = \"literal\"\n\n[plugins.off]\nenabled = false\ncommand = [\"nope\"]\n\n[plugins.ext]\nkind = \"bun\"\n\n[plugins.cc]\nkind = \"claude\"\nplugin_dir = \"/plugins/cc-demo\"\n",
     )
     .unwrap();
 
@@ -386,17 +385,15 @@ fn config_read_and_creation_use_the_same_root() -> anyhow::Result<()> {
 }
 
 #[test]
-fn roles_expand_ordered_aliases_and_override_categories() -> anyhow::Result<()> {
+fn roles_expand_ordered_aliases() -> anyhow::Result<()> {
     let settings = EngineSettings {
         file: parse_config(
             r#"
 schema_version = 3
-[categories]
-fast = ["old/route"]
-legacy = ["c/m3"]
 [roles]
 fast = "a/m1#high"
-deep = ["@fast", "b/m2", "@legacy"]
+extra = ["c/m3"]
+deep = ["@fast", "b/m2", "@extra"]
 [agents.build]
 model = "@deep"
 "#,
@@ -427,23 +424,10 @@ model = "@deep"
 }
 
 #[test]
-fn legacy_config_blocks_default_bootstrap_but_explicit_path_takes_precedence() -> anyhow::Result<()>
-{
+fn explicit_config_path_takes_precedence_for_bootstrap() -> anyhow::Result<()> {
     let mut env = EnvGuard::new();
-    let root = std::env::temp_dir().join(format!("hya-legacy-{}", hya_domain::SessionId::new()));
+    let root = std::env::temp_dir().join(format!("hya-override-{}", hya_domain::SessionId::new()));
     env.set("HYA_HOME", &root);
-    env.remove("HYA_CONFIG");
-    let base = root.join("config");
-    std::fs::create_dir_all(&base)?;
-    let legacy = base.join("config.yaml");
-    std::fs::write(&legacy, "schema_version: 2\n")?;
-    let err = ensure_config_file().expect_err("legacy config should block creation");
-    let message = format!("{err:#}");
-    assert!(message.contains(&legacy.display().to_string()));
-    assert!(message.contains("hya-migration run"));
-    assert!(parse().is_err());
-    assert!(!base.join("config.toml").exists());
-
     let custom = root.join("override.toml");
     env.set("HYA_CONFIG", &custom);
     assert_eq!(
@@ -451,6 +435,7 @@ fn legacy_config_blocks_default_bootstrap_but_explicit_path_takes_precedence() -
         Some(custom)
     );
     assert!(parse()?.is_some());
+    assert!(!root.join("config/config.toml").exists());
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

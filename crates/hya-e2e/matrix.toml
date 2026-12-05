@@ -509,11 +509,9 @@ path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
 id = "T2.57"
 reason = "Scenario covers behavior owned by a bundle in chrono-foundry/hya-bundles after ADR-0042."
 
-[[scenario]]
+[[retired]]
 id = "T2.58"
-title = "hya-migration CLI E2E: check -> run -> v2 hya replay -> SHA-256 verified rollback"
-track = "P"
-path = "crates/hya-e2e/tests/it/p44_v2_bare_bundles_and_migration.rs"
+reason = "Offline hya-migration CLI retired."
 
 [[retired]]
 id = "T2.59"

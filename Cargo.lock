@@ -1586,12 +1586,9 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "serde_norway",
  "tempfile",
  "tokio",
  "tokio-util",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1632,7 +1629,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "time",
  "uuid",
 ]
 
@@ -1721,7 +1717,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "time",
  "tokio",
  "tokio-util",
  "uuid",
@@ -5616,17 +5611,11 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "axum",
- "clap",
- "eventsource-stream",
  "flate2",
- "futures",
  "heck",
- "hya-api",
  "hya-native-v3-wire",
  "hya-version",
  "indexmap 2.14.2",
- "libc",
  "pbjson-build",
  "proc-macro2",
  "prost",
@@ -5634,19 +5623,14 @@ dependencies = [
  "prost-types",
  "protoc-bin-vendored",
  "regex",
- "reqwest",
  "semver",
  "serde",
  "serde_json",
  "serde_norway",
- "sha2",
- "sqlx",
  "syn 2.0.119",
  "tar",
  "tempfile",
- "tokio",
  "toml",
- "tonic",
  "tonic-build",
 ]
 

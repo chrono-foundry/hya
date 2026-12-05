@@ -173,68 +173,8 @@ fn reducer_fingerprint_pins_the_version() {
     let fingerprint = fnv1a(&encoded);
     assert_eq!(
         (PROJECTION_REDUCER_VERSION, fingerprint),
-        (16, 0x096c_af03_cf9c_1253),
+        (17, 0xb15c_e283_8170_15f5),
         "reducer output changed: bump PROJECTION_REDUCER_VERSION and record \
          the new fingerprint {fingerprint:#018x}"
     );
-}
-
-#[test]
-fn historical_todo_results_keep_their_list_and_ids_through_snapshot_replay() {
-    use hya_native_v3_wire::domain::{MessageId, PartId, Role, TodoStatus, ToolCallId};
-    use serde_json::json;
-
-    let session = SessionId::new();
-    let message = MessageId::new();
-    let result = |name: &str, output| {
-        let part = PartId::new();
-        let call = ToolCallId::new();
-        [
-            Event::ToolCallRequested {
-                session,
-                message,
-                part,
-                call,
-                name: name.into(),
-                input: json!({}),
-                provider_data: None,
-            },
-            Event::ToolResult {
-                session,
-                message,
-                part,
-                call,
-                output,
-                time_ms: 0,
-                authorization: None,
-            },
-        ]
-    };
-    let mut events = vec![Event::MessageStarted {
-        session,
-        message,
-        role: Role::Assistant,
-        agent: None,
-        model: None,
-    }];
-    events.extend(result(
-        "todowrite",
-        json!({"metadata":{"todos":[{"content":"older", "status":"completed"}]}}),
-    ));
-    events.extend(result(
-        "todo__update_content",
-        json!({"metadata":{"todos":[{"id":"3", "content":"newer", "status":"blocked"}]}}),
-    ));
-    let log = envelopes(events);
-    let older = Projection::from_events(&log[..3]).session.todos.unwrap();
-    assert_eq!(older[0].id, "todo-0");
-    assert_eq!(older[0].status, TodoStatus::Completed);
-
-    let empty = ProjectionReducerRegistry::new();
-    let p = fold_from_snapshot(&log, &[], &empty);
-    assert_eq!(p, Projection::from_events(&log));
-    assert_eq!(p.session.todo_last_id, 3);
-    let newer = p.session.todos.unwrap();
-    assert_eq!(newer[0].content, "newer");
-    assert_eq!(newer[0].status, TodoStatus::Blocked);
 }

@@ -16,9 +16,9 @@ pub struct Rings {
     r0: Vec<String>,
     r1: Vec<String>,
     r2: Vec<String>,
-    /// The `hya` host crate (lib + executable, including bundle tooling and
-    /// the `hya-migration` mode): composes R2 with the client library; only
-    /// entry crates may depend on entry crates.
+    /// The `hya` host crate (lib + executable, including bundle tooling):
+    /// composes R2 with the client library; only entry crates may depend on
+    /// entry crates.
     entry: Vec<String>,
     clients: Vec<String>,
     bundle_sdk: Vec<String>,

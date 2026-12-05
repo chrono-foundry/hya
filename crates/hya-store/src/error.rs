@@ -26,10 +26,8 @@ pub enum StoreError {
     /// Migration runner failure while applying `migrations/`.
     #[error("migrate: {0}")]
     Migrate(#[source] Arc<sqlx::migrate::MigrateError>),
-    /// The session database predates the v2 schema baseline and must be migrated.
-    #[error(
-        "database at `{path}` uses an unsupported or unmigrated v1 schema ({reason}); run `hya-migration --db {path}` to upgrade it to v2"
-    )]
+    /// The session database predates the v2 schema baseline.
+    #[error("database at `{path}` uses an unsupported or pre-v2 schema ({reason})")]
     UnsupportedDatabase {
         /// Path to the unmigrated database file (or `<memory>`).
         path: String,

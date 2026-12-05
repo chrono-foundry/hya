@@ -3,9 +3,6 @@
 //! Two invariants (design.md §3): tagged enums everywhere (never `untagged`) and
 //! a newtype per id. The module stays dependency-light (serde / uuid / time).
 
-/// Runtime-gated lifecycle copy counters (disabled by default).
-#[doc(hidden)]
-pub mod bench;
 /// Reasoning replay and compacted-context markers shared by token accounting
 /// and the request encoders.
 pub mod context;
@@ -38,8 +35,6 @@ pub mod todo;
 pub mod tokens;
 /// Session-level billed-usage fold keyed by serving model and purpose.
 pub mod usage;
-/// Compat workspace-adapter list entry.
-pub mod workspace;
 
 pub use event::{CompactionStrategy, Envelope, Event, SessionKind, StepCut};
 pub use ids::{
@@ -60,8 +55,6 @@ pub use projection::{
 pub use revert::{FileChange, FileChangeRecord, FileRestore, FileState, RevertProjection};
 pub use todo::{TodoItem, TodoStatus};
 pub use usage::{MessageUsage, OutputSplit, SessionUsage, UNATTRIBUTED_MODEL, UsageTotals};
-#[allow(deprecated, reason = "retain the public compatibility path")]
-pub use workspace::WorkspaceAdapterInfo;
 
 /// Targeted state access for host projection reducers that only update bundle
 /// state and tool eviction notices.

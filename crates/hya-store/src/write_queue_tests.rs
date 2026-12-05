@@ -514,10 +514,7 @@ async fn queued_sessions_share_one_commit_with_interactive_priority() {
     .execute(&mut external)
     .await
     .unwrap();
-    crate::bench::install(&mut store.writer_pool.acquire().await.unwrap(), true, false)
-        .await
-        .unwrap();
-    let before = crate::bench::snapshot();
+    let before = store.write_queue_metrics().unwrap().writer_groups;
     let mut sessions: Vec<_> = (0..BULK_OPS).map(|_| SessionId::new()).collect();
     sessions[3] = sessions[2];
     let mut bulk: Vec<_> = sessions
@@ -557,9 +554,10 @@ async fn queued_sessions_share_one_commit_with_interactive_priority() {
         }
         assert!(store.replay(session).await.unwrap().is_empty());
     }
-    let after = crate::bench::snapshot();
-    assert_eq!(after.transactions - before.transactions, 1);
-    assert_eq!(after.events - before.events, u64::from(BULK_OPS) - 1);
+    assert_eq!(
+        store.write_queue_metrics().unwrap().writer_groups - before,
+        1
+    );
 }
 
 #[tokio::test]
@@ -573,10 +571,7 @@ async fn savepoint_rolls_back_failed_creation_and_cascades_only_to_dependents() 
     .execute(&mut external)
     .await
     .unwrap();
-    crate::bench::install(&mut store.writer_pool.acquire().await.unwrap(), true, false)
-        .await
-        .unwrap();
-    let before = crate::bench::snapshot();
+    let before = store.write_queue_metrics().unwrap().writer_groups;
 
     let parent = SessionId::new();
     let child = SessionId::new();
@@ -632,12 +627,9 @@ async fn savepoint_rolls_back_failed_creation_and_cascades_only_to_dependents() 
             .unwrap();
     assert!(!child_materialized);
     assert_eq!(store.health(), StoreHealth::Healthy);
-    let after = crate::bench::snapshot();
-    assert_eq!(after.transactions - before.transactions, 1);
-    assert_eq!(after.events - before.events, 1);
     assert_eq!(
-        after.bytes - before.bytes,
-        serde_json::to_string(&other[0].event).unwrap().len() as u64
+        store.write_queue_metrics().unwrap().writer_groups - before,
+        1
     );
 }
 
@@ -730,28 +722,22 @@ async fn ambiguous_commit_verifies_landed_prefix_and_replays_suffix() {
 }
 
 #[tokio::test]
-async fn full_append_group_uses_one_insert_and_counts_each_payload() {
+async fn full_append_group_uses_one_writer_group() {
     let (_db, store, _) = Db::open_with_ops(WRITE_TIMEOUT, MAX_GROUP_OPS as u16).await;
-    crate::bench::install(&mut store.writer_pool.acquire().await.unwrap(), true, false)
-        .await
-        .unwrap();
-    let before = crate::bench::snapshot();
-    let mut bytes = 0;
+    let before = store.write_queue_metrics().unwrap().writer_groups;
     let submissions = (0..MAX_GROUP_OPS).map(|i| {
         let session = SessionId::new();
         let events = title(session, format!("L'été's title {i}"));
-        bytes += serde_json::to_string(&events[0]).unwrap().len() as u64;
         store.append_events(session, events)
     });
     let envelopes = tokio::task::unconstrained(futures::future::join_all(submissions)).await;
     for (i, result) in envelopes.into_iter().enumerate() {
         assert_eq!(result.unwrap()[0].seq, EventSeq(i as u64 + 1));
     }
-    let after = crate::bench::snapshot();
-    assert_eq!(after.statements - before.statements, 3);
-    assert_eq!(after.transactions - before.transactions, 1);
-    assert_eq!(after.events - before.events, MAX_GROUP_OPS as u64);
-    assert_eq!(after.bytes - before.bytes, bytes);
+    assert_eq!(
+        store.write_queue_metrics().unwrap().writer_groups - before,
+        1
+    );
 }
 
 #[tokio::test]
@@ -1560,10 +1546,6 @@ async fn alternating_appends_share_one_commit_across_a_rejected_guard() {
     let session = SessionId::new();
     let other = SessionId::new();
     let queue = store.write_queue.as_ref().unwrap();
-    crate::bench::install(&mut store.writer_pool.acquire().await.unwrap(), true, false)
-        .await
-        .unwrap();
-    let commits = crate::bench::snapshot().transactions;
     let before = queue.metrics();
     lock(&mut external).await;
     let mut head = Box::pin(store.append_events(other, title(other, "head".into())));
@@ -1611,7 +1593,6 @@ async fn alternating_appends_share_one_commit_across_a_rejected_guard() {
         envelopes.iter().map(|env| env.seq.0).collect::<Vec<_>>(),
         [2, 3, 4, 5]
     );
-    assert_eq!(crate::bench::snapshot().transactions - commits, 2);
     assert_eq!(queue.metrics().writer_groups - before.writer_groups, 2);
     assert_eq!(store.replay(session).await.unwrap(), envelopes);
     let mut expected = Projection::default();
@@ -2009,58 +1990,6 @@ mod projection_contention {
             assert_eq!(held.session.messages.len(), messages + 1);
             assert_eq!(held.extensions.len(), 4);
         }
-    }
-
-    #[tokio::test]
-    #[ignore = "wall-clock benchmark; run this test alone"]
-    async fn projection_miss_lock_timing() {
-        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
-        let queue = store.write_queue.as_ref().unwrap();
-        let session = SessionId::new();
-        store
-            .append_events(session, title(session, "base".into()))
-            .await
-            .unwrap();
-        let base = store.read_projection_shared(session).await.unwrap();
-        let mut tx = store.begin_transaction().await.unwrap();
-        for _ in 0..512 {
-            crate::append_event_in_transaction(
-                &mut tx,
-                session,
-                title(session, "tail".repeat(32)).remove(0),
-            )
-            .await
-            .unwrap();
-        }
-        tx.commit().await.unwrap();
-        let mut conn = store.read_pool.acquire().await.unwrap();
-        let phase = hya_domain::bench::phase::FOLD_LOCKED;
-        hya_domain::bench::phase::set_enabled(true);
-        for _ in 0..5 {
-            let mut times = Vec::new();
-            for _ in 0..21 {
-                queue.0.0.projections.remove_all([session]);
-                let before = hya_domain::bench::phase::snapshot()[phase].1;
-                let snapshot = queue.begin_fold();
-                let prepared =
-                    crate::projection_cache::fold(&mut conn, session, Some(Arc::clone(&base)))
-                        .await
-                        .unwrap();
-                let _ = queue.finish_fold(session, snapshot, prepared, 0, 0);
-                times.push(hya_domain::bench::phase::snapshot()[phase].1 - before);
-            }
-            times.sort_unstable();
-            eprintln!(
-                "miss locked ns min/median/max={}/{}/{}",
-                times[0], times[10], times[20]
-            );
-            assert!(
-                times[10] < 2_000,
-                "median miss queue lock hold was {} ns",
-                times[10]
-            );
-        }
-        hya_domain::bench::phase::set_enabled(false);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

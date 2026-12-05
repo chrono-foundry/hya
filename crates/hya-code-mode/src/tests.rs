@@ -217,9 +217,12 @@ fn contains(text: &str, expected: &str) {
 }
 
 fn judge_config() -> JudgeConfig {
-    parse_judge_yaml_str("judge: {api_key: test-key}")
-        .unwrap()
-        .unwrap()
+    JudgeConfig {
+        endpoint: JudgeConfig::DEFAULT_ENDPOINT.into(),
+        model: JudgeConfig::DEFAULT_MODEL.into(),
+        api_key: secrecy::SecretString::new("test-key".into()),
+        timeout_ms: JudgeConfig::DEFAULT_TIMEOUT_MS,
+    }
 }
 
 fn questions() -> Value {
@@ -918,39 +921,6 @@ async fn wrong_input_form_combinations_identify_all_four_forms() {
 
 // Judge configuration and Jev classification
 
-#[test]
-fn validates_judge_configuration() {
-    assert!(parse_judge_yaml_str("{}").unwrap().is_none());
-    let config = judge_config();
-    assert_eq!(config.endpoint, "https://api.typesafe.ai/v1/systemone");
-    assert_eq!(config.model, "jev-1.14.0");
-    assert_eq!(config.api_key.expose_secret(), "test-key");
-    assert_eq!(config.timeout_ms, 20_000);
-    let dir = tempfile::tempdir().unwrap();
-    let key = dir.path().join("key");
-    std::fs::write(&key, "from-file\n").unwrap();
-    let config = parse_judge_yaml_str(&format!(
-        "judge:\n  api_key_file: {}\n  model: fake/judge\n  timeout_ms: 123",
-        key.display()
-    ))
-    .unwrap()
-    .unwrap();
-    assert_eq!(config.api_key.expose_secret(), "from-file");
-    assert_eq!(config.model, "fake/judge");
-    assert_eq!(config.timeout_ms, 123);
-    for raw in [
-        "null",
-        "judge: {}",
-        "judge: {api_key: a, api_key_file: /b}",
-        "judge: {api_key_file: relative}",
-        "judge: {api_key: ' '}",
-        "judge: {api_key: x, typo: 1}",
-        "judge: {api_key: x, timeout_ms: 0}",
-    ] {
-        assert!(parse_judge_yaml_str(raw).is_err(), "{raw}");
-    }
-}
-
 #[tokio::test]
 async fn builds_jev_request_and_parses_bool_choice_and_score_answers() {
     let transport = Transport(|config: JudgeConfig, body: Value, _| async move {
@@ -1474,49 +1444,6 @@ async fn wrapper_cannot_be_closed_by_user_source() {
     contains(&report, "made no call");
     assert!(!report.contains("\noutside\n"));
     assert!(fixture.host.methods().is_empty());
-}
-
-#[test]
-fn legacy_yaml_logs_deprecation_for_the_first_config_with_a_judge() {
-    use std::io::Write;
-
-    #[derive(Clone)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Log {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(buf)
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.yml");
-    let empty = dir.path().join("empty.yml");
-    std::fs::write(&empty, "{}").unwrap();
-    std::fs::write(&path, "judge: {api_key: secret-test-key}").unwrap();
-    let bytes = Arc::new(Mutex::new(Vec::new()));
-    let captured = bytes.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || Log(captured.clone()))
-        .finish();
-    let (loaded, config) = tracing::subscriber::with_default(subscriber, || {
-        load_legacy_judge_yaml(&[dir.path().join("not-found.yml"), empty, path.clone()])
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(loaded, path);
-    assert_eq!(config.api_key.expose_secret(), "secret-test-key");
-    let warning = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-    contains(&warning, "WARN");
-    contains(&warning, "config.yml is deprecated");
-    contains(&warning, "[tools.code.judge]");
-    assert!(!warning.contains("secret-test-key"));
 }
 
 #[tokio::test]

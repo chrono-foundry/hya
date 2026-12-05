@@ -594,28 +594,12 @@ models = ["claude-opus"]
 }
 
 #[test]
-fn config_flag_overrides_environment_and_legacy_default() -> TestResult {
+fn config_flag_overrides_environment() -> TestResult {
     let scratch = Scratch::new("hya-config-selection")?;
     let root = &scratch.0;
     let default_dir = root.join("config/hya");
-    fs::create_dir_all(&default_dir)?;
-    fs::write(default_dir.join("config.yaml"), "schema_version: 2\n")?;
     let env_config = root.join("env.toml");
     fs::write(&env_config, "schema_version = 2\n")?;
-
-    let legacy = scratch
-        .hya()
-        .env_remove("HYA_CONFIG")
-        .args(["--bare", "model", "list"])
-        .output()?;
-    let err = combined_text(&legacy);
-    assert!(
-        !legacy.status.success()
-            && err.contains("config.yaml")
-            && err.contains("hya-migration run"),
-        "{err}"
-    );
-    assert!(!default_dir.join("config.toml").exists());
 
     let from_env = scratch
         .hya()

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hya_domain::{MessageId, ModelRef, SessionId, ToolCallId};
@@ -155,7 +155,6 @@ pub struct SessionEngine {
     session_permissions: Arc<permissions::SessionPermissions>,
     interaction: InteractionPlane,
     service_leases: Arc<crate::service_activity::ServiceActivity>,
-    native_services: Arc<RwLock<Vec<Arc<dyn hya_tool::host_runtime::NativeService>>>>,
     /// Spilled tool-output artifact store carried to every tool call.
     artifacts: ArtifactPlane,
     bus: EventBus,
@@ -231,7 +230,6 @@ impl SessionEngine {
             session_permissions,
             interaction,
             service_leases: Arc::default(),
-            native_services: Arc::new(RwLock::new(Vec::new())),
             artifacts,
             bus,
             token_accounting: TokenAccounting::default(),
@@ -480,18 +478,6 @@ impl SessionEngine {
         self
     }
 
-    /// Register started ABI v2 [`NativeService`](hya_tool::host_runtime::NativeService) instances
-    /// so session busy, cancellation, and delete-idle coordination include them.
-    pub fn register_native_services(
-        &self,
-        services: Vec<Arc<dyn hya_tool::host_runtime::NativeService>>,
-    ) {
-        self.native_services
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(services);
-    }
-
     /// Hold a busy reference from acquisition until the service releases it.
     ///
     /// # Errors
@@ -508,20 +494,10 @@ impl SessionEngine {
             .with_bundle_work(work))
     }
 
-    /// Query only services on the legacy pull interface.
-    #[must_use]
-    pub(crate) fn has_legacy_service_work(&self, session: SessionId) -> bool {
-        self.native_services
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|service| service.is_session_busy(session))
-    }
-
-    /// Probe activity reported by native services (push leases or legacy pull) without counting host leases.
+    /// Probe activity reported by native services without counting host leases.
     #[must_use]
     pub(crate) fn has_native_service_work(&self, session: SessionId) -> bool {
-        self.service_leases.contains(session) || self.has_legacy_service_work(session)
+        self.service_leases.contains(session)
     }
 
     /// Return `true` if a host lease or any registered native service owns active background work on `session`.
@@ -539,51 +515,17 @@ impl SessionEngine {
     }
 
     /// Snapshot sessions with an active engine turn or native service run.
-    ///
-    /// Native services expose per-session checks, so recovering after a
-    /// missed notification checks both acknowledged and persisted sessions.
-    /// The second result is false when the disk listing failed. The first
-    /// still includes known active sessions and callers can retry the scan.
     pub async fn active_sessions(&self) -> (Vec<SessionId>, bool) {
-        let has_services = !self
-            .native_services
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty();
         let mut active = self.admitted_scope_sessions();
-        let mut complete = true;
-        if has_services {
-            let mut candidates = self.store.in_memory_session_ids();
-            match self.store.list_sessions().await {
-                Ok(sessions) => candidates.extend(sessions.into_iter().map(|info| info.session)),
-                Err(error) => {
-                    tracing::warn!(%error, "could not list persisted sessions for busy resync");
-                    complete = false;
-                }
-            }
-            active.extend(
-                candidates
-                    .into_iter()
-                    .filter(|&session| self.has_legacy_service_work(session)),
-            );
-        }
         active.extend(self.service_leases.sessions());
         active.extend(self.turn_gate.active_sessions());
-        (active.into_iter().collect(), complete)
+        (active.into_iter().collect(), true)
     }
 
     /// Cancel active background work on `session` across all registered native services.
     #[must_use]
     pub async fn cancel_service_work(&self, session: SessionId) -> bool {
-        let services = self
-            .native_services
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         let mut cancelled = self.cancel_admitted_scope_work(session);
-        for service in services {
-            cancelled |= service.cancel_session(session);
-        }
         for result in futures::future::join_all(
             self.runtime
                 .push_services()
@@ -614,27 +556,7 @@ impl SessionEngine {
                 .await
                 .map_err(|error| CoreError::Invalid(error.to_string()))?;
         }
-        self.wait_legacy_service_work_idle(session).await?;
         self.service_leases.wait_idle(session).await;
-        Ok(())
-    }
-
-    /// Wait for services on the legacy pull interface only.
-    pub(crate) async fn wait_legacy_service_work_idle(
-        &self,
-        session: SessionId,
-    ) -> Result<(), CoreError> {
-        let services = self
-            .native_services
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        for service in services {
-            service
-                .wait_session_idle(session)
-                .await
-                .map_err(|error| CoreError::Invalid(error.to_string()))?;
-        }
         Ok(())
     }
 

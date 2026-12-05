@@ -22,9 +22,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use trace::{Report, RunLog};
 
-pub use judge::{
-    JudgeConfig, JudgeSource, JudgeTransport, load_legacy_judge_yaml, parse_judge_yaml_str,
-};
+pub use judge::{JudgeConfig, JudgeSource, JudgeTransport};
 
 /// Registered tool name for native Code Mode.
 pub const TOOL_NAME: &str = "code-mode__run";

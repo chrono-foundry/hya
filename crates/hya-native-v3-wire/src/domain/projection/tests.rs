@@ -639,38 +639,6 @@ mod usage_fold_tests {
     }
 
     #[test]
-    fn legacy_message_sums_fold_as_unattributed_with_unknown_thinking() {
-        let session = SessionId::new();
-        let message = MessageId::new();
-        let empty = MessageId::new();
-        let legacy_json = serde_json::json!({
-            "type": "message_finished",
-            "session": session,
-            "message": message,
-            "role": "assistant",
-            "finish": "stop",
-            "tokens": {"input": 40, "output": 12, "reasoning": 5, "cache_read": 8, "cache_write": 0}
-        });
-        let legacy: Event = serde_json::from_value(legacy_json).unwrap();
-        let log = envs(vec![
-            created(session),
-            started(session, message),
-            legacy,
-            started(session, empty),
-            finished(session, empty, None),
-        ]);
-        let usage = Projection::from_events(&log).session.usage;
-        let totals = usage.by_model[&ModelRef::new(UNATTRIBUTED_MODEL)];
-        assert_eq!(totals.legacy_messages, 1);
-        assert_eq!(totals.rounds, 0);
-        assert_eq!(
-            (totals.input, totals.cache_read, totals.output),
-            (40, 8, 12)
-        );
-        assert_eq!(usage.by_model.len(), 1);
-    }
-
-    #[test]
     fn forked_copies_do_not_count_the_source_usage() {
         let session = SessionId::new();
         let copied = MessageId::new();

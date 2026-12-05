@@ -100,21 +100,6 @@ impl AuthCredential {
         !matches!(self, Self::SignedOut(_))
     }
 
-    fn reject_retired_oauth(&self, provider: &str) -> io::Result<()> {
-        let oauth_type = match self {
-            Self::OAuth(credential) => &credential.oauth_type,
-            Self::SignedOut(account) => &account.oauth_type,
-            Self::Api { .. } => return Ok(()),
-        };
-        if oauth_type == "openai-codex" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                crate::app::oauth::legacy_codex_hint(provider),
-            ));
-        }
-        Ok(())
-    }
-
     /// Bearer material currently usable for HTTP Authorization, or empty after sign-out.
     #[must_use]
     pub fn access_token(&self) -> &str {
@@ -735,7 +720,6 @@ impl CachedAuth {
             let snapshot = self.snapshot(force)?;
             let entry = snapshot.credential(provider)?;
             let Some(entry) = entry else { return Ok(None) };
-            entry.credential.reject_retired_oauth(provider)?;
             match &entry.credential {
                 AuthCredential::SignedOut(account) => {
                     return Err(io::Error::new(
@@ -849,9 +833,6 @@ impl JsonFileCredentialStore {
             .remove(provider)
             .map(|saved| saved.active().clone().into_credential())
             .transpose()?;
-        if let Some(credential) = &credential {
-            credential.reject_retired_oauth(provider)?;
-        }
         Ok(credential)
     }
 
@@ -1021,11 +1002,7 @@ impl JsonFileCredentialStore {
                     account.hint(provider, id),
                 ));
             }
-            Some(credential) => {
-                credential
-                    .clone()
-                    .into_credential()?
-                    .reject_retired_oauth(provider)?;
+            Some(_) => {
                 saved.active = id;
             }
             None => return Ok(false),

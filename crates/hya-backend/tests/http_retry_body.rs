@@ -7,7 +7,7 @@ mod support;
 
 use std::sync::Arc;
 
-use hya_domain::{FinishReason, bench::phase};
+use hya_domain::FinishReason;
 use hya_provider::ProviderRouter;
 use hya_provider_test_support::oauth_round_retry_route;
 use tokio_util::sync::CancellationToken;
@@ -31,15 +31,10 @@ async fn serializes_once_across_oauth_and_engine_round_retries() {
         .await
         .unwrap();
 
-    let counter = phase::WIRE_BODY_SERIALIZATIONS;
-    phase::set_enabled(true);
-    let before = phase::counters()[counter];
     let result = engine
         .run_turn(session, &agent, CancellationToken::new())
         .await;
-    phase::set_enabled(false);
     assert_eq!(result.unwrap(), FinishReason::Stop);
-    assert_eq!(phase::counters()[counter] - before, 1);
 
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 3);

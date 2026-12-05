@@ -1369,8 +1369,6 @@ fn row_seq(row: &SqliteRow) -> Result<u64, StoreError> {
 fn decode_row(row: &SqliteRow, session: SessionId) -> Result<Envelope, StoreError> {
     let ts_millis: i64 = row.try_get("ts")?;
     let payload: &str = row.try_get("payload")?;
-    hya_domain::bench::phase::count(hya_domain::bench::phase::ROWS, 1);
-    hya_domain::bench::phase::count(hya_domain::bench::phase::ROW_BYTES, payload.len() as u64);
     let event = crate::decode_event(payload, session, row_seq(row)? as i64)?;
     Ok(Envelope {
         seq: EventSeq(row_seq(row)?),
@@ -1401,10 +1399,6 @@ pub(crate) async fn load_snapshot(
     }
     let last_seq: i64 = row.try_get("last_seq")?;
     let payload: &[u8] = row.try_get("payload")?;
-    hya_domain::bench::phase::count(
-        hya_domain::bench::phase::SNAPSHOT_BYTES,
-        payload.len() as u64,
-    );
     match Projection::decode_snapshot_with(payload, expected_signature) {
         Ok(projection) if seq_param(projection.last_seq) == last_seq => Ok(Some(projection)),
         Ok(_) => Ok(None),

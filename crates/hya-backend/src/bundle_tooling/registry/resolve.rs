@@ -235,18 +235,6 @@ fn select_artifact<'a>(
     let mut incompatible_v3 = None;
     for artifact in &release.artifacts {
         let major = artifact.major();
-        if manifest.schema_version == 1 && major == Some(hya_tool_loader::ABI_VERSION_V3) {
-            continue;
-        }
-        anyhow::ensure!(
-            artifact
-                .abi_major
-                .zip(artifact.abi_version)
-                .is_none_or(|(major, legacy)| major == legacy),
-            "conflicting ABI majors for {}@{}",
-            manifest.id,
-            release.version
-        );
         if major == Some(hya_tool_loader::ABI_VERSION_V3) {
             anyhow::ensure!(
                 manifest.schema_version == 2
@@ -555,8 +543,7 @@ mod tests {
         target.allow_v3 = true;
         let v2 = RegistryArtifact {
             target: target.target.clone(),
-            abi_version: Some(2),
-            abi_major: None,
+            abi_major: Some(2),
             native_v3: Default::default(),
             abi_digest: Some("0".repeat(64)),
             filename: "v2.hyabundle".into(),
@@ -566,7 +553,6 @@ mod tests {
             sigstore_bundle_url: None,
         };
         let v3 = RegistryArtifact {
-            abi_version: None,
             abi_major: Some(3),
             abi_digest: None,
             filename: "v3.hyabundle".into(),
@@ -591,11 +577,6 @@ mod tests {
         };
 
         assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(3));
-        manifest.schema_version = 1;
-        manifest.versions[0].artifacts[1].abi_version = Some(3);
-        manifest.versions[0].artifacts[1].abi_major = None;
-        assert!(select(&manifest, None, &target).is_err());
-        manifest.schema_version = 2;
         manifest.versions[0].artifacts.reverse();
         assert_eq!(select(&manifest, None, &target).unwrap().1.major(), Some(3));
         target.allow_v3 = false;

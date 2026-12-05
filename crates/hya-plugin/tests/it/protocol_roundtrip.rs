@@ -1,14 +1,12 @@
 //! Integration tests for `hya-plugin`: protocol roundtrip.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-#![allow(deprecated, reason = "exercise legacy adapter contributions")]
 
 use hya_domain::{Envelope, Event, EventSeq, MessageId, Role, SessionId, ToolCallId};
 use hya_plugin::PluginError;
 use hya_plugin::messages::{
     EventNotificationParams, HookName, HookRegistration, InitializeResult, PluginContributionSet,
     PluginInfo, PluginKindWire, SkillContribution, ToolCallParams, ToolCallReply, ToolInfo,
-    WorkspaceAdapterInfo,
 };
 use hya_plugin::protocol::{Frame, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
 use serde_json::json;
@@ -148,11 +146,6 @@ fn initialize_result_roundtrip() {
                 input_schema: json!({"type": "object"}),
             }],
             skills: Vec::new(),
-            workspace_adapters: vec![WorkspaceAdapterInfo {
-                r#type: "folder".into(),
-                name: "Folder".into(),
-                description: "Local folder workspace".into(),
-            }],
             apis: vec![hya_plugin::messages::ApiInfo {
                 name: "usage".into(),
                 description: "Token usage".into(),
@@ -184,7 +177,6 @@ fn initialize_result_roundtrips_skill_contribution() {
                 content: "test".into(),
                 digest: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
             }],
-            workspace_adapters: Vec::new(),
             apis: Vec::new(),
         },
     };

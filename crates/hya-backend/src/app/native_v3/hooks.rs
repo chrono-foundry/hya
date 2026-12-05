@@ -299,11 +299,6 @@ impl Hook {
         for row in &descriptor.interests {
             let point = resolve_point(row)?;
             let builtin = HookPoint::from_name(point);
-            if builtin == Some(HookPoint::ModelStreamPermit) {
-                return Err(bad(
-                    "model.stream.permit uses the StreamGovernor policy RPC",
-                ));
-            }
             let custom = point
                 .split_once(':')
                 .is_some_and(|(owner, local)| owner == bundle && !local.is_empty());
@@ -683,7 +678,6 @@ fn wire_point(point: HookPoint) -> b::HookPoint {
         PermissionAsk,
         PermissionApprove,
         EventObserve,
-        ModelStreamPermit,
         TurnStop,
         SessionClose,
         HeadlessRun,

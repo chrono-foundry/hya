@@ -535,7 +535,6 @@ impl CompletionBatch {
         completion: tokio::sync::OwnedMutexGuard<()>,
         cancel: &CancellationToken,
     ) -> Result<(), CoreError> {
-        let emit_t = hya_domain::bench::phase::start();
         engine
             .publish_tool_results(
                 actor_claim,
@@ -548,7 +547,6 @@ impl CompletionBatch {
                 cancel,
             )
             .await?;
-        hya_domain::bench::phase::end(hya_domain::bench::phase::EMIT_RESULT, emit_t);
         Ok(())
     }
 }
@@ -1006,7 +1004,6 @@ impl TurnToolGate<'_> {
             })
             .collect();
         if !batch.is_empty() {
-            let perm_t = hya_domain::bench::phase::start();
             let permission = self
                 .ctx
                 .engine
@@ -1054,7 +1051,6 @@ impl TurnToolGate<'_> {
             }
             step.permission = Some(permission);
             step.generation = generation;
-            hya_domain::bench::phase::end(hya_domain::bench::phase::PERMISSION, perm_t);
         }
         step.activation_hooks = activation_hooks;
         step.tool_hooks = tool_hooks;
@@ -1832,23 +1828,15 @@ impl TurnToolGate<'_> {
                         {
                             Err(error)
                         }
-                        None => {
-                            let perm_t = hya_domain::bench::phase::start();
-                            let authorized = tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => Err(ToolError::Cancelled),
-                                result = step.authorize(
-                                    batch_invocation(tc.call, resolved, invocation, own_call, &tc.input),
-                                    binding.workdir(), &engine.workspace_watches, message,
-                                    &mut approval, &mut consent, &mut deferred, &mut actual,
-                                ) => result,
-                            };
-                            hya_domain::bench::phase::end(
-                                hya_domain::bench::phase::PERMISSION,
-                                perm_t,
-                            );
-                            authorized
-                        }
+                        None => tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => Err(ToolError::Cancelled),
+                            result = step.authorize(
+                                batch_invocation(tc.call, resolved, invocation, own_call, &tc.input),
+                                binding.workdir(), &engine.workspace_watches, message,
+                                &mut approval, &mut consent, &mut deferred, &mut actual,
+                            ) => result,
+                        },
                     };
                     let result = match authorized {
                         Ok((
@@ -2006,7 +1994,6 @@ impl TurnToolGate<'_> {
                                         Err(error) => break Err(error),
                                     }
                                 }
-                                let cap_t = hya_domain::bench::phase::start();
                                 let name = resolved.tool.name();
                                 let shell = matches!(name, "bash" | "shell");
                                 let exclusive_shell = shell
@@ -2047,10 +2034,6 @@ impl TurnToolGate<'_> {
                                     capture_reported_writes(&mut capture, &ctx, &reported.writes)
                                         .await;
                                 }
-                                hya_domain::bench::phase::end(
-                                    hya_domain::bench::phase::FILE_CAPTURE,
-                                    cap_t,
-                                );
                                 engine.validate_actor_claim(actor_claim).await?;
                                 if paths.as_ref().is_some_and(|paths| {
                                     !paths.is_current(
@@ -2101,7 +2084,6 @@ impl TurnToolGate<'_> {
                                                     std::sync::PoisonError::into_inner,
                                                 ) = Arc::downgrade(held);
                                             }
-                                            let exec_t = hya_domain::bench::phase::start();
                                             let body = staged_guard.scope(execute_body(
                                                 permission,
                                                 resolved,
@@ -2127,10 +2109,6 @@ impl TurnToolGate<'_> {
                                             leaf.lock()
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                                 .take();
-                                            hya_domain::bench::phase::end(
-                                                hya_domain::bench::phase::EXECUTE,
-                                                exec_t,
-                                            );
                                             result
                                         },
                                     )
@@ -2471,20 +2449,17 @@ impl TurnToolGate<'_> {
         let mut bash_capture = None;
         let (blobs, changed, stamps) = match file_capture {
             CompletionCapture::Bash(capture, call) => {
-                let cap_t = hya_domain::bench::phase::start();
                 capture_wave.checkpoint = None;
                 let captured = capture.snapshot(call, &mut capture_wave.budget).await?;
-                hya_domain::bench::phase::end(hya_domain::bench::phase::FILE_CAPTURE, cap_t);
                 bash_capture = Some(capture);
                 captured
             }
             CompletionCapture::Before(before, call) => {
-                let cap_t = hya_domain::bench::phase::start();
                 // Ordered after-hooks run between receipts and can touch the workspace.
                 if after_hooks.is_some() {
                     capture_wave.checkpoint = None;
                 }
-                let captured = Box::pin(before.finish_in_wave(
+                Box::pin(before.finish_in_wave(
                     &engine.store,
                     session,
                     message,
@@ -2494,9 +2469,7 @@ impl TurnToolGate<'_> {
                     &mut capture_wave.budget,
                     &mut capture_wave.checkpoint,
                 ))
-                .await?;
-                hya_domain::bench::phase::end(hya_domain::bench::phase::FILE_CAPTURE, cap_t);
-                captured
+                .await?
             }
         };
         let mut events: Vec<_> = changed.into_iter().collect();

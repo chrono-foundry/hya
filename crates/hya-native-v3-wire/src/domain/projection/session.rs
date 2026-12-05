@@ -500,26 +500,10 @@ impl Projection {
         tokens: &Option<TokenUsage>,
         cause: &Option<FinishCause>,
     ) {
-        let forked = self.session.forked_from.is_some();
-        let mut legacy = None;
         if let Some(m) = self.message_mut(*message) {
-            // Legacy fallback: a message with no per-round records
-            // (a log written before `UsageRecorded`) contributes its
-            // sum once, unattributed. A fork's copies never count.
-            if let Some(sum) = tokens
-                && !sum.is_zero()
-                && m.usage.is_none()
-                && m.tokens.is_none()
-                && !forked
-            {
-                legacy = Some(*sum);
-            }
             m.finish = Some(*finish);
             m.cause = *cause;
             m.tokens = *tokens;
-        }
-        if let Some(sum) = legacy {
-            self.session.usage.record_legacy(&sum);
         }
     }
 
@@ -709,7 +693,6 @@ impl Projection {
         if let Some(PartProjection::Tool { name, state, .. }) = find_part(self, *message, *part) {
             let input = tool_input(state);
             let mut added = 0;
-            let legacy = crate::domain::todo::legacy_result(name.as_str(), output);
             if name.as_str() == crate::domain::context::TODO_TOOL && output.is_string() {
                 // A successful batch consumes an id for every add, even when
                 // another op in the same batch removes the added row.
@@ -726,9 +709,6 @@ impl Projection {
                 time_ms: *time_ms,
             };
             self.session.todo_last_id += added;
-            if let Some(items) = legacy {
-                self.replace_todos(items);
-            }
         }
     }
 

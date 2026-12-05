@@ -265,52 +265,6 @@ async fn wait_timeout_and_cancellation_match_over_http_and_grpc() {
     app.shutdown().await;
 }
 
-struct HeldContinuation {
-    entered: Notify,
-    finished: tokio_util::sync::CancellationToken,
-}
-
-impl hya_tool::host_runtime::NativeService for HeldContinuation {
-    fn id(&self) -> &str {
-        "held-continuation"
-    }
-
-    fn start<'a>(
-        &'a self,
-        _: Arc<dyn hya_tool::host_runtime::HostRuntime>,
-    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn health<'a>(&'a self) -> BoxFuture<'a, hya_tool::host_runtime::ServiceHealth> {
-        Box::pin(async move { hya_tool::host_runtime::ServiceHealth::healthy("ready") })
-    }
-
-    fn is_session_busy(&self, _: SessionId) -> bool {
-        !self.finished.is_cancelled()
-    }
-
-    fn cancel_session(&self, _: SessionId) -> bool {
-        self.finished.cancel();
-        true
-    }
-
-    fn wait_session_idle<'a>(
-        &'a self,
-        _: SessionId,
-    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
-        Box::pin(async move {
-            self.entered.notify_one();
-            self.finished.cancelled().await;
-            Ok(())
-        })
-    }
-}
-
 #[tokio::test]
 async fn wait_survives_run_release_and_two_continuation_wakes() {
     use hya_provider_test_support::{FakeProvider, FakeStep};
@@ -346,11 +300,7 @@ async fn wait_survives_run_release_and_two_continuation_wakes() {
         .unwrap();
     let run = st.start_run(session).unwrap();
     let completion = run.admitted(prompt);
-    let service = Arc::new(HeldContinuation {
-        entered: Notify::new(),
-        finished: Default::default(),
-    });
-    st.engine.register_native_services(vec![service.clone()]);
+    let service_lease = st.engine.acquire_service_lease(session).await.unwrap();
     let producer = complete_prompt_turn(
         &st,
         session,
@@ -365,7 +315,6 @@ async fn wait_survives_run_release_and_two_continuation_wakes() {
 
     let ((), setup_reads) = count_projection_reads(async {
         assert!(futures::poll!(&mut producer).is_pending());
-        service.entered.notified().await;
         assert!(!st.runs.is_busy(session));
         assert!(futures::poll!(&mut late).is_pending());
     })
@@ -390,7 +339,7 @@ async fn wait_survives_run_release_and_two_continuation_wakes() {
     }
     let lease = st.engine.try_begin_turn(session).unwrap();
     let (info, reads) = count_projection_reads(async {
-        service.finished.cancel();
+        drop(service_lease);
         assert!(futures::poll!(&mut producer).is_pending());
         drop(lease);
         producer.await;
@@ -405,102 +354,6 @@ async fn wait_survives_run_release_and_two_continuation_wakes() {
     assert_eq!(reads, 1);
     assert_eq!(historical, info);
     app.shutdown().await;
-}
-
-struct HandoffOnIdleCheck {
-    engine: std::sync::Weak<SessionEngine>,
-    checks: std::sync::atomic::AtomicUsize,
-    lease: std::sync::Mutex<Option<hya_engine::TurnLease>>,
-    release_inline: bool,
-}
-
-impl hya_tool::host_runtime::NativeService for HandoffOnIdleCheck {
-    fn id(&self) -> &str {
-        "handoff-on-idle-check"
-    }
-
-    fn start<'a>(
-        &'a self,
-        _: Arc<dyn hya_tool::host_runtime::HostRuntime>,
-    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn health<'a>(&'a self) -> BoxFuture<'a, hya_tool::host_runtime::ServiceHealth> {
-        Box::pin(async move { hya_tool::host_runtime::ServiceHealth::healthy("ready") })
-    }
-
-    fn is_session_busy(&self, session: SessionId) -> bool {
-        use std::sync::atomic::Ordering::Relaxed;
-        match self.checks.fetch_add(1, Relaxed) {
-            0 => true,
-            1 => {
-                // The producer has sampled engine idle and is checking the
-                // service flag. Acquire the next lease before clearing it.
-                let lease = self
-                    .engine
-                    .upgrade()
-                    .unwrap()
-                    .try_begin_turn(session)
-                    .unwrap();
-                if !self.release_inline {
-                    *self.lease.lock().unwrap() = Some(lease);
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-}
-
-#[tokio::test]
-async fn wait_rechecks_idle_after_service_hands_off_to_an_engine_lease() {
-    use std::sync::atomic::Ordering::Relaxed;
-
-    for release_inline in [false, true] {
-        let (app, st, _, session) = fixture().await;
-        let prompt = MessageId::new();
-        let run = st.start_run(session).unwrap();
-        let completion = run.admitted(prompt);
-        let service = Arc::new(HandoffOnIdleCheck {
-            engine: Arc::downgrade(&st.engine),
-            checks: Default::default(),
-            lease: Default::default(),
-            release_inline,
-        });
-        st.engine.register_native_services(vec![service.clone()]);
-        let producer = complete_prompt_turn(
-            &st,
-            session,
-            prompt,
-            run,
-            completion,
-            st.engine.watch_turn_outcomes(session),
-            Ok(FinishReason::Stop),
-        );
-        let waiter = wait(&st, session, prompt, 1_000);
-        tokio::pin!(producer, waiter);
-        assert!(futures::poll!(&mut waiter).is_pending());
-
-        if release_inline {
-            producer.await;
-        } else {
-            assert!(futures::poll!(&mut producer).is_pending());
-            assert!(st.engine.turn_active(session));
-            assert!(futures::poll!(&mut waiter).is_pending());
-            drop(service.lease.lock().unwrap().take().unwrap());
-            producer.await;
-        }
-
-        // Even a lease released inside the busy check invalidates the snapshot.
-        assert_eq!(service.checks.load(Relaxed), 4);
-        assert_eq!(waiter.await.finish, pb::FinishReason::Stop as i32);
-        app.shutdown().await;
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -674,11 +527,11 @@ async fn deletion_wakes_waiters_and_detaches_a_suspended_producer() {
     let prompt = MessageId::new();
     let run = st.start_run(session).unwrap();
     let completion = run.admitted(prompt);
-    st.engine
-        .register_native_services(vec![Arc::new(HeldContinuation {
-            entered: Notify::new(),
-            finished: Default::default(),
-        })]);
+    let scope_lease = st.engine.admit_session_scope_work(session).await.unwrap();
+    let cancel_task = tokio::spawn(async move {
+        scope_lease.cancellation().cancelled().await;
+        drop(scope_lease);
+    });
     let producer = complete_prompt_turn(
         &st,
         session,
@@ -713,6 +566,7 @@ async fn deletion_wakes_waiters_and_detaches_a_suspended_producer() {
     assert_eq!(error.code, hya_api::error::Code::SessionNotFound);
     let late = wait_turn_info(&st, request()).await.err().unwrap();
     assert_eq!(late.code, hya_api::error::Code::SessionNotFound);
+    cancel_task.await.unwrap();
     app.shutdown().await;
 }
 

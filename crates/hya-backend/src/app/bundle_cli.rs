@@ -493,7 +493,7 @@ fn build_read_only_scope_snapshot(
 }
 
 /// Minimal read-only [`HostRuntime`] backing `database: read` native CLI
-/// commands without booting `SessionEngine` or starting any `NativeService`.
+/// commands without booting `SessionEngine` or starting any native service.
 struct ReadOnlyCliHostRuntime {
     config_file: PathBuf,
     snapshot: ScopeCatalogSnapshot,
