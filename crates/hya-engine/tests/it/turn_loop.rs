@@ -267,6 +267,10 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
                 FakeStep::Finish(FinishReason::Stop),
             ],
             vec![
+                FakeStep::Text("## Changes made\nCompacted first turn".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+            vec![
                 FakeStep::Text("second".into()),
                 FakeStep::Finish(FinishReason::Stop),
             ],
@@ -341,6 +345,7 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     assert!(
         marker_text.starts_with("HYA_COMPACTED_CONTEXT")
             && marker_text.contains("ORIGINAL_PROMPT_0")
+            && marker_text.contains("## Changes made\nCompacted first turn")
     );
     let ids: Vec<_> = proj.session.messages.iter().map(|m| m.id).collect();
     let from_idx = ids.iter().position(|id| *id == from_msg).unwrap();
@@ -348,8 +353,12 @@ async fn kernel_rewrite_persists_and_does_not_repeat_next_turn() {
     assert_eq!(to_idx - from_idx + 1, folded_count as usize);
 
     let requests = provider.requests();
-    assert_eq!(requests.len(), 3);
-    for req in &requests[1..] {
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests[1].tools.is_empty(),
+        "summarizer runs without tools"
+    );
+    for req in &requests[2..] {
         assert!(!format!("{req:?}").contains("detail across the earlier turn"));
     }
 }

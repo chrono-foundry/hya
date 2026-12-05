@@ -50,11 +50,11 @@ Why does the todo list matter? Because even when a huge conversation gets trimme
 
 ## 3. Automatic compaction (when `ctx` hits 80%)
 
-You never have to start a new chat just because the context bar gets full. Before each round, if the conversation uses **more than 80% of the model's context window**, Hya automatically shrinks it in three steps, starting with the gentlest one:
+You never have to start a new chat just because the context bar gets full. Before each round, if the conversation uses **more than 80% of the effective compaction window** (each model's context window capped at 400K tokens by default via `context.compact_max_context`), Hya automatically shrinks it in three steps, starting with the gentlest one:
 
 1. **Step 1 — Shelve old tool outputs (`shake`):** Big file reads and build logs from earlier steps are moved out of the active prompt into local storage (`artifact://...`) and replaced with a one-line note. You still see the full tool outputs in your chat window, and if Hya ever needs one again, it can `read` that `artifact://` link! Usually this drops usage right back down with zero loss of reasoning.
 2. **Step 2 — Provider-native compaction (`remote`):** If the chat is still over 80% and your provider supports native window folding (such as OpenAI Responses / Codex / Grok Build), Hya asks the provider to fold the older history cleanly.
-3. **Step 3 — Clean slate with memory (`Rewrite`):** On providers without native folding (or in `--bare` mode), Hya clears the old back-and-forth steps before the current turn while **keeping all of your user prompts verbatim plus the current `todo` list** at the top of the window. Everything stays saved in your local session log on disk.
+3. **Step 3 — Clean slate with memory (`Rewrite`):** On providers without native folding (or in `--bare` mode), Hya folds earlier steps into a fail-open structured summary and tracked file list, keeping the current step verbatim when it fits alongside **all of your user prompts verbatim plus the current `todo` list** at the top of the window. Everything stays saved in your local session log on disk.
 
 ---
 
@@ -74,9 +74,10 @@ Most people never need to touch these settings. How many recent messages/steps `
 keep_recent = 6
 ```
 
-How Hya measures how full the window is belongs to the core, in `~/.config/hya/config.toml` (env `HYA_TOKEN_ACCOUNTING` wins):
+How Hya measures how full the window is and caps the auto-compaction window belongs to the core, in `~/.config/hya/config.toml` (envs `HYA_TOKEN_ACCOUNTING` and `HYA_COMPACT_MAX_CONTEXT` win):
 
 ```toml
 [context]
-token_accounting = "auto"   # auto | provider | estimate
+token_accounting = "auto"     # auto | provider | estimate
+compact_max_context = 400000  # 0 disables the cap and uses each model's raw max_context
 ```

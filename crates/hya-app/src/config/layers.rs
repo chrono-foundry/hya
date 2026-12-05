@@ -462,6 +462,20 @@ fn apply_environment(report: &mut EffectiveConfigReport) -> anyhow::Result<()> {
             )]),
         );
     }
+    if let Ok(value) = std::env::var("HYA_COMPACT_MAX_CONTEXT")
+        && let Ok(parsed) = value.trim().parse::<u32>()
+    {
+        add(
+            "HYA_COMPACT_MAX_CONTEXT",
+            toml::Table::from_iter([(
+                "context".into(),
+                toml::Value::Table(toml::Table::from_iter([(
+                    "compact_max_context".into(),
+                    toml::Value::Integer(i64::from(parsed)),
+                )])),
+            )]),
+        );
+    }
     for (env, key, minimum) in [
         ("HYA_PROVIDER_RETRY_MAX_ATTEMPTS", "max_attempts", 0),
         ("HYA_PROVIDER_RETRY_BACKOFF_BASE_MS", "backoff_base_ms", 1),

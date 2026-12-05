@@ -40,7 +40,11 @@ pub fn render_todos(items: &[TodoItem]) -> String {
 
 const NO_CRITERIA: &str = "No todo list is recorded. Use the todo tool now to record this task's completion criteria, each a checkable end state, with its current status; the list is kept verbatim through later rewrites.";
 
-const KEPT_RESULTS: &str = "Results recorded in this list are still valid: do not redo that work. Record each further result in the list as you obtain it.";
+const KEPT_RESULTS: &str = "Completed items below stand: do not redo them unless a tool result contradicts one. Record further results in the list as you obtain them.";
+
+/// Historical [`KEPT_RESULTS`] text still stripped by [`without_marker_criteria`]
+/// when reading markers logged before the wording update.
+const LEGACY_KEPT_RESULTS: &str = "Results recorded in this list are still valid: do not redo that work. Record each further result in the list as you obtain it.";
 
 /// The goal section of a rewrite or compaction marker: the list verbatim, or,
 /// when none is recorded, a request to record it now.
@@ -66,6 +70,7 @@ pub fn without_marker_criteria(body: &str) -> &str {
     .map_or(body, |at| {
         let kept = &body[..at];
         kept.strip_suffix(KEPT_RESULTS)
+            .or_else(|| kept.strip_suffix(LEGACY_KEPT_RESULTS))
             .and_then(|rest| rest.strip_suffix("\n\n"))
             .unwrap_or(kept)
     })

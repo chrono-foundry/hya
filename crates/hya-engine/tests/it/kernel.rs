@@ -2968,7 +2968,7 @@ async fn a4_a5_model_rewrite_and_nothing_to_remove() {
             _ => None,
         })
         .expect("marker message");
-    assert!(marker.contains("first task: greet") && marker.contains("removed by the model"));
+    assert!(marker.contains("first task: greet") && marker.contains("folded by the model"));
     let log = fx.log().await;
     assert_paired(&log);
     assert!(log.iter().any(|e| matches!(
@@ -3063,14 +3063,20 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
     );
     assert!(compactions(&fx.log().await).is_empty());
 
-    // After rewrite crosses 80%, checkpoint still stays out.
+    // After rewrite crosses 80%, the old checkpoint does not leak, and a fresh
+    // epoch-2 checkpoint fires once when context grows back past 60%.
     let fx2 = fixture(
         "goal-checkpoint-rewrite",
         FakeProvider::scripted_turns(vec![
             round_at(2_000),
             round_at(13_000),
             round_at(17_000),
+            vec![
+                FakeStep::Text("## Changes made\n(none)".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
             round_at(14_000),
+            round_at(14_500),
             text("done"),
             text("checked"),
         ])
@@ -3082,14 +3088,152 @@ async fn goal_checkpoint_asked_once_and_stays_out_after_rewrite() {
         FinishReason::Stop
     );
     let reqs = fx2.provider.requests();
+    let turn_reqs: Vec<_> = reqs.iter().filter(|r| !r.tools.is_empty()).collect();
     assert_eq!(
-        reqs.iter().map(goal_checkpoints).collect::<Vec<_>>(),
-        [0, 0, 1, 0, 0]
+        turn_reqs
+            .iter()
+            .map(|r| goal_checkpoints(r))
+            .collect::<Vec<_>>(),
+        [0, 0, 1, 0, 1, 0]
     );
-    assert!(reqs[3].messages.iter().any(|m| matches!(
+    assert!(turn_reqs[3].messages.iter().any(|m| matches!(
         m,
         Message::System { content, .. } if content.starts_with("HYA_COMPACTED_CONTEXT")
+            && content.contains("## Changes made\n(none)")
     )));
+}
+
+#[tokio::test]
+async fn auto_compaction_caps_1m_window_to_400k_and_rescues_zero_max_context() {
+    // 1. 1M model with default 400K compaction cap gets Goal checkpoint at 250K
+    // (> 60% of 400K) and auto-compacts at 330K (> 80% of 400K, threshold 320K).
+    let fx = fixture(
+        "compact-cap-1m",
+        FakeProvider::scripted_turns(vec![
+            round_at(250_000),
+            round_at(330_000),
+            vec![
+                FakeStep::Text("## Changes made\nCompacted at 320K".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+            text("done"),
+            text("checked"),
+        ])
+        .with_max_context(1_048_576),
+    )
+    .await;
+    assert_eq!(
+        fx.turn("work", &CancellationToken::new()).await.unwrap(),
+        FinishReason::Stop
+    );
+    let log = fx.log().await;
+    let compacted: Vec<_> = log
+        .iter()
+        .filter_map(|e| match e {
+            Event::ContextCompacted {
+                strategy,
+                threshold,
+                ..
+            } => Some((*strategy, *threshold)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compacted, vec![(CompactionStrategy::Rewrite, 320_000)]);
+    let turn_reqs: Vec<_> = fx
+        .provider
+        .requests()
+        .into_iter()
+        .filter(|r| !r.tools.is_empty())
+        .collect();
+    assert_eq!(goal_checkpoints(&turn_reqs[1]), 1);
+    assert!(turn_reqs[2].messages.iter().any(|m| matches!(
+        m,
+        Message::System { content, .. }
+            if content.starts_with("HYA_COMPACTED_CONTEXT")
+                && content.contains("Compacted at 320K")
+    )));
+
+    // 2. Setting compact_max_context = 0 disables the cap (1M model does not
+    // compact or checkpoint at 330K).
+    let fx_uncapped = fixture(
+        "compact-uncapped-1m",
+        FakeProvider::scripted_turns(vec![
+            round_at(250_000),
+            round_at(330_000),
+            text("done"),
+            text("checked"),
+        ])
+        .with_max_context(1_048_576),
+    )
+    .await;
+    let engine = fx_uncapped
+        .engine()
+        .await
+        .clone()
+        .with_compact_max_context(0);
+    let agent = AgentSpec {
+        name: AgentName::new(hya_engine::BARE_AGENT_ID),
+        model: fx_uncapped.model.clone(),
+        system_prompt: String::new(),
+        workdir: fx_uncapped.dir.clone(),
+        reasoning: None,
+    };
+    engine
+        .admit_user_prompt(fx_uncapped.session, "work".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .run_turn(fx_uncapped.session, &agent, CancellationToken::new())
+            .await
+            .unwrap(),
+        FinishReason::Stop
+    );
+    assert!(compactions(&fx_uncapped.log().await).is_empty());
+    assert!(
+        fx_uncapped
+            .provider
+            .requests()
+            .iter()
+            .all(|r| goal_checkpoints(r) == 0)
+    );
+
+    // 3. Unknown local model (max_context = 0) falls back to 400K default cap.
+    let fx_zero = fixture(
+        "compact-zero-window",
+        FakeProvider::scripted_turns(vec![
+            round_at(330_000),
+            vec![
+                FakeStep::Text("## Changes made\nRescued zero window".into()),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+            text("done"),
+            text("checked"),
+        ])
+        .with_max_context(0),
+    )
+    .await;
+    assert_eq!(
+        fx_zero
+            .turn("work", &CancellationToken::new())
+            .await
+            .unwrap(),
+        FinishReason::Stop
+    );
+    let zero_compacted: Vec<_> = fx_zero
+        .log()
+        .await
+        .iter()
+        .filter_map(|e| match e {
+            Event::ContextCompacted {
+                strategy,
+                threshold,
+                ..
+            } => Some((*strategy, *threshold)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(zero_compacted, vec![(CompactionStrategy::Rewrite, 320_000)]);
 }
 
 struct Probe {
@@ -3233,6 +3377,7 @@ async fn before_round_rewriter_extensions_spare_or_fall_through_to_kernel_rewrit
                 transcript: &transcript,
                 models: None,
                 hooks: None,
+                todo_offered: true,
             },
             std::slice::from_ref(&rewriter),
         )
@@ -3279,6 +3424,7 @@ async fn a6_harness_rewrite_and_restart() {
                 }),
                 FakeStep::Finish(FinishReason::ToolCalls),
             ],
+            text("## Changes made\nCompacted summary"),
             text("done"),
             text("checked"),
         ])
@@ -3335,8 +3481,14 @@ async fn a6_harness_rewrite_and_restart() {
         })
         .unwrap();
     let requests = fx.provider.requests();
-    assert_eq!(requests.len(), 2);
-    let sent = part_ids(&requests[1]);
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[1].tools.is_empty(),
+        "summarizer runs without tools"
+    );
+    let turn_requests: Vec<_> = requests.iter().filter(|r| !r.tools.is_empty()).collect();
+    assert_eq!(turn_requests.len(), 2);
+    let sent = part_ids(turn_requests[1]);
     assert_eq!(sent.contains(&reasoning), sent.contains(&call_part));
 
     let mut attempts = 0;
@@ -3352,8 +3504,8 @@ async fn a6_harness_rewrite_and_restart() {
             &View {
                 projection: &projection,
             },
-            requests[attempts].system.as_deref().unwrap(),
-            requests[attempts].tools.clone(),
+            turn_requests[attempts].system.as_deref().unwrap(),
+            turn_requests[attempts].tools.clone(),
             &fx.model,
             &AgentName::new(hya_engine::BARE_AGENT_ID),
             &AttachmentData::new(),
@@ -3363,10 +3515,13 @@ async fn a6_harness_rewrite_and_restart() {
             kernel::request::request_sha256(&rebuilt).unwrap(),
             recorded.request_sha256
         );
-        assert_eq!(format!("{rebuilt:?}"), format!("{:?}", requests[attempts]));
+        assert_eq!(
+            format!("{rebuilt:?}"),
+            format!("{:?}", turn_requests[attempts])
+        );
         attempts += 1;
     }
-    assert_eq!(attempts, requests.len());
+    assert_eq!(attempts, turn_requests.len());
 }
 
 #[tokio::test]
@@ -4348,6 +4503,7 @@ async fn reasoning_notice_interacts_with_rewrite_and_empty_turn() {
         FakeProvider::scripted_turns(vec![
             todo_round(1000, 2000),
             todo_round(1200, 20_000),
+            text("## Changes made\nCompacted"),
             todo_round(1000, 2000),
             todo_round(1200, 2000),
             text("done"),
@@ -4357,7 +4513,7 @@ async fn reasoning_notice_interacts_with_rewrite_and_empty_turn() {
     )
     .await;
     fx.turn("work", &CancellationToken::new()).await.unwrap();
-    assert_eq!(reasoning_notice_requests(&fx), vec![4]);
+    assert_eq!(reasoning_notice_requests(&fx), vec![5]);
     let logged = fx
         .log()
         .await
@@ -4795,4 +4951,205 @@ async fn engine_80_percent_auto_rewrite_honors_estimate_token_accounting_mode() 
             "{label}: expected rewrite={expect_rewrite}, got {rewrote}"
         );
     }
+}
+
+#[tokio::test]
+async fn auto_compaction_folds_oversized_final_tool_result_through_hard_admission() {
+    let dir = super::support::TestDir::new("oversized-tail-admission");
+    let store = SessionStore::connect(":memory:").await.unwrap();
+    let session = SessionId::new();
+    let model = ModelRef::new("fake/model");
+    store
+        .append_events(
+            session,
+            vec![Event::SessionCreated {
+                session,
+                parent: None,
+                agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                model: model.clone(),
+                workdir: dir.path().display().to_string(),
+                project: None,
+                kind: SessionKind::Project,
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Round 0: small bash step so earlier foldable parts exist.
+    // Round 1: bash command emitting ~24,000 chars (~6,000 tokens > raw 4,000 max_context).
+    // Summary call (tools: []): returns a concise handoff.
+    // Round 2: must pass real hard prompt admission (`check_request_context`) and finish!
+    let provider = Arc::new(
+        FakeProvider::scripted_turns(vec![
+            vec![
+                FakeStep::ToolCall {
+                    name: "bash".into(),
+                    input: json!({"command": "echo step0"}),
+                },
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                FakeStep::ToolCall {
+                    name: "bash".into(),
+                    input: json!({
+                        "command": "python3 -c 'print(\"OVERSIZED_PAYLOAD_\" * 1500)'"
+                    }),
+                },
+                FakeStep::Finish(FinishReason::ToolCalls),
+            ],
+            vec![
+                FakeStep::Text(
+                    "## Verified findings & evidence\nOversized output observed and folded.".into(),
+                ),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+            text("finished after folding oversized tail"),
+        ])
+        .with_max_context(4_000),
+    );
+    let router = ProviderRouter::new().with(Arc::clone(&provider) as Arc<dyn Provider>);
+    let (perm, _rx) = PermissionPlane::new(PermissionRules::new(vec![Rule::new(
+        Action::Bash,
+        "*",
+        Mode::Allow,
+    )]));
+    let engine = super::support::kernel_engine_with_registry(
+        store.clone(),
+        Arc::new(router),
+        perm,
+        hya_core::kernel::tools::standard_registry(),
+    )
+    .with_compact_max_context(4_000);
+    let agent = AgentSpec {
+        name: AgentName::new(hya_engine::BARE_AGENT_ID),
+        model,
+        system_prompt: String::new(),
+        workdir: dir.path().to_path_buf(),
+        reasoning: None,
+    };
+    engine
+        .admit_user_prompt(session, "inspect large output".into())
+        .await
+        .unwrap();
+    let finish = engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        finish,
+        FinishReason::Stop,
+        "oversized final tool result must be folded instead of failing hard prompt admission"
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests[2].tools.is_empty(),
+        "request 2 must be the summarizer call"
+    );
+    let projection = store.read_projection_shared(session).await.unwrap();
+    assert!(
+        projection.session.messages.iter().any(|m| {
+            m.role == Role::System
+                && m.parts.iter().any(|p| match p {
+                    hya_proto::PartProjection::Text { text, .. } => {
+                        text.contains("Oversized output observed and folded.")
+                    }
+                    _ => false,
+                })
+        }),
+        "compaction marker must carry the generated summary"
+    );
+}
+
+#[tokio::test]
+async fn goal_checkpoint_uses_prepared_tools_on_round_zero() {
+    let checkpoint_count = |envelopes: &[hya_proto::Envelope]| {
+        envelopes
+            .iter()
+            .filter(|e| match &e.event {
+                Event::TextDelta { delta, .. } => delta.starts_with("[hya] Goal checkpoint:"),
+                _ => false,
+            })
+            .count()
+    };
+
+    // A new turn starting at 65% usage must emit the Goal checkpoint on round 0
+    // when `todo` is in `self.prompt.tools` (even though `self.offered` is still
+    // empty before the first request).
+    let dir = super::support::TestDir::new("ckpt-round-zero");
+    let store = SessionStore::connect(":memory:").await.unwrap();
+    let session = SessionId::new();
+    let model = ModelRef::new("fake/model");
+    store
+        .append_events(
+            session,
+            vec![Event::SessionCreated {
+                session,
+                parent: None,
+                agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                model: model.clone(),
+                workdir: dir.path().display().to_string(),
+                project: None,
+                kind: SessionKind::Project,
+            }],
+        )
+        .await
+        .unwrap();
+    let provider = Arc::new(
+        FakeProvider::scripted_turns(vec![
+            // Turn 1 ends reporting 6,500 input tokens on a 10,000 window (65%).
+            vec![
+                FakeStep::Text("turn 1 done".into()),
+                FakeStep::Usage(TokenUsage {
+                    input: 6_500,
+                    output: 20,
+                    ..TokenUsage::default()
+                }),
+                FakeStep::Finish(FinishReason::Stop),
+            ],
+            // Turn 2 round 0: receives the Goal checkpoint on its very first round.
+            text("turn 2 done"),
+        ])
+        .with_max_context(10_000),
+    );
+    let router = ProviderRouter::new().with(provider);
+    let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
+    let engine = super::support::kernel_engine_with_registry(
+        store.clone(),
+        Arc::new(router),
+        perm,
+        hya_core::kernel::tools::standard_registry(),
+    );
+    let agent = AgentSpec {
+        name: AgentName::new(hya_engine::BARE_AGENT_ID),
+        model,
+        system_prompt: String::new(),
+        workdir: dir.path().to_path_buf(),
+        reasoning: None,
+    };
+    engine
+        .admit_user_prompt(session, "first".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(checkpoint_count(&store.replay(session).await.unwrap()), 0);
+
+    engine
+        .admit_user_prompt(session, "second".into())
+        .await
+        .unwrap();
+    let finish = engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(finish, FinishReason::Stop);
+    assert_eq!(
+        checkpoint_count(&store.replay(session).await.unwrap()),
+        1,
+        "turn starting at 65% must emit Goal checkpoint on round 0 when todo is prepared"
+    );
 }

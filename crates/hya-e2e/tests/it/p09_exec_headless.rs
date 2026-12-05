@@ -234,7 +234,7 @@ async fn exec_continuation_budget_grace_recovery_and_step_fold() {
         let reqs = route_strings(&env, ROOT);
         assert_eq!(reqs.len(), STEPS + 1);
         let last = reqs.last().unwrap();
-        assert!(last.contains("Earlier context was removed by the harness"));
+        assert!(last.contains("Earlier context was compacted by the harness"));
         assert!(last.contains(PROMPT));
         assert!(last.contains(&format!("STEP_{}_BEGIN", STEPS - 1)));
         assert!(!last.contains("STEP_0_BEGIN"));

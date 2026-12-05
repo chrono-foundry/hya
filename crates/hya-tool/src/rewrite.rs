@@ -33,6 +33,29 @@ pub trait Transcript: Send + Sync {
     async fn messages(&self, projection: &Projection) -> Result<Vec<Message>, ToolError>;
 }
 
+/// Default effective context window cap (in tokens) for compaction thresholds
+/// (`60%` Goal checkpoint = 240K, `80%` automatic rewrite = 320K). Matches the
+/// frontier model context sweet spot while leaving hard prompt admission on
+/// the model's real `max_context`.
+pub const DEFAULT_COMPACT_MAX_CONTEXT: u32 = 400_000;
+
+/// Effective context window (in tokens) used for compaction thresholds.
+///
+/// - `compact_max_context == 0`: disable the cap and use raw `model_max_context`.
+/// - `model_max_context == 0`: fall back to `compact_max_context` (default 400K)
+///   so unknown/local models still trigger auto-compaction.
+/// - Otherwise: `model_max_context.min(compact_max_context)`.
+#[must_use]
+pub const fn effective_compact_window(model_max_context: u32, compact_max_context: u32) -> u32 {
+    if compact_max_context == 0 {
+        model_max_context
+    } else if model_max_context == 0 || model_max_context > compact_max_context {
+        compact_max_context
+    } else {
+        model_max_context
+    }
+}
+
 /// The window of the model a round runs on.
 #[derive(Clone, Copy, Debug)]
 pub struct ModelWindow {
@@ -57,6 +80,18 @@ pub trait ModelHost: Send + Sync {
         model: &ModelRef,
         messages: &[Message],
     ) -> Result<Option<String>, ToolError>;
+
+    /// Summarize folded history into a structured handoff using `model` with
+    /// tools disabled. Fail-open: returns `Ok(None)` when summarization is
+    /// unavailable or produces no usable handoff.
+    async fn summarize_window(
+        &self,
+        _model: &ModelRef,
+        _system: &str,
+        _user: &str,
+    ) -> Result<Option<String>, ToolError> {
+        Ok(None)
+    }
 }
 
 /// The two compaction hook points of the host's hook chain.
@@ -119,6 +154,9 @@ pub struct RewriteCtx<'a> {
     pub models: Option<&'a dyn ModelHost>,
     /// Compaction hooks; `None` when no hook is active.
     pub hooks: Option<&'a dyn CompactionHooks>,
+    /// Whether the `todo` tool is offered in this round; gates the Goal
+    /// checkpoint notice.
+    pub todo_offered: bool,
 }
 
 /// A context-reduction extension a native bundle registers. The kernel calls

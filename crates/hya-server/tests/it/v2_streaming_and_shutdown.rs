@@ -910,7 +910,7 @@ async fn todo_tool_calls_stream_and_fold_into_todo_read() {
 async fn manual_compaction_streams_and_records_over_http_and_grpc() {
     let dir = support::tempdir("status-compact");
     let provider = FakeProvider::scripted_turns(
-        ["one", "two", "three"]
+        ["one", "two", "summary-1", "three", "summary-2"]
             .into_iter()
             .map(|t| {
                 vec![
@@ -945,7 +945,7 @@ async fn manual_compaction_streams_and_records_over_http_and_grpc() {
             &applied[0]["manual"],
             &applied[0]["foldedCount"]
         ),
-        (&json!("rewrite"), &json!(true), &json!(3))
+        (&json!("rewrite"), &json!(true), &json!(2))
     );
     let summary_msg = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await["messages"]
         .as_array()
