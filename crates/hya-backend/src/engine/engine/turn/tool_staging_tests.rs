@@ -28,6 +28,7 @@ use super::{GateCtx, ToolCall, ToolState, TurnToolGate};
 use crate::core::CoreError;
 use crate::engine::EventBus;
 use crate::engine::engine::{AgentSpec, SessionEngine, roots::SessionWorkspace};
+use futures::future::BoxFuture;
 
 const BUNDLE: &str = "test/per-call";
 
@@ -66,7 +67,7 @@ impl ParallelProbe {
     }
 }
 
-#[async_trait]
+// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl Tool for ParallelProbe {
     fn name(&self) -> &str {
         self.name
@@ -81,17 +82,37 @@ impl Tool for ParallelProbe {
         }
     }
 
-    async fn execute(&self, ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
-        let call = ctx.operation.source_tool_call_id();
-        let session = ctx.session.unwrap();
-        self.stage(self.engine(), session, session, call, 0)
-            .map_err(|err| ToolError::Other(err.to_string()))?;
-        self.overlap.wait().await;
-        Ok(json!({"call": call, "label": input["label"]}))
+    fn execute<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        ctx: &'life1 ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'async_trait, Result<Value, ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+    {
+        self.execute_body(ctx, input)
     }
 }
 
-#[async_trait]
+impl ParallelProbe {
+    fn execute_body<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            let call = ctx.operation.source_tool_call_id();
+            let session = ctx.session.unwrap();
+            self.stage(self.engine(), session, session, call, 0)
+                .map_err(|err| ToolError::Other(err.to_string()))?;
+            self.overlap.wait().await;
+            Ok(json!({"call": call, "label": input["label"]}))
+        })
+    }
+}
+
+// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl NativeHook for ParallelProbe {
     fn id(&self) -> &str {
         "parallel-probe"
@@ -101,23 +122,37 @@ impl NativeHook for ParallelProbe {
         &[HookPoint::ToolExecuteAfter]
     }
 
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'life0, 'async_trait>(
+        &'life0 self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        if input.tool == self.name() {
-            let engine = self.engine();
-            self.stage(engine, input.session, input.session, input.call, 1)?;
-            self.stage(
-                engine,
-                input.session,
-                *self.cross_target.get().unwrap(),
-                input.call,
-                2,
-            )?;
-        }
-        Ok(NativeToolAfterOutcome::Continue {
-            result: input.result,
+    ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.tool_execute_after_body(input)
+    }
+}
+
+impl ParallelProbe {
+    fn tool_execute_after_body<'a>(
+        &'a self,
+        input: NativeToolAfterInput,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            if input.tool == self.name() {
+                let engine = self.engine();
+                self.stage(engine, input.session, input.session, input.call, 1)?;
+                self.stage(
+                    engine,
+                    input.session,
+                    *self.cross_target.get().unwrap(),
+                    input.call,
+                    2,
+                )?;
+            }
+            Ok(NativeToolAfterOutcome::Continue {
+                result: input.result,
+            })
         })
     }
 }
@@ -554,7 +589,7 @@ struct PauseAfterStaging {
     paused: Notify,
 }
 
-#[async_trait]
+// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl NativeHook for PauseAfterStaging {
     fn id(&self) -> &str {
         "pause-after-staging"
@@ -564,13 +599,27 @@ impl NativeHook for PauseAfterStaging {
         &[HookPoint::ToolExecuteAfter]
     }
 
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'life0, 'async_trait>(
+        &'life0 self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        self.staged.tool_execute_after(input).await?;
-        self.paused.notify_one();
-        std::future::pending().await
+    ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.tool_execute_after_body(input)
+    }
+}
+
+impl PauseAfterStaging {
+    fn tool_execute_after_body<'a>(
+        &'a self,
+        input: NativeToolAfterInput,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            self.staged.tool_execute_after(input).await?;
+            self.paused.notify_one();
+            std::future::pending().await
+        })
     }
 }
 
@@ -632,7 +681,7 @@ struct WatermarkHook {
     consumed: Arc<AtomicBool>,
 }
 
-#[async_trait]
+// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl NativeHook for WatermarkHook {
     fn id(&self) -> &str {
         "watermark-probe"
@@ -642,43 +691,57 @@ impl NativeHook for WatermarkHook {
         &[HookPoint::ToolExecuteAfter]
     }
 
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'life0, 'async_trait>(
+        &'life0 self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        let mut result = input.result;
-        let projection = self
-            .engine
-            .read_projection(input.session)
-            .await
-            .map_err(|error| HostError::Internal(error.to_string()))?;
-        let acknowledged = projection.extensions.get(BUNDLE).is_some_and(|events| {
-            events
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|event| event["kind"] == "ack")
-        });
-        assert_eq!(acknowledged, self.consumed.load(Ordering::Acquire));
-        if input.notices
-            && !acknowledged
-            && let NativeToolResult::Ok { output, .. } = &mut result
-        {
-            let consumed = self.consumed.clone();
-            self.engine.stage_extension_event(
-                input.session,
-                input.session,
-                BUNDLE,
-                "ack",
-                json!({"item": 1, "call": input.call}),
-                Some(Box::new(move || {
-                    assert!(!consumed.swap(true, Ordering::AcqRel))
-                })),
-            )?;
-            super::append_steer_notice(output, "\n\n[NEW MAIL] item 1");
-            tokio::task::yield_now().await;
-        }
-        Ok(NativeToolAfterOutcome::Continue { result })
+    ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.tool_execute_after_body(input)
+    }
+}
+
+impl WatermarkHook {
+    fn tool_execute_after_body<'a>(
+        &'a self,
+        input: NativeToolAfterInput,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            let mut result = input.result;
+            let projection = self
+                .engine
+                .read_projection(input.session)
+                .await
+                .map_err(|error| HostError::Internal(error.to_string()))?;
+            let acknowledged = projection.extensions.get(BUNDLE).is_some_and(|events| {
+                events
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event["kind"] == "ack")
+            });
+            assert_eq!(acknowledged, self.consumed.load(Ordering::Acquire));
+            if input.notices
+                && !acknowledged
+                && let NativeToolResult::Ok { output, .. } = &mut result
+            {
+                let consumed = self.consumed.clone();
+                self.engine.stage_extension_event(
+                    input.session,
+                    input.session,
+                    BUNDLE,
+                    "ack",
+                    json!({"item": 1, "call": input.call}),
+                    Some(Box::new(move || {
+                        assert!(!consumed.swap(true, Ordering::AcqRel))
+                    })),
+                )?;
+                super::append_steer_notice(output, "\n\n[NEW MAIL] item 1");
+                tokio::task::yield_now().await;
+            }
+            Ok(NativeToolAfterOutcome::Continue { result })
+        })
     }
 }
 

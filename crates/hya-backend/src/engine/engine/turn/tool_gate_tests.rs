@@ -52,7 +52,7 @@ pub(super) struct StagingHook {
     pub(super) callbacks: Arc<Mutex<Vec<bool>>>,
 }
 
-#[async_trait]
+// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl NativeHook for StagingHook {
     fn id(&self) -> &str {
         "staging"
@@ -60,27 +60,41 @@ impl NativeHook for StagingHook {
     fn hook_points(&self) -> &[HookPoint] {
         &[HookPoint::ToolExecuteAfter]
     }
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'life0, 'async_trait>(
+        &'life0 self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        let mut published = self.bus.subscribe();
-        let callbacks = Arc::clone(&self.callbacks);
-        self.engine.stage_extension_event(
-            input.session,
-            input.session,
-            BUNDLE,
-            "staged",
-            json!({"call": input.call}),
-            Some(Box::new(move || {
-                let seen = std::iter::from_fn(|| published.try_recv().ok()).any(
+    ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.tool_execute_after_body(input)
+    }
+}
+
+impl StagingHook {
+    fn tool_execute_after_body<'a>(
+        &'a self,
+        input: NativeToolAfterInput,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            let mut published = self.bus.subscribe();
+            let callbacks = Arc::clone(&self.callbacks);
+            self.engine.stage_extension_event(
+                input.session,
+                input.session,
+                BUNDLE,
+                "staged",
+                json!({"call": input.call}),
+                Some(Box::new(move || {
+                    let seen = std::iter::from_fn(|| published.try_recv().ok()).any(
                     |env| matches!(&env.event, Event::Extension { bundle, .. } if bundle == BUNDLE),
                 );
-                callbacks.lock().unwrap().push(seen);
-            })),
-        )?;
-        Ok(NativeToolAfterOutcome::Continue {
-            result: input.result,
+                    callbacks.lock().unwrap().push(seen);
+                })),
+            )?;
+            Ok(NativeToolAfterOutcome::Continue {
+                result: input.result,
+            })
         })
     }
 }
@@ -1147,7 +1161,7 @@ async fn edit_before_hook_sees_prior_inline_todo() {
         engine: SessionEngine,
         seen: Arc<Mutex<Vec<String>>>,
     }
-    #[async_trait]
+    // Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
     impl NativeHook for SeeTodos {
         fn id(&self) -> &str {
             "see-todos"
@@ -1155,25 +1169,39 @@ async fn edit_before_hook_sees_prior_inline_todo() {
         fn hook_points(&self) -> &[HookPoint] {
             &[HookPoint::ToolExecuteBefore]
         }
-        async fn tool_execute_before(
-            &self,
+        fn tool_execute_before<'life0, 'async_trait>(
+            &'life0 self,
             input: NativeToolBeforeInput,
-        ) -> Result<NativeToolBeforeOutcome, HostError> {
-            let projection = self
-                .engine
-                .store()
-                .read_projection_shared(input.session)
-                .await
-                .unwrap();
-            self.seen.lock().unwrap().extend(
-                projection
-                    .session
-                    .todos
-                    .iter()
-                    .flatten()
-                    .map(|todo| todo.content.clone()),
-            );
-            Ok(NativeToolBeforeOutcome::Continue { input: input.input })
+        ) -> BoxFuture<'async_trait, Result<NativeToolBeforeOutcome, HostError>>
+        where
+            'life0: 'async_trait,
+        {
+            self.tool_execute_before_body(input)
+        }
+    }
+
+    impl SeeTodos {
+        fn tool_execute_before_body<'a>(
+            &'a self,
+            input: NativeToolBeforeInput,
+        ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
+            Box::pin(async move {
+                let projection = self
+                    .engine
+                    .store()
+                    .read_projection_shared(input.session)
+                    .await
+                    .unwrap();
+                self.seen.lock().unwrap().extend(
+                    projection
+                        .session
+                        .todos
+                        .iter()
+                        .flatten()
+                        .map(|todo| todo.content.clone()),
+                );
+                Ok(NativeToolBeforeOutcome::Continue { input: input.input })
+            })
         }
     }
 

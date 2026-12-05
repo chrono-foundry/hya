@@ -11,6 +11,7 @@ use hya_tool::{PermissionPlane, PermissionRules};
 
 use super::{RequestLineage, SessionEngine};
 use crate::engine::EventBus;
+use futures::future::BoxFuture;
 
 struct PublishingProvider {
     engine: Mutex<Option<Weak<SessionEngine>>>,
@@ -18,7 +19,7 @@ struct PublishingProvider {
     replacement: Arc<ProviderRouter>,
 }
 
-#[async_trait::async_trait]
+// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl Provider for PublishingProvider {
     fn id(&self) -> &str {
         "publishing"
@@ -39,13 +40,27 @@ impl Provider for PublishingProvider {
         self.current.capabilities(model)
     }
 
-    async fn stream(
-        &self,
+    fn stream<'life0, 'async_trait>(
+        &'life0 self,
         request: CompletionRequest,
         session: SessionId,
         message: MessageId,
-    ) -> Result<EventStream, ProviderError> {
-        self.current.stream(request, session, message).await
+    ) -> BoxFuture<'async_trait, Result<EventStream, ProviderError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.stream_body(request, session, message)
+    }
+}
+
+impl PublishingProvider {
+    fn stream_body<'a>(
+        &'a self,
+        request: CompletionRequest,
+        session: SessionId,
+        message: MessageId,
+    ) -> BoxFuture<'a, Result<EventStream, ProviderError>> {
+        Box::pin(async move { self.current.stream(request, session, message).await })
     }
 }
 
