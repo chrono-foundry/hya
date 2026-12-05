@@ -22,10 +22,9 @@ hya-api = { path = "crates/hya-api" }
 hya-backend = { path = "crates/hya-backend" }
 hya-native-v3-wire = { path = "crates/hya-native-v3-wire" }
 # --- external (pinned intent; each crate opts in per phase via `{ workspace = true }`) ---
-# `full` minus `parking_lot`: host and native bundle libraries each link their
-# own tokio, and tokio objects cross the Lockstep ABI (bus receivers, watch
-# channels, cancellation tokens). parking_lot parks threads in a per-copy global
-# table, so one copy cannot wake a thread the other parked; std locks can.
+# `full` minus `parking_lot`, plus `test-util` so `cargo build-core` and
+# `cargo test -p hya-backend` share one async dependency graph (`test-util`
+# pulls no extra crates, and release LTO strips unused helpers).
 tokio = { version = "1", features = [
     "fs",
     "io-std",
@@ -37,6 +36,7 @@ tokio = { version = "1", features = [
     "rt-multi-thread",
     "signal",
     "sync",
+    "test-util",
     "time",
 ] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
@@ -81,15 +81,22 @@ eventsource-stream = "0.2"
 httpdate = "1"
 http-body-util = "0.1"
 serde = { version = "1", features = ["derive", "alloc", "rc"] }
+# Unifies `serde_core/default` (enabled by `axum` in `hya-backend`) alongside
+# `indexmap/serde` and `memchr/default` so `serde`, `serde_json`, `uuid`, and
+# `hya-native-v3-wire` share one build hash across `hya-backend`, `xtask`,
+# `hya-api`, and bundles without adding new crates.
+serde_core = "1"
 # Sigstore's canonical JSON also enables float_roundtrip in the host.
 serde_json = { version = "1", features = ["preserve_order", "alloc", "raw_value", "float_roundtrip"] }
 # Unifies `indexmap/serde` (enabled by `agent-client-protocol-schema` in `hya-backend`)
 # so `serde_json` and the domain share one build hash across `hya-backend`, `xtask`, and bundles.
 # `hya-native-v3-wire` and `xtask` depend on it only for that.
 indexmap = { version = "2", features = ["serde"] }
+memchr = "2"
 serde_norway = "0.9" # maintained serde_yaml fork — YAML config parsing
 regex = "1"
-rand_core = { version = "0.9", features = ["os_rng"] }
+# Unifies `rand_core/std` (and `getrandom/std`) across `hya-backend`, `xtask`, and bundles.
+rand_core = { version = "0.9", features = ["os_rng", "std"] }
 libc = "0.2"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "json", "migrate"] }
 thiserror = "2"
@@ -99,7 +106,8 @@ time = { version = "0.3", features = ["serde", "macros", "parsing", "formatting"
 tracing = "0.1"
 clap = { version = "4", features = ["derive", "env", "string"] }
 toml = "0.8"
-toml_edit = "0.22"
+# Matches `toml`'s feature set on `toml_edit` so `hya-backend` and `xtask` share one hash.
+toml_edit = { version = "0.22", default-features = false, features = ["display", "parse", "serde"] }
 sevenz-rust2 = { path = "vendor/sevenz-rust2-0.20.2", version = "=0.20.2", default-features = false, features = ["compress"] }
 # --- v2 dual-protocol contract (hya-api runtime + xtask codegen) ---
 prost = { version = "0.13", features = ["prost-derive"] }
@@ -118,13 +126,16 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [profile.dev]
-# No debuginfo: about 12% smaller target/ than line tables, and faster links.
-# Backtraces show function names without line numbers; use
-# `--profile dev-full` for line numbers and full DWARF variable info.
+# Keep line tables for workspace crates (compressed with zlib on Linux in
+# .cargo/config.toml) so panics and RUST_BACKTRACE=1 resolve real file:line
+# frames without needing a separate target/dev-full/ tree.
+# 32 codegen units saturate 32-core hosts while curbing cross-CGU symbol and
+# work-product bloat relative to Cargo's default 256.
 opt-level = 0
-debug = 0
+debug = "line-tables-only"
+codegen-units = 32
 
-# Strip debuginfo from third-party dependencies under `dev-full`.
+# Strip debuginfo from third-party dependencies in dev and dev-full.
 [profile.dev.package."*"]
 debug = 0
 
@@ -197,6 +208,9 @@ debug = 0
 [profile.dev-full]
 inherits = "dev"
 debug = 2
+# Keep full DWARF in separate .dwo files for faster links and smaller binaries
+# while GDB/LLDB retain full symbols and locals.
+split-debuginfo = "unpacked"
 
 [profile.release]
 # Cold start is dominated by pre-main work (page-in, code-signature

@@ -1,9 +1,7 @@
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
-use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -437,40 +435,6 @@ where
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-}
-
-/// Run a test requiring process-global state (such as `hya_backend::tool::deadline::install`)
-/// inside an isolated child invocation of the current test binary when running under `cargo test`, or directly when already
-/// isolated by `cargo nextest` or the child env marker.
-pub async fn run_isolated_subproc<F, Fut>(key: &str, exact_test_name: &str, body: F)
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = ()>,
-{
-    let in_subproc = std::env::var_os("HYA_TEST_SUBPROC").as_deref() == Some(OsStr::new(key));
-    let in_nextest = std::env::var_os("NEXTEST_RUN_ID").is_some();
-    if in_subproc || in_nextest {
-        body().await;
-        return;
-    }
-    let exe = std::env::current_exe().expect("current test binary path");
-    let output = Command::new(exe)
-        .env("HYA_TEST_SUBPROC", key)
-        .args([
-            "--exact",
-            exact_test_name,
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .output()
-        .expect("spawn isolated test subprocess");
-    assert!(
-        output.status.success(),
-        "isolated test `{exact_test_name}` failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
 }
 
 pub struct TestDir {

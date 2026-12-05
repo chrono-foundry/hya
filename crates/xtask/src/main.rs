@@ -16,6 +16,7 @@ mod package_bundle;
 mod profiles;
 #[cfg(feature = "codegen")]
 mod protojson_gen;
+mod prune_target;
 mod release_staging;
 #[cfg(test)]
 mod repo_rules;
@@ -59,6 +60,7 @@ const TASKS: &[(&str, Entry)] = &[
     ),
     ("package-bundle", Entry::Run(package_bundle::run)),
     ("generate-profiles", Entry::Run(profiles::run)),
+    ("prune-target", Entry::Run(prune_target::run)),
     (
         "package-native-tool-library",
         Entry::Run(package_bundle::run_native_library),

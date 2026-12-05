@@ -1,7 +1,6 @@
 #![allow(dead_code, clippy::expect_used)]
 
-#[path = "../../../../../tests/fixtures/catalogs.rs"]
-pub(crate) mod fixture_catalogs;
+pub(crate) use crate::server::support::fixture_catalogs;
 
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, OnceLock};

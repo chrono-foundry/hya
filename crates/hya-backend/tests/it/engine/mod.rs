@@ -1,6 +1,6 @@
 //! Integration tests for `hya-engine`; each module covers one domain.
 
-mod support;
+pub(crate) mod support;
 
 mod catalog_and_agents;
 mod hooks_and_scope;

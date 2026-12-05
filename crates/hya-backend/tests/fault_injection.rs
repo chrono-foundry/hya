@@ -1,4 +1,5 @@
-//! Fault-injection integration tests for [`hya_store`].
+//! Fault-injection integration tests for `hya_backend::store` and
+//! `hya_backend::app::bundle_registry`.
 //!
 //! This file is compiled as its own integration test binary separate from
 //! `tests/it` because:
@@ -38,6 +39,9 @@ use sqlx::Connection as _;
 use sqlx::sqlite::SqliteConnectOptions;
 
 include!("support/fault_vfs.rs");
+
+#[path = "support/bundle_registry_fault_injection.rs"]
+mod bundle_registry;
 
 impl FaultPolicy {
     fn wait_for_held_wal_write(&self, min_held: usize, timeout: Duration) -> bool {

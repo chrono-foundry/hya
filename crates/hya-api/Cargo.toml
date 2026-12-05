@@ -33,6 +33,7 @@ futures = { workspace = true, optional = true }
 prost = { workspace = true }
 reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
+serde_core = { workspace = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tonic = { workspace = true }
@@ -45,5 +46,5 @@ hya-backend = { workspace = true }
 hya-e2e = { path = "../hya-e2e" }
 hya-native-v3-wire = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true }
 tower = { workspace = true }

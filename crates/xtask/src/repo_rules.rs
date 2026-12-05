@@ -50,16 +50,17 @@ fn foundation_crates_have_no_feature_splits() {
 fn dev_profile_and_workspace_lints_stay_strict() {
     let cargo = toml_file("Cargo.toml");
     for (k, v) in [
-        ("profile.dev.debug", 0),
-        ("profile.dev.package.\"*\".debug", 0),
-        ("profile.dev.build-override.debug", 0),
-        ("profile.dev-full.debug", 2),
+        ("profile.dev.debug", toml::Value::from("line-tables-only")),
+        ("profile.dev.codegen-units", toml::Value::from(32)),
+        ("profile.dev.package.\"*\".debug", toml::Value::from(0)),
+        ("profile.dev.build-override.debug", toml::Value::from(0)),
+        ("profile.dev-full.debug", toml::Value::from(2)),
+        (
+            "profile.dev-full.split-debuginfo",
+            toml::Value::from("unpacked"),
+        ),
     ] {
-        assert_eq!(
-            get(&cargo, k),
-            Some(&toml::Value::from(v)),
-            "Cargo.toml {k}"
-        );
+        assert_eq!(get(&cargo, k), Some(&v), "Cargo.toml {k}");
     }
     for f in tracked_files().into_iter().filter(|f| {
         f.starts_with("crates/") && f.ends_with("/Cargo.toml") && !f.contains("/tests/fixtures/")
@@ -75,14 +76,7 @@ fn dev_profile_and_workspace_lints_stay_strict() {
 #[test]
 fn integration_tests_are_consolidated() {
     let isolated: BTreeSet<&str> = [
-        "crates/hya-backend/tests/app/main.rs",
-        "crates/hya-backend/tests/bundle_registry_fault_injection.rs",
-        "crates/hya-backend/tests/bundle_trust_verification.rs",
         "crates/hya-backend/tests/fault_injection.rs",
-        "crates/hya-backend/tests/http_retry_body.rs",
-        "crates/hya-backend/tests/update_abi.rs",
-        "crates/hya-backend/tests/v2_no_process_cwd.rs",
-        "crates/hya-backend/tests/v3_conformance.rs",
         "crates/hya-bundle-sdk/tests/contract.rs",
         "crates/hya-native-v3-wire/tests/protojson.rs",
     ]

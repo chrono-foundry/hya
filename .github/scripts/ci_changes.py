@@ -126,7 +126,7 @@ ABI_V3_PREFIXES = (
     "crates/hya-native-v3-wire/",
     "crates/hya-backend/src/tool_loader/",
     "crates/hya-backend/src/bin/hya-abi-v3-conformance.rs",
-    "crates/hya-backend/tests/v3_conformance.rs",
+    "crates/hya-backend/tests/it/v3_conformance.rs",
     "crates/hya-backend/tests/fixtures/abi-v3.0/",
     "crates/hya-backend/tests/fixtures/build_v3.rs",
     "crates/hya-backend/tests/fixtures/conformance.",

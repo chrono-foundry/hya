@@ -10,7 +10,7 @@
 //! Run in release mode (co-selecting the provider cdylibs so the lockstep ABI
 //! digest matches):
 //! ```sh
-//! cargo test --release -p hya-backend --test app provider_router_bench \
+//! cargo test --release -p hya-backend --test it app::provider_router_bench \
 //!   -p hya-provider-anthropic -p hya-provider-google \
 //!   -p hya-provider-openai -p hya-provider-grok \
 //!   -- --ignored --nocapture

@@ -56,13 +56,13 @@ hmac = { workspace = true }
 http-body-util = { workspace = true }
 httpdate = { workspace = true }
 hya-api = { workspace = true, features = ["client"] }
-hya-native-v3-wire = { workspace = true }
+hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 image-webp = "0.2"
 libc = { workspace = true }
 libsqlite3-sys = { version = "=0.30.1", default-features = false }
-memchr = "2"
+memchr = { workspace = true }
 notify = "8.2"
 oxc_allocator = { workspace = true }
 oxc_ast = { workspace = true }
@@ -88,7 +88,7 @@ semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
-sevenz-rust2 = { workspace = true, features = ["compress"] }
+sevenz-rust2 = { workspace = true }
 sha2 = { workspace = true, features = ["oid"] }
 sigstore-trust-root = { version = "0.17", default-features = false }
 sigstore-types = { version = "0.17", default-features = false }
@@ -122,9 +122,7 @@ zune-jpeg = "0.5"
 [dev-dependencies]
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
 hya-e2e = { path = "../hya-e2e" }
-hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
 rcgen = { workspace = true }
 ring = "0.17"
 serde_json_canonicalizer = "0.4"
-tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

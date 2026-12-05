@@ -1,6 +1,7 @@
 //! Integration tests for `hya-backend`, built as one binary; each module covers one area.
 #![recursion_limit = "256"]
 
+mod app;
 mod bare_launch;
 mod bare_runtime;
 mod break_glass;
@@ -9,6 +10,7 @@ mod bundle;
 mod bundle_api;
 mod bundle_cli;
 mod bundle_tooling;
+mod bundle_trust_verification;
 mod common;
 mod compat_agent_cli;
 mod config_cli;
@@ -16,6 +18,7 @@ mod core;
 mod db_ownership;
 mod db_writers;
 mod engine;
+mod http_retry_body;
 mod installed_cli;
 mod loop_cli;
 mod lsp_runtime;
@@ -36,6 +39,11 @@ mod server;
 mod sessions_cli;
 mod store;
 mod tool;
+#[cfg(unix)]
+mod update_abi;
+mod v2_no_process_cwd;
+#[cfg(unix)]
+mod v3_conformance;
 mod workflow_cli;
 
 #[test]

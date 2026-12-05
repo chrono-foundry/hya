@@ -1,8 +1,6 @@
-//! Registry fault tests run in their own process because the SQLite VFS and
-//! Linux monotonic clock hooks affect every test in the process.
-
-#![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_arguments)]
+//! Registry fault tests consolidated into the `fault_injection` binary so
+//! they share the SQLite VFS and Linux monotonic clock hooks with store fault
+//! tests without leaking into `tests/it`.
 
 use std::str::FromStr;
 
@@ -10,7 +8,7 @@ use hya_backend::app::bundle_registry::BundleRegistry;
 use sqlx::Error as SqlxError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
-include!("support/fault_vfs.rs");
+use super::*;
 
 fn db_error_details(err: &SqlxError) -> Option<(String, String)> {
     if let SqlxError::Database(db) = err {
