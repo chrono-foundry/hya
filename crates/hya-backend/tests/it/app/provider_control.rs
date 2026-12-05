@@ -20,7 +20,7 @@ use hya_native_v3_wire::domain::{AgentName, ModelRef};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::support::{self, EnvVarGuard, env_lock};
+use crate::app::support::{self, EnvVarGuard, env_lock};
 
 #[derive(Default)]
 struct Seen {
@@ -270,6 +270,15 @@ impl hya_backend::provider::ProviderAuthFlow for NoLoginFlow {
 
 #[tokio::test]
 async fn provider_list_carries_registered_kinds_without_aliases() {
+    crate::common::run_isolated_subproc(
+        "app_provider_control_list_kinds",
+        "app::provider_control::provider_list_carries_registered_kinds_without_aliases",
+        provider_list_carries_registered_kinds_without_aliases_inner,
+    )
+    .await;
+}
+
+async fn provider_list_carries_registered_kinds_without_aliases_inner() {
     let _lock = env_lock().await;
     let _env = env("protocols", None);
     let mut kinds = hya_backend::app::provider_kinds::ProviderKinds::core();
@@ -308,6 +317,15 @@ async fn provider_list_carries_registered_kinds_without_aliases() {
 
 #[tokio::test]
 async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
+    crate::common::run_isolated_subproc(
+        "app_provider_control_upsert_live",
+        "app::provider_control::upsert_fetches_models_saves_keys_and_edits_models_live",
+        upsert_fetches_models_saves_keys_and_edits_models_live_inner,
+    )
+    .await;
+}
+
+async fn upsert_fetches_models_saves_keys_and_edits_models_live_inner() {
     let _lock = env_lock().await;
     let env = env("upsert", None);
     let (base_url, fake) = fake_provider().await;
@@ -580,6 +598,15 @@ async fn upsert_fetches_models_saves_keys_and_edits_models_live() {
 
 #[tokio::test]
 async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected() {
+    crate::common::run_isolated_subproc(
+        "app_provider_control_failed_fetches",
+        "app::provider_control::failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected",
+        failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner,
+    )
+    .await;
+}
+
+async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected_inner() {
     let _lock = env_lock().await;
     let env = env(
         "failures",
@@ -658,6 +685,15 @@ async fn failed_fetches_do_not_fail_upsert_and_bad_input_is_rejected() {
 
 #[tokio::test]
 async fn deferred_discovery_publishes_one_global_catalog_notice() {
+    crate::common::run_isolated_subproc(
+        "app_provider_control_deferred_discovery",
+        "app::provider_control::deferred_discovery_publishes_one_global_catalog_notice",
+        deferred_discovery_publishes_one_global_catalog_notice_inner,
+    )
+    .await;
+}
+
+async fn deferred_discovery_publishes_one_global_catalog_notice_inner() {
     let _lock = env_lock().await;
     let (base_url, endpoint) = fake_provider().await;
     let _env = env(
@@ -715,6 +751,15 @@ fn cached_row(id: &str) -> hya_backend::app::model_cache::CachedModel {
 
 #[tokio::test]
 async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
+    crate::common::run_isolated_subproc(
+        "app_provider_control_model_cache",
+        "app::provider_control::model_cache_restores_metadata_merges_pinned_and_queues_miss",
+        model_cache_restores_metadata_merges_pinned_and_queues_miss_inner,
+    )
+    .await;
+}
+
+async fn model_cache_restores_metadata_merges_pinned_and_queues_miss_inner() {
     use hya_backend::provider::ModelCatalogSource as S;
 
     let _lock = env_lock().await;
@@ -847,6 +892,15 @@ async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
 
 #[tokio::test]
 async fn listing_models_reloads_standalone_declarations_and_removals() {
+    crate::common::run_isolated_subproc(
+        "app_provider_control_listing_models",
+        "app::provider_control::listing_models_reloads_standalone_declarations_and_removals",
+        listing_models_reloads_standalone_declarations_and_removals_inner,
+    )
+    .await;
+}
+
+async fn listing_models_reloads_standalone_declarations_and_removals_inner() {
     let _lock = env_lock().await;
     let env = env("live-reload", None);
     let (offline, _) = hya_backend::app::offline_router(None);

@@ -16,7 +16,7 @@ use hya_backend::tool::{
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::support::{EnvVarGuard, env_lock};
+use crate::app::support::{EnvVarGuard, env_lock};
 
 fn tempdir() -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -111,6 +111,15 @@ async fn skill_tool_loads_content_checks_permission_and_reports_missing() {
 
 #[tokio::test]
 async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
+    crate::common::run_isolated_subproc(
+        "app_skill_root_fallback",
+        "app::skill::skill_tool_honors_root_fallback_precedence_and_workdir_discovery",
+        skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner,
+    )
+    .await;
+}
+
+async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery_inner() {
     let first_root = tempdir();
     let second_root = tempdir();
     let second_dir = second_root.join("writer");
@@ -204,6 +213,15 @@ async fn skill_tool_honors_root_fallback_precedence_and_workdir_discovery() {
 
 #[tokio::test]
 async fn skill_catalog_directory_order_uses_first_match() {
+    crate::common::run_isolated_subproc(
+        "app_skill_catalog_order",
+        "app::skill::skill_catalog_directory_order_uses_first_match",
+        skill_catalog_directory_order_uses_first_match_inner,
+    )
+    .await;
+}
+
+async fn skill_catalog_directory_order_uses_first_match_inner() {
     let _lock = env_lock().await;
     let home = tempdir();
     let workdir = tempdir();

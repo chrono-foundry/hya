@@ -1,5 +1,4 @@
 //! Run the published Native ABI v3 conformance entry points against good and faulty peers.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::os::unix::process::ExitStatusExt;
@@ -19,10 +18,10 @@ fn runner() -> PathBuf {
 fn compile(dir: &Path, fault: &str) -> PathBuf {
     // Embed the sources so this also runs from the archived CI test binary.
     let source = dir.join("conformance.c");
-    std::fs::write(&source, include_str!("fixtures/conformance.c")).unwrap();
+    std::fs::write(&source, include_str!("../fixtures/conformance.c")).unwrap();
     std::fs::write(
         dir.join("hya_bundle.h"),
-        include_str!("../../hya-native-v3-wire/include/hya_bundle.h"),
+        include_str!("../../../hya-native-v3-wire/include/hya_bundle.h"),
     )
     .unwrap();
     let path = dir.join(format!("{fault}{}", std::env::consts::DLL_SUFFIX));

@@ -1,6 +1,8 @@
 //! Shared scratch-dir, subprocess, readiness, and daemon helpers for `tests/it/`.
 #![allow(dead_code)]
 
+use std::ffi::OsStr;
+use std::future::Future;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -264,4 +266,41 @@ impl Drop for Daemons {
             unsafe { libc::kill(*pid, libc::SIGKILL) };
         }
     }
+}
+
+/// Run a test requiring process-global state (such as `std::env::set_var`,
+/// `std::env::set_current_dir`, or process-global hooks) inside an isolated
+/// child invocation of the current test binary under `cargo test`, or directly
+/// when already isolated by `cargo nextest` or the child env marker.
+#[allow(clippy::expect_used)]
+pub async fn run_isolated_subproc<F, Fut>(key: &str, exact_test_name: &str, body: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let in_subproc = std::env::var_os("HYA_TEST_SUBPROC").as_deref() == Some(OsStr::new(key));
+    let in_nextest = std::env::var_os("NEXTEST_RUN_ID").is_some();
+    if in_subproc || in_nextest {
+        body().await;
+        return;
+    }
+    let exe = std::env::current_exe().expect("current test binary path");
+    let output = tokio::process::Command::new(exe)
+        .env("HYA_TEST_SUBPROC", key)
+        .args([
+            "--exact",
+            exact_test_name,
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .output()
+        .await
+        .expect("spawn isolated test subprocess");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("running 1 test"),
+        "isolated test `{exact_test_name}` failed (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status,
+    );
 }

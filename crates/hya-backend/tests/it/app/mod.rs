@@ -1,6 +1,7 @@
-//! Integration tests for `hya_backend::app`; each module covers one area. A
-//! separate binary: its tests mutate process environment (`HOME`, `XDG_*`,
-//! `HYA_*`) that other host tests and the `hya` processes they spawn read.
+//! Integration tests for `hya_backend::app`; each module covers one area.
+//! Tests that mutate process environment (`HOME`, `XDG_*`, `HYA_*`) run via
+//! [`crate::common::run_isolated_subproc`] so they never race with other host
+//! tests under `cargo test`.
 
 mod support;
 

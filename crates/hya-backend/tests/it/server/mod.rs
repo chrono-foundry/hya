@@ -4,7 +4,7 @@
 mod harness;
 #[path = "support/mcp.rs"]
 mod mcp_fixture;
-mod support;
+pub(crate) mod support;
 
 mod v2_api_core;
 mod v2_bundles_and_skills;

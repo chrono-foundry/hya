@@ -1,9 +1,8 @@
-//! Kept in its own test process because the serialization counter is global.
+//! Verify HTTP request body reuse across OAuth refresh and engine round retries.
 
 #![allow(clippy::unwrap_used)]
 
-#[path = "it/engine/support/mod.rs"]
-mod support;
+use crate::engine::support;
 
 use std::sync::Arc;
 

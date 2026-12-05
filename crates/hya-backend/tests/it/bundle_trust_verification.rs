@@ -391,7 +391,7 @@ fn root_override_cache_and_embedded_precedence() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "root_override_cache_and_embedded_precedence",
+                "bundle_trust_verification::root_override_cache_and_embedded_precedence",
                 "--nocapture",
             ])
             .env(CHILD, dir.path())
@@ -399,10 +399,11 @@ fn root_override_cache_and_embedded_precedence() {
             .env("HYA_SIGSTORE_TRUSTED_ROOT", value)
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     };
     check(override_path.as_os_str(), "https://override.example");

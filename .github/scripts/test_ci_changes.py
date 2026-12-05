@@ -95,6 +95,7 @@ class ClassifyPathsTests(unittest.TestCase):
     def test_native_abi_matrix_paths(self) -> None:
         for path in [
             "crates/hya-backend/src/tool_loader/v3/conduit/abi.rs",
+            "crates/hya-backend/tests/it/v3_conformance.rs",
             "crates/hya-bundle-sdk/src/test_host/conduits.rs",
             "crates/hya-native-v3-wire/src/ffi.rs",
             "crates/hya-backend/src/app/native_v3.rs",
