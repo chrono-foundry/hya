@@ -831,6 +831,7 @@ fn decision(reply: PermissionReply, message: Option<String>) -> Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::future::BoxFuture;
     use hya_native_v3_wire::domain::PermissionRequestId;
     use hya_tool::{ExactSubject, PermissionTarget, RememberScope};
 
@@ -940,7 +941,6 @@ mod tests {
         calls: std::sync::atomic::AtomicUsize,
     }
 
-    #[async_trait::async_trait]
     impl crate::server::PermissionsControl for StubPermissionsControl {
         fn get_project_trust(
             &self,
@@ -949,44 +949,46 @@ mod tests {
             Err("unused".into())
         }
 
-        async fn set_project_trust(
-            &self,
-            _path: &std::path::Path,
+        fn set_project_trust<'a>(
+            &'a self,
+            _path: &'a std::path::Path,
             _trust: hya_tool::ProjectTrust,
-        ) -> Result<std::path::PathBuf, String> {
-            Err("unused".into())
+        ) -> BoxFuture<'a, Result<std::path::PathBuf, String>> {
+            Box::pin(async { Err("unused".into()) })
         }
 
         fn list_rules(&self) -> Result<Vec<crate::server::StoredRuleView>, String> {
             Ok(Vec::new())
         }
 
-        async fn add_grant(
-            &self,
-            _project_root: Option<&std::path::Path>,
+        fn add_grant<'a>(
+            &'a self,
+            _project_root: Option<&'a std::path::Path>,
             _action: Action,
-            _pattern: &str,
-        ) -> Result<(), String> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if self.fail_save {
-                Err("disk full".into())
-            } else {
-                Ok(())
-            }
+            _pattern: &'a str,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.fail_save {
+                    Err("disk full".into())
+                } else {
+                    Ok(())
+                }
+            })
         }
 
-        async fn add_remembered_grant(
-            &self,
-            _project_root: Option<&std::path::Path>,
+        fn add_remembered_grant<'a>(
+            &'a self,
+            _project_root: Option<&'a std::path::Path>,
             _action: hya_tool::Action,
-            _rule: &str,
-            _pattern: &str,
-        ) -> Result<(), String> {
+            _rule: &'a str,
+            _pattern: &'a str,
+        ) -> BoxFuture<'a, Result<(), String>> {
             unreachable!("this test does not save grouped selectors")
         }
 
-        async fn delete_rule(&self, _id: &str) -> Result<bool, String> {
-            Ok(false)
+        fn delete_rule<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async { Ok(false) })
         }
     }
 

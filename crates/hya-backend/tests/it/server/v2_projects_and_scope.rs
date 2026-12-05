@@ -11,6 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use futures::future::BoxFuture;
 use hya_api::v2 as pb;
 use hya_backend::core::CoreError;
 use hya_backend::engine::{
@@ -1402,7 +1403,6 @@ struct TestPermissions {
     rules: std::sync::Mutex<Vec<hya_backend::server::StoredRuleView>>,
 }
 
-#[async_trait]
 impl hya_backend::server::PermissionsControl for TestPermissions {
     fn get_project_trust(
         &self,
@@ -1415,13 +1415,15 @@ impl hya_backend::server::PermissionsControl for TestPermissions {
         })
     }
 
-    async fn set_project_trust(
-        &self,
-        path: &Path,
+    fn set_project_trust<'a>(
+        &'a self,
+        path: &'a Path,
         trust: hya_tool::ProjectTrust,
-    ) -> Result<PathBuf, String> {
-        *self.trust.lock().unwrap() = Some(trust);
-        Ok(path.to_path_buf())
+    ) -> BoxFuture<'a, Result<PathBuf, String>> {
+        Box::pin(async move {
+            *self.trust.lock().unwrap() = Some(trust);
+            Ok(path.to_path_buf())
+        })
     }
 
     fn list_rules(&self) -> Result<Vec<hya_backend::server::StoredRuleView>, String> {
@@ -1439,30 +1441,32 @@ impl hya_backend::server::PermissionsControl for TestPermissions {
             .collect())
     }
 
-    async fn add_grant(
-        &self,
-        _project_root: Option<&Path>,
+    fn add_grant<'a>(
+        &'a self,
+        _project_root: Option<&'a Path>,
         _action: hya_tool::Action,
-        _pattern: &str,
-    ) -> Result<(), String> {
+        _pattern: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
         unreachable!("this test does not answer permission requests");
     }
 
-    async fn add_remembered_grant(
-        &self,
-        _project_root: Option<&Path>,
+    fn add_remembered_grant<'a>(
+        &'a self,
+        _project_root: Option<&'a Path>,
         _action: hya_tool::Action,
-        _rule: &str,
-        _pattern: &str,
-    ) -> Result<(), String> {
+        _rule: &'a str,
+        _pattern: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
         unreachable!("this test does not save grouped selectors")
     }
 
-    async fn delete_rule(&self, id: &str) -> Result<bool, String> {
-        let mut rules = self.rules.lock().unwrap();
-        let before = rules.len();
-        rules.retain(|row| row.id != id);
-        Ok(before != rules.len())
+    fn delete_rule<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let mut rules = self.rules.lock().unwrap();
+            let before = rules.len();
+            rules.retain(|row| row.id != id);
+            Ok(before != rules.len())
+        })
     }
 }
 
