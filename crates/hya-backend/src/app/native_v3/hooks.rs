@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use super::AppHostRuntime;
 
 pub(super) mod observe;
+use futures::future::BoxFuture;
 use observe::{ObservationSink, event_kind};
 
 /// Stage intercept events: the stager and the setter for the request's staging token.
@@ -720,7 +721,9 @@ fn validate_decision(point: HookPoint, outcome: Option<&Outcome>) -> Result<()> 
     }
 }
 
-#[async_trait::async_trait]
+// `NativeHook` is hya-tool's `#[async_trait]` trait. Each method spells out the
+// expanded early-bound signature and returns a future boxed by an inherent fn,
+// so rustc proves its `Send` once instead of under async_trait's where-clauses.
 impl NativeHook for Hook {
     fn id(&self) -> &str {
         &self.id
@@ -738,382 +741,620 @@ impl NativeHook for Hook {
         self.permission_identity
     }
 
-    async fn permission_ask(
-        &self,
+    fn permission_ask<'life0, 'life1, 'async_trait>(
+        &'life0 self,
         session: Option<SessionId>,
         action: Action,
-        resource: &Resource,
-    ) -> Result<Option<Decision>> {
-        let point = HookPoint::PermissionAsk;
-        let input = permission(&action, resource);
-        if !self.selected(point, session, None, &input) {
-            return Ok(None);
-        }
-        match self
-            .decision(point, session, Input::PermissionAsk(input))
-            .await?
-        {
-            Some(Outcome::PermissionAsk(value)) => permission_decision(&value),
-            None => Ok(None),
-            _ => Err(bad("unexpected permission.ask outcome")),
-        }
+        resource: &'life1 Resource,
+    ) -> BoxFuture<'async_trait, Result<Option<Decision>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+    {
+        self.native_permission_ask(session, action, resource)
     }
 
-    async fn permission_approve(
-        &self,
+    fn permission_approve<'life0, 'async_trait>(
+        &'life0 self,
         input: NativePermissionApproveInput,
-    ) -> Result<Option<Decision>> {
-        let point = HookPoint::PermissionApprove;
-        let session = Some(input.session);
-        let value = b::PermissionApproveInput {
-            root_session: input.root_session.to_string(),
-            agent: input.agent.as_ref().map(ToString::to_string),
-            mode: input.mode,
-            permission: Some(permission(&input.action, &input.resource)),
-        };
-        if !self.selected(point, session, value.agent.as_deref(), &value) {
-            return Ok(None);
-        }
-        match self
-            .decision(point, session, Input::PermissionApprove(value))
-            .await?
-        {
-            Some(Outcome::PermissionApprove(value)) => permission_decision(&value),
-            None => Ok(None),
-            _ => Err(bad("unexpected permission.approve outcome")),
-        }
+    ) -> BoxFuture<'async_trait, Result<Option<Decision>>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_permission_approve(input)
     }
 
-    async fn tool_visibility(&self, input: ToolVisibilityInput) -> Result<ToolVisibilityOutcome> {
-        let point = HookPoint::ToolVisibility;
-        let session = Some(input.session);
-        let value = b::ToolVisibilityInput {
-            agent: input.agent.as_ref().map(ToString::to_string),
-            candidate_tools: input.candidate_tools,
-            interactive: input.interactive,
-            depth: input.depth,
-        };
-        if !self.selected(point, session, value.agent.as_deref(), &value) {
-            return Ok(ToolVisibilityOutcome::Preserve);
-        }
-        match self
-            .decision(point, session, Input::Visibility(value))
-            .await?
-        {
-            Some(Outcome::Visibility(value)) => visibility(value),
-            None => Ok(ToolVisibilityOutcome::Preserve),
-            _ => Err(bad("unexpected tool.visibility outcome")),
-        }
+    fn tool_visibility<'life0, 'async_trait>(
+        &'life0 self,
+        input: ToolVisibilityInput,
+    ) -> BoxFuture<'async_trait, Result<ToolVisibilityOutcome>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_tool_visibility(input)
     }
 
-    async fn turn_admit(&self, input: NativeTurnAdmitInput) -> Result<NativeTurnAdmitOutcome> {
-        use NativeTurnAdmitOutcome as Admission;
-        use b::turn_admit_outcome::Decision::*;
-        let point = HookPoint::TurnAdmit;
-        let session = Some(input.session);
-        let value = b::TurnAdmitInput {
-            root_session: input.root.to_string(),
-            agent: input.agent.as_ref().map(ToString::to_string),
-            actor_claim: input.actor_claim.map(|claim| w::SessionFence {
-                session: claim.actor_id.to_string(),
-                epoch: claim.epoch.get(),
-                owner_run_id: claim.owner_run_id.as_uuid().to_string(),
-                ..Default::default()
-            }),
-        };
-        if !self.selected(point, session, value.agent.as_deref(), &value) {
-            return Ok(Admission::Admit);
-        }
-        match self.call(point, session, Input::TurnAdmit(value)).await? {
-            Some(Outcome::TurnAdmit(value)) => match value.decision {
-                Some(Admit(_)) => Ok(Admission::Admit),
-                Some(RefuseReason(reason)) => Ok(Admission::Refuse { reason }),
-                Some(SteerText(message)) => Ok(Admission::Steer { message }),
-                Some(ReadinessHandle(readiness_handle)) if readiness_handle != 0 => {
-                    return self
-                        .await_readiness(session, readiness_handle)
-                        .await
-                        .map(|()| Admission::Admit);
-                }
-                _ => Err(bad("turn.admit requires an explicit decision")),
-            },
-            _ => Err(bad("turn.admit requires an explicit decision")),
-        }
+    fn turn_admit<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeTurnAdmitInput,
+    ) -> BoxFuture<'async_trait, Result<NativeTurnAdmitOutcome>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_turn_admit(input)
     }
 
-    async fn command_execute_before(
-        &self,
+    fn command_execute_before<'life0, 'async_trait>(
+        &'life0 self,
         input: NativeCommandBeforeInput,
-    ) -> Result<NativeCommandBeforeOutcome> {
-        use NativeCommandBeforeOutcome as Command;
-        use b::command_outcome::Decision::*;
-        let point = HookPoint::CommandExecuteBefore;
-        let session = Some(input.session);
-        if !self.selected(point, session, None, &input) {
-            return Ok(Command::Continue { text: input.text });
-        }
-        let mut packet = self.intercept(point, session);
-        packet.message.input = Some(Input::Command(b::CommandInput {
-            command: input.command,
-            arguments: input.arguments,
-            text: input.text.clone(),
-        }));
-        let response = self.rpc(hook::INTERCEPT, session, packet, None).await?;
-        match response.message.outcome.as_ref() {
-            Some(Outcome::Command(value)) => match &value.decision {
-                Some(RewrittenText(text)) => Ok(Command::Continue { text: text.clone() }),
-                Some(ExecuteUserTool(call)) => {
-                    let arguments = call
-                        .arguments
-                        .as_ref()
-                        .ok_or_else(|| bad("missing command tool arguments"))?;
-                    Ok(Command::ExecuteUserTool {
-                        tool: call.tool.clone(),
-                        input: body(&response, arguments)?,
-                    })
-                }
-                None => Err(bad("missing command decision")),
-            },
-            None => Ok(Command::Continue { text: input.text }),
-            _ => Err(bad("unexpected command.execute.before outcome")),
-        }
+    ) -> BoxFuture<'async_trait, Result<NativeCommandBeforeOutcome>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_command_execute_before(input)
     }
 
-    async fn message_user_before(&self, input: NativeMessageUserBeforeInput) -> Result<String> {
-        let point = HookPoint::MessageUserBefore;
-        let session = Some(input.session);
-        if !self.selected(point, session, None, &input) {
-            return Ok(input.text);
-        }
-        match self
-            .call(point, session, Input::UserText(input.text.clone()))
-            .await?
-        {
-            Some(Outcome::UserText(text)) => Ok(text),
-            None => Ok(input.text),
-            _ => Err(bad("unexpected message.user.before outcome")),
-        }
+    fn message_user_before<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeMessageUserBeforeInput,
+    ) -> BoxFuture<'async_trait, Result<String>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_message_user_before(input)
     }
 
-    async fn text_complete(&self, input: NativeTextCompleteInput) -> Result<String> {
-        let point = HookPoint::TextComplete;
-        let session = Some(input.session);
-        if !self.selected(point, session, None, &input) {
-            return Ok(input.text);
-        }
-        let request = b::TextCompleteInput {
-            message_id: input.message.to_string(),
-            part_id: input.part.to_string(),
-            text: input.text.clone(),
-        };
-        match self
-            .call(point, session, Input::TextComplete(request))
-            .await?
-        {
-            Some(Outcome::TextComplete(text)) => Ok(text),
-            None => Ok(input.text),
-            _ => Err(bad("unexpected experimental.text.complete outcome")),
-        }
+    fn text_complete<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeTextCompleteInput,
+    ) -> BoxFuture<'async_trait, Result<String>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_text_complete(input)
     }
 
-    async fn model_fallback(&self, input: NativeModelFallbackInput) -> Result<Option<ModelRef>> {
-        let point = HookPoint::ModelFallback;
-        let session = Some(input.session);
-        let value = b::ModelFallbackInput {
-            root_session: input.root_session.to_string(),
-            agent: input.agent.as_ref().map(ToString::to_string),
-            message_id: input.message.to_string(),
-            model: Some(model(&input.model)),
-            error_class: input.error_class,
-            error_message: input.error_message,
-            attempt: input.attempt,
-            tried: input.tried.iter().map(model).collect(),
-        };
-        if !self.selected(point, session, value.agent.as_deref(), &value) {
-            return Ok(None);
-        }
-        match self
-            .call(point, session, Input::ModelFallback(value))
-            .await?
-        {
-            Some(Outcome::ModelFallback(model)) => Ok(Some(model_ref(model))),
-            None => Ok(None),
-            _ => Err(bad("unexpected model.fallback outcome")),
-        }
+    fn model_fallback<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeModelFallbackInput,
+    ) -> BoxFuture<'async_trait, Result<Option<ModelRef>>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_model_fallback(input)
     }
 
-    async fn compaction_before(
-        &self,
+    fn compaction_before<'life0, 'async_trait>(
+        &'life0 self,
         input: NativeCompactionBeforeInput,
-    ) -> Result<NativeCompactionDecision> {
-        use NativeCompactionDecision as Compaction;
-        use b::compaction_outcome::Decision::*;
-        let point = HookPoint::CompactionBefore;
-        let session = Some(input.session);
-        if !self.selected(point, session, None, &input) {
-            return Ok(Compaction::Proceed);
-        }
-        let value = b::CompactionInput {
-            trigger: match input.trigger {
-                NativeCompactionTrigger::Overflow => "overflow",
-                NativeCompactionTrigger::Proactive => "proactive",
-            }
-            .into(),
-            messages_token_estimate: input.messages_token_estimate as u64,
-        };
-        match self
-            .call(point, session, Input::CompactionBefore(value))
-            .await?
-        {
-            Some(Outcome::CompactionBefore(outcome)) => match outcome.decision {
-                Some(ReplacementInstructions(instructions)) => {
-                    Ok(Compaction::Replace { instructions })
-                }
-                Some(SkipReason(reason)) => Ok(Compaction::Skip { reason }),
-                None => Ok(Compaction::Proceed),
-            },
-            None => Ok(Compaction::Proceed),
-            _ => Err(bad("unexpected compaction.before outcome")),
-        }
+    ) -> BoxFuture<'async_trait, Result<NativeCompactionDecision>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_compaction_before(input)
     }
 
-    async fn compaction_after(&self, input: NativeCompactionAfterInput) -> Result<()> {
-        self.selected(
-            HookPoint::CompactionAfter,
-            Some(input.session),
-            None,
-            &input,
-        );
-        Ok(())
+    fn compaction_after<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeCompactionAfterInput,
+    ) -> BoxFuture<'async_trait, Result<()>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_compaction_after(input)
     }
 
-    async fn session_start(&self, input: NativeSessionLifecycleInput) -> Result<()> {
-        self.selected(
-            HookPoint::SessionStart,
-            Some(input.session),
-            None,
-            &json!({"session": input.session}),
-        );
-        Ok(())
+    fn session_start<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'async_trait, Result<()>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_session_start(input)
     }
 
-    async fn session_end(&self, input: NativeSessionLifecycleInput) -> Result<()> {
-        self.decisions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&input.session);
-        self.selected(
-            HookPoint::SessionEnd,
-            Some(input.session),
-            None,
-            &json!({"session": input.session}),
-        );
-        Ok(())
+    fn session_end<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'async_trait, Result<()>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_session_end(input)
     }
 
-    async fn turn_stop(&self, input: NativeTurnStopInput) -> Result<bool> {
-        let point = HookPoint::TurnStop;
-        let session = Some(input.session);
-        if !self.selected(point, session, None, &json!({"cause": input.cause})) {
-            return Ok(false);
-        }
-        let cause = match input.cause {
-            FinishCause::UserCancel => w::FinishCause::UserCancel,
-            FinishCause::Shutdown => w::FinishCause::Shutdown,
-            FinishCause::LeaderFailed => w::FinishCause::LeaderFailed,
-            FinishCause::Interrupted => w::FinishCause::Interrupted,
-            FinishCause::ProviderError => w::FinishCause::ProviderError,
-            FinishCause::Archived => w::FinishCause::Archived,
-            FinishCause::Other => w::FinishCause::Other,
-        };
-        match self
-            .call(point, session, Input::TurnStop(cause as i32))
-            .await?
-        {
-            Some(Outcome::HeldWork(held)) => Ok(held),
-            None => Ok(false),
-            _ => Err(bad("unexpected turn.stop outcome")),
-        }
+    fn turn_stop<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeTurnStopInput,
+    ) -> BoxFuture<'async_trait, Result<bool>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_turn_stop(input)
     }
 
-    async fn session_close(&self, input: NativeSessionCloseInput) -> Result<()> {
-        let point = HookPoint::SessionClose;
-        let session = Some(input.session);
-        if self.selected(point, session, None, &json!({})) {
-            expect_empty(
-                self.call(point, session, Input::SessionClose(w::Empty {}))
-                    .await?,
-            )?;
-        }
-        Ok(())
+    fn session_close<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeSessionCloseInput,
+    ) -> BoxFuture<'async_trait, Result<()>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_session_close(input)
     }
 
-    async fn headless_run(&self, input: NativeHeadlessRunInput) -> Result<Option<String>> {
-        let point = HookPoint::HeadlessRun;
-        let session = Some(input.session);
-        if !self.selected(point, session, None, &input) {
-            return Ok(None);
-        }
-        let (phase, finish) = match input.phase {
-            HeadlessRunPhase::Start => (b::HeadlessPhase::Start, w::FinishReason::Unspecified),
-            HeadlessRunPhase::End => (b::HeadlessPhase::End, w::FinishReason::Unspecified),
-            HeadlessRunPhase::TurnEnded { finish } => (
-                b::HeadlessPhase::TurnEnded,
-                match finish {
-                    FinishReason::Stop => w::FinishReason::Stop,
-                    FinishReason::Length => w::FinishReason::Length,
-                    FinishReason::ToolCalls => w::FinishReason::ToolCalls,
-                    FinishReason::Cancelled => w::FinishReason::Cancelled,
-                    FinishReason::Error => w::FinishReason::Error,
-                },
-            ),
-        };
-        match self
-            .call(
-                point,
-                session,
-                Input::Headless(b::HeadlessInput {
-                    phase: phase as i32,
-                    finish_reason: finish as i32,
-                }),
-            )
-            .await?
-        {
-            Some(Outcome::PendingLine(text)) => Ok(Some(text)),
-            None => Ok(None),
-            _ => Err(bad("unexpected run.headless outcome")),
-        }
+    fn headless_run<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeHeadlessRunInput,
+    ) -> BoxFuture<'async_trait, Result<Option<String>>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_headless_run(input)
     }
 
-    async fn session_restore(&self, input: NativeSessionRestoreInput) -> Result<Option<String>> {
-        let point = HookPoint::SessionRestore;
-        let session = Some(input.session);
-        if !self.selected(point, session, None, &json!({})) {
-            return Ok(None);
-        }
-        match self
-            .call(point, session, Input::SessionRestore(w::Empty {}))
-            .await?
-        {
-            Some(Outcome::RestoreText(text)) => Ok(Some(text)),
-            None => Ok(None),
-            _ => Err(bad("unexpected session.restore outcome")),
-        }
+    fn session_restore<'life0, 'async_trait>(
+        &'life0 self,
+        input: NativeSessionRestoreInput,
+    ) -> BoxFuture<'async_trait, Result<Option<String>>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_session_restore(input)
     }
 
-    async fn runtime_restored(&self) -> Result<()> {
-        let point = HookPoint::RuntimeRestored;
-        if self.selected(point, None, None, &json!({})) {
-            expect_empty(
-                self.call(point, None, Input::RuntimeRestored(w::Empty {}))
-                    .await?,
-            )?;
-        }
-        Ok(())
+    fn runtime_restored<'life0, 'async_trait>(&'life0 self) -> BoxFuture<'async_trait, Result<()>>
+    where
+        'life0: 'async_trait,
+    {
+        self.native_runtime_restored()
     }
 }
 
-#[async_trait::async_trait]
+impl Hook {
+    fn native_permission_ask<'a>(
+        &'a self,
+        session: Option<SessionId>,
+        action: Action,
+        resource: &'a Resource,
+    ) -> BoxFuture<'a, Result<Option<Decision>>> {
+        Box::pin(async move {
+            let point = HookPoint::PermissionAsk;
+            let input = permission(&action, resource);
+            if !self.selected(point, session, None, &input) {
+                return Ok(None);
+            }
+            match self
+                .decision(point, session, Input::PermissionAsk(input))
+                .await?
+            {
+                Some(Outcome::PermissionAsk(value)) => permission_decision(&value),
+                None => Ok(None),
+                _ => Err(bad("unexpected permission.ask outcome")),
+            }
+        })
+    }
+
+    fn native_permission_approve<'a>(
+        &'a self,
+        input: NativePermissionApproveInput,
+    ) -> BoxFuture<'a, Result<Option<Decision>>> {
+        Box::pin(async move {
+            let point = HookPoint::PermissionApprove;
+            let session = Some(input.session);
+            let value = b::PermissionApproveInput {
+                root_session: input.root_session.to_string(),
+                agent: input.agent.as_ref().map(ToString::to_string),
+                mode: input.mode,
+                permission: Some(permission(&input.action, &input.resource)),
+            };
+            if !self.selected(point, session, value.agent.as_deref(), &value) {
+                return Ok(None);
+            }
+            match self
+                .decision(point, session, Input::PermissionApprove(value))
+                .await?
+            {
+                Some(Outcome::PermissionApprove(value)) => permission_decision(&value),
+                None => Ok(None),
+                _ => Err(bad("unexpected permission.approve outcome")),
+            }
+        })
+    }
+
+    fn native_tool_visibility<'a>(
+        &'a self,
+        input: ToolVisibilityInput,
+    ) -> BoxFuture<'a, Result<ToolVisibilityOutcome>> {
+        Box::pin(async move {
+            let point = HookPoint::ToolVisibility;
+            let session = Some(input.session);
+            let value = b::ToolVisibilityInput {
+                agent: input.agent.as_ref().map(ToString::to_string),
+                candidate_tools: input.candidate_tools,
+                interactive: input.interactive,
+                depth: input.depth,
+            };
+            if !self.selected(point, session, value.agent.as_deref(), &value) {
+                return Ok(ToolVisibilityOutcome::Preserve);
+            }
+            match self
+                .decision(point, session, Input::Visibility(value))
+                .await?
+            {
+                Some(Outcome::Visibility(value)) => visibility(value),
+                None => Ok(ToolVisibilityOutcome::Preserve),
+                _ => Err(bad("unexpected tool.visibility outcome")),
+            }
+        })
+    }
+
+    fn native_turn_admit<'a>(
+        &'a self,
+        input: NativeTurnAdmitInput,
+    ) -> BoxFuture<'a, Result<NativeTurnAdmitOutcome>> {
+        Box::pin(async move {
+            use NativeTurnAdmitOutcome as Admission;
+            use b::turn_admit_outcome::Decision::*;
+            let point = HookPoint::TurnAdmit;
+            let session = Some(input.session);
+            let value = b::TurnAdmitInput {
+                root_session: input.root.to_string(),
+                agent: input.agent.as_ref().map(ToString::to_string),
+                actor_claim: input.actor_claim.map(|claim| w::SessionFence {
+                    session: claim.actor_id.to_string(),
+                    epoch: claim.epoch.get(),
+                    owner_run_id: claim.owner_run_id.as_uuid().to_string(),
+                    ..Default::default()
+                }),
+            };
+            if !self.selected(point, session, value.agent.as_deref(), &value) {
+                return Ok(Admission::Admit);
+            }
+            match self.call(point, session, Input::TurnAdmit(value)).await? {
+                Some(Outcome::TurnAdmit(value)) => match value.decision {
+                    Some(Admit(_)) => Ok(Admission::Admit),
+                    Some(RefuseReason(reason)) => Ok(Admission::Refuse { reason }),
+                    Some(SteerText(message)) => Ok(Admission::Steer { message }),
+                    Some(ReadinessHandle(readiness_handle)) if readiness_handle != 0 => {
+                        return self
+                            .await_readiness(session, readiness_handle)
+                            .await
+                            .map(|()| Admission::Admit);
+                    }
+                    _ => Err(bad("turn.admit requires an explicit decision")),
+                },
+                _ => Err(bad("turn.admit requires an explicit decision")),
+            }
+        })
+    }
+
+    fn native_command_execute_before<'a>(
+        &'a self,
+        input: NativeCommandBeforeInput,
+    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome>> {
+        Box::pin(async move {
+            use NativeCommandBeforeOutcome as Command;
+            use b::command_outcome::Decision::*;
+            let point = HookPoint::CommandExecuteBefore;
+            let session = Some(input.session);
+            if !self.selected(point, session, None, &input) {
+                return Ok(Command::Continue { text: input.text });
+            }
+            let mut packet = self.intercept(point, session);
+            packet.message.input = Some(Input::Command(b::CommandInput {
+                command: input.command,
+                arguments: input.arguments,
+                text: input.text.clone(),
+            }));
+            let response = self.rpc(hook::INTERCEPT, session, packet, None).await?;
+            match response.message.outcome.as_ref() {
+                Some(Outcome::Command(value)) => match &value.decision {
+                    Some(RewrittenText(text)) => Ok(Command::Continue { text: text.clone() }),
+                    Some(ExecuteUserTool(call)) => {
+                        let arguments = call
+                            .arguments
+                            .as_ref()
+                            .ok_or_else(|| bad("missing command tool arguments"))?;
+                        Ok(Command::ExecuteUserTool {
+                            tool: call.tool.clone(),
+                            input: body(&response, arguments)?,
+                        })
+                    }
+                    None => Err(bad("missing command decision")),
+                },
+                None => Ok(Command::Continue { text: input.text }),
+                _ => Err(bad("unexpected command.execute.before outcome")),
+            }
+        })
+    }
+
+    fn native_message_user_before<'a>(
+        &'a self,
+        input: NativeMessageUserBeforeInput,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let point = HookPoint::MessageUserBefore;
+            let session = Some(input.session);
+            if !self.selected(point, session, None, &input) {
+                return Ok(input.text);
+            }
+            match self
+                .call(point, session, Input::UserText(input.text.clone()))
+                .await?
+            {
+                Some(Outcome::UserText(text)) => Ok(text),
+                None => Ok(input.text),
+                _ => Err(bad("unexpected message.user.before outcome")),
+            }
+        })
+    }
+
+    fn native_text_complete<'a>(
+        &'a self,
+        input: NativeTextCompleteInput,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let point = HookPoint::TextComplete;
+            let session = Some(input.session);
+            if !self.selected(point, session, None, &input) {
+                return Ok(input.text);
+            }
+            let request = b::TextCompleteInput {
+                message_id: input.message.to_string(),
+                part_id: input.part.to_string(),
+                text: input.text.clone(),
+            };
+            match self
+                .call(point, session, Input::TextComplete(request))
+                .await?
+            {
+                Some(Outcome::TextComplete(text)) => Ok(text),
+                None => Ok(input.text),
+                _ => Err(bad("unexpected experimental.text.complete outcome")),
+            }
+        })
+    }
+
+    fn native_model_fallback<'a>(
+        &'a self,
+        input: NativeModelFallbackInput,
+    ) -> BoxFuture<'a, Result<Option<ModelRef>>> {
+        Box::pin(async move {
+            let point = HookPoint::ModelFallback;
+            let session = Some(input.session);
+            let value = b::ModelFallbackInput {
+                root_session: input.root_session.to_string(),
+                agent: input.agent.as_ref().map(ToString::to_string),
+                message_id: input.message.to_string(),
+                model: Some(model(&input.model)),
+                error_class: input.error_class,
+                error_message: input.error_message,
+                attempt: input.attempt,
+                tried: input.tried.iter().map(model).collect(),
+            };
+            if !self.selected(point, session, value.agent.as_deref(), &value) {
+                return Ok(None);
+            }
+            match self
+                .call(point, session, Input::ModelFallback(value))
+                .await?
+            {
+                Some(Outcome::ModelFallback(model)) => Ok(Some(model_ref(model))),
+                None => Ok(None),
+                _ => Err(bad("unexpected model.fallback outcome")),
+            }
+        })
+    }
+
+    fn native_compaction_before<'a>(
+        &'a self,
+        input: NativeCompactionBeforeInput,
+    ) -> BoxFuture<'a, Result<NativeCompactionDecision>> {
+        Box::pin(async move {
+            use NativeCompactionDecision as Compaction;
+            use b::compaction_outcome::Decision::*;
+            let point = HookPoint::CompactionBefore;
+            let session = Some(input.session);
+            if !self.selected(point, session, None, &input) {
+                return Ok(Compaction::Proceed);
+            }
+            let value = b::CompactionInput {
+                trigger: match input.trigger {
+                    NativeCompactionTrigger::Overflow => "overflow",
+                    NativeCompactionTrigger::Proactive => "proactive",
+                }
+                .into(),
+                messages_token_estimate: input.messages_token_estimate as u64,
+            };
+            match self
+                .call(point, session, Input::CompactionBefore(value))
+                .await?
+            {
+                Some(Outcome::CompactionBefore(outcome)) => match outcome.decision {
+                    Some(ReplacementInstructions(instructions)) => {
+                        Ok(Compaction::Replace { instructions })
+                    }
+                    Some(SkipReason(reason)) => Ok(Compaction::Skip { reason }),
+                    None => Ok(Compaction::Proceed),
+                },
+                None => Ok(Compaction::Proceed),
+                _ => Err(bad("unexpected compaction.before outcome")),
+            }
+        })
+    }
+
+    fn native_compaction_after<'a>(
+        &'a self,
+        input: NativeCompactionAfterInput,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.selected(
+                HookPoint::CompactionAfter,
+                Some(input.session),
+                None,
+                &input,
+            );
+            Ok(())
+        })
+    }
+
+    fn native_session_start<'a>(
+        &'a self,
+        input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.selected(
+                HookPoint::SessionStart,
+                Some(input.session),
+                None,
+                &json!({"session": input.session}),
+            );
+            Ok(())
+        })
+    }
+
+    fn native_session_end<'a>(
+        &'a self,
+        input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.decisions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&input.session);
+            self.selected(
+                HookPoint::SessionEnd,
+                Some(input.session),
+                None,
+                &json!({"session": input.session}),
+            );
+            Ok(())
+        })
+    }
+
+    fn native_turn_stop<'a>(&'a self, input: NativeTurnStopInput) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let point = HookPoint::TurnStop;
+            let session = Some(input.session);
+            if !self.selected(point, session, None, &json!({"cause": input.cause})) {
+                return Ok(false);
+            }
+            let cause = match input.cause {
+                FinishCause::UserCancel => w::FinishCause::UserCancel,
+                FinishCause::Shutdown => w::FinishCause::Shutdown,
+                FinishCause::LeaderFailed => w::FinishCause::LeaderFailed,
+                FinishCause::Interrupted => w::FinishCause::Interrupted,
+                FinishCause::ProviderError => w::FinishCause::ProviderError,
+                FinishCause::Archived => w::FinishCause::Archived,
+                FinishCause::Other => w::FinishCause::Other,
+            };
+            match self
+                .call(point, session, Input::TurnStop(cause as i32))
+                .await?
+            {
+                Some(Outcome::HeldWork(held)) => Ok(held),
+                None => Ok(false),
+                _ => Err(bad("unexpected turn.stop outcome")),
+            }
+        })
+    }
+
+    fn native_session_close<'a>(
+        &'a self,
+        input: NativeSessionCloseInput,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let point = HookPoint::SessionClose;
+            let session = Some(input.session);
+            if self.selected(point, session, None, &json!({})) {
+                expect_empty(
+                    self.call(point, session, Input::SessionClose(w::Empty {}))
+                        .await?,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn native_headless_run<'a>(
+        &'a self,
+        input: NativeHeadlessRunInput,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let point = HookPoint::HeadlessRun;
+            let session = Some(input.session);
+            if !self.selected(point, session, None, &input) {
+                return Ok(None);
+            }
+            let (phase, finish) = match input.phase {
+                HeadlessRunPhase::Start => (b::HeadlessPhase::Start, w::FinishReason::Unspecified),
+                HeadlessRunPhase::End => (b::HeadlessPhase::End, w::FinishReason::Unspecified),
+                HeadlessRunPhase::TurnEnded { finish } => (
+                    b::HeadlessPhase::TurnEnded,
+                    match finish {
+                        FinishReason::Stop => w::FinishReason::Stop,
+                        FinishReason::Length => w::FinishReason::Length,
+                        FinishReason::ToolCalls => w::FinishReason::ToolCalls,
+                        FinishReason::Cancelled => w::FinishReason::Cancelled,
+                        FinishReason::Error => w::FinishReason::Error,
+                    },
+                ),
+            };
+            match self
+                .call(
+                    point,
+                    session,
+                    Input::Headless(b::HeadlessInput {
+                        phase: phase as i32,
+                        finish_reason: finish as i32,
+                    }),
+                )
+                .await?
+            {
+                Some(Outcome::PendingLine(text)) => Ok(Some(text)),
+                None => Ok(None),
+                _ => Err(bad("unexpected run.headless outcome")),
+            }
+        })
+    }
+
+    fn native_session_restore<'a>(
+        &'a self,
+        input: NativeSessionRestoreInput,
+    ) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let point = HookPoint::SessionRestore;
+            let session = Some(input.session);
+            if !self.selected(point, session, None, &json!({})) {
+                return Ok(None);
+            }
+            match self
+                .call(point, session, Input::SessionRestore(w::Empty {}))
+                .await?
+            {
+                Some(Outcome::RestoreText(text)) => Ok(Some(text)),
+                None => Ok(None),
+                _ => Err(bad("unexpected session.restore outcome")),
+            }
+        })
+    }
+
+    fn native_runtime_restored<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let point = HookPoint::RuntimeRestored;
+            if self.selected(point, None, None, &json!({})) {
+                expect_empty(
+                    self.call(point, None, Input::RuntimeRestored(w::Empty {}))
+                        .await?,
+                )?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl ScopedHook for Hook {
     fn observes(&self, admits: &dyn Fn(&str) -> bool) -> bool {
         ["event", "session.idle", "session.error"]
@@ -1148,37 +1389,39 @@ impl ScopedHook for Hook {
         }
     }
 
-    async fn invoke_declared(
-        &self,
+    fn invoke_declared<'a>(
+        &'a self,
         session: Option<SessionId>,
-        point: &str,
+        point: &'a str,
         input: Value,
-    ) -> Result<Option<Value>> {
-        let rows = self.rows(point);
-        for row in rows {
-            row.observe(self.handle, point, session, &input);
-        }
-        if !rows.is_empty() && rows.iter().all(|row| row.sink.is_some()) {
-            return Ok(None);
-        }
-        let mut packet = Packet::new(b::InvokeDeclaredRequest {
-            handle: self.handle,
-            session: session.map(|session| session.to_string()),
-            declared: None,
-        });
-        packet.message.declared = Some(b::DeclaredHookInput {
-            point: point.into(),
-            input: Some(attach(&mut packet, &input)?),
-        });
-        let response = self
-            .rpc(hook::INVOKE_DECLARED, session, packet, None)
-            .await?;
-        response
-            .message
-            .output
-            .as_ref()
-            .map(|value| body(&response, value))
-            .transpose()
+    ) -> BoxFuture<'a, Result<Option<Value>>> {
+        Box::pin(async move {
+            let rows = self.rows(point);
+            for row in rows {
+                row.observe(self.handle, point, session, &input);
+            }
+            if !rows.is_empty() && rows.iter().all(|row| row.sink.is_some()) {
+                return Ok(None);
+            }
+            let mut packet = Packet::new(b::InvokeDeclaredRequest {
+                handle: self.handle,
+                session: session.map(|session| session.to_string()),
+                declared: None,
+            });
+            packet.message.declared = Some(b::DeclaredHookInput {
+                point: point.into(),
+                input: Some(attach(&mut packet, &input)?),
+            });
+            let response = self
+                .rpc(hook::INVOKE_DECLARED, session, packet, None)
+                .await?;
+            response
+                .message
+                .output
+                .as_ref()
+                .map(|value| body(&response, value))
+                .transpose()
+        })
     }
 }
 
@@ -1210,22 +1453,23 @@ fn expect_empty(outcome: Option<Outcome>) -> Result<()> {
     }
 }
 
-#[async_trait::async_trait]
 impl ChatParamsHook for Hook {
-    async fn patch_chat_params(
-        &self,
-        context: &ChatParamsContext,
-        state: &mut ChatParamsState<'_>,
-    ) {
-        for row in self
-            .rows("chat.params")
-            .iter()
-            .filter(|row| row.matches(context.agent.as_ref().map(|a| a.as_str()), None))
-        {
-            if let Err(error) = self.patch_chat(row, context, state).await {
-                tracing::warn!(hook_id = self.id, %error, "native chat.params hook failed");
+    fn patch_chat_params<'a, 'b>(
+        &'a self,
+        context: &'a ChatParamsContext,
+        state: &'a mut ChatParamsState<'b>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for row in self
+                .rows("chat.params")
+                .iter()
+                .filter(|row| row.matches(context.agent.as_ref().map(|a| a.as_str()), None))
+            {
+                if let Err(error) = self.patch_chat(row, context, state).await {
+                    tracing::warn!(hook_id = self.id, %error, "native chat.params hook failed");
+                }
             }
-        }
+        })
     }
 }
 
@@ -1287,7 +1531,6 @@ struct ToolHook {
     interest: Interest,
 }
 
-#[async_trait::async_trait]
 impl HostHook for ToolHook {
     fn id(&self) -> &str {
         self.hook.id()
@@ -1313,96 +1556,106 @@ impl HostHook for ToolHook {
         true
     }
 
-    async fn before(&self, input: Arc<NativeToolBeforeInput>) -> Result<BeforeHookOutcome> {
-        use b::tool_before_outcome::Decision::*;
-        let point = HookPoint::ToolExecuteBefore;
-        let session = Some(input.session);
-        let mut packet = self.hook.intercept(point, session);
-        packet.message.input = Some(Input::ToolBefore(b::ToolBeforeInput {
-            message_id: input.message.to_string(),
-            call: Some(tool_call(
-                &mut packet,
-                input.call,
-                &input.tool,
-                &input.input,
-            )?),
-        }));
-        let response = self
-            .hook
-            .rpc(hook::INTERCEPT, session, packet, None)
-            .await?;
-        match response.message.outcome.as_ref() {
-            Some(Outcome::ToolBefore(outcome)) => Ok(match &outcome.decision {
-                Some(Arguments(arguments)) => {
-                    BeforeHookOutcome::Rewrite(body(&response, arguments)?)
-                }
-                Some(Veto(reason)) => BeforeHookOutcome::Veto(reason.clone()),
-                Some(Grant(grant)) => BeforeHookOutcome::Grant {
-                    directory: grant
-                        .directory
-                        .clone()
-                        .map(OsString::from_vec)
-                        .map(Into::into),
-                },
-                None => BeforeHookOutcome::Continue,
-            }),
-            None => Ok(BeforeHookOutcome::Continue),
-            _ => Err(bad("unexpected tool.execute.before outcome")),
-        }
+    fn before<'a>(
+        &'a self,
+        input: Arc<NativeToolBeforeInput>,
+    ) -> BoxFuture<'a, Result<BeforeHookOutcome>> {
+        Box::pin(async move {
+            use b::tool_before_outcome::Decision::*;
+            let point = HookPoint::ToolExecuteBefore;
+            let session = Some(input.session);
+            let mut packet = self.hook.intercept(point, session);
+            packet.message.input = Some(Input::ToolBefore(b::ToolBeforeInput {
+                message_id: input.message.to_string(),
+                call: Some(tool_call(
+                    &mut packet,
+                    input.call,
+                    &input.tool,
+                    &input.input,
+                )?),
+            }));
+            let response = self
+                .hook
+                .rpc(hook::INTERCEPT, session, packet, None)
+                .await?;
+            match response.message.outcome.as_ref() {
+                Some(Outcome::ToolBefore(outcome)) => Ok(match &outcome.decision {
+                    Some(Arguments(arguments)) => {
+                        BeforeHookOutcome::Rewrite(body(&response, arguments)?)
+                    }
+                    Some(Veto(reason)) => BeforeHookOutcome::Veto(reason.clone()),
+                    Some(Grant(grant)) => BeforeHookOutcome::Grant {
+                        directory: grant
+                            .directory
+                            .clone()
+                            .map(OsString::from_vec)
+                            .map(Into::into),
+                    },
+                    None => BeforeHookOutcome::Continue,
+                }),
+                None => Ok(BeforeHookOutcome::Continue),
+                _ => Err(bad("unexpected tool.execute.before outcome")),
+            }
+        })
     }
 
-    async fn after(&self, input: Arc<NativeToolAfterInput>) -> Result<Option<NativeToolResult>> {
-        let point = HookPoint::ToolExecuteAfter;
-        let session = Some(input.session);
-        let mut packet = self.hook.intercept(point, session);
-        packet.message.input = Some(Input::ToolAfter(b::ToolAfterInput {
-            message_id: input.message.to_string(),
-            call: Some(tool_call(
-                &mut packet,
-                input.call,
-                &input.tool,
-                &input.input,
-            )?),
-            result: Some(encode_result(&mut packet, &input.result)?),
-            notices: input.notices,
-            staging_token: 0,
-        }));
-        let stager = self.hook.host.engine()?.capture_event_stager(input.session);
-        let staged = Arc::new(Mutex::new(Vec::new()));
-        let stage = stager.as_ref().map(|_| {
-            let staged = staged.clone();
-            let collect: Arc<EventStager> = Arc::new(move |event, receipt| {
-                staged
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((event, receipt));
-                Ok(())
+    fn after<'a>(
+        &'a self,
+        input: Arc<NativeToolAfterInput>,
+    ) -> BoxFuture<'a, Result<Option<NativeToolResult>>> {
+        Box::pin(async move {
+            let point = HookPoint::ToolExecuteAfter;
+            let session = Some(input.session);
+            let mut packet = self.hook.intercept(point, session);
+            packet.message.input = Some(Input::ToolAfter(b::ToolAfterInput {
+                message_id: input.message.to_string(),
+                call: Some(tool_call(
+                    &mut packet,
+                    input.call,
+                    &input.tool,
+                    &input.input,
+                )?),
+                result: Some(encode_result(&mut packet, &input.result)?),
+                notices: input.notices,
+                staging_token: 0,
+            }));
+            let stager = self.hook.host.engine()?.capture_event_stager(input.session);
+            let staged = Arc::new(Mutex::new(Vec::new()));
+            let stage = stager.as_ref().map(|_| {
+                let staged = staged.clone();
+                let collect: Arc<EventStager> = Arc::new(move |event, receipt| {
+                    staged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((event, receipt));
+                    Ok(())
+                });
+                (
+                    collect,
+                    set_staging_token as fn(&mut b::InterceptRequest, u64),
+                )
             });
-            (
-                collect,
-                set_staging_token as fn(&mut b::InterceptRequest, u64),
-            )
-        });
-        let response = self
-            .hook
-            .rpc(hook::INTERCEPT, session, packet, stage)
-            .await?;
-        let result = match response.message.outcome.as_ref() {
-            Some(Outcome::ToolAfter(result)) => Some(decode_result(&response, result)?),
-            None => None,
-            _ => return Err(bad("unexpected tool.execute.after outcome")),
-        };
-        if let Some(stager) = stager {
-            let offers = std::mem::take(
-                &mut *staged
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            for (event, receipt) in offers {
-                stager(event, receipt)?;
+            let response = self
+                .hook
+                .rpc(hook::INTERCEPT, session, packet, stage)
+                .await?;
+            let result = match response.message.outcome.as_ref() {
+                Some(Outcome::ToolAfter(result)) => Some(decode_result(&response, result)?),
+                None => None,
+                _ => return Err(bad("unexpected tool.execute.after outcome")),
+            };
+            if let Some(stager) = stager {
+                let offers = std::mem::take(
+                    &mut *staged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                for (event, receipt) in offers {
+                    stager(event, receipt)?;
+                }
             }
-        }
-        Ok(result)
+            Ok(result)
+        })
     }
 }
 

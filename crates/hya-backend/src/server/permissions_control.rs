@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use futures::future::BoxFuture;
 use hya_tool::{Action, ProjectTrust, ProjectTrustStatus};
 
 /// Stored trust decision and repository artifacts visible before opening a Project.
@@ -27,34 +28,40 @@ pub struct StoredRuleView {
 }
 
 /// User-local permissions storage supplied by the application.
-#[async_trait::async_trait]
+///
+/// Async methods return boxed futures with only late-bound lifetimes: the empty
+/// parameter environment lets rustc cache the `Send` proofs of their bodies.
 pub trait PermissionsControl: Send + Sync {
     /// Read the recorded decision and detect repository artifacts.
     fn get_project_trust(&self, path: &Path) -> Result<ProjectTrustView, String>;
 
     /// Record a decision and refresh affected Project scopes.
-    async fn set_project_trust(&self, path: &Path, trust: ProjectTrust) -> Result<PathBuf, String>;
+    fn set_project_trust<'a>(
+        &'a self,
+        path: &'a Path,
+        trust: ProjectTrust,
+    ) -> BoxFuture<'a, Result<PathBuf, String>>;
 
     /// List all rules in the active permissions file.
     fn list_rules(&self) -> Result<Vec<StoredRuleView>, String>;
 
     /// Save and activate an allow rule for a concrete permission subject.
-    async fn add_grant(
-        &self,
-        project_root: Option<&Path>,
+    fn add_grant<'a>(
+        &'a self,
+        project_root: Option<&'a Path>,
         action: Action,
-        pattern: &str,
-    ) -> Result<(), String>;
+        pattern: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
 
     /// Save a grouped selector with its original matching semantics.
-    async fn add_remembered_grant(
-        &self,
-        project_root: Option<&Path>,
+    fn add_remembered_grant<'a>(
+        &'a self,
+        project_root: Option<&'a Path>,
         action: Action,
-        rule: &str,
-        pattern: &str,
-    ) -> Result<(), String>;
+        rule: &'a str,
+        pattern: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
 
     /// Remove a rule by ID and refresh live policy slots.
-    async fn delete_rule(&self, id: &str) -> Result<bool, String>;
+    fn delete_rule<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
 }

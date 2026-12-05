@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{AgentName, Message, MessageId, ModelRef, SessionId, ToolSchema};
 use hya_provider::{CompletionRequest, ReasoningEffort};
 use hya_tool::host_runtime::HostError;
@@ -84,10 +85,13 @@ impl ChatParamsEdits {
 }
 
 /// Host-only dispatcher for process hooks. This is outside the native ABI.
-#[async_trait::async_trait]
 pub trait ChatParamsHook: Send + Sync {
     /// Apply process hooks to the current request.
-    async fn patch_chat_params(&self, context: &ChatParamsContext, state: &mut ChatParamsState<'_>);
+    fn patch_chat_params<'a, 'b>(
+        &'a self,
+        context: &'a ChatParamsContext,
+        state: &'a mut ChatParamsState<'b>,
+    ) -> BoxFuture<'a, ()>;
 }
 
 impl<'a> ChatParamsState<'a> {

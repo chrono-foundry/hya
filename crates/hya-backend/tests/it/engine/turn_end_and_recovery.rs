@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use futures::{StreamExt as _, stream};
 use hya_core::CoreError;
 use hya_engine::{
@@ -298,14 +299,18 @@ struct BindGate {
     used: AtomicBool,
 }
 
-#[async_trait]
 impl RuntimeCatalogRefresh for BindGate {
-    async fn refresh_if_changed(&self, _: &RuntimeRegistry) -> Result<bool, CoreError> {
-        if !self.used.swap(true, Ordering::SeqCst) {
-            self.entered.notify_one();
-            self.release.notified().await;
-        }
-        Ok(false)
+    fn refresh_if_changed<'a>(
+        &'a self,
+        _: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            if !self.used.swap(true, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(false)
+        })
     }
 }
 

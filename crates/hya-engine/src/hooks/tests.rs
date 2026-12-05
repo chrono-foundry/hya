@@ -6,6 +6,7 @@ use hya_tool::host_runtime::HostError;
 use serde_json::{Value, json};
 
 use super::*;
+use futures::future::BoxFuture;
 
 #[tokio::test]
 async fn replaceable_activation_hooks_support_none_some_none() {
@@ -361,22 +362,23 @@ struct BeforeProbe {
     release: Option<Arc<tokio::sync::Notify>>,
 }
 
-#[async_trait]
 impl HostHook for BeforeProbe {
     fn id(&self) -> &str {
         "before-probe"
     }
 
-    async fn before(
-        &self,
+    fn before<'a>(
+        &'a self,
         input: Arc<NativeToolBeforeInput>,
-    ) -> Result<BeforeHookOutcome, HostError> {
-        self.seen.send(input).unwrap();
-        if let Some(release) = &self.release {
-            release.notified().await;
-            return Ok(BeforeHookOutcome::Veto("observer veto".into()));
-        }
-        Ok(BeforeHookOutcome::Continue)
+    ) -> BoxFuture<'a, Result<BeforeHookOutcome, HostError>> {
+        Box::pin(async move {
+            self.seen.send(input).unwrap();
+            if let Some(release) = &self.release {
+                release.notified().await;
+                return Ok(BeforeHookOutcome::Veto("observer veto".into()));
+            }
+            Ok(BeforeHookOutcome::Continue)
+        })
     }
 }
 
@@ -460,19 +462,20 @@ fn tool_matcher_combines_globs_effects_and_notice_predicates() {
 #[derive(Default)]
 struct CountingObserver(std::sync::atomic::AtomicUsize);
 
-#[async_trait]
 impl HostHook for CountingObserver {
     fn id(&self) -> &str {
         "counting-observer"
     }
 
-    async fn before(
-        &self,
+    fn before<'a>(
+        &'a self,
         input: Arc<NativeToolBeforeInput>,
-    ) -> Result<BeforeHookOutcome, HostError> {
-        std::hint::black_box(input);
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(BeforeHookOutcome::Continue)
+    ) -> BoxFuture<'a, Result<BeforeHookOutcome, HostError>> {
+        Box::pin(async move {
+            std::hint::black_box(input);
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(BeforeHookOutcome::Continue)
+        })
     }
 }
 
@@ -557,19 +560,20 @@ async fn measure_nonmatching_and_observe_dispatch() {
 async fn directory_grant_covers_only_matching_paths_in_the_current_turn() {
     struct GrantCounter(std::sync::atomic::AtomicUsize);
 
-    #[async_trait]
     impl HostHook for GrantCounter {
         fn id(&self) -> &str {
             "directory-grant"
         }
 
-        async fn before(
-            &self,
+        fn before<'a>(
+            &'a self,
             _input: Arc<NativeToolBeforeInput>,
-        ) -> Result<BeforeHookOutcome, HostError> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(BeforeHookOutcome::Grant {
-                directory: Some("docs".into()),
+        ) -> BoxFuture<'a, Result<BeforeHookOutcome, HostError>> {
+            Box::pin(async move {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(BeforeHookOutcome::Grant {
+                    directory: Some("docs".into()),
+                })
             })
         }
     }

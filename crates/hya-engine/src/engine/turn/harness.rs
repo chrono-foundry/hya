@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, ConfigGeneration, Event, FinishReason, MessageId, ModelRef, PartId,
     PartProjection, Projection, SessionId, TokenUsage, ToolSchema,
@@ -34,6 +33,7 @@ use crate::hooks::{
 };
 use crate::prompt::{PromptEnv, discover_context_files, render_environment_and_context, today};
 use crate::runtime_registry::CompiledResourceView;
+use futures::future::BoxFuture;
 use hya_core::CoreError;
 use hya_core::kernel::request::{RenderedTranscriptCache, RequestTokenEstimate};
 use hya_core::kernel::{self, Failure, Harness, Round, ToolCall, ToolGate, View};
@@ -668,7 +668,6 @@ impl EngineHarness<'_> {
     }
 }
 
-#[async_trait]
 impl ToolGate for EngineHarness<'_> {
     fn begin_step(
         &mut self,
@@ -678,23 +677,25 @@ impl ToolGate for EngineHarness<'_> {
         self.tool_gate().begin_step(step, mixed_order);
     }
 
-    async fn end_step(&mut self) -> Result<(), CoreError> {
-        self.tool_gate().end_step().await
+    fn end_step<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.tool_gate().end_step().await })
     }
 
     fn halt_step(&self) -> bool {
         self.done()
     }
 
-    async fn execute_step(
-        &mut self,
+    fn execute_step<'a>(
+        &'a mut self,
         calls: Vec<ToolCall>,
         before: Vec<Event>,
         last_batch: bool,
-    ) -> Result<(), CoreError> {
-        self.tool_gate()
-            .execute_step(calls, before, last_batch)
-            .await
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.tool_gate()
+                .execute_step(calls, before, last_batch)
+                .await
+        })
     }
 }
 
@@ -725,191 +726,202 @@ impl EngineHarness<'_> {
     }
 }
 
-#[async_trait]
 impl Harness for EngineHarness<'_> {
     /// Prepare the runtime and reduce context before the next model call.
-    async fn before_round(&mut self, projection: &Projection) -> Result<bool, CoreError> {
-        self.step_permit = None;
-        let overloaded = std::mem::take(&mut self.tool_state.overloaded);
-        if overloaded && self.recovering_overload {
-            return Err(hya_tool::ToolError::Overloaded(
-                "leaf tool capacity remains exhausted".into(),
-            )
-            .into());
-        }
-        self.recovering_overload = overloaded;
-        if overloaded {
-            tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => return Err(CoreError::Cancelled),
-                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+    fn before_round<'a>(
+        &'a mut self,
+        projection: &'a Projection,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            self.step_permit = None;
+            let overloaded = std::mem::take(&mut self.tool_state.overloaded);
+            if overloaded && self.recovering_overload {
+                return Err(hya_tool::ToolError::Overloaded(
+                    "leaf tool capacity remains exhausted".into(),
+                )
+                .into());
             }
-        }
-        self.step_permit = Some(
-            self.engine
-                .admit_step(self.reserved_step.take(), self.depth, self.cancel)
-                .await?,
-        );
-        self.tool_state.defer_notices = false;
-        let engine = self.engine;
-        for entry in &mut self.entries {
-            entry.before_round().await?;
-        }
-        if activation_hook_for(self.session).is_some_and(|hooks| !hooks.is_healthy()) {
-            return Err(CoreError::Cancelled);
-        }
-        let stable_id = projection
-            .session
-            .agent
-            .as_ref()
-            .unwrap_or(&self.agent.name)
-            .as_str();
-        let changed_agent = self.stable_id != stable_id;
-        if changed_agent {
-            self.stable_id = stable_id.to_owned();
-        }
-        let mut refresh_model = changed_agent || self.projected_model != projection.session.model;
-        if self.rounds > 0 {
-            let provider_changed = self.routes.update(engine.provider_router());
-            refresh_model |= self.rebind(projection, provider_changed).await? || provider_changed;
-        }
-        if refresh_model {
-            self.projected_model.clone_from(&projection.session.model);
-            self.model = engine.requested_turn_model(
-                &self.routes.router,
-                self.apply_default_overlays.then_some(&self.binding),
-                &self.stable_id,
-                self.explicit_model,
-                projection,
-                self.agent,
+            self.recovering_overload = overloaded;
+            if overloaded {
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return Err(CoreError::Cancelled),
+                    () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+            }
+            self.step_permit = Some(
+                self.engine
+                    .admit_step(self.reserved_step.take(), self.depth, self.cancel)
+                    .await?,
             );
-        }
-        self.parent_session = projection.session.parent;
-        engine
-            .attachment_data(self.session, projection, &mut self.attachments)
-            .await?;
-        self.prepare_prompt(projection).await?;
-        let route = self.routes.resolve(&self.model);
-        let window = route.as_deref().map(resolved_window);
-        self.refresh_transcript(projection);
-        let errors = HostErrors::default();
-        let log = TurnLog {
-            engine,
-            actor_claim: self.actor_claim,
-            errors: &errors,
-        };
-        let transcript = TurnTranscript {
-            agent: &self.live_agent,
-            model: &self.model,
-            attachments: &self.attachments,
-        };
-        let models = TurnModels {
-            router: &self.routes.router,
-            resolved: Some((&self.model, route.as_deref())),
-            errors: &errors,
-        };
-        let cx = RewriteCtx {
-            session: self.session,
-            message: self.message,
-            model: &self.model,
-            projection,
-            window,
-            overhead_tokens: self.prompt.overhead_tokens,
-            pressure: None,
-            workdir: &self.prompt.workdir,
-            token_accounting: engine.token_accounting.mode(),
-            log: &log,
-            transcript: &transcript,
-            models: Some(&models),
-            hooks: Some(engine),
-        };
-        kernel::before_round_cached(cx, self.binding.rewriters(), &self.transcript)
-            .await
-            .map_err(|error| errors.into_error(error))
+            self.tool_state.defer_notices = false;
+            let engine = self.engine;
+            for entry in &mut self.entries {
+                entry.before_round().await?;
+            }
+            if activation_hook_for(self.session).is_some_and(|hooks| !hooks.is_healthy()) {
+                return Err(CoreError::Cancelled);
+            }
+            let stable_id = projection
+                .session
+                .agent
+                .as_ref()
+                .unwrap_or(&self.agent.name)
+                .as_str();
+            let changed_agent = self.stable_id != stable_id;
+            if changed_agent {
+                self.stable_id = stable_id.to_owned();
+            }
+            let mut refresh_model =
+                changed_agent || self.projected_model != projection.session.model;
+            if self.rounds > 0 {
+                let provider_changed = self.routes.update(engine.provider_router());
+                refresh_model |=
+                    self.rebind(projection, provider_changed).await? || provider_changed;
+            }
+            if refresh_model {
+                self.projected_model.clone_from(&projection.session.model);
+                self.model = engine.requested_turn_model(
+                    &self.routes.router,
+                    self.apply_default_overlays.then_some(&self.binding),
+                    &self.stable_id,
+                    self.explicit_model,
+                    projection,
+                    self.agent,
+                );
+            }
+            self.parent_session = projection.session.parent;
+            engine
+                .attachment_data(self.session, projection, &mut self.attachments)
+                .await?;
+            self.prepare_prompt(projection).await?;
+            let route = self.routes.resolve(&self.model);
+            let window = route.as_deref().map(resolved_window);
+            self.refresh_transcript(projection);
+            let errors = HostErrors::default();
+            let log = TurnLog {
+                engine,
+                actor_claim: self.actor_claim,
+                errors: &errors,
+            };
+            let transcript = TurnTranscript {
+                agent: &self.live_agent,
+                model: &self.model,
+                attachments: &self.attachments,
+            };
+            let models = TurnModels {
+                router: &self.routes.router,
+                resolved: Some((&self.model, route.as_deref())),
+                errors: &errors,
+            };
+            let cx = RewriteCtx {
+                session: self.session,
+                message: self.message,
+                model: &self.model,
+                projection,
+                window,
+                overhead_tokens: self.prompt.overhead_tokens,
+                pressure: None,
+                workdir: &self.prompt.workdir,
+                token_accounting: engine.token_accounting.mode(),
+                log: &log,
+                transcript: &transcript,
+                models: Some(&models),
+                hooks: Some(engine),
+            };
+            kernel::before_round_cached(cx, self.binding.rewriters(), &self.transcript)
+                .await
+                .map_err(|error| errors.into_error(error))
+        })
     }
 
-    async fn request(&mut self, view: &View<'_>) -> Result<CompletionRequest, CoreError> {
-        let engine = self.engine;
-        let session = self.session;
-        // Resolved every round, so a preference saved mid-session applies to
-        // the next request without a restart. `live_agent.reasoning` is the
-        // Agent's authored effort; the user's per-Agent choices outrank it.
-        let effort = engine
-            .effective_effort_with(
-                self.routes
-                    .resolve(&self.model)
-                    .and_then(|route| route.reasoning_default()),
-                &self.model,
-                Some(&self.stable_id),
-                self.live_agent.reasoning,
-                Some(&self.binding),
-                Some((session, &mut self.effort_fallback)),
-            )
-            .await?
-            .effort;
-        // A compaction extension can change the projection after preparation.
-        self.prepare_prompt(view.projection).await?;
-        if self.prompt.digests != self.recorded_digests {
-            engine
-                .emit_turn_binding(
-                    self.actor_claim,
-                    session,
-                    self.message,
-                    &self.binding,
-                    &self.prompt.digests,
+    fn request<'a, 'b>(
+        &'a mut self,
+        view: &'a View<'b>,
+    ) -> BoxFuture<'a, Result<CompletionRequest, CoreError>> {
+        Box::pin(async move {
+            let engine = self.engine;
+            let session = self.session;
+            // Resolved every round, so a preference saved mid-session applies to
+            // the next request without a restart. `live_agent.reasoning` is the
+            // Agent's authored effort; the user's per-Agent choices outrank it.
+            let effort = engine
+                .effective_effort_with(
+                    self.routes
+                        .resolve(&self.model)
+                        .and_then(|route| route.reasoning_default()),
+                    &self.model,
+                    Some(&self.stable_id),
+                    self.live_agent.reasoning,
+                    Some(&self.binding),
+                    Some((session, &mut self.effort_fallback)),
                 )
-                .await?;
-            self.recorded_digests.clone_from(&self.prompt.digests);
-        }
-        if self.transcript.seq() != Some(view.projection.last_seq) {
-            self.refresh_transcript(view.projection);
-        }
-        let mut request = kernel::request::request_with_messages(
-            &self.prompt.system,
-            self.prompt
-                .tools
-                .take()
-                .unwrap_or_else(|| std::mem::take(&mut self.offered)),
-            &self.model,
-            self.transcript.take_messages(),
-            effort,
-        );
-        if let Some(hooks) = engine
-            .active_hook_dispatcher(session)
-            .filter(|hooks| hooks.handles(HookPoint::ChatParams))
-        {
-            let root_session = engine
-                .request_root_session(session, &mut self.root_session_cache)
-                .await;
-            self.request_edits = hooks
-                .chat_params_with_edits(
-                    ChatParamsContext {
+                .await?
+                .effort;
+            // A compaction extension can change the projection after preparation.
+            self.prepare_prompt(view.projection).await?;
+            if self.prompt.digests != self.recorded_digests {
+                engine
+                    .emit_turn_binding(
+                        self.actor_claim,
                         session,
-                        root_session,
-                        agent: Some(AgentName::new(self.stable_id.as_str())),
-                        message: self.message,
-                    },
-                    &mut request,
-                )
-                .await;
-        }
-        let same_prompt = !self.request_edits.untracked
-            && self.request_edits.tools.is_none()
-            && request.system.as_deref() == Some(self.prompt.system.as_str());
-        self.request_tokens = self.transcript.request_tokens(
-            &request,
-            self.request_edits
-                .unchanged_messages(request.messages.len()),
-            same_prompt.then_some(self.prompt.overhead_tokens),
-        );
-        self.request_bodies.begin_request(
-            self.request_edits
-                .unchanged_messages(request.messages.len())
-                .unwrap_or(0),
-            (!self.request_edits.untracked && self.request_edits.tools.is_none())
-                .then_some(self.prompt_revision),
-        );
-        Ok(request)
+                        self.message,
+                        &self.binding,
+                        &self.prompt.digests,
+                    )
+                    .await?;
+                self.recorded_digests.clone_from(&self.prompt.digests);
+            }
+            if self.transcript.seq() != Some(view.projection.last_seq) {
+                self.refresh_transcript(view.projection);
+            }
+            let mut request = kernel::request::request_with_messages(
+                &self.prompt.system,
+                self.prompt
+                    .tools
+                    .take()
+                    .unwrap_or_else(|| std::mem::take(&mut self.offered)),
+                &self.model,
+                self.transcript.take_messages(),
+                effort,
+            );
+            if let Some(hooks) = engine
+                .active_hook_dispatcher(session)
+                .filter(|hooks| hooks.handles(HookPoint::ChatParams))
+            {
+                let root_session = engine
+                    .request_root_session(session, &mut self.root_session_cache)
+                    .await;
+                self.request_edits = hooks
+                    .chat_params_with_edits(
+                        ChatParamsContext {
+                            session,
+                            root_session,
+                            agent: Some(AgentName::new(self.stable_id.as_str())),
+                            message: self.message,
+                        },
+                        &mut request,
+                    )
+                    .await;
+            }
+            let same_prompt = !self.request_edits.untracked
+                && self.request_edits.tools.is_none()
+                && request.system.as_deref() == Some(self.prompt.system.as_str());
+            self.request_tokens = self.transcript.request_tokens(
+                &request,
+                self.request_edits
+                    .unchanged_messages(request.messages.len()),
+                same_prompt.then_some(self.prompt.overhead_tokens),
+            );
+            self.request_bodies.begin_request(
+                self.request_edits
+                    .unchanged_messages(request.messages.len())
+                    .unwrap_or(0),
+                (!self.request_edits.untracked && self.request_edits.tools.is_none())
+                    .then_some(self.prompt_revision),
+            );
+            Ok(request)
+        })
     }
 
     fn request_sha256(&mut self, request: &CompletionRequest) -> Result<String, CoreError> {
@@ -950,221 +962,229 @@ impl Harness for EngineHarness<'_> {
         self.offered = request.tools;
     }
 
-    async fn open(
-        &mut self,
-        request: &mut CompletionRequest,
-    ) -> Result<Option<(BatchEventStream, ModelRef)>, CoreError> {
-        let engine = self.engine;
-        let (session, message) = (self.session, self.message);
-        let cancel = self.cancel;
-        if self.step_permit.is_none() {
-            self.step_permit = Some(
+    fn open<'a>(
+        &'a mut self,
+        request: &'a mut CompletionRequest,
+    ) -> BoxFuture<'a, Result<Option<(BatchEventStream, ModelRef)>, CoreError>> {
+        Box::pin(async move {
+            let engine = self.engine;
+            let (session, message) = (self.session, self.message);
+            let cancel = self.cancel;
+            if self.step_permit.is_none() {
+                self.step_permit = Some(
+                    engine
+                        .admit_step(self.reserved_step.take(), self.depth, cancel)
+                        .await?,
+                );
+            }
+            self.stream_permit = Some(
                 engine
-                    .admit_step(self.reserved_step.take(), self.depth, cancel)
+                    .stream_governor
+                    .admit_turn_resource(Resource::Stream, self.depth, cancel)
                     .await?,
             );
-        }
-        self.stream_permit = Some(
-            engine
-                .stream_governor
-                .admit_turn_resource(Resource::Stream, self.depth, cancel)
-                .await?,
-        );
-        for entry in &mut self.entries {
-            tokio::select! {
+            for entry in &mut self.entries {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(None),
+                    result = entry.before_open() => result?,
+                }
+            }
+            let mut input = OpenRequest {
+                routes: &mut self.routes,
+                request,
+                body_cache: &mut self.request_bodies,
+                tokens: &mut self.request_tokens,
+                session,
+                message,
+            };
+            let open = async {
+                for entry in &mut self.entries {
+                    if let Some(opened) = entry.open(&mut input).await? {
+                        return Ok(opened);
+                    }
+                }
+                if let Some(model) = &self.serving_model {
+                    return Ok((
+                        engine.stream_model_candidate(&mut input, model).await?,
+                        model.clone(),
+                    ));
+                }
+                Ok(engine
+                    .stream_with_model_fallback(
+                        &mut input,
+                        RequestLineage {
+                            agent: self.stable_id.as_str(),
+                            root_session_cache: &mut self.root_session_cache,
+                        },
+                    )
+                    .await?)
+            };
+            let opened = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(None),
-                result = entry.before_open() => result?,
-            }
-        }
-        let mut input = OpenRequest {
-            routes: &mut self.routes,
-            request,
-            body_cache: &mut self.request_bodies,
-            tokens: &mut self.request_tokens,
-            session,
-            message,
-        };
-        let open = async {
-            for entry in &mut self.entries {
-                if let Some(opened) = entry.open(&mut input).await? {
-                    return Ok(opened);
+                opened = open => opened,
+            };
+            match opened {
+                Ok((stream, model)) => {
+                    self.serving_model = Some(model.clone());
+                    Ok(Some((stream, model)))
                 }
+                Err(_) if cancel.is_cancelled() => Ok(None),
+                Err(error) => Err(error),
             }
-            if let Some(model) = &self.serving_model {
-                return Ok((
-                    engine.stream_model_candidate(&mut input, model).await?,
-                    model.clone(),
-                ));
-            }
-            Ok(engine
-                .stream_with_model_fallback(
-                    &mut input,
-                    RequestLineage {
-                        agent: self.stable_id.as_str(),
-                        root_session_cache: &mut self.root_session_cache,
-                    },
-                )
-                .await?)
-        };
-        let opened = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Ok(None),
-            opened = open => opened,
-        };
-        match opened {
-            Ok((stream, model)) => {
-                self.serving_model = Some(model.clone());
-                Ok(Some((stream, model)))
-            }
-            Err(_) if cancel.is_cancelled() => Ok(None),
-            Err(error) => Err(error),
-        }
+        })
     }
 
-    async fn failed(&mut self, failure: &Failure) -> Result<bool, CoreError> {
-        self.stream_permit = None;
-        self.step_permit = None;
-        if self.cancel.is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
-        let deadline = hya_tool::deadline::current();
-        let mut retry = self
-            .engine
-            .round_retry_waits
-            .get(self.retries)
-            .copied()
-            .filter(|&wait| {
-                !failure.saw_tool_call
-                    && is_retryable_round_error(failure)
-                    && !self.cancel.is_cancelled()
-                    && deadline
-                        .is_none_or(|d| d.remaining().saturating_sub(d.final_window()) > wait)
-            });
-        for entry in &mut self.entries {
-            entry.failed(failure, &mut retry)?;
-        }
-        if self.cancel.is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
-        if let Some(wait) = retry {
-            if failure.step_started {
-                let session = self.session;
-                let message = self.message;
-                let discarded: Vec<_> = self
-                    .engine
-                    .store
-                    .with_projection(session, |projection| {
-                        projection
-                            .session
-                            .messages
-                            .iter()
-                            .find(|row| row.id == message)
-                            .and_then(|row| row.parts.get(row.last_step_start?..))
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|part| Event::PartDeleted {
-                                session,
-                                message,
-                                part: part.id(),
-                            })
-                            .collect()
-                    })
-                    .await?;
-                if !discarded.is_empty() {
-                    self.engine
-                        .emit_batch_for_actor(self.actor_claim, session, discarded)
-                        .await?;
-                }
+    fn failed<'a>(&'a mut self, failure: &'a Failure) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            self.stream_permit = None;
+            self.step_permit = None;
+            if self.cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
             }
-            self.retries += 1;
-            tracing::warn!(name: "round_retry", session = %self.session, retry = self.retries, error = %failure.error,
-                "provider round failed; waiting {wait:?} before retry");
-            tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => {}
-                () = tokio::time::sleep(wait) => {}
+            let deadline = hya_tool::deadline::current();
+            let mut retry = self
+                .engine
+                .round_retry_waits
+                .get(self.retries)
+                .copied()
+                .filter(|&wait| {
+                    !failure.saw_tool_call
+                        && is_retryable_round_error(failure)
+                        && !self.cancel.is_cancelled()
+                        && deadline
+                            .is_none_or(|d| d.remaining().saturating_sub(d.final_window()) > wait)
+                });
+            for entry in &mut self.entries {
+                entry.failed(failure, &mut retry)?;
             }
             if self.cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
-            if deadline.is_none_or(|d| d.stage() < hya_tool::deadline::Stage::Final) {
-                return Ok(true);
+            if let Some(wait) = retry {
+                if failure.step_started {
+                    let session = self.session;
+                    let message = self.message;
+                    let discarded: Vec<_> = self
+                        .engine
+                        .store
+                        .with_projection(session, |projection| {
+                            projection
+                                .session
+                                .messages
+                                .iter()
+                                .find(|row| row.id == message)
+                                .and_then(|row| row.parts.get(row.last_step_start?..))
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|part| Event::PartDeleted {
+                                    session,
+                                    message,
+                                    part: part.id(),
+                                })
+                                .collect()
+                        })
+                        .await?;
+                    if !discarded.is_empty() {
+                        self.engine
+                            .emit_batch_for_actor(self.actor_claim, session, discarded)
+                            .await?;
+                    }
+                }
+                self.retries += 1;
+                tracing::warn!(name: "round_retry", session = %self.session, retry = self.retries, error = %failure.error,
+                "provider round failed; waiting {wait:?} before retry");
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => {}
+                    () = tokio::time::sleep(wait) => {}
+                }
+                if self.cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                if deadline.is_none_or(|d| d.stage() < hya_tool::deadline::Stage::Final) {
+                    return Ok(true);
+                }
+                for entry in &mut self.entries {
+                    entry.failed(failure, &mut None)?;
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    fn collected<'a>(&'a mut self, round: &'a Round) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.stream_permit = None;
+            if let Some(ran) = self.ran_known_tool.as_deref_mut()
+                && !*ran
+            {
+                *ran = round.tool_calls.iter().any(|call| {
+                    [kernel::tools::REWRITE, kernel::tools::TODO].contains(&call.name.as_str())
+                        || self.resources.resolve_tool(&call.name).is_some()
+                });
             }
             for entry in &mut self.entries {
-                entry.failed(failure, &mut None)?;
+                entry.collected()?;
             }
-        }
-        Ok(false)
+            self.serving_model = None;
+            self.reasoning_tokens = round.tokens.map(|tokens| tokens.reasoning);
+            self.last_finish = Some(round.finish);
+            self.output_tokens = round.tokens.map(|tokens| tokens.output);
+            if !round.tool_calls.is_empty() {
+                self.empty_turns = 0;
+            }
+            if let Some(tokens) = round.tokens {
+                self.total_tokens
+                    .get_or_insert_with(TokenUsage::default)
+                    .add(tokens);
+            }
+            self.retries = 0;
+            self.rounds += 1;
+            Ok(())
+        })
     }
 
-    async fn collected(&mut self, round: &Round) -> Result<(), CoreError> {
-        self.stream_permit = None;
-        if let Some(ran) = self.ran_known_tool.as_deref_mut()
-            && !*ran
-        {
-            *ran = round.tool_calls.iter().any(|call| {
-                [kernel::tools::REWRITE, kernel::tools::TODO].contains(&call.name.as_str())
-                    || self.resources.resolve_tool(&call.name).is_some()
-            });
-        }
-        for entry in &mut self.entries {
-            entry.collected()?;
-        }
-        self.serving_model = None;
-        self.reasoning_tokens = round.tokens.map(|tokens| tokens.reasoning);
-        self.last_finish = Some(round.finish);
-        self.output_tokens = round.tokens.map(|tokens| tokens.output);
-        if !round.tool_calls.is_empty() {
-            self.empty_turns = 0;
-        }
-        if let Some(tokens) = round.tokens {
-            self.total_tokens
-                .get_or_insert_with(TokenUsage::default)
-                .add(tokens);
-        }
-        self.retries = 0;
-        self.rounds += 1;
-        Ok(())
-    }
-
-    async fn before_end(&mut self) -> Result<bool, CoreError> {
-        let projection = self
-            .engine
-            .store
-            .read_projection_shared(self.session)
-            .await?;
-        let parts = projection
-            .session
-            .messages
-            .iter()
-            .find(|row| row.id == self.message)
-            .and_then(|row| row.parts.get(row.last_step_start.unwrap_or(0)..))
-            .unwrap_or_default();
-        if parts.iter().any(
-            |part| matches!(part, PartProjection::Text { text, .. } if !text.trim().is_empty()),
-        ) {
-            self.empty_turns = 0;
-            return Ok(false);
-        }
-        let has_reasoning = parts
+    fn before_end<'a>(&'a mut self) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            let projection = self
+                .engine
+                .store
+                .read_projection_shared(self.session)
+                .await?;
+            let parts = projection
+                .session
+                .messages
+                .iter()
+                .find(|row| row.id == self.message)
+                .and_then(|row| row.parts.get(row.last_step_start.unwrap_or(0)..))
+                .unwrap_or_default();
+            if parts.iter().any(
+                |part| matches!(part, PartProjection::Text { text, .. } if !text.trim().is_empty()),
+            ) {
+                self.empty_turns = 0;
+                return Ok(false);
+            }
+            let has_reasoning = parts
             .iter()
             .any(|part| matches!(part, PartProjection::Reasoning { text, .. } if !text.trim().is_empty()))
             || self.reasoning_tokens.is_some_and(|n| n > 0);
-        if (!has_reasoning && self.last_finish != Some(FinishReason::Length))
-            || self.empty_turns >= kernel::EMPTY_TURN_NOTICES
-            || self.cancel.is_cancelled()
-            || hya_tool::deadline::current()
-                .is_some_and(|d| d.stage() >= hya_tool::deadline::Stage::Final)
-        {
-            return Ok(false);
-        }
-        self.empty_turns += 1;
-        let events = kernel::empty_turn_events(self.session, parts, self.output_tokens);
-        self.engine
-            .emit_batch_for_actor(self.actor_claim, self.session, events)
-            .await?;
-        Ok(true)
+            if (!has_reasoning && self.last_finish != Some(FinishReason::Length))
+                || self.empty_turns >= kernel::EMPTY_TURN_NOTICES
+                || self.cancel.is_cancelled()
+                || hya_tool::deadline::current()
+                    .is_some_and(|d| d.stage() >= hya_tool::deadline::Stage::Final)
+            {
+                return Ok(false);
+            }
+            self.empty_turns += 1;
+            let events = kernel::empty_turn_events(self.session, parts, self.output_tokens);
+            self.engine
+                .emit_batch_for_actor(self.actor_claim, self.session, events)
+                .await?;
+            Ok(true)
+        })
     }
 
     fn done(&self) -> bool {

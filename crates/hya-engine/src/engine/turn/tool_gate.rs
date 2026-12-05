@@ -1364,19 +1364,19 @@ impl TurnToolGate<'_> {
                         .unwrap_or_else(|| unreachable!("ready call"));
                     earlier.push(slot.effects().cloned());
                     running_effects.insert(index, RunningFootprint::new(&slot));
-                    running.push(
-                        self.call_body_boxed(
-                            index,
-                            slot,
-                            &step,
-                            &nested_engine,
-                            &shell_jobs,
-                            shell_span
-                                .as_ref()
-                                .filter(|span| index == span.next)
-                                .map(|span| (span.reservation.clone(), span.capture.clone())),
-                        ),
-                    );
+                    running.push(Self::call_body_boxed(
+                        self.ctx,
+                        self.state,
+                        index,
+                        slot,
+                        &step,
+                        &nested_engine,
+                        &shell_jobs,
+                        shell_span
+                            .as_ref()
+                            .filter(|span| index == span.next)
+                            .map(|span| (span.reservation.clone(), span.capture.clone())),
+                    ));
                 }
             }
             if ready_completions.is_empty() {
@@ -1670,10 +1670,18 @@ impl TurnToolGate<'_> {
                 .get_or_insert_with(|| Arc::new(self.ctx.engine.clone())),
         );
         let shell_jobs = self.state.shell_jobs.clone();
-        let completed = match self
-            .call_body_boxed(0, slot, &step, &nested_engine, &shell_jobs, None)
-            .await
-            .1?
+        let completed = match Self::call_body_boxed(
+            self.ctx,
+            self.state,
+            0,
+            slot,
+            &step,
+            &nested_engine,
+            &shell_jobs,
+            None,
+        )
+        .await
+        .1?
         {
             CallProgress::Complete(call) => call,
             CallProgress::Retry(_) => unreachable!("direct calls have no cached footprint"),
@@ -1682,21 +1690,21 @@ impl TurnToolGate<'_> {
         Self::commit_calls(self.ctx, self.state, vec![completed], None, true).await
     }
 
+    /// An associated fn without a `Self: 'b` bound: an empty parameter
+    /// environment lets rustc cache the `Send` proof of the call future.
+    #[allow(clippy::too_many_arguments)]
     fn call_body_boxed<'b>(
-        &self,
+        ctx: GateCtx<'b>,
+        state: &ToolState,
         index: usize,
         slot: ScheduledCall,
         step: &'b PreparedStep,
         nested_engine: &'b Arc<SessionEngine>,
         shell_jobs: &'b TaskTracker,
         span: Option<(Arc<ToolReservation>, FileCapture)>,
-    ) -> futures::future::BoxFuture<'b, (usize, Result<CallProgress<'b>, CoreError>)>
-    where
-        Self: 'b,
-    {
-        let ctx = self.ctx;
-        let defer_notices = self.state.defer_notices || self.state.done;
-        let hook_grants = self.state.hook_grants.clone();
+    ) -> futures::future::BoxFuture<'b, (usize, Result<CallProgress<'b>, CoreError>)> {
+        let defer_notices = state.defer_notices || state.done;
+        let hook_grants = state.hook_grants.clone();
         Box::pin(async move {
             let body = Self::call_body(
                 ctx,

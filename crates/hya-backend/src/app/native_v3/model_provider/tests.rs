@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::app::provider_kinds::ProviderKinds;
+use futures::future::BoxFuture;
 
 fn peer_library() -> Vec<u8> {
     let path = std::env::current_exe()
@@ -1033,35 +1034,86 @@ impl Transcript for StoreTranscript {
     }
 }
 
-#[async_trait]
+// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl SessionLog for StoreTranscript {
-    async fn projection(&self, session: SessionId) -> Result<Arc<Projection>, ToolError> {
-        self.store
-            .read_projection_shared(session)
-            .await
-            .map_err(|error| ToolError::Other(error.to_string()))
+    fn projection<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+    ) -> BoxFuture<'async_trait, Result<Arc<Projection>, ToolError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.projection_body(session)
     }
-    async fn append(&self, session: SessionId, events: Vec<Event>) -> Result<(), ToolError> {
-        self.store
-            .append_events(session, events)
-            .await
-            .map(|_| ())
-            .map_err(|error| ToolError::Other(error.to_string()))
+    fn append<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'async_trait, Result<(), ToolError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.append_body(session, events)
     }
 }
 
-#[async_trait]
+impl StoreTranscript {
+    fn projection_body<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<Arc<Projection>, ToolError>> {
+        Box::pin(async move {
+            self.store
+                .read_projection_shared(session)
+                .await
+                .map_err(|error| ToolError::Other(error.to_string()))
+        })
+    }
+
+    fn append_body<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), ToolError>> {
+        Box::pin(async move {
+            self.store
+                .append_events(session, events)
+                .await
+                .map(|_| ())
+                .map_err(|error| ToolError::Other(error.to_string()))
+        })
+    }
+}
+
+// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl hya_tool::rewrite::ModelHost for StoreTranscript {
-    async fn compact_window(
-        &self,
-        model: &ModelRef,
-        messages: &[Message],
-    ) -> Result<Option<String>, ToolError> {
-        assert_eq!(model.as_str(), "fixture");
-        assert_eq!(messages, self.messages);
-        Ok(Some(hya_provider::format_responses_compact_system(&[
-            json!({"type":"compaction","encrypted_content":"summary"}),
-        ])))
+    fn compact_window<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        model: &'life1 ModelRef,
+        messages: &'life2 [Message],
+    ) -> BoxFuture<'async_trait, Result<Option<String>, ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+    {
+        self.compact_window_body(model, messages)
+    }
+}
+
+impl StoreTranscript {
+    fn compact_window_body<'a>(
+        &'a self,
+        model: &'a ModelRef,
+        messages: &'a [Message],
+    ) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
+        Box::pin(async move {
+            assert_eq!(model.as_str(), "fixture");
+            assert_eq!(messages, self.messages);
+            Ok(Some(hya_provider::format_responses_compact_system(&[
+                json!({"type":"compaction","encrypted_content":"summary"}),
+            ])))
+        })
     }
 }
 

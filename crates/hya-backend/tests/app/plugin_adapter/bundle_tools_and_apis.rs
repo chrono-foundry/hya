@@ -21,27 +21,29 @@ use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule, ToolError};
 use serde_json::{Value, json};
 
 use super::{ctx_with, host_info, py_spec};
+use futures::future::BoxFuture;
 
 #[derive(Default)]
 struct FakeReads {
     calls: Mutex<Vec<(SessionId, UsageScope)>>,
 }
 
-#[async_trait]
 impl HostSessionReads for FakeReads {
-    async fn session_usage(
-        &self,
+    fn session_usage<'a>(
+        &'a self,
         session: SessionId,
         scope: UsageScope,
-    ) -> Result<SessionUsageReport, CoreError> {
-        self.calls.lock().unwrap().push((session, scope));
-        Ok(SessionUsageReport {
-            session,
-            scope,
-            root: session,
-            sessions: Vec::new(),
-            total: UsageReport::default(),
-            truncated: false,
+    ) -> BoxFuture<'a, Result<SessionUsageReport, CoreError>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push((session, scope));
+            Ok(SessionUsageReport {
+                session,
+                scope,
+                root: session,
+                sessions: Vec::new(),
+                total: UsageReport::default(),
+                truncated: false,
+            })
         })
     }
 }

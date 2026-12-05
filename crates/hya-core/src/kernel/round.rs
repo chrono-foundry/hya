@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use hya_native_v3_wire::domain::{
     Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
@@ -17,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::Emit;
 use crate::error::CoreError;
+use futures::future::BoxFuture;
 
 /// A tool call the model requested in a round.
 pub struct ToolCall {
@@ -110,16 +110,15 @@ pub struct Failure {
 
 /// Replaces a completed text part before it is persisted (the full mode's
 /// `text.complete` hook).
-#[async_trait]
 pub trait CompleteText: Send + Sync {
     /// The replacement for `text`, or `None` to keep it.
-    async fn complete(
-        &self,
+    fn complete<'a>(
+        &'a self,
         session: SessionId,
         message: MessageId,
         part: PartId,
         text: String,
-    ) -> Option<String>;
+    ) -> BoxFuture<'a, Option<String>>;
 }
 
 #[derive(Default)]

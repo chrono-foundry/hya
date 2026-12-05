@@ -5,7 +5,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use futures::{StreamExt, stream};
 use hya_core::CoreError;
 use hya_core::kernel::{DeadlineCut, Emit, round};
@@ -195,19 +195,24 @@ impl Turn {
 #[derive(Default)]
 struct Log(Mutex<Vec<Event>>);
 
-#[async_trait]
 impl Emit for Log {
-    async fn emit(&self, _session: SessionId, events: Vec<Event>) -> Result<(), CoreError> {
-        self.0.lock().unwrap().extend(events);
-        Ok(())
+    fn emit<'a>(
+        &'a self,
+        _session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().extend(events);
+            Ok(())
+        })
     }
 
-    async fn emit_before_tools(
-        &self,
+    fn emit_before_tools<'a>(
+        &'a self,
         session: SessionId,
         events: Vec<Event>,
-    ) -> Result<(), CoreError> {
-        self.emit(session, events).await
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.emit(session, events).await })
     }
 
     fn live(&self, event: Event) {

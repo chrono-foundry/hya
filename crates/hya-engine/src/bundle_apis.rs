@@ -26,6 +26,7 @@ use serde_json::Value;
 
 pub use hya_bundle::{ApiMethod, ApiPathTemplate, ApiScope};
 
+use futures::future::BoxFuture;
 use hya_core::CoreError;
 
 /// Upper bound on sessions folded into one usage report (cycle/runaway guard).
@@ -131,17 +132,16 @@ pub struct SessionUsageReport {
 /// Read-only host services a request-scoped bundle capability may use.
 ///
 /// Implementations must only read; they never append events.
-#[async_trait]
 pub trait HostSessionReads: Send + Sync {
     /// Fold per-session and total usage for `session` under `scope`.
     ///
     /// # Errors
     /// Store failures, or [`CoreError::Invalid`] when `session` has no log.
-    async fn session_usage(
-        &self,
+    fn session_usage<'a>(
+        &'a self,
         session: SessionId,
         scope: UsageScope,
-    ) -> Result<SessionUsageReport, CoreError>;
+    ) -> BoxFuture<'a, Result<SessionUsageReport, CoreError>>;
 }
 
 /// [`HostSessionReads`] over the durable session store.
@@ -158,14 +158,13 @@ impl StoreSessionReads {
     }
 }
 
-#[async_trait]
 impl HostSessionReads for StoreSessionReads {
-    async fn session_usage(
-        &self,
+    fn session_usage<'a>(
+        &'a self,
         session: SessionId,
         scope: UsageScope,
-    ) -> Result<SessionUsageReport, CoreError> {
-        session_usage_report(&self.store, session, scope).await
+    ) -> BoxFuture<'a, Result<SessionUsageReport, CoreError>> {
+        Box::pin(async move { session_usage_report(&self.store, session, scope).await })
     }
 }
 

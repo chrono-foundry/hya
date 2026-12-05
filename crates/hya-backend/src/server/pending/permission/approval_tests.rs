@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{body::Body, http::Request};
+use futures::future::BoxFuture;
 use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
 use hya_native_v3_wire::domain::{AgentName, Event, ModelRef, SessionKind, ToolName, ToolSchema};
 use hya_provider::ProviderRouter;
@@ -850,7 +851,6 @@ impl SkillPermissionControl {
     }
 }
 
-#[async_trait::async_trait]
 impl crate::server::PermissionsControl for SkillPermissionControl {
     fn get_project_trust(
         &self,
@@ -859,11 +859,11 @@ impl crate::server::PermissionsControl for SkillPermissionControl {
         unreachable!("permission test does not use project trust")
     }
 
-    async fn set_project_trust(
-        &self,
-        _: &std::path::Path,
+    fn set_project_trust<'a>(
+        &'a self,
+        _: &'a std::path::Path,
         _: hya_tool::ProjectTrust,
-    ) -> Result<std::path::PathBuf, String> {
+    ) -> BoxFuture<'a, Result<std::path::PathBuf, String>> {
         unreachable!("permission test does not use project trust")
     }
 
@@ -882,37 +882,41 @@ impl crate::server::PermissionsControl for SkillPermissionControl {
             .collect())
     }
 
-    async fn add_grant(
-        &self,
-        root: Option<&std::path::Path>,
+    fn add_grant<'a>(
+        &'a self,
+        root: Option<&'a std::path::Path>,
         action: hya_tool::Action,
-        pattern: &str,
-    ) -> Result<(), String> {
-        assert!(root.is_none());
-        let mut allow = self.allow.lock().unwrap();
-        allow.push(hya_tool::format_rule_for_grant(action, pattern));
-        self.publish(&allow);
-        Ok(())
+        pattern: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            assert!(root.is_none());
+            let mut allow = self.allow.lock().unwrap();
+            allow.push(hya_tool::format_rule_for_grant(action, pattern));
+            self.publish(&allow);
+            Ok(())
+        })
     }
 
-    async fn add_remembered_grant(
-        &self,
-        _project_root: Option<&std::path::Path>,
+    fn add_remembered_grant<'a>(
+        &'a self,
+        _project_root: Option<&'a std::path::Path>,
         _action: hya_tool::Action,
-        _rule: &str,
-        _pattern: &str,
-    ) -> Result<(), String> {
+        _rule: &'a str,
+        _pattern: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
         unreachable!("the skill control only receives ordinary rules")
     }
 
-    async fn delete_rule(&self, id: &str) -> Result<bool, String> {
-        let mut allow = self.allow.lock().unwrap();
-        if id != "skill-rule" || allow.is_empty() {
-            return Ok(false);
-        }
-        allow.clear();
-        self.publish(&allow);
-        Ok(true)
+    fn delete_rule<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let mut allow = self.allow.lock().unwrap();
+            if id != "skill-rule" || allow.is_empty() {
+                return Ok(false);
+            }
+            allow.clear();
+            self.publish(&allow);
+            Ok(true)
+        })
     }
 }
 

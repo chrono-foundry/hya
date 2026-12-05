@@ -2,9 +2,9 @@
 //! shared handles for engine tests.
 
 use super::*;
+use futures::future::BoxFuture;
 pub(crate) use std::sync::Arc;
 
-pub(crate) use async_trait::async_trait;
 pub(crate) use hya_bundle::{Bundle, PreparedAgent};
 pub(crate) use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, Envelope, Event, EventSeq, Message, ModelRef, OwnerRunId,
@@ -35,93 +35,125 @@ pub(crate) struct EngineHostRuntime {
     pub(crate) permission: hya_tool::PermissionPlane,
 }
 
-#[async_trait]
+// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl HostRuntime for EngineHostRuntime {
-    async fn session_exists(&self, session: SessionId) -> Result<bool, HostError> {
-        self.adapter.session_exists(session).await
+    fn session_exists<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+    ) -> BoxFuture<'async_trait, Result<bool, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.session_exists_body(session)
     }
 
-    async fn read_events(
-        &self,
+    fn read_events<'life0, 'async_trait>(
+        &'life0 self,
         session: SessionId,
         after_seq: Option<EventSeq>,
         limit: Option<usize>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        self.adapter.read_events(session, after_seq, limit).await
+    ) -> BoxFuture<'async_trait, Result<Vec<Envelope>, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.read_events_body(session, after_seq, limit)
     }
 
-    async fn append_events(
-        &self,
+    fn append_events<'life0, 'async_trait>(
+        &'life0 self,
         session: SessionId,
         claim: Option<ActorClaim>,
         events: Vec<Event>,
-    ) -> Result<Vec<Envelope>, HostError> {
-        let envelopes = self.adapter.append_events(session, claim, events).await?;
-        self.engine.publish_envelopes(envelopes.clone());
-        Ok(envelopes)
+    ) -> BoxFuture<'async_trait, Result<Vec<Envelope>, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.append_events_body(session, claim, events)
     }
 
-    async fn append_extension_event(
-        &self,
+    fn append_extension_event<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
         session: SessionId,
-        bundle: &str,
-        kind: &str,
+        bundle: &'life1 str,
+        kind: &'life2 str,
         payload: Value,
         claim: Option<ActorClaim>,
-    ) -> Result<Envelope, HostError> {
-        let envelope = self
-            .adapter
-            .append_extension_event(session, bundle, kind, payload, claim)
-            .await?;
-        self.engine.publish_envelopes(vec![envelope.clone()]);
-        Ok(envelope)
+    ) -> BoxFuture<'async_trait, Result<Envelope, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+    {
+        self.append_extension_event_body(session, bundle, kind, payload, claim)
     }
 
-    async fn read_projection(&self, session: SessionId) -> Result<Arc<Projection>, HostError> {
-        self.adapter.read_projection(session).await
-    }
-
-    async fn session_metadata(
-        &self,
+    fn read_projection<'life0, 'async_trait>(
+        &'life0 self,
         session: SessionId,
-    ) -> Result<Option<SessionSummaryMeta>, HostError> {
-        self.adapter.session_metadata(session).await
+    ) -> BoxFuture<'async_trait, Result<Arc<Projection>, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.read_projection_body(session)
     }
 
-    async fn find_sessions_with_extension(
-        &self,
-        bundle: &str,
-        kind: &str,
-    ) -> Result<Vec<SessionId>, HostError> {
-        self.adapter
-            .find_sessions_with_extension(bundle, kind)
-            .await
+    fn session_metadata<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+    ) -> BoxFuture<'async_trait, Result<Option<SessionSummaryMeta>, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.session_metadata_body(session)
     }
 
-    async fn project_changes(
-        &self,
+    fn find_sessions_with_extension<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        bundle: &'life1 str,
+        kind: &'life2 str,
+    ) -> BoxFuture<'async_trait, Result<Vec<SessionId>, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+    {
+        self.find_sessions_with_extension_body(bundle, kind)
+    }
+
+    fn project_changes<'life0, 'async_trait>(
+        &'life0 self,
         project: ProjectId,
         since_ms: i64,
         limit: usize,
         exclude: Option<SessionId>,
-    ) -> Result<ProjectChanges, HostError> {
-        self.adapter
-            .project_changes(project, since_ms, limit, exclude)
-            .await
+    ) -> BoxFuture<'async_trait, Result<ProjectChanges, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.project_changes_body(project, since_ms, limit, exclude)
     }
 
-    async fn append_batch(&self, batch: AppendBatch) -> Result<AppendedBatch, HostError> {
-        let result = self.adapter.append_batch(batch).await?;
-        self.engine.publish_envelopes(result.envelopes.clone());
-        Ok(result)
+    fn append_batch<'life0, 'async_trait>(
+        &'life0 self,
+        batch: AppendBatch,
+    ) -> BoxFuture<'async_trait, Result<AppendedBatch, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.append_batch_body(batch)
     }
 
     fn runtime_owner_id(&self) -> Option<OwnerRunId> {
         Some(self.adapter.runtime_owner())
     }
 
-    async fn allowed_workspace_roots(&self) -> Result<Vec<std::path::PathBuf>, HostError> {
-        self.adapter.allowed_workspace_roots().await
+    fn allowed_workspace_roots<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> BoxFuture<'async_trait, Result<Vec<std::path::PathBuf>, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.allowed_workspace_roots_body()
     }
 
     fn get_transient_state(
@@ -158,189 +190,586 @@ impl HostRuntime for EngineHostRuntime {
         ))
     }
 
-    async fn get_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        key: &str,
-    ) -> Result<Option<BundleStateEntry>, HostError> {
-        self.adapter.get_state(bundle, scope, key).await
+    fn get_state<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        bundle: &'life1 str,
+        scope: &'life2 str,
+        key: &'life3 str,
+    ) -> BoxFuture<'async_trait, Result<Option<BundleStateEntry>, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+    {
+        self.get_state_body(bundle, scope, key)
     }
 
-    async fn put_state(
-        &self,
-        bundle: &str,
-        scope: &str,
-        key: &str,
+    fn put_state<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        bundle: &'life1 str,
+        scope: &'life2 str,
+        key: &'life3 str,
         value: Value,
         expected_version: Option<u64>,
-    ) -> Result<BundleStateEntry, HostError> {
-        self.adapter
-            .put_state(bundle, scope, key, value, expected_version)
-            .await
+    ) -> BoxFuture<'async_trait, Result<BundleStateEntry, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+    {
+        self.put_state_body(bundle, scope, key, value, expected_version)
     }
 
-    async fn acquire_claim(
-        &self,
+    fn acquire_claim<'life0, 'async_trait>(
+        &'life0 self,
         request: BundleClaimRequest,
-    ) -> Result<BundleClaimLease, HostError> {
-        self.adapter.acquire_claim(request).await
+    ) -> BoxFuture<'async_trait, Result<BundleClaimLease, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.acquire_claim_body(request)
     }
 
-    async fn renew_claim(
-        &self,
-        lease: &BundleClaimLease,
+    fn renew_claim<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        lease: &'life1 BundleClaimLease,
         ttl_millis: u64,
-    ) -> Result<BundleClaimLease, HostError> {
-        self.adapter.renew_claim(lease, ttl_millis).await
+    ) -> BoxFuture<'async_trait, Result<BundleClaimLease, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+    {
+        self.renew_claim_body(lease, ttl_millis)
     }
 
-    async fn release_claim(&self, lease: &BundleClaimLease) -> Result<(), HostError> {
-        self.adapter.release_claim(lease).await
+    fn release_claim<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        lease: &'life1 BundleClaimLease,
+    ) -> BoxFuture<'async_trait, Result<(), HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+    {
+        self.release_claim_body(lease)
     }
 
-    async fn read_claim(
-        &self,
-        bundle: &str,
-        resource_key: &str,
-    ) -> Result<Option<BundleClaimLease>, HostError> {
-        self.adapter.read_claim(bundle, resource_key).await
+    fn read_claim<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        bundle: &'life1 str,
+        resource_key: &'life2 str,
+    ) -> BoxFuture<'async_trait, Result<Option<BundleClaimLease>, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+    {
+        self.read_claim_body(bundle, resource_key)
     }
 
-    async fn list_claims(&self, bundle: &str) -> Result<Vec<BundleClaimLease>, HostError> {
-        self.adapter.list_claims(bundle).await
+    fn list_claims<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        bundle: &'life1 str,
+    ) -> BoxFuture<'async_trait, Result<Vec<BundleClaimLease>, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+    {
+        self.list_claims_body(bundle)
     }
 
-    async fn run_turn(
-        &self,
+    fn run_turn<'life0, 'async_trait>(
+        &'life0 self,
         _request: TurnStartRequest,
         _cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
+    ) -> BoxFuture<'async_trait, Result<TurnOutcome, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.run_turn_body(_request, _cancel)
     }
 
-    async fn spawn_session_and_run(
-        &self,
+    fn spawn_session_and_run<'life0, 'async_trait>(
+        &'life0 self,
         _request: TurnSpawnRequest,
         _cancel: CancellationToken,
-    ) -> Result<TurnOutcome, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
+    ) -> BoxFuture<'async_trait, Result<TurnOutcome, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.spawn_session_and_run_body(_request, _cancel)
     }
 
-    async fn cancel_turn(
-        &self,
+    fn cancel_turn<'life0, 'async_trait>(
+        &'life0 self,
         session: SessionId,
         reason: Option<String>,
-    ) -> Result<bool, HostError> {
-        Ok(self
-            .turn_gate
-            .cancel(session, finish_cause(reason.as_deref())))
+    ) -> BoxFuture<'async_trait, Result<bool, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.cancel_turn_body(session, reason)
     }
 
-    async fn turn_status(&self, session: SessionId) -> Result<TurnStatus, HostError> {
-        if self.turn_gate.is_active(session) {
-            Ok(TurnStatus::Running)
-        } else {
-            Ok(TurnStatus::Idle)
-        }
+    fn turn_status<'life0, 'async_trait>(
+        &'life0 self,
+        session: SessionId,
+    ) -> BoxFuture<'async_trait, Result<TurnStatus, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.turn_status_body(session)
     }
 
-    async fn complete(
-        &self,
+    fn complete<'life0, 'async_trait>(
+        &'life0 self,
         _request: ModelCallRequest,
         _cancel: CancellationToken,
-    ) -> Result<ModelCallResponse, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
+    ) -> BoxFuture<'async_trait, Result<ModelCallResponse, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.complete_body(_request, _cancel)
     }
 
-    async fn stream(
-        &self,
+    fn stream<'life0, 'async_trait>(
+        &'life0 self,
         _request: ModelCallRequest,
         _cancel: CancellationToken,
-    ) -> Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
+    ) -> BoxFuture<
+        'async_trait,
+        Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError>,
+    >
+    where
+        'life0: 'async_trait,
+    {
+        self.stream_body(_request, _cancel)
     }
 
-    async fn compact_window(
-        &self,
-        _model: &ModelRef,
-        _messages: &[Message],
-    ) -> Result<Option<String>, HostError> {
-        Ok(None)
+    fn compact_window<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _model: &'life1 ModelRef,
+        _messages: &'life2 [Message],
+    ) -> BoxFuture<'async_trait, Result<Option<String>, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+    {
+        self.compact_window_body(_model, _messages)
     }
 
     fn subscribe(&self) -> Result<broadcast::Receiver<Envelope>, HostError> {
         Ok(self.bus.subscribe())
     }
 
-    async fn publish_extension(
-        &self,
+    fn publish_extension<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
         session: SessionId,
-        bundle: &str,
-        kind: &str,
+        bundle: &'life1 str,
+        kind: &'life2 str,
         payload: Value,
-    ) -> Result<(), HostError> {
-        self.bus.publish(Envelope {
-            seq: EventSeq(0),
-            ts_millis: now_millis(),
-            event: Event::Extension {
-                session,
-                bundle: bundle.to_string(),
-                kind: kind.to_string(),
-                payload,
-            },
-        });
-        Ok(())
+    ) -> BoxFuture<'async_trait, Result<(), HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+    {
+        self.publish_extension_body(session, bundle, kind, payload)
     }
 
-    async fn get_agent(
-        &self,
-        _name: &AgentName,
+    fn get_agent<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _name: &'life1 AgentName,
         _session: Option<SessionId>,
-    ) -> Result<Option<PreparedAgent>, HostError> {
-        Ok(None)
+    ) -> BoxFuture<'async_trait, Result<Option<PreparedAgent>, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+    {
+        self.get_agent_body(_name, _session)
     }
 
-    async fn get_bundle(&self, _id: &str) -> Result<Option<Bundle>, HostError> {
-        Ok(None)
+    fn get_bundle<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _id: &'life1 str,
+    ) -> BoxFuture<'async_trait, Result<Option<Bundle>, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+    {
+        self.get_bundle_body(_id)
     }
 
-    async fn bundle_config(&self, _bundle_id: &str) -> Result<Value, HostError> {
-        Ok(Value::Null)
+    fn bundle_config<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _bundle_id: &'life1 str,
+    ) -> BoxFuture<'async_trait, Result<Value, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+    {
+        self.bundle_config_body(_bundle_id)
     }
 
-    async fn global_config(&self) -> Result<Value, HostError> {
-        Ok(Value::Null)
+    fn global_config<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> BoxFuture<'async_trait, Result<Value, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.global_config_body()
     }
 
-    async fn authorize_permission(
-        &self,
+    fn authorize_permission<'life0, 'life1, 'async_trait>(
+        &'life0 self,
         action: hya_tool::Action,
         resource: hya_tool::Resource,
-        tool: Option<&str>,
+        tool: Option<&'life1 str>,
         read_only: bool,
-    ) -> Result<(), HostError> {
-        let fallback = if read_only {
-            hya_tool::Mode::Allow
-        } else {
-            hya_tool::Mode::Ask
-        };
-        let invocation = tool.map(|name| hya_tool::Invocation::tool(name, fallback));
-        self.permission
-            .check_non_interactive(action, &resource, invocation.as_ref())
-            .await
-            .map_err(|error| HostError::PermissionDenied(error.to_string()))
+    ) -> BoxFuture<'async_trait, Result<(), HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+    {
+        self.authorize_permission_body(action, resource, tool, read_only)
     }
 
-    async fn has_bundle(&self, _bundle_id: &str) -> Result<bool, HostError> {
-        Ok(false)
+    fn has_bundle<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _bundle_id: &'life1 str,
+    ) -> BoxFuture<'async_trait, Result<bool, HostError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+    {
+        self.has_bundle_body(_bundle_id)
     }
 
-    async fn invoke_bundle_api(
-        &self,
+    fn invoke_bundle_api<'life0, 'async_trait>(
+        &'life0 self,
         _invocation: BundleApiInvocation,
-    ) -> Result<BundleApiResult, HostError> {
-        Err(HostError::Unavailable("engine host runtime".into()))
+    ) -> BoxFuture<'async_trait, Result<BundleApiResult, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.invoke_bundle_api_body(_invocation)
+    }
+}
+
+impl EngineHostRuntime {
+    fn session_exists_body<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move { self.adapter.session_exists(session).await })
+    }
+
+    fn read_events_body<'a>(
+        &'a self,
+        session: SessionId,
+        after_seq: Option<EventSeq>,
+        limit: Option<usize>,
+    ) -> BoxFuture<'a, Result<Vec<Envelope>, HostError>> {
+        Box::pin(async move { self.adapter.read_events(session, after_seq, limit).await })
+    }
+
+    fn append_events_body<'a>(
+        &'a self,
+        session: SessionId,
+        claim: Option<ActorClaim>,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<Vec<Envelope>, HostError>> {
+        Box::pin(async move {
+            let envelopes = self.adapter.append_events(session, claim, events).await?;
+            self.engine.publish_envelopes(envelopes.clone());
+            Ok(envelopes)
+        })
+    }
+
+    fn append_extension_event_body<'a>(
+        &'a self,
+        session: SessionId,
+        bundle: &'a str,
+        kind: &'a str,
+        payload: Value,
+        claim: Option<ActorClaim>,
+    ) -> BoxFuture<'a, Result<Envelope, HostError>> {
+        Box::pin(async move {
+            let envelope = self
+                .adapter
+                .append_extension_event(session, bundle, kind, payload, claim)
+                .await?;
+            self.engine.publish_envelopes(vec![envelope.clone()]);
+            Ok(envelope)
+        })
+    }
+
+    fn read_projection_body<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<Arc<Projection>, HostError>> {
+        Box::pin(async move { self.adapter.read_projection(session).await })
+    }
+
+    fn session_metadata_body<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<Option<SessionSummaryMeta>, HostError>> {
+        Box::pin(async move { self.adapter.session_metadata(session).await })
+    }
+
+    fn find_sessions_with_extension_body<'a>(
+        &'a self,
+        bundle: &'a str,
+        kind: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<SessionId>, HostError>> {
+        Box::pin(async move {
+            self.adapter
+                .find_sessions_with_extension(bundle, kind)
+                .await
+        })
+    }
+
+    fn project_changes_body<'a>(
+        &'a self,
+        project: ProjectId,
+        since_ms: i64,
+        limit: usize,
+        exclude: Option<SessionId>,
+    ) -> BoxFuture<'a, Result<ProjectChanges, HostError>> {
+        Box::pin(async move {
+            self.adapter
+                .project_changes(project, since_ms, limit, exclude)
+                .await
+        })
+    }
+
+    fn append_batch_body<'a>(
+        &'a self,
+        batch: AppendBatch,
+    ) -> BoxFuture<'a, Result<AppendedBatch, HostError>> {
+        Box::pin(async move {
+            let result = self.adapter.append_batch(batch).await?;
+            self.engine.publish_envelopes(result.envelopes.clone());
+            Ok(result)
+        })
+    }
+
+    fn allowed_workspace_roots_body<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<Vec<std::path::PathBuf>, HostError>> {
+        Box::pin(async move { self.adapter.allowed_workspace_roots().await })
+    }
+
+    fn get_state_body<'a>(
+        &'a self,
+        bundle: &'a str,
+        scope: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<BundleStateEntry>, HostError>> {
+        Box::pin(async move { self.adapter.get_state(bundle, scope, key).await })
+    }
+
+    fn put_state_body<'a>(
+        &'a self,
+        bundle: &'a str,
+        scope: &'a str,
+        key: &'a str,
+        value: Value,
+        expected_version: Option<u64>,
+    ) -> BoxFuture<'a, Result<BundleStateEntry, HostError>> {
+        Box::pin(async move {
+            self.adapter
+                .put_state(bundle, scope, key, value, expected_version)
+                .await
+        })
+    }
+
+    fn acquire_claim_body<'a>(
+        &'a self,
+        request: BundleClaimRequest,
+    ) -> BoxFuture<'a, Result<BundleClaimLease, HostError>> {
+        Box::pin(async move { self.adapter.acquire_claim(request).await })
+    }
+
+    fn renew_claim_body<'a>(
+        &'a self,
+        lease: &'a BundleClaimLease,
+        ttl_millis: u64,
+    ) -> BoxFuture<'a, Result<BundleClaimLease, HostError>> {
+        Box::pin(async move { self.adapter.renew_claim(lease, ttl_millis).await })
+    }
+
+    fn release_claim_body<'a>(
+        &'a self,
+        lease: &'a BundleClaimLease,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { self.adapter.release_claim(lease).await })
+    }
+
+    fn read_claim_body<'a>(
+        &'a self,
+        bundle: &'a str,
+        resource_key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<BundleClaimLease>, HostError>> {
+        Box::pin(async move { self.adapter.read_claim(bundle, resource_key).await })
+    }
+
+    fn list_claims_body<'a>(
+        &'a self,
+        bundle: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<BundleClaimLease>, HostError>> {
+        Box::pin(async move { self.adapter.list_claims(bundle).await })
+    }
+
+    fn run_turn_body<'a>(
+        &'a self,
+        _request: TurnStartRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
+        Box::pin(async move { Err(HostError::Unavailable("engine host runtime".into())) })
+    }
+
+    fn spawn_session_and_run_body<'a>(
+        &'a self,
+        _request: TurnSpawnRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<TurnOutcome, HostError>> {
+        Box::pin(async move { Err(HostError::Unavailable("engine host runtime".into())) })
+    }
+
+    fn cancel_turn_body<'a>(
+        &'a self,
+        session: SessionId,
+        reason: Option<String>,
+    ) -> BoxFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move {
+            Ok(self
+                .turn_gate
+                .cancel(session, finish_cause(reason.as_deref())))
+        })
+    }
+
+    fn turn_status_body<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<TurnStatus, HostError>> {
+        Box::pin(async move {
+            if self.turn_gate.is_active(session) {
+                Ok(TurnStatus::Running)
+            } else {
+                Ok(TurnStatus::Idle)
+            }
+        })
+    }
+
+    fn complete_body<'a>(
+        &'a self,
+        _request: ModelCallRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<ModelCallResponse, HostError>> {
+        Box::pin(async move { Err(HostError::Unavailable("engine host runtime".into())) })
+    }
+
+    fn stream_body<'a>(
+        &'a self,
+        _request: ModelCallRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<mpsc::Receiver<Result<ModelStreamChunk, HostError>>, HostError>> {
+        Box::pin(async move { Err(HostError::Unavailable("engine host runtime".into())) })
+    }
+
+    fn compact_window_body<'a>(
+        &'a self,
+        _model: &'a ModelRef,
+        _messages: &'a [Message],
+    ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    fn publish_extension_body<'a>(
+        &'a self,
+        session: SessionId,
+        bundle: &'a str,
+        kind: &'a str,
+        payload: Value,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            self.bus.publish(Envelope {
+                seq: EventSeq(0),
+                ts_millis: now_millis(),
+                event: Event::Extension {
+                    session,
+                    bundle: bundle.to_string(),
+                    kind: kind.to_string(),
+                    payload,
+                },
+            });
+            Ok(())
+        })
+    }
+
+    fn get_agent_body<'a>(
+        &'a self,
+        _name: &'a AgentName,
+        _session: Option<SessionId>,
+    ) -> BoxFuture<'a, Result<Option<PreparedAgent>, HostError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    fn get_bundle_body<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Bundle>, HostError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    fn bundle_config_body<'a>(
+        &'a self,
+        _bundle_id: &'a str,
+    ) -> BoxFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move { Ok(Value::Null) })
+    }
+
+    fn global_config_body<'a>(&'a self) -> BoxFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move { Ok(Value::Null) })
+    }
+
+    fn authorize_permission_body<'a>(
+        &'a self,
+        action: hya_tool::Action,
+        resource: hya_tool::Resource,
+        tool: Option<&'a str>,
+        read_only: bool,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let fallback = if read_only {
+                hya_tool::Mode::Allow
+            } else {
+                hya_tool::Mode::Ask
+            };
+            let invocation = tool.map(|name| hya_tool::Invocation::tool(name, fallback));
+            self.permission
+                .check_non_interactive(action, &resource, invocation.as_ref())
+                .await
+                .map_err(|error| HostError::PermissionDenied(error.to_string()))
+        })
+    }
+
+    fn has_bundle_body<'a>(
+        &'a self,
+        _bundle_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move { Ok(false) })
+    }
+
+    fn invoke_bundle_api_body<'a>(
+        &'a self,
+        _invocation: BundleApiInvocation,
+    ) -> BoxFuture<'a, Result<BundleApiResult, HostError>> {
+        Box::pin(async move { Err(HostError::Unavailable("engine host runtime".into())) })
     }
 }
 

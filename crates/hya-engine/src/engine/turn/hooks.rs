@@ -3,7 +3,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use hya_native_v3_wire::domain::{
     ActorClaim, AgentName, MessageId, ModelRef, SessionId, ToolCallId, ToolName,
 };
@@ -12,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::route::{ExplicitTurnRoute, core_route_failure_class, provider_route_failure_class};
 use super::{SessionEngine, TurnRoutes};
+use futures::future::BoxFuture;
 use hya_core::CoreError;
 use hya_core::kernel::Failure;
 
@@ -26,18 +26,20 @@ pub(super) struct OpenRequest<'a> {
 
 pub(super) type Opened = (BatchEventStream, ModelRef);
 
-#[async_trait]
 pub(super) trait TurnHook: Send {
-    async fn before_round(&mut self) -> Result<(), CoreError> {
-        Ok(())
+    fn before_round<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { Ok(()) })
     }
 
-    async fn before_open(&mut self) -> Result<(), CoreError> {
-        Ok(())
+    fn before_open<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { Ok(()) })
     }
 
-    async fn open(&mut self, _input: &mut OpenRequest<'_>) -> Result<Option<Opened>, CoreError> {
-        Ok(None)
+    fn open<'a, 'b>(
+        &'a mut self,
+        _input: &'a mut OpenRequest<'b>,
+    ) -> BoxFuture<'a, Result<Option<Opened>, CoreError>> {
+        Box::pin(async move { Ok(None) })
     }
 
     fn failed(
@@ -110,14 +112,13 @@ struct Claim<'a> {
     claim: &'a ActorClaim,
 }
 
-#[async_trait]
 impl TurnHook for Claim<'_> {
-    async fn before_round(&mut self) -> Result<(), CoreError> {
-        self.engine.validate_actor_claim(Some(self.claim)).await
+    fn before_round<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.engine.validate_actor_claim(Some(self.claim)).await })
     }
 
-    async fn before_open(&mut self) -> Result<(), CoreError> {
-        self.engine.validate_actor_claim(Some(self.claim)).await
+    fn before_open<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.engine.validate_actor_claim(Some(self.claim)).await })
     }
 }
 
@@ -128,29 +129,33 @@ struct Route<'a> {
     candidate: Option<usize>,
 }
 
-#[async_trait]
 impl TurnHook for Route<'_> {
-    async fn open(&mut self, input: &mut OpenRequest<'_>) -> Result<Option<Opened>, CoreError> {
-        match self
-            .engine
-            .stream_with_explicit_route(input, self.route, self.candidate)
-            .await
-        {
-            Ok((stream, index)) => {
-                self.candidate = Some(index);
-                Ok(Some((
-                    stream,
-                    self.route.route().candidates[index].model.clone(),
-                )))
-            }
-            Err(error) => {
-                if !self.cancel.is_cancelled() {
-                    self.route
-                        .finalize(Some(provider_route_failure_class(&error)))?;
+    fn open<'a, 'b>(
+        &'a mut self,
+        input: &'a mut OpenRequest<'b>,
+    ) -> BoxFuture<'a, Result<Option<Opened>, CoreError>> {
+        Box::pin(async move {
+            match self
+                .engine
+                .stream_with_explicit_route(input, self.route, self.candidate)
+                .await
+            {
+                Ok((stream, index)) => {
+                    self.candidate = Some(index);
+                    Ok(Some((
+                        stream,
+                        self.route.route().candidates[index].model.clone(),
+                    )))
                 }
-                Err(error.into())
+                Err(error) => {
+                    if !self.cancel.is_cancelled() {
+                        self.route
+                            .finalize(Some(provider_route_failure_class(&error)))?;
+                    }
+                    Err(error.into())
+                }
             }
-        }
+        })
     }
 
     fn failed(&mut self, failure: &Failure, retry: &mut Option<Duration>) -> Result<(), CoreError> {

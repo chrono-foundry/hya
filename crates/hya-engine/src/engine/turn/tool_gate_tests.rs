@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::append_steer_notice;
 use crate::engine::{AgentSpec, SessionEngine};
 use crate::{CreateSession, EventBus};
+use futures::future::BoxFuture;
 
 pub(super) const BUNDLE: &str = "test/staged";
 
@@ -51,7 +52,7 @@ pub(super) struct StagingHook {
     pub(super) callbacks: Arc<Mutex<Vec<bool>>>,
 }
 
-#[async_trait]
+// Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
 impl NativeHook for StagingHook {
     fn id(&self) -> &str {
         "staging"
@@ -59,27 +60,41 @@ impl NativeHook for StagingHook {
     fn hook_points(&self) -> &[HookPoint] {
         &[HookPoint::ToolExecuteAfter]
     }
-    async fn tool_execute_after(
-        &self,
+    fn tool_execute_after<'life0, 'async_trait>(
+        &'life0 self,
         input: NativeToolAfterInput,
-    ) -> Result<NativeToolAfterOutcome, HostError> {
-        let mut published = self.bus.subscribe();
-        let callbacks = Arc::clone(&self.callbacks);
-        self.engine.stage_extension_event(
-            input.session,
-            input.session,
-            BUNDLE,
-            "staged",
-            json!({"call": input.call}),
-            Some(Box::new(move || {
-                let seen = std::iter::from_fn(|| published.try_recv().ok()).any(
+    ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
+    where
+        'life0: 'async_trait,
+    {
+        self.tool_execute_after_body(input)
+    }
+}
+
+impl StagingHook {
+    fn tool_execute_after_body<'a>(
+        &'a self,
+        input: NativeToolAfterInput,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            let mut published = self.bus.subscribe();
+            let callbacks = Arc::clone(&self.callbacks);
+            self.engine.stage_extension_event(
+                input.session,
+                input.session,
+                BUNDLE,
+                "staged",
+                json!({"call": input.call}),
+                Some(Box::new(move || {
+                    let seen = std::iter::from_fn(|| published.try_recv().ok()).any(
                     |env| matches!(&env.event, Event::Extension { bundle, .. } if bundle == BUNDLE),
                 );
-                callbacks.lock().unwrap().push(seen);
-            })),
-        )?;
-        Ok(NativeToolAfterOutcome::Continue {
-            result: input.result,
+                    callbacks.lock().unwrap().push(seen);
+                })),
+            )?;
+            Ok(NativeToolAfterOutcome::Continue {
+                result: input.result,
+            })
         })
     }
 }
@@ -516,7 +531,6 @@ struct RefreshProbe {
     binds: std::sync::atomic::AtomicUsize,
 }
 
-#[async_trait]
 impl crate::RuntimeCatalogRefresh for RefreshProbe {
     fn input_generation(&self) -> Option<u64> {
         Some(self.generation.load(std::sync::atomic::Ordering::Relaxed))
@@ -532,11 +546,11 @@ impl crate::RuntimeCatalogRefresh for RefreshProbe {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    async fn refresh_if_changed(
-        &self,
-        _: &crate::RuntimeRegistry,
-    ) -> Result<bool, hya_core::CoreError> {
-        Ok(false)
+    fn refresh_if_changed<'a>(
+        &'a self,
+        _: &'a crate::RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, hya_core::CoreError>> {
+        Box::pin(async move { Ok(false) })
     }
 }
 
@@ -1147,7 +1161,7 @@ async fn edit_before_hook_sees_prior_inline_todo() {
         engine: SessionEngine,
         seen: Arc<Mutex<Vec<String>>>,
     }
-    #[async_trait]
+    // Boxed by inherent fns outside async_trait's where-clauses (see host_runtime.rs).
     impl NativeHook for SeeTodos {
         fn id(&self) -> &str {
             "see-todos"
@@ -1155,25 +1169,39 @@ async fn edit_before_hook_sees_prior_inline_todo() {
         fn hook_points(&self) -> &[HookPoint] {
             &[HookPoint::ToolExecuteBefore]
         }
-        async fn tool_execute_before(
-            &self,
+        fn tool_execute_before<'life0, 'async_trait>(
+            &'life0 self,
             input: NativeToolBeforeInput,
-        ) -> Result<NativeToolBeforeOutcome, HostError> {
-            let projection = self
-                .engine
-                .store()
-                .read_projection_shared(input.session)
-                .await
-                .unwrap();
-            self.seen.lock().unwrap().extend(
-                projection
-                    .session
-                    .todos
-                    .iter()
-                    .flatten()
-                    .map(|todo| todo.content.clone()),
-            );
-            Ok(NativeToolBeforeOutcome::Continue { input: input.input })
+        ) -> BoxFuture<'async_trait, Result<NativeToolBeforeOutcome, HostError>>
+        where
+            'life0: 'async_trait,
+        {
+            self.tool_execute_before_body(input)
+        }
+    }
+
+    impl SeeTodos {
+        fn tool_execute_before_body<'a>(
+            &'a self,
+            input: NativeToolBeforeInput,
+        ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
+            Box::pin(async move {
+                let projection = self
+                    .engine
+                    .store()
+                    .read_projection_shared(input.session)
+                    .await
+                    .unwrap();
+                self.seen.lock().unwrap().extend(
+                    projection
+                        .session
+                        .todos
+                        .iter()
+                        .flatten()
+                        .map(|todo| todo.content.clone()),
+                );
+                Ok(NativeToolBeforeOutcome::Continue { input: input.input })
+            })
         }
     }
 
@@ -1433,26 +1461,29 @@ async fn parallel_wave_overlaps_before_and_after_interceptors() {
         after: Barrier,
     }
 
-    #[async_trait]
     impl HostHook for Rendezvous {
         fn id(&self) -> &str {
             "rendezvous"
         }
 
-        async fn before(
-            &self,
+        fn before<'a>(
+            &'a self,
             _: Arc<NativeToolBeforeInput>,
-        ) -> Result<BeforeHookOutcome, HostError> {
-            self.before.wait().await;
-            Ok(BeforeHookOutcome::Continue)
+        ) -> BoxFuture<'a, Result<BeforeHookOutcome, HostError>> {
+            Box::pin(async move {
+                self.before.wait().await;
+                Ok(BeforeHookOutcome::Continue)
+            })
         }
 
-        async fn after(
-            &self,
+        fn after<'a>(
+            &'a self,
             _: Arc<NativeToolAfterInput>,
-        ) -> Result<Option<NativeToolResult>, HostError> {
-            self.after.wait().await;
-            Ok(None)
+        ) -> BoxFuture<'a, Result<Option<NativeToolResult>, HostError>> {
+            Box::pin(async move {
+                self.after.wait().await;
+                Ok(None)
+            })
         }
     }
 
@@ -1506,20 +1537,21 @@ async fn parallel_wave_overlaps_before_and_after_interceptors() {
 #[derive(Default)]
 struct AllowReadScope(std::sync::atomic::AtomicUsize);
 
-#[async_trait]
 impl crate::hooks::HostHook for AllowReadScope {
     fn id(&self) -> &str {
         "allow-read-scope"
     }
 
-    async fn before(
-        &self,
+    fn before<'a>(
+        &'a self,
         _: Arc<crate::hooks::NativeToolBeforeInput>,
-    ) -> Result<crate::hooks::BeforeHookOutcome, HostError> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        tokio::task::yield_now().await;
-        Ok(crate::hooks::BeforeHookOutcome::Grant {
-            directory: Some(".".into()),
+    ) -> BoxFuture<'a, Result<crate::hooks::BeforeHookOutcome, HostError>> {
+        Box::pin(async move {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            Ok(crate::hooks::BeforeHookOutcome::Grant {
+                directory: Some(".".into()),
+            })
         })
     }
 }

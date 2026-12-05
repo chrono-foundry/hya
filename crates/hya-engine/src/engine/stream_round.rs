@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
-use async_trait::async_trait;
 use hya_native_v3_wire::domain::{ActorClaim, Event, SessionId};
 
 use super::{SessionEngine, events::CachedObserverChains};
 use crate::hooks::activation_hook_generation;
 use crate::store_bridge::SessionStoreExt as _;
+use futures::future::BoxFuture;
 use hya_core::CoreError;
 use hya_core::kernel::Emit;
 
@@ -38,26 +38,33 @@ impl<'a> TurnEmit<'a> {
     }
 }
 
-#[async_trait]
 impl Emit for TurnEmit<'_> {
-    async fn emit(&self, session: SessionId, events: Vec<Event>) -> Result<(), CoreError> {
-        self.engine
-            .emit_batch_for_actor(self.actor_claim, session, events)
-            .await
-    }
-
-    async fn emit_before_tools(
-        &self,
+    fn emit<'a>(
+        &'a self,
         session: SessionId,
         events: Vec<Event>,
-    ) -> Result<(), CoreError> {
-        let envelopes = self
-            .engine
-            .store
-            .commit_durable(self.actor_claim, session, events)
-            .await?;
-        self.engine.emit_committed(envelopes).await;
-        Ok(())
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.engine
+                .emit_batch_for_actor(self.actor_claim, session, events)
+                .await
+        })
+    }
+
+    fn emit_before_tools<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let envelopes = self
+                .engine
+                .store
+                .commit_durable(self.actor_claim, session, events)
+                .await?;
+            self.engine.emit_committed(envelopes).await;
+            Ok(())
+        })
     }
 
     fn live(&self, event: Event) {

@@ -11,6 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
+use futures::future::BoxFuture;
 use hya_api::v2 as pb;
 use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
 use hya_core::CoreError;
@@ -931,53 +932,57 @@ impl BundleApiProvider for Answer {
 }
 
 struct ProjectBundleRefresh;
-#[async_trait]
 impl RuntimeCatalogRefresh for ProjectBundleRefresh {
-    async fn refresh_if_changed(&self, _: &RuntimeRegistry) -> Result<bool, CoreError> {
-        Ok(false)
+    fn refresh_if_changed<'a>(
+        &'a self,
+        _: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move { Ok(false) })
     }
-    async fn refresh_scope(
-        &self,
-        runtime: &RuntimeRegistry,
-        scope: &CatalogScope,
-    ) -> Result<bool, CoreError> {
-        if !matches!(scope, CatalogScope::Project { .. })
-            || runtime.scope_overlay(&scope.key()).is_some()
-        {
-            return Ok(false);
-        }
-        let mut agents = support::test_agents();
-        agents.push(AgentFixture::main("scoped"));
-        let mut overlay = ScopeOverlay::new(support::agent_catalog_with_tui(&agents));
-        overlay.bundle_sources = vec![
-            RuntimeSource::new(
-                RuntimeSourceId::bundle(SCOPED_BUNDLE),
-                [7; 32],
-                Arc::new(()),
-                Vec::new(),
-            )
-            .with_apis(
-                vec![SourceApi {
-                    id: "usage".into(),
-                    method: ApiMethod::Get,
-                    scope: ApiScope::Session,
-                    path: ApiPathTemplate::parse("/usage").unwrap(),
+    fn refresh_scope<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+        scope: &'a CatalogScope,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            if !matches!(scope, CatalogScope::Project { .. })
+                || runtime.scope_overlay(&scope.key()).is_some()
+            {
+                return Ok(false);
+            }
+            let mut agents = support::test_agents();
+            agents.push(AgentFixture::main("scoped"));
+            let mut overlay = ScopeOverlay::new(support::agent_catalog_with_tui(&agents));
+            overlay.bundle_sources = vec![
+                RuntimeSource::new(
+                    RuntimeSourceId::bundle(SCOPED_BUNDLE),
+                    [7; 32],
+                    Arc::new(()),
+                    Vec::new(),
+                )
+                .with_apis(
+                    vec![SourceApi {
+                        id: "usage".into(),
+                        method: ApiMethod::Get,
+                        scope: ApiScope::Session,
+                        path: ApiPathTemplate::parse("/usage").unwrap(),
+                        description: String::new(),
+                        request_schema: None,
+                        response_schema: None,
+                    }],
+                    Arc::new(Answer),
+                )
+                .with_permission_modes(vec![RuntimePermissionMode {
+                    id: "careful".into(),
+                    title: "Careful".into(),
                     description: String::new(),
-                    request_schema: None,
-                    response_schema: None,
-                }],
-                Arc::new(Answer),
-            )
-            .with_permission_modes(vec![RuntimePermissionMode {
-                id: "careful".into(),
-                title: "Careful".into(),
-                description: String::new(),
-            }]),
-        ];
-        runtime
-            .publish_scope(scope.key(), overlay)
-            .map_err(CoreError::runtime_refresh)?;
-        Ok(true)
+                }]),
+            ];
+            runtime
+                .publish_scope(scope.key(), overlay)
+                .map_err(CoreError::runtime_refresh)?;
+            Ok(true)
+        })
     }
 }
 
@@ -1402,7 +1407,6 @@ struct TestPermissions {
     rules: std::sync::Mutex<Vec<hya_backend::server::StoredRuleView>>,
 }
 
-#[async_trait]
 impl hya_backend::server::PermissionsControl for TestPermissions {
     fn get_project_trust(
         &self,
@@ -1415,13 +1419,15 @@ impl hya_backend::server::PermissionsControl for TestPermissions {
         })
     }
 
-    async fn set_project_trust(
-        &self,
-        path: &Path,
+    fn set_project_trust<'a>(
+        &'a self,
+        path: &'a Path,
         trust: hya_tool::ProjectTrust,
-    ) -> Result<PathBuf, String> {
-        *self.trust.lock().unwrap() = Some(trust);
-        Ok(path.to_path_buf())
+    ) -> BoxFuture<'a, Result<PathBuf, String>> {
+        Box::pin(async move {
+            *self.trust.lock().unwrap() = Some(trust);
+            Ok(path.to_path_buf())
+        })
     }
 
     fn list_rules(&self) -> Result<Vec<hya_backend::server::StoredRuleView>, String> {
@@ -1439,30 +1445,32 @@ impl hya_backend::server::PermissionsControl for TestPermissions {
             .collect())
     }
 
-    async fn add_grant(
-        &self,
-        _project_root: Option<&Path>,
+    fn add_grant<'a>(
+        &'a self,
+        _project_root: Option<&'a Path>,
         _action: hya_tool::Action,
-        _pattern: &str,
-    ) -> Result<(), String> {
+        _pattern: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
         unreachable!("this test does not answer permission requests");
     }
 
-    async fn add_remembered_grant(
-        &self,
-        _project_root: Option<&Path>,
+    fn add_remembered_grant<'a>(
+        &'a self,
+        _project_root: Option<&'a Path>,
         _action: hya_tool::Action,
-        _rule: &str,
-        _pattern: &str,
-    ) -> Result<(), String> {
+        _rule: &'a str,
+        _pattern: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
         unreachable!("this test does not save grouped selectors")
     }
 
-    async fn delete_rule(&self, id: &str) -> Result<bool, String> {
-        let mut rules = self.rules.lock().unwrap();
-        let before = rules.len();
-        rules.retain(|row| row.id != id);
-        Ok(before != rules.len())
+    fn delete_rule<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let mut rules = self.rules.lock().unwrap();
+            let before = rules.len();
+            rules.retain(|row| row.id != id);
+            Ok(before != rules.len())
+        })
     }
 }
 

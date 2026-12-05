@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use hya_core::{
     CoreError,
     kernel::{Emit, round},
@@ -34,21 +35,28 @@ struct StoreEmit {
     live: Arc<Live>,
 }
 
-#[async_trait::async_trait]
 impl Emit for StoreEmit {
-    async fn emit(&self, session: SessionId, events: Vec<Event>) -> Result<(), CoreError> {
-        self.store.append_events(session, events).await?;
-        Ok(())
-    }
-
-    async fn emit_before_tools(
-        &self,
+    fn emit<'a>(
+        &'a self,
         session: SessionId,
         events: Vec<Event>,
-    ) -> Result<(), CoreError> {
-        self.live.committing.notify_one();
-        self.store.commit_durable(None, session, events).await?;
-        Ok(())
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.store.append_events(session, events).await?;
+            Ok(())
+        })
+    }
+
+    fn emit_before_tools<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.live.committing.notify_one();
+            self.store.commit_durable(None, session, events).await?;
+            Ok(())
+        })
     }
 
     fn live(&self, event: Event) {
