@@ -168,6 +168,9 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
     expect(lines.some((l) => /✗ ls missing +40ms/.test(l))).toBe(true)
     // A summary wider than the card is cut at its own edge, short of the duration and the border.
     expect(lines.some((l) => /x 7ms │ *$/.test(l))).toBe(true)
+    // Expanded, the header wraps the whole command.
+    await runCmd(app, "/tools on")
+    await app.waitFor(() => (app!.frame().match(/x/g) ?? []).length >= 300, "the whole command")
     expect(app.frame()).toContain("exit 2 · ls: missing: No such file or directory")
     expect(lines.some((l) => /┌─ bash ─/.test(l)) && lines.some((l) => /│ ┌─ ts ─/.test(l))).toBe(true)
     expect(app.span("the build")!.attributes & TextAttributes.BOLD).toBeTruthy()

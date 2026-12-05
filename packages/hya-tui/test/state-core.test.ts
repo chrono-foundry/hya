@@ -59,6 +59,7 @@ describe("Tool cards, diffs, skill blocks, and transcript views", () => {
     expect(toolStatus("TOOL_EXECUTION_STATE_RUNNING")).toBe("running")
     const bash = toolCard({ callId: "c2", tool: "bash", state: "TOOL_EXECUTION_STATE_OK", inputJson: JSON.stringify({ command: "cargo test" }), outputJson: JSON.stringify({ output: "running 3 tests\nerror: test failed, to rerun pass `--lib`\ndone", metadata: { exit: 101 } }), durationMs: "900" })
     expect([bash.status, bash.summary, bash.error, bash.duration]).toEqual(["failed", "cargo test", "exit 101 · error: test failed, to rerun pass `--lib`", "900ms"])
+    expect(toolCard({ callId: "c4", tool: "bash", state: "TOOL_EXECUTION_STATE_OK", inputJson: JSON.stringify({ command: "example" }), outputJson: JSON.stringify({ output: "usage: example FILE\n[exit code: 2]", metadata: { exit: 2 } }) }).error).toBe("exit 2 · usage: example FILE")
     expect(toolCard({ callId: "c3", tool: "mcp_lookup", state: "TOOL_EXECUTION_STATE_OK", inputJson: JSON.stringify({ repo: "a/b", number: 7 }) }).summary).toBe("repo: a/b · number: 7")
     expect(diffLines("-a\n+b\n c").map((l) => l.tone)).toEqual(["remove", "add", "muted"])
     expect(formatDuration(850)).toBe("850ms")
