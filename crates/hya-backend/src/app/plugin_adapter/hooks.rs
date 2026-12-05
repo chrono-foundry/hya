@@ -37,6 +37,7 @@ use hya_plugin::messages::{
 use hya_provider::ReasoningEffort;
 
 use super::PluginHostAdapter;
+use futures::future::BoxFuture;
 
 const GUARD_FAILED_SAFE: &str = "guard failed safe";
 
@@ -150,7 +151,6 @@ enum ToolResultRef<'a> {
     Err { message: &'a str },
 }
 
-#[async_trait]
 impl HostHook for PluginToolHook {
     fn id(&self) -> &str {
         self.conn.id()
@@ -165,82 +165,90 @@ impl HostHook for PluginToolHook {
         }
     }
 
-    async fn before(
-        &self,
+    fn before<'a>(
+        &'a self,
         input: Arc<NativeToolBeforeInput>,
-    ) -> Result<BeforeHookOutcome, HostError> {
-        let params = MatchedParams {
-            payload: input.as_ref(),
-            matcher: self.matcher.as_deref(),
-            registration_id: self.registration_id.as_deref(),
-        };
-        if self.observe {
-            self.conn
-                .observe_hook(HookName::ToolExecuteBefore, params)
-                .await
-                .map_err(HostError::Unavailable)?;
-            return Ok(BeforeHookOutcome::Continue);
-        }
-        Ok(
-            match self
-                .conn
-                .call_hook::<_, ToolBeforeOutcomeWire>(HookName::ToolExecuteBefore, params)
-                .await
-            {
-                Ok(ToolBeforeOutcomeWire::Continue { input: next }) if next == input.input => {
-                    BeforeHookOutcome::Continue
-                }
-                Ok(ToolBeforeOutcomeWire::Continue { input }) => BeforeHookOutcome::Rewrite(input),
-                Ok(ToolBeforeOutcomeWire::Veto { reason }) => BeforeHookOutcome::Veto(reason),
-                Ok(ToolBeforeOutcomeWire::Grant { directory }) => BeforeHookOutcome::Grant {
-                    directory: directory.map(Into::into),
+    ) -> BoxFuture<'a, Result<BeforeHookOutcome, HostError>> {
+        Box::pin(async move {
+            let params = MatchedParams {
+                payload: input.as_ref(),
+                matcher: self.matcher.as_deref(),
+                registration_id: self.registration_id.as_deref(),
+            };
+            if self.observe {
+                self.conn
+                    .observe_hook(HookName::ToolExecuteBefore, params)
+                    .await
+                    .map_err(HostError::Unavailable)?;
+                return Ok(BeforeHookOutcome::Continue);
+            }
+            Ok(
+                match self
+                    .conn
+                    .call_hook::<_, ToolBeforeOutcomeWire>(HookName::ToolExecuteBefore, params)
+                    .await
+                {
+                    Ok(ToolBeforeOutcomeWire::Continue { input: next }) if next == input.input => {
+                        BeforeHookOutcome::Continue
+                    }
+                    Ok(ToolBeforeOutcomeWire::Continue { input }) => {
+                        BeforeHookOutcome::Rewrite(input)
+                    }
+                    Ok(ToolBeforeOutcomeWire::Veto { reason }) => BeforeHookOutcome::Veto(reason),
+                    Ok(ToolBeforeOutcomeWire::Grant { directory }) => BeforeHookOutcome::Grant {
+                        directory: directory.map(Into::into),
+                    },
+                    Err(failed) => BeforeHookOutcome::Veto(if self.conn.is_activation() {
+                        format!("{GUARD_FAILED_SAFE}: {failed}")
+                    } else {
+                        format!("{GUARD_FAILED_SAFE}: {} ({failed})", self.conn.id())
+                    }),
                 },
-                Err(failed) => BeforeHookOutcome::Veto(if self.conn.is_activation() {
-                    format!("{GUARD_FAILED_SAFE}: {failed}")
-                } else {
-                    format!("{GUARD_FAILED_SAFE}: {} ({failed})", self.conn.id())
-                }),
-            },
-        )
+            )
+        })
     }
 
-    async fn after(
-        &self,
+    fn after<'a>(
+        &'a self,
         input: Arc<NativeToolAfterInput>,
-    ) -> Result<Option<NativeToolResult>, HostError> {
-        let payload = ToolAfterParams {
-            session: input.session,
-            message: input.message,
-            call: input.call,
-            tool: &input.tool,
-            input: &input.input,
-            notices: self.report_notices.then_some(input.notices),
-            result: match &input.result {
-                NativeToolResult::Ok { output, time_ms } => ToolResultRef::Ok {
-                    output,
-                    time_ms: *time_ms,
+    ) -> BoxFuture<'a, Result<Option<NativeToolResult>, HostError>> {
+        Box::pin(async move {
+            let payload = ToolAfterParams {
+                session: input.session,
+                message: input.message,
+                call: input.call,
+                tool: &input.tool,
+                input: &input.input,
+                notices: self.report_notices.then_some(input.notices),
+                result: match &input.result {
+                    NativeToolResult::Ok { output, time_ms } => ToolResultRef::Ok {
+                        output,
+                        time_ms: *time_ms,
+                    },
+                    NativeToolResult::Err { message } => ToolResultRef::Err { message },
                 },
-                NativeToolResult::Err { message } => ToolResultRef::Err { message },
-            },
-        };
-        let params = MatchedParams {
-            payload: &payload,
-            matcher: self.matcher.as_deref(),
-            registration_id: self.registration_id.as_deref(),
-        };
-        if self.observe {
-            self.conn
-                .observe_hook(HookName::ToolExecuteAfter, params)
+            };
+            let params = MatchedParams {
+                payload: &payload,
+                matcher: self.matcher.as_deref(),
+                registration_id: self.registration_id.as_deref(),
+            };
+            if self.observe {
+                self.conn
+                    .observe_hook(HookName::ToolExecuteAfter, params)
+                    .await
+                    .map_err(HostError::Unavailable)?;
+                return Ok(None);
+            }
+            Ok(enrich(&self.conn, HookName::ToolExecuteAfter, &params)
                 .await
-                .map_err(HostError::Unavailable)?;
-            return Ok(None);
-        }
-        Ok(enrich(&self.conn, HookName::ToolExecuteAfter, &params)
-            .await
-            .map(|ToolAfterOutcomeWire::Continue { result }| match result {
-                WireToolResult::Ok { output, time_ms } => NativeToolResult::Ok { output, time_ms },
-                WireToolResult::Err { message } => NativeToolResult::Err { message },
-            }))
+                .map(|ToolAfterOutcomeWire::Continue { result }| match result {
+                    WireToolResult::Ok { output, time_ms } => {
+                        NativeToolResult::Ok { output, time_ms }
+                    }
+                    WireToolResult::Err { message } => NativeToolResult::Err { message },
+                }))
+        })
     }
 }
 
@@ -517,84 +525,85 @@ impl NativeHook for PluginHostAdapter {
     }
 }
 
-#[async_trait]
 impl ChatParamsHook for PluginHostAdapter {
-    async fn patch_chat_params(
-        &self,
-        context: &ChatParamsContext,
-        state: &mut ChatParamsState<'_>,
-    ) {
-        for conn in self.with_hook(HookName::ChatParams) {
-            let wire_scope = conn.chat_params_scope();
-            let scope = match wire_scope {
-                WireScope::ParamsOnly => ChatParamsScope::ParamsOnly,
-                WireScope::LastMessage => ChatParamsScope::LastMessage,
-                WireScope::FullHistory => ChatParamsScope::FullHistory,
-            };
-            let request = state.request();
-            let params = ChatParamsParams {
-                session: context.session,
-                root_session: Some(context.root_session),
-                agent: context.agent.clone(),
-                message: context.message,
-                scope: wire_scope,
-                request: WireCompletionRequest {
-                    model: request.model.clone(),
-                    system: request.system.as_deref().map(Cow::Borrowed),
-                    messages: scope.messages(&request.messages).map(Cow::Borrowed),
-                    tools: scope.tools(&request.tools).map(Cow::Borrowed),
-                    temperature: request.temperature,
-                    top_p: state.top_p,
-                    max_output_tokens: request.max_output_tokens,
-                    reasoning_effort: request
-                        .reasoning
-                        .map(|effort| Cow::Borrowed(effort.as_str())),
-                    extra: Cow::Borrowed(&request.headers),
-                },
-            };
-            let Some(ChatParamsOutcomeWire::Continue { patch }) =
-                enrich(conn, HookName::ChatParams, &params).await
-            else {
-                continue;
-            };
-            if scope == ChatParamsScope::LastMessage
-                && patch
-                    .messages
-                    .as_ref()
-                    .is_some_and(|messages| messages.len() > 1)
-            {
-                tracing::warn!(plugin = %conn.id(), "chat.params patch exceeds declared scope");
-                continue;
-            }
-            let reasoning = match patch.reasoning_effort {
-                Some(Some(label)) => {
-                    let Some(effort) = ReasoningEffort::parse(&label) else {
-                        tracing::warn!(plugin = %conn.id(), %label, "invalid chat.params reasoning_effort");
-                        continue;
-                    };
-                    Some(Some(effort))
+    fn patch_chat_params<'a, 'b>(
+        &'a self,
+        context: &'a ChatParamsContext,
+        state: &'a mut ChatParamsState<'b>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for conn in self.with_hook(HookName::ChatParams) {
+                let wire_scope = conn.chat_params_scope();
+                let scope = match wire_scope {
+                    WireScope::ParamsOnly => ChatParamsScope::ParamsOnly,
+                    WireScope::LastMessage => ChatParamsScope::LastMessage,
+                    WireScope::FullHistory => ChatParamsScope::FullHistory,
+                };
+                let request = state.request();
+                let params = ChatParamsParams {
+                    session: context.session,
+                    root_session: Some(context.root_session),
+                    agent: context.agent.clone(),
+                    message: context.message,
+                    scope: wire_scope,
+                    request: WireCompletionRequest {
+                        model: request.model.clone(),
+                        system: request.system.as_deref().map(Cow::Borrowed),
+                        messages: scope.messages(&request.messages).map(Cow::Borrowed),
+                        tools: scope.tools(&request.tools).map(Cow::Borrowed),
+                        temperature: request.temperature,
+                        top_p: state.top_p,
+                        max_output_tokens: request.max_output_tokens,
+                        reasoning_effort: request
+                            .reasoning
+                            .map(|effort| Cow::Borrowed(effort.as_str())),
+                        extra: Cow::Borrowed(&request.headers),
+                    },
+                };
+                let Some(ChatParamsOutcomeWire::Continue { patch }) =
+                    enrich(conn, HookName::ChatParams, &params).await
+                else {
+                    continue;
+                };
+                if scope == ChatParamsScope::LastMessage
+                    && patch
+                        .messages
+                        .as_ref()
+                        .is_some_and(|messages| messages.len() > 1)
+                {
+                    tracing::warn!(plugin = %conn.id(), "chat.params patch exceeds declared scope");
+                    continue;
                 }
-                Some(None) => Some(None),
-                None => None,
-            };
-            state.patch_scalars(ChatParamsScalarPatch {
-                model: patch.model,
-                system: patch.system,
-                temperature: patch.temperature,
-                top_p: patch.top_p,
-                max_output_tokens: patch.max_output_tokens,
-                reasoning,
-                headers: patch.extra,
-            });
-            if let Some(messages) = patch.messages {
-                state.replace_messages(scope, messages);
+                let reasoning = match patch.reasoning_effort {
+                    Some(Some(label)) => {
+                        let Some(effort) = ReasoningEffort::parse(&label) else {
+                            tracing::warn!(plugin = %conn.id(), %label, "invalid chat.params reasoning_effort");
+                            continue;
+                        };
+                        Some(Some(effort))
+                    }
+                    Some(None) => Some(None),
+                    None => None,
+                };
+                state.patch_scalars(ChatParamsScalarPatch {
+                    model: patch.model,
+                    system: patch.system,
+                    temperature: patch.temperature,
+                    top_p: patch.top_p,
+                    max_output_tokens: patch.max_output_tokens,
+                    reasoning,
+                    headers: patch.extra,
+                });
+                if let Some(messages) = patch.messages {
+                    state.replace_messages(scope, messages);
+                }
+                if scope == ChatParamsScope::FullHistory
+                    && let Some(tools) = patch.tools
+                {
+                    state.replace_tools(tools);
+                }
             }
-            if scope == ChatParamsScope::FullHistory
-                && let Some(tools) = patch.tools
-            {
-                state.replace_tools(tools);
-            }
-        }
+        })
     }
 }
 

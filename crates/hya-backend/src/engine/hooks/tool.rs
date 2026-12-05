@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use async_trait::async_trait;
 use hya_tool::host_runtime::HostError;
 use hya_tool::{effects::EffectClass, project_scope::resolve_path};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
@@ -13,9 +12,9 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use super::{
     HookMatcher, HookMode, HookPoint, NativeToolAfterInput, NativeToolBeforeInput, NativeToolResult,
 };
+use futures::future::BoxFuture;
 
 /// A host tool-hook callback receiving an immutable shared payload.
-#[async_trait]
 pub(crate) trait HostHook: Send + Sync {
     /// Diagnostic hook identity.
     fn id(&self) -> &str;
@@ -36,19 +35,19 @@ pub(crate) trait HostHook: Send + Sync {
     }
 
     /// Observe or intercept a proposed tool call.
-    async fn before(
-        &self,
+    fn before<'a>(
+        &'a self,
         _input: Arc<NativeToolBeforeInput>,
-    ) -> Result<BeforeHookOutcome, HostError> {
-        Ok(BeforeHookOutcome::Continue)
+    ) -> BoxFuture<'a, Result<BeforeHookOutcome, HostError>> {
+        Box::pin(async move { Ok(BeforeHookOutcome::Continue) })
     }
 
     /// Observe or rewrite the tool result.
-    async fn after(
-        &self,
+    fn after<'a>(
+        &'a self,
         _input: Arc<NativeToolAfterInput>,
-    ) -> Result<Option<NativeToolResult>, HostError> {
-        Ok(None)
+    ) -> BoxFuture<'a, Result<Option<NativeToolResult>, HostError>> {
+        Box::pin(async move { Ok(None) })
     }
 }
 

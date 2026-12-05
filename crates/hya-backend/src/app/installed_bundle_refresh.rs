@@ -9,13 +9,13 @@ use crate::core::CoreError;
 use crate::engine::{
     RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
 };
-use async_trait::async_trait;
 use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};
 use tokio::sync::Mutex;
 
 use crate::app::ProviderManager;
 use crate::app::bundle_config::BundleConfigResolver;
 use crate::app::provider_kinds::BundleKinds;
+use futures::future::BoxFuture;
 
 /// Active installed bundles after applying `selection`, registry `disabled`
 /// ids, and `requires` satisfaction.
@@ -1110,28 +1110,38 @@ impl Drop for StartingServices<'_> {
     }
 }
 
-#[async_trait]
 impl RuntimeCatalogRefresh for InstalledBundleRefresh {
-    async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        InstalledBundleRefresh::refresh_if_changed(self, runtime).await
+    fn refresh_if_changed<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(InstalledBundleRefresh::refresh_if_changed(self, runtime))
     }
 
-    async fn refresh_explicit(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        // Retry failed sources even when their inputs have not changed.
-        if !self.base_catalogs().unreadable_errors.is_empty() {
-            self.initialized.store(false, Ordering::Release);
-        }
-        let changed = self.refresh(runtime, true, true).await?;
-        let base = self.base_catalogs();
-        if base.unreadable_errors.is_empty() {
-            Ok(changed)
-        } else {
-            Err(CoreError::BundleRefresh(base.unreadable_errors.clone()))
-        }
+    fn refresh_explicit<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            // Retry failed sources even when their inputs have not changed.
+            if !self.base_catalogs().unreadable_errors.is_empty() {
+                self.initialized.store(false, Ordering::Release);
+            }
+            let changed = self.refresh(runtime, true, true).await?;
+            let base = self.base_catalogs();
+            if base.unreadable_errors.is_empty() {
+                Ok(changed)
+            } else {
+                Err(CoreError::BundleRefresh(base.unreadable_errors.clone()))
+            }
+        })
     }
 
-    async fn diagnostics(&self, _scope: &crate::engine::CatalogScope) -> Vec<String> {
-        InstalledBundleRefresh::diagnostics(self)
+    fn diagnostics<'a>(
+        &'a self,
+        _scope: &'a crate::engine::CatalogScope,
+    ) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(async move { InstalledBundleRefresh::diagnostics(self) })
     }
 }
 

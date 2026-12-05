@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use async_trait::async_trait;
 use hya_native_v3_wire::domain::{
     AgentName, Event, ModelRef, ProjectId, Projection, SessionId, SessionKind, ToolSchema,
 };
@@ -36,6 +35,7 @@ pub use crate::engine::catalog_scope::CatalogScopeCacheConfig;
 use crate::engine::catalog_scope::{CatalogScope, ScopeKey, ScopePin};
 use crate::engine::runtime_registry::TurnBinding;
 use crate::engine::{RuntimeCandidate, RuntimeRefreshError, RuntimeRegistry};
+use futures::future::BoxFuture;
 
 #[derive(Clone, Copy)]
 enum BundleBind<'a> {
@@ -1178,7 +1178,9 @@ impl SessionEngine {
 /// published, `Ok(false)` when nothing changed. Errors abort a turn bind
 /// (catalog reads only log them). Implementors own MCP/plugin discovery
 /// I/O; the engine only rebinds after a successful refresh.
-#[async_trait]
+///
+/// Async methods return [`BoxFuture`]s with late-bound lifetimes rather than
+/// `#[async_trait]`, whose where-clauses make rustc re-prove `Send` per method.
 pub trait RuntimeCatalogRefresh: Send + Sync {
     /// Generation of external catalog inputs, or `None` when they must be
     /// checked directly on each bind.
@@ -1216,21 +1218,27 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     ///
     /// # Errors
     /// Propagate discovery or publication failures as [`CoreError`].
-    async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError>;
+    fn refresh_if_changed<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>>;
 
     /// Explicit refresh retries sources whose last preparation failed, even
     /// when their declaration has not changed.
-    async fn refresh_explicit(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        self.refresh_if_changed(runtime).await
+    fn refresh_explicit<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        self.refresh_if_changed(runtime)
     }
 
     /// Explicit variant of [`Self::refresh_scope`], including failed sources.
-    async fn refresh_scope_explicit(
-        &self,
-        runtime: &RuntimeRegistry,
-        scope: &crate::engine::catalog_scope::CatalogScope,
-    ) -> Result<bool, CoreError> {
-        self.refresh_scope(runtime, scope).await
+    fn refresh_scope_explicit<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+        scope: &'a crate::engine::catalog_scope::CatalogScope,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        self.refresh_scope(runtime, scope)
     }
 
     /// Bring `scope`'s overlay up to date before it is bound: publish (via
@@ -1243,20 +1251,23 @@ pub trait RuntimeCatalogRefresh: Send + Sync {
     /// # Errors
     /// Report source failures while retaining each source’s last publication.
     /// Binds log these failures and use the retained catalog.
-    async fn refresh_scope(
-        &self,
-        runtime: &RuntimeRegistry,
-        scope: &crate::engine::catalog_scope::CatalogScope,
-    ) -> Result<bool, CoreError> {
+    fn refresh_scope<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+        scope: &'a crate::engine::catalog_scope::CatalogScope,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
         let _ = (runtime, scope);
-        Ok(false)
+        Box::pin(async { Ok(false) })
     }
 
     /// The sources the last refreshes skipped for `scope`, one line each in
     /// load order (`installed bundle <id>: <error>`, then
     /// `project bundle <dir>: <error>`).
-    async fn diagnostics(&self, scope: &crate::engine::catalog_scope::CatalogScope) -> Vec<String> {
+    fn diagnostics<'a>(
+        &'a self,
+        scope: &'a crate::engine::catalog_scope::CatalogScope,
+    ) -> BoxFuture<'a, Vec<String>> {
         let _ = scope;
-        Vec::new()
+        Box::pin(async { Vec::new() })
     }
 }

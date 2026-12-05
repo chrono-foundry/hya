@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use futures::future::BoxFuture;
 use futures::stream;
 use hya_native_v3_wire::domain::ToolName;
 use std::sync::Mutex;
@@ -9,24 +10,29 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Default)]
 struct Trace(Mutex<Vec<(Instant, bool, Event)>>, AtomicUsize);
 
-#[async_trait]
 impl Emit for Trace {
-    async fn emit(&self, _: SessionId, events: Vec<Event>) -> Result<(), CoreError> {
-        self.1.fetch_add(1, Ordering::Relaxed);
-        self.0.lock().unwrap().extend(
-            events
-                .into_iter()
-                .map(|event| (Instant::now(), true, event)),
-        );
-        Ok(())
+    fn emit<'a>(
+        &'a self,
+        _: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.lock().unwrap().extend(
+                events
+                    .into_iter()
+                    .map(|event| (Instant::now(), true, event)),
+            );
+            Ok(())
+        })
     }
 
-    async fn emit_before_tools(
-        &self,
+    fn emit_before_tools<'a>(
+        &'a self,
         session: SessionId,
         events: Vec<Event>,
-    ) -> Result<(), CoreError> {
-        self.emit(session, events).await
+    ) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.emit(session, events).await })
     }
 
     fn live(&self, event: Event) {
@@ -186,28 +192,31 @@ struct Replace<'a> {
     observed: Mutex<Vec<(PartId, String)>>,
 }
 
-#[async_trait]
 impl CompleteText for Replace<'_> {
-    async fn complete(
-        &self,
+    fn complete<'a>(
+        &'a self,
         _: SessionId,
         _: MessageId,
         _: PartId,
         text: String,
-    ) -> Option<String> {
-        assert_eq!(text, "raw café");
-        self.observed
-            .lock()
-            .unwrap()
-            .extend(self.trace.0.lock().unwrap().iter().filter_map(
-                |(_, durable, event)| match event {
-                    Event::TextDelta { part, delta, .. } if !durable => {
-                        Some((*part, delta.clone()))
-                    }
-                    _ => None,
-                },
-            ));
-        Some("clean 🌿".into())
+    ) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            assert_eq!(text, "raw café");
+            self.observed
+                .lock()
+                .unwrap()
+                .extend(
+                    self.trace.0.lock().unwrap().iter().filter_map(
+                        |(_, durable, event)| match event {
+                            Event::TextDelta { part, delta, .. } if !durable => {
+                                Some((*part, delta.clone()))
+                            }
+                            _ => None,
+                        },
+                    ),
+                );
+            Some("clean 🌿".into())
+        })
     }
 }
 
@@ -215,17 +224,18 @@ impl CompleteText for Replace<'_> {
 async fn completion_hook_yield_preserves_pacing_priority_inside_a_read() {
     struct SlowCompletion;
 
-    #[async_trait]
     impl CompleteText for SlowCompletion {
-        async fn complete(
-            &self,
+        fn complete<'a>(
+            &'a self,
             _: SessionId,
             _: MessageId,
             _: PartId,
             _: String,
-        ) -> Option<String> {
-            tokio::time::sleep(2 * LIVE_DELTA_INTERVAL).await;
-            None
+        ) -> BoxFuture<'a, Option<String>> {
+            Box::pin(async move {
+                tokio::time::sleep(2 * LIVE_DELTA_INTERVAL).await;
+                None
+            })
         }
     }
 
@@ -737,35 +747,41 @@ async fn cancellation_inside_request_commit_skips_inline_tools() {
         store: &'a SessionStore,
         cancel: &'a CancellationToken,
     }
-    #[async_trait]
     impl Emit for CancelDuringCommit<'_> {
-        async fn emit(&self, session: SessionId, events: Vec<Event>) -> Result<(), CoreError> {
-            self.store.append_events(session, events).await?;
-            Ok(())
-        }
-
-        async fn emit_before_tools(
-            &self,
+        fn emit<'a>(
+            &'a self,
             session: SessionId,
             events: Vec<Event>,
-        ) -> Result<(), CoreError> {
-            self.cancel.cancel();
-            self.emit(session, events).await
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move {
+                self.store.append_events(session, events).await?;
+                Ok(())
+            })
+        }
+
+        fn emit_before_tools<'a>(
+            &'a self,
+            session: SessionId,
+            events: Vec<Event>,
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move {
+                self.cancel.cancel();
+                self.emit(session, events).await
+            })
         }
 
         fn live(&self, _: Event) {}
     }
 
     struct NoExternalTools;
-    #[async_trait]
     impl ToolGate for NoExternalTools {
-        async fn execute_step(
-            &mut self,
+        fn execute_step<'a>(
+            &'a mut self,
             _: Vec<ToolCall>,
             _: Vec<Event>,
             _: bool,
-        ) -> Result<(), CoreError> {
-            panic!("unexpected external tool")
+        ) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move { panic!("unexpected external tool") })
         }
     }
 

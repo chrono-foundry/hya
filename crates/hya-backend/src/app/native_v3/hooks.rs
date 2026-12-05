@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use super::AppHostRuntime;
 
 pub(super) mod observe;
+use futures::future::BoxFuture;
 use observe::{ObservationSink, event_kind};
 
 /// Stage intercept events: the stager and the setter for the request's staging token.
@@ -1113,7 +1114,6 @@ impl NativeHook for Hook {
     }
 }
 
-#[async_trait::async_trait]
 impl ScopedHook for Hook {
     fn observes(&self, admits: &dyn Fn(&str) -> bool) -> bool {
         ["event", "session.idle", "session.error"]
@@ -1148,37 +1148,39 @@ impl ScopedHook for Hook {
         }
     }
 
-    async fn invoke_declared(
-        &self,
+    fn invoke_declared<'a>(
+        &'a self,
         session: Option<SessionId>,
-        point: &str,
+        point: &'a str,
         input: Value,
-    ) -> Result<Option<Value>> {
-        let rows = self.rows(point);
-        for row in rows {
-            row.observe(self.handle, point, session, &input);
-        }
-        if !rows.is_empty() && rows.iter().all(|row| row.sink.is_some()) {
-            return Ok(None);
-        }
-        let mut packet = Packet::new(b::InvokeDeclaredRequest {
-            handle: self.handle,
-            session: session.map(|session| session.to_string()),
-            declared: None,
-        });
-        packet.message.declared = Some(b::DeclaredHookInput {
-            point: point.into(),
-            input: Some(attach(&mut packet, &input)?),
-        });
-        let response = self
-            .rpc(hook::INVOKE_DECLARED, session, packet, None)
-            .await?;
-        response
-            .message
-            .output
-            .as_ref()
-            .map(|value| body(&response, value))
-            .transpose()
+    ) -> BoxFuture<'a, Result<Option<Value>>> {
+        Box::pin(async move {
+            let rows = self.rows(point);
+            for row in rows {
+                row.observe(self.handle, point, session, &input);
+            }
+            if !rows.is_empty() && rows.iter().all(|row| row.sink.is_some()) {
+                return Ok(None);
+            }
+            let mut packet = Packet::new(b::InvokeDeclaredRequest {
+                handle: self.handle,
+                session: session.map(|session| session.to_string()),
+                declared: None,
+            });
+            packet.message.declared = Some(b::DeclaredHookInput {
+                point: point.into(),
+                input: Some(attach(&mut packet, &input)?),
+            });
+            let response = self
+                .rpc(hook::INVOKE_DECLARED, session, packet, None)
+                .await?;
+            response
+                .message
+                .output
+                .as_ref()
+                .map(|value| body(&response, value))
+                .transpose()
+        })
     }
 }
 
@@ -1210,22 +1212,23 @@ fn expect_empty(outcome: Option<Outcome>) -> Result<()> {
     }
 }
 
-#[async_trait::async_trait]
 impl ChatParamsHook for Hook {
-    async fn patch_chat_params(
-        &self,
-        context: &ChatParamsContext,
-        state: &mut ChatParamsState<'_>,
-    ) {
-        for row in self
-            .rows("chat.params")
-            .iter()
-            .filter(|row| row.matches(context.agent.as_ref().map(|a| a.as_str()), None))
-        {
-            if let Err(error) = self.patch_chat(row, context, state).await {
-                tracing::warn!(hook_id = self.id, %error, "native chat.params hook failed");
+    fn patch_chat_params<'a, 'b>(
+        &'a self,
+        context: &'a ChatParamsContext,
+        state: &'a mut ChatParamsState<'b>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            for row in self
+                .rows("chat.params")
+                .iter()
+                .filter(|row| row.matches(context.agent.as_ref().map(|a| a.as_str()), None))
+            {
+                if let Err(error) = self.patch_chat(row, context, state).await {
+                    tracing::warn!(hook_id = self.id, %error, "native chat.params hook failed");
+                }
             }
-        }
+        })
     }
 }
 
@@ -1287,7 +1290,6 @@ struct ToolHook {
     interest: Interest,
 }
 
-#[async_trait::async_trait]
 impl HostHook for ToolHook {
     fn id(&self) -> &str {
         self.hook.id()
@@ -1313,96 +1315,106 @@ impl HostHook for ToolHook {
         true
     }
 
-    async fn before(&self, input: Arc<NativeToolBeforeInput>) -> Result<BeforeHookOutcome> {
-        use b::tool_before_outcome::Decision::*;
-        let point = HookPoint::ToolExecuteBefore;
-        let session = Some(input.session);
-        let mut packet = self.hook.intercept(point, session);
-        packet.message.input = Some(Input::ToolBefore(b::ToolBeforeInput {
-            message_id: input.message.to_string(),
-            call: Some(tool_call(
-                &mut packet,
-                input.call,
-                &input.tool,
-                &input.input,
-            )?),
-        }));
-        let response = self
-            .hook
-            .rpc(hook::INTERCEPT, session, packet, None)
-            .await?;
-        match response.message.outcome.as_ref() {
-            Some(Outcome::ToolBefore(outcome)) => Ok(match &outcome.decision {
-                Some(Arguments(arguments)) => {
-                    BeforeHookOutcome::Rewrite(body(&response, arguments)?)
-                }
-                Some(Veto(reason)) => BeforeHookOutcome::Veto(reason.clone()),
-                Some(Grant(grant)) => BeforeHookOutcome::Grant {
-                    directory: grant
-                        .directory
-                        .clone()
-                        .map(OsString::from_vec)
-                        .map(Into::into),
-                },
-                None => BeforeHookOutcome::Continue,
-            }),
-            None => Ok(BeforeHookOutcome::Continue),
-            _ => Err(bad("unexpected tool.execute.before outcome")),
-        }
+    fn before<'a>(
+        &'a self,
+        input: Arc<NativeToolBeforeInput>,
+    ) -> BoxFuture<'a, Result<BeforeHookOutcome>> {
+        Box::pin(async move {
+            use b::tool_before_outcome::Decision::*;
+            let point = HookPoint::ToolExecuteBefore;
+            let session = Some(input.session);
+            let mut packet = self.hook.intercept(point, session);
+            packet.message.input = Some(Input::ToolBefore(b::ToolBeforeInput {
+                message_id: input.message.to_string(),
+                call: Some(tool_call(
+                    &mut packet,
+                    input.call,
+                    &input.tool,
+                    &input.input,
+                )?),
+            }));
+            let response = self
+                .hook
+                .rpc(hook::INTERCEPT, session, packet, None)
+                .await?;
+            match response.message.outcome.as_ref() {
+                Some(Outcome::ToolBefore(outcome)) => Ok(match &outcome.decision {
+                    Some(Arguments(arguments)) => {
+                        BeforeHookOutcome::Rewrite(body(&response, arguments)?)
+                    }
+                    Some(Veto(reason)) => BeforeHookOutcome::Veto(reason.clone()),
+                    Some(Grant(grant)) => BeforeHookOutcome::Grant {
+                        directory: grant
+                            .directory
+                            .clone()
+                            .map(OsString::from_vec)
+                            .map(Into::into),
+                    },
+                    None => BeforeHookOutcome::Continue,
+                }),
+                None => Ok(BeforeHookOutcome::Continue),
+                _ => Err(bad("unexpected tool.execute.before outcome")),
+            }
+        })
     }
 
-    async fn after(&self, input: Arc<NativeToolAfterInput>) -> Result<Option<NativeToolResult>> {
-        let point = HookPoint::ToolExecuteAfter;
-        let session = Some(input.session);
-        let mut packet = self.hook.intercept(point, session);
-        packet.message.input = Some(Input::ToolAfter(b::ToolAfterInput {
-            message_id: input.message.to_string(),
-            call: Some(tool_call(
-                &mut packet,
-                input.call,
-                &input.tool,
-                &input.input,
-            )?),
-            result: Some(encode_result(&mut packet, &input.result)?),
-            notices: input.notices,
-            staging_token: 0,
-        }));
-        let stager = self.hook.host.engine()?.capture_event_stager(input.session);
-        let staged = Arc::new(Mutex::new(Vec::new()));
-        let stage = stager.as_ref().map(|_| {
-            let staged = staged.clone();
-            let collect: Arc<EventStager> = Arc::new(move |event, receipt| {
-                staged
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((event, receipt));
-                Ok(())
+    fn after<'a>(
+        &'a self,
+        input: Arc<NativeToolAfterInput>,
+    ) -> BoxFuture<'a, Result<Option<NativeToolResult>>> {
+        Box::pin(async move {
+            let point = HookPoint::ToolExecuteAfter;
+            let session = Some(input.session);
+            let mut packet = self.hook.intercept(point, session);
+            packet.message.input = Some(Input::ToolAfter(b::ToolAfterInput {
+                message_id: input.message.to_string(),
+                call: Some(tool_call(
+                    &mut packet,
+                    input.call,
+                    &input.tool,
+                    &input.input,
+                )?),
+                result: Some(encode_result(&mut packet, &input.result)?),
+                notices: input.notices,
+                staging_token: 0,
+            }));
+            let stager = self.hook.host.engine()?.capture_event_stager(input.session);
+            let staged = Arc::new(Mutex::new(Vec::new()));
+            let stage = stager.as_ref().map(|_| {
+                let staged = staged.clone();
+                let collect: Arc<EventStager> = Arc::new(move |event, receipt| {
+                    staged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((event, receipt));
+                    Ok(())
+                });
+                (
+                    collect,
+                    set_staging_token as fn(&mut b::InterceptRequest, u64),
+                )
             });
-            (
-                collect,
-                set_staging_token as fn(&mut b::InterceptRequest, u64),
-            )
-        });
-        let response = self
-            .hook
-            .rpc(hook::INTERCEPT, session, packet, stage)
-            .await?;
-        let result = match response.message.outcome.as_ref() {
-            Some(Outcome::ToolAfter(result)) => Some(decode_result(&response, result)?),
-            None => None,
-            _ => return Err(bad("unexpected tool.execute.after outcome")),
-        };
-        if let Some(stager) = stager {
-            let offers = std::mem::take(
-                &mut *staged
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            for (event, receipt) in offers {
-                stager(event, receipt)?;
+            let response = self
+                .hook
+                .rpc(hook::INTERCEPT, session, packet, stage)
+                .await?;
+            let result = match response.message.outcome.as_ref() {
+                Some(Outcome::ToolAfter(result)) => Some(decode_result(&response, result)?),
+                None => None,
+                _ => return Err(bad("unexpected tool.execute.after outcome")),
+            };
+            if let Some(stager) = stager {
+                let offers = std::mem::take(
+                    &mut *staged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                for (event, receipt) in offers {
+                    stager(event, receipt)?;
+                }
             }
-        }
-        Ok(result)
+            Ok(result)
+        })
     }
 }
 

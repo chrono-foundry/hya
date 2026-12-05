@@ -7,9 +7,9 @@ use hya_tool::{Action, Decision, Resource, effects::EffectClass};
 use serde_json::Value;
 
 use super::*;
+use futures::future::BoxFuture;
 
 /// Host dispatch for named observations and session-aware custom calls.
-#[async_trait::async_trait]
 pub(crate) trait ScopedHook: Send + Sync {
     /// Whether at least one event point is admitted by the binding.
     fn observes(&self, admits: &dyn Fn(&str) -> bool) -> bool;
@@ -18,12 +18,12 @@ pub(crate) trait ScopedHook: Send + Sync {
     fn observe(&self, envelope: &Envelope, admits: &dyn Fn(&str) -> bool);
 
     /// Invoke a custom hook in the caller's session scope.
-    async fn invoke_declared(
-        &self,
+    fn invoke_declared<'a>(
+        &'a self,
         session: Option<SessionId>,
-        point: &str,
+        point: &'a str,
         input: Value,
-    ) -> Result<Option<Value>, HostError>;
+    ) -> BoxFuture<'a, Result<Option<Value>, HostError>>;
 }
 
 /// One hook source in a [`HookChain`], with its scope.

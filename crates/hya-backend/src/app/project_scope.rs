@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::core::CoreError;
 use crate::engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
-use async_trait::async_trait;
 use hya_bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
 use hya_tool::{Action, PermissionModel, PermissionPlane, permission_batch::saved_selector_scope};
 use sha2::Digest as _;
@@ -27,6 +26,7 @@ use crate::app::project_bundles::{
 use crate::app::project_plugins::{ProjectPluginSettings, ProjectPlugins};
 
 use crate::app::file_changes::{FileChanges, WatchPath};
+use futures::future::BoxFuture;
 
 /// Refreshes installed bundles and independently retained Project sources.
 pub struct ProjectScopeRefresh {
@@ -1159,7 +1159,6 @@ fn invalid_permissions(error: anyhow::Error) -> CoreError {
     CoreError::Invalid(format!("{error:#}"))
 }
 
-#[async_trait]
 impl RuntimeCatalogRefresh for ProjectScopeRefresh {
     fn input_generation(&self) -> Option<u64> {
         self.changes.generation()
@@ -1265,37 +1264,45 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
         ProjectScopeRefresh::validate_scope_trust(self, workdir, roots)
     }
 
-    async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        self.refresh_global(runtime, false).await
+    fn refresh_if_changed<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(self.refresh_global(runtime, false))
     }
 
-    async fn refresh_explicit(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        self.refresh_global(runtime, true).await
+    fn refresh_explicit<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(self.refresh_global(runtime, true))
     }
 
-    async fn refresh_scope(
-        &self,
-        runtime: &RuntimeRegistry,
-        scope: &CatalogScope,
-    ) -> Result<bool, CoreError> {
-        self.refresh_catalog_scope(runtime, scope, false).await
+    fn refresh_scope<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+        scope: &'a CatalogScope,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(self.refresh_catalog_scope(runtime, scope, false))
     }
 
-    async fn refresh_scope_explicit(
-        &self,
-        runtime: &RuntimeRegistry,
-        scope: &CatalogScope,
-    ) -> Result<bool, CoreError> {
-        self.refresh_catalog_scope(runtime, scope, true).await
+    fn refresh_scope_explicit<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+        scope: &'a CatalogScope,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(self.refresh_catalog_scope(runtime, scope, true))
     }
 
-    async fn diagnostics(&self, scope: &CatalogScope) -> Vec<String> {
-        let mut lines = self.installed.diagnostics();
-        if matches!(scope, CatalogScope::Project { .. }) {
-            let state = self.scope_state(&scope.key());
-            lines.extend(state.lock().await.diagnostics.iter().cloned());
-        }
-        lines
+    fn diagnostics<'a>(&'a self, scope: &'a CatalogScope) -> BoxFuture<'a, Vec<String>> {
+        Box::pin(async move {
+            let mut lines = self.installed.diagnostics();
+            if matches!(scope, CatalogScope::Project { .. }) {
+                let state = self.scope_state(&scope.key());
+                lines.extend(state.lock().await.diagnostics.iter().cloned());
+            }
+            lines
+        })
     }
 }
 
@@ -1353,10 +1360,12 @@ mod tests {
         use std::time::{Duration, Instant};
 
         struct DetachOnly(ProjectScopeRefresh);
-        #[async_trait]
         impl RuntimeCatalogRefresh for DetachOnly {
-            async fn refresh_if_changed(&self, _: &RuntimeRegistry) -> Result<bool, CoreError> {
-                Ok(false)
+            fn refresh_if_changed<'a>(
+                &'a self,
+                _: &'a RuntimeRegistry,
+            ) -> BoxFuture<'a, Result<bool, CoreError>> {
+                Box::pin(async move { Ok(false) })
             }
 
             fn detach_scope(&self, key: &ScopeKey) -> Option<Box<dyn Send>> {
@@ -1365,7 +1374,7 @@ mod tests {
         }
 
         struct FixtureHook(AtomicUsize);
-        #[async_trait]
+        #[async_trait::async_trait]
         impl NativeHook for FixtureHook {
             fn id(&self) -> &str {
                 "detachment-fixture"

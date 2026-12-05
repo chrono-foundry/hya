@@ -932,53 +932,57 @@ impl BundleApiProvider for Answer {
 }
 
 struct ProjectBundleRefresh;
-#[async_trait]
 impl RuntimeCatalogRefresh for ProjectBundleRefresh {
-    async fn refresh_if_changed(&self, _: &RuntimeRegistry) -> Result<bool, CoreError> {
-        Ok(false)
+    fn refresh_if_changed<'a>(
+        &'a self,
+        _: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move { Ok(false) })
     }
-    async fn refresh_scope(
-        &self,
-        runtime: &RuntimeRegistry,
-        scope: &CatalogScope,
-    ) -> Result<bool, CoreError> {
-        if !matches!(scope, CatalogScope::Project { .. })
-            || runtime.scope_overlay(&scope.key()).is_some()
-        {
-            return Ok(false);
-        }
-        let mut agents = support::test_agents();
-        agents.push(AgentFixture::main("scoped"));
-        let mut overlay = ScopeOverlay::new(support::agent_catalog_with_tui(&agents));
-        overlay.bundle_sources = vec![
-            RuntimeSource::new(
-                RuntimeSourceId::bundle(SCOPED_BUNDLE),
-                [7; 32],
-                Arc::new(()),
-                Vec::new(),
-            )
-            .with_apis(
-                vec![SourceApi {
-                    id: "usage".into(),
-                    method: ApiMethod::Get,
-                    scope: ApiScope::Session,
-                    path: ApiPathTemplate::parse("/usage").unwrap(),
+    fn refresh_scope<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+        scope: &'a CatalogScope,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            if !matches!(scope, CatalogScope::Project { .. })
+                || runtime.scope_overlay(&scope.key()).is_some()
+            {
+                return Ok(false);
+            }
+            let mut agents = support::test_agents();
+            agents.push(AgentFixture::main("scoped"));
+            let mut overlay = ScopeOverlay::new(support::agent_catalog_with_tui(&agents));
+            overlay.bundle_sources = vec![
+                RuntimeSource::new(
+                    RuntimeSourceId::bundle(SCOPED_BUNDLE),
+                    [7; 32],
+                    Arc::new(()),
+                    Vec::new(),
+                )
+                .with_apis(
+                    vec![SourceApi {
+                        id: "usage".into(),
+                        method: ApiMethod::Get,
+                        scope: ApiScope::Session,
+                        path: ApiPathTemplate::parse("/usage").unwrap(),
+                        description: String::new(),
+                        request_schema: None,
+                        response_schema: None,
+                    }],
+                    Arc::new(Answer),
+                )
+                .with_permission_modes(vec![RuntimePermissionMode {
+                    id: "careful".into(),
+                    title: "Careful".into(),
                     description: String::new(),
-                    request_schema: None,
-                    response_schema: None,
-                }],
-                Arc::new(Answer),
-            )
-            .with_permission_modes(vec![RuntimePermissionMode {
-                id: "careful".into(),
-                title: "Careful".into(),
-                description: String::new(),
-            }]),
-        ];
-        runtime
-            .publish_scope(scope.key(), overlay)
-            .map_err(CoreError::runtime_refresh)?;
-        Ok(true)
+                }]),
+            ];
+            runtime
+                .publish_scope(scope.key(), overlay)
+                .map_err(CoreError::runtime_refresh)?;
+            Ok(true)
+        })
     }
 }
 

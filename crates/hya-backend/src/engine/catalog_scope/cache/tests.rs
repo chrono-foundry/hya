@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::engine::{CatalogScope, ScopeOverlay};
+use futures::future::BoxFuture;
 
 thread_local! {
     static HOLD: Cell<Option<Duration>> = const { Cell::new(None) };
@@ -286,24 +287,28 @@ async fn service_admission_waits_for_false_probe_and_rebuilds_scope_before_work(
     use std::sync::mpsc;
 
     struct Refresh;
-    #[async_trait::async_trait]
     impl RuntimeCatalogRefresh for Refresh {
-        async fn refresh_if_changed(&self, _: &RuntimeRegistry) -> Result<bool, CoreError> {
-            Ok(false)
+        fn refresh_if_changed<'a>(
+            &'a self,
+            _: &'a RuntimeRegistry,
+        ) -> BoxFuture<'a, Result<bool, CoreError>> {
+            Box::pin(async move { Ok(false) })
         }
 
-        async fn refresh_scope(
-            &self,
-            runtime: &RuntimeRegistry,
-            scope: &CatalogScope,
-        ) -> Result<bool, CoreError> {
-            if runtime.scope_overlay(&scope.key()).is_some() {
-                return Ok(false);
-            }
-            runtime
-                .publish_scope(scope.key(), ScopeOverlay::new(runtime.base_catalog()))
-                .map_err(CoreError::runtime_refresh)?;
-            Ok(true)
+        fn refresh_scope<'a>(
+            &'a self,
+            runtime: &'a RuntimeRegistry,
+            scope: &'a CatalogScope,
+        ) -> BoxFuture<'a, Result<bool, CoreError>> {
+            Box::pin(async move {
+                if runtime.scope_overlay(&scope.key()).is_some() {
+                    return Ok(false);
+                }
+                runtime
+                    .publish_scope(scope.key(), ScopeOverlay::new(runtime.base_catalog()))
+                    .map_err(CoreError::runtime_refresh)?;
+                Ok(true)
+            })
         }
     }
 

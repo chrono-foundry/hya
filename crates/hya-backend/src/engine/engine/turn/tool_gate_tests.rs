@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::append_steer_notice;
 use crate::engine::engine::{AgentSpec, SessionEngine};
 use crate::engine::{CreateSession, EventBus};
+use futures::future::BoxFuture;
 
 pub(super) const BUNDLE: &str = "test/staged";
 
@@ -516,7 +517,6 @@ struct RefreshProbe {
     binds: std::sync::atomic::AtomicUsize,
 }
 
-#[async_trait]
 impl crate::engine::RuntimeCatalogRefresh for RefreshProbe {
     fn input_generation(&self) -> Option<u64> {
         Some(self.generation.load(std::sync::atomic::Ordering::Relaxed))
@@ -532,11 +532,11 @@ impl crate::engine::RuntimeCatalogRefresh for RefreshProbe {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    async fn refresh_if_changed(
-        &self,
-        _: &crate::engine::RuntimeRegistry,
-    ) -> Result<bool, crate::core::CoreError> {
-        Ok(false)
+    fn refresh_if_changed<'a>(
+        &'a self,
+        _: &'a crate::engine::RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, crate::core::CoreError>> {
+        Box::pin(async move { Ok(false) })
     }
 }
 
@@ -1433,26 +1433,29 @@ async fn parallel_wave_overlaps_before_and_after_interceptors() {
         after: Barrier,
     }
 
-    #[async_trait]
     impl HostHook for Rendezvous {
         fn id(&self) -> &str {
             "rendezvous"
         }
 
-        async fn before(
-            &self,
+        fn before<'a>(
+            &'a self,
             _: Arc<NativeToolBeforeInput>,
-        ) -> Result<BeforeHookOutcome, HostError> {
-            self.before.wait().await;
-            Ok(BeforeHookOutcome::Continue)
+        ) -> BoxFuture<'a, Result<BeforeHookOutcome, HostError>> {
+            Box::pin(async move {
+                self.before.wait().await;
+                Ok(BeforeHookOutcome::Continue)
+            })
         }
 
-        async fn after(
-            &self,
+        fn after<'a>(
+            &'a self,
             _: Arc<NativeToolAfterInput>,
-        ) -> Result<Option<NativeToolResult>, HostError> {
-            self.after.wait().await;
-            Ok(None)
+        ) -> BoxFuture<'a, Result<Option<NativeToolResult>, HostError>> {
+            Box::pin(async move {
+                self.after.wait().await;
+                Ok(None)
+            })
         }
     }
 
@@ -1506,20 +1509,21 @@ async fn parallel_wave_overlaps_before_and_after_interceptors() {
 #[derive(Default)]
 struct AllowReadScope(std::sync::atomic::AtomicUsize);
 
-#[async_trait]
 impl crate::engine::hooks::HostHook for AllowReadScope {
     fn id(&self) -> &str {
         "allow-read-scope"
     }
 
-    async fn before(
-        &self,
+    fn before<'a>(
+        &'a self,
         _: Arc<crate::engine::hooks::NativeToolBeforeInput>,
-    ) -> Result<crate::engine::hooks::BeforeHookOutcome, HostError> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        tokio::task::yield_now().await;
-        Ok(crate::engine::hooks::BeforeHookOutcome::Grant {
-            directory: Some(".".into()),
+    ) -> BoxFuture<'a, Result<crate::engine::hooks::BeforeHookOutcome, HostError>> {
+        Box::pin(async move {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            Ok(crate::engine::hooks::BeforeHookOutcome::Grant {
+                directory: Some(".".into()),
+            })
         })
     }
 }

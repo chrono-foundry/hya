@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_backend::core::CoreError;
 use hya_backend::engine::hooks::{
     NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
@@ -821,45 +822,49 @@ impl PluginRefresh {
     }
 }
 
-#[async_trait]
 impl RuntimeCatalogRefresh for PluginRefresh {
-    async fn refresh_if_changed(&self, _runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        Ok(false)
+    fn refresh_if_changed<'a>(
+        &'a self,
+        _runtime: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move { Ok(false) })
     }
 
-    async fn refresh_scope(
-        &self,
-        runtime: &RuntimeRegistry,
-        scope: &CatalogScope,
-    ) -> Result<bool, CoreError> {
-        if *scope == CatalogScope::Global {
-            return Ok(false);
-        }
-        let key = scope.key();
-        let version = self.version.load(Ordering::SeqCst);
-        if self.published.lock().unwrap().get(&key).copied() == Some(version)
-            && runtime.scope_overlay(&key).is_some()
-        {
-            return Ok(false);
-        }
-        let probe = Arc::new(ScopeProbe::default());
-        self.processes.lock().unwrap().push(Arc::clone(&probe));
-        let mut overlay =
-            ScopeOverlay::new(support::test_catalog(&[("scoped", AgentRole::Main, &[])]));
-        overlay.plugin_sources = vec![
-            RuntimeSource::new(
-                RuntimeSourceId::plugin("project-plugin"),
-                [9; 32],
-                Arc::new(()),
-                Vec::new(),
-            )
-            .with_hooks(Arc::new(ScriptedHook::for_scope(probe))),
-        ];
-        runtime
-            .publish_scope(key.clone(), overlay)
-            .map_err(CoreError::runtime_refresh)?;
-        self.published.lock().unwrap().insert(key, version);
-        Ok(true)
+    fn refresh_scope<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+        scope: &'a CatalogScope,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            if *scope == CatalogScope::Global {
+                return Ok(false);
+            }
+            let key = scope.key();
+            let version = self.version.load(Ordering::SeqCst);
+            if self.published.lock().unwrap().get(&key).copied() == Some(version)
+                && runtime.scope_overlay(&key).is_some()
+            {
+                return Ok(false);
+            }
+            let probe = Arc::new(ScopeProbe::default());
+            self.processes.lock().unwrap().push(Arc::clone(&probe));
+            let mut overlay =
+                ScopeOverlay::new(support::test_catalog(&[("scoped", AgentRole::Main, &[])]));
+            overlay.plugin_sources = vec![
+                RuntimeSource::new(
+                    RuntimeSourceId::plugin("project-plugin"),
+                    [9; 32],
+                    Arc::new(()),
+                    Vec::new(),
+                )
+                .with_hooks(Arc::new(ScriptedHook::for_scope(probe))),
+            ];
+            runtime
+                .publish_scope(key.clone(), overlay)
+                .map_err(CoreError::runtime_refresh)?;
+            self.published.lock().unwrap().insert(key, version);
+            Ok(true)
+        })
     }
 }
 

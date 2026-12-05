@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::core::error::CoreError;
+use futures::future::BoxFuture;
 use rewrite::Initiator;
 pub use rewrite::before_round;
 pub(crate) use rewrite::before_round_cached;
@@ -224,22 +225,24 @@ fn replays_last_step_reasoning(
 }
 
 /// Where kernel events go: durable appends and live-only publishes.
-#[async_trait]
 pub trait Emit: Send + Sync {
     /// Append `events` to the session log as one batch, then publish them.
-    async fn emit(&self, session: SessionId, events: Vec<Event>) -> Result<(), CoreError>;
-    /// Commit the round's events durably before dispatching any tool.
-    async fn emit_before_tools(
-        &self,
+    fn emit<'a>(
+        &'a self,
         session: SessionId,
         events: Vec<Event>,
-    ) -> Result<(), CoreError>;
+    ) -> BoxFuture<'a, Result<(), CoreError>>;
+    /// Commit the round's events durably before dispatching any tool.
+    fn emit_before_tools<'a>(
+        &'a self,
+        session: SessionId,
+        events: Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), CoreError>>;
     /// Publish without persisting (part starts and deltas).
     fn live(&self, event: Event);
 }
 
 /// Executes one tool call and appends its `ToolResult` or `ToolError`.
-#[async_trait]
 pub(crate) trait ToolGate: Send {
     /// Open the scope covering all delegated batches of one tool step.
     fn begin_step(&mut self, _step: u32, _mixed_order: Option<Vec<ToolCallId>>) {}
@@ -250,48 +253,53 @@ pub(crate) trait ToolGate: Send {
     }
 
     /// Close the tool step and expire its grants.
-    async fn end_step(&mut self) -> Result<(), CoreError> {
-        Ok(())
+    fn end_step<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { Ok(()) })
     }
 
     /// Execute one batch of delegated calls after committing `before`.
     /// Harnesses can park approvals while running the ready partition.
-    async fn execute_step(
-        &mut self,
+    fn execute_step<'a>(
+        &'a mut self,
         calls: Vec<ToolCall>,
         before: Vec<Event>,
         last_batch: bool,
-    ) -> Result<(), CoreError>;
+    ) -> BoxFuture<'a, Result<(), CoreError>>;
 }
 
 /// What a harness supplies around the kernel's rounds: the rewrite before
 /// each round, each round's request and stream, whether a failed round is
 /// retried, and when the run stops.
-#[async_trait]
 pub(crate) trait Harness: ToolGate {
     /// Rewrite the Context before the round `projection` would send, if
     /// needed; `true` when the log changed.
-    async fn before_round(&mut self, projection: &Projection) -> Result<bool, CoreError>;
+    fn before_round<'a>(
+        &'a mut self,
+        projection: &'a Projection,
+    ) -> BoxFuture<'a, Result<bool, CoreError>>;
     /// The round's request for `view`.
-    async fn request(&mut self, view: &View<'_>) -> Result<CompletionRequest, CoreError>;
+    fn request<'a, 'b>(
+        &'a mut self,
+        view: &'a View<'b>,
+    ) -> BoxFuture<'a, Result<CompletionRequest, CoreError>>;
     /// Open `request`'s stream and name the model serving it; `None` when a
     /// cancel stopped the opening.
-    async fn open(
-        &mut self,
-        request: &mut CompletionRequest,
-    ) -> Result<Option<(BatchEventStream, ModelRef)>, CoreError>;
+    fn open<'a>(
+        &'a mut self,
+        request: &'a mut CompletionRequest,
+    ) -> BoxFuture<'a, Result<Option<(BatchEventStream, ModelRef)>, CoreError>>;
     /// Persist the digest of the composed request in the step's view.
     fn request_sha256(&mut self, request: &CompletionRequest) -> Result<String, CoreError>;
     /// Reclaim buffers after the last attempt and the kernel's request accounting.
     fn reclaim_request(&mut self, request: CompletionRequest);
     /// A round attempt failed; `true` retries it, advancing the step only if it started.
-    async fn failed(&mut self, failure: &Failure) -> Result<bool, CoreError>;
+    fn failed<'a>(&'a mut self, failure: &'a Failure) -> BoxFuture<'a, Result<bool, CoreError>>;
     /// A round attempt completed.
-    async fn collected(&mut self, round: &Round) -> Result<(), CoreError>;
+    fn collected<'a>(&'a mut self, round: &'a Round) -> BoxFuture<'a, Result<(), CoreError>>;
     /// A round ended as `Stop` or `Length` without tool calls and the run is
     /// not cancelled; `true` runs another round instead of ending (the
     /// harness has appended what that round answers).
-    async fn before_end(&mut self) -> Result<bool, CoreError>;
+    fn before_end<'a>(&'a mut self) -> BoxFuture<'a, Result<bool, CoreError>>;
     /// Whether the run ends after this round's tool calls.
     fn done(&self) -> bool;
     /// Replay policy and image-attachment capability of the live route that

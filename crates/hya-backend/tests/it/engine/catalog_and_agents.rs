@@ -22,6 +22,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use futures::stream;
 use hya_backend::core::CoreError;
 use hya_backend::engine::hooks::{
@@ -444,11 +445,15 @@ impl FnRefresh {
     }
 }
 
-#[async_trait]
 impl RuntimeCatalogRefresh for FnRefresh {
-    async fn refresh_if_changed(&self, runtime: &RuntimeRegistry) -> Result<bool, CoreError> {
-        let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        (self.f)(call, runtime)
+    fn refresh_if_changed<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.f)(call, runtime)
+        })
     }
 }
 
@@ -2352,50 +2357,54 @@ impl BundleApiProvider for ScopeAnswerApi {
 #[derive(Default)]
 struct RecordingScopeRefresh(Mutex<Vec<CatalogScope>>);
 
-#[async_trait]
 impl RuntimeCatalogRefresh for RecordingScopeRefresh {
-    async fn refresh_if_changed(&self, _: &RuntimeRegistry) -> Result<bool, CoreError> {
-        Ok(false)
+    fn refresh_if_changed<'a>(
+        &'a self,
+        _: &'a RuntimeRegistry,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move { Ok(false) })
     }
-    async fn refresh_scope(
-        &self,
-        runtime: &RuntimeRegistry,
-        scope: &CatalogScope,
-    ) -> Result<bool, CoreError> {
-        self.0.lock().unwrap().push(scope.clone());
-        if *scope == CatalogScope::Global || runtime.scope_overlay(&scope.key()).is_some() {
-            return Ok(false);
-        }
-        let mut overlay = ScopeOverlay::new(test_catalog(&[("scoped", AgentRole::Main, &[])]));
-        overlay.bundle_sources = vec![
-            RuntimeSource::new(
-                RuntimeSourceId::bundle(SCOPE_BUNDLE),
-                [7; 32],
-                Arc::new(()),
-                vec![],
-            )
-            .with_apis(
-                vec![SourceApi {
-                    id: "usage".into(),
-                    method: ApiMethod::Get,
-                    scope: ApiScope::Session,
-                    path: ApiPathTemplate::parse("/usage").unwrap(),
+    fn refresh_scope<'a>(
+        &'a self,
+        runtime: &'a RuntimeRegistry,
+        scope: &'a CatalogScope,
+    ) -> BoxFuture<'a, Result<bool, CoreError>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(scope.clone());
+            if *scope == CatalogScope::Global || runtime.scope_overlay(&scope.key()).is_some() {
+                return Ok(false);
+            }
+            let mut overlay = ScopeOverlay::new(test_catalog(&[("scoped", AgentRole::Main, &[])]));
+            overlay.bundle_sources = vec![
+                RuntimeSource::new(
+                    RuntimeSourceId::bundle(SCOPE_BUNDLE),
+                    [7; 32],
+                    Arc::new(()),
+                    vec![],
+                )
+                .with_apis(
+                    vec![SourceApi {
+                        id: "usage".into(),
+                        method: ApiMethod::Get,
+                        scope: ApiScope::Session,
+                        path: ApiPathTemplate::parse("/usage").unwrap(),
+                        description: String::new(),
+                        request_schema: None,
+                        response_schema: None,
+                    }],
+                    Arc::new(ScopeAnswerApi),
+                )
+                .with_permission_modes(vec![RuntimePermissionMode {
+                    id: "careful".into(),
+                    title: "Careful".into(),
                     description: String::new(),
-                    request_schema: None,
-                    response_schema: None,
-                }],
-                Arc::new(ScopeAnswerApi),
-            )
-            .with_permission_modes(vec![RuntimePermissionMode {
-                id: "careful".into(),
-                title: "Careful".into(),
-                description: String::new(),
-            }]),
-        ];
-        runtime
-            .publish_scope(scope.key(), overlay)
-            .map_err(CoreError::runtime_refresh)?;
-        Ok(true)
+                }]),
+            ];
+            runtime
+                .publish_scope(scope.key(), overlay)
+                .map_err(CoreError::runtime_refresh)?;
+            Ok(true)
+        })
     }
 }
 
