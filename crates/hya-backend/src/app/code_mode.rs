@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use hya_code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig, load_legacy_judge_yaml};
+use hya_code_mode::{CodeModeConfig, CodeModeTool, JudgeConfig};
 use hya_tool::Tool;
 use secrecy::SecretString;
 
 use crate::app::config::{CodeJudgeConfig, CodeMode, resolve_secret};
 
-/// Directory storing Code Mode traces, saved scripts, and optional legacy config.
+/// Directory storing Code Mode traces and saved scripts.
 #[must_use]
 pub(crate) fn config_dir(config_file: &Path) -> PathBuf {
     config_file.with_file_name("code-mode")
@@ -26,7 +26,13 @@ pub(crate) fn build_tool(
     Arc::new(CodeModeTool::new(CodeModeConfig {
         config_dir: config_dir(config_file),
         agent_run,
-        judge: Some(Arc::new(judge_source(config_file, judge))),
+        judge: judge.map(|judge| {
+            Arc::new(move || {
+                resolve_toml_judge(&judge)
+                    .map(Some)
+                    .map_err(|error| format!("{error:#}"))
+            }) as Arc<dyn Fn() -> Result<Option<JudgeConfig>, String> + Send + Sync>
+        }),
         ..CodeModeConfig::default()
     }))
 }
@@ -42,25 +48,6 @@ pub(crate) fn tool_for_mode(
     match mode {
         CodeMode::Normal => None,
         CodeMode::WithTools | CodeMode::Only => Some(build_tool(config_file, judge, agent_run)),
-    }
-}
-
-/// Resolve on each classify call so secret files and legacy YAML stay current.
-fn judge_source(
-    config_file: &Path,
-    judge: Option<CodeJudgeConfig>,
-) -> impl Fn() -> Result<Option<JudgeConfig>, String> + Send + Sync + 'static {
-    let legacy_paths = [
-        config_dir(config_file).join("config.yml"),
-        config_file
-            .with_file_name("bundles")
-            .join("hya%2Fcode-mode/config.yml"),
-    ];
-    move || match &judge {
-        Some(judge) => resolve_toml_judge(judge)
-            .map(Some)
-            .map_err(|error| format!("{error:#}")),
-        None => load_legacy_judge_yaml(&legacy_paths).map(|loaded| loaded.map(|(_, judge)| judge)),
     }
 }
 
@@ -216,30 +203,24 @@ mod tests {
     }
 
     #[test]
-    fn toml_judge_takes_precedence_and_resolves_env_on_demand() -> anyhow::Result<()> {
+    fn toml_judge_resolves_env_on_demand() -> anyhow::Result<()> {
         let mut env = EnvGuard::new();
         const KEY: &str = "HYA_TEST_CODE_JUDGE_KEY";
         env.remove(KEY);
         let directory = tempfile::tempdir()?;
         let config = directory.path().join("config.toml");
-        let legacy = config_dir(&config);
-        std::fs::create_dir(&legacy)?;
-        std::fs::write(legacy.join("config.yml"), "judge: {api_key: legacy-key}")?;
         std::fs::write(
             &config,
             format!("schema_version = 3\n[tools.code.judge]\napi_key = '{{env:{KEY}}}'\n"),
         )?;
         let settings = EngineSettings::load_at(&config)?;
-        let resolver = judge_source(
-            &settings.resolved_config_file(),
-            settings.code_judge().cloned(),
-        );
-        let Err(error) = resolver() else {
-            anyhow::bail!("missing key should fail without using legacy YAML");
+        let judge_cfg = settings.code_judge().cloned().context("judge config")?;
+        let Err(error) = resolve_toml_judge(&judge_cfg) else {
+            anyhow::bail!("missing key should fail");
         };
-        assert!(error.contains(KEY), "{error}");
+        assert!(format!("{error:#}").contains(KEY), "{error:#}");
         env.set(KEY, "toml-key");
-        let judge = resolver().map_err(anyhow::Error::msg)?.context("judge")?;
+        let judge = resolve_toml_judge(&judge_cfg)?;
         assert_eq!(judge.api_key.expose_secret(), "toml-key");
         assert_eq!(judge.endpoint, "https://api.typesafe.ai/v1/systemone");
         assert_eq!(judge.model, "jev-1.14.0");
@@ -265,83 +246,21 @@ mod tests {
                 ),
             )?;
             let settings = EngineSettings::load_at(&config)?;
-            let resolver = judge_source(&config, settings.code_judge().cloned());
+            let judge_cfg = settings.code_judge().cloned().context("judge config")?;
             for expected in ["initial", "rotated"] {
                 std::fs::write(&key, format!(" {expected}\n"))?;
-                let judge = resolver().map_err(anyhow::Error::msg)?.context("judge")?;
+                let judge = resolve_toml_judge(&judge_cfg)?;
                 assert_eq!(judge.api_key.expose_secret(), expected);
                 assert_eq!(judge.endpoint, "https://judge.example.test");
                 assert_eq!(judge.model, "custom");
                 assert_eq!(judge.timeout_ms, 25);
             }
             std::fs::write(&key, " \n")?;
-            let Err(error) = resolver() else {
+            let Err(error) = resolve_toml_judge(&judge_cfg) else {
                 anyhow::bail!("blank credential file should fail");
             };
-            assert!(error.contains("blank API key"), "{error}");
+            assert!(format!("{error:#}").contains("blank API key"), "{error:#}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn legacy_judge_paths_are_read_only_and_log_deprecation() -> anyhow::Result<()> {
-        use std::io::Write;
-
-        struct Log(Arc<Mutex<Vec<u8>>>);
-        impl Write for Log {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .write(bytes)
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let directory = tempfile::tempdir()?;
-        let config = directory.path().join("config.toml");
-        let resolver = judge_source(&config, None);
-        assert!(resolver().map_err(anyhow::Error::msg)?.is_none());
-        let primary = config_dir(&config).join("config.yml");
-        let alternate_dir = directory.path().join("bundles/hya%2Fcode-mode");
-        let alternate = alternate_dir.join("config.yml");
-        std::fs::create_dir_all(&alternate_dir)?;
-        std::fs::create_dir_all(config_dir(&config))?;
-        let bundled_yaml = "judge: {api_key: bundle-key}";
-        let primary_yaml = "judge: {api_key: primary-key}";
-        std::fs::write(&alternate, bundled_yaml)?;
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let writer = Arc::clone(&log);
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(move || Log(Arc::clone(&writer)))
-            .finish();
-        tracing::subscriber::with_default(subscriber, || -> anyhow::Result<()> {
-            let judge = resolver()
-                .map_err(anyhow::Error::msg)?
-                .context("legacy judge")?;
-            assert_eq!(judge.api_key.expose_secret(), "bundle-key");
-            std::fs::write(&primary, primary_yaml)?;
-            let judge = resolver()
-                .map_err(anyhow::Error::msg)?
-                .context("legacy judge")?;
-            assert_eq!(judge.api_key.expose_secret(), "primary-key");
-            Ok(())
-        })?;
-        let captured = log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let warning = std::str::from_utf8(&captured)?;
-        assert_eq!(warning.matches("config.yml is deprecated").count(), 2);
-        assert!(warning.contains("[tools.code.judge]"), "{warning}");
-        assert!(!warning.contains("bundle-key") && !warning.contains("primary-key"));
-        assert_eq!(std::fs::read_to_string(primary)?, primary_yaml);
-        assert_eq!(std::fs::read_to_string(alternate)?, bundled_yaml);
-        assert!(!config.exists());
         Ok(())
     }
 

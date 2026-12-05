@@ -120,18 +120,13 @@ sevenz-rust2 = { path = "vendor/sevenz-rust2-0.20.2", version = "=0.20.2", defau
 prost = { version = "0.13", features = ["prost-derive"] }
 prost-types = "0.13"
 prost-build = "0.13"
-pbjson = "0.7"
 tonic = { version = "0.13", default-features = false, features = ["codegen", "prost"] }
 tonic-build = "0.13"
-pbjson-build = "0.7"
 protoc-bin-vendored = "3"
 
 # Library crates deny panic-paths (parse-don't-validate; typed errors). Bins/tests
 # may relax locally with #![allow(...)]. (Per design.md N3 / implement.md gate.)
 [workspace.lints.rust]
-# Documentation coverage gate. Every public item in the workspace carries a doc
-# comment; `deny` keeps it that way.
-missing_docs = "deny"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"

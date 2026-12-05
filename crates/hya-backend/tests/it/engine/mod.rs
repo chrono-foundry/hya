@@ -5,7 +5,6 @@ mod support;
 mod catalog_and_agents;
 mod hooks_and_scope;
 mod kernel;
-mod perf_fanout;
 mod permissions_and_tools;
 mod reasoning_deadline_guard;
 mod retry_fallback;

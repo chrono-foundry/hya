@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::future::Future;
 #[cfg(test)]
 use std::num::NonZeroU64;
+use std::pin::Pin;
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::{future::Future, pin::Pin, ptr};
 
 use hya_domain::SessionId;
 #[cfg(test)]
@@ -14,14 +16,14 @@ use hya_native_v3_wire::{
     panic::{contain, contain_future},
     rpc::{CallError, Method, Packet, WireMessage},
 };
-
-pub(super) type HostObject = Arc<dyn std::any::Any + Send + Sync>;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::conduit::Conduits;
 use super::control::{self, Controls, Scope};
 use super::ffi;
 use super::payload::{BorrowedPayload, EncodedPayload, Payload, Slabs, bytes, discard, slice};
+
+pub(super) type HostObject = Arc<dyn std::any::Any + Send + Sync>;
 
 /// Host-owned authority for staging an extension event and its commit receipt.
 pub type EventStager = dyn Fn(
@@ -46,6 +48,17 @@ pub struct CallOptions {
     pub budget_ns: u64,
     /// Authority minted by the host for the call, or zero.
     pub context_token: ffi::Handle,
+}
+
+pub(super) fn call_opts(interface_id: u32, method_id: u32, encoding: u32) -> CallOptions {
+    CallOptions {
+        interface_id,
+        method_id,
+        encoding,
+        deadline_mono_ns: 0,
+        budget_ns: 0,
+        context_token: 0,
+    }
 }
 
 /// A terminal reply. Status detail uses the original call's encoding.
@@ -74,34 +87,28 @@ impl Reply {
             },
         }
     }
-
     pub(super) fn internal(message: String) -> Self {
         Self {
             message,
             ..Self::status(ffi::STATUS_INTERNAL)
         }
     }
-
-    fn status(code: ffi::StatusCode) -> Self {
+    pub(super) fn status(code: ffi::StatusCode) -> Self {
         Self::new(code, Vec::new())
     }
 }
 
 impl From<Result<Payload, CallError>> for Reply {
-    fn from(result: Result<Payload, CallError>) -> Self {
-        match result {
+    fn from(res: Result<Payload, CallError>) -> Self {
+        match res {
             Ok(payload) => Self {
                 payload,
                 ..Self::status(ffi::STATUS_OK)
             },
-            Err(CallError {
-                code,
-                message,
-                detail,
-            }) => Self {
-                code,
-                message,
-                detail,
+            Err(e) => Self {
+                code: e.code,
+                message: e.message,
+                detail: e.detail,
                 payload: Payload::default(),
             },
         }
@@ -109,14 +116,14 @@ impl From<Result<Payload, CallError>> for Reply {
 }
 
 impl From<Reply> for Result<Payload, CallError> {
-    fn from(reply: Reply) -> Self {
-        if reply.code == ffi::STATUS_OK {
-            Ok(reply.payload)
+    fn from(r: Reply) -> Self {
+        if r.code == ffi::STATUS_OK {
+            Ok(r.payload)
         } else {
             Err(CallError {
-                code: reply.code,
-                message: reply.message,
-                detail: reply.detail,
+                code: r.code,
+                message: r.message,
+                detail: r.detail,
             })
         }
     }
@@ -136,24 +143,21 @@ pub struct Frame {
     pub payload: Payload,
 }
 
+#[cfg(test)]
 impl Frame {
-    /// Decode a received counted stream batch using the call encoding.
-    #[cfg(test)]
     pub(crate) fn decode<M: WireMessage>(
         self,
-        encoding: u32,
+        enc: u32,
     ) -> Result<FrameBatch<M, super::Attachment>, CallError> {
         let items = NonZeroU64::new(self.item_count).ok_or(ffi::STATUS_INVALID_ARGUMENT)?;
         FrameBatch {
             items,
             packet: self.payload,
         }
-        .decode(encoding)
+        .decode(enc)
     }
 }
 
-/// Runs on the host executor after FFI admission. Implementations must await
-/// their call-local work before returning the terminal reply.
 pub(crate) type HostDispatch =
     dyn Fn(Incoming, Payload) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync;
 
@@ -179,10 +183,8 @@ struct Callback {
     frame: Option<FrameCallback>,
 }
 
-// SAFETY: v3 lenders keep user live through terminal completion and callbacks
-// can run on any thread. Incoming serializes all uses of user per call.
+// SAFETY: v3 lenders keep user live through terminal completion; Incoming serializes uses per call.
 unsafe impl Send for Callback {}
-// SAFETY: Same invariant as Send.
 unsafe impl Sync for Callback {}
 
 impl Callback {
@@ -193,8 +195,8 @@ impl Callback {
             message: bytes(reply.message.as_bytes()),
             detail: bytes(&reply.detail),
         };
-        let (message, attachments) = match &encoded {
-            Ok(payload) => (payload.message(), payload.attachments()),
+        let (msg, att) = match &encoded {
+            Ok(p) => (p.message(), p.attachments()),
             Err(_) => (
                 super::payload::EMPTY,
                 ffi::Attachments {
@@ -204,7 +206,7 @@ impl Callback {
             ),
         };
         // SAFETY: terminal ownership of user is transferred exactly once.
-        unsafe { (self.complete)(self.user, id, &status, message, &attachments) };
+        unsafe { (self.complete)(self.user, id, &status, msg, &att) };
     }
 }
 
@@ -238,83 +240,77 @@ pub struct Incoming {
 
 impl InboundCall {
     fn cancel(&self) {
-        let mut state = lock(&self.state);
-        if !state.terminal && !state.cancelled {
-            state.cancelled = true;
+        let mut st = lock(&self.state);
+        if !st.terminal && !st.cancelled {
+            st.cancelled = true;
             self.changed.notify_waiters();
         }
     }
-
     fn grant(&self, credits: u64) -> ffi::StatusCode {
-        let mut state = lock(&self.state);
-        if state.terminal {
+        let mut st = lock(&self.state);
+        if st.terminal {
             return ffi::STATUS_NOT_FOUND;
         }
-        if state.cancelled {
+        if st.cancelled {
             return ffi::STATUS_CANCELLED;
         }
         if !matches!(self.callback.frame, Some(FrameCallback::Counted(_))) {
             return ffi::STATUS_FAILED_PRECONDITION;
         }
-        let Some(total) = state.remaining.checked_add(credits) else {
+        let Some(total) = st.remaining.checked_add(credits) else {
             return ffi::STATUS_OUT_OF_RANGE;
         };
-        state.remaining = total;
+        st.remaining = total;
         self.changed.notify_waiters();
         ffi::STATUS_OK
     }
 }
 
 impl Incoming {
-    /// Call ID chosen by the bundle.
     pub(crate) fn call_id(&self) -> u64 {
         self.inner.id
     }
 
     pub(super) fn start_event_conduit<F, Fut>(
         &self,
-        config: ffi::ConduitConfig,
+        cfg: ffi::ConduitConfig,
         produce: F,
     ) -> Result<ffi::ConduitHandle, ffi::StatusCode>
     where
         F: FnOnce(super::Conduit) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let mut state = lock(&self.inner.state);
-        if state.cancelled || state.terminal {
+        let mut st = lock(&self.inner.state);
+        if st.cancelled || st.terminal {
             return Err(ffi::STATUS_CANCELLED);
         }
         let id = self
             .endpoint
             .conduits
-            .spawn_host(config, &self.endpoint.runtime, produce)?;
-        state.provisional_conduits.push(id);
+            .spawn_host(cfg, &self.endpoint.runtime, produce)?;
+        st.provisional_conduits.push(id);
         Ok(id)
     }
 
     pub(super) fn require_counted(&self) -> Result<(), CallError> {
-        if matches!(self.inner.callback.frame, Some(FrameCallback::Counted(_))) {
-            Ok(())
-        } else {
-            Err(ffi::STATUS_FAILED_PRECONDITION.into())
-        }
+        matches!(self.inner.callback.frame, Some(FrameCallback::Counted(_)))
+            .then_some(())
+            .ok_or_else(|| ffi::STATUS_FAILED_PRECONDITION.into())
     }
 
     pub(super) async fn wait_for_frame_credit(&self) -> Result<(), CallError> {
         self.require_counted()?;
-        loop {
-            let changed = self.inner.changed.notified();
-            {
-                let state = lock(&self.inner.state);
-                if state.cancelled || state.terminal {
-                    return Err(ffi::STATUS_CANCELLED.into());
-                }
-                if state.remaining != 0 {
-                    return Ok(());
-                }
+        wait_notify(&self.inner.changed, || {
+            let st = lock(&self.inner.state);
+            if st.cancelled || st.terminal {
+                Some(Err(ffi::STATUS_CANCELLED.into()))
+            } else if st.remaining != 0 {
+                Some(Ok(()))
+            } else {
+                None
             }
-            changed.await;
-        }
+        })
+        .await
     }
 
     pub(super) fn event_stager(
@@ -333,14 +329,14 @@ impl Incoming {
         let scopes = lock(&self.endpoint.controls.scopes);
         let scope = scopes.get(&token).ok_or(ffi::STATUS_PERMISSION_DENIED)?;
         let stage = scope.stage.clone().ok_or(ffi::STATUS_PERMISSION_DENIED)?;
-        let active = scope.tool.as_ref().map(|tool| tool.active()).transpose()?;
+        let active = scope.tool.as_ref().map(|t| t.active()).transpose()?;
         Ok((stage, active))
     }
 
-    pub(super) fn tool_scope(&self) -> Result<Arc<super::tool::ToolScope>, CallError> {
+    pub(super) fn tool_scope(&self) -> Result<Arc<super::exports::ToolScope>, CallError> {
         lock(&self.endpoint.controls.scopes)
             .get(&self.options.context_token)
-            .and_then(|scope| scope.tool.clone())
+            .and_then(|s| s.tool.clone())
             .ok_or_else(|| ffi::STATUS_PERMISSION_DENIED.into())
     }
 
@@ -348,7 +344,7 @@ impl Incoming {
         self.endpoint
             .peer
             .get()
-            .filter(|peer| peer.exports.contains(&(interface, handle)))
+            .filter(|p| p.exports.contains(&(interface, handle)))
             .ok_or_else(|| ffi::STATUS_NOT_FOUND.into())
     }
 
@@ -356,52 +352,39 @@ impl Incoming {
         self.inner.handles.remove(id);
     }
 
-    /// Export an object for a successful terminal reply. An unsuccessful
-    /// call reclaims the handle. Frame payloads cannot publish these handles.
     pub(crate) fn export_handle(&self, object: HostObject) -> Option<HandleIdentity> {
-        let mut state = lock(&self.inner.state);
-        if state.cancelled || state.terminal {
+        let mut st = lock(&self.inner.state);
+        if st.cancelled || st.terminal {
             return None;
         }
-        let identity = self.inner.handles.insert(object)?;
-        state.provisional.push(identity.handle_id);
-        Some(identity)
+        let id = self.inner.handles.insert(object)?;
+        st.provisional.push(id.handle_id);
+        Some(id)
     }
 
-    /// Resolve a host-owned object. A live Arc stays valid across peer release.
     pub(crate) fn host_handle(&self, id: ffi::Handle) -> Option<HostObject> {
         self.inner.handles.get(id)
     }
 
-    /// Wait for advisory cancellation. The handler is responsible for ending
-    /// its work and returning so the request and callback can be released.
+    /// Wait for advisory cancellation.
     pub async fn cancelled(&self) {
-        loop {
-            let changed = self.inner.changed.notified();
-            let res = {
-                let state = lock(&self.inner.state);
-                state.cancelled || state.terminal
-            };
-            if res {
-                return;
-            }
-            changed.await;
-        }
+        wait_notify(&self.inner.changed, || {
+            let st = lock(&self.inner.state);
+            (st.cancelled || st.terminal).then_some(())
+        })
+        .await;
     }
 
-    /// Encode and send a batch after the caller grants its item credits.
     #[cfg(test)]
     pub(crate) async fn send_typed_frame<M: WireMessage>(
         &self,
         batch: FrameBatch<M, super::Attachment>,
     ) -> Result<(), CallError> {
-        let batch = batch.encode(self.options.encoding)?;
-        self.send_frame(batch.items.get(), batch.packet).await?;
+        let b = batch.encode(self.options.encoding)?;
+        self.send_frame(b.items.get(), b.packet).await?;
         Ok(())
     }
 
-    /// Wait for enough item credits, then deliver one frame batch. Errors are
-    /// C status codes. A rejected batch never invokes the callback.
     pub(crate) async fn send_frame(
         &self,
         item_count: u64,
@@ -417,30 +400,29 @@ impl Incoming {
             let changed = self.inner.changed.notified();
             let delivery = self.inner.delivery.lock().await;
             {
-                let mut state = lock(&self.inner.state);
-                if state.cancelled || state.terminal {
+                let mut st = lock(&self.inner.state);
+                if st.cancelled || st.terminal {
                     return Err(ffi::STATUS_CANCELLED);
                 }
                 let left = match frame {
-                    FrameCallback::Legacy(_) => Some(state.remaining),
-                    FrameCallback::Counted(_) => state.remaining.checked_sub(item_count),
+                    FrameCallback::Legacy(_) => Some(st.remaining),
+                    FrameCallback::Counted(_) => st.remaining.checked_sub(item_count),
                 };
                 if let Some(left) = left {
                     let encoded = EncodedPayload::new(payload, &self.inner.slabs)?;
-                    state.remaining = left;
-                    drop(state);
-                    let user = self.inner.callback.user;
-                    let id = self.call_id();
-                    let message = encoded.message();
-                    let attachments = encoded.attachments();
-                    // SAFETY: delivery excludes other frames and completion. The
-                    // frame admission above linearizes against cancellation.
+                    st.remaining = left;
+                    drop(st);
+                    let (user, id, msg, att) = (
+                        self.inner.callback.user,
+                        self.call_id(),
+                        encoded.message(),
+                        encoded.attachments(),
+                    );
+                    // SAFETY: delivery excludes other frames and completion.
                     unsafe {
                         match frame {
-                            FrameCallback::Legacy(cb) => cb(user, id, message, &attachments),
-                            FrameCallback::Counted(cb) => {
-                                cb(user, id, message, &attachments, item_count)
-                            }
+                            FrameCallback::Legacy(cb) => cb(user, id, msg, &att),
+                            FrameCallback::Counted(cb) => cb(user, id, msg, &att, item_count),
                         }
                     }
                     return Ok(());
@@ -451,42 +433,40 @@ impl Incoming {
         }
     }
 
-    async fn complete(&self, mut reply: Reply, endpoint: &Inbound) {
+    async fn complete(&self, mut reply: Reply, ep: &Inbound) {
         let _delivery = self.inner.delivery.lock().await;
-        let (provisional, provisional_conduits) = {
-            let mut state = lock(&self.inner.state);
-            state.terminal = true;
-            if state.cancelled && reply.code != ffi::STATUS_INTERNAL {
+        let (provisional, conduits) = {
+            let mut st = lock(&self.inner.state);
+            st.terminal = true;
+            if st.cancelled && reply.code != ffi::STATUS_INTERNAL {
                 reply = Reply::status(ffi::STATUS_CANCELLED);
             }
             (
-                std::mem::take(&mut state.provisional),
-                std::mem::take(&mut state.provisional_conduits),
+                std::mem::take(&mut st.provisional),
+                std::mem::take(&mut st.provisional_conduits),
             )
         };
         if reply.code != ffi::STATUS_OK {
-            for id in provisional_conduits {
-                let _ = endpoint.conduits.close(id);
+            for id in conduits {
+                let _ = ep.conduits.close(id);
             }
-        }
-        if reply.code != ffi::STATUS_OK && !provisional.is_empty() {
-            let handles = Arc::clone(&self.inner.handles);
-            let bundle_id = Arc::clone(&endpoint.bundle_id);
-            let error = endpoint
-                .runtime
-                .spawn_blocking(move || {
-                    let mut error = None;
-                    for id in provisional {
-                        if let Err(message) = contain(&bundle_id, || drop(handles.remove(id))) {
-                            error = Some(message);
-                        }
-                    }
-                    error
-                })
-                .await
-                .unwrap_or_else(|_| unreachable!("the host executor stays live"));
-            if let Some(message) = error {
-                reply = Reply::internal(message);
+            if !provisional.is_empty() {
+                let (handles, bundle_id) =
+                    (Arc::clone(&self.inner.handles), Arc::clone(&ep.bundle_id));
+                let err = ep
+                    .runtime
+                    .spawn_blocking(move || {
+                        provisional.into_iter().fold(None, |acc, id| {
+                            contain(&bundle_id, || drop(handles.remove(id)))
+                                .err()
+                                .or(acc)
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| unreachable!("the host executor stays live"));
+                if let Some(msg) = err {
+                    reply = Reply::internal(msg);
+                }
             }
         }
         self.inner.changed.notify_waiters();
@@ -537,84 +517,67 @@ impl Inbound {
             peer: OnceLock::new(),
         }
     }
-
     pub(super) fn attach_peer(&self, peer: ReversePeer) {
         assert!(self.peer.set(peer).is_ok(), "inbound peer attaches once");
     }
-
     pub(super) fn activate(
         &self,
         dispatch: Option<Arc<HostDispatch>>,
         grants: HashSet<u32>,
         encodings: Vec<i32>,
     ) {
-        let mut state = lock(&self.state);
-        state.accepting = true;
-        state.dispatch = dispatch;
-        state.grants = grants;
-        state.encodings = encodings;
+        let mut st = lock(&self.state);
+        (st.accepting, st.dispatch, st.grants, st.encodings) = (true, dispatch, grants, encodings);
     }
-
     pub(super) fn clear_dispatch(&self) {
-        let dispatch = lock(&self.state).dispatch.take();
-        drop(dispatch);
+        drop(lock(&self.state).dispatch.take());
     }
-
     fn admit(
         &self,
         id: u64,
-        options: CallOptions,
+        opts: CallOptions,
         call: Arc<InboundCall>,
     ) -> Result<Arc<HostDispatch>, ffi::StatusCode> {
-        let mut state = lock(&self.state);
-        if !state.accepting {
+        let mut st = lock(&self.state);
+        if !st.accepting {
             return Err(ffi::STATUS_UNAVAILABLE);
         }
-        if !state.encodings.contains(&(options.encoding as i32)) {
+        if !st.encodings.contains(&(opts.encoding as i32)) {
             return Err(ffi::STATUS_INVALID_ARGUMENT);
         }
-        let dispatch = state
+        let d = st
             .dispatch
             .as_ref()
-            .filter(|_| state.grants.contains(&options.interface_id))
+            .filter(|_| st.grants.contains(&opts.interface_id))
             .cloned()
             .ok_or(ffi::STATUS_UNIMPLEMENTED)?;
-        if state.active.contains_key(&id) {
+        if st.active.contains_key(&id) {
             return Err(ffi::STATUS_ALREADY_EXISTS);
         }
-        state.active.insert(id, call);
-        Ok(dispatch)
+        st.active.insert(id, call);
+        Ok(d)
     }
-
     pub(super) fn cancel(&self, id: u64) {
-        if let Some(call) = lock(&self.state).active.get(&id) {
-            call.cancel();
+        if let Some(c) = lock(&self.state).active.get(&id) {
+            c.cancel();
         }
     }
-
     pub(super) fn grant(&self, id: u64, credits: u64) -> ffi::StatusCode {
         lock(&self.state)
             .active
             .get(&id)
-            .map_or(ffi::STATUS_NOT_FOUND, |call| call.grant(credits))
+            .map_or(ffi::STATUS_NOT_FOUND, |c| c.grant(credits))
     }
-
     pub(super) fn close(&self) {
-        let mut state = lock(&self.state);
-        state.accepting = false;
-        for call in state.active.values() {
-            call.cancel();
-        }
+        let mut st = lock(&self.state);
+        st.accepting = false;
+        st.active.values().for_each(|c| c.cancel());
     }
-
     pub(super) async fn drained(&self) {
-        loop {
-            let changed = self.changed.notified();
-            if lock(&self.state).active.is_empty() {
-                return;
-            }
-            changed.await;
-        }
+        wait_notify(&self.changed, || {
+            lock(&self.state).active.is_empty().then_some(())
+        })
+        .await;
     }
 
     pub(super) unsafe fn invoke(
@@ -625,7 +588,7 @@ impl Inbound {
         frame: Option<FrameCallback>,
         out_cancel: *mut ffi::Cancel,
     ) {
-        let callback = Callback {
+        let cb = Callback {
             complete,
             user,
             frame,
@@ -636,81 +599,74 @@ impl Inbound {
         if header.is_null()
             || (unsafe { (*header).struct_size } as usize) < ffi::CALL_HEADER_V3_0_SIZE
         {
-            callback.complete(0, Reply::status(ffi::STATUS_INVALID_ARGUMENT), &self.slabs);
+            cb.complete(0, Reply::status(ffi::STATUS_INVALID_ARGUMENT), &self.slabs);
             return;
         }
-        // Copy the fixed prefix. The header itself need only live through invoke.
-        let header = unsafe { header.read() };
-        let options = CallOptions {
-            interface_id: header.interface_id,
-            method_id: header.method_id,
-            encoding: header.encoding,
-            deadline_mono_ns: header.deadline_mono_ns,
-            budget_ns: header.budget_ns,
-            context_token: header.context_token,
+        let h = unsafe { header.read() };
+        let opts = CallOptions {
+            interface_id: h.interface_id,
+            method_id: h.method_id,
+            encoding: h.encoding,
+            deadline_mono_ns: h.deadline_mono_ns,
+            budget_ns: h.budget_ns,
+            context_token: h.context_token,
         };
-        let id = header.call_id;
-        if id == 0
-            || !matches!(
-                header.encoding,
-                ffi::ENCODING_PROTOBUF | ffi::ENCODING_PROTOJSON
-            )
-        {
-            unsafe { discard(header.attachments, &self.slabs) };
-            callback.complete(id, Reply::status(ffi::STATUS_INVALID_ARGUMENT), &self.slabs);
+        let id = h.call_id;
+        if id == 0 || !matches!(h.encoding, ffi::ENCODING_PROTOBUF | ffi::ENCODING_PROTOJSON) {
+            unsafe { discard(h.attachments, &self.slabs) };
+            cb.complete(id, Reply::status(ffi::STATUS_INVALID_ARGUMENT), &self.slabs);
             return;
         }
-        let request = BorrowedPayload(header.request, header.attachments);
+        let req = BorrowedPayload(h.request, h.attachments);
         let inner = Arc::new(InboundCall {
             id,
-            callback,
+            callback: cb,
             state: Mutex::default(),
             changed: Notify::new(),
             delivery: tokio::sync::Mutex::new(()),
             slabs: Arc::clone(&self.slabs),
             handles: Arc::clone(&self.handles),
         });
-        let dispatch = match self.admit(id, options, Arc::clone(&inner)) {
-            Ok(dispatch) => dispatch,
+        let dispatch = match self.admit(id, opts, Arc::clone(&inner)) {
+            Ok(d) => d,
             Err(code) => {
-                unsafe { discard(header.attachments, &self.slabs) };
-                callback.complete(id, Reply::status(code), &self.slabs);
+                unsafe { discard(h.attachments, &self.slabs) };
+                cb.complete(id, Reply::status(code), &self.slabs);
                 return;
             }
         };
         if !out_cancel.is_null() {
             unsafe { out_cancel.write(id) };
         }
-        let endpoint = Arc::clone(self);
+        let ep = Arc::clone(self);
         self.runtime.spawn(async move {
             let call = Incoming {
-                options,
+                options: opts,
                 inner,
-                endpoint: Arc::clone(&endpoint),
+                endpoint: Arc::clone(&ep),
             };
-            let run = lock(&endpoint.controls.scopes)
-                .get(&options.context_token)
-                .map(|scope| scope.run)
+            let run = lock(&ep.controls.scopes)
+                .get(&opts.context_token)
+                .map(|s| s.run)
                 .unwrap_or_else(hya_tool::deadline::current);
             let reply = control::RUN
                 .scope(
                     run,
-                    contain_future(&endpoint.bundle_id, async {
-                        // SAFETY: the peer lends this request until the terminal callback.
-                        let Some(payload) = (unsafe { request.receive(&endpoint.slabs) }) else {
+                    contain_future(&ep.bundle_id, async {
+                        let Some(p) = (unsafe { req.receive(&ep.slabs) }) else {
                             return Reply::status(ffi::STATUS_INVALID_ARGUMENT);
                         };
-                        dispatch(call.clone(), payload).await
+                        dispatch(call.clone(), p).await
                     }),
                 )
                 .await
-                .unwrap_or_else(|message| {
-                    endpoint.conduits.close_all();
-                    Reply::internal(message)
+                .unwrap_or_else(|msg| {
+                    ep.conduits.close_all();
+                    Reply::internal(msg)
                 });
-            call.complete(reply, &endpoint).await;
-            lock(&endpoint.state).active.remove(&id);
-            endpoint.changed.notify_waiters();
+            call.complete(reply, &ep).await;
+            lock(&ep.state).active.remove(&id);
+            ep.changed.notify_waiters();
         });
     }
 }
@@ -725,23 +681,15 @@ pub(super) struct ReversePeer {
 impl ReversePeer {
     pub(super) fn invoke<I: WireMessage, O: WireMessage>(
         &self,
-        method: Method<I, O>,
-        mut options: CallOptions,
-        packet: Packet<I, super::Attachment>,
+        m: Method<I, O>,
+        mut opts: CallOptions,
+        pkt: Packet<I, super::Attachment>,
         session: Option<SessionId>,
     ) -> Result<(Arc<Outbound>, Call), CallError> {
-        options.interface_id = method.id.interface;
-        options.method_id = method.id.method;
-        let outbound = self.outbound.upgrade().ok_or(ffi::STATUS_UNAVAILABLE)?;
-        let payload = packet.encode(options.encoding)?;
-        let call = outbound.invoke(
-            options,
-            payload,
-            None,
-            session.map(|session| (session, None)),
-            false,
-        )?;
-        Ok((outbound, call))
+        (opts.interface_id, opts.method_id) = (m.id.interface, m.id.method);
+        let out = self.outbound.upgrade().ok_or(ffi::STATUS_UNAVAILABLE)?;
+        let call = out.invoke(opts, pkt.encode(opts.encoding)?, None, session, false)?;
+        Ok((out, call))
     }
 }
 
@@ -759,7 +707,7 @@ struct OutboundState {
 }
 
 pub(super) struct Outbound {
-    pub(super) tool_metrics: super::tool::batch::Metrics,
+    pub(super) tool_metrics: super::exports::Metrics,
     pub(super) conduits: Arc<Conduits>,
     table: ffi::BundleTable,
     call: ffi::CallFn,
@@ -771,14 +719,11 @@ pub(super) struct Outbound {
     pub(super) controls: Arc<Controls>,
 }
 
-// SAFETY: the bundle table is immutable and usable across threads. The
-// generation shuts native calls down before disposing of the table context.
+// SAFETY: bundle table is immutable and valid until generation shutdown finishes.
 unsafe impl Send for Outbound {}
-// SAFETY: Same invariant as Send.
 unsafe impl Sync for Outbound {}
 
-/// A started invocation. Dropping the waiter leaves request storage with the
-/// terminal callback. Use the client to signal cancellation.
+/// A started invocation. Dropping the waiter leaves request storage with the terminal callback.
 pub struct Call {
     id: u64,
     result: oneshot::Receiver<Reply>,
@@ -790,14 +735,11 @@ impl Call {
     pub fn id(&self) -> u64 {
         self.id
     }
-
     /// Await the terminal reply.
     pub async fn wait(mut self) -> Reply {
         self.wait_ref().await
     }
-
-    /// Wait without consuming the handle. The waiter may be dropped before
-    /// completion so the caller can signal cancellation and resume waiting.
+    /// Wait without consuming the handle.
     pub async fn wait_ref(&mut self) -> Reply {
         (&mut self.result)
             .await
@@ -805,17 +747,13 @@ impl Call {
     }
     /// Signal cancellation and wait for the peer to release call-local work.
     pub async fn wait_cancellable(self, cancel: &tokio_util::sync::CancellationToken) -> Reply {
-        let owner = self.owner.clone();
-        let id = self.id;
+        let (owner, id) = (self.owner.clone(), self.id);
         let wait = self.wait();
         tokio::pin!(wait);
         tokio::select! {
             biased;
             reply = &mut wait => reply,
-            () = cancel.cancelled() => {
-                owner.cancel(id);
-                wait.await
-            }
+            () = cancel.cancelled() => { owner.cancel(id); wait.await }
         }
     }
 }
@@ -841,7 +779,7 @@ enum Delivery {
 
 static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
 
-#[allow(deprecated)] // Keep the workspace MSRV.
+#[allow(deprecated)]
 pub(super) fn next_call_id() -> Option<u64> {
     NEXT_CALL
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -875,53 +813,35 @@ impl Outbound {
 
     pub(super) fn invoke(
         self: &Arc<Self>,
-        options: CallOptions,
+        opts: CallOptions,
         payload: Payload,
         frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
-        session: Option<(SessionId, Option<Arc<EventStager>>)>,
-        teardown: bool,
-    ) -> Result<Call, ffi::StatusCode> {
-        self.invoke_with(options, |_| Ok(payload), frame, session, teardown)
-    }
-
-    pub(super) fn invoke_with(
-        self: &Arc<Self>,
-        options: CallOptions,
-        payload: impl FnOnce(u64) -> Result<Payload, ffi::StatusCode>,
-        frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
-        session: Option<(SessionId, Option<Arc<EventStager>>)>,
+        session: Option<SessionId>,
         teardown: bool,
     ) -> Result<Call, ffi::StatusCode> {
         let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
-        let payload = payload(id)?;
-        self.invoke_scoped(
-            id,
-            options,
-            payload,
-            frame,
-            session.map(|(session, stage)| Scope {
-                session: Some(session),
-                stage,
-                tool: None,
-                run: None,
-                deadline_mono_ns: 0,
-            }),
-            teardown,
-        )
+        let scope = session.map(|s| Scope {
+            session: Some(s),
+            stage: None,
+            tool: None,
+            run: None,
+            deadline_mono_ns: 0,
+        });
+        self.invoke_scoped(id, opts, payload, frame, scope, teardown)
     }
 
     pub(super) fn invoke_scoped(
         self: &Arc<Self>,
         id: u64,
-        mut options: CallOptions,
+        mut opts: CallOptions,
         payload: Payload,
         frame: Option<Box<dyn Fn(Frame) + Send + Sync>>,
         scope: Option<Scope>,
         teardown: bool,
     ) -> Result<Call, ffi::StatusCode> {
         let request = {
-            let mut state = lock(&self.state);
-            if !state.callable || (!state.accepting && !teardown) {
+            let mut st = lock(&self.state);
+            if !st.callable || (!st.accepting && !teardown) {
                 return Err(ffi::STATUS_UNAVAILABLE);
             }
             if frame.is_some()
@@ -931,8 +851,8 @@ impl Outbound {
             {
                 return Err(ffi::STATUS_UNIMPLEMENTED);
             }
-            let request = EncodedPayload::new(payload, &self.slabs)?;
-            state.active.insert(
+            let req = EncodedPayload::new(payload, &self.slabs)?;
+            st.active.insert(
                 id,
                 Pending {
                     returned: false,
@@ -941,62 +861,56 @@ impl Outbound {
                     cancelled: false,
                 },
             );
-            request
+            req
         };
         let run = control::current_run();
-        control::apply_run(&mut options, run);
-        let scope = scope.map(|mut scope| {
-            options.context_token = id;
-            scope.run = run;
-            scope.deadline_mono_ns = options.deadline_mono_ns;
-            lock(&self.controls.scopes).insert(id, scope);
+        control::apply_run(&mut opts, run);
+        let scope = scope.map(|mut s| {
+            opts.context_token = id;
+            (s.run, s.deadline_mono_ns) = (run, opts.deadline_mono_ns);
+            lock(&self.controls.scopes).insert(id, s);
             id
         });
         let (reply, result) = oneshot::channel();
         let frame_cb = frame.as_ref().map(|_| outbound_frame as ffi::FrameBatchFn);
-        let sink = if let Some(frame) = frame {
-            let (send, mut receive) = mpsc::unbounded_channel();
+        let sink = if let Some(mut handler) = frame {
+            let (send, mut recv) = mpsc::unbounded_channel();
             let owner = Arc::clone(self);
             self.runtime.spawn(async move {
-                let mut handler = frame;
                 let mut failure = None;
-                while let Some(event) = receive.recv().await {
-                    match event {
-                        Delivery::Frame(frame) if failure.is_none() => {
-                            let bundle_id = Arc::clone(&owner.bundle_id);
-                            // Consumer code can block. Keep it off both async pools.
-                            let (returned, result) = owner
+                while let Some(ev) = recv.recv().await {
+                    match ev {
+                        Delivery::Frame(f) if failure.is_none() => {
+                            let bid = Arc::clone(&owner.bundle_id);
+                            let (h, res) = owner
                                 .runtime
                                 .spawn_blocking(move || {
-                                    let result = contain(&bundle_id, || handler(frame));
-                                    (handler, result)
+                                    let r = contain(&bid, || handler(f));
+                                    (handler, r)
                                 })
                                 .await
                                 .unwrap_or_else(|_| unreachable!("the host executor stays live"));
-                            handler = returned;
-                            failure = result.err();
+                            handler = h;
+                            failure = res.err();
                             if failure.is_some() {
                                 owner.conduits.close_all();
                                 owner.cancel(id);
                             }
                         }
                         Delivery::Frame(_) => {}
-                        Delivery::Terminal(terminal) => {
-                            let bundle_id = Arc::clone(&owner.bundle_id);
-                            let cleanup = owner
+                        Delivery::Terminal(term) => {
+                            let bid = Arc::clone(&owner.bundle_id);
+                            let clean = owner
                                 .runtime
-                                .spawn_blocking(move || contain(&bundle_id, || drop(handler)))
+                                .spawn_blocking(move || contain(&bid, || drop(handler)))
                                 .await
                                 .unwrap_or_else(|_| unreachable!("the host executor stays live"));
-                            let terminal =
-                                failure
-                                    .or_else(|| cleanup.err())
-                                    .map_or(terminal, |message| {
-                                        owner.conduits.close_all();
-                                        Reply::internal(message)
-                                    });
+                            let term = failure.or_else(|| clean.err()).map_or(term, |m| {
+                                owner.conduits.close_all();
+                                Reply::internal(m)
+                            });
                             owner.completed(id);
-                            let _ = reply.send(terminal);
+                            let _ = reply.send(term);
                             break;
                         }
                     }
@@ -1017,28 +931,25 @@ impl Outbound {
         let header = ffi::CallHeader {
             struct_size: size_of::<ffi::CallHeader>() as u32,
             call_id: id,
-            interface_id: options.interface_id,
-            method_id: options.method_id,
-            encoding: options.encoding,
-            deadline_mono_ns: options.deadline_mono_ns,
-            budget_ns: options.budget_ns,
-            context_token: options.context_token,
+            interface_id: opts.interface_id,
+            method_id: opts.method_id,
+            encoding: opts.encoding,
+            deadline_mono_ns: opts.deadline_mono_ns,
+            budget_ns: opts.budget_ns,
+            context_token: opts.context_token,
             request: call.request.message(),
             attachments: call.request.attachments(),
         };
-        // The callback owns a reference irrespective of the waiter's lifetime.
         let user = Arc::into_raw(Arc::clone(&call)).cast_mut().cast();
-        // SAFETY: the table was negotiated and this call is registered until
-        // both invoke returns and the terminal callback finishes. The header
-        // can be borrowed only through invoke, and its slices live on the Arc.
         let mut cancel = 0;
+        // SAFETY: negotiated table stays live through completion; request buffers live on Arc.
         unsafe {
-            if let Some(invoke) = self
+            if let Some(inv) = self
                 .table
                 .invoke
                 .filter(|_| self.table.cancel_call.is_some())
             {
-                invoke(self.table.ctx, &header, outbound_complete, user, frame_cb);
+                inv(self.table.ctx, &header, outbound_complete, user, frame_cb);
             } else {
                 (self.call)(
                     self.table.ctx,
@@ -1049,16 +960,15 @@ impl Outbound {
                     &mut cancel,
                 );
             }
-        };
-        let mut state = lock(&self.state);
-        if let Some(pending) = state.active.get_mut(&id) {
-            pending.returned = true;
-            pending.cancel_token = cancel;
-            if pending.completed {
-                state.active.remove(&id);
+        }
+        let mut st = lock(&self.state);
+        if let Some(p) = st.active.get_mut(&id) {
+            (p.returned, p.cancel_token) = (true, cancel);
+            if p.completed {
+                st.active.remove(&id);
                 self.changed.notify_waiters();
-            } else if pending.cancelled {
-                self.signal_cancel(id, pending.cancel_token);
+            } else if p.cancelled {
+                self.signal_cancel(id, p.cancel_token);
             }
         }
         Ok(Call {
@@ -1069,79 +979,75 @@ impl Outbound {
     }
 
     fn completed(&self, id: u64) {
-        let mut state = lock(&self.state);
-        if let Some(pending) = state.active.get_mut(&id) {
-            pending.completed = true;
-            if pending.returned {
-                state.active.remove(&id);
+        let mut st = lock(&self.state);
+        if let Some(p) = st.active.get_mut(&id) {
+            p.completed = true;
+            if p.returned {
+                st.active.remove(&id);
                 self.changed.notify_waiters();
             }
         }
     }
 
     fn signal_cancel(&self, id: u64, token: ffi::Cancel) {
-        // Called with the state lock held. Cancel is a nonblocking signal and
-        // the foreign implementation cannot invoke callbacks inline.
-        if let Some(cancel) = self
+        if let Some(c) = self
             .table
             .cancel_call
             .filter(|_| self.table.invoke.is_some())
         {
-            unsafe { cancel(self.table.ctx, id) };
-        } else if let Some(cancel) = self.table.cancel.filter(|_| token != 0) {
-            unsafe { cancel(self.table.ctx, token) };
+            unsafe { c(self.table.ctx, id) };
+        } else if let Some(c) = self.table.cancel.filter(|_| token != 0) {
+            unsafe { c(self.table.ctx, token) };
         }
     }
 
     pub(super) fn cancel(&self, id: u64) {
-        if let Some(pending) = lock(&self.state).active.get_mut(&id)
-            && !pending.completed
-            && !pending.cancelled
+        if let Some(p) = lock(&self.state).active.get_mut(&id)
+            && !p.completed
+            && !p.cancelled
         {
-            pending.cancelled = true;
-            if pending.returned {
-                self.signal_cancel(id, pending.cancel_token);
+            p.cancelled = true;
+            if p.returned {
+                self.signal_cancel(id, p.cancel_token);
             }
         }
     }
 
     pub(super) fn close(&self) {
-        let mut state = lock(&self.state);
-        state.accepting = false;
-        for (&id, pending) in &mut state.active {
-            if !pending.completed && !pending.cancelled {
-                pending.cancelled = true;
-                if pending.returned {
-                    self.signal_cancel(id, pending.cancel_token);
+        let mut st = lock(&self.state);
+        st.accepting = false;
+        for (&id, p) in &mut st.active {
+            if !p.completed && !p.cancelled {
+                p.cancelled = true;
+                if p.returned {
+                    self.signal_cancel(id, p.cancel_token);
                 }
             }
         }
     }
 
     pub(super) async fn drained(&self) {
-        loop {
-            let changed = self.changed.notified();
-            if lock(&self.state).active.is_empty() {
-                return;
-            }
-            changed.await;
-        }
+        wait_notify(&self.changed, || {
+            lock(&self.state).active.is_empty().then_some(())
+        })
+        .await;
     }
 
     #[cfg(test)]
     pub(super) fn grant(&self, id: u64, credits: u64) -> ffi::StatusCode {
-        let state = lock(&self.state);
-        if state
+        let st = lock(&self.state);
+        if st
             .active
             .get(&id)
-            .is_none_or(|pending| pending.completed || !pending.returned)
+            .is_none_or(|p| p.completed || !p.returned)
         {
             return ffi::STATUS_NOT_FOUND;
         }
-        self.table.grant.map_or(ffi::STATUS_UNIMPLEMENTED, |grant| {
-            // SAFETY: the active-call guard keeps the table live. No inline callback.
-            unsafe { grant(self.table.ctx, id, credits) }
-        })
+        self.table
+            .grant
+            .map_or(ffi::STATUS_UNIMPLEMENTED, |g| unsafe {
+                g(self.table.ctx, id, credits)
+            })
     }
 
     #[cfg(test)]
@@ -1154,34 +1060,30 @@ impl Outbound {
     }
 
     fn release_inner(&self, handles: &[ffi::Handle], teardown: bool) -> ffi::StatusCode {
-        let state = lock(&self.state);
-        if !state.callable || (!state.accepting && !teardown) {
+        let st = lock(&self.state);
+        if !st.callable || (!st.accepting && !teardown) {
             return ffi::STATUS_UNAVAILABLE;
         }
         self.table
             .release_handles
-            .map_or(ffi::STATUS_UNIMPLEMENTED, |release| {
-                // SAFETY: the state lock serializes release with finish.
-                unsafe { release(self.table.ctx, handles.as_ptr(), handles.len()) };
+            .map_or(ffi::STATUS_UNIMPLEMENTED, |rel| {
+                unsafe { rel(self.table.ctx, handles.as_ptr(), handles.len()) };
                 ffi::STATUS_OK
             })
     }
 
     pub(super) async fn finish(
         self: &Arc<Self>,
-        runtime: &tokio::runtime::Handle,
+        rt: &tokio::runtime::Handle,
     ) -> Option<ffi::StatusCode> {
         self.disable();
         let finish = self.table.finish?;
-        let outbound = Arc::clone(self);
-        let result = runtime
-            .spawn_blocking(move || {
-                // SAFETY: ordinary admission and teardown calls have drained.
-                // Disabling the table excludes any further calls into the context.
-                unsafe { finish(outbound.table.ctx) }
-            })
-            .await;
-        Some(result.unwrap_or(ffi::STATUS_INTERNAL))
+        let out = Arc::clone(self);
+        Some(
+            rt.spawn_blocking(move || unsafe { finish(out.table.ctx) })
+                .await
+                .unwrap_or(ffi::STATUS_INTERNAL),
+        )
     }
 
     pub(super) fn disable(&self) {
@@ -1196,10 +1098,8 @@ unsafe extern "C" fn outbound_frame(
     attachments: *const ffi::Attachments,
     item_count: u64,
 ) {
-    // SAFETY: the peer serializes frames before terminal completion, which
-    // still owns the raw Arc. Received slices are valid through this callback.
     let call = unsafe { &*user.cast::<OutboundCall>() };
-    let result = contain(&call.owner.bundle_id, || {
+    if let Err(msg) = contain(&call.owner.bundle_id, || {
         if let Some(_payload) = unsafe { receive(message, attachments, &call.owner.slabs) }
             && let CompletionSink::Stream(send) = &call.result
             && id == call.id
@@ -1214,10 +1114,9 @@ unsafe extern "C" fn outbound_frame(
                 payload: _payload,
             }));
         }
-    });
-    if let Err(message) = result {
+    }) {
         call.owner.conduits.close_all();
-        *lock(&call.failure) = Some(message);
+        *lock(&call.failure) = Some(msg);
     }
 }
 
@@ -1228,7 +1127,6 @@ unsafe extern "C" fn outbound_complete(
     message: ffi::Bytes,
     attachments: *const ffi::Attachments,
 ) {
-    // SAFETY: exactly one terminal callback takes the Arc given to invoke.
     let call = unsafe { Arc::from_raw(user.cast::<OutboundCall>()) };
     let reply = contain(&call.owner.bundle_id, || {
         let payload = unsafe { receive(message, attachments, &call.owner.slabs) };
@@ -1236,11 +1134,11 @@ unsafe extern "C" fn outbound_complete(
             return Reply::internal(failure);
         }
         (|| {
-            let status = unsafe { status.as_ref() }?;
-            let text = unsafe { slice(status.message.ptr, status.message.len) }?;
-            let detail = unsafe { slice(status.detail.ptr, status.detail.len) }?;
+            let s = unsafe { status.as_ref() }?;
+            let text = unsafe { slice(s.message.ptr, s.message.len) }?;
+            let detail = unsafe { slice(s.detail.ptr, s.detail.len) }?;
             (id == call.id).then_some(Reply {
-                code: status.code,
+                code: s.code,
                 message: String::from_utf8_lossy(text).into_owned(),
                 detail: detail.to_vec(),
                 payload: payload?,
@@ -1248,13 +1146,13 @@ unsafe extern "C" fn outbound_complete(
         })()
         .unwrap_or_else(|| Reply::status(ffi::STATUS_DATA_LOSS))
     })
-    .unwrap_or_else(|message| {
+    .unwrap_or_else(|msg| {
         call.owner.conduits.close_all();
-        Reply::internal(message)
+        Reply::internal(msg)
     });
-    let result = contain(&call.owner.bundle_id, || {
-        if let Some(scope) = call.scope
-            && let Some(scope) = lock(&call.owner.controls.scopes).remove(&scope)
+    if let Err(msg) = contain(&call.owner.bundle_id, || {
+        if let Some(tok) = call.scope
+            && let Some(scope) = lock(&call.owner.controls.scopes).remove(&tok)
             && let Some(tool) = scope.tool
         {
             tool.expired.cancel();
@@ -1265,29 +1163,33 @@ unsafe extern "C" fn outbound_complete(
             }
             CompletionSink::Unary(waiter) => {
                 call.owner.completed(call.id);
-                let sender = lock(waiter).take();
-                if let Some(waiter) = sender {
-                    let _ = waiter.send(reply);
+                if let Some(w) = lock(waiter).take() {
+                    let _ = w.send(reply);
                 }
             }
         }
-    });
-    if let Err(message) = result {
+    }) {
         call.owner.conduits.close_all();
-        super::generation::report_panic(&call.owner.bundle_id, &message);
+        super::generation::report_panic(&call.owner.bundle_id, &msg);
     }
 }
 
-unsafe fn receive(
-    message: ffi::Bytes,
-    attachments: *const ffi::Attachments,
-    slabs: &Slabs,
-) -> Option<Payload> {
-    let descriptors = unsafe { attachments.as_ref().copied() }.unwrap_or(ffi::Attachments {
+unsafe fn receive(msg: ffi::Bytes, att: *const ffi::Attachments, slabs: &Slabs) -> Option<Payload> {
+    let descs = unsafe { att.as_ref().copied() }.unwrap_or(ffi::Attachments {
         ptr: ptr::null(),
         len: 0,
     });
-    unsafe { super::payload::receive(message, descriptors, slabs) }
+    unsafe { super::payload::receive(msg, descs, slabs) }
+}
+
+pub(super) async fn wait_notify<T>(notify: &Notify, mut ready: impl FnMut() -> Option<T>) -> T {
+    loop {
+        let n = notify.notified();
+        if let Some(v) = ready() {
+            return v;
+        }
+        n.await;
+    }
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

@@ -70,6 +70,39 @@ async fn bounded<F: Future>(work: F) -> F::Output {
 use std::future::Future;
 
 #[tokio::test]
+async fn unary_nested_generated_and_revision_gated_rpc() {
+    unary_and_deep_nested_calls_use_the_negotiated_c_tables().await;
+    generated_bundle_calls_round_trip_with_plain_c_and_report_unknown_methods().await;
+    revision_one_dispatch_rejects_a_revision_two_method_before_decoding().await;
+    revision_one_deadline_dispatch_rejects_revision_two_methods().await;
+}
+
+#[tokio::test]
+async fn streaming_backpressure_errors_legacy_prefix_and_waker_panics() {
+    c_stream_backpressure_waits_for_frames_and_preserves_requests_on_cancel().await;
+    application_error_follows_the_last_frame_at_zero_credit().await;
+    original_v3_prefix_delivers_legacy_frames_and_uses_opaque_cancel_token().await;
+    panicking_unary_waker_cannot_unwind_through_host_completion().await;
+}
+
+#[tokio::test]
+async fn shutdown_drains_reverse_calls_handles_and_declined_finish() {
+    shutdown_waits_for_reverse_terminal_and_accounts_for_retained_resources().await;
+    declined_finish_keeps_handles_available_to_a_late_native_release().await;
+    registered_service_handle_is_released_after_stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cancel_races_unary_and_streaming() {
+    c_producer_races_cancel_with_frames_and_terminal().await;
+    tokio::task::spawn_blocking(|| {
+        stress(false);
+        stress(true);
+    })
+    .await
+    .unwrap();
+}
+
 async fn unary_and_deep_nested_calls_use_the_negotiated_c_tables() {
     let client = Arc::new(OnceCell::<V3Client>::new());
     let captured = Arc::clone(&client);
@@ -135,7 +168,6 @@ async fn unary_and_deep_nested_calls_use_the_negotiated_c_tables() {
     assert_eq!(report.finish_status, Some(ffi::STATUS_OK));
 }
 
-#[tokio::test]
 async fn c_stream_backpressure_waits_for_frames_and_preserves_requests_on_cancel() {
     let loaded = load_peer(with_dispatch(Arc::new(|_, _| {
         Box::pin(async { Reply::new(ffi::STATUS_UNIMPLEMENTED, vec![]) })
@@ -212,7 +244,6 @@ async fn c_stream_backpressure_waits_for_frames_and_preserves_requests_on_cancel
     assert_eq!(report.leaked_slabs, 0);
 }
 
-#[tokio::test]
 async fn shutdown_waits_for_reverse_terminal_and_accounts_for_retained_resources() {
     let entered = Arc::new(Notify::new());
     let captured = Arc::clone(&entered);
@@ -301,7 +332,6 @@ async fn shutdown_waits_for_reverse_terminal_and_accounts_for_retained_resources
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn c_producer_races_cancel_with_frames_and_terminal() {
     let loaded = load_peer(with_dispatch(Arc::new(|_, _| {
         Box::pin(async { Reply::new(ffi::STATUS_UNIMPLEMENTED, vec![]) })
@@ -524,17 +554,6 @@ fn stress(streaming: bool) {
     anchor.reclaim();
 }
 
-#[test]
-fn cancel_competes_with_unary_terminal_on_multiple_threads() {
-    stress(false);
-}
-
-#[test]
-fn cancel_competes_with_concurrent_frame_senders_on_multiple_threads() {
-    stress(true);
-}
-
-#[tokio::test]
 async fn original_v3_prefix_delivers_legacy_frames_and_uses_opaque_cancel_token() {
     let frame_returned = Arc::new(Notify::new());
     let dispatched = Arc::clone(&frame_returned);
@@ -574,7 +593,6 @@ async fn original_v3_prefix_delivers_legacy_frames_and_uses_opaque_cancel_token(
     assert_eq!(bounded(loaded.shutdown()).await.finish_status, None);
 }
 
-#[tokio::test]
 async fn declined_finish_keeps_handles_available_to_a_late_native_release() {
     let value = Arc::new(12u64);
     let probe = Arc::downgrade(&value);
@@ -621,7 +639,6 @@ async fn declined_finish_keeps_handles_available_to_a_late_native_release() {
     .await;
 }
 
-#[tokio::test]
 async fn registered_service_handle_is_released_after_stop() {
     let loaded = load_peer(with_dispatch(Arc::new(|_, _| {
         Box::pin(async { Reply::new(ffi::STATUS_UNIMPLEMENTED, vec![]) })
@@ -636,7 +653,6 @@ async fn registered_service_handle_is_released_after_stop() {
     assert_eq!(report.finish_status, Some(ffi::STATUS_OK));
 }
 
-#[tokio::test]
 async fn application_error_follows_the_last_frame_at_zero_credit() {
     let loaded = load_peer(with_dispatch(Arc::new(|_, _| {
         Box::pin(async { Reply::new(ffi::STATUS_UNIMPLEMENTED, vec![]) })
@@ -674,7 +690,6 @@ async fn application_error_follows_the_last_frame_at_zero_credit() {
     );
 }
 
-#[tokio::test]
 async fn panicking_unary_waker_cannot_unwind_through_host_completion() {
     use std::task::{Context, Poll, Wake, Waker};
 
@@ -717,7 +732,6 @@ async fn panicking_unary_waker_cannot_unwind_through_host_completion() {
     .await;
 }
 
-#[tokio::test]
 async fn generated_bundle_calls_round_trip_with_plain_c_and_report_unknown_methods() {
     use hya_native_v3_wire::{dispatch::bundle::tool, rpc::Packet, wire::bundle};
     use wire::tool_result::Outcome;
@@ -794,7 +808,6 @@ async fn generated_bundle_calls_round_trip_with_plain_c_and_report_unknown_metho
     );
 }
 
-#[tokio::test]
 async fn revision_one_dispatch_rejects_a_revision_two_method_before_decoding() {
     use hya_native_v3_wire::{dispatch::host::background_jobs, rpc::Packet};
 
@@ -823,7 +836,6 @@ async fn revision_one_dispatch_rejects_a_revision_two_method_before_decoding() {
     assert_eq!(error.code, ffi::STATUS_UNIMPLEMENTED);
 }
 
-#[tokio::test]
 async fn revision_one_deadline_dispatch_rejects_revision_two_methods() {
     use hya_native_v3_wire::{dispatch::host::deadline_service, rpc::Packet};
 

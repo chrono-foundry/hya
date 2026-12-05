@@ -1,45 +1,62 @@
 //! Domain model shared by the host and the ABI v3 bundle SDK.
-//!
-//! Two invariants (design.md §3): tagged enums everywhere (never `untagged`) and
-//! a newtype per id. The module stays dependency-light (serde / uuid / time).
 
-/// Runtime-gated lifecycle copy counters (disabled by default).
-#[doc(hidden)]
-pub mod bench;
-/// Reasoning replay and compacted-context markers shared by token accounting
-/// and the request encoders.
+macro_rules! pub_struct {
+    ($($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident : $ty:ty),* $(,)? };)*) => {$(
+        #[doc = concat!("Domain struct `", stringify!($name), "`.")]
+        $(#[$meta])*
+        pub struct $name { $(#[doc = concat!("Field `", stringify!($field), "`.")] $(#[$fmeta])* pub $field: $ty,)* }
+    )*};
+}
+
+macro_rules! str_enum {
+    ($($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $var:ident => $str:literal),* $(,)? };)*) => {$(
+        #[doc = concat!("Domain enum `", stringify!($name), "`.")]
+        $(#[$meta])*
+        pub enum $name { $(#[doc = concat!("Variant `", stringify!($var), "`.")] $(#[$vmeta])* $var,)* }
+        impl $name {
+            /// Canonical wire spelling.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $str,)* } }
+        }
+    )*};
+}
+
+/// Prepared bundle data exchanged between host and native bundles.
+pub mod bundle;
+/// Reasoning replay and compacted-context markers.
 pub mod context;
-
+/// Token accounting and local token estimator.
+pub mod context_tokens;
 /// Declared tool effect classes and selectors.
 pub mod effects;
-/// Canonical streaming `Event` enum and ordered `Envelope` unit for the log and bus.
+/// Canonical streaming `Event` enum and ordered `Envelope`.
 pub mod event;
 /// Tool hook matchers and modes.
 pub mod hook_matcher;
-/// Strong id newtypes (`SessionId`, message/part/tool ids, claim epochs, etc.).
+/// Strong id newtypes.
 pub mod ids;
 /// Model-facing `Message` / `Part` / finish and usage value types.
 pub mod message;
-/// Agent, model, and tool name newtypes plus the model-facing tool schema.
+/// Agent, model, and tool name newtypes plus `ToolSchema`.
 pub mod model;
 /// Durable permission audit payloads.
 pub mod permission;
 /// Recent activity of a Project's sessions (`ProjectChanges`).
 pub mod project;
-/// Idempotent event-log reducer: `Projection` and session/team view structs.
+/// Idempotent event-log reducer (`Projection`).
 pub mod projection;
-/// File snapshot and revert value types (`FilesChanged`, `SessionReverted`).
+/// File snapshot and revert value types.
 pub mod revert;
-/// Default session titles shared by title generation and forks.
+/// Default session titles.
 pub mod title;
-/// Session todo rows (`TodosUpdated` event and projection).
+/// Session todo rows.
 pub mod todo;
-/// Wire types for token accounting (mode and count provenance).
+/// Wire types for token accounting.
 pub mod tokens;
-/// Session-level billed-usage fold keyed by serving model and purpose.
+/// Shared tool and permission errors.
+pub mod tool_error;
+/// Session-level billed-usage fold.
 pub mod usage;
-/// Compat workspace-adapter list entry.
-pub mod workspace;
 
 pub use event::{CompactionStrategy, Envelope, Event, SessionKind, StepCut};
 pub use ids::{
@@ -59,12 +76,10 @@ pub use projection::{
 };
 pub use revert::{FileChange, FileChangeRecord, FileRestore, FileState, RevertProjection};
 pub use todo::{TodoItem, TodoStatus};
+pub use tool_error::{Action, PermissionError, Resource, ToolError};
 pub use usage::{MessageUsage, OutputSplit, SessionUsage, UNATTRIBUTED_MODEL, UsageTotals};
-#[allow(deprecated, reason = "retain the public compatibility path")]
-pub use workspace::WorkspaceAdapterInfo;
 
-/// Targeted state access for host projection reducers that only update bundle
-/// state and tool eviction notices.
+/// Targeted state access for host projection reducers.
 pub trait ProjectionExtensionState {
     /// Update one bundle's state.
     fn update_bundle(
@@ -72,22 +87,15 @@ pub trait ProjectionExtensionState {
         bundle: &str,
         update: &mut dyn FnMut(std::collections::btree_map::Entry<'_, String, serde_json::Value>),
     );
-
     /// Replace tool eviction notices in newest-message order.
     fn replace_tool_outputs(&mut self, outputs: Vec<(PartId, String)>);
 }
 
-/// Unix-epoch milliseconds. Used for `Envelope.ts_millis` and DB timestamps.
+/// Unix-epoch milliseconds for `Envelope.ts_millis` and DB timestamps.
 #[must_use]
 pub fn now_millis() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
-        Err(_) => 0,
-    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
-
-pub mod bundle;
-pub mod context_tokens;
-pub mod tool_error;
-pub use tool_error::{Action, PermissionError, Resource, ToolError};

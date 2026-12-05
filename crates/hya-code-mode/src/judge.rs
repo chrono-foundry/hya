@@ -1,4 +1,3 @@
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -7,7 +6,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::{agent::nonempty, input::bounded_integer};
+use crate::agent::nonempty;
 
 pub(crate) const KEYS: &[&str] = &["state", "questions"];
 
@@ -82,66 +81,6 @@ impl JudgeTransport for HttpTransport {
         };
         Ok((status.as_u16(), body))
     }
-}
-
-/// Parse the legacy code-mode YAML mapping and resolve any absolute key file.
-pub fn parse_judge_yaml_str(raw: &str) -> Result<Option<JudgeConfig>, String> {
-    let config: Value = serde_norway::from_str(raw).map_err(|error| error.to_string())?;
-    let config = config.as_object().ok_or("config must be a mapping")?;
-    let Some(judge) = config.get("judge") else {
-        return Ok(None);
-    };
-    let judge = judge.as_object().ok_or("judge must be a mapping")?;
-    if let Some(key) = judge.keys().find(|key| {
-        !["endpoint", "model", "api_key", "api_key_file", "timeout_ms"].contains(&key.as_str())
-    }) {
-        return Err(format!("unknown judge key: {key}"));
-    }
-    let key = match (judge.get("api_key"), judge.get("api_key_file")) {
-        (Some(key), None) => key.clone(),
-        (None, Some(path)) => {
-            let path = Path::new(nonempty(path, "judge.api_key_file")?);
-            if !path.is_absolute() {
-                return Err("judge.api_key_file must be an absolute path".into());
-            }
-            Value::String(
-                std::fs::read_to_string(path)
-                    .map_err(|error| format!("{}: {error}", path.display()))?,
-            )
-        }
-        _ => return Err("set exactly one of judge.api_key or judge.api_key_file".into()),
-    };
-    let string_setting = |key: &str, default: &str| match judge.get(key) {
-        Some(value) => nonempty(value, &format!("judge.{key}")).map(str::to_owned),
-        None => Ok(default.to_owned()),
-    };
-    Ok(Some(JudgeConfig {
-        endpoint: string_setting("endpoint", JudgeConfig::DEFAULT_ENDPOINT)?,
-        model: string_setting("model", JudgeConfig::DEFAULT_MODEL)?,
-        api_key: SecretString::new(nonempty(&key, "judge.api_key")?.trim().to_owned()),
-        timeout_ms: match judge.get("timeout_ms") {
-            Some(value) => bounded_integer(value, 3_000_000, "judge.timeout_ms")?,
-            None => JudgeConfig::DEFAULT_TIMEOUT_MS,
-        },
-    }))
-}
-
-/// Load the first legacy file containing judge settings and log its deprecation.
-pub fn load_legacy_judge_yaml(paths: &[PathBuf]) -> Result<Option<(PathBuf, JudgeConfig)>, String> {
-    for path in paths {
-        let raw = match std::fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("{}: {error}", path.display())),
-        };
-        if let Some(config) =
-            parse_judge_yaml_str(&raw).map_err(|error| format!("{}: {error}", path.display()))?
-        {
-            tracing::warn!(path = %path.display(), "Code Mode judge config.yml is deprecated; use [tools.code.judge]");
-            return Ok(Some((path.clone(), config)));
-        }
-    }
-    Ok(None)
 }
 
 fn request(config: &JudgeConfig, input: &Value) -> Result<Value, String> {

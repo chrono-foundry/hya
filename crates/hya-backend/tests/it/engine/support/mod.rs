@@ -433,9 +433,8 @@ where
     }
 }
 
-/// Run a test requiring process-global state (such as `hya_tool::deadline::install`
-/// or `hya_store::bench::snapshot`) inside an isolated child invocation of the
-/// current test binary when running under `cargo test`, or directly when already
+/// Run a test requiring process-global state (such as `hya_tool::deadline::install`)
+/// inside an isolated child invocation of the current test binary when running under `cargo test`, or directly when already
 /// isolated by `cargo nextest` or the child env marker.
 pub async fn run_isolated_subproc<F, Fut>(key: &str, exact_test_name: &str, body: F)
 where

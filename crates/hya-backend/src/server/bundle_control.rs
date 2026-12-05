@@ -7,8 +7,6 @@
 pub(crate) const BUNDLE_INVALID_REQUEST: &str = "BUNDLE_INVALID_REQUEST";
 /// Stable code: no bundle with that id in the named scope.
 pub(crate) const BUNDLE_NOT_FOUND: &str = "BUNDLE_NOT_FOUND";
-/// Legacy code for immutable bundles.
-pub(crate) const BUNDLE_IMMUTABLE: &str = "BUNDLE_IMMUTABLE";
 /// Stable code: the install conflicts with an installed bundle (namespace, downgrade, content); `overwrite` replaces it.
 pub(crate) const BUNDLE_CONFLICT: &str = "BUNDLE_CONFLICT";
 /// Stable code: registry or filesystem failure.

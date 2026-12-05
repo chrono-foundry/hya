@@ -401,8 +401,6 @@ impl SessionEngine {
         let request = view.request();
         let capabilities = route.capabilities();
         let tokens = estimate.estimate(request, rewrite_host::resolved_window(route, 0));
-        use hya_domain::bench::phase;
-        phase::count(phase::ADMITTED_INPUT_TOKENS, tokens as u64);
         let required = tokens.saturating_add(request.max_output_tokens.unwrap_or(0) as usize);
         if capabilities.max_context > 0 && required > capabilities.max_context as usize {
             return Err(ProviderError::Incompatible(format!(
@@ -423,7 +421,6 @@ impl SessionEngine {
         input: &mut hooks::OpenRequest<'_>,
         model: &ModelRef,
     ) -> Result<BatchEventStream, ProviderError> {
-        let _t = hya_domain::bench::phase::Timer::new(hya_domain::bench::phase::MODEL_ATTEMPT);
         let reasoning = messages::reasoning_for_model(model, input.request.reasoning);
         let attempt = CompletionRequestView::new(input.request, model, reasoning)
             .with_body_cache(input.body_cache);

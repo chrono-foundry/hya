@@ -77,7 +77,7 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
     let bytes =
         crate::bundle_tooling::write_public_package(&BundleSource::new(name, files)).unwrap();
     let filename = format!("{name}-{version}.hyabundle");
-    let path = format!("v1/artifacts/{filename}");
+    let path = format!("v2/artifacts/{filename}");
     write(&root.join(&path), &bytes);
     let mut artifact = json!({
         "target": "any", "filename": filename, "download_url": path,
@@ -96,9 +96,9 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
 
 fn bundle(root: &Path, name: &str, versions: &[Value], tier: &str) {
     write_json(
-        &root.join(format!("v1/bundles/acme/{name}.json")),
+        &root.join(format!("v2/bundles/acme/{name}.json")),
         &json!({
-            "schema_version": 1, "id": format!("acme/{name}"), "publisher": "acme",
+            "schema_version": 2, "id": format!("acme/{name}"), "publisher": "acme",
             "versions": versions, "trust_tier": tier,
         }),
     );
@@ -131,7 +131,7 @@ async fn serve_file(
     headers: HeaderMap,
 ) -> Response {
     let path = uri.path().trim_start_matches('/');
-    let index = path == "v1/index.json";
+    let index = path == "v2/index.json";
     if index
         && headers
             .get(header::IF_NONE_MATCH)
@@ -218,6 +218,7 @@ async fn check_native_v3(root: &Path, target: &ArtifactTarget) {
             .iter()
             .any(|row| row.bundle_id == "acme/v3-demo" && hex::encode(row.source_digest) == sha)
     );
+    let saved_index = fs::read(root.join("v2/index.json")).ok();
     write_json(
         &root.join("v2/index.json"),
         &json!({
@@ -257,6 +258,9 @@ async fn check_native_v3(root: &Path, target: &ArtifactTarget) {
     let manifest = client.bundle("acme/v3-demo").await.unwrap().unwrap();
     assert_eq!(manifest.versions[0].artifacts[0].abi_major, Some(3));
     assert_eq!(manifest.versions[0].artifacts[0].sha256, sha);
+    if let Some(saved) = saved_index {
+        write(&root.join("v2/index.json"), saved);
+    }
     std::fs::remove_file(discovery_path).unwrap();
 }
 
@@ -320,16 +324,16 @@ async fn remote_registry_cli_lifecycle() {
     bundle(&root, "middle", &[middle], "local");
     bundle(&root, "top", &[top], "local");
     write_json(
-        &root.join("v1/index.json"),
+        &root.join("v2/index.json"),
         &json!({
-            "schema_version": 1, "generated_at": "", "profiles": ["default"],
+            "schema_version": 2, "generated_at": "", "profiles": ["default"],
             "bundles": (["leaf", "middle", "top"].map(|name| index_entry(name, "1.0.0")))
         }),
     );
     write_json(
-        &root.join("v1/profiles/default.json"),
+        &root.join("v2/profiles/default.json"),
         &json!({
-            "schema_version": 1, "name": "default", "version": "1.0.0",
+            "schema_version": 2, "name": "default", "version": "1.0.0",
             "description": "test profile", "bundles": ["acme/top", "acme/leaf"]
         }),
     );
@@ -450,12 +454,12 @@ async fn remote_registry_cli_lifecycle() {
             .contains("advisories_url")
     );
     write_json(
-        &root.join(".well-known/hya-registry.json"),
+        &root.join(".well-known/hya-registry-v2.json"),
         &json!({
-            "protocol_version": 1, "name": "official", "index_url": "v1/index.json",
-            "bundle_url_template": "v1/bundles/{publisher}/{name}.json",
-            "profile_url_template": "v1/profiles/{name}.json",
-            "advisories_url": "v1/advisories.json",
+            "protocol_version": 2, "name": "official", "index_url": "v2/index.json",
+            "bundle_url_template": "v2/bundles/{publisher}/{name}.json",
+            "profile_url_template": "v2/profiles/{name}.json",
+            "advisories_url": "v2/advisories.json",
         }),
     );
     assert!(
@@ -471,8 +475,8 @@ async fn remote_registry_cli_lifecycle() {
     let artifact = &mut signed["artifacts"][0];
     let archive = fs::read(root.join(artifact["download_url"].as_str().unwrap())).unwrap();
     let (artifact_root, artifact_proof) = signed_fixture(&archive);
-    artifact["sigstore_bundle_url"] = json!("v1/artifacts/signed.sigstore.json");
-    let signature = root.join("v1/artifacts/signed.sigstore.json");
+    artifact["sigstore_bundle_url"] = json!("v2/artifacts/signed.sigstore.json");
+    let signature = root.join("v2/artifacts/signed.sigstore.json");
     write(&signature, "{}");
     bundle(&root, "signed", std::slice::from_ref(&signed), "official");
     let advisories = serde_json::to_vec(&json!({
@@ -494,8 +498,8 @@ async fn remote_registry_cli_lifecycle() {
             .extend(advisory_root[key].as_array().unwrap().iter().cloned());
     }
     write_json(&cwd.join("root.json"), &roots);
-    write(&root.join("v1/advisories.json"), advisories);
-    write(&root.join("v1/advisories.json.sigstore.json"), proof);
+    write(&root.join("v2/advisories.json"), advisories);
+    write(&root.join("v2/advisories.json.sigstore.json"), proof);
     assert!(cli(&["install", "acme/signed", "-y"]).await.is_err());
     write(&signature, artifact_proof);
     cli(&["install", "acme/signed", "-y"]).await.unwrap();
@@ -597,14 +601,14 @@ async fn remote_registry_cli_lifecycle() {
     .unwrap();
     assert!(records().await.iter().any(|r| r.bundle_id == "acme/top"));
 
-    let mirror_feed = cwd.join("mirror/v1/advisories.json");
+    let mirror_feed = cwd.join("mirror/v2/advisories.json");
     let mut older: Value = serde_json::from_slice(&fs::read(&mirror_feed).unwrap()).unwrap();
     older["generated_at"] = json!("2025-01-01T00:00:01Z");
     let older = serde_json::to_vec(&older).unwrap();
     let (trust_root, proof) = signed_advisories(&older);
     write(&cwd.join("root.json"), trust_root);
     write(&mirror_feed, older);
-    write(&cwd.join("mirror/v1/advisories.json.sigstore.json"), proof);
+    write(&cwd.join("mirror/v2/advisories.json.sigstore.json"), proof);
     let error = cli(&[
         "install",
         "--profile",

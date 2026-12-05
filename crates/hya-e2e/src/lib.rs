@@ -11,7 +11,7 @@ mod scenario;
 
 pub use backend::{
     BackendProcess, BackendSpec, MCP_ECHO_SCRIPT_REL, McpFixture, default_backend_bin,
-    materialize_public_bundle, mcp_echo_command, mcp_echo_script, migration_bin, parse_listen_url,
+    materialize_public_bundle, mcp_echo_command, mcp_echo_script, parse_listen_url,
     public_bundle_source, unique_temp_dir,
 };
 pub use error::E2eError;

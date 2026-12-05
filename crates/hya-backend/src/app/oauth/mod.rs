@@ -95,12 +95,6 @@ pub(crate) struct OAuthLoginResult {
     pub models_from_catalog: bool,
 }
 
-pub(crate) fn legacy_codex_hint(provider: &str) -> String {
-    format!(
-        "`openai-codex` has been retired; install and enable `hya/openai-oauth`, then run `hya auth login {provider} --oauth chatgpt-plan` to use provider kind `openai-chatgpt`"
-    )
-}
-
 /// Run the interactive login of the flow `kinds` registers for
 /// `options.oauth_type`, save the credential, and declare the provider.
 pub(crate) async fn login(
@@ -114,9 +108,6 @@ pub(crate) async fn login(
         ));
     }
     validate_provider_id(provider)?;
-    if options.oauth_type == "openai-codex" {
-        return Err(OAuthError::Config(legacy_codex_hint(provider)));
-    }
     let Some(hya_provider::OAuthKind { protocol, flow }) = kinds.oauth_kind(&options.oauth_type)
     else {
         let supported = kinds.oauth_types().collect::<Vec<_>>().join(", ");
@@ -179,12 +170,6 @@ pub(crate) async fn login(
                 None,
                 saved.account_id.clone().or_else(|| saved.email.clone()),
             ),
-            AuthCredential::OAuth(oauth) if oauth.oauth_type == "openai-codex" => {
-                return Err(OAuthError::Config(legacy_codex_hint(provider)));
-            }
-            AuthCredential::SignedOut(saved) if saved.oauth_type == "openai-codex" => {
-                return Err(OAuthError::Config(legacy_codex_hint(provider)));
-            }
             _ => {
                 return Err(OAuthError::Config(format!(
                     "account {} of `{provider}` is not a {} account",

@@ -133,6 +133,27 @@ async fn session_crud_defaults_and_error_model() {
         StatusCode::BAD_REQUEST,
         "invalid_argument",
     );
+    // Positional JSON arrays and null non-optional fields are rejected.
+    for body in [json!([]), json!(["build"]), json!({"agent": null})] {
+        assert_err(
+            post(&app, "/v2/sessions", body).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_argument",
+        );
+    }
+    // Unknown field diagnostics list accepted fields rather than "there are no fields".
+    let (unknown_status, unknown_body) = post(&app, "/v2/sessions", json!({"agnt": "build"})).await;
+    assert_err(
+        (unknown_status, unknown_body.clone()),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert!(
+        unknown_body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("agent") && !m.contains("there are no fields")),
+        "{unknown_body}"
+    );
     // A valid JSON body followed by more data is rejected, not truncated.
     let resp = app
         .clone()

@@ -115,98 +115,112 @@ impl BoundSidecarFactory for BundleSidecarFactory {
     ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>> {
         Box::pin(async move {
             let handle = start_activation_sidecar(
-            start, &self.command, &self.staging_root, host_info(), self.io_tasks.clone(),
-            |start, activation_dir| {
-                let extension_paths = materialize_bundle_sidecar_resources(
-                    &self.binding,
-                    &self.stable_agent_id,
-                    activation_dir,
-                )?;
+                start,
+                &self.command,
+                &self.staging_root,
+                host_info(),
+                self.io_tasks.clone(),
+                |start, activation_dir| {
+                    let extension_paths = materialize_bundle_sidecar_resources(
+                        &self.binding,
+                        &self.stable_agent_id,
+                        activation_dir,
+                    )?;
 
-                let mut command = self.command.clone();
-                if !extension_paths.is_empty() {
-                    command.push("--".to_string());
-                    for path in extension_paths {
-                        if !path.is_absolute() {
-                            return Err(CoreError::Invalid(format!(
-                                "bundle extension path must be absolute: `{}`",
-                                path.display()
-                            )));
+                    let mut command = self.command.clone();
+                    if !extension_paths.is_empty() {
+                        command.push("--".to_string());
+                        for path in extension_paths {
+                            if !path.is_absolute() {
+                                return Err(CoreError::Invalid(format!(
+                                    "bundle extension path must be absolute: `{}`",
+                                    path.display()
+                                )));
+                            }
+                            let Some(path) = path.to_str() else {
+                                return Err(CoreError::Invalid(
+                                    "bundle extension path is not valid UTF-8".to_string(),
+                                ));
+                            };
+                            command.push("--bundle-extension".to_string());
+                            command.push(path.to_string());
                         }
-                        let Some(path) = path.to_str() else {
-                            return Err(CoreError::Invalid(
-                                "bundle extension path is not valid UTF-8".to_string(),
-                            ));
-                        };
-                        command.push("--bundle-extension".to_string());
-                        command.push(path.to_string());
                     }
-                }
 
-                let definition = self
-                    .binding
-                    .resolve_agent(&self.stable_agent_id)
-                    .ok_or_else(|| CoreError::AgentDefinitionMissing {
-                        agent_id: self.stable_agent_id.clone(),
+                    let definition = self
+                        .binding
+                        .resolve_agent(&self.stable_agent_id)
+                        .ok_or_else(|| CoreError::AgentDefinitionMissing {
+                            agent_id: self.stable_agent_id.clone(),
+                        })?;
+                    let bundle_id = definition.origin.bundle_id().ok_or_else(|| {
+                        CoreError::Invalid("activation has no owning bundle".to_string())
                     })?;
-                let bundle_id = definition.origin.bundle_id().ok_or_else(|| {
-                    CoreError::Invalid("activation has no owning bundle".to_string())
-                })?;
-                let resolver = crate::app::bundle_config::BundleConfigResolver::new(
-                    crate::app::config::active_config_path(),
-                    self.binding.project_bundle_dirs().clone(),
-                );
-                let environment = resolver.location(bundle_id)
-                    .and_then(|location| location.materialize(activation_dir))
-                    .map_err(|error| CoreError::Invalid(format!("prepare bundle configuration: {error:#}")))?
-                    .env();
-                let lifecycle = match start.lifecycle {
-                    SidecarLifecycle::Transient => ActivationLifecycle::Transient,
-                    SidecarLifecycle::Persistent => ActivationLifecycle::Persistent,
-                };
-                Ok(PluginSpec {
-                    id: self.stable_agent_id.clone(),
-                    kind: PluginKindWire::Bun,
-                    command,
-                    timeout_ms: None,
-                    env: environment,
-                    config: Default::default(),
-                    plugin_dir: None,
-                    launch: ProcessLaunch::Bundle {
-                        root: activation_dir.to_path_buf(),
-                        activation: Some(ActivationMetadata {
-                            activation_id: start.activation_id.clone(),
-                            lifecycle,
-                        }),
-                    },
-                })
-            },
-            |plugin, host| {
-                let contributions = plugin.contributions();
-                validate_bundle_sidecar_hooks(
-                    &self.binding,
-                    &self.stable_agent_id,
-                    &contributions.hooks,
-                )?;
-                validate_bundle_sidecar_skills(&self.binding, &self.stable_agent_id, contributions)?;
-                let tools = bind_bundle_sidecar_tools(&self.binding, &self.stable_agent_id, plugin)?;
-                if !contributions.apis.is_empty() {
-                    return Err(CoreError::Invalid(
-                        "bundle sidecar has undeclared API exports".into(),
-                    ));
-                }
-                if !contributions.workspace_adapters.is_empty() {
-                    tracing::warn!(agent = %self.stable_agent_id, "ignoring unsupported bundle sidecar workspace adapters");
-                }
-                let adapter = Arc::new(PluginHostAdapter::new(host));
-                let hooks = self
-                    .binding
-                    .sidecar_hook_view(&self.stable_agent_id, adapter.clone())
-                    .map_err(CoreError::bundle)?
-                    .map(|entry| entry.with_tool_hooks(adapter.tool_hooks.clone()).with_chat_params_hook(adapter));
-                Ok(ActivationBindings { tools, hooks })
-            },
-        ).await?;
+                    let resolver = crate::app::bundle_config::BundleConfigResolver::new(
+                        crate::app::config::active_config_path(),
+                        self.binding.project_bundle_dirs().clone(),
+                    );
+                    let environment = resolver
+                        .location(bundle_id)
+                        .and_then(|location| location.materialize(activation_dir))
+                        .map_err(|error| {
+                            CoreError::Invalid(format!("prepare bundle configuration: {error:#}"))
+                        })?
+                        .env();
+                    let lifecycle = match start.lifecycle {
+                        SidecarLifecycle::Transient => ActivationLifecycle::Transient,
+                        SidecarLifecycle::Persistent => ActivationLifecycle::Persistent,
+                    };
+                    Ok(PluginSpec {
+                        id: self.stable_agent_id.clone(),
+                        kind: PluginKindWire::Bun,
+                        command,
+                        timeout_ms: None,
+                        env: environment,
+                        config: Default::default(),
+                        plugin_dir: None,
+                        launch: ProcessLaunch::Bundle {
+                            root: activation_dir.to_path_buf(),
+                            activation: Some(ActivationMetadata {
+                                activation_id: start.activation_id.clone(),
+                                lifecycle,
+                            }),
+                        },
+                    })
+                },
+                |plugin, host| {
+                    let contributions = plugin.contributions();
+                    validate_bundle_sidecar_hooks(
+                        &self.binding,
+                        &self.stable_agent_id,
+                        &contributions.hooks,
+                    )?;
+                    validate_bundle_sidecar_skills(
+                        &self.binding,
+                        &self.stable_agent_id,
+                        contributions,
+                    )?;
+                    let tools =
+                        bind_bundle_sidecar_tools(&self.binding, &self.stable_agent_id, plugin)?;
+                    if !contributions.apis.is_empty() {
+                        return Err(CoreError::Invalid(
+                            "bundle sidecar has undeclared API exports".into(),
+                        ));
+                    }
+                    let adapter = Arc::new(PluginHostAdapter::new(host));
+                    let hooks = self
+                        .binding
+                        .sidecar_hook_view(&self.stable_agent_id, adapter.clone())
+                        .map_err(CoreError::bundle)?
+                        .map(|entry| {
+                            entry
+                                .with_tool_hooks(adapter.tool_hooks.clone())
+                                .with_chat_params_hook(adapter)
+                        });
+                    Ok(ActivationBindings { tools, hooks })
+                },
+            )
+            .await?;
             #[cfg(test)]
             let handle: Box<dyn SidecarHandle> = match &self.terminate_notify {
                 Some(notify) => Box::new(NotifySidecarHandle {

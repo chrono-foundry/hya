@@ -581,16 +581,6 @@ fn canonical_initialize(init: &crate::messages::InitializeResult) -> Result<Vec<
             .cmp(&right.name)
             .then_with(|| left.description.cmp(&right.description))
     });
-    declaration
-        .contributions
-        .workspace_adapters
-        .sort_by(|left, right| {
-            (&left.r#type, &left.name, &left.description).cmp(&(
-                &right.r#type,
-                &right.name,
-                &right.description,
-            ))
-        });
     let value =
         serde_json::to_value(declaration).map_err(|error| PluginError::Json(error.to_string()))?;
     serde_json::to_vec(&canonical_json(&value))
@@ -813,14 +803,12 @@ impl PluginHost {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    #![allow(deprecated, reason = "exercise legacy adapter contributions")]
 
     use std::future::{Future, poll_fn};
     use std::task::Poll;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
 
-    use hya_domain::WorkspaceAdapterInfo;
     use serde_json::json;
 
     use super::canonical_initialize;
@@ -1130,18 +1118,6 @@ for line in sys.stdin:
                     },
                 ],
                 skills: Vec::new(),
-                workspace_adapters: vec![
-                    WorkspaceAdapterInfo {
-                        r#type: "vcs".to_string(),
-                        name: "zeta".to_string(),
-                        description: "zeta adapter".to_string(),
-                    },
-                    WorkspaceAdapterInfo {
-                        r#type: "vcs".to_string(),
-                        name: "alpha".to_string(),
-                        description: "alpha adapter".to_string(),
-                    },
-                ],
                 apis: Vec::new(),
             },
         }
@@ -1153,7 +1129,6 @@ for line in sys.stdin:
         let mut reordered = original.clone();
         reordered.contributions.hooks.reverse();
         reordered.contributions.tools.reverse();
-        reordered.contributions.workspace_adapters.reverse();
 
         reordered.contributions.tools[1].input_schema = json!({
             "type": "object",
@@ -1174,19 +1149,12 @@ for line in sys.stdin:
             canonical_initialize(&changed_hook).unwrap_or_default()
         );
 
-        let mut changed_tool = original.clone();
+        let mut changed_tool = original;
         changed_tool.contributions.tools[0].description = "changed".to_string();
 
         assert_ne!(
             canonical,
             canonical_initialize(&changed_tool).unwrap_or_default()
-        );
-
-        let mut changed_adapter = original;
-        changed_adapter.contributions.workspace_adapters[0].description = "changed".to_string();
-        assert_ne!(
-            canonical,
-            canonical_initialize(&changed_adapter).unwrap_or_default()
         );
     }
 }

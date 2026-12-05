@@ -885,7 +885,10 @@ fn stream_permit_hook_resource_is_retired() {
             .contains("native ABI 2 is retired")
     );
     let error = prepare(3, "model.stream.permit").unwrap_err();
-    assert!(error.to_string().contains("native ABI v2 only"), "{error}");
+    assert!(
+        error.to_string().contains("hook:model.stream.permit"),
+        "{error}"
+    );
     assert!(prepare(3, "session.idle").is_ok());
     assert!(prepare(3, "session.error").is_ok());
     assert!(prepare(3, "acme/stream-hook:custom").is_ok());

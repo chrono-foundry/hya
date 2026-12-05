@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::AddAssign;
 
-use hya_domain::bench::phase::{self, TOKEN_ESTIMATE, Timer};
 use hya_domain::context::{
     ReasoningReplayPolicy, ToolImageReplay, current_turn_start, tool_attachment_limit_notice,
     tool_result_text,
@@ -70,7 +69,6 @@ impl MessageMemo {
     }
 
     fn count_message(&mut self, message: &Message, memoize: bool) {
-        let _timer = Timer::new(TOKEN_ESTIMATE);
         self.summary.turn_boundary = false;
         self.summary.counts = match message {
             Message::System { content, .. } => {
@@ -221,7 +219,6 @@ pub(crate) struct RoundTokenCache {
 
 impl RoundTokenCache {
     pub(crate) fn update(&mut self, messages: &[Message], from: usize) {
-        let _timer = Timer::new(TOKEN_ESTIMATE);
         self.prefixes.truncate(from);
         while self
             .image_log
@@ -436,7 +433,6 @@ impl RequestTokenEstimate {
     /// Estimate this request's input tokens for the candidate's replay settings.
     /// When history is replaced, use the reference estimator once per replay configuration.
     pub fn estimate(&mut self, request: &CompletionRequest, window: ModelWindow) -> usize {
-        let _timer = Timer::new(TOKEN_ESTIMATE);
         if let Some(count) = self
             .totals
             .and_then(|totals| totals.estimate(totals.total, window))
@@ -452,7 +448,6 @@ impl RequestTokenEstimate {
         {
             return *count;
         }
-        phase::count(phase::REQUEST_TOKEN_FULL_SCANS, 1);
         let accounting = TokenAccounting::default().with_tool_images(images);
         let count = match self.overhead {
             Some(overhead) => {
@@ -476,7 +471,6 @@ pub(super) fn uncached_tokens(
     window: ModelWindow,
     stale: bool,
 ) -> usize {
-    let _timer = hya_domain::bench::phase::Timer::new(hya_domain::bench::phase::TOKEN_ESTIMATE);
     if stale {
         return accounting.estimate_with_reasoning_policy(messages, window.reasoning_replay);
     }

@@ -494,10 +494,6 @@ impl HashCheckpoint {
         let Some(prefix) = &mut self.prefix else {
             unreachable!("the prefix was initialized above")
         };
-        if prefix.messages != 0 {
-            use hya_domain::bench::phase;
-            phase::count(phase::REQUEST_HASH_PREFIX_HITS, 1);
-        }
         append(
             &mut prefix.writer,
             &request.messages[prefix.messages..cut],

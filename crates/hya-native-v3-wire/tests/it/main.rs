@@ -1,10 +1,7 @@
-//! Integration tests for the `hya-native-v3-wire` domain model, built as one binary; each module covers one area.
+//! Integration tests for `hya-native-v3-wire` (domain model, projection, codec, and runtime).
 
-mod initial_context;
+mod domain_and_wire;
 mod projection;
 mod projection_snapshot;
-mod projection_steps;
 mod revert_projection;
-mod session_archive;
-mod session_ephemeral;
-mod session_project;
+mod session_lifecycle;

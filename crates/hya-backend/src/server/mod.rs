@@ -49,7 +49,6 @@ mod v2;
 
 pub(crate) use bundle_control::BUNDLE_CONFLICT;
 pub(crate) use bundle_control::BUNDLE_CONTROL_FAILURE;
-pub(crate) use bundle_control::BUNDLE_IMMUTABLE;
 pub(crate) use bundle_control::BUNDLE_INVALID_REQUEST;
 pub(crate) use bundle_control::BUNDLE_NOT_FOUND;
 pub use bundle_control::BundleControlError;

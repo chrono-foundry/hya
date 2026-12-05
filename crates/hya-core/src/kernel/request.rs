@@ -1,4 +1,3 @@
-use hya_domain::bench::phase::Timer as PhaseTimer;
 use hya_domain::context::REASONING_DEADLINE_NOTICE_PREFIX;
 use hya_domain::{
     Message, MessageProjection, ModelRef, Part, PartId, PartProjection, Projection, Role,
@@ -65,7 +64,6 @@ pub fn request_with_messages(
 /// Lowercase hex SHA-256 of the compact JSON array `[system, tools, messages]`
 /// with object keys sorted recursively and array order preserved.
 pub fn request_sha256(request: &CompletionRequest) -> Result<String, CoreError> {
-    let _t = PhaseTimer::new(hya_domain::bench::phase::REQUEST_HASH);
     canonical::hash(request)
         .map_err(|error| CoreError::Invalid(format!("request content: {error}")))
 }
@@ -77,7 +75,6 @@ pub fn projection_to_messages(
     model: &ModelRef,
     attachments: &AttachmentData,
 ) -> Vec<Message> {
-    let _t = PhaseTimer::new(hya_domain::bench::phase::MSGS_REBUILD);
     let messages = compacted_messages(projection);
     // The turn's message, also when a compaction folded it behind the marker.
     let latest_assistant = projection

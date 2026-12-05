@@ -299,6 +299,11 @@ impl session_store::Handler<crate::Incoming, Attachment> for TypedHost {
 }
 
 #[tokio::test]
+async fn generated_dispatch_and_deadline_notices_across_isolation() {
+    generated_dispatch_works_in_both_directions_and_adapts_credited_frames().await;
+    tool_hook_and_driver_receive_clock_and_share_session_notices().await;
+}
+
 async fn generated_dispatch_works_in_both_directions_and_adapts_credited_frames() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let loaded = load_isolated(HostRpc {
@@ -418,6 +423,11 @@ fn options(interface_id: u32, method_id: u32) -> CallOptions {
 }
 
 #[tokio::test]
+async fn bundle_host_and_cpp_panics_are_call_local() {
+    bundle_and_host_panics_are_call_local().await;
+    dynamically_loaded_cpp_exception_is_reported_without_unwinding().await;
+}
+
 async fn bundle_and_host_panics_are_call_local() {
     let loaded = load_isolated(HostRpc {
         interfaces: vec![(
@@ -527,7 +537,6 @@ async fn bundle_and_host_panics_are_call_local() {
         .unwrap();
 }
 
-#[tokio::test]
 async fn tool_hook_and_driver_receive_clock_and_share_session_notices() {
     let run =
         deadline::install_scoped_with_elapsed(Duration::from_secs(1000), Duration::from_secs(660));
@@ -678,7 +687,6 @@ async fn abandoned_registration_and_panic_cannot_orphan_a_child() {
     }
 }
 
-#[tokio::test]
 async fn dynamically_loaded_cpp_exception_is_reported_without_unwinding() {
     let dir = tempfile::tempdir().unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -465,7 +465,6 @@ async fn wait_for_snapshot(store: &SessionStore, session: SessionId, expected: u
 #[tokio::test]
 async fn warm_appends_checkpoint_without_sql_on_cache_hits() {
     let _lock = file_store_test_lock().await;
-    let _bench = crate::bench::enable();
     let dir = std::env::temp_dir().join(format!("hya-warm-checkpoint-{}", SessionId::new()));
     std::fs::create_dir(&dir).unwrap();
     let db = dir.join("sessions.db");
@@ -492,13 +491,11 @@ async fn warm_appends_checkpoint_without_sql_on_cache_hits() {
             store.drain_for_exit(Duration::from_secs(2)).await,
             ExitDrainReport::Clean
         ));
-        let statements = crate::bench::snapshot().statements;
         for _ in 0..10 {
             let projection = store.read_projection_shared(session).await.unwrap();
             assert_eq!(projection.last_seq, seq);
             assert_eq!(projection.session.title.as_deref(), Some(titles[1]));
         }
-        assert_eq!(crate::bench::snapshot().statements, statements);
     }
     store.writer_pool.close().await;
     store.read_pool.close().await;

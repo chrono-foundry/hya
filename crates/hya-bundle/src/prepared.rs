@@ -1670,11 +1670,10 @@ fn validate_prepared_runtime(bundle: &Bundle) -> bool {
             }
         }
         PreparedRuntimeKind::Native => {
-            // Legacy majors remain decodable for installed registry inventory and upgrades.
             if runtime.mode.is_some()
                 || runtime.entry.is_some()
                 || bundle.process.is_some()
-                || !matches!(runtime.abi_version, Some(1..=3))
+                || runtime.abi_version != Some(3)
             {
                 return false;
             }
@@ -1719,21 +1718,10 @@ pub(crate) fn validate_bundle_hook_local_id(
     bundle: &Bundle,
     local_id: &str,
 ) -> Result<(), BundleError> {
-    if local_id == "model.stream.permit"
-        && !bundle.runtime().is_some_and(|runtime| {
-            runtime.kind == PreparedRuntimeKind::Native && runtime.abi_version == Some(2)
-        })
-    {
-        return Err(BundleError::UnsupportedBundleFeature {
-            bundle_id: bundle.identity().id.clone(),
-            feature: "hook:model.stream.permit (native ABI v2 only)".into(),
-        });
-    }
     validate_hook_local_id(&bundle.identity().id, local_id)
 }
 
 /// Validate the hook vocabulary before the bundle runtime is resolved.
-/// Prepared validation restricts the legacy stream permit to native ABI v2.
 pub fn validate_hook_local_id(bundle_id: &str, local_id: &str) -> Result<(), BundleError> {
     if matches!(
         local_id,
@@ -1759,7 +1747,6 @@ pub fn validate_hook_local_id(bundle_id: &str, local_id: &str) -> Result<(), Bun
             | "turn.stop"
             | "run.headless"
             | "runtime.restored"
-            | "model.stream.permit"
             | "model.fallback"
     ) || is_declared_point(local_id)
     {

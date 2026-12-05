@@ -5,8 +5,6 @@
 //! handlers, event projection reducers, custom URI scheme handlers, and
 //! drivers.
 
-use std::sync::Arc;
-
 use crate::{Action, Decision, Resource};
 use futures::future::BoxFuture;
 use hya_domain::{
@@ -18,13 +16,12 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::error::HostError;
-use super::host::HostRuntime;
 
 // ---------------------------------------------------------------------------
-// NativeService
+// ServiceHealth
 // ---------------------------------------------------------------------------
 
-/// Health snapshot reported by a [`NativeService`].
+/// Health snapshot reported by a native service.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceHealth {
     /// Whether the service is healthy and ready to serve requests.
@@ -54,41 +51,6 @@ impl ServiceHealth {
             status: status.into(),
             details: None,
         }
-    }
-}
-
-/// Long-lived background service managed by the host lifecycle.
-pub trait NativeService: Send + Sync {
-    /// Stable service identifier within its bundle (e.g. `"lsp"`, `"supervisor"`).
-    fn id(&self) -> &str;
-
-    /// Start the service with access to the host runtime.
-    fn start<'a>(&'a self, runtime: Arc<dyn HostRuntime>) -> BoxFuture<'a, Result<(), HostError>>;
-
-    /// Gracefully stop the service and release any background tasks.
-    fn stop<'a>(&'a self) -> BoxFuture<'a, Result<(), HostError>>;
-
-    /// Query current service health.
-    fn health<'a>(&'a self) -> BoxFuture<'a, ServiceHealth>;
-
-    /// Return `true` if this service currently owns active background work on `session`.
-    fn is_session_busy(&self, _session: SessionId) -> bool {
-        false
-    }
-
-    /// Request cancellation of any active service work on `session`.
-    ///
-    /// Returns `true` if an active operation on `session` was signalled.
-    fn cancel_session(&self, _session: SessionId) -> bool {
-        false
-    }
-
-    /// Wait until any active service work on `session` has fully stopped.
-    fn wait_session_idle<'a>(
-        &'a self,
-        _session: SessionId,
-    ) -> BoxFuture<'a, Result<(), HostError>> {
-        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -133,8 +95,6 @@ pub enum HookPoint {
     PermissionApprove,
     /// Observe live envelopes published on the event bus (`event`).
     EventObserve,
-    /// Hold a guard for each model stream a turn opens (`model.stream.permit`).
-    ModelStreamPermit,
     /// Observe a user stop before the host cancels the turn (`turn.stop`).
     TurnStop,
     /// Approve or refuse deleting a session tree (`session.close.before`).
@@ -149,7 +109,7 @@ pub enum HookPoint {
 
 impl HookPoint {
     /// Every core hook point, in dispatch-table order.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 21] = [
         Self::ToolExecuteBefore,
         Self::ToolExecuteAfter,
         Self::ToolVisibility,
@@ -166,7 +126,6 @@ impl HookPoint {
         Self::PermissionAsk,
         Self::PermissionApprove,
         Self::EventObserve,
-        Self::ModelStreamPermit,
         Self::TurnStop,
         Self::SessionClose,
         Self::HeadlessRun,
@@ -194,7 +153,6 @@ impl HookPoint {
             Self::PermissionAsk => "permission.ask",
             Self::PermissionApprove => "permission.approve",
             Self::EventObserve => "event",
-            Self::ModelStreamPermit => "model.stream.permit",
             Self::TurnStop => "turn.stop",
             Self::SessionClose => "session.close.before",
             Self::HeadlessRun => "run.headless",

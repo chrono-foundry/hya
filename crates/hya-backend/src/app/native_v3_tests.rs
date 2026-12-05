@@ -2326,12 +2326,7 @@ async fn v3_hook_registration_routes_custom_points_and_filters_before_ffi() {
         super::hooks::entries(&prepared().bundles()[0], &f.loaded, &f.host, false).unwrap(),
     );
     for point in HookPoint::ALL {
-        assert_eq!(
-            chain.handles(point),
-            point != HookPoint::ModelStreamPermit,
-            "{}",
-            point.name()
-        );
+        assert!(chain.handles(point), "{}", point.name());
     }
     assert_eq!(
         chain.entries()[0].hook().permission_identity(),

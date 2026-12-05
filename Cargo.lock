@@ -275,12 +275,6 @@ checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
 
 [[package]]
 name = "base64"
-version = "0.21.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
-
-[[package]]
-name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
@@ -1422,7 +1416,6 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
- "pbjson",
  "prost",
  "serde",
  "serde_json",
@@ -1586,12 +1579,9 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "serde_norway",
  "tempfile",
  "tokio",
  "tokio-util",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1632,7 +1622,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "time",
  "uuid",
 ]
 
@@ -1713,7 +1702,6 @@ dependencies = [
  "hya-tool",
  "indexmap 2.14.2",
  "libc",
- "pbjson",
  "prost",
  "prost-types",
  "rand_core 0.9.5",
@@ -1721,7 +1709,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "time",
  "tokio",
  "tokio-util",
  "uuid",
@@ -2243,15 +2230,6 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
-
-[[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
 
 [[package]]
 name = "itertools"
@@ -2885,7 +2863,7 @@ version = "0.116.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c5ab63f46cfbf4ef58b5a78439202593fe4a8511281ba1de32303e2c28b0e5e8"
 dependencies = [
- "itertools 0.14.0",
+ "itertools",
  "memchr",
  "oxc_allocator",
  "oxc_ast",
@@ -2997,28 +2975,6 @@ dependencies = [
  "redox_syscall 0.5.18",
  "smallvec",
  "windows-link",
-]
-
-[[package]]
-name = "pbjson"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e6349fa080353f4a597daffd05cb81572a9c031a6d4fff7e504947496fcc68"
-dependencies = [
- "base64 0.21.7",
- "serde",
-]
-
-[[package]]
-name = "pbjson-build"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6eea3058763d6e656105d1403cb04e0a41b7bbac6362d413e7c33be0c32279c9"
-dependencies = [
- "heck",
- "itertools 0.13.0",
- "prost",
- "prost-types",
 ]
 
 [[package]]
@@ -3289,7 +3245,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools",
  "log",
  "multimap",
  "once_cell",
@@ -3309,7 +3265,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5616,37 +5572,25 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "axum",
- "clap",
- "eventsource-stream",
  "flate2",
- "futures",
  "heck",
- "hya-api",
  "hya-native-v3-wire",
  "hya-version",
  "indexmap 2.14.2",
- "libc",
- "pbjson-build",
  "proc-macro2",
  "prost",
  "prost-build",
  "prost-types",
  "protoc-bin-vendored",
  "regex",
- "reqwest",
  "semver",
  "serde",
  "serde_json",
  "serde_norway",
- "sha2",
- "sqlx",
  "syn 2.0.119",
  "tar",
  "tempfile",
- "tokio",
  "toml",
- "tonic",
  "tonic-build",
 ]
 

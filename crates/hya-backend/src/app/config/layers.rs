@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
 
-use super::file::{EngineSettings, check_legacy_config, parse_config};
+use super::file::{EngineSettings, parse_config};
 use super::profile::{profile_chain, profile_override, profile_path};
 
 /// Origin of a value in the effective configuration.
@@ -168,7 +168,6 @@ fn validate_project(config: &Path, table: &toml::Table) -> anyhow::Result<()> {
                     | "reasoning"
                     | "profile"
                     | "roles"
-                    | "categories"
                     | "agents"
                     | "mcp"
                     | "tools"
@@ -256,7 +255,6 @@ pub(crate) fn load_layers(
     config_file: &Path,
     registered_roots: &[PathBuf],
 ) -> anyhow::Result<EffectiveConfigReport> {
-    check_legacy_config(config_file)?;
     load_existing_layers(config_file, registered_roots)
 }
 
@@ -269,7 +267,7 @@ pub(crate) fn load_existing_layers(
         ensure!(
             base.get("schema_version").and_then(toml::Value::as_integer)
                 == Some(i64::from(super::CONFIG_SCHEMA_VERSION)),
-            "{} requires schema_version = 3; run `hya-migration run` to migrate",
+            "{} requires schema_version = 3",
             config_file.display()
         );
     }

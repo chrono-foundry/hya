@@ -1,5 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
+use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use hashlink::LinkedHashMap;
@@ -8,10 +9,9 @@ use tokio::sync::Notify;
 use tokio_util::task::TaskTracker;
 
 use super::ffi::*;
-use super::payload::Slab;
-use super::rpc::lock;
-
-pub(super) mod abi;
+use super::generation::{Anchor, anchor_fn};
+use super::payload::{EMPTY, Slab};
+use super::rpc::{lock, wait_notify};
 
 /// One record and its host-owned payload. Header extensions are skipped by the transport.
 #[derive(Debug)]
@@ -23,7 +23,6 @@ pub struct ConduitItem {
 }
 
 /// The host endpoint of a generation-scoped ABI v3 conduit.
-/// Dropping the endpoint, including on unwind, closes it.
 pub struct Conduit {
     pub(super) id: ConduitHandle,
     owner: Arc<Conduits>,
@@ -35,34 +34,28 @@ impl Conduit {
     pub fn id(&self) -> ConduitHandle {
         self.id
     }
-
     /// The configuration selected at open.
     pub fn config(&self) -> ConduitConfig {
         self.queue.config
     }
 
-    /// Remove the consumed prefix, including drops, from a host-to-bundle batch.
-    /// A `TRY_AGAIN` result leaves the first backpressured record at the front.
     pub(crate) fn push_batch(
         &self,
         items: &mut VecDeque<ConduitItem>,
     ) -> (StatusCode, ConduitPushBatchResult) {
         let len = items.len();
-        let mut result = ConduitPushBatchResult::default();
-        let status = self.queue.write(HOST_TO_BUNDLE, &mut result, |state| {
-            let candidates = items
+        let mut res = ConduitPushBatchResult::default();
+        let status = self.queue.write(HOST_TO_BUNDLE, &mut res, |state| {
+            let cands: Vec<_> = items
                 .iter()
-                .map(|item| {
-                    self.queue.candidate(
-                        item.header,
-                        item.payload.as_ref().map_or(0, |s| s.data.len()),
-                    )
+                .map(|i| {
+                    self.queue
+                        .candidate(i.header, i.payload.as_ref().map_or(0, |s| s.data.len()))
                 })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(self.queue.push(
-                state,
-                candidates.into_iter().map(|candidate| (candidate, ())),
-                |()| {
+                .collect::<Result<_, _>>()?;
+            Ok(self
+                .queue
+                .push(state, cands.into_iter().map(|c| (c, ())), |()| {
                     let Some(mut item) = items.pop_front() else {
                         unreachable!("one candidate per input record");
                     };
@@ -71,35 +64,31 @@ impl Conduit {
                     item.header.slab_offset = item.payload.as_ref().map_or(0, |s| s.range.start);
                     item.header.payload_len = item.payload.as_ref().map_or(0, |s| s.range.len());
                     item
-                },
-            ))
+                }))
         });
         (
-            if status == STATUS_OK && result.consumed != len {
+            if status == STATUS_OK && res.consumed != len {
                 STATUS_TRY_AGAIN
             } else {
                 status
             },
-            result,
+            res,
         )
     }
 
     /// Enqueue a hook observation directly in its dedicated host-to-bundle queue.
-    ///
-    /// Route IDs identify pending sessions and are retired when the session's
-    /// queue empties. The encoded observation carries the durable session ID.
     pub fn push_observation(
         &self,
         session: Option<SessionId>,
         interest: u64,
         payload: Slab,
     ) -> StatusCode {
-        let mut result = ConduitPushBatchResult::default();
-        let status = self.queue.write(HOST_TO_BUNDLE, &mut result, |state| {
+        let mut res = ConduitPushBatchResult::default();
+        let status = self.queue.write(HOST_TO_BUNDLE, &mut res, |state| {
             let route = match session {
                 None => 1,
-                Some(session) => match state.observation_routes.get(&session) {
-                    Some(&route) => route,
+                Some(s) => match state.observation_routes.get(&s) {
+                    Some(&r) => r,
                     None => state
                         .next_observation_route
                         .checked_add(1)
@@ -119,30 +108,28 @@ impl Conduit {
                 slab_offset: payload.range.start,
                 payload_len: payload.range.len(),
             };
-            let candidate = self.queue.candidate(header, payload.data.len())?;
-            let result = self
-                .queue
-                .push(state, [(candidate, payload)], |payload| ConduitItem {
-                    header,
-                    payload: Some(payload),
-                });
-            if result.consumed > result.dropped {
+            let cand = self.queue.candidate(header, payload.data.len())?;
+            let r = self.queue.push(state, [(cand, payload)], |p| ConduitItem {
+                header,
+                payload: Some(p),
+            });
+            if r.consumed > r.dropped {
                 state.observation_sequence = header.seq;
-                if let Some(session) = session {
-                    let entry = state.observation_routes.entry(session);
-                    if let std::collections::hash_map::Entry::Vacant(entry) = entry {
-                        entry.insert(route);
-                        state.next_observation_route = route;
-                        let Some(queue) = state.sessions.get_mut(&route) else {
-                            unreachable!("accepted observation has a queue");
-                        };
-                        queue.observation_session = Some(session);
-                    }
+                if let Some(s) = session
+                    && let std::collections::hash_map::Entry::Vacant(e) =
+                        state.observation_routes.entry(s)
+                {
+                    e.insert(route);
+                    state.next_observation_route = route;
+                    let Some(q) = state.sessions.get_mut(&route) else {
+                        unreachable!("accepted observation has a queue");
+                    };
+                    q.observation_session = Some(s);
                 }
             }
-            Ok(result)
+            Ok(r)
         });
-        if status == STATUS_OK && result.consumed == 0 {
+        if status == STATUS_OK && res.consumed == 0 {
             STATUS_TRY_AGAIN
         } else {
             status
@@ -150,9 +137,6 @@ impl Conduit {
     }
 
     /// Drain bundle-to-host data. Zero selects all sessions in round-robin order.
-    ///
-    /// # Errors
-    /// Returns `CLOSED` for a closed conduit or `FAILED_PRECONDITION` for the wrong direction.
     pub fn drain_batch(
         &self,
         session_id: u64,
@@ -162,54 +146,41 @@ impl Conduit {
     }
 
     /// Wait until data can be drained, even when another session already has data.
-    /// Zero selects all sessions.
-    ///
-    /// # Errors
-    /// Returns `CLOSED` for a closed conduit or `FAILED_PRECONDITION` for the wrong direction.
     pub async fn wait_readable(&self, session_id: u64) -> Result<(), StatusCode> {
         self.queue
-            .wait(BUNDLE_TO_HOST, |state| {
+            .wait(BUNDLE_TO_HOST, |s| {
                 if session_id == 0 {
-                    state.records != 0
+                    s.records != 0
                 } else {
-                    state.sessions.contains_key(&session_id)
+                    s.sessions.contains_key(&session_id)
                 }
             })
             .await
     }
 
-    /// Wait for a backpressured item to fit. Another writer may take the space first.
-    ///
-    /// # Errors
-    /// Returns `INVALID_ARGUMENT` for an invalid record, `CLOSED` for a closed conduit
-    /// or `FAILED_PRECONDITION` for the wrong direction.
     pub(crate) fn wait_writable(
         &self,
         item: &ConduitItem,
     ) -> impl std::future::Future<Output = Result<(), StatusCode>> + Send + use<'_> {
-        let candidate = self.queue.candidate(
+        let cand = self.queue.candidate(
             item.header,
             item.payload.as_ref().map_or(0, |s| s.data.len()),
         );
         async move {
-            let candidate = candidate?;
+            let cand = cand?;
             self.queue
-                .wait(HOST_TO_BUNDLE, |state| self.queue.fits(state, candidate))
+                .wait(HOST_TO_BUNDLE, |s| self.queue.fits(s, cand))
                 .await
         }
     }
 
     pub(super) async fn wait_closed(&self) {
-        loop {
-            let changed = self.queue.changed.notified();
-            if lock(&self.queue.state).closed {
-                return;
-            }
-            changed.await;
-        }
+        wait_notify(&self.queue.changed, || {
+            lock(&self.queue.state).closed.then_some(())
+        })
+        .await;
     }
 
-    /// Close the conduit and return the number of lossless records still queued.
     pub(crate) fn close(&self) -> u64 {
         self.owner.close(self.id).unwrap_or(0)
     }
@@ -241,92 +212,89 @@ struct Registry {
 }
 
 impl Conduits {
-    pub(super) fn activate(&self, table: BundleTable, runtime: &tokio::runtime::Handle) {
-        let mut state = lock(&self.state);
-        state.peer = table.conduit_notify.map(|notify| Peer {
+    pub(super) fn activate(&self, table: BundleTable, rt: &tokio::runtime::Handle) {
+        let mut st = lock(&self.state);
+        st.peer = table.conduit_notify.map(|notify| Peer {
             ctx: table.ctx as usize,
             notify,
         });
-        if let Some(peer) = state.peer {
-            for (&id, queue) in &state.queues {
+        if let Some(peer) = st.peer {
+            for (&id, q) in &st.queues {
                 self.workers
-                    .spawn_on(Arc::clone(queue).notify_peer(peer, id), runtime);
+                    .spawn_on(Arc::clone(q).notify_peer(peer, id), rt);
             }
         }
     }
 
-    pub(super) fn reserve(&self, config: ConduitConfig) -> Result<ConduitHandle, StatusCode> {
-        self.insert(config, None)
+    pub(super) fn reserve(&self, cfg: ConduitConfig) -> Result<ConduitHandle, StatusCode> {
+        self.insert(cfg, None)
     }
 
     pub(super) fn open(
         &self,
-        config: ConduitConfig,
-        runtime: &tokio::runtime::Handle,
+        cfg: ConduitConfig,
+        rt: &tokio::runtime::Handle,
     ) -> Result<ConduitHandle, StatusCode> {
-        self.insert(config, Some(runtime))
+        self.insert(cfg, Some(rt))
     }
 
     fn insert(
         &self,
-        config: ConduitConfig,
-        runtime: Option<&tokio::runtime::Handle>,
+        cfg: ConduitConfig,
+        rt: Option<&tokio::runtime::Handle>,
     ) -> Result<ConduitHandle, StatusCode> {
-        if !matches!(config.direction, HOST_TO_BUNDLE | BUNDLE_TO_HOST)
+        if !matches!(cfg.direction, HOST_TO_BUNDLE | BUNDLE_TO_HOST)
             || !matches!(
-                config.delivery_class,
+                cfg.delivery_class,
                 DELIVERY_LOSSLESS_ORDERED | DELIVERY_CONFLATABLE | DELIVERY_DROPPABLE
             )
-            || config.record_kind == 0
-            || config.session_byte_cap < size_of::<ConduitRecordHeader>() as u64
-            || config.session_byte_cap > config.global_byte_cap / 2
-            || config.session_record_cap == 0
-            || config.session_record_cap > config.global_record_cap / 2
+            || cfg.record_kind == 0
+            || cfg.session_byte_cap < size_of::<ConduitRecordHeader>() as u64
+            || cfg.session_byte_cap > cfg.global_byte_cap / 2
+            || cfg.session_record_cap == 0
+            || cfg.session_record_cap > cfg.global_record_cap / 2
         {
             return Err(STATUS_INVALID_ARGUMENT);
         }
-        let mut state = lock(&self.state);
-        let worker = runtime
-            .map(|runtime| {
-                state
-                    .peer
-                    .map(|peer| (peer, runtime))
-                    .ok_or(if self.workers.is_closed() {
-                        STATUS_CLOSED
-                    } else {
-                        STATUS_FAILED_PRECONDITION
-                    })
+        let mut st = lock(&self.state);
+        let worker = rt
+            .map(|r| {
+                st.peer.map(|p| (p, r)).ok_or(if self.workers.is_closed() {
+                    STATUS_CLOSED
+                } else {
+                    STATUS_FAILED_PRECONDITION
+                })
             })
             .transpose()?;
-        let id = state.next.checked_add(1).ok_or(STATUS_RESOURCE_EXHAUSTED)?;
-        state.next = id;
-        let queue = Arc::new(ConduitQueue {
-            config,
+        let id = st.next.checked_add(1).ok_or(STATUS_RESOURCE_EXHAUSTED)?;
+        st.next = id;
+        let q = Arc::new(ConduitQueue {
+            config: cfg,
             state: Mutex::default(),
             changed: Notify::new(),
             pending: Notify::new(),
         });
-        if let Some((peer, runtime)) = worker {
+        if let Some((peer, r)) = worker {
             self.workers
-                .spawn_on(Arc::clone(&queue).notify_peer(peer, id), runtime);
+                .spawn_on(Arc::clone(&q).notify_peer(peer, id), r);
         }
-        state.queues.insert(id, queue);
+        st.queues.insert(id, q);
         Ok(id)
     }
 
     pub(super) fn spawn_host<F, Fut>(
         self: &Arc<Self>,
-        config: ConduitConfig,
-        runtime: &tokio::runtime::Handle,
+        cfg: ConduitConfig,
+        rt: &tokio::runtime::Handle,
         produce: F,
     ) -> Result<ConduitHandle, StatusCode>
     where
         F: FnOnce(Conduit) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        let id = self.open(config, runtime)?;
+        let id = self.open(cfg, rt)?;
         let conduit = self.take(id)?;
-        self.workers.spawn_on(produce(conduit), runtime);
+        self.workers.spawn_on(produce(conduit), rt);
         Ok(id)
     }
 
@@ -340,15 +308,15 @@ impl Conduits {
 
     pub(super) fn take(self: &Arc<Self>, id: ConduitHandle) -> Result<Conduit, StatusCode> {
         let queue = self.get(id)?;
-        let mut state = lock(&queue.state);
-        if state.closed {
+        let mut st = lock(&queue.state);
+        if st.closed {
             return Err(STATUS_CLOSED);
         }
-        if state.claimed {
+        if st.claimed {
             return Err(STATUS_ALREADY_EXISTS);
         }
-        state.claimed = true;
-        drop(state);
+        st.claimed = true;
+        drop(st);
         Ok(Conduit {
             id,
             owner: Arc::clone(self),
@@ -357,16 +325,18 @@ impl Conduits {
     }
 
     pub(super) fn close(&self, id: ConduitHandle) -> Result<u64, StatusCode> {
-        let mut state = lock(&self.state);
-        let queue = state.queues.remove(&id).ok_or(STATUS_CLOSED)?;
-        Ok(queue.close())
+        Ok(lock(&self.state)
+            .queues
+            .remove(&id)
+            .ok_or(STATUS_CLOSED)?
+            .close())
     }
 
     pub(super) fn close_all(&self) {
-        let mut state = lock(&self.state);
-        state.peer = None;
-        for (_, queue) in state.queues.drain() {
-            queue.close();
+        let mut st = lock(&self.state);
+        st.peer = None;
+        for (_, q) in st.queues.drain() {
+            q.close();
         }
         self.workers.close();
     }
@@ -413,33 +383,29 @@ enum Records {
 impl Records {
     fn len(&self) -> usize {
         match self {
-            Self::Ordered(records) => records.len(),
-            Self::Conflatable(records) => records.len(),
+            Self::Ordered(r) => r.len(),
+            Self::Conflatable(r) => r.len(),
         }
     }
-
-    fn previous_bytes(&self, key: u64) -> Option<u64> {
+    fn prev_bytes(&self, key: u64) -> Option<u64> {
         match self {
             Self::Ordered(_) => None,
-            Self::Conflatable(records) => records.get(&key).map(|(_, bytes)| *bytes),
+            Self::Conflatable(r) => r.get(&key).map(|(_, b)| *b),
         }
     }
-
-    fn push(&mut self, key: u64, record: Buffered) -> Option<Buffered> {
+    fn push(&mut self, key: u64, rec: Buffered) -> Option<Buffered> {
         match self {
-            Self::Ordered(records) => {
-                records.push_back(record);
+            Self::Ordered(r) => {
+                r.push_back(rec);
                 None
             }
-            // insert moves the latest value to the back, preserving order among survivors.
-            Self::Conflatable(records) => records.insert(key, record),
+            Self::Conflatable(r) => r.insert(key, rec),
         }
     }
-
     fn pop(&mut self) -> Option<Buffered> {
         match self {
-            Self::Ordered(records) => records.pop_front(),
-            Self::Conflatable(records) => records.pop_front().map(|(_, record)| record),
+            Self::Ordered(r) => r.pop_front(),
+            Self::Conflatable(r) => r.pop_front().map(|(_, v)| v),
         }
     }
 }
@@ -470,27 +436,22 @@ impl ConduitQueue {
         })
     }
 
-    fn fits(&self, state: &State, next: Candidate) -> bool {
-        let session = state.sessions.get(&next.session);
-        let (bytes, records, previous) = session.map_or((0, 0, None), |session| {
-            (
-                session.bytes,
-                session.records.len(),
-                session.records.previous_bytes(next.key),
-            )
+    fn fits(&self, st: &State, next: Candidate) -> bool {
+        let (bytes, recs, prev) = st.sessions.get(&next.session).map_or((0, 0, None), |s| {
+            (s.bytes, s.records.len(), s.records.prev_bytes(next.key))
         });
-        let reclaim = previous.unwrap_or(0);
+        let reclaim = prev.unwrap_or(0);
         next.bytes <= self.config.session_byte_cap - (bytes - reclaim)
-            && next.bytes <= self.config.global_byte_cap - (state.bytes - reclaim)
-            && (previous.is_some()
-                || (records < self.config.session_record_cap
-                    && state.records < self.config.global_record_cap))
+            && next.bytes <= self.config.global_byte_cap - (st.bytes - reclaim)
+            && (prev.is_some()
+                || (recs < self.config.session_record_cap
+                    && st.records < self.config.global_record_cap))
     }
 
-    fn check(&self, state: &State, direction: u32) -> Result<(), StatusCode> {
-        if state.closed {
+    fn check(&self, st: &State, dir: u32) -> Result<(), StatusCode> {
+        if st.closed {
             Err(STATUS_CLOSED)
-        } else if self.config.direction != direction {
+        } else if self.config.direction != dir {
             Err(STATUS_FAILED_PRECONDITION)
         } else {
             Ok(())
@@ -499,20 +460,20 @@ impl ConduitQueue {
 
     fn write(
         &self,
-        direction: u32,
+        dir: u32,
         out: &mut ConduitPushBatchResult,
         push: impl FnOnce(&mut State) -> Result<ConduitPushBatchResult, StatusCode>,
     ) -> StatusCode {
-        let mut state = lock(&self.state);
-        if let Err(code) = self.check(&state, direction) {
+        let mut st = lock(&self.state);
+        if let Err(code) = self.check(&st, dir) {
             return code;
         }
-        let was_empty = state.records == 0;
-        match push(&mut state) {
-            Ok(result) => {
-                *out = result;
-                if direction == HOST_TO_BUNDLE && was_empty && state.records != 0 {
-                    self.edge(&mut state);
+        let was_empty = st.records == 0;
+        match push(&mut st) {
+            Ok(res) => {
+                *out = res;
+                if dir == HOST_TO_BUNDLE && was_empty && st.records != 0 {
+                    self.edge(&mut st);
                 }
                 STATUS_OK
             }
@@ -522,28 +483,27 @@ impl ConduitQueue {
 
     fn push<T>(
         &self,
-        state: &mut State,
+        st: &mut State,
         inputs: impl IntoIterator<Item = (Candidate, T)>,
         mut take: impl FnMut(T) -> ConduitItem,
     ) -> ConduitPushBatchResult {
-        let mut result = ConduitPushBatchResult::default();
-        let mut session_became_ready = false;
-        let mut released_bytes = false;
+        let (mut res, mut became_ready, mut released) =
+            (ConduitPushBatchResult::default(), false, false);
         let conflatable = self.config.delivery_class == DELIVERY_CONFLATABLE;
         for (next, input) in inputs {
-            if !self.fits(state, next) {
+            if !self.fits(st, next) {
                 if self.config.delivery_class != DELIVERY_DROPPABLE {
                     if self.config.direction == BUNDLE_TO_HOST {
-                        state.blocked.insert(next.session, next);
+                        st.blocked.insert(next.session, next);
                     }
                     break;
                 }
                 drop(take(input));
-                result.dropped += 1;
+                res.dropped += 1;
             } else {
                 let item = take(input);
-                let session = state.sessions.entry(next.session).or_insert_with(|| {
-                    session_became_ready = true;
+                let s = st.sessions.entry(next.session).or_insert_with(|| {
+                    became_ready = true;
                     Session {
                         observation_session: None,
                         records: if conflatable {
@@ -554,72 +514,67 @@ impl ConduitQueue {
                         bytes: 0,
                     }
                 });
-                if let Some((_, old_bytes)) = session.records.push(next.key, (item, next.bytes)) {
-                    released_bytes |= next.bytes < old_bytes;
-                    session.bytes -= old_bytes;
-                    state.bytes -= old_bytes;
-                    result.conflated += 1;
+                if let Some((_, old)) = s.records.push(next.key, (item, next.bytes)) {
+                    released |= next.bytes < old;
+                    s.bytes -= old;
+                    st.bytes -= old;
+                    res.conflated += 1;
                 } else {
-                    state.records += 1;
+                    st.records += 1;
                 }
-                session.bytes += next.bytes;
-                state.bytes += next.bytes;
+                s.bytes += next.bytes;
+                st.bytes += next.bytes;
             }
-            result.consumed += 1;
+            res.consumed += 1;
         }
         if self.config.direction == BUNDLE_TO_HOST {
-            if session_became_ready {
+            if became_ready {
                 self.changed.notify_waiters();
             }
-            if released_bytes {
-                self.capacity_edge(state);
+            if released {
+                self.capacity_edge(st);
             }
-        } else if released_bytes {
+        } else if released {
             self.changed.notify_waiters();
         }
-        result
+        res
     }
 
-    fn drain(
-        &self,
-        direction: u32,
-        session_id: u64,
-        capacity: usize,
-    ) -> Result<Vec<ConduitItem>, StatusCode> {
-        let mut state = lock(&self.state);
-        self.check(&state, direction)?;
-        let mut items = Vec::with_capacity(capacity.min(state.records));
-        for _ in 0..capacity {
+    fn drain(&self, dir: u32, session_id: u64, cap: usize) -> Result<Vec<ConduitItem>, StatusCode> {
+        let mut st = lock(&self.state);
+        self.check(&st, dir)?;
+        let mut items = Vec::with_capacity(cap.min(st.records));
+        for _ in 0..cap {
             let id = if session_id == 0 {
-                let Some((&id, _)) = state.sessions.front() else {
+                let Some((&id, _)) = st.sessions.front() else {
                     break;
                 };
                 id
             } else {
                 session_id
             };
-            let Some(session) = state.sessions.get_mut(&id) else {
+            let Some(s) = st.sessions.get_mut(&id) else {
                 break;
             };
-            let Some((item, bytes)) = session.records.pop() else {
-                unreachable!("ready session has a record");
+            let Some((item, bytes)) = s.records.pop() else {
+                unreachable!("ready session has a record")
             };
-            session.bytes -= bytes;
-            if session.records.len() == 0 {
-                if let Some(session) = session.observation_session {
-                    state.observation_routes.remove(&session);
+            s.bytes -= bytes;
+            if s.records.len() == 0 {
+                if let Some(obs) = s.observation_session {
+                    st.observation_routes.remove(&obs);
                 }
-                state.sessions.remove(&id);
+                st.sessions.remove(&id);
             } else if session_id == 0 {
-                state.sessions.to_back(&id);
+                st.sessions.to_back(&id);
             }
-            state.records -= 1;
-            state.bytes -= bytes;
+            st.records -= 1;
+            st.bytes -= bytes;
             items.push(item);
         }
         if !items.is_empty() {
-            if direction == BUNDLE_TO_HOST {
-                self.capacity_edge(&mut state);
+            if dir == BUNDLE_TO_HOST {
+                self.capacity_edge(&mut st);
             } else {
                 self.changed.notify_waiters();
             }
@@ -627,45 +582,42 @@ impl ConduitQueue {
         Ok(items)
     }
 
-    fn capacity_edge(&self, state: &mut State) {
-        let mut blocked = std::mem::take(&mut state.blocked);
+    fn capacity_edge(&self, st: &mut State) {
+        let mut blocked = std::mem::take(&mut st.blocked);
         let before = blocked.len();
-        blocked.retain(|_, next| !self.fits(state, *next));
+        blocked.retain(|_, next| !self.fits(st, *next));
         if blocked.len() != before {
-            self.edge(state);
+            self.edge(st);
         }
-        state.blocked = blocked;
+        st.blocked = blocked;
     }
 
-    fn edge(&self, state: &mut State) {
-        if !state.edge {
-            state.edge = true;
+    fn edge(&self, st: &mut State) {
+        if !st.edge {
+            st.edge = true;
             self.pending.notify_one();
         }
     }
 
-    async fn wait(&self, direction: u32, ready: impl Fn(&State) -> bool) -> Result<(), StatusCode> {
-        loop {
-            let changed = self.changed.notified();
-            {
-                let state = lock(&self.state);
-                self.check(&state, direction)?;
-                if ready(&state) {
-                    return Ok(());
-                }
+    async fn wait(&self, dir: u32, ready: impl Fn(&State) -> bool) -> Result<(), StatusCode> {
+        wait_notify(&self.changed, || {
+            let st = lock(&self.state);
+            match self.check(&st, dir) {
+                Err(e) => Some(Err(e)),
+                Ok(()) => ready(&st).then_some(Ok(())),
             }
-            changed.await;
-        }
+        })
+        .await
     }
 
     fn close(&self) -> u64 {
-        let mut state = lock(&self.state);
+        let mut st = lock(&self.state);
         let undelivered = if self.config.delivery_class == DELIVERY_LOSSLESS_ORDERED {
-            state.records as u64
+            st.records as u64
         } else {
             0
         };
-        *state = State {
+        *st = State {
             closed: true,
             ..State::default()
         };
@@ -678,10 +630,10 @@ impl ConduitQueue {
         loop {
             self.pending.notified().await;
             let edge = {
-                let mut state = lock(&self.state);
-                if state.closed {
+                let mut st = lock(&self.state);
+                if st.closed {
                     CONDUIT_CLOSED
-                } else if !std::mem::take(&mut state.edge) {
+                } else if !std::mem::take(&mut st.edge) {
                     continue;
                 } else if self.config.direction == HOST_TO_BUNDLE {
                     CONDUIT_READABLE
@@ -696,6 +648,109 @@ impl ConduitQueue {
             }
         }
     }
+}
+
+pub(super) mod abi {
+    use super::*;
+
+    anchor_fn!(pub(in crate::v3) open_batch(a, token: Handle, config: *const ConduitConfig, out: *mut ConduitHandle) -> StatusCode = STATUS_INTERNAL; {
+        if out.is_null() || config.is_null() || (unsafe { config.cast::<u32>().read() } as usize) < size_of::<ConduitConfig>() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { out.write(0) };
+        let Some(inbound) = a.inbound.upgrade().filter(|_| !a.conduits.workers.is_closed()) else {
+            return STATUS_CLOSED;
+        };
+        if !lock(&inbound.controls.scopes).contains_key(&token) {
+            return STATUS_PERMISSION_DENIED;
+        }
+        match a.conduits.open(unsafe { config.read() }, &a.runtime) {
+            Ok(id) => { unsafe { out.write(id) }; STATUS_OK }
+            Err(code) => code,
+        }
+    });
+
+    anchor_fn!(pub(in crate::v3) push_batch(a, id: ConduitHandle, headers: *const c_void, len: usize, stride: usize, out: *mut ConduitPushBatchResult) -> StatusCode = STATUS_INTERNAL; {
+        let Some(out) = (unsafe { out.as_mut() }) else { return STATUS_INVALID_ARGUMENT; };
+        *out = ConduitPushBatchResult::default();
+        let Ok(queue) = a.conduits.get(id) else { return STATUS_CLOSED; };
+        let base = size_of::<ConduitRecordHeader>();
+        if len != 0 && (headers.is_null() || stride < base || len > isize::MAX as usize / stride) {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let status = queue.write(BUNDLE_TO_HOST, out, |state| {
+            a.slabs.with_entries(|slabs| {
+                let (mut seen, mut parsed) = (HashSet::new(), Vec::with_capacity(len));
+                for i in 0..len {
+                    let h = unsafe { headers.cast::<u8>().add(i * stride).cast::<ConduitRecordHeader>().read_unaligned() };
+                    if !(base..=stride).contains(&(h.header_size as usize)) {
+                        return Err(STATUS_INVALID_ARGUMENT);
+                    }
+                    let backing = if h.slab_id == 0 {
+                        if h.slab_offset != 0 || h.payload_len != 0 { return Err(STATUS_INVALID_ARGUMENT); }
+                        0
+                    } else {
+                        let slab = slabs.get(&h.slab_id).ok_or(STATUS_INVALID_ARGUMENT)?;
+                        if !seen.insert(h.slab_id) || h.slab_offset > slab.len() || h.payload_len > slab.len() - h.slab_offset {
+                            return Err(STATUS_INVALID_ARGUMENT);
+                        }
+                        slab.len()
+                    };
+                    parsed.push((queue.candidate(h, backing)?, h));
+                }
+                Ok(queue.push(state, parsed, |mut header| {
+                    let payload = slabs.remove(&header.slab_id).map(|data| Slab {
+                        media: MEDIA_OPAQUE,
+                        data,
+                        range: header.slab_offset..header.slab_offset + header.payload_len,
+                    });
+                    (header.header_size, header.slab_id) = (base as u32, 0);
+                    ConduitItem { header, payload }
+                }))
+            })
+        });
+        if status == STATUS_OK && out.consumed != len { STATUS_TRY_AGAIN } else { status }
+    });
+
+    anchor_fn!(pub(in crate::v3) drain_batch(a, id: ConduitHandle, session_id: u64, out: *mut ConduitRead, cap: usize, out_len: *mut usize) -> StatusCode = STATUS_INTERNAL; {
+        if out_len.is_null() || (cap != 0 && out.is_null()) || cap > isize::MAX as usize / size_of::<ConduitRead>() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { out_len.write(0) };
+        let items = match a.conduits.get(id).and_then(|q| q.drain(HOST_TO_BUNDLE, session_id, cap)) {
+            Ok(items) => items,
+            Err(code) => return code,
+        };
+        let (mut allocs, mut rows) = (Vec::new(), Vec::with_capacity(items.len()));
+        for ConduitItem { header, payload } in items {
+            let has_slab = payload.is_some();
+            let payload = payload.map_or(EMPTY, |slab| {
+                let b = Bytes { ptr: slab.data.ptr().wrapping_add(slab.range.start), len: slab.range.len() };
+                allocs.push(slab.data);
+                b
+            });
+            rows.push((has_slab, ConduitRead { header, payload }));
+        }
+        let Some(ids) = a.slabs.insert_batch(allocs) else {
+            a.conduits.close_all();
+            return STATUS_RESOURCE_EXHAUSTED;
+        };
+        let (count, mut slab_id) = (rows.len(), ids.start);
+        for (i, (has_slab, mut row)) in rows.into_iter().enumerate() {
+            if has_slab { row.header.slab_id = slab_id; slab_id += 1; }
+            unsafe { out.add(i).write(row) };
+        }
+        unsafe { out_len.write(count) };
+        STATUS_OK
+    });
+
+    anchor_fn!(pub(in crate::v3) close(a, id: Handle, out: *mut ConduitCloseResult) -> StatusCode = STATUS_INTERNAL; {
+        if out.is_null() { return STATUS_INVALID_ARGUMENT; }
+        match a.conduits.close(id) {
+            Ok(undelivered_lossless) => { unsafe { ptr::write(out, ConduitCloseResult { undelivered_lossless }) }; STATUS_OK }
+            Err(code) => code,
+        }
+    });
 }
 
 #[cfg(test)]

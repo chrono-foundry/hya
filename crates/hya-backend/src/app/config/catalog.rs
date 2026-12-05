@@ -360,9 +360,6 @@ pub(crate) async fn probe_provider(
 /// registered labels and the provider bundles that did not load, with why.
 #[must_use]
 pub(crate) fn unknown_kind(kind: &str, kinds: &ProviderKinds) -> String {
-    if kind == "openai-codex" {
-        return crate::app::oauth::legacy_codex_hint("<provider>");
-    }
     format!(
         "unknown provider kind `{kind}` (expected one of {}{})",
         kinds.labels().collect::<Vec<_>>().join(", "),

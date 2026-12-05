@@ -8,21 +8,12 @@ use hya_native_v3_wire::ffi::*;
 
 pub(super) fn check(include_dir: &Path, compiler: &str, lang: &str, std: &str) -> Result<()> {
     let mut source = String::from(
-        "#include \"hya_bundle.h\"\n\
-         #ifdef __cplusplus\n\
-         #define ASSERT(e) static_assert((e), #e)\n\
-         #define ALIGN(t) alignof(t)\n\
-         #else\n\
-         #define ASSERT(e) _Static_assert((e), #e)\n\
-         #define ALIGN(t) _Alignof(t)\n\
-         #endif\n",
+        "#include \"hya_bundle.h\"\n#ifdef __cplusplus\n#define ASSERT(e) static_assert((e), #e)\n#define ALIGN(t) alignof(t)\n#else\n#define ASSERT(e) _Static_assert((e), #e)\n#define ALIGN(t) _Alignof(t)\n#endif\n",
     );
     macro_rules! layout {
         ($rust:ty, $c:ident; $($field:ident),+ $(,)?) => {
-            writeln!(source, "ASSERT(sizeof({}) == {});", stringify!($c), size_of::<$rust>())?;
-            writeln!(source, "ASSERT(ALIGN({}) == {});", stringify!($c), align_of::<$rust>())?;
-            $(writeln!(source, "ASSERT(offsetof({}, {}) == {});",
-                stringify!($c), stringify!($field), offset_of!($rust, $field))?;)+
+            writeln!(source, "ASSERT(sizeof({}) == {}); ASSERT(ALIGN({}) == {});", stringify!($c), size_of::<$rust>(), stringify!($c), align_of::<$rust>())?;
+            $(writeln!(source, "ASSERT(offsetof({}, {}) == {});", stringify!($c), stringify!($field), offset_of!($rust, $field))?;)+
         };
     }
     layout!(Bytes, hya_v3_bytes_t; ptr, len);
@@ -42,13 +33,12 @@ pub(super) fn check(include_dir: &Path, compiler: &str, lang: &str, std: &str) -
     layout!(ConduitRead, hya_v3_conduit_read_t; header, payload);
     layout!(HostTable, hya_v3_host_table_t; abi_major, struct_size, ctx, call, cancel, alloc_batch_buf, release_batch_buf, conduit_open, conduit_push, conduit_drain, conduit_close, log, grant, release_handles, release_batch_bufs, invoke, cancel_call, conduit_open_batch, conduit_push_batch, conduit_drain_batch);
     layout!(BundleTable, hya_v3_bundle_table_t; abi_major, struct_size, ctx, bootstrap_encoding, call, cancel, conduit_notify, grant, release_handles, finish, invoke, cancel_call);
-
-    for (name, expected) in [
+    for (n, v) in [
         ("HOST_TABLE_V3_0_SIZE", HOST_TABLE_V3_0_SIZE),
         ("BUNDLE_TABLE_V3_0_SIZE", BUNDLE_TABLE_V3_0_SIZE),
         ("CALL_HEADER_V3_0_SIZE", CALL_HEADER_V3_0_SIZE),
     ] {
-        writeln!(source, "ASSERT(HYA_V3_{name} == {expected});")?;
+        writeln!(source, "ASSERT(HYA_V3_{n} == {v});")?;
     }
     let mut child = Command::new(compiler)
         .args([
@@ -66,12 +56,8 @@ pub(super) fn check(include_dir: &Path, compiler: &str, lang: &str, std: &str) -
         .arg("-")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("start {compiler} for Native ABI v3 layout checks"))?;
-    std::io::Write::write_all(
-        &mut child.stdin.take().context("compiler stdin")?,
-        source.as_bytes(),
-    )?;
+        .spawn()?;
+    std::io::Write::write_all(&mut child.stdin.take().context("stdin")?, source.as_bytes())?;
     let output = child.wait_with_output()?;
     ensure!(
         output.status.success(),
@@ -84,10 +70,9 @@ pub(super) fn check(include_dir: &Path, compiler: &str, lang: &str, std: &str) -
 #[cfg(test)]
 #[test]
 fn cxx_matches_rust_layout() -> Result<()> {
-    let root = crate::gen_api::workspace_root()?;
-    let header = root.join(crate::gen_native::HEADER);
+    let header = crate::gen_api::workspace_root()?.join(crate::gen_native::HEADER);
     check(
-        header.parent().context("C include directory")?,
+        header.parent().context("C include dir")?,
         "c++",
         "c++",
         "c++17",

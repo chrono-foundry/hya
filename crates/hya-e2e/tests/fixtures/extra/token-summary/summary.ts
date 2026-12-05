@@ -46,7 +46,6 @@ export interface WireUsageTotals {
   reasoning: number;
   reasoning_unknown_output: number;
   rounds: number;
-  legacy_messages: number;
 }
 
 /** `output` split into thinking / visible / unknown; `thinking + visible + unknown == output`. */

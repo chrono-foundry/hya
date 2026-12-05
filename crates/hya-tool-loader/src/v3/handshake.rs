@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_void};
-use std::mem::size_of;
+use std::mem::{offset_of, size_of};
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -10,70 +10,54 @@ use hya_native_v3_wire::{
     dispatch,
     panic::contain,
     rpc::{Packet, WireMessage},
-    wire,
+    wire::{self, handshake::*},
 };
 use sha2::{Digest as _, Sha256};
 
 use super::control;
 use super::generation::{Anchor, Lifecycle, report_panic};
-use super::rpc::{HostRpc, Reply, next_call_id};
+use super::payload::{bytes, slice};
+use super::rpc::{HostRpc, Reply, lock, next_call_id};
 use super::{LoadedV3, V3Failure, ffi};
-use wire::handshake::{
-    DescribeResponse, InterfaceGrant, NegotiateRequest, UnavailableInterface, UnavailableReason,
-};
 
 static LIBRARIES_V3: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
+const ENCODINGS: [wire::Encoding; 2] = [wire::Encoding::Protobuf, wire::Encoding::Protojson];
 
 pub(super) fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], V3Failure> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
+    if hex.len() != 64 {
         return Err(V3Failure::Library(format!(
             "invalid library SHA-256 hex length ({})",
-            bytes.len()
+            hex.len()
         )));
     }
     let mut out = [0u8; 32];
-    let (pairs, _) = bytes.as_chunks::<2>();
-    for (index, pair) in pairs.iter().enumerate() {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out[index] = (hi << 4) | lo;
+    for (dst, chunk) in out.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| V3Failure::Library("invalid hex character in library SHA-256".into()))?;
+        *dst = u8::from_str_radix(s, 16)
+            .map_err(|_| V3Failure::Library("invalid hex character in library SHA-256".into()))?;
     }
     Ok(out)
 }
 
-fn hex_nibble(byte: u8) -> Result<u8, V3Failure> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(V3Failure::Library(
-            "invalid hex character in library SHA-256".into(),
-        )),
-    }
-}
-
 pub(super) fn cached_handle(digest: [u8; 32]) -> Option<usize> {
-    let libraries = LIBRARIES_V3
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    libraries.get(&digest).copied()
+    lock(LIBRARIES_V3.get_or_init(Mutex::default))
+        .get(&digest)
+        .copied()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_from_handle(
     handle: usize,
     bundle_id: &str,
     version: &str,
     providers: bool,
     rpc: HostRpc,
-    metadata: Option<&hya_bundle::NativeV3Metadata>,
+    meta: Option<&hya_bundle::NativeV3Metadata>,
 ) -> Result<LoadedV3, V3Failure> {
-    let symbol = crate::library::symbol(handle, b"hya_v3_entry\0").map_err(V3Failure::Library)?;
-    // SAFETY: v3 libraries export this symbol with the EntryFn signature.
-    let entry = unsafe { std::mem::transmute::<usize, ffi::EntryFn>(symbol) };
+    let sym = crate::library::symbol(handle, b"hya_v3_entry\0").map_err(V3Failure::Library)?;
+    // SAFETY: v3 libraries export hya_v3_entry with the EntryFn signature.
+    let entry = unsafe { std::mem::transmute::<usize, ffi::EntryFn>(sym) };
     load_entry(
         entry,
         bundle_id,
@@ -81,29 +65,33 @@ pub(super) fn load_from_handle(
         providers,
         rpc,
         BOOTSTRAP_TIMEOUT,
-        metadata,
+        meta,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load_from_path(
-    library_path: &std::path::Path,
+    path: &std::path::Path,
     expected_sha256: &str,
     bundle_id: &str,
     version: &str,
     providers: bool,
     rpc: HostRpc,
-    metadata: Option<&hya_bundle::NativeV3Metadata>,
+    meta: Option<&hya_bundle::NativeV3Metadata>,
 ) -> Result<LoadedV3, V3Failure> {
     let digest = parse_sha256_hex(expected_sha256)?;
-    let handle = if let Some(handle) = cached_handle(digest) {
-        handle
-    } else {
-        crate::library::verify_private_library_path(library_path, None)
-            .map_err(|error| V3Failure::Library(format!("{}: {error}", library_path.display())))?;
-        dlopen_and_pin(library_path, digest)?
+    let handle = match cached_handle(digest) {
+        Some(h) => h,
+        None => {
+            crate::library::verify_private_library_path(path, None)
+                .map_err(|e| V3Failure::Library(format!("{}: {e}", path.display())))?;
+            dlopen_and_pin(path, digest)?
+        }
     };
-    load_from_handle(handle, bundle_id, version, providers, rpc, metadata)
+    load_from_handle(handle, bundle_id, version, providers, rpc, meta)
+}
+
+fn hex_digest(digest: [u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub(super) fn load(
@@ -113,13 +101,10 @@ pub(super) fn load(
     version: &str,
     providers: bool,
     rpc: HostRpc,
-    metadata: Option<&hya_bundle::NativeV3Metadata>,
+    meta: Option<&hya_bundle::NativeV3Metadata>,
 ) -> Result<LoadedV3, V3Failure> {
     let digest: [u8; 32] = Sha256::digest(payload).into();
-    let actual = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let actual = hex_digest(digest);
     if !expected_sha256.eq_ignore_ascii_case(&actual) {
         return Err(V3Failure::Sha256 {
             expected: expected_sha256.to_owned(),
@@ -127,46 +112,39 @@ pub(super) fn load(
         });
     }
     let handle = pinned_library_with_hex(payload, digest, &actual)?;
-    load_from_handle(handle, bundle_id, version, providers, rpc, metadata)
+    load_from_handle(handle, bundle_id, version, providers, rpc, meta)
 }
 
 #[cfg(test)]
 fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<usize, V3Failure> {
-    let hex = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    pinned_library_with_hex(payload, digest, &hex)
+    pinned_library_with_hex(payload, digest, &hex_digest(digest))
 }
 
 fn pinned_library_with_hex(
     payload: &[u8],
     digest: [u8; 32],
-    digest_hex: &str,
+    hex: &str,
 ) -> Result<usize, V3Failure> {
-    if let Some(handle) = cached_handle(digest) {
-        return Ok(handle);
+    if let Some(h) = cached_handle(digest) {
+        return Ok(h);
     }
     let staged = crate::library::stage_library_with_digest(
         payload,
-        digest_hex,
+        hex,
         &format!("libhya-native-v3.{}", std::env::consts::DLL_EXTENSION),
     )
     .map_err(V3Failure::Library)?;
-    let result = dlopen_and_pin(&staged, digest);
+    let res = dlopen_and_pin(&staged, digest);
     crate::library::remove_staged_temp(&staged);
-    result
+    res
 }
 
 fn dlopen_and_pin(staged: &std::path::Path, digest: [u8; 32]) -> Result<usize, V3Failure> {
-    if let Some(handle) = cached_handle(digest) {
-        return Ok(handle);
+    if let Some(h) = cached_handle(digest) {
+        return Ok(h);
     }
     let path = CString::new(staged.as_os_str().as_encoded_bytes())
-        .map_err(|error| V3Failure::Library(error.to_string()))?;
-    // SAFETY: the path is a NUL-terminated name for the staged, verified image.
-    // RTLD_LAZY defers PLT symbol resolution until first call, avoiding eager
-    // relocation of unused symbols across every bundle at startup.
+        .map_err(|e| V3Failure::Library(e.to_string()))?;
     let handle = unsafe {
         libc::dlopen(
             path.as_ptr(),
@@ -174,13 +152,11 @@ fn dlopen_and_pin(staged: &std::path::Path, digest: [u8; 32]) -> Result<usize, V
         )
     };
     if handle.is_null() {
-        // SAFETY: dlerror returns the thread's last loader error, valid until
-        // another loader call on this thread.
-        let error = unsafe { libc::dlerror() };
-        let detail = if error.is_null() {
+        let err = unsafe { libc::dlerror() };
+        let detail = if err.is_null() {
             "unknown dynamic loader error".into()
         } else {
-            unsafe { CStr::from_ptr(error) }
+            unsafe { CStr::from_ptr(err) }
                 .to_string_lossy()
                 .into_owned()
         };
@@ -189,13 +165,9 @@ fn dlopen_and_pin(staged: &std::path::Path, digest: [u8; 32]) -> Result<usize, V
             staged.display()
         )));
     }
-    // Keep the mapping even if symbol lookup or negotiation later fails.
-    let mut libraries = LIBRARIES_V3
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let pinned = *libraries.entry(digest).or_insert(handle as usize);
-    Ok(pinned)
+    Ok(*lock(LIBRARIES_V3.get_or_init(Mutex::default))
+        .entry(digest)
+        .or_insert(handle as usize))
 }
 
 fn load_entry(
@@ -205,19 +177,14 @@ fn load_entry(
     providers: bool,
     rpc: HostRpc,
     timeout: Duration,
-    metadata: Option<&hya_bundle::NativeV3Metadata>,
+    meta: Option<&hya_bundle::NativeV3Metadata>,
 ) -> Result<LoadedV3, V3Failure> {
-    let (anchor, inbound, generation) = Anchor::open(bundle_id, host_log)?;
+    let (anchor, inbound, gen_id) = Anchor::open(bundle_id, host_log)?;
     let mut interfaces = rpc.interfaces;
-    interfaces.retain(|(_, id, _)| {
-        !control::INTERFACES
-            .iter()
-            .any(|(_, builtin, _)| id == builtin)
-    });
+    interfaces.retain(|(_, id, _)| !control::INTERFACES.iter().any(|(_, b, _)| id == b));
     interfaces.extend(control::INTERFACES);
-    // SAFETY: the lease keeps the native table live, even on handshake failure.
     let mut quiesced = false;
-    let negotiated = unsafe {
+    let neg = match unsafe {
         handshake(
             entry,
             &anchor.get().table,
@@ -229,70 +196,54 @@ fn load_entry(
             &interfaces,
             &mut quiesced,
             &anchor.get().conduits,
-            metadata,
+            meta,
         )
-    };
-    let negotiated = match negotiated {
-        Ok(negotiated) => negotiated,
-        Err(failure) => {
+    } {
+        Ok(n) => n,
+        Err(e) => {
             if quiesced {
                 anchor.reclaim();
             }
-            return Err(failure);
+            return Err(e);
         }
     };
-    let Negotiated {
-        table,
-        call,
-        description,
-        registrations,
-        request,
-    } = negotiated;
-    anchor.get().conduits.activate(table, &inbound.runtime);
+    anchor.get().conduits.activate(neg.table, &inbound.runtime);
     anchor.get().allocating.store(true, Ordering::Release);
     let lifecycle = Lifecycle::new(
         anchor,
         Arc::clone(&inbound),
-        table,
-        call,
-        generation,
-        &registrations,
-        &request,
+        neg.table,
+        neg.call,
+        gen_id,
+        &neg.registrations,
+        &neg.request,
     );
-    inbound.attach_peer(lifecycle.reverse_peer(&registrations));
+    inbound.attach_peer(lifecycle.reverse_peer(&neg.registrations));
+    let controls = Arc::clone(&inbound.controls);
     inbound.activate(
-        Some(Arc::new({
-            let controls = Arc::clone(&inbound.controls);
-            move |call, payload| {
-                let controls = Arc::clone(&controls);
-                let dispatch = rpc.dispatch.clone();
-                Box::pin(async move {
-                    match call.options.interface_id {
-                        dispatch::INTERFACE_DEADLINE_SERVICE
-                        | dispatch::INTERFACE_BACKGROUND_JOBS => {
-                            controls.dispatch(call, &payload.message).await
-                        }
-                        _ => match dispatch {
-                            Some(dispatch) => dispatch(call, payload).await,
-                            None => Reply::new(ffi::STATUS_UNIMPLEMENTED, vec![]),
-                        },
+        Some(Arc::new(move |call, payload| {
+            let (controls, dispatch) = (Arc::clone(&controls), rpc.dispatch.clone());
+            Box::pin(async move {
+                match call.options.interface_id {
+                    dispatch::INTERFACE_DEADLINE_SERVICE | dispatch::INTERFACE_BACKGROUND_JOBS => {
+                        controls.dispatch(call, &payload.message).await
                     }
-                })
-            }
+                    _ => match dispatch {
+                        Some(d) => d(call, payload).await,
+                        None => Reply::new(ffi::STATUS_UNIMPLEMENTED, vec![]),
+                    },
+                }
+            })
         })),
-        request
-            .granted
-            .iter()
-            .map(|grant| grant.interface_id)
-            .collect(),
-        request.encodings.clone(),
+        neg.request.granted.iter().map(|g| g.interface_id).collect(),
+        neg.request.encodings.clone(),
     );
     Ok(LoadedV3 {
-        description,
-        encoding: request.encoding(),
-        registrations,
-        conduits: request.conduits,
-        grants: request.granted,
+        description: neg.description,
+        encoding: neg.request.encoding(),
+        registrations: neg.registrations,
+        conduits: neg.request.conduits,
+        grants: neg.request.granted,
         lifecycle,
     })
 }
@@ -301,32 +252,30 @@ unsafe extern "C" fn host_log(
     ctx: *mut c_void,
     level: u32,
     target: ffi::Bytes,
-    message: ffi::Bytes,
+    msg: ffi::Bytes,
     fields: ffi::Bytes,
 ) {
-    // SAFETY: the native table retains its anchor until quiescence.
-    let anchor = unsafe { &*ctx.cast::<Anchor>() };
-    let bundle_id = anchor.bundle_id.as_str();
-    if let Err(message) = contain(bundle_id, || {
-        // SAFETY: the caller lends these slices for the duration of this callback.
-        let (Some(target), Some(message), Some(fields)) = (
-            unsafe { borrowed(target, |s| String::from_utf8_lossy(s).into_owned()) },
-            unsafe { borrowed(message, |s| String::from_utf8_lossy(s).into_owned()) },
-            unsafe { borrowed(fields, |s| String::from_utf8_lossy(s).into_owned()) },
-        ) else {
+    let a = unsafe { &*ctx.cast::<Anchor>() };
+    let bid = a.bundle_id.as_str();
+    let read = |b: ffi::Bytes| {
+        unsafe { slice(b.ptr, b.len) }.map(|s| String::from_utf8_lossy(s).into_owned())
+    };
+    if let Err(m) = contain(bid, || {
+        let (Some(target), Some(msg), Some(fields)) = (read(target), read(msg), read(fields))
+        else {
             return;
         };
-        let bundle_id = bundle_id.to_owned();
-        anchor.runtime.spawn_blocking(move || {
-            if let Err(message) = contain(&bundle_id, || {
+        let bid = bid.to_owned();
+        a.runtime.spawn_blocking(move || {
+            if let Err(m) = contain(&bid, || {
                 macro_rules! log {
-                    ($level:ident) => {
+                    ($lvl:ident) => {
                         tracing::event!(
-                            tracing::Level::$level,
-                            bundle_id = bundle_id.as_str(),
+                            tracing::Level::$lvl,
+                            bundle_id = bid.as_str(),
                             native_target = target,
                             fields_json = fields,
-                            "{message}"
+                            "{msg}"
                         )
                     };
                 }
@@ -339,50 +288,42 @@ unsafe extern "C" fn host_log(
                     _ => {}
                 }
             }) {
-                report_panic(&bundle_id, &message);
+                report_panic(&bid, &m);
             }
         });
     }) {
-        report_panic(bundle_id, &message);
+        report_panic(bid, &m);
     }
 }
 
-fn table_size(
-    table: &'static str,
-    actual: u32,
-    minimum: usize,
-    capacity: usize,
-) -> Result<(), V3Failure> {
+fn table_size(table: &'static str, actual: u32, min: usize, cap: usize) -> Result<(), V3Failure> {
     let actual = actual as usize;
-    if (minimum..=capacity).contains(&actual) {
-        Ok(())
-    } else {
-        Err(V3Failure::TableSize {
+    (min..=cap)
+        .contains(&actual)
+        .then_some(())
+        .ok_or(V3Failure::TableSize {
             table,
             actual,
-            minimum,
-            capacity,
+            minimum: min,
+            capacity: cap,
         })
-    }
 }
 
 unsafe fn enter(
     entry: ffi::EntryFn,
     host: *const ffi::HostTable,
-    host_capacity: usize,
+    host_cap: usize,
     output: *mut ffi::BundleTable,
-    capacity: usize,
+    cap: usize,
 ) -> Result<ffi::BundleTable, V3Failure> {
-    // SAFETY: host points to a live table prefix in a host-owned allocation.
     let (major, size) = unsafe { ((*host).abi_major, (*host).struct_size) };
-    table_size("host", size, ffi::HOST_TABLE_V3_0_SIZE, host_capacity)?;
+    table_size("host", size, ffi::HOST_TABLE_V3_0_SIZE, host_cap)?;
     if major != ffi::ABI_MAJOR {
         return Err(V3Failure::Major {
             table: "host",
             actual: major,
         });
     }
-    // SAFETY: both pointers cover the advertised prefix and entry is ABI v3.
     let code = unsafe { entry(host, output) };
     if code != ffi::STATUS_OK {
         return Err(V3Failure::Status {
@@ -391,7 +332,6 @@ unsafe fn enter(
             message: String::new(),
         });
     }
-    // SAFETY: output has a fully initialized v3.0 prefix.
     let mut table = unsafe { output.read() };
     if table.abi_major != ffi::ABI_MAJOR {
         return Err(V3Failure::Major {
@@ -403,27 +343,15 @@ unsafe fn enter(
         "bundle",
         table.struct_size,
         ffi::BUNDLE_TABLE_V3_0_SIZE,
-        capacity,
+        cap,
     )?;
-    // Ignore tail fields even if a peer accidentally wrote past its prefix.
-    macro_rules! optional {
-        ($field:ident, $kind:ty) => {
-            if (table.struct_size as usize)
-                < std::mem::offset_of!(ffi::BundleTable, $field) + size_of::<Option<$kind>>()
-            {
-                table.$field = None;
-            }
-        };
+    macro_rules! opt {
+        ($($f:ident : $t:ty),+) => { $(if (table.struct_size as usize) < offset_of!(ffi::BundleTable, $f) + size_of::<Option<$t>>() { table.$f = None; })+ };
     }
-    optional!(grant, ffi::GrantFn);
-    optional!(release_handles, ffi::ReleaseHandlesFn);
-    optional!(finish, ffi::FinishFn);
-    optional!(invoke, ffi::InvokeFn);
-    optional!(cancel_call, ffi::CancelCallFn);
+    opt!(grant: ffi::GrantFn, release_handles: ffi::ReleaseHandlesFn, finish: ffi::FinishFn, invoke: ffi::InvokeFn, cancel_call: ffi::CancelCallFn);
     Ok(table)
 }
 
-#[derive(Debug)]
 struct Negotiated {
     table: ffi::BundleTable,
     call: ffi::CallFn,
@@ -436,88 +364,74 @@ struct Negotiated {
 unsafe fn handshake(
     entry: ffi::EntryFn,
     host: *const ffi::HostTable,
-    host_capacity: usize,
+    host_cap: usize,
     bundle_id: &str,
     version: &str,
     providers: bool,
     timeout: Duration,
-    host_interfaces: &[(&str, u32, u32)],
+    host_ifaces: &[(&str, u32, u32)],
     quiesced: &mut bool,
     conduits: &super::conduit::Conduits,
-    metadata: Option<&hya_bundle::NativeV3Metadata>,
+    meta: Option<&hya_bundle::NativeV3Metadata>,
 ) -> Result<Negotiated, V3Failure> {
-    let mut output = ffi::BundleTable {
-        abi_major: 0,
-        struct_size: size_of::<ffi::BundleTable>() as u32,
-        ctx: ptr::null_mut(),
-        bootstrap_encoding: 0,
-        call: None,
-        cancel: None,
-        conduit_notify: None,
-        grant: None,
-        release_handles: None,
-        finish: None,
-        invoke: None,
-        cancel_call: None,
-    };
-    // SAFETY: the caller supplies a live host allocation and entry point.
-    // The bundle output allocation is initialized and advertised in full.
+    let mut output: ffi::BundleTable = unsafe { std::mem::zeroed() };
+    output.struct_size = size_of::<ffi::BundleTable>() as u32;
     let table = unsafe {
         enter(
             entry,
             host,
-            host_capacity,
+            host_cap,
             &raw mut output,
             size_of::<ffi::BundleTable>(),
         )?
     };
-    let result = (|| {
+    let res = (|| {
         let call = table
             .call
             .ok_or_else(|| manifest("Describe", "bundle call function is null"))?;
-        let bootstrap = wire::Encoding::try_from(table.bootstrap_encoding as i32)
+        let boot = wire::Encoding::try_from(table.bootstrap_encoding as i32)
             .ok()
-            .filter(|encoding| ENCODINGS.contains(encoding))
+            .filter(|e| ENCODINGS.contains(e))
             .ok_or_else(|| {
                 manifest(
                     "Describe",
                     format!("unknown bootstrap encoding {}", table.bootstrap_encoding),
                 )
             })?;
-        let describe: DescribeResponse = exchange(
+        let desc: DescribeResponse = exchange(
             &table,
             call,
-            bootstrap,
+            boot,
             dispatch::HANDSHAKE_DESCRIBE,
             "Describe",
             bundle_id,
             &wire::Empty {},
             timeout,
         )?;
-        if describe.bundle_id != bundle_id || describe.bundle_version != version {
+        if desc.bundle_id != bundle_id || desc.bundle_version != version {
             return Err(manifest(
                 "Describe",
                 format!(
                     "expected {bundle_id}@{version}, got {}@{}",
-                    describe.bundle_id, describe.bundle_version
+                    desc.bundle_id, desc.bundle_version
                 ),
             ));
         }
         let empty = hya_bundle::NativeV3Metadata::default();
-        let metadata = metadata.unwrap_or(&empty);
-        for (declared, described) in [
-            (&metadata.required_interfaces, &describe.requires),
-            (&metadata.optional_interfaces, &describe.optional),
+        let meta = meta.unwrap_or(&empty);
+        for (decl, descr) in [
+            (&meta.required_interfaces, &desc.requires),
+            (&meta.optional_interfaces, &desc.optional),
         ] {
-            if declared.len() != described.len()
-                || declared.iter().any(|entry| {
+            if decl.len() != descr.len()
+                || decl.iter().any(|e| {
                     dispatch::INTERFACES
                         .iter()
-                        .find(|(_, id)| *id == entry.interface_id)
-                        .is_some_and(|(name, _)| {
-                            !described.iter().any(|item| {
-                                item.interface == *name && item.min_revision == entry.min_revision
-                            })
+                        .find(|(_, id)| *id == e.interface_id)
+                        .is_some_and(|(n, _)| {
+                            !descr
+                                .iter()
+                                .any(|d| d.interface == *n && d.min_revision == e.min_revision)
                         })
                 })
             {
@@ -527,202 +441,194 @@ unsafe fn handshake(
                 ));
             }
         }
-        let mut request = negotiate(&describe, host_interfaces)?;
-        if let Some(encoding) = metadata.encoding {
-            let encoding = match encoding {
+        let mut req = negotiate(&desc, host_ifaces)?;
+        if let Some(enc) = meta.encoding {
+            let enc = match enc {
                 hya_bundle::NativeV3Encoding::Protobuf => wire::Encoding::Protobuf,
                 hya_bundle::NativeV3Encoding::Protojson => wire::Encoding::Protojson,
             } as i32;
-            if !request.encodings.contains(&encoding) {
+            if !req.encodings.contains(&enc) {
                 return Err(manifest(
                     "Describe",
                     "bundle does not offer its declared encoding",
                 ));
             }
-            request.encoding = encoding;
+            req.encoding = enc;
         }
         let mut names = HashSet::new();
-        for declaration in &describe.conduits {
-            if declaration.message_type != "hya.native.v3.stream.HookObservation" {
-                continue;
-            }
-            let invalid = || {
-                manifest(
-                    "Describe",
-                    format!("invalid hook conduit {:?}", declaration.name),
-                )
-            };
-            let session_byte_cap = declaration.session_byte_cap;
+        for d in desc
+            .conduits
+            .iter()
+            .filter(|d| d.message_type == "hya.native.v3.stream.HookObservation")
+        {
+            let bad = || manifest("Describe", format!("invalid hook conduit {:?}", d.name));
+            let cap = d.session_byte_cap;
             if table.conduit_notify.is_none()
-                || declaration.name.is_empty()
-                || !names.insert(&declaration.name)
-                || declaration.direction != wire::Direction::HostToBundle as i32
+                || d.name.is_empty()
+                || !names.insert(&d.name)
+                || d.direction != wire::Direction::HostToBundle as i32
                 || !matches!(
-                    declaration.class(),
+                    d.class(),
                     wire::DeliveryClass::LosslessOrdered | wire::DeliveryClass::Conflatable
                 )
-                || declaration.filter.is_some()
-                || !(1024..=16 * 1024 * 1024).contains(&session_byte_cap)
+                || d.filter.is_some()
+                || !(1024..=16 * 1024 * 1024).contains(&cap)
             {
-                return Err(invalid());
+                return Err(bad());
             }
-            let global_byte_cap = session_byte_cap * 16;
+            let global = cap * 16;
             let id = conduits
                 .reserve(ffi::ConduitConfig {
                     struct_size: size_of::<ffi::ConduitConfig>() as u32,
                     direction: ffi::HOST_TO_BUNDLE,
-                    delivery_class: declaration.class as u32,
+                    delivery_class: d.class as u32,
                     record_kind: 1,
-                    session_byte_cap,
-                    global_byte_cap,
+                    session_byte_cap: cap,
+                    global_byte_cap: global,
                     session_record_cap: 256,
                     global_record_cap: 4096,
                 })
-                .map_err(|_| invalid())?;
-            request.conduits.push(wire::handshake::ConduitGrant {
-                name: declaration.name.clone(),
+                .map_err(|_| bad())?;
+            req.conduits.push(ConduitGrant {
+                name: d.name.clone(),
                 conduit: Some(wire::ConduitRef {
                     id,
-                    conduit_cap: global_byte_cap,
-                    max_record_bytes: session_byte_cap
-                        - size_of::<ffi::ConduitRecordHeader>() as u64,
+                    conduit_cap: global,
+                    max_record_bytes: cap - size_of::<ffi::ConduitRecordHeader>() as u64,
                 }),
             });
         }
-        let registrations = registrations(&describe, providers)?;
+        let regs = registrations(&desc, providers)?;
         let _: wire::Empty = exchange(
             &table,
             call,
-            bootstrap,
+            boot,
             dispatch::HANDSHAKE_NEGOTIATE,
             "Negotiate",
             bundle_id,
-            &request,
+            &req,
             timeout,
         )?;
         Ok(Negotiated {
             table,
             call,
-            description: describe,
-            registrations,
-            request,
+            description: desc,
+            registrations: regs,
+            request: req,
         })
     })();
-    if result
+    if res
         .as_ref()
-        .is_err_and(|failure| !matches!(failure, V3Failure::Timeout { .. }))
+        .is_err_and(|e| !matches!(e, V3Failure::Timeout { .. }))
         && let Some(finish) = table.finish
     {
-        // Bootstrap itself is synchronous, but a bundle may join its own
-        // runtime in finish. Run that join outside the caller's runtime.
         let ctx = table.ctx as usize;
         *quiesced = std::thread::Builder::new()
             .spawn(move || unsafe { finish(ctx as *mut c_void) })
             .ok()
-            .and_then(|thread| thread.join().ok())
+            .and_then(|t| t.join().ok())
             == Some(ffi::STATUS_OK);
     }
-    result
+    res
 }
 
-const ENCODINGS: [wire::Encoding; 2] = [wire::Encoding::Protobuf, wire::Encoding::Protojson];
-
 pub(super) fn negotiate(
-    describe: &DescribeResponse,
-    host_interfaces: &[(&str, u32, u32)],
+    desc: &DescribeResponse,
+    host_ifaces: &[(&str, u32, u32)],
 ) -> Result<NegotiateRequest, V3Failure> {
     let encodings: Vec<_> = ENCODINGS
         .iter()
-        .filter(|encoding| describe.encodings.contains(&(**encoding as i32)))
-        .map(|encoding| *encoding as i32)
+        .filter(|e| desc.encodings.contains(&(**e as i32)))
+        .map(|e| *e as i32)
         .collect();
-    let encoding = encodings
+    let encoding = *encodings
         .first()
-        .copied()
         .ok_or_else(|| manifest("Describe", "no shared encoding"))?;
-    let mut request = NegotiateRequest {
+    let mut req = NegotiateRequest {
         host_version: hya_version::VERSION.into(),
         encoding,
         encodings,
         ..Default::default()
     };
     let mut seen = HashSet::new();
-    for (required, requirement) in describe
+    for (required, r) in desc
         .requires
         .iter()
-        .map(|item| (true, item))
-        .chain(describe.optional.iter().map(|item| (false, item)))
+        .map(|i| (true, i))
+        .chain(desc.optional.iter().map(|i| (false, i)))
     {
-        let name = requirement.interface.as_str();
-        if name.trim().is_empty() || requirement.min_revision == 0 || !seen.insert(name) {
+        let name = r.interface.as_str();
+        if name.trim().is_empty() || r.min_revision == 0 || !seen.insert(name) {
             return Err(manifest(
                 "Describe",
                 format!("invalid or repeated requirement for {name:?}"),
             ));
         }
-        let offer = host_interfaces
+        let offer = host_ifaces
             .iter()
-            .find_map(|&(interface, id, revision)| (interface == name).then_some((id, revision)));
+            .find_map(|&(i, id, rev)| (i == name).then_some((id, rev)));
         match offer {
-            Some((id, revision)) if revision >= requirement.min_revision => {
-                request.granted.push(InterfaceGrant {
-                    interface: name.into(),
-                    interface_id: id,
-                    revision,
-                });
-            }
+            Some((id, rev)) if rev >= r.min_revision => req.granted.push(InterfaceGrant {
+                interface: name.into(),
+                interface_id: id,
+                revision: rev,
+            }),
             _ if required => {
                 return Err(V3Failure::RequiredInterface {
                     interface: name.into(),
-                    required: requirement.min_revision,
-                    available: offer.map(|(_, revision)| revision),
-                    min_host_release: requirement.min_host_release.clone().unwrap_or_else(|| {
+                    required: r.min_revision,
+                    available: offer.map(|(_, rev)| rev),
+                    min_host_release: r.min_host_release.clone().unwrap_or_else(|| {
                         "unknown (this host does not offer the required revision)".into()
                     }),
                 });
             }
-            _ => request.unavailable.push(UnavailableInterface {
+            _ => req.unavailable.push(UnavailableInterface {
                 interface: name.into(),
                 reason: if offer.is_some() {
                     UnavailableReason::RevisionTooLow
                 } else {
                     UnavailableReason::NotOffered
                 } as i32,
-                host_revision: offer.map_or(0, |(_, revision)| revision),
+                host_revision: offer.map_or(0, |(_, rev)| rev),
             }),
         }
     }
-    Ok(request)
+    Ok(req)
 }
 
-fn registrations(
-    describe: &DescribeResponse,
-    providers: bool,
-) -> Result<Vec<(u32, u64)>, V3Failure> {
+fn registrations(desc: &DescribeResponse, providers: bool) -> Result<Vec<(u32, u64)>, V3Failure> {
     use wire::handshake::registration::Descriptor;
-    let mut pairs = Vec::new();
-    let mut seen = HashSet::new();
-    for export in &describe.exports {
+    let (mut pairs, mut seen, mut described) = (Vec::new(), HashSet::new(), HashSet::new());
+    let check_id = |id, known| match (id, known) {
+        (0, 0) => Err(manifest("Describe", "registration has no interface ID")),
+        (0, k) => Ok(k),
+        (i, k) if k != 0 && i != k => Err(manifest(
+            "Describe",
+            format!("registration interface ID {i} disagrees with descriptor ID {k}"),
+        )),
+        (i, _) => Ok(i),
+    };
+    for e in &desc.exports {
         let known = dispatch::INTERFACES
             .iter()
-            .find(|(name, _)| *name == export.interface)
+            .find(|(n, _)| *n == e.interface)
             .map_or(0, |(_, id)| *id);
-        let id = registration_id(export.interface_id, known)?;
-        if export.interface.trim().is_empty()
-            || export.revision == 0
-            || export.handle == 0
-            || !seen.insert((id, export.handle))
+        let id = check_id(e.interface_id, known)?;
+        if e.interface.trim().is_empty()
+            || e.revision == 0
+            || e.handle == 0
+            || !seen.insert((id, e.handle))
         {
             return Err(manifest(
                 "Describe",
-                format!("invalid or repeated export for {:?}", export.interface),
+                format!("invalid or repeated export for {:?}", e.interface),
             ));
         }
-        pairs.push((id, export.handle));
+        pairs.push((id, e.handle));
     }
-    let mut described = HashSet::new();
-    for entry in &describe.registrations {
-        let known = match entry.descriptor {
+    for e in &desc.registrations {
+        let known = match e.descriptor {
             Some(Descriptor::Hook(_)) => dispatch::INTERFACE_HOOK,
             Some(Descriptor::Api(_)) => dispatch::INTERFACE_BUNDLE_API,
             Some(Descriptor::Uri(_)) => dispatch::INTERFACE_URI_HANDLER,
@@ -732,9 +638,8 @@ fn registrations(
             Some(Descriptor::Oauth(_)) => dispatch::INTERFACE_OAUTH,
             None => 0,
         };
-        let id = registration_id(entry.interface_id, known)?;
-        let pair = (id, entry.handle);
-        if entry.handle == 0 || !described.insert(pair) {
+        let pair = (check_id(e.interface_id, known)?, e.handle);
+        if e.handle == 0 || !described.insert(pair) {
             return Err(manifest(
                 "Describe",
                 format!("invalid or repeated registration {pair:?}"),
@@ -760,43 +665,10 @@ fn registrations(
     Ok(pairs)
 }
 
-fn registration_id(id: u32, known: u32) -> Result<u32, V3Failure> {
-    match (id, known) {
-        (0, 0) => Err(manifest("Describe", "registration has no interface ID")),
-        (0, known) => Ok(known),
-        (id, known) if known != 0 && id != known => Err(manifest(
-            "Describe",
-            format!("registration interface ID {id} disagrees with descriptor ID {known}"),
-        )),
-        (id, _) => Ok(id),
-    }
-}
-
 fn manifest(method: &'static str, detail: impl Into<String>) -> V3Failure {
     V3Failure::Manifest {
         method,
         detail: detail.into(),
-    }
-}
-
-fn bytes(slice: &[u8]) -> ffi::Bytes {
-    ffi::Bytes {
-        ptr: slice.as_ptr(),
-        len: slice.len(),
-    }
-}
-
-// Read native-owned bytes only while the caller lends them.
-unsafe fn borrowed<T>(input: ffi::Bytes, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
-    if input.len == 0 {
-        Some(read(&[]))
-    } else if input.ptr.is_null() || input.len > isize::MAX as usize {
-        None
-    } else {
-        // SAFETY: native callers supply a valid slice for the callback.
-        Some(read(unsafe {
-            std::slice::from_raw_parts(input.ptr, input.len)
-        }))
     }
 }
 
@@ -809,10 +681,7 @@ struct Completion {
     ready: Condvar,
 }
 
-// SAFETY: the header's borrowed request points into the owned immutable Vec.
-// The attachment table is empty. Only the response mutex is mutated.
 unsafe impl Send for Completion {}
-// SAFETY: the same ownership and immutability rules apply on all threads.
 unsafe impl Sync for Completion {}
 
 unsafe extern "C" fn complete(
@@ -822,72 +691,59 @@ unsafe extern "C" fn complete(
     response: ffi::Bytes,
     attachments: *const ffi::Attachments,
 ) {
-    // SAFETY: the raw Arc owns the header and request until this callback,
-    // including when the host has already timed out.
-    let completion = unsafe { Arc::from_raw(user.cast::<Completion>()) };
-    let method = completion.method;
-    let result = contain(&completion.bundle_id, || {
-        if completion.header.call_id != call_id {
-            Err(manifest(method, "completion call ID mismatch"))
-        } else if let Some(status) = unsafe { status.as_ref() } {
-            if status.code != ffi::STATUS_OK {
-                let message = unsafe {
-                    borrowed(status.message, |s| String::from_utf8_lossy(s).into_owned())
-                }
-                .unwrap_or_default();
+    let comp = unsafe { Arc::from_raw(user.cast::<Completion>()) };
+    let m = comp.method;
+    let res = contain(&comp.bundle_id, || {
+        if comp.header.call_id != call_id {
+            Err(manifest(m, "completion call ID mismatch"))
+        } else if let Some(s) = unsafe { status.as_ref() } {
+            if s.code != ffi::STATUS_OK {
+                let message = unsafe { slice(s.message.ptr, s.message.len) }
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
                 Err(V3Failure::Status {
-                    method,
-                    code: status.code,
+                    method: m,
+                    code: s.code,
                     message,
                 })
-            } else if unsafe { attachments.as_ref() }
-                .is_some_and(|attachments| attachments.len != 0)
-            {
-                Err(manifest(method, "unexpected bootstrap attachments"))
+            } else if unsafe { attachments.as_ref() }.is_some_and(|a| a.len != 0) {
+                Err(manifest(m, "unexpected bootstrap attachments"))
             } else {
-                unsafe { borrowed(response, <[u8]>::to_vec) }
-                    .ok_or_else(|| manifest(method, "invalid response slice"))
+                unsafe { slice(response.ptr, response.len) }
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| manifest(m, "invalid response slice"))
             }
         } else {
-            Err(manifest(method, "missing completion status"))
+            Err(manifest(m, "missing completion status"))
         }
     })
     .unwrap_or_else(|message| {
         Err(V3Failure::Status {
-            method,
+            method: m,
             code: ffi::STATUS_INTERNAL,
             message,
         })
     });
-    let mut slot = completion
-        .response
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *slot = Some(result);
-    completion.ready.notify_one();
+    *lock(&comp.response) = Some(res);
+    comp.ready.notify_one();
 }
 
 #[allow(clippy::too_many_arguments)]
-fn exchange<Request, Reply>(
+fn exchange<Req: WireMessage + Clone, Rep: WireMessage>(
     table: &ffi::BundleTable,
     call: ffi::CallFn,
     encoding: wire::Encoding,
     method_id: u32,
     method: &'static str,
     bundle_id: &str,
-    request: &Request,
+    request: &Req,
     timeout: Duration,
-) -> Result<Reply, V3Failure>
-where
-    Request: prost::Message + serde::Serialize,
-    Reply: WireMessage,
-{
-    let request = if encoding == wire::Encoding::Protobuf {
-        request.encode_to_vec()
-    } else {
-        serde_json::to_vec(request).map_err(|error| manifest(method, error.to_string()))?
-    };
-    let completion = Arc::new(Completion {
+) -> Result<Rep, V3Failure> {
+    let req = Packet::<_, ()>::new(request.clone())
+        .encode(encoding as u32)
+        .map_err(|e| manifest(method, e.to_string()))?
+        .message;
+    let comp = Arc::new(Completion {
         header: ffi::CallHeader {
             struct_size: size_of::<ffi::CallHeader>() as u32,
             call_id: next_call_id().ok_or_else(|| manifest(method, "call IDs exhausted"))?,
@@ -897,56 +753,36 @@ where
             deadline_mono_ns: 0,
             budget_ns: 0,
             context_token: 0,
-            request: bytes(&request),
+            request: bytes(&req),
             attachments: ffi::Attachments {
                 ptr: ptr::null(),
                 len: 0,
             },
         },
-        _request: request,
+        _request: req,
         method,
         bundle_id: bundle_id.into(),
         response: Mutex::new(None),
         ready: Condvar::new(),
     });
-    let mut cancel = 0;
-    // The terminal callback owns a reference, even if the waiter times out.
-    // If no callback ever arrives, the bundle must still be free to complete
-    // later, so the request cannot be reclaimed by the waiter.
-    let user = Arc::into_raw(Arc::clone(&completion)).cast_mut().cast();
-    // SAFETY: the checked table supplies a v3 call function. The raw Arc
-    // keeps the header and its request alive through terminal completion.
-    unsafe {
-        call(
-            table.ctx,
-            &completion.header,
-            complete,
-            user,
-            None,
-            &mut cancel,
-        )
-    };
-    let slot = completion
-        .response
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (mut slot, _) = completion
+    let (mut cancel, user) = (0, Arc::into_raw(Arc::clone(&comp)).cast_mut().cast());
+    unsafe { call(table.ctx, &comp.header, complete, user, None, &mut cancel) };
+    let (mut slot, _) = comp
         .ready
-        .wait_timeout_while(slot, timeout, |slot| slot.is_none())
+        .wait_timeout_while(lock(&comp.response), timeout, |s| s.is_none())
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let result = slot.take();
+    let res = slot.take();
     drop(slot);
-    let Some(response) = result else {
-        if let Some(signal) = table.cancel.filter(|_| cancel != 0) {
-            // Advisory only. The terminal callback retains the request.
-            unsafe { signal(table.ctx, cancel) };
+    let Some(resp) = res else {
+        if let Some(sig) = table.cancel.filter(|_| cancel != 0) {
+            unsafe { sig(table.ctx, cancel) };
         }
         return Err(V3Failure::Timeout { method, timeout });
     };
-    Packet::<_, ()>::new(response?)
+    Packet::<_, ()>::new(resp?)
         .decode(encoding as u32)
-        .map(|packet| packet.message)
-        .map_err(|error| manifest(method, error.to_string()))
+        .map(|p| p.message)
+        .map_err(|e| manifest(method, e.to_string()))
 }
 
 #[cfg(test)]

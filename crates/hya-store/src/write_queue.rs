@@ -1067,16 +1067,12 @@ impl WriteQueue {
     pub(crate) fn begin_fold(&self) -> FoldSnapshot {
         let inner = &self.0.0;
         let st = inner.state();
-        let timing = hya_domain::bench::phase::start();
-        let snapshot = FoldSnapshot {
+        FoldSnapshot {
             was_degraded: st.degraded.is_some(),
             epoch: inner.projection_epoch(),
             publishing_events: st.publishing_events,
             pre_tail: Arc::clone(&st.acknowledged_tail),
-        };
-        drop(st);
-        hya_domain::bench::phase::end(hya_domain::bench::phase::FOLD_LOCKED, timing);
-        snapshot
+        }
     }
 
     /// Fold a stable disk view and its acknowledged RAM tail before checking publication.
@@ -1135,13 +1131,9 @@ impl WriteQueue {
         blobs: Vec<(SessionId, String, Vec<u8>)>,
         events: Vec<(SessionId, Event)>,
     ) -> Result<Vec<Envelope>, StoreError> {
-        let submit_t = hya_domain::bench::phase::start();
-        let result = self
-            .submit_inner(blobs, events, false, None, 0)
+        self.submit_inner(blobs, events, false, None, 0)
             .await
-            .map(|result| result.envelopes);
-        hya_domain::bench::phase::end(hya_domain::bench::phase::SUBMIT, submit_t);
-        result
+            .map(|result| result.envelopes)
     }
 
     /// Submit one event using the reserved interactive lane.
@@ -1875,7 +1867,6 @@ async fn run_writer_task(inner: &Inner) {
 
         let durable_ops = ops.iter().filter(|op| op.durable.is_some()).count();
         let mixed = durable_ops != 0;
-        let tx_t = hya_domain::bench::phase::start();
         let executed = {
             let execute = async {
                 match verify_file_identity(&inner.db_path, inner.db_identity) {
@@ -1903,7 +1894,6 @@ async fn run_writer_task(inner: &Inner) {
                 }
             }
         };
-        hya_domain::bench::phase::end(hya_domain::bench::phase::SQLITE_TX, tx_t);
 
         {
             let mut st = inner.state();
@@ -2070,7 +2060,6 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
             st.publishing_events = true;
         }
     }
-    let apply_t = hya_domain::bench::phase::start();
     let due = inner.projections.apply_envelopes(
         ops.iter()
             .zip(&completion.results)
@@ -2098,7 +2087,6 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
                 .mark_persisted(*session, *seq, *reducers_epoch);
         }
     }
-    hya_domain::bench::phase::end(hya_domain::bench::phase::CACHE_APPLY, apply_t);
     // Return ownership to the queue before moving envelopes to the waiters.
     ops.clear();
 

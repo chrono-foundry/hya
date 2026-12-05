@@ -603,24 +603,7 @@ fn openai_chat_reasoning_content_decoding_replay_and_deepseek_empty_padding() {
     let ds_body = OpenAiChatProtocol.encode(&deepseek).unwrap();
     assert_eq!(ds_body["messages"][1]["reasoning_content"], "");
 
-    // 4. Historical marker (`openai_chat_reasoning_content: true`) and reasoning-only assistant survive.
-    let mut hist = assistant_tool_request(json!({"path": "a"}));
-    hist.model = ModelRef::new("kimi-thinking");
-    if let Message::Assistant { parts, .. } = &mut hist.messages[1] {
-        parts.insert(
-            0,
-            Part::Reasoning {
-                id: PartId::new(),
-                text: "old thought".into(),
-                provider_data: Some(json!({"openai_chat_reasoning_content": true})),
-            },
-        );
-    }
-    assert_eq!(
-        OpenAiChatProtocol.encode(&hist).unwrap()["messages"][1]["reasoning_content"],
-        "old thought"
-    );
-
+    // 4. Reasoning-only assistant survives.
     let mut only_r = assistant_tool_request(json!({"path": "a"}));
     only_r.model = ModelRef::new("kimi-thinking");
     if let Message::Assistant { parts, .. } = &mut only_r.messages[1] {

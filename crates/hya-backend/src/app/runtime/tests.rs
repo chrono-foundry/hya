@@ -1986,7 +1986,7 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
         vec!["python3".into(), "-c".into(), fixture],
         staging.clone(),
     );
-    let mut handle = env
+    let err = env
         .factory_for(&adapter_binding, "worker")
         .unwrap()
         .unwrap()
@@ -1995,8 +1995,9 @@ async fn bundle_sidecar_declaration_validation_and_tool_binding() {
             lifecycle: SidecarLifecycle::Transient,
         })
         .await
-        .unwrap();
-    handle.shutdown().await.unwrap();
+        .err()
+        .expect("workspace adapters must be rejected");
+    assert!(err.to_string().contains("workspace adapters"), "{err}");
     std::fs::remove_dir_all(staging).unwrap();
     std::fs::remove_dir_all(turn_dir).unwrap();
 }

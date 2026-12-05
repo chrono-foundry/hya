@@ -64,26 +64,13 @@ impl<'de> Deserialize<'de> for Op {
                 } = Fields::deserialize(MapAccessDeserializer::new(map))
                     .map_err(|error| M::Error::custom(format!("{error}; {OP_HINT}")))?;
                 match (op.as_deref(), id, content, status) {
-                    (None | Some("add"), None, Some(content), status) => {
-                        Ok(Op::Add { content, status })
-                    }
-                    (None | Some("edit" | "status"), Some(id), content, status) => Ok(Op::Update {
+                    (Some("add"), None, Some(content), status) => Ok(Op::Add { content, status }),
+                    (Some("edit" | "status"), Some(id), content, status) => Ok(Op::Update {
                         id,
                         content,
                         status,
                     }),
                     (Some("remove"), Some(id), None, None) => Ok(Op::Remove { id }),
-                    (Some(label), Some(id), content, None) => {
-                        let status = TodoStatus::deserialize(serde::de::value::StrDeserializer::<
-                            M::Error,
-                        >::new(label))
-                        .map_err(|_| M::Error::custom(OP_HINT))?;
-                        Ok(Op::Update {
-                            id,
-                            content,
-                            status: Some(status),
-                        })
-                    }
                     _ => Err(M::Error::custom(OP_HINT)),
                 }
             }
@@ -275,41 +262,6 @@ mod tests {
                 args.apply(Vec::new(), 0),
                 Err(ToolError::Input(_))
             ));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn omitted_op_uses_id_to_distinguish_edit_from_add() -> Result<(), Box<dyn std::error::Error>> {
-        let args: Args = serde_json::from_value(json!({"ops": [
-            {"content": "write tests"},
-            {"content": "run tests", "status": "blocked"},
-            {"id": "#1", "content": "write regression test"},
-            {"id": "#2", "status": "completed"},
-        ]}))?;
-        let items = args.apply(Vec::new(), 0)?;
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].content, "write regression test");
-        assert_eq!(items[0].status, TodoStatus::Pending);
-        assert_eq!(items[1].status, TodoStatus::Completed);
-        Ok(())
-    }
-
-    #[test]
-    fn status_as_op_updates_the_item() -> Result<(), Box<dyn std::error::Error>> {
-        for status in [
-            TodoStatus::Pending,
-            TodoStatus::InProgress,
-            TodoStatus::Completed,
-            TodoStatus::Blocked,
-        ] {
-            let args: Args = serde_json::from_value(json!({"ops": [
-                {"content": "original", "status": "blocked"},
-                {"op": status, "id": "#1", "content": "updated"},
-            ]}))?;
-            let items = args.apply(Vec::new(), 0)?;
-            assert_eq!(items[0].status, status);
-            assert_eq!(items[0].content, "updated");
         }
         Ok(())
     }

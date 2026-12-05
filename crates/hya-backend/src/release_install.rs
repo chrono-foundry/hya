@@ -540,7 +540,7 @@ mod tests {
         write_text(&prefix.join("bundles/hya-old.hyabundle"), "v1");
 
         write_text(&stage.join("bin/hya"), "v2-hya");
-        write_text(&stage.join("bin/hya-migration"), "v2-migration");
+        write_text(&stage.join("bin/hya-extra"), "v2-extra");
         write_text(&stage.join("lib/hya/version"), "v2");
         write_text(&stage.join("bundles/hya-new.hyabundle"), "v2");
 
@@ -569,9 +569,9 @@ mod tests {
             "v2-hya"
         );
         assert_eq!(
-            fs::read_to_string(prefix.join("bin/hya-migration"))
+            fs::read_to_string(prefix.join("bin/hya-extra"))
                 .unwrap_or_else(|error| panic!("{error}")),
-            "v2-migration"
+            "v2-extra"
         );
         assert_eq!(
             fs::read_to_string(prefix.join("bin/other-tool"))
@@ -620,7 +620,7 @@ mod tests {
         write_text(&prefix.join("bundles/hya-old.hyabundle"), "v1");
 
         write_text(&stage.join("bin/hya"), "v2-hya");
-        write_text(&stage.join("bin/hya-migration"), "v2-migration");
+        write_text(&stage.join("bin/hya-extra"), "v2-extra");
         write_text(&stage.join("lib/hya/version"), "v2");
         write_text(&stage.join("bundles/hya-new.hyabundle"), "v2");
 
@@ -644,7 +644,7 @@ mod tests {
             fs::read_to_string(prefix.join("bin/hya")).unwrap_or_else(|error| panic!("{error}")),
             "v2-hya"
         );
-        assert!(prefix.join("bin/hya-migration").is_file());
+        assert!(prefix.join("bin/hya-extra").is_file());
 
         activated
             .rollback()
@@ -654,7 +654,7 @@ mod tests {
             fs::read_to_string(prefix.join("bin/hya")).unwrap_or_else(|error| panic!("{error}")),
             "v1-hya"
         );
-        assert!(!prefix.join("bin/hya-migration").exists());
+        assert!(!prefix.join("bin/hya-extra").exists());
         assert_eq!(
             fs::read_to_string(prefix.join("bin/other-tool"))
                 .unwrap_or_else(|error| panic!("{error}")),

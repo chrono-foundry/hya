@@ -752,11 +752,6 @@ pub(crate) async fn prepare_source(
                 api_provider = Some(adapter.clone());
             }
             for (_, set) in host.contributions() {
-                if !set.workspace_adapters.is_empty() {
-                    return Err(CoreError::Invalid(format!(
-                        "bundle `{id}` process workspace adapters have no bundle resource contract"
-                    )));
-                }
                 prepared_bundle_skill_exports(id, bundle.skills(), set)
                     .map_err(|error| invalid("bundle process Skill declarations", error))?;
             }

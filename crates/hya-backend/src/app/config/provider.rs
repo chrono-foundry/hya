@@ -762,9 +762,6 @@ pub(super) fn kind_protocol(
     model_id: Option<&str>,
     label: &str,
 ) -> anyhow::Result<Arc<dyn Protocol>> {
-    if label == "openai-codex" {
-        anyhow::bail!("{}", crate::app::oauth::legacy_codex_hint(provider_id));
-    }
     kinds.protocol(label).cloned().ok_or_else(|| {
         let owner = model_id.map_or_else(
             || format!("provider {provider_id}"),
@@ -810,9 +807,6 @@ pub(super) fn provider_support(
     credential: &ProviderCredential,
     kinds: &ProviderKinds,
 ) -> Result<ProviderSupport, String> {
-    if provider.kind == "openai-codex" {
-        return Err(crate::app::oauth::legacy_codex_hint(&provider.id));
-    }
     let protocol = kinds.protocol(&provider.kind).cloned().ok_or_else(|| {
         missing_kind_reason(&format!("provider {}", provider.id), &provider.kind, kinds)
     })?;
@@ -885,20 +879,12 @@ pub(super) fn merge_provider_models(
     let mut skipped = Vec::new();
     let mut skipped_ids = BTreeSet::new();
     for model in &provider.models {
-        let Some(protocol) = kinds
-            .protocol(&model.kind)
-            .cloned()
-            .filter(|_| model.kind != "openai-codex")
-        else {
-            let reason = if model.kind == "openai-codex" {
-                crate::app::oauth::legacy_codex_hint(&provider.id)
-            } else {
-                missing_kind_reason(
-                    &format!("provider {} model {}", provider.id, model.id),
-                    &model.kind,
-                    kinds,
-                )
-            };
+        let Some(protocol) = kinds.protocol(&model.kind).cloned() else {
+            let reason = missing_kind_reason(
+                &format!("provider {} model {}", provider.id, model.id),
+                &model.kind,
+                kinds,
+            );
             skipped_ids.insert(model.id.as_str());
             skipped.push(SkippedModel {
                 model_id: model.id.clone(),

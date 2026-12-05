@@ -23,13 +23,8 @@ pub(crate) async fn mirror_profile(
 ) -> anyhow::Result<()> {
     let (pos, mut profile) = find_profile(clients, profile_name).await?;
     let client = &clients[pos];
-    let protocol = client.discovery().await?.protocol_version;
-    if protocol == 1 {
-        eprintln!(
-            "warning: mirroring deprecated Registry v1 (/.well-known/hya-registry.json and /v1/)"
-        );
-    }
-    let api = format!("v{protocol}");
+    let _ = client.discovery().await?;
+    let api = "v2";
     let roots = profile
         .bundles
         .iter()
@@ -77,10 +72,6 @@ pub(crate) async fn mirror_profile(
                 bundle.artifact.target.clone(),
             ),
         );
-        if protocol == 2 {
-            bundle.artifact.abi_major = bundle.artifact.major();
-            bundle.artifact.abi_version = None;
-        }
         bundle.version.artifacts = vec![bundle.artifact];
         bundle.manifest.versions = vec![bundle.version];
         atomic_json(
@@ -107,7 +98,7 @@ pub(crate) async fn mirror_profile(
         &profile,
     )?;
 
-    let mut discovery = default_discovery("mirror".into(), protocol);
+    let mut discovery = default_discovery("mirror".into());
     let advisories_path = format!("{api}/advisories.json");
     if let Some(advisories) = client.advisories(false).await? {
         discovery.advisories_url = Some(advisories_path.clone());
@@ -119,12 +110,7 @@ pub(crate) async fn mirror_profile(
             )?;
         }
     }
-    let discovery_path = if protocol == 1 {
-        ".well-known/hya-registry.json"
-    } else {
-        ".well-known/hya-registry-v2.json"
-    };
-    atomic_json(&root.join(discovery_path), &discovery)?;
+    atomic_json(&root.join(".well-known/hya-registry-v2.json"), &discovery)?;
     std::fs::rename(root, out).with_context(|| format!("publish mirror to {}", out.display()))?;
     Ok(())
 }

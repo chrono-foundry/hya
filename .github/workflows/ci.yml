@@ -303,7 +303,7 @@ jobs:
         with:
           name: ci-nextest-archive
           path: ${{ runner.temp }}
-      - name: agent process e2e (Track P, including installed bundle fixtures and hya-migration)
+      - name: agent process e2e (Track P, including installed bundle fixtures)
         env:
           HYA_E2E_BACKEND_BIN: ${{ runner.temp }}/ci-bins/hya
         run: |

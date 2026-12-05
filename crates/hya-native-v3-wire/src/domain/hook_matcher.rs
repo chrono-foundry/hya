@@ -27,22 +27,20 @@ pub struct HookMatcher {
 }
 
 impl HookMatcher {
-    /// Parse a name glob or set (`read|grep`), optionally joined with
-    /// `effect == read_only` or `notices == true` using `&&`.
+    /// Parse a name glob/set optionally joined with `effect == ...` or `notices == ...` using `&&`.
     pub fn parse(expression: &str, after: bool) -> Result<Self, &'static str> {
-        let mut matcher = Self::default();
-        let mut has_tools = false;
+        let (mut m, mut has_tools) = (Self::default(), false);
         for clause in expression.split("&&").map(str::trim) {
             if let Some((key, value)) = clause.split_once("==") {
                 match key.trim() {
-                    "effect" if matcher.effect.is_none() => {
-                        matcher.effect = Some(
+                    "effect" if m.effect.is_none() => {
+                        m.effect = Some(
                             EffectClass::deserialize(StrDeserializer::<Error>::new(value.trim()))
                                 .map_err(|_| "unknown hook effect class")?,
                         );
                     }
-                    "notices" if after && matcher.notices.is_none() => {
-                        matcher.notices = Some(match value.trim() {
+                    "notices" if after && m.notices.is_none() => {
+                        m.notices = Some(match value.trim() {
                             "true" => true,
                             "false" => false,
                             _ => return Err("notices must equal true or false"),
@@ -60,53 +58,47 @@ impl HookMatcher {
                     {
                         return Err("invalid tool name or glob in hook matcher");
                     }
-                    matcher.tools.push(tool.to_owned());
+                    m.tools.push(tool.to_owned());
                 }
-                matcher.tools.sort_unstable();
-                matcher.tools.dedup();
-                if matcher.tools.iter().any(|tool| tool == "*") {
-                    matcher.tools.clear();
+                m.tools.sort_unstable();
+                m.tools.dedup();
+                if m.tools.iter().any(|t| t == "*") {
+                    m.tools.clear();
                 }
             } else {
                 return Err("hook matcher accepts one tool name set");
             }
         }
-        Ok(matcher)
+        Ok(m)
     }
 
     /// Test the selectors known before the body completes.
     pub fn matches_tool(&self, tool: &str, effect: Option<EffectClass>) -> bool {
-        self.effect.is_none_or(|expected| Some(expected) == effect) && self.matches_name(tool)
+        self.effect.is_none_or(|e| Some(e) == effect) && self.matches_name(tool)
     }
-
     /// Match the name independently of the call's effect.
     pub fn matches_name(&self, tool: &str) -> bool {
-        self.tools.is_empty() || self.tools.iter().any(|pattern| glob_match(pattern, tool))
+        self.tools.is_empty() || self.tools.iter().any(|p| glob_match(p, tool))
     }
-
     /// Whether before dispatch needs an effect classification.
     pub fn uses_effect(&self) -> bool {
         self.effect.is_some()
     }
-
     /// Whether dispatch needs the committed round's notice state.
     pub fn uses_notices(&self) -> bool {
         self.notices.is_some()
     }
-
     /// Test after-hook metadata.
     pub fn matches_notices(&self, notices: bool) -> bool {
-        self.notices.is_none_or(|expected| expected == notices)
+        self.notices.is_none_or(|e| e == notices)
     }
 }
 
-/// `*` wildcard match (two-pointer, greedy backtrack). Used for permission
-/// resource patterns like `git *`, `/tmp/*`, `*.rs`.
+/// `*` wildcard match (two-pointer, greedy backtrack).
 #[must_use]
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), text.as_bytes());
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut mark) = (None, 0usize);
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
     while ti < t.len() {
         if pi < p.len() && p[pi] == b'*' {
             star = Some(pi);

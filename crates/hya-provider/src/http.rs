@@ -1263,8 +1263,6 @@ impl HttpProvider {
                 request: prepared.clone(),
             });
         }
-        let phase = hya_domain::bench::phase::WIRE_BODY_SERIALIZATIONS;
-        hya_domain::bench::phase::count(phase, 1);
         Ok(prepared)
     }
 

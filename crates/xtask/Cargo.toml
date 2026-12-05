@@ -17,7 +17,6 @@ workspace = true
 codegen = [
     "dep:heck",
     "dep:hya-native-v3-wire",
-    "dep:pbjson-build",
     "dep:prost",
     "dep:prost-build",
     "dep:prost-types",
@@ -26,20 +25,6 @@ codegen = [
     "dep:semver",
     "dep:syn",
     "dep:tonic-build",
-]
-perf = [
-    "dep:axum",
-    "dep:clap",
-    "dep:eventsource-stream",
-    "dep:futures",
-    "dep:hya-api",
-    "hya-api/client",
-    "dep:libc",
-    "dep:reqwest",
-    "dep:sha2",
-    "dep:sqlx",
-    "dep:tokio",
-    "dep:tonic",
 ]
 
 [dependencies]
@@ -53,27 +38,15 @@ serde_norway = { workspace = true }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 toml = { workspace = true }
-axum = { workspace = true, optional = true }
-clap = { workspace = true, optional = true }
-eventsource-stream = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
 heck = { version = "0.5", optional = true }
-hya-api = { workspace = true, optional = true }
 hya-native-v3-wire = { path = "../hya-native-v3-wire", optional = true }
-libc = { workspace = true, optional = true }
-pbjson-build = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 prost-build = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }
 protoc-bin-vendored = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
 semver = { version = "1", optional = true }
-sha2 = { workspace = true, optional = true }
-sqlx = { workspace = true, optional = true }
 syn = { version = "2.0.119", features = ["full", "parsing"], optional = true }
-tokio = { workspace = true, optional = true }
-tonic = { workspace = true, optional = true }
 tonic-build = { workspace = true, optional = true }
 
 [dev-dependencies]

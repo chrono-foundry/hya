@@ -64,8 +64,6 @@ pub(crate) struct FileConfig {
     #[serde(default)]
     pub(super) default_agent: Option<String>,
     #[serde(default)]
-    providers: Option<serde::de::IgnoredAny>,
-    #[serde(default)]
     pub(crate) agents: BTreeMap<String, crate::app::agent_model_config::AgentFileSettings>,
     #[serde(default)]
     pub(super) mcp: BTreeMap<String, McpServerConfig>,
@@ -75,15 +73,8 @@ pub(crate) struct FileConfig {
     pub(crate) bundles: BundlesConfig,
     #[serde(default)]
     pub(super) tools: Option<ToolsConfig>,
-    /// Logical model categories: each maps a name (e.g. `deep`) to an ordered
-    /// list of concrete `provider/model` refs (first = preferred, rest =
-    /// failover). Absent → no categories (agents fall back to their own model).
-    #[serde(default)]
-    categories: Roles,
     #[serde(default)]
     roles: Roles,
-    #[serde(default)]
-    permission: Option<serde::de::IgnoredAny>,
     /// Default replay budget for every provider route. Per-provider `retry:`
     /// blocks override individual fields; `HYA_PROVIDER_RETRY_*` env vars win
     /// over both. Absent → [`hya_provider::RetryConfig`] defaults.
@@ -313,13 +304,10 @@ impl EngineSettings {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CatalogScopesFile {
-    /// Legacy capacity for both tiers, overridden by the corresponding tier setting.
-    #[serde(default)]
-    max: Option<usize>,
-    /// Directory overlay capacity. Defaults to 1024 when neither limit is set.
+    /// Directory overlay capacity. Defaults to 1024 when unset.
     #[serde(default)]
     directory_max: Option<usize>,
-    /// Project overlay capacity. Defaults to 32 when neither limit is set.
+    /// Project overlay capacity. Defaults to 32 when unset.
     #[serde(default)]
     project_max: Option<usize>,
     /// Seconds to retain an idle overlay after its last lease ends. Defaults to 1800.
@@ -480,22 +468,7 @@ pub(crate) fn selected_config_path() -> Option<PathBuf> {
         })
 }
 
-pub(super) fn check_legacy_config(path: &Path) -> anyhow::Result<()> {
-    if selected_config_path().is_none() && path == default_config_path() && !path.try_exists()? {
-        let legacy = path.with_file_name("config.yaml");
-        if legacy.try_exists()? {
-            anyhow::bail!(
-                "legacy config {} found; run `hya-migration run` to create {}",
-                legacy.display(),
-                path.display()
-            );
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn read_config_at(path: &Path) -> anyhow::Result<Option<FileConfig>> {
-    check_legacy_config(path)?;
     read_existing_config_at(path)
 }
 
@@ -555,7 +528,6 @@ pub(crate) fn ensure_config_file() -> anyhow::Result<Option<CreatedConfig>> {
 ///
 /// Returns `Ok(true)` if the file was created, `Ok(false)` if it already existed.
 pub(crate) fn ensure_config_file_at(path: &Path) -> anyhow::Result<bool> {
-    check_legacy_config(path)?;
     let _lock = crate::app::agent_model_config::lock_for(path)?;
     if path.try_exists()? {
         return Ok(false);
@@ -578,7 +550,6 @@ pub(crate) fn first_run_config_bootstrap(interactive: bool) -> anyhow::Result<()
 }
 
 pub(super) fn validate_base_config_shape(path: &Path) -> anyhow::Result<()> {
-    check_legacy_config(path)?;
     match std::fs::read_to_string(path) {
         Ok(raw) => parse_config_shape(&raw)
             .with_context(|| format!("load {}", path.display()))
@@ -612,15 +583,7 @@ fn parse_config_shape(raw: &str) -> anyhow::Result<FileConfig> {
     })?;
     anyhow::ensure!(
         file.schema_version == Some(CONFIG_SCHEMA_VERSION),
-        "config.toml requires schema_version = 3; run `hya-migration run` to migrate"
-    );
-    anyhow::ensure!(
-        file.providers.is_none(),
-        "move [providers] from config.toml to models.toml (schema_version = 1)"
-    );
-    anyhow::ensure!(
-        file.permission.is_none(),
-        "move [permission] from config.toml to permissions.toml (schema_version = 1); run `hya-migration run` to migrate"
+        "config.toml requires schema_version = 3"
     );
     for id in file.bundles.inline.keys() {
         crate::app::bundle_config::split_bundle_id(id)?;
@@ -683,12 +646,7 @@ enum Role {
 type Roles = BTreeMap<String, Role>;
 
 pub(super) fn resolve_categories(file: &FileConfig) -> anyhow::Result<CategoryRegistry> {
-    let roles: BTreeMap<_, _> = file
-        .categories
-        .iter()
-        .chain(&file.roles)
-        .map(|(k, v)| (k.as_str(), v))
-        .collect();
+    let roles: BTreeMap<_, _> = file.roles.iter().map(|(k, v)| (k.as_str(), v)).collect();
     let mut entries = std::collections::HashMap::new();
     for name in roles.keys() {
         let mut candidates = Vec::new();
@@ -736,10 +694,10 @@ fn resolve_catalog_scope_cache(
     let defaults = hya_engine::CatalogScopeCacheConfig::default();
     hya_engine::CatalogScopeCacheConfig {
         max_directory_scopes: file
-            .and_then(|f| f.directory_max.or(f.max))
+            .and_then(|f| f.directory_max)
             .unwrap_or(defaults.max_directory_scopes),
         max_project_scopes: file
-            .and_then(|f| f.project_max.or(f.max))
+            .and_then(|f| f.project_max)
             .unwrap_or(defaults.max_project_scopes),
         idle_ttl: file
             .and_then(|f| f.idle_ttl_secs)

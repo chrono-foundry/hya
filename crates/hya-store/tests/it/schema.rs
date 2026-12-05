@@ -65,8 +65,8 @@ async fn old_schema_is_rejected_without_migrating() {
     assert!(matches!(error, StoreError::UnsupportedDatabase { .. }));
     let msg = error.to_string();
     assert!(
-        msg.contains("hya-migration --db"),
-        "expected migration guidance in error message: {msg}"
+        msg.contains("unsupported or pre-v2 schema"),
+        "expected unsupported schema error message: {msg}"
     );
     assert!(
         msg.contains(&db.0),
@@ -108,7 +108,7 @@ async fn unversioned_schema_is_rejected() {
         .err()
         .expect("unversioned schema must fail at open");
     assert!(matches!(error, StoreError::UnsupportedDatabase { .. }));
-    assert!(error.to_string().contains("hya-migration --db"));
+    assert!(error.to_string().contains("unsupported or pre-v2 schema"));
 }
 
 #[tokio::test]
@@ -143,7 +143,7 @@ async fn v1_resident_actor_claim_schema_is_rejected_with_migration_hint() {
         .expect("v1 resident_actor_claim database must be rejected");
     assert!(matches!(err, StoreError::UnsupportedDatabase { .. }));
     let msg = err.to_string();
-    assert!(msg.contains("hya-migration --db"), "msg: {msg}");
+    assert!(msg.contains("unsupported or pre-v2 schema"), "msg: {msg}");
     assert!(msg.contains(&db.0), "msg: {msg}");
 
     let ro_err = SessionStore::connect_read_only(&db.0)
@@ -151,7 +151,7 @@ async fn v1_resident_actor_claim_schema_is_rejected_with_migration_hint() {
         .err()
         .expect("read-only open must also reject v1 database");
     assert!(matches!(ro_err, StoreError::UnsupportedDatabase { .. }));
-    assert!(ro_err.to_string().contains("hya-migration --db"));
+    assert!(ro_err.to_string().contains("unsupported or pre-v2 schema"));
 }
 
 #[tokio::test]
@@ -170,7 +170,7 @@ async fn wrong_schema_meta_version_is_rejected_with_migration_hint() {
         .err()
         .expect("format_version = 1 must be rejected");
     assert!(matches!(err, StoreError::UnsupportedDatabase { .. }));
-    assert!(err.to_string().contains("hya-migration --db"));
+    assert!(err.to_string().contains("unsupported or pre-v2 schema"));
 }
 
 #[tokio::test]

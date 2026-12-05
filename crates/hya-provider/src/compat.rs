@@ -1,4 +1,4 @@
-//! Wire-level model cost and compatibility metadata shared across Native ABI v2.
+//! Wire-level model cost and provider compatibility metadata.
 
 use std::collections::BTreeMap;
 

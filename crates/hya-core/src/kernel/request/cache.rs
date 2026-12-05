@@ -67,7 +67,6 @@ impl RenderedTranscriptCache {
         attachments: &AttachmentData,
         changes: Option<&[TranscriptChange]>,
     ) -> &[Message] {
-        let _timer = PhaseTimer::new(hya_domain::bench::phase::MSGS_REBUILD);
         if changes.is_none() {
             self.tokens = RoundTokenCache::default();
             self.hash = HashCheckpoint::default();
@@ -275,7 +274,6 @@ impl RenderedTranscriptCache {
     ) -> RequestTokenEstimate {
         let totals = unchanged_messages.map(|cut| self.tokens.with_suffix(&request.messages, cut));
         let overhead = overhead.unwrap_or_else(|| {
-            let _timer = PhaseTimer::new(hya_domain::bench::phase::TOKEN_ESTIMATE);
             TokenAccounting::default().estimate_request(
                 &[],
                 request.system.as_deref(),
@@ -296,7 +294,6 @@ impl RenderedTranscriptCache {
         prompt_revision: Option<u64>,
         unchanged_messages: usize,
     ) -> Result<String, CoreError> {
-        let _timer = PhaseTimer::new(hya_domain::bench::phase::REQUEST_HASH);
         let cut = self
             .tokens
             .stable_prefix()

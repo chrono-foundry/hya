@@ -1274,9 +1274,8 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
             totals.prompt(),
             totals.output,
             totals.rounds,
-            totals.legacy_messages
         ),
-        (120, 10, 5, 135, 34, 1, 0)
+        (120, 10, 5, 135, 34, 1)
     );
     assert_eq!(proj.session.usage.by_purpose[&UsagePurpose::Turn], totals);
 

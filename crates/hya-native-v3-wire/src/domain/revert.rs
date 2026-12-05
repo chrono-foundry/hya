@@ -1,8 +1,4 @@
-//! File snapshot and revert value types (`FilesChanged`, `SessionReverted`,
-//! `SessionUnreverted`, and `SessionProjection.revert`).
-//!
-//! File contents never ride on events: a stored state names a
-//! content-addressed blob (`sha256` hex) that the store keeps per session.
+//! File snapshot and revert value types.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,20 +9,20 @@ use crate::domain::projection::MessageProjection;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileState {
-    /// The path did not exist (or was not a regular file).
+    /// Path did not exist.
     Absent,
-    /// Regular file whose bytes are stored as a session blob.
+    /// Regular file stored as a session blob.
     Stored {
-        /// Lowercase hex `sha256` of the content (the blob key).
+        /// Lowercase hex `sha256` blob key.
         hash: String,
         /// Content length in bytes.
         size: u64,
     },
-    /// The content was not kept, so this state cannot be restored.
+    /// Content was not kept and cannot be restored.
     Omitted {
-        /// File size in bytes when known (0 otherwise).
+        /// File size in bytes when known.
         size: u64,
-        /// Why: `too_large`, `session_cap`, `unreadable`, …
+        /// Omission reason.
         reason: String,
     },
 }
@@ -46,24 +42,7 @@ pub struct FileChange {
     pub path: String,
     /// State before the call changed it.
     pub before: FileState,
-    /// Whether the change was inferred from bash's before/after git status.
-    ///
-    /// Older events omit this field and are treated as tool-produced changes.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub observed: bool,
-}
-
-/// A [`FileChange`] folded onto its message, with the call that made it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileChangeRecord {
-    /// Tool call that changed the file (`None` for non-call changes).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call: Option<ToolCallId>,
-    /// Absolute path of the file.
-    pub path: String,
-    /// State before the call changed it.
-    pub before: FileState,
-    /// Whether this was inferred from bash's git status rather than a known target.
+    /// Whether inferred from observational git status.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observed: bool,
 }
@@ -73,28 +52,28 @@ pub struct FileChangeRecord {
 pub struct FileRestore {
     /// Absolute path of the file.
     pub path: String,
-    /// State the operation wrote to disk (`omitted`: left untouched).
+    /// State written to disk.
     pub restored: FileState,
-    /// State on disk just before the operation (what an unrevert writes back).
+    /// State on disk just before the operation.
     pub saved: FileState,
-    /// Whether the change came from bash's observational git-status capture.
+    /// Whether inferred from observational git status.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub observed: bool,
-    /// Why writing `restored` failed, when it did.
+    /// Write error, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// A pending revert: messages hidden from the transcript until an unrevert
-/// restores them or the next message commits (drops) them.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RevertProjection {
-    /// First hidden message (the reverted user message).
-    pub message: MessageId,
-    /// Hidden messages, in transcript order.
-    pub hidden: Vec<MessageProjection>,
-    /// Files the revert wrote; `saved` is the state before the first revert
-    /// of this pending range.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<FileRestore>,
+pub_struct! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    FileChangeRecord {
+        #[serde(default, skip_serializing_if = "Option::is_none")] call: Option<ToolCallId>,
+        path: String, before: FileState,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] observed: bool,
+    };
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    RevertProjection {
+        message: MessageId, hidden: Vec<MessageProjection>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] files: Vec<FileRestore>,
+    };
 }

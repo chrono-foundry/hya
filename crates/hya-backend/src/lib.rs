@@ -13,7 +13,6 @@ extern crate self as hya_backend;
 
 pub mod app;
 pub mod bundle_tooling;
-pub mod migration;
 pub mod server;
 
 mod acp;

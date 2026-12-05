@@ -16,10 +16,6 @@ use sha2::{Digest, Sha256};
 
 use crate::error::PluginError;
 
-/// Re-export of the workspace-adapter metadata shape returned at initialize.
-#[allow(deprecated, reason = "retain the plugin compatibility path")]
-pub use hya_domain::WorkspaceAdapterInfo;
-
 /// Host/plugin protocol major version; initialize must negotiate this value (`1`).
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -167,7 +163,6 @@ pub struct SkillContribution {
 /// The complete typed contribution surface returned by plugin initialization.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(deprecated, reason = "decode legacy workspace adapter contributions")]
 pub struct PluginContributionSet {
     /// Hooks this plugin implements (only these are dispatched).
     #[serde(default)]
@@ -178,9 +173,6 @@ pub struct PluginContributionSet {
     /// Skills this plugin exposes to the runtime.
     #[serde(default)]
     pub skills: Vec<SkillContribution>,
-    /// Historical workspace adapter declarations retained for initialize compatibility.
-    #[serde(default, rename = "workspaceAdapters")]
-    pub workspace_adapters: Vec<WorkspaceAdapterInfo>,
     /// API endpoints this process answers over `api/request`.
     ///
     /// Only bundle processes serve endpoints; a bundle process must declare
@@ -198,7 +190,6 @@ impl PluginContributionSet {
     /// # Errors
     /// `InvalidContribution` for a malformed field and `DuplicateContribution`
     /// for a repeated id; a bad hook registration is a `Json` error.
-    #[allow(deprecated, reason = "validate legacy workspace adapter contributions")]
     pub fn validate(&self, plugin: &str) -> Result<(), PluginError> {
         let invalid = |kind: &str, id: &str, detail: String| PluginError::InvalidContribution {
             plugin: plugin.to_string(),
@@ -285,15 +276,6 @@ impl PluginContributionSet {
                 return Err(duplicate("api", &api.name));
             }
         }
-        let mut adapters = BTreeSet::new();
-        for adapter in &self.workspace_adapters {
-            let (kind, name) = ("workspace adapter", adapter.name.as_str());
-            text(kind, name, "type", &adapter.r#type, MAX_SKILL_ID_BYTES)?;
-            text(kind, name, "name", name, MAX_SKILL_ID_BYTES)?;
-            if !adapters.insert((adapter.r#type.as_str(), name)) {
-                return Err(duplicate(kind, &format!("{}:{name}", adapter.r#type)));
-            }
-        }
         Ok(())
     }
 }
@@ -305,7 +287,7 @@ pub struct InitializeResult {
     pub protocol_version: u32,
     /// Declared plugin identity; `id` must match the configured source id.
     pub plugin: PluginInfo,
-    /// All tools, Skills, hooks, and workspace adapters returned by initialization.
+    /// All tools, Skills, hooks, and API endpoints returned by initialization.
     #[serde(flatten)]
     pub contributions: PluginContributionSet,
 }
@@ -313,7 +295,6 @@ pub struct InitializeResult {
 /// Strict flattened wire helper for decoding an initialize result.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[allow(deprecated, reason = "decode legacy workspace adapter contributions")]
 struct InitializeResultWire {
     /// Protocol version the plugin accepts.
     protocol_version: u32,
@@ -328,9 +309,9 @@ struct InitializeResultWire {
     /// Skill declarations; absent on old plugins.
     #[serde(default)]
     skills: Vec<SkillContribution>,
-    /// Workspace adapter declarations.
+    /// Retired wire field still sent empty by TS plugin adapters.
     #[serde(default, rename = "workspaceAdapters")]
-    workspace_adapters: Vec<WorkspaceAdapterInfo>,
+    workspace_adapters: Vec<serde::de::IgnoredAny>,
     /// API endpoint declarations; absent on plugins that serve none.
     #[serde(default)]
     apis: Vec<ApiInfo>,
@@ -343,6 +324,11 @@ impl<'de> Deserialize<'de> for InitializeResult {
         D: serde::Deserializer<'de>,
     {
         let wire = InitializeResultWire::deserialize(deserializer)?;
+        if !wire.workspace_adapters.is_empty() {
+            return Err(serde::de::Error::custom(
+                "workspace adapters are unsupported",
+            ));
+        }
         Ok(Self {
             protocol_version: wire.protocol_version,
             plugin: wire.plugin,
@@ -350,7 +336,6 @@ impl<'de> Deserialize<'de> for InitializeResult {
                 hooks: wire.hooks,
                 tools: wire.tools,
                 skills: wire.skills,
-                workspace_adapters: wire.workspace_adapters,
                 apis: wire.apis,
             },
         })

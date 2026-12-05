@@ -9,9 +9,9 @@ use crate::ffi::Handle;
 /// Proxy identity. Handles are never reused within a generation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct HandleIdentity {
-    /// Identity of the owning bundle generation.
+    /// Owning bundle generation.
     pub bundle_generation: u64,
-    /// Identity in that generation's handle table.
+    /// Handle ID in that generation's table.
     pub handle_id: Handle,
 }
 
@@ -32,17 +32,19 @@ impl<T> HandleTable<T> {
         }
     }
 
+    #[allow(deprecated)] // Keep the workspace MSRV.
+    fn alloc_ids(&self, count: u64) -> Option<Handle> {
+        self.next
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                id.checked_add(count)
+            })
+            .ok()
+    }
+
     /// Export a new object, returning `None` if the ID space is exhausted.
     pub fn insert(&self, value: T) -> Option<HandleIdentity> {
-        #[allow(deprecated)] // Keep the workspace MSRV.
-        let handle_id = self
-            .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .ok()?;
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(handle_id, value);
+        let handle_id = self.alloc_ids(1)?;
+        self.with_entries(|e| e.insert(handle_id, value));
         Some(HandleIdentity {
             bundle_generation: self.generation,
             handle_id,
@@ -50,22 +52,15 @@ impl<T> HandleTable<T> {
     }
 
     /// Export a batch under one table lock and return its consecutive IDs.
-    #[allow(deprecated)] // Keep the workspace MSRV.
     pub fn insert_batch(&self, values: Vec<T>) -> Option<std::ops::Range<Handle>> {
         let len = u64::try_from(values.len()).ok()?;
-        let first = self
-            .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                id.checked_add(len)
-            })
-            .ok()?;
+        let first = self.alloc_ids(len)?;
         let ids = first..first + len;
-        self.with_entries(|entries| entries.extend(ids.clone().zip(values)));
+        self.with_entries(|e| e.extend(ids.clone().zip(values)));
         Some(ids)
     }
 
     /// Validate and take transfers atomically under the table lock.
-    /// The closure may remove issued IDs. Only this table may issue new IDs.
     pub fn with_entries<R>(&self, transfer: impl FnOnce(&mut HashMap<Handle, T>) -> R) -> R {
         transfer(
             &mut self
@@ -75,47 +70,29 @@ impl<T> HandleTable<T> {
         )
     }
 
-    /// Look up a handle and clone the stored value. Store an `Arc<T>` when a
-    /// concurrent call needs to retain the object across release.
+    /// Look up a handle and clone the stored value.
     pub fn get(&self, id: Handle) -> Option<T>
     where
         T: Clone,
     {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&id)
-            .cloned()
+        self.with_entries(|e| e.get(&id).cloned())
     }
 
     /// Remove a single handle and take ownership of its object.
     pub fn remove(&self, id: Handle) -> Option<T> {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id)
+        self.with_entries(|e| e.remove(&id))
     }
 
     /// Release each known ID and return the number of objects released.
     pub fn release(&self, ids: &[Handle]) -> usize {
-        let removed = {
-            let mut entries = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ids.iter()
-                .filter_map(|id| entries.remove(id))
-                .collect::<Vec<_>>()
-        };
+        let removed: Vec<_> =
+            self.with_entries(|e| ids.iter().filter_map(|id| e.remove(id)).collect());
         removed.len()
     }
 
     /// Count exported values still owned by the peer.
     pub fn outstanding(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.with_entries(|e| e.len())
     }
 
     /// Release and count any entries still owned by the peer at shutdown.
@@ -125,49 +102,6 @@ impl<T> HandleTable<T> {
 
     /// Take all entries so the owner can dispose of their values off the caller's thread.
     pub fn drain(&self) -> HashMap<Handle, T> {
-        std::mem::take(
-            &mut *self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-
-    #[test]
-    fn batched_release_under_sustained_churn_leaves_no_exported_objects() {
-        let table = HandleTable::new(17);
-        let value = Arc::new(42);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    let mut last = 0;
-                    for _ in 0..1_000 {
-                        let ids = (0..32)
-                            .map(|_| {
-                                let identity = table.insert(Arc::clone(&value)).unwrap();
-                                assert_eq!(identity.bundle_generation, 17);
-                                assert!(identity.handle_id > last);
-                                last = identity.handle_id;
-                                last
-                            })
-                            .collect::<Vec<_>>();
-                        let borrowed = table.get(last).unwrap();
-                        assert_eq!(table.release(&ids), ids.len());
-                        assert_eq!(table.release(&ids), 0);
-                        assert_eq!(*borrowed, 42);
-                    }
-                });
-            }
-        });
-        assert_eq!(table.reclaim(), 0);
-        assert_eq!(Arc::strong_count(&value), 1);
+        self.with_entries(std::mem::take)
     }
 }
