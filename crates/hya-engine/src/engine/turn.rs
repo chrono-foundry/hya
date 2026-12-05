@@ -154,7 +154,7 @@ pub(crate) struct TurnRequestContext<'a> {
 
 impl<'a> TurnRequestContext<'a> {
     /// Build one request-local turn context.
-    pub fn new(
+    pub(crate) fn new(
         cancel: CancellationToken,
         external_dirs: &'a [PathBuf],
         guidance: Option<Arc<str>>,

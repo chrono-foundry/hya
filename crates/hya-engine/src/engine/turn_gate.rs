@@ -179,7 +179,7 @@ pub(crate) struct TurnGate {
 }
 
 impl TurnGate {
-    pub fn new(store: SessionStore, grants: Arc<ScopedGrants>, bus: EventBus) -> Self {
+    pub(crate) fn new(store: SessionStore, grants: Arc<ScopedGrants>, bus: EventBus) -> Self {
         Self {
             bundle_sessions: Arc::default(),
             state: Mutex::default(),

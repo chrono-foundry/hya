@@ -53,7 +53,7 @@ pub(crate) use agent_binding::{
     agent_with_guidance_layer, effective_agent_for_binding_with_sidecar_tools,
 };
 pub use host_runtime::StoreHostAdapter;
-pub use model_probe::{MODEL_PROBE_PROMPT, ModelProbeReply};
+pub use model_probe::ModelProbeReply;
 pub use models::ProviderSnapshot;
 use models::{ProviderSnapshots, TurnEffortFallback};
 pub use permissions::StepApprovalBatch;

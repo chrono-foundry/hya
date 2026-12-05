@@ -10,7 +10,7 @@ use hya_provider::{CompletionRequest, ProviderError};
 use super::SessionEngine;
 
 /// Text the probe sends as its single user message.
-pub const MODEL_PROBE_PROMPT: &str = "hi";
+const MODEL_PROBE_PROMPT: &str = "hi";
 
 /// Reply collected from a successful probe stream.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

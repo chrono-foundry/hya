@@ -22,7 +22,7 @@ pub(crate) struct BundlePermissionInterceptor {
 }
 
 impl BundlePermissionInterceptor {
-    pub fn new(chain: Arc<HookChain>) -> Self {
+    pub(crate) fn new(chain: Arc<HookChain>) -> Self {
         Self { chain }
     }
 }

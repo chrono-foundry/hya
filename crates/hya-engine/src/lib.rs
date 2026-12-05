@@ -104,7 +104,6 @@ pub use engine::ExplicitModelRouteCandidate;
 pub use engine::ExplicitTurnRoute;
 pub use engine::ForkAt;
 pub use engine::ForkError;
-pub use engine::MODEL_PROBE_PROMPT;
 pub use engine::ModelProbeReply;
 pub use engine::ProviderSnapshot;
 pub use engine::RevertOutcome;

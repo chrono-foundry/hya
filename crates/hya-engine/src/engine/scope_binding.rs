@@ -55,7 +55,7 @@ pub(crate) struct ScopeInvalidations {
 }
 
 impl ScopeInvalidations {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (invalidated, _) = broadcast::channel(64);
         Self {
             invalidated,

@@ -232,7 +232,7 @@ pub(crate) struct ModeApprover {
 }
 
 impl ModeApprover {
-    pub fn new(
+    pub(crate) fn new(
         hooks: Arc<HookChain>,
         root_session: SessionId,
         agent: Option<AgentName>,
