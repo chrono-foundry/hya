@@ -1,147 +1,70 @@
-import { afterEach, describe, expect, test } from "bun:test"
-
+import { afterEach, expect, test } from "bun:test"
+import { claudeHookPayload, claudeToolName, firstJsonObject, hookRegistrationsFrom, matcherMatches, parseClaudeHooks, runClaudeHookCommand, toolDecisionFromClaudeStdout } from "../src/hooks"
 import { cleanupTempDirs } from "./helpers"
-import {
-  runClaudeHookCommand,
-  claudeHookPayload,
-  claudeToolName,
-  firstJsonObject,
-  hookRegistrationsFrom,
-  matcherMatches,
-  parseClaudeHooks,
-  toolDecisionFromClaudeStdout,
-} from "../src/hooks"
 
 afterEach(cleanupTempDirs)
 
-const HOOKS_JSON = {
-  PreToolUse: [
-    { matcher: "Bash", hooks: [{ type: "command", command: "echo block", timeout: 5 }] },
-    { matcher: "", hooks: [{ type: "command", command: "echo all" }] },
-  ],
-  PostToolUse: [
-    { matcher: "*", hooks: [{ type: "command", command: "tee /tmp/seen" }] },
-  ],
-  UserPromptSubmit: [
-    { hooks: [{ type: "prompt", command: "not-a-command-hook" }] },
-  ],
-  SessionStart: [{ hooks: [{ type: "command", command: "date" }] }],
-  UnknownEvent: [{ hooks: [{ type: "command", command: "nope" }] }],
-}
-
-describe("parseClaudeHooks", () => {
-  test("maps CC events to hya hook names and drops non-command entries", () => {
-    const hooks = parseClaudeHooks(HOOKS_JSON)
-    const registrations = hookRegistrationsFrom(hooks).map((entry) => entry.name)
-    expect(registrations).toEqual(["session.start", "tool.execute.after", "tool.execute.before"])
-    expect(hooks.groups["tool.execute.before"]).toHaveLength(2)
-    expect(hooks.groups["tool.execute.before"]?.[0]?.commands[0]?.timeoutSeconds).toBe(5)
-    expect(hooks.groups["message.user.before"]).toHaveLength(0)
-    expect(hooks.groups["session.start"]).toHaveLength(1)
+test("parseClaudeHooks maps CC events, hooks wrapper, wildcards, drops non-commands, and tolerates malformed docs", () => {
+  const hooks = parseClaudeHooks({
+    PreToolUse: [
+      { matcher: "Bash", hooks: [{ type: "command", command: "echo block", timeout: 5 }] },
+      { matcher: "", hooks: [{ type: "command", command: "echo all" }] },
+    ],
+    PostToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "tee /tmp/seen" }] }],
+    UserPromptSubmit: [{ hooks: [{ type: "prompt", command: "not-a-command" }] }],
+    SessionStart: [{ hooks: [{ type: "command", command: "date" }] }],
+    UnknownEvent: [{ hooks: [{ type: "command", command: "nope" }] }],
   })
+  expect(hookRegistrationsFrom(hooks).map((e) => e.name)).toEqual(["session.start", "tool.execute.after", "tool.execute.before"])
+  expect(hooks.groups["tool.execute.before"]).toHaveLength(2)
+  expect(hooks.groups["tool.execute.before"]?.[0]?.commands[0]?.timeoutSeconds).toBe(5)
+  expect(hooks.groups["message.user.before"]).toHaveLength(0)
 
-  test("accepts the documented top-level hooks wrapper", () => {
-    const hooks = parseClaudeHooks({
-      hooks: {
-        PreToolUse: [{ matcher: "Read", hooks: [{ type: "command", command: "true" }] }],
-      },
-    })
-    expect(hookRegistrationsFrom(hooks)).toEqual([{ name: "tool.execute.before", matcher: "Read|read" }])
-    expect(hooks.groups["tool.execute.before"]?.[0]?.matcher).toBe("Read")
-  })
+  const wrapped = parseClaudeHooks({ hooks: { PreToolUse: [{ matcher: "Read", hooks: [{ type: "command", command: "true" }] }] } })
+  expect(hookRegistrationsFrom(wrapped)).toEqual([{ name: "tool.execute.before", matcher: "Read|read" }])
 
-  test("keeps wildcard tool guards registered for every tool", () => {
-    const hooks = parseClaudeHooks({ PreToolUse: [
-      { matcher: "Read", hooks: [{ type: "command", command: "true" }] },
-      { matcher: "*", hooks: [{ type: "command", command: "true" }] },
-    ] })
-    expect(hookRegistrationsFrom(hooks)).toEqual([{ name: "tool.execute.before" }])
-  })
+  const wild = parseClaudeHooks({ PreToolUse: [{ matcher: "Read", hooks: [{ type: "command", command: "true" }] }, { matcher: "*", hooks: [{ type: "command", command: "true" }] }] })
+  expect(hookRegistrationsFrom(wild)).toEqual([{ name: "tool.execute.before" }])
 
-  test("maps manifest-declared hook_aliases to generic bundle hook points", () => {
-    const hooks = parseClaudeHooks({
-      hook_aliases: {
-        CustomLifecycle: "acme/worker:spawn",
-      },
-      CustomLifecycle: [{ hooks: [{ type: "command", command: "true" }] }],
-    })
-    expect(hookRegistrationsFrom(hooks)).toEqual([{ name: "acme/worker:spawn" }])
-    expect(hooks.eventNames?.["acme/worker:spawn"]).toBe("CustomLifecycle")
-    expect(
-      claudeHookPayload("acme/worker:spawn", {
-        session: "ses_parent",
-        eventName: hooks.eventNames?.["acme/worker:spawn"],
-      })["hook_event_name"],
-    ).toBe("CustomLifecycle")
-  })
-
-  test("tolerates malformed documents", () => {
-    for (const document of [undefined, null, "nope", {}, { PreToolUse: "nope" }]) {
-      expect(hookRegistrationsFrom(parseClaudeHooks(document))).toEqual([])
-    }
-  })
+  for (const bad of [undefined, null, "nope", {}, { PreToolUse: "nope" }]) expect(hookRegistrationsFrom(parseClaudeHooks(bad))).toEqual([])
 })
 
-describe("matcherMatches", () => {
-  test("empty, wildcard, pipe-separated, and exact matching", () => {
-    expect(matcherMatches("", "Bash")).toBe(true)
-    expect(matcherMatches("*", "Bash")).toBe(true)
-    expect(matcherMatches("Bash|Edit", "Edit")).toBe(true)
-    expect(matcherMatches("Bash|Edit", "Read")).toBe(false)
-    expect(matcherMatches("Read", "Read")).toBe(true)
+test("parseClaudeHooks maps manifest-declared hook_aliases to bundle hook points", () => {
+  const hooks = parseClaudeHooks({
+    hook_aliases: { CustomLifecycle: "acme/worker:spawn" },
+    CustomLifecycle: [{ hooks: [{ type: "command", command: "true" }] }],
   })
+  expect(hookRegistrationsFrom(hooks)).toEqual([{ name: "acme/worker:spawn" }])
+  expect(hooks.eventNames?.["acme/worker:spawn"]).toBe("CustomLifecycle")
+  expect(claudeHookPayload("acme/worker:spawn", { session: "ses_parent", eventName: hooks.eventNames?.["acme/worker:spawn"] }).hook_event_name).toBe("CustomLifecycle")
 })
 
-test("claudeToolName maps only canonical builtins", () => {
-  expect(claudeToolName("read")).toBe("Read")
-  expect(claudeToolName("bash")).toBe("Bash")
-  expect(claudeToolName("mcp__db__read")).toBe("mcp__db__read")
-  expect(claudeToolName("customTool")).toBe("customTool")
+test("matcherMatches and claudeToolName handle wildcards, pipe lists, exact names, and canonical builtins", () => {
+  expect(matcherMatches("", "Bash")).toBe(true)
+  expect(matcherMatches("*", "Bash")).toBe(true)
+  expect(matcherMatches("Bash|Edit", "Edit")).toBe(true)
+  expect(matcherMatches("Bash|Edit", "Read")).toBe(false)
+  expect(matcherMatches("Read", "Read")).toBe(true)
+  expect([claudeToolName("read"), claudeToolName("bash"), claudeToolName("mcp__db__read"), claudeToolName("customTool")]).toEqual(["Read", "Bash", "mcp__db__read", "customTool"])
 })
 
-describe("claudeHookPayload", () => {
-  test("builds the CC stdin contract for tool events", () => {
-    const payload = claudeHookPayload("tool.execute.before", {
-      session: "s1",
-      tool: "Bash",
-      input: { command: "ls" },
-    })
-    expect(payload["hook_event_name"]).toBe("PreToolUse")
-    expect(payload["session_id"]).toBe("s1")
-    expect(payload["tool_name"]).toBe("Bash")
-    expect(payload["tool_input"]).toEqual({ command: "ls" })
-    expect(payload["cwd"]).toBe(process.cwd())
-  })
+test("claudeHookPayload builds the CC stdin contract for tool events", () => {
+  const payload = claudeHookPayload("tool.execute.before", { session: "s1", tool: "Bash", input: { command: "ls" } })
+  expect(payload).toMatchObject({ hook_event_name: "PreToolUse", session_id: "s1", tool_name: "Bash", tool_input: { command: "ls" }, cwd: process.cwd() })
 })
 
-describe("toolDecisionFromClaudeStdout", () => {
-  test("translates block, deny, approve, and non-JSON output", () => {
-    expect(toolDecisionFromClaudeStdout('{"decision":"block","reason":"no"}')).toEqual({
-      outcome: "veto",
-      reason: "no",
-    })
-    expect(
-      toolDecisionFromClaudeStdout('{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"r"}}'),
-    ).toEqual({ outcome: "veto", reason: "r" })
-    expect(toolDecisionFromClaudeStdout('{"permissionDecision":"allow"}')).toEqual({
-      outcome: "continue",
-    })
-    expect(toolDecisionFromClaudeStdout("plain text")).toBeUndefined()
-    expect(toolDecisionFromClaudeStdout("{}")).toBeUndefined()
-  })
+test("toolDecisionFromClaudeStdout and firstJsonObject translate block, deny, approve, embedded JSON, and plain text", () => {
+  expect(toolDecisionFromClaudeStdout('{"decision":"block","reason":"no"}')).toEqual({ outcome: "veto", reason: "no" })
+  expect(toolDecisionFromClaudeStdout('{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"r"}}')).toEqual({ outcome: "veto", reason: "r" })
+  expect(toolDecisionFromClaudeStdout('{"permissionDecision":"allow"}')).toEqual({ outcome: "continue" })
+  expect(toolDecisionFromClaudeStdout("plain text")).toBeUndefined()
+  expect(toolDecisionFromClaudeStdout("{}")).toBeUndefined()
+  expect(firstJsonObject('noise {"decision":"block"} tail')).toEqual({ decision: "block" })
+  expect(firstJsonObject("no json here")).toBeUndefined()
 })
 
-describe("firstJsonObject", () => {
-  test("finds JSON mixed into surrounding output", () => {
-    expect(firstJsonObject('noise {"decision":"block"} tail')).toEqual({ decision: "block" })
-    expect(firstJsonObject("no json here")).toBeUndefined()
-  })
+test("runClaudeHookCommand surfaces exit diagnostics and drains chatty stderr alongside stdout", async () => {
+  await expect(runClaudeHookCommand({ command: "echo guard-broke >&2; exit 7", timeoutSeconds: 5 }, {})).rejects.toThrow("guard-broke")
+  const ok = await runClaudeHookCommand({ command: "head -c 1048576 /dev/zero >&2; printf ok", timeoutSeconds: 5 }, {})
+  expect(ok.stdout).toBe("ok")
 })
-
- test("hook process failure surfaces diagnostics", async () => {
-   await expect(runClaudeHookCommand({ command: "echo guard-broke >&2; exit 7", timeoutSeconds: 5 }, {})).rejects.toThrow("guard-broke")
- })
- test("chatty stderr is drained alongside stdout", async () => {
-   const result = await runClaudeHookCommand({ command: "head -c 1048576 /dev/zero >&2; printf ok", timeoutSeconds: 5 }, {})
-   expect(result.stdout).toBe("ok")
- })

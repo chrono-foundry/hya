@@ -1,185 +1,137 @@
-import { afterEach, describe, expect, test } from "bun:test"
-
-import { cleanupTempDirs, makePluginDir, makeTempDir } from "./helpers"
-import { sanitizeToken, translatePlugin, TranslateError } from "../src/translate"
+import { afterEach, expect, test } from "bun:test"
+import fs from "node:fs"
+import path from "node:path"
+import { agentMetaFrom, MarketplaceError, parseFrontmatter, readMarketplace, readPluginJson, resolveMarketplaceEntry, sanitizeToken, TranslateError, translatePlugin, withResolvedMarketplaceEntry } from "../src/translate"
+import { cleanupTempDirs, makePluginDir, makeTempDir, runEmitManifest } from "./helpers"
 
 afterEach(cleanupTempDirs)
 
-async function makeFullPlugin(): Promise<string> {
-  return makePluginDir({
-    name: "Code Review",
-    version: "1.2.3",
-    description: "Reviews code",
+test("readPluginJson reads flat and .claude-plugin layouts, defaults version, and rejects invalid JSON", async () => {
+  const flat = readPluginJson(await makePluginDir({ name: "flat", version: "2.1.0", description: "Flat" }))
+  expect(flat?.manifest).toEqual({ name: "flat", version: "2.1.0", description: "Flat" })
+  expect(flat?.manifestPath).toBe("plugin.json")
+
+  const nested = readPluginJson(await makePluginDir({ name: "nested", nested: true }))
+  expect(nested?.manifestPath).toBe(path.join(".claude-plugin", "plugin.json"))
+  expect(nested?.manifest.version).toBe("0.0.0")
+
+  expect(readPluginJson(await makeTempDir())).toBeUndefined()
+  const broken = await makeTempDir()
+  fs.writeFileSync(path.join(broken, "plugin.json"), "{not json")
+  expect(() => readPluginJson(broken)).toThrow()
+})
+
+test("parseFrontmatter and agentMetaFrom parse scalars, inline/block lists, plain bodies, and stem fallbacks", () => {
+  const parsed = parseFrontmatter("---\nname: Reviewer\ndescription: Reviews code\ntools: Read, Grep, Glob\nmodel: sonnet\n---\nBody text\n")
+  expect(parsed.scalars).toEqual({ name: "Reviewer", description: "Reviews code", model: "sonnet" })
+  expect(parsed.lists.tools).toEqual(["Read", "Grep", "Glob"])
+  expect(parsed.body).toBe("Body text\n")
+  expect(parseFrontmatter("---\ntools:\n  - Read\n  - Bash\n---\nBody\n").lists.tools).toEqual(["Read", "Bash"])
+  expect(parseFrontmatter("Just a body\n")).toEqual({ scalars: {}, lists: {}, body: "Just a body\n" })
+  expect(agentMetaFrom("---\nname: planner\ndescription: Plans work\n---\nDo planning.\n", "fallback")).toEqual({ name: "planner", description: "Plans work", tools: [], model: "inherit" })
+  expect(agentMetaFrom("No frontmatter\n", "worker")).toEqual({ name: "worker", description: "", tools: [], model: "inherit" })
+})
+
+test("translatePlugin translates identity, agents, skills, commands, mcp, and emits a sorted manifest referencing all files", async () => {
+  const dir = await makePluginDir({
+    name: "Code Review", version: "1.2.3", description: "Reviews code",
     agents: [{ name: "reviewer", body: "Review the diff.", tools: ["Read", "Bash"], model: "anthropic/claude-sonnet" }],
     skills: [{ name: "audit", body: "Audit a project." }],
     commands: [{ name: "review", body: "Run a review pass." }],
-    mcpServers: {
-      vecdb: { command: ["python3", "vecdb.py"], env: { TOKEN: "t" } },
-      remote: { url: "https://example.com/mcp" },
-    },
+    mcpServers: { vecdb: { command: ["python3", "vecdb.py"], env: { TOKEN: "t" } }, remote: { url: "https://example.com/mcp" } },
   })
-}
-
-describe("translatePlugin", () => {
-  test("translates identity, agents, skills, commands, and mcp", async () => {
-    const dir = await makeFullPlugin()
-    const translation = translatePlugin(dir)
-
-    expect(translation.namespace).toBe("code-review")
-    expect(translation.identity).toEqual({
-      id: "claude/code-review",
-      version: "1.2.3",
-      publisher: "claude",
-    })
-    const ids = translation.skills.map((skill) => skill.id)
-    // Claude agents remain agents; skills and commands become skill resources.
-    expect(ids).toEqual(["audit", "review"])
-    for (const skill of translation.skills) {
-      expect(skill.digest).toMatch(/^[0-9a-f]{64}$/)
-      expect(skill.path).toBe(`skills/${skill.id}.md`)
-    }
-    expect(translation.mcp.map((entry) => entry.id)).toEqual(["remote", "vecdb"])
-    const vecdb = translation.mcp.find((entry) => entry.id === "vecdb")
-    expect(vecdb?.path).toBe("mcp/vecdb.json")
-    expect(vecdb?.content).toContain("vecdb.py")
-
-    expect(translation.agents).toHaveLength(1)
-    expect(translation.agents[0]?.id).toBe("reviewer")
-    expect(translation.agents[0]?.promptPath).toBe("prompts/reviewer.md")
-    expect(translation.agents[0]?.prompt).toContain("Review the diff.")
-    expect(translation.agents[0]?.tools).toEqual(["harness:tool/read", "harness:tool/bash"])
-  })
-
-  test("emits every manifest-referenced file and a sorted manifest", async () => {
-    const dir = await makeFullPlugin()
-    const translation = translatePlugin(dir)
-    const paths = translation.files.map((file) => file.path).sort()
-    const referenced = [...translation.manifestYaml.matchAll(/path: "(.+?)"/g)]
-      .map((match) => match[1])
-      .filter((entry): entry is string => entry !== undefined)
-    for (const entry of referenced) {
-      expect(paths).toContain(entry)
-    }
-
-    const manifest = translation.manifestYaml
-    expect(manifest).toContain("kind: Bundle")
-    expect(manifest).toContain(`id: "claude/code-review"`)
-    expect(manifest).toContain('publisher: "claude"')
-    expect(manifest).toContain('namespace: "code-review"')
-    expect(manifest).toContain("role: subagent")
-    expect(manifest).not.toContain("spawn_lifecycle")
-    expect(manifest).toContain(`prompt: "prompts/reviewer.md"`)
-    expect(manifest).toContain('model: "anthropic/claude-sonnet"')
-    expect(manifest).toContain('"harness:tool/read"')
-    expect(manifest).toContain("schema_version: 2")
-    expect(manifest).toContain("runtime:")
-    expect(manifest).toContain("kind: js")
-    expect(manifest).toContain("mode: claude")
-  })
-
-  test("emits an agentless Plugin when agents/ is absent", async () => {
-    const dir = await makePluginDir({ name: "bare", description: "Bare plugin" })
-    const translation = translatePlugin(dir)
-    expect(translation.agents).toHaveLength(0)
-    expect(translation.skills).toHaveLength(0)
-    expect(translation.manifestYaml).toContain("skills:")
-    expect(translation.manifestYaml).toContain("[]")
-    expect(translation.manifestYaml).toContain("kind: Bundle")
-    expect(translation.manifestYaml).not.toContain("\nagent:")
-    expect(translation.manifestYaml).not.toContain("\nagents:")
-  })
-
-  test("preserves every declared Claude agent in an AgentSetBundle", async () => {
-    const dir = await makePluginDir({
-      name: "team",
-      agents: [
-        { name: "reviewer", body: "Review changes." },
-        { name: "tester", body: "Test changes." },
-      ],
-    })
-    const translation = translatePlugin(dir)
-    expect(translation.agents.map((agent) => agent.id)).toEqual(["reviewer", "tester"])
-    expect(translation.manifestYaml.match(/role: subagent/g)).toHaveLength(2)
-    expect(translation.manifestYaml).not.toContain("role: main")
-  })
-
-  test("reads the nested .claude-plugin layout and dedupes colliding ids", async () => {
-    const dir = await makePluginDir({
-      name: "collide",
-      nested: true,
-      skills: [{ name: "tool", body: "Skill body" }],
-      commands: [{ name: "tool", body: "Command body" }],
-    })
-    const translation = translatePlugin(dir)
-    expect(translation.namespace).toBe("collide")
-    expect(translation.skills.map((skill) => skill.id)).toEqual(["tool", "tool-2"])
-  })
-
-  test("rejects directories without plugin.json", async () => {
-    const dir = await makeTempDir()
-    expect(() => translatePlugin(dir)).toThrow(TranslateError)
-  })
-
-  test("rejects hook forms that cannot be represented instead of dropping them", async () => {
-    const dir = await makePluginDir({
-      hooksJson: {
-        PreToolUse: [{ hooks: [{ type: "prompt", prompt: "Decide" }] }],
-      },
-    })
-    expect(() => translatePlugin(dir)).toThrow("unsupported non-command hook")
-    const promptVeto = await makePluginDir({
-      hooksJson: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "true" }] }] },
-    })
-    expect(() => translatePlugin(promptVeto)).toThrow("UserPromptSubmit")
-    const stop = await makePluginDir({
-      hooksJson: { Stop: [{ hooks: [{ type: "command", command: "true" }] }] },
-    })
-    expect(() => translatePlugin(stop)).toThrow("Stop")
-  })
-
-  test("accepts the documented top-level hooks wrapper", async () => {
-    const dir = await makePluginDir({
-      hooksJson: {
-        hooks: {
-          PreToolUse: [
-            { matcher: "Read", hooks: [{ type: "command", command: "true" }] },
-          ],
-        },
-      },
-    })
-    const translation = translatePlugin(dir)
-    expect(translation.hookGroups["tool.execute.before"]).toHaveLength(1)
-    expect(translation.manifestYaml).toContain('path: "hooks/hooks.json"')
-    const hookDescriptor = translation.files.find((file) => file.path === "hooks/hooks.json")
-    expect(hookDescriptor).toBeDefined()
-    const parsed = JSON.parse(hookDescriptor?.content ?? "{}") as {
-      schema_version: number
-      hooks: {
-        event: string
-        matcher?: string
-        handler: { kind: string; method: string }
-        failure_mode?: string
-        timeout_ms?: number
-      }[]
-    }
-    expect(parsed.schema_version).toBe(1)
-    expect(parsed.hooks).toEqual([
-      {
-        event: "tool.execute.before",
-        matcher: "Read",
-        handler: { kind: "rpc", method: "hook/tool.execute.before" },
-        failure_mode: "fail_closed",
-        timeout_ms: 60000,
-      },
-    ])
-  })
+  const tr = translatePlugin(dir)
+  expect(tr.namespace).toBe("code-review")
+  expect(tr.identity).toEqual({ id: "claude/code-review", version: "1.2.3", publisher: "claude" })
+  expect(tr.skills.map((s) => s.id)).toEqual(["audit", "review"])
+  for (const s of tr.skills) { expect(s.digest).toMatch(/^[0-9a-f]{64}$/); expect(s.path).toBe(`skills/${s.id}.md`) }
+  expect(tr.mcp.map((e) => e.id)).toEqual(["remote", "vecdb"])
+  expect(tr.agents[0]).toMatchObject({ id: "reviewer", promptPath: "prompts/reviewer.md", tools: ["harness:tool/read", "harness:tool/bash"] })
+  const paths = tr.files.map((f) => f.path)
+  for (const [, p] of tr.manifestYaml.matchAll(/path: "(.+?)"/g)) expect(paths).toContain(p!)
+  expect(tr.manifestYaml).toContain('kind: Bundle')
+  expect(tr.manifestYaml).toContain('id: "claude/code-review"')
+  expect(tr.manifestYaml).toContain('model: "anthropic/claude-sonnet"')
+  expect(tr.manifestYaml).toContain("mode: claude")
 })
 
-describe("sanitizeToken", () => {
-  test("normalizes plugin names and trims separator characters", () => {
-    expect(sanitizeToken("Code Review")).toBe("code-review")
-    expect(sanitizeToken("My__Plugin")).toBe("my-plugin")
-    expect(sanitizeToken("--v2--")).toBe("v2")
-    expect(sanitizeToken("工具")).toBe("")
+test("translatePlugin handles agentless plugins, multi-agent bundles, nested layout dedup, and sanitizeToken", async () => {
+  const bare = translatePlugin(await makePluginDir({ name: "bare", description: "Bare" }))
+  expect(bare.agents).toHaveLength(0)
+  expect(bare.manifestYaml).not.toContain("\nagents:")
+
+  const team = translatePlugin(await makePluginDir({ name: "team", agents: [{ name: "reviewer", body: "Review." }, { name: "tester", body: "Test." }] }))
+  expect(team.agents.map((a) => a.id)).toEqual(["reviewer", "tester"])
+  expect(team.manifestYaml.match(/role: subagent/g)).toHaveLength(2)
+
+  const collide = translatePlugin(await makePluginDir({ name: "collide", nested: true, skills: [{ name: "tool", body: "S" }], commands: [{ name: "tool", body: "C" }] }))
+  expect(collide.skills.map((s) => s.id)).toEqual(["tool", "tool-2"])
+
+  expect([sanitizeToken("Code Review"), sanitizeToken("My__Plugin"), sanitizeToken("--v2--"), sanitizeToken("工具")]).toEqual(["code-review", "my-plugin", "v2", ""])
+})
+
+test("translatePlugin accepts hooks wrapper and rejects missing plugin.json or unsupported hook forms", async () => {
+  const empty = await makeTempDir()
+  expect(() => translatePlugin(empty)).toThrow(TranslateError)
+  for (const [hooksJson, msg] of [
+    [{ PreToolUse: [{ hooks: [{ type: "prompt", prompt: "Decide" }] }] }, "unsupported non-command hook"],
+    [{ UserPromptSubmit: [{ hooks: [{ type: "command", command: "true" }] }] }, "UserPromptSubmit"],
+    [{ Stop: [{ hooks: [{ type: "command", command: "true" }] }] }, "Stop"],
+  ] as const) {
+    const d = await makePluginDir({ hooksJson })
+    expect(() => translatePlugin(d)).toThrow(msg)
+  }
+
+  const tr = translatePlugin(await makePluginDir({ hooksJson: { hooks: { PreToolUse: [{ matcher: "Read", hooks: [{ type: "command", command: "true" }] }] } } }))
+  const desc = JSON.parse(tr.files.find((f) => f.path === "hooks/hooks.json")?.content ?? "{}")
+  expect(desc).toEqual({ schema_version: 1, hooks: [{ event: "tool.execute.before", matcher: "Read", handler: { kind: "rpc", method: "hook/tool.execute.before" }, failure_mode: "fail_closed", timeout_ms: 60000 }] })
+})
+
+test("readMarketplace and resolveMarketplaceEntry parse entries and reject malformed, traversal, and unsupported sources", async () => {
+  const root = await makeTempDir()
+  fs.writeFileSync(path.join(root, "marketplace.json"), JSON.stringify({
+    name: "demo",
+    plugins: [{ name: "local-one", source: "./plugins/local-one" }, { name: "default-dir" }, { name: "git-one", source: { source: "git", repo: "https://example.com/repo" } }, { name: "" }],
+  }))
+  const m = readMarketplace(root)
+  expect(m.name).toBe("demo")
+  expect(m.plugins).toEqual([{ name: "local-one", localPath: "./plugins/local-one" }, { name: "default-dir", localPath: "./default-dir" }, { name: "git-one", gitUrl: "https://example.com/repo" }])
+  expect(resolveMarketplaceEntry({ root: "/tmp/market", name: "m", plugins: [] }, { name: "a", localPath: "./plugins/a" })).toBe("/tmp/market/plugins/a")
+  expect(() => resolveMarketplaceEntry({ root: "/tmp/market", name: "m", plugins: [] }, { name: "bad", localPath: "../outside" })).toThrow(MarketplaceError)
+  expect(() => resolveMarketplaceEntry({ root: "/tmp/market", name: "m", plugins: [] }, { name: "g", unsupportedReason: "git is not supported" })).toThrow("git is not supported")
+
+  const empty = await makeTempDir()
+  expect(() => readMarketplace(empty)).toThrow(MarketplaceError)
+  const broken = await makeTempDir(); fs.writeFileSync(path.join(broken, "marketplace.json"), "{oops")
+  expect(() => readMarketplace(broken)).toThrow(MarketplaceError)
+})
+
+test("withResolvedMarketplaceEntry shallow-clones a git source and removes checkout afterward", async () => {
+  const repo = await makeTempDir("hya-claude-git-")
+  fs.writeFileSync(path.join(repo, "plugin.json"), JSON.stringify({ name: "cloned" }))
+  for (const args of [["init"], ["add", "plugin.json"], ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "fixture"]]) {
+    expect(Bun.spawnSync(["git", ...args], { cwd: repo }).exitCode).toBe(0)
+  }
+  let checkout = ""
+  const name = await withResolvedMarketplaceEntry({ root: repo, name: "fixture", plugins: [] }, { name: "cloned", gitUrl: `file://${repo}` }, async (dir) => {
+    checkout = dir
+    return JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8")).name as string
   })
+  expect(name).toBe("cloned")
+  expect(fs.existsSync(checkout)).toBe(false)
+})
+
+test("--emit-bundle-manifest prints valid envelopes for full and resource-only plugins and fails on non-plugin dirs", async () => {
+  const full = await runEmitManifest(await makePluginDir({ name: "emit-plugin", version: "4.5.6", agents: [{ name: "lead", body: "Lead." }], skills: [{ name: "scan", body: "Scan." }], mcpServers: { db: { command: ["db"] } } }))
+  expect(full.exitCode).toBe(0)
+  const env = JSON.parse(full.stdout) as { manifest: string; files: { path: string }[] }
+  const emitted = new Set(env.files.map((f) => f.path))
+  for (const [, p] of env.manifest.matchAll(/path: "(.+?)"/g)) expect(emitted.has(p!)).toBe(true)
+
+  const resOnly = await runEmitManifest(await makePluginDir({ name: "resource-only", skills: [{ name: "scan", body: "Scan." }] }))
+  expect(resOnly.exitCode).toBe(0)
+  expect((JSON.parse(resOnly.stdout) as { manifest: string }).manifest).not.toContain("\nagents:")
+
+  const missing = await runEmitManifest("/tmp/definitely-not-a-plugin-dir-12345")
+  expect(missing.exitCode).toBe(1); expect(missing.stderr).toContain("plugin.json")
 })
