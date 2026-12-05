@@ -367,6 +367,7 @@ pub(crate) fn is_expired(expires_at: &str, skew: Duration) -> Result<bool, OAuth
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use futures::future::BoxFuture;
 
     #[test]
     fn expiry_within_the_skew_counts_as_expired() {
@@ -414,7 +415,6 @@ mod tests {
         /// Account id of the credential the login returns (`""`: none); `None` stops it.
         signs_in: Option<&'static str>,
     }
-    #[async_trait::async_trait]
     impl hya_provider::ProviderAuthFlow for CustomFlow {
         fn oauth_type(&self) -> &str {
             "acme-sso"
@@ -425,36 +425,38 @@ mod tests {
         fn default_model(&self) -> &str {
             "m"
         }
-        async fn login(
-            &self,
+        fn login<'a>(
+            &'a self,
             req: OAuthLoginRequest,
             _http: Arc<dyn hya_provider::OAuthHttpClient>,
-        ) -> Result<hya_provider::OAuthCredential, OAuthError> {
-            use hya_provider::ExposeSecret as _;
-            assert_eq!(req.client_id.as_deref(), self.expected_client_id);
-            assert_eq!(req.login_hint.as_deref(), self.expected_email);
-            assert_eq!(
-                req.id_token_hint
-                    .as_ref()
-                    .map(|token| token.expose_secret().as_str()),
-                self.expected_id_token
-            );
-            if let Some(token) = self.expected_id_token {
-                assert!(!format!("{req:?}").contains(token));
-            }
-            let account = self
-                .signs_in
-                .ok_or_else(|| OAuthError::Protocol("fixture login stopped".into()))?;
-            let mut credential = acme_credential(account, req.client_id);
-            credential.account_id = Some(account.to_owned()).filter(|id| !id.is_empty());
-            Ok(credential)
+        ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, OAuthError>> {
+            Box::pin(async move {
+                use hya_provider::ExposeSecret as _;
+                assert_eq!(req.client_id.as_deref(), self.expected_client_id);
+                assert_eq!(req.login_hint.as_deref(), self.expected_email);
+                assert_eq!(
+                    req.id_token_hint
+                        .as_ref()
+                        .map(|token| token.expose_secret().as_str()),
+                    self.expected_id_token
+                );
+                if let Some(token) = self.expected_id_token {
+                    assert!(!format!("{req:?}").contains(token));
+                }
+                let account = self
+                    .signs_in
+                    .ok_or_else(|| OAuthError::Protocol("fixture login stopped".into()))?;
+                let mut credential = acme_credential(account, req.client_id);
+                credential.account_id = Some(account.to_owned()).filter(|id| !id.is_empty());
+                Ok(credential)
+            })
         }
-        async fn refresh(
-            &self,
-            c: &hya_provider::OAuthCredential,
+        fn refresh<'a>(
+            &'a self,
+            c: &'a hya_provider::OAuthCredential,
             _http: Arc<dyn hya_provider::OAuthHttpClient>,
-        ) -> Result<hya_provider::OAuthCredential, OAuthError> {
-            Ok(c.clone())
+        ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, OAuthError>> {
+            Box::pin(async move { Ok(c.clone()) })
         }
     }
 

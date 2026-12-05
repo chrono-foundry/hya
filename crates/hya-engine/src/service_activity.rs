@@ -1,5 +1,6 @@
 //! Push-driven service activity, independent of bundle transport.
 
+use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -10,12 +11,11 @@ use tokio_util::sync::CancellationToken;
 use crate::{EventBus, SessionActivity, SessionActivityObserver};
 
 /// Session operations of an asynchronous background service.
-#[async_trait::async_trait]
 pub trait PushService: Send + Sync {
     /// Request cooperative cancellation of work owned by this service.
-    async fn cancel_session(&self, session: SessionId) -> Result<bool, HostError>;
+    fn cancel_session<'a>(&'a self, session: SessionId) -> BoxFuture<'a, Result<bool, HostError>>;
     /// Acknowledge that all work for the session has stopped.
-    async fn wait_session_idle(&self, session: SessionId) -> Result<(), HostError>;
+    fn wait_session_idle<'a>(&'a self, session: SessionId) -> BoxFuture<'a, Result<(), HostError>>;
 }
 
 #[derive(Default)]

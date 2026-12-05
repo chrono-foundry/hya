@@ -5,7 +5,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use hya_domain::{ToolCallId, ToolSchema};
 use hya_engine::{
     BundleApiProvider, BundleApiReply, BundleApiRequest, HostSessionReads, RuntimeSourceOwner,
@@ -53,26 +52,30 @@ impl PluginHostAdapter {
     }
 }
 
-#[async_trait]
 impl BundleApiProvider for PluginHostAdapter {
-    async fn request(&self, request: BundleApiRequest) -> Result<BundleApiReply, String> {
-        let result = self
-            .host
-            .request_api(ApiRequestParams {
-                api: request.api,
-                method: request.method.as_str().to_string(),
-                path: request.path,
-                path_params: request.path_params,
-                query: request.query,
-                body: request.body,
-                session: request.session,
-                call: ToolCallId::new(),
-                host_capability: String::new(),
+    fn request<'a>(
+        &'a self,
+        request: BundleApiRequest,
+    ) -> BoxFuture<'a, Result<BundleApiReply, String>> {
+        Box::pin(async move {
+            let result = self
+                .host
+                .request_api(ApiRequestParams {
+                    api: request.api,
+                    method: request.method.as_str().to_string(),
+                    path: request.path,
+                    path_params: request.path_params,
+                    query: request.query,
+                    body: request.body,
+                    session: request.session,
+                    call: ToolCallId::new(),
+                    host_capability: String::new(),
+                })
+                .await?;
+            Ok(BundleApiReply {
+                status: result.status,
+                body: result.body,
             })
-            .await?;
-        Ok(BundleApiReply {
-            status: result.status,
-            body: result.body,
         })
     }
 }

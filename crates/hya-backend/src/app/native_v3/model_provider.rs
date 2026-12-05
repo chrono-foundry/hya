@@ -3,8 +3,8 @@
 use crate::app::provider_kinds::NativeKind;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use hya_bundle::Bundle;
 use hya_domain::{Event, MessageId, SessionId};
 use hya_native_v3_wire::{
@@ -333,119 +333,122 @@ impl Drop for Encoder {
     }
 }
 
-#[async_trait]
 impl HostEncoder for Encoder {
-    async fn encode(&mut self, input: EncodeInput<'_>) -> Result<Encoded, ProviderError> {
-        let route = (input.model.to_string(), input.compat.clone(), input.images);
-        if self.cache.route.as_ref() != Some(&route) {
-            self.release();
-        }
-        let authority = authority(input.authority);
-        let bearer = authority.bearer_token;
-        let mut packet = Packet::new(p::EncodeRequest {
-            input: Some(wire_input(self.protocol, &input, authority)),
-            encoder: (self.cache.handle != 0).then_some(self.cache.handle),
-            ..Default::default()
-        });
-        let compat = attach_serde(&mut packet, input.compat)?;
-        if let Some(wire) = packet.message.input.as_mut() {
-            wire.compatibility = Some(compat);
-        }
-
-        if self.cache.handle == 0 || self.cache.system.as_deref() != input.system {
-            let (instructions, body) = text(&mut packet, input.system)?;
-            packet.message.segments.push(p::EncodeSegment {
-                kind: p::SegmentKind::System as i32,
-                revision: 0,
-                content: Some(p::encode_segment::Content::System(p::SystemSegment {
-                    instructions,
-                    body,
-                })),
+    fn encode<'a>(
+        &'a mut self,
+        input: EncodeInput<'a>,
+    ) -> BoxFuture<'a, Result<Encoded, ProviderError>> {
+        Box::pin(async move {
+            let route = (input.model.to_string(), input.compat.clone(), input.images);
+            if self.cache.route.as_ref() != Some(&route) {
+                self.release();
+            }
+            let authority = authority(input.authority);
+            let bearer = authority.bearer_token;
+            let mut packet = Packet::new(p::EncodeRequest {
+                input: Some(wire_input(self.protocol, &input, authority)),
+                encoder: (self.cache.handle != 0).then_some(self.cache.handle),
+                ..Default::default()
             });
-        }
-        if self.cache.handle == 0
-            || input.tool_revision.is_none()
-            || self.cache.tools != input.tool_revision
-        {
-            let mut tools = Vec::with_capacity(input.tools.len());
-            for tool in input.tools {
-                tools.push(w::ToolSchema {
-                    name: tool.name.to_string(),
-                    description: tool.description.clone(),
-                    input_schema: Some(attach_serde(&mut packet, &tool.input_schema)?),
-                    output_schema: tool
-                        .output_schema
-                        .as_ref()
-                        .map(|schema| attach_serde(&mut packet, schema))
-                        .transpose()?,
+            let compat = attach_serde(&mut packet, input.compat)?;
+            if let Some(wire) = packet.message.input.as_mut() {
+                wire.compatibility = Some(compat);
+            }
+
+            if self.cache.handle == 0 || self.cache.system.as_deref() != input.system {
+                let (instructions, body) = text(&mut packet, input.system)?;
+                packet.message.segments.push(p::EncodeSegment {
+                    kind: p::SegmentKind::System as i32,
+                    revision: 0,
+                    content: Some(p::encode_segment::Content::System(p::SystemSegment {
+                        instructions,
+                        body,
+                    })),
                 });
             }
-            packet.message.segments.push(p::EncodeSegment {
-                kind: p::SegmentKind::Tools as i32,
-                revision: 0,
-                content: Some(p::encode_segment::Content::Tools(p::ToolsSegment { tools })),
-            });
-        }
-        let unchanged = input
-            .unchanged_messages
-            .min(self.cache.messages)
-            .min(input.messages.len());
-        if unchanged < self.cache.messages {
-            packet.message.invalidate.push(p::SegmentInvalidation {
-                kind: p::SegmentKind::History as i32,
-                from_revision: unchanged as u64,
-            });
-        }
-        for (offset, message) in input.messages[unchanged..].iter().enumerate() {
-            let message = encode_v3_message(&mut packet, message).map_err(wire_error)?;
-            packet.message.segments.push(p::EncodeSegment {
-                kind: p::SegmentKind::History as i32,
-                revision: (unchanged + offset) as u64,
-                content: Some(p::encode_segment::Content::Messages(p::MessageSegment {
-                    messages: vec![message],
-                })),
-            });
-        }
-        let result = self
-            .peer
-            .call(protocol::ENCODE, packet, input.session, None)
-            .await;
-        let mut reply = match result {
-            Ok(reply) => reply,
-            Err(error) => {
-                self.release();
-                return Err(wire_error(error));
+            if self.cache.handle == 0
+                || input.tool_revision.is_none()
+                || self.cache.tools != input.tool_revision
+            {
+                let mut tools = Vec::with_capacity(input.tools.len());
+                for tool in input.tools {
+                    tools.push(w::ToolSchema {
+                        name: tool.name.to_string(),
+                        description: tool.description.clone(),
+                        input_schema: Some(attach_serde(&mut packet, &tool.input_schema)?),
+                        output_schema: tool
+                            .output_schema
+                            .as_ref()
+                            .map(|schema| attach_serde(&mut packet, schema))
+                            .transpose()?,
+                    });
+                }
+                packet.message.segments.push(p::EncodeSegment {
+                    kind: p::SegmentKind::Tools as i32,
+                    revision: 0,
+                    content: Some(p::encode_segment::Content::Tools(p::ToolsSegment { tools })),
+                });
             }
-        };
-        if reply.message.encoder == 0
-            || (self.cache.handle != 0 && self.cache.handle != reply.message.encoder)
-        {
-            self.release();
-            return Err(wire_error(
-                "native codec returned an invalid encoder handle",
-            ));
-        }
-        self.cache.handle = reply.message.encoder;
-        let request = reply.message.request.take();
-        let encoded = match encoded(reply, request, bearer, &self.cache.body) {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                self.release();
-                return Err(error);
+            let unchanged = input
+                .unchanged_messages
+                .min(self.cache.messages)
+                .min(input.messages.len());
+            if unchanged < self.cache.messages {
+                packet.message.invalidate.push(p::SegmentInvalidation {
+                    kind: p::SegmentKind::History as i32,
+                    from_revision: unchanged as u64,
+                });
             }
-        };
-        self.cache.route = Some(route);
-        if self.cache.system.as_deref() != input.system {
-            self.cache.system = input.system.map(str::to_owned);
-        }
-        self.cache.tools = input.tool_revision;
-        self.cache.messages = input.messages.len();
-        self.cache.body.clone_from(&encoded.slices);
-        Ok(encoded)
+            for (offset, message) in input.messages[unchanged..].iter().enumerate() {
+                let message = encode_v3_message(&mut packet, message).map_err(wire_error)?;
+                packet.message.segments.push(p::EncodeSegment {
+                    kind: p::SegmentKind::History as i32,
+                    revision: (unchanged + offset) as u64,
+                    content: Some(p::encode_segment::Content::Messages(p::MessageSegment {
+                        messages: vec![message],
+                    })),
+                });
+            }
+            let result = self
+                .peer
+                .call(protocol::ENCODE, packet, input.session, None)
+                .await;
+            let mut reply = match result {
+                Ok(reply) => reply,
+                Err(error) => {
+                    self.release();
+                    return Err(wire_error(error));
+                }
+            };
+            if reply.message.encoder == 0
+                || (self.cache.handle != 0 && self.cache.handle != reply.message.encoder)
+            {
+                self.release();
+                return Err(wire_error(
+                    "native codec returned an invalid encoder handle",
+                ));
+            }
+            self.cache.handle = reply.message.encoder;
+            let request = reply.message.request.take();
+            let encoded = match encoded(reply, request, bearer, &self.cache.body) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    self.release();
+                    return Err(error);
+                }
+            };
+            self.cache.route = Some(route);
+            if self.cache.system.as_deref() != input.system {
+                self.cache.system = input.system.map(str::to_owned);
+            }
+            self.cache.tools = input.tool_revision;
+            self.cache.messages = input.messages.len();
+            self.cache.body.clone_from(&encoded.slices);
+            Ok(encoded)
+        })
     }
 }
 
-#[async_trait]
 impl HostProtocol for Codec {
     fn encoder(&self) -> Box<dyn HostEncoder> {
         Box::new(Encoder {
@@ -460,171 +463,185 @@ impl HostProtocol for Codec {
         &self.facts.reasoning_variant_labels
     }
 
-    async fn decoder(
-        &self,
+    fn decoder<'a>(
+        &'a self,
         session: SessionId,
         message: MessageId,
         reasoning: Option<ReasoningEffort>,
-    ) -> Result<Box<dyn HostDecoder>, ProviderError> {
-        let reply = self
-            .peer
-            .call(
-                protocol::OPEN_DECODER,
-                Packet::new(p::OpenDecoderRequest {
-                    handle: self.handle,
-                    session: session.to_string(),
-                    message_id: message.to_string(),
-                    reasoning_effort: reasoning.map(|effort| effort.as_str().into()),
-                }),
-                Some(session),
-                None,
-            )
-            .await
-            .map_err(wire_error)?;
-        let handle = reply.message.decoder;
-        if handle == 0 {
-            return Err(wire_error("native codec returned a zero decoder handle"));
-        }
-        let mut decoder = Decoder {
-            _generation: self._generation.clone(),
-            peer: self.peer.clone(),
-            session,
-            message,
-            handle,
-            conduit: None,
-            pending: None,
-            runtime: tokio::runtime::Handle::current(),
-        };
-        let conduit = self
-            .peer
-            .client
-            .take_conduit(reply.message.durable_conduit)
-            .map_err(|code| wire_error(rpc_error(code.into())))?;
-        let config = conduit.config();
-        if config.direction != BUNDLE_TO_HOST || config.delivery_class != DELIVERY_LOSSLESS_ORDERED
-        {
-            return Err(wire_error(
-                "decoder requires a lossless bundle-to-host conduit",
-            ));
-        }
-        decoder.conduit = Some(conduit);
-        Ok(Box::new(decoder))
-    }
-
-    async fn compact_request(
-        &self,
-        input: EncodeInput<'_>,
-    ) -> Result<Option<Encoded>, ProviderError> {
-        if !self.facts.compact {
-            return Ok(None);
-        }
-        let authority = authority(input.authority);
-        let bearer = authority.bearer_token;
-        let mut packet = Packet::new(p::CompactEncodeRequest {
-            input: Some(wire_input(self.handle, &input, authority)),
-            ..Default::default()
-        });
-        (packet.message.system, packet.message.system_body) = text(&mut packet, input.system)?;
-        for message in input.messages {
-            let message = encode_v3_message(&mut packet, message).map_err(wire_error)?;
-            packet.message.messages.push(message);
-        }
-        let mut reply = self
-            .peer
-            .call(protocol::COMPACT_REQUEST, packet, input.session, None)
-            .await
-            .map_err(wire_error)?;
-        let request = reply.message.request.take();
-        encoded(reply, request, bearer, &[]).map(Some)
-    }
-
-    async fn compact_reply(&self, body: Vec<u8>) -> Result<Vec<serde_json::Value>, ProviderError> {
-        let mut packet = Packet::new(p::CompactReplyRequest {
-            handle: self.handle,
-            payload: None,
-        });
-        packet.message.payload = Some(attach_bytes(&mut packet, MEDIA_JSON, body)?);
-        let reply = self
-            .peer
-            .call(protocol::COMPACT_REPLY, packet, None, None)
-            .await
-            .map_err(wire_error)?;
-        match super::decode_json(&reply, reply.message.marker.as_ref()).map_err(wire_error)? {
-            Some(serde_json::Value::Array(items)) => Ok(items),
-            _ => Err(wire_error(
-                "compaction marker must carry self-contained input items",
-            )),
-        }
-    }
-
-    async fn catalog_request(
-        &self,
-        base_url: &str,
-        endpoint: Option<&str>,
-        cursor: Option<&str>,
-        input: Authority<'_>,
-    ) -> Result<Encoded, ProviderError> {
-        let authority = authority(input);
-        let bearer = authority.bearer_token;
-        let mut reply = self
-            .peer
-            .call(
-                protocol::CATALOG_REQUEST,
-                Packet::new(p::CatalogPageRequest {
-                    handle: self.handle,
-                    base_url: base_url.into(),
-                    endpoint: endpoint.map(str::to_owned),
-                    cursor: cursor.map(str::to_owned),
-                    authority: Some(authority),
-                }),
-                None,
-                None,
-            )
-            .await
-            .map_err(wire_error)?;
-        let request = reply.message.request.take();
-        encoded(reply, request, bearer, &[])
-    }
-
-    async fn catalog_parse(
-        &self,
-        payload: Vec<u8>,
-    ) -> Result<(Vec<DiscoveredModel>, Option<String>), ProviderError> {
-        let mut packet = Packet::new(p::CatalogParseRequest {
-            handle: self.handle,
-            payload: None,
-        });
-        packet.message.payload = Some(attach_bytes(&mut packet, MEDIA_JSON, payload)?);
-        let reply = self
-            .peer
-            .call(protocol::CATALOG_PARSE, packet, None, None)
-            .await
-            .map_err(wire_error)?;
-        let models = reply
-            .message
-            .models
-            .into_iter()
-            .map(|row| {
-                let caps = row.capabilities.unwrap_or_default();
-                DiscoveredModel {
-                    id: row.model,
-                    reasoning_default: row.reasoning_default,
-                    reasoning_variants: row.reasoning_variants,
-                    display_name: row.display_name,
-                    context_limit: (caps.max_context != 0).then_some(caps.max_context),
-                    output_limit: (caps.max_output != 0).then_some(caps.max_output),
-                    tools: row.tools,
-                    image_input: caps.image_input,
-                    cost: caps.cost.map(|cost| ModelCost {
-                        input: cost.input,
-                        output: cost.output,
-                        cache_read: cost.cache_read,
-                        cache_write: cost.cache_write,
+    ) -> BoxFuture<'a, Result<Box<dyn HostDecoder>, ProviderError>> {
+        Box::pin(async move {
+            let reply = self
+                .peer
+                .call(
+                    protocol::OPEN_DECODER,
+                    Packet::new(p::OpenDecoderRequest {
+                        handle: self.handle,
+                        session: session.to_string(),
+                        message_id: message.to_string(),
+                        reasoning_effort: reasoning.map(|effort| effort.as_str().into()),
                     }),
-                }
-            })
-            .collect();
-        Ok((models, reply.message.next_cursor))
+                    Some(session),
+                    None,
+                )
+                .await
+                .map_err(wire_error)?;
+            let handle = reply.message.decoder;
+            if handle == 0 {
+                return Err(wire_error("native codec returned a zero decoder handle"));
+            }
+            let mut decoder = Decoder {
+                _generation: self._generation.clone(),
+                peer: self.peer.clone(),
+                session,
+                message,
+                handle,
+                conduit: None,
+                pending: None,
+                runtime: tokio::runtime::Handle::current(),
+            };
+            let conduit = self
+                .peer
+                .client
+                .take_conduit(reply.message.durable_conduit)
+                .map_err(|code| wire_error(rpc_error(code.into())))?;
+            let config = conduit.config();
+            if config.direction != BUNDLE_TO_HOST
+                || config.delivery_class != DELIVERY_LOSSLESS_ORDERED
+            {
+                return Err(wire_error(
+                    "decoder requires a lossless bundle-to-host conduit",
+                ));
+            }
+            decoder.conduit = Some(conduit);
+            Ok(Box::new(decoder) as Box<dyn HostDecoder>)
+        })
+    }
+
+    fn compact_request<'a>(
+        &'a self,
+        input: EncodeInput<'a>,
+    ) -> BoxFuture<'a, Result<Option<Encoded>, ProviderError>> {
+        Box::pin(async move {
+            if !self.facts.compact {
+                return Ok(None);
+            }
+            let authority = authority(input.authority);
+            let bearer = authority.bearer_token;
+            let mut packet = Packet::new(p::CompactEncodeRequest {
+                input: Some(wire_input(self.handle, &input, authority)),
+                ..Default::default()
+            });
+            (packet.message.system, packet.message.system_body) = text(&mut packet, input.system)?;
+            for message in input.messages {
+                let message = encode_v3_message(&mut packet, message).map_err(wire_error)?;
+                packet.message.messages.push(message);
+            }
+            let mut reply = self
+                .peer
+                .call(protocol::COMPACT_REQUEST, packet, input.session, None)
+                .await
+                .map_err(wire_error)?;
+            let request = reply.message.request.take();
+            encoded(reply, request, bearer, &[]).map(Some)
+        })
+    }
+
+    fn compact_reply<'a>(
+        &'a self,
+        body: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<serde_json::Value>, ProviderError>> {
+        Box::pin(async move {
+            let mut packet = Packet::new(p::CompactReplyRequest {
+                handle: self.handle,
+                payload: None,
+            });
+            packet.message.payload = Some(attach_bytes(&mut packet, MEDIA_JSON, body)?);
+            let reply = self
+                .peer
+                .call(protocol::COMPACT_REPLY, packet, None, None)
+                .await
+                .map_err(wire_error)?;
+            match super::decode_json(&reply, reply.message.marker.as_ref()).map_err(wire_error)? {
+                Some(serde_json::Value::Array(items)) => Ok(items),
+                _ => Err(wire_error(
+                    "compaction marker must carry self-contained input items",
+                )),
+            }
+        })
+    }
+
+    fn catalog_request<'a>(
+        &'a self,
+        base_url: &'a str,
+        endpoint: Option<&'a str>,
+        cursor: Option<&'a str>,
+        input: Authority<'a>,
+    ) -> BoxFuture<'a, Result<Encoded, ProviderError>> {
+        Box::pin(async move {
+            let authority = authority(input);
+            let bearer = authority.bearer_token;
+            let mut reply = self
+                .peer
+                .call(
+                    protocol::CATALOG_REQUEST,
+                    Packet::new(p::CatalogPageRequest {
+                        handle: self.handle,
+                        base_url: base_url.into(),
+                        endpoint: endpoint.map(str::to_owned),
+                        cursor: cursor.map(str::to_owned),
+                        authority: Some(authority),
+                    }),
+                    None,
+                    None,
+                )
+                .await
+                .map_err(wire_error)?;
+            let request = reply.message.request.take();
+            encoded(reply, request, bearer, &[])
+        })
+    }
+
+    fn catalog_parse<'a>(
+        &'a self,
+        payload: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(Vec<DiscoveredModel>, Option<String>), ProviderError>> {
+        Box::pin(async move {
+            let mut packet = Packet::new(p::CatalogParseRequest {
+                handle: self.handle,
+                payload: None,
+            });
+            packet.message.payload = Some(attach_bytes(&mut packet, MEDIA_JSON, payload)?);
+            let reply = self
+                .peer
+                .call(protocol::CATALOG_PARSE, packet, None, None)
+                .await
+                .map_err(wire_error)?;
+            let models = reply
+                .message
+                .models
+                .into_iter()
+                .map(|row| {
+                    let caps = row.capabilities.unwrap_or_default();
+                    DiscoveredModel {
+                        id: row.model,
+                        reasoning_default: row.reasoning_default,
+                        reasoning_variants: row.reasoning_variants,
+                        display_name: row.display_name,
+                        context_limit: (caps.max_context != 0).then_some(caps.max_context),
+                        output_limit: (caps.max_output != 0).then_some(caps.max_output),
+                        tools: row.tools,
+                        image_input: caps.image_input,
+                        cost: caps.cost.map(|cost| ModelCost {
+                            input: cost.input,
+                            output: cost.output,
+                            cache_read: cost.cache_read,
+                            cache_write: cost.cache_write,
+                        }),
+                    }
+                })
+                .collect();
+            Ok((models, reply.message.next_cursor))
+        })
     }
 }
 
@@ -668,64 +685,66 @@ fn release_decoder(peer: &Peer, handle: u64, session: SessionId) {
     );
 }
 
-#[async_trait]
 impl HostDecoder for Decoder {
-    async fn read(
-        &mut self,
+    fn read<'a>(
+        &'a mut self,
         read: SseRead,
         eof: bool,
-        events: &mut Vec<Event>,
-    ) -> Result<(), ProviderError> {
-        let conduit = self
-            .conduit
-            .as_ref()
-            .ok_or_else(|| wire_error("decoder conduit is closed"))?;
-        let mut packet = Packet::new(p::DecodeReadRequest {
-            decoder: self.handle,
-            eof,
-            durable_conduit: conduit.id(),
-            ..Default::default()
-        });
-        if !read.frames.is_empty() {
-            let mut offsets = Vec::with_capacity(read.frames.len() * size_of::<u32>());
-            for frame in read.frames {
-                let end = u32::try_from(frame.end).map_err(wire_error)?;
-                offsets.extend_from_slice(&end.to_le_bytes());
+        events: &'a mut Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async move {
+            let conduit = self
+                .conduit
+                .as_ref()
+                .ok_or_else(|| wire_error("decoder conduit is closed"))?;
+            let mut packet = Packet::new(p::DecodeReadRequest {
+                decoder: self.handle,
+                eof,
+                durable_conduit: conduit.id(),
+                ..Default::default()
+            });
+            if !read.frames.is_empty() {
+                let mut offsets = Vec::with_capacity(read.frames.len() * size_of::<u32>());
+                for frame in read.frames {
+                    let end = u32::try_from(frame.end).map_err(wire_error)?;
+                    offsets.extend_from_slice(&end.to_le_bytes());
+                }
+                packet.message.data = Some(attach_bytes(&mut packet, MEDIA_TEXT, read.data)?);
+                packet.message.frame_offsets =
+                    Some(attach_bytes(&mut packet, MEDIA_OPAQUE, offsets)?);
             }
-            packet.message.data = Some(attach_bytes(&mut packet, MEDIA_TEXT, read.data)?);
-            packet.message.frame_offsets = Some(attach_bytes(&mut packet, MEDIA_OPAQUE, offsets)?);
-        }
-        let running = self
-            .peer
-            .start(protocol::DECODE_READ, packet, Some(self.session), 0)
-            .map_err(wire_error)?;
-        let running = self.pending.insert(running);
-        let output = DecodedRead {
-            encoding: self.peer.encoding,
-            session: self.session,
-            message: self.message,
-        };
-        let mut consumed = 0;
-        let previous_events = events.len() as u64;
-        loop {
-            tokio::select! {
-                biased;
-                reply = running.wait_ref() => {
-                    self.pending = None;
-                    output.drain(conduit, events, &mut consumed)?;
-                    let expected = self.peer.decode_reply::<p::DecodeReadResponse>(reply)
-                        .map_err(wire_error)?.message.records_emitted;
-                    if expected != events.len() as u64 - previous_events {
-                        return Err(wire_error("decoder reported a mismatched record count"));
+            let running = self
+                .peer
+                .start(protocol::DECODE_READ, packet, Some(self.session), 0)
+                .map_err(wire_error)?;
+            let running = self.pending.insert(running);
+            let output = DecodedRead {
+                encoding: self.peer.encoding,
+                session: self.session,
+                message: self.message,
+            };
+            let mut consumed = 0;
+            let previous_events = events.len() as u64;
+            loop {
+                tokio::select! {
+                    biased;
+                    reply = running.wait_ref() => {
+                        self.pending = None;
+                        output.drain(conduit, events, &mut consumed)?;
+                        let expected = self.peer.decode_reply::<p::DecodeReadResponse>(reply)
+                            .map_err(wire_error)?.message.records_emitted;
+                        if expected != events.len() as u64 - previous_events {
+                            return Err(wire_error("decoder reported a mismatched record count"));
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                readable = conduit.wait_readable(0) => {
-                    readable.map_err(|code| wire_error(rpc_error(code.into())))?;
-                    output.drain(conduit, events, &mut consumed)?;
+                    readable = conduit.wait_readable(0) => {
+                        readable.map_err(|code| wire_error(rpc_error(code.into())))?;
+                        output.drain(conduit, events, &mut consumed)?;
+                    }
                 }
             }
-        }
+        })
     }
 }
 

@@ -1457,21 +1457,24 @@ impl SidecarEnvironment for GatedSidecar {
         Ok(Some(Arc::new(self.clone())))
     }
 }
-#[async_trait]
 impl BoundSidecarFactory for GatedSidecar {
-    async fn start(&self, _: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
-        Ok(Box::new(self.clone()))
+    fn start<'a>(
+        &'a self,
+        _: SidecarStart,
+    ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>> {
+        Box::pin(async move { Ok(Box::new(self.clone()) as Box<dyn SidecarHandle>) })
     }
 }
-#[async_trait]
 impl SidecarHandle for GatedSidecar {
-    async fn ready(&mut self) -> Result<(), CoreError> {
-        self.entered.notify_one();
-        self.release.notified().await;
-        Ok(())
+    fn ready<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        })
     }
-    async fn shutdown(&mut self) -> Result<(), CoreError> {
-        Ok(())
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { Ok(()) })
     }
 }
 

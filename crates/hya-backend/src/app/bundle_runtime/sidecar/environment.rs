@@ -1,3 +1,4 @@
+use futures::future::BoxFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -107,10 +108,13 @@ struct BundleSidecarFactory {
     terminate_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
-#[async_trait::async_trait]
 impl BoundSidecarFactory for BundleSidecarFactory {
-    async fn start(&self, start: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
-        let handle = start_activation_sidecar(
+    fn start<'a>(
+        &'a self,
+        start: SidecarStart,
+    ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>> {
+        Box::pin(async move {
+            let handle = start_activation_sidecar(
             start, &self.command, &self.staging_root, host_info(), self.io_tasks.clone(),
             |start, activation_dir| {
                 let extension_paths = materialize_bundle_sidecar_resources(
@@ -203,15 +207,16 @@ impl BoundSidecarFactory for BundleSidecarFactory {
                 Ok(ActivationBindings { tools, hooks })
             },
         ).await?;
-        #[cfg(test)]
-        let handle: Box<dyn SidecarHandle> = match &self.terminate_notify {
-            Some(notify) => Box::new(NotifySidecarHandle {
-                inner: handle,
-                notify: notify.clone(),
-            }),
-            None => handle,
-        };
-        Ok(handle)
+            #[cfg(test)]
+            let handle: Box<dyn SidecarHandle> = match &self.terminate_notify {
+                Some(notify) => Box::new(NotifySidecarHandle {
+                    inner: handle,
+                    notify: notify.clone(),
+                }),
+                None => handle,
+            };
+            Ok(handle)
+        })
     }
 }
 
@@ -250,13 +255,12 @@ struct NotifySidecarHandle {
 }
 
 #[cfg(test)]
-#[async_trait::async_trait]
 impl SidecarHandle for NotifySidecarHandle {
-    async fn ready(&mut self) -> Result<(), CoreError> {
-        self.inner.ready().await
+    fn ready<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.inner.ready().await })
     }
-    async fn shutdown(&mut self) -> Result<(), CoreError> {
-        self.inner.shutdown().await
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.inner.shutdown().await })
     }
     fn is_healthy(&self) -> bool {
         self.inner.is_healthy()
@@ -264,10 +268,12 @@ impl SidecarHandle for NotifySidecarHandle {
     fn loss_token(&self) -> Option<CancellationToken> {
         self.inner.loss_token()
     }
-    async fn terminate(&mut self) -> Result<(), CoreError> {
-        let result = self.inner.terminate().await;
-        self.notify.notify_one();
-        result
+    fn terminate<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let result = self.inner.terminate().await;
+            self.notify.notify_one();
+            result
+        })
     }
     fn tool_bindings(&self) -> Arc<[ResolvedTool]> {
         self.inner.tool_bindings()

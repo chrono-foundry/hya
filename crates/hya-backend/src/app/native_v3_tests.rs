@@ -1525,23 +1525,30 @@ impl SidecarEnvironment for CounterEnvironment {
     }
 }
 
-#[async_trait::async_trait]
 impl BoundSidecarFactory for CounterFactory {
-    async fn start(&self, start: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
-        assert_eq!(start.lifecycle, SidecarLifecycle::Persistent);
-        Ok(Box::new(CounterHandle(self.0.clone())))
+    fn start<'a>(
+        &'a self,
+        start: SidecarStart,
+    ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>> {
+        Box::pin(async move {
+            assert_eq!(start.lifecycle, SidecarLifecycle::Persistent);
+            Ok(Box::new(CounterHandle(self.0.clone())) as Box<dyn SidecarHandle>)
+        })
     }
 }
 
-#[async_trait::async_trait]
 impl SidecarHandle for CounterHandle {
-    async fn ready(&mut self) -> Result<(), CoreError> {
-        self.0.ready.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+    fn ready<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.0.ready.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
     }
-    async fn shutdown(&mut self) -> Result<(), CoreError> {
-        self.0.stopped.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.0.stopped.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
     }
 }
 

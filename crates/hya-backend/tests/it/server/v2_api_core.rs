@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use futures::future::BoxFuture;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -339,21 +340,22 @@ struct RecordingWorkflowApiHandler {
     seen: Mutex<Vec<Option<std::path::PathBuf>>>,
 }
 
-#[async_trait::async_trait]
 impl hya_engine::BundleApiProvider for RecordingWorkflowApiHandler {
-    async fn request(
-        &self,
+    fn request<'a>(
+        &'a self,
         request: hya_engine::BundleApiRequest,
-    ) -> Result<hya_engine::BundleApiReply, String> {
-        let scope = request
-            .query
-            .get("directory")
-            .filter(|dir| !dir.is_empty())
-            .map(std::path::PathBuf::from);
-        self.seen.lock().unwrap().push(scope);
-        Ok(hya_engine::BundleApiReply {
-            status: 200,
-            body: json!({ "workflows": [] }),
+    ) -> BoxFuture<'a, Result<hya_engine::BundleApiReply, String>> {
+        Box::pin(async move {
+            let scope = request
+                .query
+                .get("directory")
+                .filter(|dir| !dir.is_empty())
+                .map(std::path::PathBuf::from);
+            self.seen.lock().unwrap().push(scope);
+            Ok(hya_engine::BundleApiReply {
+                status: 200,
+                body: json!({ "workflows": [] }),
+            })
         })
     }
 }

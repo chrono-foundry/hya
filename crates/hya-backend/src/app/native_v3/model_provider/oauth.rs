@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::{
     dispatch::provider::{oauth, oauth_host},
     ffi::*,
@@ -648,7 +648,6 @@ impl Drop for FlowGuard<'_> {
     }
 }
 
-#[async_trait]
 impl ProviderAuthFlow for Flow {
     fn oauth_type(&self) -> &str {
         &self.facts.oauth_type
@@ -667,65 +666,71 @@ impl ProviderAuthFlow for Flow {
         self.revision >= 3 && self.facts.supports_revoke
     }
 
-    async fn revoke(
-        &self,
-        credential: &OAuthCredential,
+    fn revoke<'a>(
+        &'a self,
+        credential: &'a OAuthCredential,
         http: Arc<dyn OAuthHttpClient>,
-    ) -> Result<(), OAuthError> {
-        if !self.supports_revoke() || credential.oauth_type != self.facts.oauth_type {
-            return Err(protocol_error(
-                "revocation is unsupported for this OAuth credential",
-            ));
-        }
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            self.revoke_session(credential, http),
-        )
-        .await
-        .map_err(|_| OAuthError::Timeout("native OAuth revocation".into()))?
+    ) -> BoxFuture<'a, Result<(), OAuthError>> {
+        Box::pin(async move {
+            if !self.supports_revoke() || credential.oauth_type != self.facts.oauth_type {
+                return Err(protocol_error(
+                    "revocation is unsupported for this OAuth credential",
+                ));
+            }
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                self.revoke_session(credential, http),
+            )
+            .await
+            .map_err(|_| OAuthError::Timeout("native OAuth revocation".into()))?
+        })
     }
 
-    async fn login(
-        &self,
+    fn login<'a>(
+        &'a self,
         request: OAuthLoginRequest,
         http: Arc<dyn OAuthHttpClient>,
-    ) -> Result<OAuthCredential, OAuthError> {
-        tokio::time::timeout(request.timeout, self.run(Some(request), None, http))
-            .await
-            .map_err(|_| OAuthError::Timeout("native OAuth login".into()))?
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+        Box::pin(async move {
+            tokio::time::timeout(request.timeout, self.run(Some(request), None, http))
+                .await
+                .map_err(|_| OAuthError::Timeout("native OAuth login".into()))?
+        })
     }
 
-    async fn refresh(
-        &self,
-        credential: &OAuthCredential,
+    fn refresh<'a>(
+        &'a self,
+        credential: &'a OAuthCredential,
         http: Arc<dyn OAuthHttpClient>,
-    ) -> Result<OAuthCredential, OAuthError> {
-        if credential.oauth_type != self.facts.oauth_type {
-            return Err(protocol_error(
-                "OAuth credential type does not match the flow",
-            ));
-        }
-        let mut refreshed = tokio::time::timeout(
-            Duration::from_secs(60),
-            self.run(None, Some(credential), http),
-        )
-        .await
-        .map_err(|_| OAuthError::Timeout("native OAuth refresh".into()))??;
-        if refreshed.refresh_token.is_empty() {
-            refreshed
-                .refresh_token
-                .clone_from(&credential.refresh_token);
-        }
-        if refreshed.account_id.is_none() {
-            refreshed.account_id.clone_from(&credential.account_id);
-        }
-        if refreshed.client_id.is_none() {
-            refreshed.client_id.clone_from(&credential.client_id);
-        }
-        if refreshed.id_token.is_none() {
-            refreshed.id_token.clone_from(&credential.id_token);
-        }
-        Ok(refreshed)
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+        Box::pin(async move {
+            if credential.oauth_type != self.facts.oauth_type {
+                return Err(protocol_error(
+                    "OAuth credential type does not match the flow",
+                ));
+            }
+            let mut refreshed = tokio::time::timeout(
+                Duration::from_secs(60),
+                self.run(None, Some(credential), http),
+            )
+            .await
+            .map_err(|_| OAuthError::Timeout("native OAuth refresh".into()))??;
+            if refreshed.refresh_token.is_empty() {
+                refreshed
+                    .refresh_token
+                    .clone_from(&credential.refresh_token);
+            }
+            if refreshed.account_id.is_none() {
+                refreshed.account_id.clone_from(&credential.account_id);
+            }
+            if refreshed.client_id.is_none() {
+                refreshed.client_id.clone_from(&credential.client_id);
+            }
+            if refreshed.id_token.is_none() {
+                refreshed.id_token.clone_from(&credential.id_token);
+            }
+            Ok(refreshed)
+        })
     }
 }
 

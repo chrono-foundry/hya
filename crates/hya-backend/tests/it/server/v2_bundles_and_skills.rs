@@ -7,9 +7,9 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
+use futures::future::BoxFuture;
 use http_body_util::BodyExt;
 use hya_api::v2 as pb;
 use hya_api::v2::bundle_api_client::BundleApiClient;
@@ -39,31 +39,35 @@ const BUNDLE_SEGMENT: &str = "hya%2Fserver-tests-api-user";
 
 struct EchoApi;
 
-#[async_trait]
 impl BundleApiProvider for EchoApi {
-    async fn request(&self, req: BundleApiRequest) -> Result<BundleApiReply, String> {
-        match req.api.as_str() {
-            "broken" => return Err("plugin connection closed".into()),
-            "empty" => {
-                return Ok(BundleApiReply {
-                    status: 204,
-                    body: Value::Null,
-                });
+    fn request<'a>(
+        &'a self,
+        req: BundleApiRequest,
+    ) -> BoxFuture<'a, Result<BundleApiReply, String>> {
+        Box::pin(async move {
+            match req.api.as_str() {
+                "broken" => return Err("plugin connection closed".into()),
+                "empty" => {
+                    return Ok(BundleApiReply {
+                        status: 204,
+                        body: Value::Null,
+                    });
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        let status = req
-            .query
-            .get("status")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(200);
-        Ok(BundleApiReply {
-            status,
-            body: json!({
-                "api": req.api, "method": req.method.as_str(), "path": req.path,
-                "path_params": req.path_params, "query": req.query,
-                "body": req.body, "session": req.session, "big": 12_345_678_901_u64,
-            }),
+            let status = req
+                .query
+                .get("status")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(200);
+            Ok(BundleApiReply {
+                status,
+                body: json!({
+                    "api": req.api, "method": req.method.as_str(), "path": req.path,
+                    "path_params": req.path_params, "query": req.query,
+                    "body": req.body, "session": req.session, "big": 12_345_678_901_u64,
+                }),
+            })
         })
     }
 }
@@ -457,18 +461,22 @@ async fn bundle_apis_dispatch_uniformly_over_http_and_grpc() {
 
     struct NativeEcho;
 
-    #[async_trait]
     impl BundleApiProvider for NativeEcho {
-        async fn request(&self, req: BundleApiRequest) -> Result<BundleApiReply, String> {
-            Ok(BundleApiReply {
-                status: 200,
-                body: json!({
-                    "api": req.api,
-                    "session": req.session.map(|s| s.to_string()),
-                    "params": req.path_params,
-                    "query": req.query,
-                    "body": req.body,
-                }),
+        fn request<'a>(
+            &'a self,
+            req: BundleApiRequest,
+        ) -> BoxFuture<'a, Result<BundleApiReply, String>> {
+            Box::pin(async move {
+                Ok(BundleApiReply {
+                    status: 200,
+                    body: json!({
+                        "api": req.api,
+                        "session": req.session.map(|s| s.to_string()),
+                        "params": req.path_params,
+                        "query": req.query,
+                        "body": req.body,
+                    }),
+                })
             })
         }
     }

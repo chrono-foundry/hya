@@ -263,6 +263,7 @@ pub(crate) fn oauth_status_in(
 mod tests {
     use super::*;
     use crate::app::auth::{cached_auth, load_credential_in, save_credential_in, save_token_in};
+    use futures::future::BoxFuture;
     use hya_provider::ExposeSecret as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -367,7 +368,6 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl ProviderAuthFlow for FakeFlow {
         fn oauth_type(&self) -> &str {
             self.oauth_type
@@ -378,41 +378,42 @@ mod tests {
         fn default_model(&self) -> &str {
             "m"
         }
-        async fn login(
-            &self,
+        fn login<'a>(
+            &'a self,
             _request: hya_provider::OAuthLoginRequest,
             _http: Arc<dyn OAuthHttpClient>,
-        ) -> Result<OAuthCredential, OAuthError> {
-            Err(OAuthError::Protocol("no login in tests".into()))
+        ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+            Box::pin(async move { Err(OAuthError::Protocol("no login in tests".into())) })
         }
-        async fn refresh(
-            &self,
-            credential: &OAuthCredential,
+        fn refresh<'a>(
+            &'a self,
+            credential: &'a OAuthCredential,
             _http: Arc<dyn OAuthHttpClient>,
-        ) -> Result<OAuthCredential, OAuthError> {
-            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
-            if let Some((entered, resume)) = &self.pause {
-                entered.notify_one();
-                resume.notified().await;
-            }
-            Ok(OAuthCredential {
-                oauth_type: credential.oauth_type.clone(),
-                client_id: None,
-                access_token: format!(
-                    "{}-refreshed-by-{}",
-                    credential.access_token, self.oauth_type
-                ),
-                refresh_token: format!("{}-next", credential.refresh_token),
-                expires_at: "2099-01-01T00:00:00Z".into(),
-                account_id: None,
-                id_token: None,
+        ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+            Box::pin(async move {
+                self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some((entered, resume)) = &self.pause {
+                    entered.notify_one();
+                    resume.notified().await;
+                }
+                Ok(OAuthCredential {
+                    oauth_type: credential.oauth_type.clone(),
+                    client_id: None,
+                    access_token: format!(
+                        "{}-refreshed-by-{}",
+                        credential.access_token, self.oauth_type
+                    ),
+                    refresh_token: format!("{}-next", credential.refresh_token),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    account_id: None,
+                    id_token: None,
+                })
             })
         }
     }
 
     struct SlowFlow;
 
-    #[async_trait::async_trait]
     impl ProviderAuthFlow for SlowFlow {
         fn oauth_type(&self) -> &str {
             "chatgpt-plan"
@@ -423,20 +424,22 @@ mod tests {
         fn default_model(&self) -> &str {
             "m"
         }
-        async fn login(
-            &self,
+        fn login<'a>(
+            &'a self,
             _request: hya_provider::OAuthLoginRequest,
             _http: Arc<dyn OAuthHttpClient>,
-        ) -> Result<OAuthCredential, OAuthError> {
-            Err(OAuthError::Protocol("no login".into()))
+        ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+            Box::pin(async move { Err(OAuthError::Protocol("no login".into())) })
         }
-        async fn refresh(
-            &self,
-            _credential: &OAuthCredential,
+        fn refresh<'a>(
+            &'a self,
+            _credential: &'a OAuthCredential,
             _http: Arc<dyn OAuthHttpClient>,
-        ) -> Result<OAuthCredential, OAuthError> {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            Err(OAuthError::Timeout("unreachable".into()))
+        ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Err(OAuthError::Timeout("unreachable".into()))
+            })
         }
     }
 

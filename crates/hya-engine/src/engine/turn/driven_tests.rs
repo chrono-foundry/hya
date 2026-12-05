@@ -4,7 +4,6 @@ use futures::future::BoxFuture;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use async_trait::async_trait;
 use hya_domain::{
     ActorClaim, ActorEpoch, AgentName, FinishReason, ModelRef, OwnerRunId, SessionId,
 };
@@ -39,18 +38,21 @@ struct FakeHandle {
     lose: bool,
 }
 
-#[async_trait]
 impl SidecarHandle for FakeHandle {
-    async fn ready(&mut self) -> Result<(), CoreError> {
-        if self.lose {
-            self.loss.cancel();
-        }
-        Ok(())
+    fn ready<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            if self.lose {
+                self.loss.cancel();
+            }
+            Ok(())
+        })
     }
 
-    async fn shutdown(&mut self) -> Result<(), CoreError> {
-        self.counts.stopped.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.counts.stopped.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
     }
 
     fn loss_token(&self) -> Option<CancellationToken> {
@@ -58,19 +60,23 @@ impl SidecarHandle for FakeHandle {
     }
 }
 
-#[async_trait]
 impl BoundSidecarFactory for FakeSidecars {
-    async fn start(&self, start: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
-        assert_eq!(
-            start.lifecycle,
-            crate::sidecar::SidecarLifecycle::Persistent
-        );
-        self.counts.started.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(FakeHandle {
-            counts: Arc::clone(&self.counts),
-            loss: CancellationToken::new(),
-            lose: self.lose,
-        }))
+    fn start<'a>(
+        &'a self,
+        start: SidecarStart,
+    ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>> {
+        Box::pin(async move {
+            assert_eq!(
+                start.lifecycle,
+                crate::sidecar::SidecarLifecycle::Persistent
+            );
+            self.counts.started.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeHandle {
+                counts: Arc::clone(&self.counts),
+                loss: CancellationToken::new(),
+                lose: self.lose,
+            }) as Box<dyn SidecarHandle>)
+        })
     }
 }
 
@@ -302,20 +308,25 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
         terminated: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    #[async_trait]
     impl SidecarHandle for GatedHandle {
-        async fn ready(&mut self) -> Result<(), CoreError> {
-            self.started.notify_one();
-            self.ready_gate.notified().await;
-            Ok(())
+        fn ready<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.ready_gate.notified().await;
+                Ok(())
+            })
         }
-        async fn shutdown(&mut self) -> Result<(), CoreError> {
-            self.terminated.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+        fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move {
+                self.terminated.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
         }
-        async fn terminate(&mut self) -> Result<(), CoreError> {
-            self.terminated.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+        fn terminate<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async move {
+                self.terminated.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
         }
     }
 
@@ -325,14 +336,18 @@ async fn releasing_a_fence_during_sidecar_startup_never_orphans_the_sidecar() {
         terminated: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    #[async_trait]
     impl BoundSidecarFactory for GatedEnv {
-        async fn start(&self, _: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
-            Ok(Box::new(GatedHandle {
-                started: Arc::clone(&self.started),
-                ready_gate: Arc::clone(&self.ready_gate),
-                terminated: Arc::clone(&self.terminated),
-            }))
+        fn start<'a>(
+            &'a self,
+            _: SidecarStart,
+        ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>> {
+            Box::pin(async move {
+                Ok(Box::new(GatedHandle {
+                    started: Arc::clone(&self.started),
+                    ready_gate: Arc::clone(&self.ready_gate),
+                    terminated: Arc::clone(&self.terminated),
+                }) as Box<dyn SidecarHandle>)
+            })
         }
     }
 

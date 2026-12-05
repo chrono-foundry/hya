@@ -2341,12 +2341,16 @@ fn catalog_scope_failures_drop_hooks_and_model_shadowing() {
 const SCOPE_BUNDLE: &str = "hya/test-scoped";
 
 struct ScopeAnswerApi;
-#[async_trait]
 impl BundleApiProvider for ScopeAnswerApi {
-    async fn request(&self, req: BundleApiRequest) -> Result<BundleApiReply, String> {
-        Ok(BundleApiReply {
-            status: 200,
-            body: json!({ "session": req.session.map(|id| id.to_string()) }),
+    fn request<'a>(
+        &'a self,
+        req: BundleApiRequest,
+    ) -> BoxFuture<'a, Result<BundleApiReply, String>> {
+        Box::pin(async move {
+            Ok(BundleApiReply {
+                status: 200,
+                body: json!({ "session": req.session.map(|id| id.to_string()) }),
+            })
         })
     }
 }
@@ -3989,44 +3993,53 @@ impl SidecarEnvironment for SpyEnv {
         Ok(Some(Arc::new(SpyFactory(self.0.clone()))))
     }
 }
-#[async_trait]
 impl BoundSidecarFactory for SpyFactory {
-    async fn start(&self, start: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError> {
-        self.0.starts.lock().unwrap().push(start);
-        if let Some((e, r)) = &self.0.start_gate {
-            e.notify_one();
-            r.notified().await;
-        }
-        Ok(Box::new(SpyHandle(self.0.clone())))
+    fn start<'a>(
+        &'a self,
+        start: SidecarStart,
+    ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>> {
+        Box::pin(async move {
+            self.0.starts.lock().unwrap().push(start);
+            if let Some((e, r)) = &self.0.start_gate {
+                e.notify_one();
+                r.notified().await;
+            }
+            Ok(Box::new(SpyHandle(self.0.clone())) as Box<dyn SidecarHandle>)
+        })
     }
 }
-#[async_trait]
 impl SidecarHandle for SpyHandle {
-    async fn ready(&mut self) -> Result<(), CoreError> {
-        self.0.handle_calls.fetch_add(1, Ordering::SeqCst);
-        if let Some((e, r)) = &self.0.ready_gate {
-            e.notify_one();
-            r.notified().await;
-        }
-        if self.0.cancel_loss_on_ready
-            && let Some(t) = &self.0.loss_token
-        {
-            t.cancel();
-        }
-        Ok(())
+    fn ready<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.0.handle_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some((e, r)) = &self.0.ready_gate {
+                e.notify_one();
+                r.notified().await;
+            }
+            if self.0.cancel_loss_on_ready
+                && let Some(t) = &self.0.loss_token
+            {
+                t.cancel();
+            }
+            Ok(())
+        })
     }
-    async fn shutdown(&mut self) -> Result<(), CoreError> {
-        self.0.handle_calls.fetch_add(1, Ordering::SeqCst);
-        self.0.shutdowns.fetch_add(1, Ordering::SeqCst);
-        if let Some(m) = &self.0.shutdown_failure {
-            return Err(CoreError::Invalid(m.clone()));
-        }
-        Ok(())
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.0.handle_calls.fetch_add(1, Ordering::SeqCst);
+            self.0.shutdowns.fetch_add(1, Ordering::SeqCst);
+            if let Some(m) = &self.0.shutdown_failure {
+                return Err(CoreError::Invalid(m.clone()));
+            }
+            Ok(())
+        })
     }
-    async fn terminate(&mut self) -> Result<(), CoreError> {
-        self.0.handle_calls.fetch_add(1, Ordering::SeqCst);
-        self.0.terminates.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+    fn terminate<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.0.handle_calls.fetch_add(1, Ordering::SeqCst);
+            self.0.terminates.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
     }
     fn tool_bindings(&self) -> Arc<[ResolvedTool]> {
         self.0.handle_calls.fetch_add(1, Ordering::SeqCst);
@@ -4684,13 +4697,17 @@ struct BundleApiRecorder {
     reply: Option<BundleApiReply>,
 }
 
-#[async_trait]
 impl BundleApiProvider for BundleApiRecorder {
-    async fn request(&self, req: BundleApiRequest) -> Result<BundleApiReply, String> {
-        self.seen.lock().unwrap().push(req);
-        self.reply
-            .clone()
-            .ok_or_else(|| "plugin connection closed".into())
+    fn request<'a>(
+        &'a self,
+        req: BundleApiRequest,
+    ) -> BoxFuture<'a, Result<BundleApiReply, String>> {
+        Box::pin(async move {
+            self.seen.lock().unwrap().push(req);
+            self.reply
+                .clone()
+                .ok_or_else(|| "plugin connection closed".into())
+        })
     }
 }
 

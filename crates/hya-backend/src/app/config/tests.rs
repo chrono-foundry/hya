@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::app::provider_kinds::ProviderKinds;
+use futures::future::BoxFuture;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -116,7 +117,6 @@ impl Protocol for TestKind {
 /// An OAuth flow that is never run.
 struct TestFlow(&'static str);
 
-#[async_trait::async_trait]
 impl hya_provider::ProviderAuthFlow for TestFlow {
     fn oauth_type(&self) -> &str {
         self.0
@@ -127,23 +127,27 @@ impl hya_provider::ProviderAuthFlow for TestFlow {
     fn default_model(&self) -> &str {
         "m"
     }
-    async fn login(
-        &self,
+    fn login<'a>(
+        &'a self,
         _request: hya_provider::OAuthLoginRequest,
         _http: std::sync::Arc<dyn hya_provider::OAuthHttpClient>,
-    ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
-        Err(hya_provider::OAuthError::Protocol(
-            "no login in tests".into(),
-        ))
+    ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, hya_provider::OAuthError>> {
+        Box::pin(async move {
+            Err(hya_provider::OAuthError::Protocol(
+                "no login in tests".into(),
+            ))
+        })
     }
-    async fn refresh(
-        &self,
-        _credential: &hya_provider::OAuthCredential,
+    fn refresh<'a>(
+        &'a self,
+        _credential: &'a hya_provider::OAuthCredential,
         _http: std::sync::Arc<dyn hya_provider::OAuthHttpClient>,
-    ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
-        Err(hya_provider::OAuthError::Protocol(
-            "no refresh in tests".into(),
-        ))
+    ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, hya_provider::OAuthError>> {
+        Box::pin(async move {
+            Err(hya_provider::OAuthError::Protocol(
+                "no refresh in tests".into(),
+            ))
+        })
     }
 }
 

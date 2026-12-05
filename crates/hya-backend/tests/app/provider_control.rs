@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use futures::future::BoxFuture;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -235,7 +236,6 @@ fn model<'a>(provider: &'a Value, id: &str) -> Option<&'a Value> {
 /// An OAuth flow that is never run: it only gives its kind an OAuth type.
 struct NoLoginFlow;
 
-#[async_trait::async_trait]
 impl hya_provider::ProviderAuthFlow for NoLoginFlow {
     fn oauth_type(&self) -> &str {
         "acme-oauth"
@@ -246,19 +246,19 @@ impl hya_provider::ProviderAuthFlow for NoLoginFlow {
     fn default_model(&self) -> &str {
         "m"
     }
-    async fn login(
-        &self,
+    fn login<'a>(
+        &'a self,
         _: hya_provider::OAuthLoginRequest,
         _: Arc<dyn hya_provider::OAuthHttpClient>,
-    ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
-        unreachable!("the listing never logs in")
+    ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, hya_provider::OAuthError>> {
+        Box::pin(async move { unreachable!("the listing never logs in") })
     }
-    async fn refresh(
-        &self,
-        _: &hya_provider::OAuthCredential,
+    fn refresh<'a>(
+        &'a self,
+        _: &'a hya_provider::OAuthCredential,
         _: Arc<dyn hya_provider::OAuthHttpClient>,
-    ) -> Result<hya_provider::OAuthCredential, hya_provider::OAuthError> {
-        unreachable!("the listing never refreshes")
+    ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, hya_provider::OAuthError>> {
+        Box::pin(async move { unreachable!("the listing never refreshes") })
     }
 }
 

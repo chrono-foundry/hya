@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use futures::future::BoxFuture;
@@ -918,12 +917,13 @@ async fn slow_vcs_snapshot_does_not_block_health() {
 // ---- Per-Project Catalog Overlays (ADR-0027) ----
 
 struct Answer;
-#[async_trait]
 impl BundleApiProvider for Answer {
-    async fn request(&self, _: BundleApiRequest) -> Result<BundleApiReply, String> {
-        Ok(BundleApiReply {
-            status: 200,
-            body: json!({}),
+    fn request<'a>(&'a self, _: BundleApiRequest) -> BoxFuture<'a, Result<BundleApiReply, String>> {
+        Box::pin(async move {
+            Ok(BundleApiReply {
+                status: 200,
+                body: json!({}),
+            })
         })
     }
 }

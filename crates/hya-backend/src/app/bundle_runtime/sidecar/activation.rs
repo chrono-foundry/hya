@@ -1,5 +1,6 @@
 //! Compose activation process ownership behind the engine sidecar interfaces.
 
+use futures::future::BoxFuture;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -133,25 +134,26 @@ impl Drop for BundleSidecarHandle {
     }
 }
 
-#[async_trait::async_trait]
 impl SidecarHandle for BundleSidecarHandle {
-    async fn ready(&mut self) -> Result<(), CoreError> {
-        Ok(())
+    fn ready<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { Ok(()) })
     }
 
-    async fn shutdown(&mut self) -> Result<(), CoreError> {
-        let mut shutdown_error = None;
-        if let Some(host) = self.host.take()
-            && let Err(error) = host.shutdown().await
-        {
-            shutdown_error = Some(CoreError::Invalid(format!(
-                "shutdown bundle sidecar: {error}"
-            )));
-        }
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let mut shutdown_error = None;
+            if let Some(host) = self.host.take()
+                && let Err(error) = host.shutdown().await
+            {
+                shutdown_error = Some(CoreError::Invalid(format!(
+                    "shutdown bundle sidecar: {error}"
+                )));
+            }
 
-        let cleanup_error = self.cleanup_activation_dir();
+            let cleanup_error = self.cleanup_activation_dir();
 
-        shutdown_error.or(cleanup_error).map_or(Ok(()), Err)
+            shutdown_error.or(cleanup_error).map_or(Ok(()), Err)
+        })
     }
 
     fn is_healthy(&self) -> bool {
@@ -162,18 +164,20 @@ impl SidecarHandle for BundleSidecarHandle {
         Some(self.loss.clone())
     }
 
-    async fn terminate(&mut self) -> Result<(), CoreError> {
-        let mut terminate_error = None;
-        if let Some(host) = self.host.take()
-            && let Err(error) = host.terminate().await
-        {
-            terminate_error = Some(CoreError::Invalid(format!(
-                "terminate bundle sidecar: {error}"
-            )));
-        }
+    fn terminate<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move {
+            let mut terminate_error = None;
+            if let Some(host) = self.host.take()
+                && let Err(error) = host.terminate().await
+            {
+                terminate_error = Some(CoreError::Invalid(format!(
+                    "terminate bundle sidecar: {error}"
+                )));
+            }
 
-        let cleanup_error = self.cleanup_activation_dir();
-        terminate_error.or(cleanup_error).map_or(Ok(()), Err)
+            let cleanup_error = self.cleanup_activation_dir();
+            terminate_error.or(cleanup_error).map_or(Ok(()), Err)
+        })
     }
 
     fn tool_bindings(&self) -> Arc<[ResolvedTool]> {

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_provider::{
     OAuthCredential, OAuthError, OAuthLoginRequest, ProviderAuthFlow, ProviderKindEntry,
     ProviderKinds,
@@ -13,7 +13,6 @@ use hya_provider_test_support::stub_protocol;
 
 struct Flow(&'static str);
 
-#[async_trait]
 impl ProviderAuthFlow for Flow {
     fn oauth_type(&self) -> &str {
         self.0
@@ -24,19 +23,19 @@ impl ProviderAuthFlow for Flow {
     fn default_model(&self) -> &str {
         "model"
     }
-    async fn login(
-        &self,
+    fn login<'a>(
+        &'a self,
         _request: OAuthLoginRequest,
         _http: Arc<dyn hya_provider::OAuthHttpClient>,
-    ) -> Result<OAuthCredential, OAuthError> {
-        Err(OAuthError::Timeout("not interactive".into()))
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+        Box::pin(async move { Err(OAuthError::Timeout("not interactive".into())) })
     }
-    async fn refresh(
-        &self,
-        credential: &OAuthCredential,
+    fn refresh<'a>(
+        &'a self,
+        credential: &'a OAuthCredential,
         _http: Arc<dyn hya_provider::OAuthHttpClient>,
-    ) -> Result<OAuthCredential, OAuthError> {
-        Ok(credential.clone())
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
+        Box::pin(async move { Ok(credential.clone()) })
     }
 }
 

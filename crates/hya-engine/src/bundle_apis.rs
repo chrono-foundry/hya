@@ -16,7 +16,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use hya_domain::{
     AgentName, ModelRef, OutputSplit, SessionId, SessionUsage, UsagePurpose, UsageTotals,
 };
@@ -406,23 +405,25 @@ pub enum BundleApiError {
 /// to `request.session` for a session-scoped endpoint, to no session for a
 /// global one) and returns the process's status and JSON body. Failures
 /// (process error, timeout, malformed reply) are a plain diagnostic string.
-#[async_trait]
 pub trait BundleApiProvider: Send + Sync {
     /// Answer one routed request.
     ///
     /// # Errors
     /// A bounded diagnostic when the process cannot answer.
-    async fn request(&self, request: BundleApiRequest) -> Result<BundleApiReply, String>;
+    fn request<'a>(
+        &'a self,
+        request: BundleApiRequest,
+    ) -> BoxFuture<'a, Result<BundleApiReply, String>>;
 
     /// Answer a routed request with explicit prepared extension events.
     ///
     /// # Errors
     /// A bounded diagnostic when the process cannot answer.
-    async fn request_with_offers(
-        &self,
+    fn request_with_offers<'a>(
+        &'a self,
         request: BundleApiRequest,
-    ) -> Result<(BundleApiReply, Vec<hya_domain::Event>), String> {
-        Ok((self.request(request).await?, Vec::new()))
+    ) -> BoxFuture<'a, Result<(BundleApiReply, Vec<hya_domain::Event>), String>> {
+        Box::pin(async move { Ok((self.request(request).await?, Vec::new())) })
     }
 }
 

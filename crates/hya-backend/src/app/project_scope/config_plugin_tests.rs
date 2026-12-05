@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::server::McpControl as _;
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_bundle::BundleCatalog;
 use hya_domain::AgentName;
 use hya_engine::{AgentCatalog, RuntimeRegistry};
@@ -286,13 +286,12 @@ for line in sys.stdin:
 }
 
 struct HookedSidecar;
-#[async_trait]
 impl hya_engine::BoundSidecarFactory for HookedSidecar {
-    async fn start(
-        &self,
+    fn start<'a>(
+        &'a self,
         _: hya_engine::SidecarStart,
-    ) -> Result<Box<dyn hya_engine::SidecarHandle>, hya_core::CoreError> {
-        Ok(Box::new(HookedSidecar))
+    ) -> BoxFuture<'a, Result<Box<dyn hya_engine::SidecarHandle>, hya_core::CoreError>> {
+        Box::pin(async move { Ok(Box::new(HookedSidecar) as Box<dyn hya_engine::SidecarHandle>) })
     }
 }
 impl hya_engine::NativeHook for HookedSidecar {
@@ -316,13 +315,12 @@ impl hya_engine::SidecarEnvironment for HookedEnvironment {
     }
 }
 
-#[async_trait]
 impl hya_engine::SidecarHandle for HookedSidecar {
-    async fn ready(&mut self) -> Result<(), hya_core::CoreError> {
-        Ok(())
+    fn ready<'a>(&'a mut self) -> BoxFuture<'a, Result<(), hya_core::CoreError>> {
+        Box::pin(async move { Ok(()) })
     }
-    async fn shutdown(&mut self) -> Result<(), hya_core::CoreError> {
-        Ok(())
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), hya_core::CoreError>> {
+        Box::pin(async move { Ok(()) })
     }
     fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
         Some(hya_engine::HookEntry::new(Arc::new(HookedSidecar)))

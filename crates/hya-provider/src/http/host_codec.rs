@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use hya_domain::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
 use reqwest::header::{HeaderMap, HeaderName};
 
@@ -192,10 +192,12 @@ pub struct EncodeInput<'a> {
 }
 
 /// Per-route, turn-local state. Dropping it releases the bundle encoder.
-#[async_trait]
 pub trait HostEncoder: Send + Sync {
     /// Emit the upstream request and update the encoder state.
-    async fn encode(&mut self, input: EncodeInput<'_>) -> Result<Encoded, ProviderError>;
+    fn encode<'a>(
+        &'a mut self,
+        input: EncodeInput<'a>,
+    ) -> BoxFuture<'a, Result<Encoded, ProviderError>>;
 }
 
 /// Complete SSE data payloads concatenated in a single buffer.
@@ -208,54 +210,55 @@ pub struct SseRead {
 }
 
 /// One established stream's async decoder.
-#[async_trait]
 pub trait HostDecoder: Send {
     /// Process one upstream read or EOF. Append events preceding any error.
-    async fn read(
-        &mut self,
+    fn read<'a>(
+        &'a mut self,
         read: SseRead,
         eof: bool,
-        events: &mut Vec<Event>,
-    ) -> Result<(), ProviderError>;
+        events: &'a mut Vec<Event>,
+    ) -> BoxFuture<'a, Result<(), ProviderError>>;
 }
 
+/// One normalized catalog page: its models and the next cursor, if any.
+pub type CatalogPage = (Vec<DiscoveredModel>, Option<String>);
+
 /// Wire operations used by the host HTTP route and catalog transport.
-#[async_trait]
 pub trait HostProtocol: Send + Sync {
     /// Static reasoning effort labels in display order.
     fn reasoning_variant_labels(&self) -> &[String];
     /// Create a fresh encoder for a turn and route.
     fn encoder(&self) -> Box<dyn HostEncoder>;
     /// Open an event decoder for one model message.
-    async fn decoder(
-        &self,
+    fn decoder<'a>(
+        &'a self,
         session: SessionId,
         message: MessageId,
         reasoning: Option<ReasoningEffort>,
-    ) -> Result<Box<dyn HostDecoder>, ProviderError>;
+    ) -> BoxFuture<'a, Result<Box<dyn HostDecoder>, ProviderError>>;
     /// Build the native compact request when supported.
-    async fn compact_request(
-        &self,
-        input: EncodeInput<'_>,
-    ) -> Result<Option<Encoded>, ProviderError>;
+    fn compact_request<'a>(
+        &'a self,
+        input: EncodeInput<'a>,
+    ) -> BoxFuture<'a, Result<Option<Encoded>, ProviderError>>;
     /// Return persisted input items from a successful compact response.
-    async fn compact_reply(
-        &self,
+    fn compact_reply<'a>(
+        &'a self,
         payload: Vec<u8>,
-    ) -> Result<Vec<serde_json::Value>, ProviderError>;
+    ) -> BoxFuture<'a, Result<Vec<serde_json::Value>, ProviderError>>;
     /// Build the upstream GET for the initial or next page.
-    async fn catalog_request(
-        &self,
-        base_url: &str,
-        endpoint: Option<&str>,
-        cursor: Option<&str>,
-        authority: Authority<'_>,
-    ) -> Result<Encoded, ProviderError>;
+    fn catalog_request<'a>(
+        &'a self,
+        base_url: &'a str,
+        endpoint: Option<&'a str>,
+        cursor: Option<&'a str>,
+        authority: Authority<'a>,
+    ) -> BoxFuture<'a, Result<Encoded, ProviderError>>;
     /// Normalize a page and return the next cursor, if any.
-    async fn catalog_parse(
-        &self,
+    fn catalog_parse<'a>(
+        &'a self,
         payload: Vec<u8>,
-    ) -> Result<(Vec<DiscoveredModel>, Option<String>), ProviderError>;
+    ) -> BoxFuture<'a, Result<CatalogPage, ProviderError>>;
 }
 
 /// Discover models through the async codec and host-owned GET transport.

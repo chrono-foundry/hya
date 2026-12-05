@@ -1,5 +1,6 @@
 //! Compose native v3 reverse services and scope-routed bundle API endpoints.
 
+use futures::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -476,68 +477,74 @@ pub(crate) fn apis(bundle: &Bundle, loaded: &LoadedV3) -> Result<Option<BundleAp
     )))
 }
 
-#[async_trait::async_trait]
 impl BundleApiProvider for Provider {
-    async fn request(&self, request: BundleApiRequest) -> Result<BundleApiReply, String> {
-        self.request_with_offers(request)
-            .await
-            .map(|(reply, _)| reply)
+    fn request<'a>(
+        &'a self,
+        request: BundleApiRequest,
+    ) -> BoxFuture<'a, Result<BundleApiReply, String>> {
+        Box::pin(async move {
+            self.request_with_offers(request)
+                .await
+                .map(|(reply, _)| reply)
+        })
     }
 
-    async fn request_with_offers(
-        &self,
+    fn request_with_offers<'a>(
+        &'a self,
         request: BundleApiRequest,
-    ) -> Result<(BundleApiReply, Vec<Event>), String> {
-        let mut packet = Packet::new(b::HandleRequest {
-            handle: self.handles[&request.api],
-            api: request.api,
-            method: match request.method {
-                ApiMethod::Get => w::HttpMethod::Get,
-                ApiMethod::Post => w::HttpMethod::Post,
-                ApiMethod::Put => w::HttpMethod::Put,
-                ApiMethod::Patch => w::HttpMethod::Patch,
-                ApiMethod::Delete => w::HttpMethod::Delete,
-            } as i32,
-            scope: if request.session.is_some() {
-                b::ApiScope::Session
-            } else {
-                b::ApiScope::Global
-            } as i32,
-            path: request.path,
-            path_params: request.path_params.into_iter().collect(),
-            query: request.query.into_iter().collect(),
-            session: request.session.map(|id| id.to_string()),
-            body: None,
-        });
-        packet.message.body =
-            attach_json(&mut packet, &request.body).map_err(|err| err.to_string())?;
-        let response = self
-            .peer
-            .call(bundle_api::HANDLE, packet, request.session, None)
-            .await
-            .map_err(|err| err.to_string())?;
-        let decode = |reference: Option<&w::AttachmentRef>| {
-            decode_json(&response, reference)
-                .map(|body| body.unwrap_or(Value::Null))
-                .map_err(|err| err.to_string())
-        };
-        let status = u16::try_from(response.message.status).map_err(|err| err.to_string())?;
-        let body = decode(response.message.body.as_ref())?;
-        let mut events = Vec::new();
-        if (200..300).contains(&status) {
-            for event in &response.message.prepared_event_offers {
-                events.push(Event::Extension {
-                    session: event
-                        .session
-                        .parse::<hya_domain::SessionId>()
-                        .map_err(|err| err.to_string())?,
-                    bundle: self.bundle.clone(),
-                    kind: event.kind.clone(),
-                    payload: decode(event.payload.as_ref())?,
-                });
+    ) -> BoxFuture<'a, Result<(BundleApiReply, Vec<Event>), String>> {
+        Box::pin(async move {
+            let mut packet = Packet::new(b::HandleRequest {
+                handle: self.handles[&request.api],
+                api: request.api,
+                method: match request.method {
+                    ApiMethod::Get => w::HttpMethod::Get,
+                    ApiMethod::Post => w::HttpMethod::Post,
+                    ApiMethod::Put => w::HttpMethod::Put,
+                    ApiMethod::Patch => w::HttpMethod::Patch,
+                    ApiMethod::Delete => w::HttpMethod::Delete,
+                } as i32,
+                scope: if request.session.is_some() {
+                    b::ApiScope::Session
+                } else {
+                    b::ApiScope::Global
+                } as i32,
+                path: request.path,
+                path_params: request.path_params.into_iter().collect(),
+                query: request.query.into_iter().collect(),
+                session: request.session.map(|id| id.to_string()),
+                body: None,
+            });
+            packet.message.body =
+                attach_json(&mut packet, &request.body).map_err(|err| err.to_string())?;
+            let response = self
+                .peer
+                .call(bundle_api::HANDLE, packet, request.session, None)
+                .await
+                .map_err(|err| err.to_string())?;
+            let decode = |reference: Option<&w::AttachmentRef>| {
+                decode_json(&response, reference)
+                    .map(|body| body.unwrap_or(Value::Null))
+                    .map_err(|err| err.to_string())
+            };
+            let status = u16::try_from(response.message.status).map_err(|err| err.to_string())?;
+            let body = decode(response.message.body.as_ref())?;
+            let mut events = Vec::new();
+            if (200..300).contains(&status) {
+                for event in &response.message.prepared_event_offers {
+                    events.push(Event::Extension {
+                        session: event
+                            .session
+                            .parse::<hya_domain::SessionId>()
+                            .map_err(|err| err.to_string())?,
+                        bundle: self.bundle.clone(),
+                        kind: event.kind.clone(),
+                        payload: decode(event.payload.as_ref())?,
+                    });
+                }
             }
-        }
-        Ok((BundleApiReply { status, body }, events))
+            Ok((BundleApiReply { status, body }, events))
+        })
     }
 }
 

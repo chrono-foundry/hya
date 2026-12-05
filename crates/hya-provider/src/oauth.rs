@@ -3,6 +3,7 @@
 //! The host stores credentials and runs the single-flight refresh; a flow
 //! only talks to its OAuth endpoints.
 
+use futures::future::BoxFuture;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -245,7 +246,6 @@ pub struct OAuthLoginRequest {
 }
 
 /// Login and refresh for one OAuth type.
-#[async_trait]
 pub trait ProviderAuthFlow: Send + Sync {
     /// OAuth type id (`--type` value and the stored `oauth_type`).
     fn oauth_type(&self) -> &str;
@@ -262,27 +262,29 @@ pub trait ProviderAuthFlow: Send + Sync {
         false
     }
     /// Revoke a saved renewable session.
-    async fn revoke(
-        &self,
-        _credential: &OAuthCredential,
+    fn revoke<'a>(
+        &'a self,
+        _credential: &'a OAuthCredential,
         _http: Arc<dyn OAuthHttpClient>,
-    ) -> Result<(), OAuthError> {
-        Err(OAuthError::Protocol(
-            "OAuth revocation is unsupported".into(),
-        ))
+    ) -> BoxFuture<'a, Result<(), OAuthError>> {
+        Box::pin(async move {
+            Err(OAuthError::Protocol(
+                "OAuth revocation is unsupported".into(),
+            ))
+        })
     }
     /// Run the interactive login using `http` and return the new credential.
-    async fn login(
-        &self,
+    fn login<'a>(
+        &'a self,
         request: OAuthLoginRequest,
         http: Arc<dyn OAuthHttpClient>,
-    ) -> Result<OAuthCredential, OAuthError>;
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>>;
     /// Mint a fresh credential from `credential`'s refresh token using `http`.
-    async fn refresh(
-        &self,
-        credential: &OAuthCredential,
+    fn refresh<'a>(
+        &'a self,
+        credential: &'a OAuthCredential,
         http: Arc<dyn OAuthHttpClient>,
-    ) -> Result<OAuthCredential, OAuthError>;
+    ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>>;
 }
 
 #[cfg(test)]

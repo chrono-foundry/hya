@@ -1,4 +1,4 @@
-use async_trait::async_trait;
+use futures::future::BoxFuture;
 use hya_domain::MemberId;
 use hya_tool::ResolvedTool;
 use std::sync::Arc;
@@ -42,13 +42,12 @@ impl SidecarStart {
 }
 
 /// A started sidecar's readiness acknowledgment.
-#[async_trait]
 pub trait SidecarHandle: Send {
     /// Wait until the sidecar is ready to serve tools/hooks.
-    async fn ready(&mut self) -> Result<(), CoreError>;
+    fn ready<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>>;
 
     /// Gracefully shut down the sidecar.
-    async fn shutdown(&mut self) -> Result<(), CoreError>;
+    fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>>;
 
     /// Whether the sidecar is still healthy. A fired loss token is unhealthy,
     /// including between turns before the idle-loss branch has observed it.
@@ -62,8 +61,8 @@ pub trait SidecarHandle: Send {
     }
 
     /// Force terminate (defaults to shutdown).
-    async fn terminate(&mut self) -> Result<(), CoreError> {
-        self.shutdown().await
+    fn terminate<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(async move { self.shutdown().await })
     }
 
     /// Tools contributed by this sidecar activation.
@@ -78,10 +77,12 @@ pub trait SidecarHandle: Send {
 }
 
 /// Request-scoped factory for a sidecar already bound by the application.
-#[async_trait]
 pub trait BoundSidecarFactory: Send + Sync {
     /// Start a sidecar with the given lifecycle metadata.
-    async fn start(&self, start: SidecarStart) -> Result<Box<dyn SidecarHandle>, CoreError>;
+    fn start<'a>(
+        &'a self,
+        start: SidecarStart,
+    ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>>;
 }
 
 /// Application-owned resolver for a sidecar already bound to one turn snapshot.
