@@ -4,191 +4,498 @@
 /// HTTP bindings render this payload inside an enclosing {"error": ...}
 /// object. gRPC returns the corresponding canonical status and human-readable
 /// message.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Error {
     /// Stable error code, e.g. `session_not_found`, `session_busy`.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "code",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub code: ::prost::alloc::string::String,
     /// Human-readable explanation safe to show to an end user.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
 }
 /// Standard list controls shared by every paginated rpc.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PageRequest {
     /// Opaque cursor from a previous `PageInfo.next_cursor`; empty starts at
     /// the beginning.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "cursor",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub cursor: ::prost::alloc::string::String,
     /// Maximum entries to return; servers clamp to their own maximum.
     #[prost(uint32, tag = "2")]
+    #[serde(
+        rename = "limit",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub limit: u32,
 }
 /// Pagination outcome attached to every paginated response.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PageInfo {
     /// Cursor to pass into the next `PageRequest`; empty when exhausted.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "nextCursor",
+        default,
+        alias = "next_cursor",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub next_cursor: ::prost::alloc::string::String,
     /// Whether more entries exist beyond this page.
     #[prost(bool, tag = "2")]
+    #[serde(
+        rename = "hasMore",
+        default,
+        alias = "has_more",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub has_more: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetAgentEffortRequest {
     /// Stable catalog agent id.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "agentId",
+        default,
+        alias = "agent_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent_id: ::prost::alloc::string::String,
     /// Effort label (`low`, `high`, `none`, …); empty clears the choice.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "effort",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub effort: ::prost::alloc::string::String,
     /// Directory scope whose catalog must know `agent_id` (its Project's
     /// bundle agents included); empty: the global catalog.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
 }
 /// One agent's saved runtime effort choice (empty when cleared).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AgentEffort {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "agentId",
+        default,
+        alias = "agent_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent_id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "effort",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub effort: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ModelEffortPreference {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "modelId",
+        default,
+        alias = "model_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model_id: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "effort",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub effort: ::prost::alloc::string::String,
     #[prost(int64, tag = "4")]
+    #[serde(
+        rename = "updatedAt",
+        default,
+        alias = "updated_at",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub updated_at: i64,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ListModelEffortPreferencesRequest {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListModelEffortPreferencesResponse {
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "preferences",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub preferences: ::prost::alloc::vec::Vec<ModelEffortPreference>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetModelEffortPreferenceRequest {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "modelId",
+        default,
+        alias = "model_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model_id: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "effort",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub effort: ::prost::alloc::string::String,
 }
 /// A concrete provider/model selection.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AgentModelSelection {
     /// Provider identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
     /// Provider-local model identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "modelId",
+        default,
+        alias = "model_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model_id: ::prost::alloc::string::String,
 }
 /// Effective model state for one catalog agent.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AgentModelState {
     /// Stable catalog agent id.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "agentId",
+        default,
+        alias = "agent_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent_id: ::prost::alloc::string::String,
     /// Human-readable agent description.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub description: ::prost::alloc::string::String,
     /// Selector role (`primary` or `subagent`).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "mode",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub mode: ::prost::alloc::string::String,
     /// Whether the agent is hidden from ordinary selection.
     #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "hidden",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub hidden: bool,
     /// Whether direct model/category configuration is present (such agents
     /// cannot take a remembered preference).
     #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "configured",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub configured: bool,
     /// Whether an automatic remembered preference can be set.
     #[prost(bool, tag = "6")]
+    #[serde(
+        rename = "settable",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub settable: bool,
     /// Retained preference, including stale or configured rows.
     #[prost(message, optional, tag = "7")]
+    #[serde(rename = "preference", default, skip_serializing_if = "Option::is_none")]
     pub preference: ::core::option::Option<AgentModelSelection>,
     /// Whether the retained preference exactly matches the current catalog.
     #[prost(bool, tag = "8")]
+    #[serde(
+        rename = "preferenceAvailable",
+        default,
+        alias = "preference_available",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub preference_available: bool,
     /// Current effective model identity.
     #[prost(message, optional, tag = "9")]
+    #[serde(rename = "effective", default, skip_serializing_if = "Option::is_none")]
     pub effective: ::core::option::Option<AgentModelSelection>,
     /// Which tier resolved the effective model.
     #[prost(enumeration = "AgentModelSource", tag = "10")]
+    #[serde(
+        rename = "source",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::AgentModelSource>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::AgentModelSource>::de"
+    )]
     pub source: i32,
     /// Model explicitly stored in the owning user configuration file.
     #[prost(message, optional, tag = "11")]
+    #[serde(rename = "configuration", default, skip_serializing_if = "Option::is_none")]
     pub configuration: ::core::option::Option<AgentModelSelection>,
     /// Active root-session override captured for this agent.
     #[prost(message, optional, tag = "12")]
+    #[serde(
+        rename = "sessionOverride",
+        default,
+        alias = "session_override",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub session_override: ::core::option::Option<AgentModelSelection>,
     /// The agent's default thinking effort (empty: its model's default).
     #[prost(string, tag = "13")]
+    #[serde(
+        rename = "effort",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub effort: ::prost::alloc::string::String,
     /// Which layer chose `effort`.
     #[prost(enumeration = "AgentEffortSource", tag = "14")]
+    #[serde(
+        rename = "effortSource",
+        default,
+        alias = "effort_source",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::AgentEffortSource>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::AgentEffortSource>::de"
+    )]
     pub effort_source: i32,
     /// Owning configuration file path, empty when no configuration exists.
     #[prost(string, tag = "15")]
+    #[serde(
+        rename = "configurationPath",
+        default,
+        alias = "configuration_path",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub configuration_path: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListAgentModelsRequest {
     /// Directory scope for the agent binding (absolute). Optional: when both
     /// it and `session` are empty the global (project-less) binding is used.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Bind against this session's runtime when non-empty (its workdir and
     /// session overrides); otherwise the directory root binding is used.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListAgentModelsResponse {
     /// Effective state for every agent in the binding, stable id order.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "agents",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agents: ::prost::alloc::vec::Vec<AgentModelState>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetAgentModelRequest {
     /// Directory scope for the agent binding (absolute). Optional: when both
     /// it and `session` are empty the global (project-less) binding is used.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Bind against this session's runtime when non-empty.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Stable catalog agent id whose preference is being set.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "agentId",
+        default,
+        alias = "agent_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent_id: ::prost::alloc::string::String,
     /// New remembered preference; absent/null clears it.
     #[prost(message, optional, tag = "4")]
+    #[serde(rename = "preference", default, skip_serializing_if = "Option::is_none")]
     pub preference: ::core::option::Option<AgentModelSelection>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SaveAgentModelConfigurationRequest {
     /// Directory scope for the agent binding (absolute). Optional: when both
     /// it and `session` are empty the global (project-less) binding is used.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Bind against this session's runtime when non-empty.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Stable catalog agent id whose configured model is being written.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "agentId",
+        default,
+        alias = "agent_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent_id: ::prost::alloc::string::String,
     /// New configured model; absent/null removes the agent's `model` leaf.
     #[prost(message, optional, tag = "4")]
+    #[serde(rename = "model", default, skip_serializing_if = "Option::is_none")]
     pub model: ::core::option::Option<AgentModelSelection>,
 }
 /// Which layer chose an agent's default thinking effort.
@@ -537,430 +844,1117 @@ pub mod agent_models_client {
     }
 }
 /// Provider/model identity pair. `model_id` is provider-local.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ModelRef {
     /// Provider identifier as configured (e.g. `anthropic`).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
     /// Provider-local model identifier (e.g. `claude-sonnet-4-6`).
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "modelId",
+        default,
+        alias = "model_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model_id: ::prost::alloc::string::String,
     /// Optional reasoning variant suffix (e.g. `high`).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "variant",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub variant: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListAgentsRequest {
     /// Directory scope (absolute). Optional:
     /// empty lists the global view (no project sources).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Standard pagination controls.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
 }
 /// One selectable agent.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AgentSummary {
     /// Agent name used in `CreateSessionRequest.agent`.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// Default model the agent runs on.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "model", default, skip_serializing_if = "Option::is_none")]
     pub model: ::core::option::Option<ModelRef>,
     /// One-line description for pickers.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub description: ::prost::alloc::string::String,
     /// Whether the agent is hidden from default pickers.
     #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "hidden",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub hidden: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListAgentsResponse {
     /// Agents bound to the directory.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "agents",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agents: ::prost::alloc::vec::Vec<AgentSummary>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListModelsRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Restrict to one provider when non-empty.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
     /// Standard pagination controls.
     #[prost(message, optional, tag = "3")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
 }
 /// One selectable model.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ModelSummary {
     /// Fully qualified model reference string (`provider/model`).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Provider identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
     /// Provider-local model identifier.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "modelId",
+        default,
+        alias = "model_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model_id: ::prost::alloc::string::String,
     /// Display name when the provider publishes one.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "displayName",
+        default,
+        alias = "display_name",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub display_name: ::prost::alloc::string::String,
     /// Whether the model supports reasoning effort variants, as declared by
     /// its metadata (the remote model list or the config `reasoning` field);
     /// unset when unknown. An unknown model still accepts the provider
     /// family's effort variants at runtime.
     #[prost(bool, optional, tag = "5")]
+    #[serde(rename = "reasoning", default, skip_serializing_if = "Option::is_none")]
     pub reasoning: ::core::option::Option<bool>,
     /// Auth state of the owning provider route.
     #[prost(enumeration = "AuthStatus", tag = "6")]
+    #[serde(
+        rename = "auth",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::AuthStatus>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::AuthStatus>::de"
+    )]
     pub auth: i32,
     /// Context window in tokens from the model's metadata (config
     /// `limit.context`, else the remote model list); 0 (omitted) when unknown.
     /// With no known window the runtime sizes compaction against a 200000-token
     /// fallback.
     #[prost(uint64, tag = "7")]
+    #[serde(
+        rename = "contextLimit",
+        default,
+        alias = "context_limit",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub context_limit: u64,
     /// Maximum output tokens from the model's metadata (config `limit.output`,
     /// else the remote model list); 0 (omitted) when unknown.
     #[prost(uint64, tag = "8")]
+    #[serde(
+        rename = "outputLimit",
+        default,
+        alias = "output_limit",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub output_limit: u64,
     /// Where the row comes from: `remote` (the provider's remote model list,
     /// via the model cache), `config` (only a `models:` entry in
     /// `config.yaml`), `override` (both; config fields win field by field), or
     /// `offline` (the built-in `hya/offline` row).
     #[prost(string, tag = "9")]
+    #[serde(
+        rename = "source",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub source: ::prost::alloc::string::String,
     /// Whether the model accepts image input (config `modalities.input`
     /// contains `image`); unset when unknown. Prompt turns with attachments
     /// are refused only when this is `false`.
     #[prost(bool, optional, tag = "10")]
+    #[serde(
+        rename = "imageInput",
+        default,
+        alias = "image_input",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub image_input: ::core::option::Option<bool>,
     /// Effort labels accepted by this model, in provider order. Empty when unknown or unsupported.
     #[prost(string, repeated, tag = "11")]
+    #[serde(
+        rename = "reasoningVariants",
+        default,
+        alias = "reasoning_variants",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub reasoning_variants: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Explicit configured effort default. Empty when no default is selected.
     #[prost(string, optional, tag = "12")]
+    #[serde(
+        rename = "reasoningDefault",
+        default,
+        alias = "reasoning_default",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub reasoning_default: ::core::option::Option<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListModelsResponse {
     /// Models matching the filter.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "models",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub models: ::prost::alloc::vec::Vec<ModelSummary>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListProvidersRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Standard pagination controls.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
 }
 /// One provider route with aggregate auth state.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProviderSummary {
     /// Provider identifier as configured.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Human-readable provider name.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// Aggregate auth status across the provider's routes.
     #[prost(enumeration = "AuthStatus", tag = "3")]
+    #[serde(
+        rename = "auth",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::AuthStatus>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::AuthStatus>::de"
+    )]
     pub auth: i32,
     /// Vendor documentation/auth URL when known.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "website",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub website: ::prost::alloc::string::String,
     /// Model discovery outcome: `models`, `empty`, `unavailable`, `invalid`.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "result",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub result: ::prost::alloc::string::String,
     /// Config `kind` as written (a registered kind such as `openai`, or an
     /// alias); empty for the offline provider.
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub kind: ::prost::alloc::string::String,
     /// Config `base_url`; empty for the offline provider.
     #[prost(string, tag = "7")]
+    #[serde(
+        rename = "baseUrl",
+        default,
+        alias = "base_url",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub base_url: ::prost::alloc::string::String,
     /// Where the provider's credential comes from: `saved` (an API key in
     /// `auth/<id>.yaml`), `oauth` (a saved OAuth bundle), `config` (an inline
     /// `api_key` in `config.yaml`), or `none`. Never the secret itself.
     #[prost(string, tag = "8")]
+    #[serde(
+        rename = "keySource",
+        default,
+        alias = "key_source",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub key_source: ::prost::alloc::string::String,
     /// Number of model rows the provider currently serves.
     #[prost(uint32, tag = "9")]
+    #[serde(
+        rename = "modelCount",
+        default,
+        alias = "model_count",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub model_count: u32,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListProvidersResponse {
     /// Providers visible in this directory.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "providers",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub providers: ::prost::alloc::vec::Vec<ProviderSummary>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
     /// Provider kinds registered by the core and the enabled bundles, sorted by
     /// kind and without aliases; the same on every page. Empty when the server
     /// runs without provider control.
     #[prost(message, repeated, tag = "3")]
+    #[serde(
+        rename = "protocols",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub protocols: ::prost::alloc::vec::Vec<ProviderProtocol>,
 }
 /// One registered provider kind: a value `UpsertProviderRequest.kind` accepts.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProviderProtocol {
     /// Config `kind` label (for example `openai`, `anthropic`).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub kind: ::prost::alloc::string::String,
     /// One-line description of the wire protocol.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub description: ::prost::alloc::string::String,
     /// Whether the kind has an OAuth login flow (`hya oauth login`).
     #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "supportsOauth",
+        default,
+        alias = "supports_oauth",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub supports_oauth: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetProviderRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Provider identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
 }
 /// Provider detail with its model rows.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProviderInfo {
     /// Provider summary.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "summary", default, skip_serializing_if = "Option::is_none")]
     pub summary: ::core::option::Option<ProviderSummary>,
     /// Models exposed by this provider.
     #[prost(message, repeated, tag = "2")]
+    #[serde(
+        rename = "models",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub models: ::prost::alloc::vec::Vec<ModelSummary>,
     /// Whether an API-key auth method is supported.
     #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "supportsApiKey",
+        default,
+        alias = "supports_api_key",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub supports_api_key: bool,
     /// Whether an OAuth flow is supported.
     #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "supportsOauth",
+        default,
+        alias = "supports_oauth",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub supports_oauth: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpsertProviderRequest {
     /// Directory context (unused; providers are process-wide).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Provider id: 1-64 ASCII letters, digits, `-`, or `_` (`hya` is
     /// reserved for the offline provider).
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
     /// Protocol kind: one of `ListProvidersResponse.protocols` or one of its
     /// aliases (`openai-compatible` and `openai-completion` for `openai`);
     /// another value is rejected with `PROVIDER_INVALID_REQUEST`.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub kind: ::prost::alloc::string::String,
     /// API root, `<http://`> or `<https://`> (for example
     /// `<https://api.openai.com/v1`>).
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "baseUrl",
+        default,
+        alias = "base_url",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub base_url: ::prost::alloc::string::String,
     /// API key to save in `auth/<id>.yaml`; absent or empty keeps the current
     /// credential.
     #[prost(string, optional, tag = "5")]
+    #[serde(
+        rename = "apiKey",
+        default,
+        alias = "api_key",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub api_key: ::core::option::Option<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RefreshProviderRequest {
     /// Directory context (unused; providers are process-wide).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Configured provider id.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RefreshBundlesRequest {
     /// Directory scope: its Project's bundles are refreshed too; empty: global.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Session whose root tree should activate the refreshed stateless bundles.
     /// When set, the session determines the scope and directory.
     #[prost(string, optional, tag = "2")]
+    #[serde(rename = "session", default, skip_serializing_if = "Option::is_none")]
     pub session: ::core::option::Option<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RefreshBundlesResponse {
     /// Runtime configuration generation now bound for the scope.
     #[prost(uint64, tag = "1")]
+    #[serde(
+        rename = "generation",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub generation: u64,
     /// Every bundle published for the scope after the refresh.
     #[prost(message, repeated, tag = "2")]
+    #[serde(
+        rename = "bundles",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundles: ::prost::alloc::vec::Vec<RefreshedBundle>,
     /// Refresh failures; each kept the previous generation published.
     #[prost(message, repeated, tag = "3")]
+    #[serde(
+        rename = "errors",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub errors: ::prost::alloc::vec::Vec<BundleRefreshError>,
     /// `global`, `directory` (not inside a registered Project: no project
     /// bundles load), or `project`.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "scope",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub scope: ::prost::alloc::string::String,
     /// The backend's idle interval for stateless bundle activation.
     #[prost(uint64, optional, tag = "5")]
+    #[serde(
+        rename = "sessionIdleSecs",
+        default,
+        alias = "session_idle_secs",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::protojson::ser_opt_str",
+        deserialize_with = "crate::protojson::de_opt_num"
+    )]
     pub session_idle_secs: ::core::option::Option<u64>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RefreshedBundle {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "version",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub version: ::prost::alloc::string::String,
     /// Prepared bundle digest (`hya bundle info` shows the same value).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "preparedDigest",
+        default,
+        alias = "prepared_digest",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub prepared_digest: ::prost::alloc::string::String,
     /// `user` (installed registry, first-party included) or `project`.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "scope",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub scope: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BundleRefreshError {
     /// Bundle the failure names; empty when the refresh cannot attribute it.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "bundleId",
+        default,
+        alias = "bundle_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle_id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListBundlesRequest {
     /// Absolute inventory directory. Surrounding whitespace is trimmed. An
     /// empty value lists user and first-party bundles only.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListBundlesResponse {
     /// Sorted by id, then scope (`project`, `user`, `first_party`).
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "bundles",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundles: ::prost::alloc::vec::Vec<BundleSummary>,
 }
 /// One bundle as installed or shipped.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BundleSummary {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "version",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub version: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "publisher",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub publisher: ::prost::alloc::string::String,
     /// `user` (installed registry), `project` (`<directory>/.hya/bundles`), or
     /// `first_party` (shipped with hya).
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "scope",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub scope: ::prost::alloc::string::String,
     /// Manifest kind: `AgentBundle`, `AgentSetBundle`, `WorkflowBundle`, or `Plugin`.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub kind: ::prost::alloc::string::String,
     /// `active`, `shadowed` (a same-id bundle of a higher scope wins: project
     /// over user over first-party), `disabled`, or `unreadable`.
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "state",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub state: ::prost::alloc::string::String,
     /// False after `SetBundleEnabled(false)`.
     #[prost(bool, tag = "7")]
+    #[serde(
+        rename = "enabled",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub enabled: bool,
     /// `UninstallBundle` can remove it (not first-party).
     #[prost(bool, tag = "8")]
+    #[serde(
+        rename = "removable",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub removable: bool,
     /// Manifest description, if any.
     #[prost(string, tag = "9")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub description: ::prost::alloc::string::String,
     /// Prepared bundle digest; empty when unreadable.
     #[prost(string, tag = "10")]
+    #[serde(
+        rename = "preparedDigest",
+        default,
+        alias = "prepared_digest",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub prepared_digest: ::prost::alloc::string::String,
     /// Why it is unreadable; empty otherwise.
     #[prost(string, tag = "11")]
+    #[serde(
+        rename = "error",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "12")]
+    #[serde(rename = "components", default, skip_serializing_if = "Option::is_none")]
     pub components: ::core::option::Option<BundleComponents>,
 }
 /// What a bundle contributes, by id.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BundleComponents {
     #[prost(string, repeated, tag = "1")]
+    #[serde(
+        rename = "agents",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agents: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "2")]
+    #[serde(
+        rename = "skills",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub skills: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "3")]
+    #[serde(
+        rename = "tools",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tools: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "4")]
+    #[serde(
+        rename = "mcpServers",
+        default,
+        alias = "mcp_servers",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub mcp_servers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "6")]
+    #[serde(
+        rename = "permissionModes",
+        default,
+        alias = "permission_modes",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub permission_modes: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(string, repeated, tag = "7")]
+    #[serde(
+        rename = "apis",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub apis: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(uint32, tag = "8")]
+    #[serde(
+        rename = "hooks",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub hooks: u32,
     /// The bundle declares a TUI extension (`tui:`).
     #[prost(bool, tag = "9")]
+    #[serde(
+        rename = "tui",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tui: bool,
     /// The TUI extension's permissions.
     #[prost(string, repeated, tag = "10")]
+    #[serde(
+        rename = "tuiPermissions",
+        default,
+        alias = "tui_permissions",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tui_permissions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InstallBundleRequest {
     /// Directory scope of the refresh, and the target of a `project` install.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Absolute path of a `.hyabundle` package on the backend's machine.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// Install into `<directory>/.hya/bundles` instead of the user registry.
     #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "project",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project: bool,
     /// Replace an installed bundle with the same id even at a lower version.
     #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "overwrite",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub overwrite: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UninstallBundleRequest {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "bundleId",
+        default,
+        alias = "bundle_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle_id: ::prost::alloc::string::String,
     /// Remove it from `<directory>/.hya/bundles` instead of the user registry.
     #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "project",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetBundleEnabledRequest {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "bundleId",
+        default,
+        alias = "bundle_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle_id: ::prost::alloc::string::String,
     #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "enabled",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub enabled: bool,
 }
 /// The bundle a management call changed and the refresh that followed.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BundleChange {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "bundleId",
+        default,
+        alias = "bundle_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle_id: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "refresh", default, skip_serializing_if = "Option::is_none")]
     pub refresh: ::core::option::Option<RefreshBundlesResponse>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetProviderModelRequest {
     /// Directory context (unused; providers are process-wide).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Configured provider id.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
     /// Provider-local model id (may contain `/` and `:`).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "modelId",
+        default,
+        alias = "model_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model_id: ::prost::alloc::string::String,
     /// Patch semantics: an absent field keeps the entry's current value; a
     /// present field sets it, and `""` / `0` clears it. The entry is created
@@ -969,147 +1963,353 @@ pub struct SetProviderModelRequest {
     /// Display name written as the entry's `name`; absent keeps it, `""`
     /// removes it.
     #[prost(string, optional, tag = "4")]
+    #[serde(
+        rename = "displayName",
+        default,
+        alias = "display_name",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub display_name: ::core::option::Option<::prost::alloc::string::String>,
     /// Context window written as `limit.context`; absent keeps it, 0 removes
     /// it. A value outside 0..=4294967295 (or not an integer) is
     /// `invalid_argument`.
     #[prost(uint32, optional, tag = "5")]
+    #[serde(
+        rename = "contextLimit",
+        default,
+        alias = "context_limit",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::protojson::de_opt_num"
+    )]
     pub context_limit: ::core::option::Option<u32>,
     /// Max output tokens written as `limit.output`; absent keeps it, 0 removes
     /// it. Must not exceed `context_limit` when both are set.
     #[prost(uint32, optional, tag = "6")]
+    #[serde(
+        rename = "outputLimit",
+        default,
+        alias = "output_limit",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::protojson::de_opt_num"
+    )]
     pub output_limit: ::core::option::Option<u32>,
     /// Reasoning switch written as `reasoning: true|false`; absent keeps the
     /// current `reasoning` field (a detailed `reasoning:` mapping is kept when
     /// this is true). Only `RemoveProviderModel` clears it.
     #[prost(bool, optional, tag = "7")]
+    #[serde(rename = "reasoning", default, skip_serializing_if = "Option::is_none")]
     pub reasoning: ::core::option::Option<bool>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RemoveProviderModelRequest {
     /// Directory context (unused; providers are process-wide).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Configured provider id.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
     /// Provider-local model id whose config entry is removed.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "modelId",
+        default,
+        alias = "model_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model_id: ::prost::alloc::string::String,
 }
 /// Outcome of one remote model-list fetch.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DiscoveryOutcome {
     /// True when the remote model list was fetched and parsed (possibly
     /// empty).
     #[prost(bool, tag = "1")]
+    #[serde(
+        rename = "ok",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub ok: bool,
     /// `models`, `empty`, `auth_required`, `auth_rejected`, `unavailable`,
     /// `invalid`, or `unsupported`.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "result",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub result: ::prost::alloc::string::String,
     /// Bounded, non-secret failure description when `ok` is false.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "errorMessage",
+        default,
+        alias = "error_message",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_message: ::prost::alloc::string::String,
     /// Number of remote models fetched (and now in the model cache).
     #[prost(uint32, tag = "4")]
+    #[serde(
+        rename = "modelCount",
+        default,
+        alias = "model_count",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub model_count: u32,
 }
 /// A provider after a change, applied live.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProviderUpdate {
     /// The provider with its effective model rows.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "provider", default, skip_serializing_if = "Option::is_none")]
     pub provider: ::core::option::Option<ProviderInfo>,
     /// Remote model-list fetch outcome; unset when the call did not fetch.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "discovery", default, skip_serializing_if = "Option::is_none")]
     pub discovery: ::core::option::Option<DiscoveryOutcome>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TestProviderModelRequest {
     /// Directory context (unused; providers are process-wide).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Configured provider id.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
     /// Provider-local model id to probe.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "modelId",
+        default,
+        alias = "model_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model_id: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TestProviderModelResponse {
     /// True when the reply stream completed without an error (a `length`
     /// finish is a normal reply: the probe caps output at one token).
     #[prost(bool, tag = "1")]
+    #[serde(
+        rename = "ok",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub ok: bool,
     /// Text the model returned (often one token or empty).
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "text",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub text: ::prost::alloc::string::String,
     /// Finish reason when the provider reported one: `stop`, `length`,
     /// `tool_calls`, `cancelled`, or `error`.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "finishReason",
+        default,
+        alias = "finish_reason",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub finish_reason: ::prost::alloc::string::String,
     /// Stable failure class when `ok` is false: `http_<status>`, `transport`,
     /// `timeout`, `unknown_model`, `incompatible`, `decode`, `auth_expired`,
     /// or `provider_error`.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "errorCode",
+        default,
+        alias = "error_code",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_code: ::prost::alloc::string::String,
     /// Bounded provider failure message when `ok` is false.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "errorMessage",
+        default,
+        alias = "error_message",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_message: ::prost::alloc::string::String,
     /// Wall-clock time of the probe in milliseconds.
     #[prost(uint32, tag = "6")]
+    #[serde(
+        rename = "latencyMs",
+        default,
+        alias = "latency_ms",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub latency_ms: u32,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListCommandsRequest {
     /// Directory scope (absolute). Optional:
     /// empty lists the global view (no project sources).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Standard pagination controls.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
     /// List the catalog this session's command turns expand against instead:
     /// its recorded workdir, its Project's roots, and the `skill:<name>` rows
     /// of the bundle and plugin skills its agent can load. Wins over
     /// `directory`. `not_found` for an unknown session.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
 /// One slash-command entry.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommandSummary {
     /// Command name without the leading `/`. A skill is named `skill:<name>`
     /// (the reserved skill namespace); no other command uses that prefix.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// One-line description for completion UIs.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub description: ::prost::alloc::string::String,
     /// Argument hint shown after the command name: `<arg>` marks a required
     /// argument, `\[arg\]` an optional one (`\[request\]` for every skill).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "argumentHint",
+        default,
+        alias = "argument_hint",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub argument_hint: ::prost::alloc::string::String,
     /// Positional/flag hints from the command template, in template order.
     #[prost(string, repeated, tag = "5")]
+    #[serde(
+        rename = "hints",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub hints: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Where the command was discovered (`command`, `skill`, ...).
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "source",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub source: ::prost::alloc::string::String,
     /// Expansion template (positional `$1`/`$ARGUMENTS` placeholders); for a
     /// skill, its body, sent as a `<skill>` block with the arguments after it.
     #[prost(string, tag = "7")]
+    #[serde(
+        rename = "template",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub template: ::prost::alloc::string::String,
     /// Agent the command run binds when authored.
     #[prost(string, tag = "8")]
+    #[serde(
+        rename = "agent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent: ::prost::alloc::string::String,
     /// Model the command run binds when authored.
     #[prost(string, tag = "9")]
+    #[serde(
+        rename = "model",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model: ::prost::alloc::string::String,
     /// Whether the command runs as a detached subtask.
     #[prost(bool, optional, tag = "10")]
+    #[serde(rename = "subtask", default, skip_serializing_if = "Option::is_none")]
     pub subtask: ::core::option::Option<bool>,
     /// Where it is defined: `builtin` (the client-side rows and the
     /// `hya/core-commands` templates), `project` (`.hya/commands` of the
@@ -1117,26 +2317,55 @@ pub struct CommandSummary {
     /// skill row carries its `SkillSummary.source` (`project`, `user`,
     /// `bundle`, `builtin`).
     #[prost(string, tag = "11")]
+    #[serde(
+        rename = "scope",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub scope: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListCommandsResponse {
     /// Commands visible in this directory.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "commands",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub commands: ::prost::alloc::vec::Vec<CommandSummary>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
     /// Command files the catalog skipped or warns about (the same list on
     /// every page).
     #[prost(message, repeated, tag = "3")]
+    #[serde(
+        rename = "diagnostics",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub diagnostics: ::prost::alloc::vec::Vec<CatalogDiagnostic>,
 }
 /// A resource file a catalog skipped or warns about, for clients to show.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CatalogDiagnostic {
     /// The file it is about.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// What is wrong: for a skill `invalid` (no or unclosed frontmatter, YAML
     /// that does not parse), `missing_name`, `missing_description`,
@@ -1147,186 +2376,469 @@ pub struct CatalogDiagnostic {
     /// (named `skill:…`) or `invalid` (frontmatter that does not parse).
     /// Only `name` and `description_length` leave the skill listed.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub kind: ::prost::alloc::string::String,
     /// One line for a person.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSkillsRequest {
     /// Directory scope (absolute). Optional:
     /// empty lists the global view (no project sources).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Standard pagination controls.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
     /// List what this session's agent can load with the `skill` tool instead:
     /// the skills of its recorded workdir and Project roots, the built-in
     /// ones, and the bundle and plugin skills its agent selects. Wins over
     /// `directory`. `not_found` for an unknown session.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
 /// One invocable skill.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SkillSummary {
     /// Skill name: `/skill:<name>` runs it, and the `skill` tool loads it by
     /// this name.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// One-line description of what the skill does.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub description: ::prost::alloc::string::String,
     /// Where the skill was discovered: `builtin` (compiled in), `bundle` (a
     /// runtime resource), `project` (under the directory or a Project root), or
     /// `user` (any other file, such as `~/.codex/skills`).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "source",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub source: ::prost::alloc::string::String,
     /// The skill's markdown body: the text after its frontmatter.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "content",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub content: ::prost::alloc::string::String,
     /// Where the skill file lives (`<built-in>` for compiled-in skills).
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "location",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub location: ::prost::alloc::string::String,
     /// `disable-model-invocation: true` in its frontmatter: the model's skill
     /// index leaves it out; `/skill:<name>` still runs it.
     #[prost(bool, tag = "6")]
+    #[serde(
+        rename = "disableModelInvocation",
+        default,
+        alias = "disable_model_invocation",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub disable_model_invocation: bool,
     /// The bundle or plugin that contributes it (`source: bundle`), e.g.
     /// `hya/alpha` or `plugin:toolbox`; empty otherwise.
     #[prost(string, tag = "7")]
+    #[serde(
+        rename = "bundleId",
+        default,
+        alias = "bundle_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle_id: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSkillsResponse {
     /// Skills visible in this directory.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "skills",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub skills: ::prost::alloc::vec::Vec<SkillSummary>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
     /// Skill files the catalog skipped or warns about (the same list on every
     /// page).
     #[prost(message, repeated, tag = "3")]
+    #[serde(
+        rename = "diagnostics",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub diagnostics: ::prost::alloc::vec::Vec<CatalogDiagnostic>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListToolsRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Standard pagination controls.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
 }
 /// One tool registry entry.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolSummary {
     /// Canonical tool name.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// One-line description of the tool's contract.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub description: ::prost::alloc::string::String,
     /// Tool origin: `builtin`, `mcp`, or `plugin`.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub kind: ::prost::alloc::string::String,
     /// Whether the name is a hidden alias.
     #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "hidden",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub hidden: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListToolsResponse {
     /// Tools visible in this directory.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "tools",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tools: ::prost::alloc::vec::Vec<ToolSummary>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListPermissionModesRequest {
     /// Directory scope (absolute). Optional:
     /// with neither it nor `session`, the global view is listed.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// List the modes `UpdateSession.permission_mode` accepts for this
     /// session (its own catalog scope). Wins over `directory`.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
 /// One selectable session permission mode.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PermissionModeSummary {
     /// Built-in mode id or `<bundle-id>/<mode-id>` for `UpdateSession.permission_mode`.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Short human-readable name.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "title",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub title: ::prost::alloc::string::String,
     /// Longer description; empty when the bundle declares none.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub description: ::prost::alloc::string::String,
     /// `builtin` or the id of the bundle that declares the mode.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "source",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub source: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListPermissionModesResponse {
     /// Built-in modes first, then bundle modes sorted by bundle and mode id.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "modes",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub modes: ::prost::alloc::vec::Vec<PermissionModeSummary>,
 }
 /// List verified, prepared frontend extension descriptors visible in a directory.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListTuiExtensionsRequest {
     /// Directory scope (absolute). Empty lists the global view.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TuiExtensionDescriptor {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "bundleId",
+        default,
+        alias = "bundle_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle_id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "bundleVersion",
+        default,
+        alias = "bundle_version",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle_version: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "preparedDigest",
+        default,
+        alias = "prepared_digest",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub prepared_digest: ::prost::alloc::string::String,
     #[prost(uint32, tag = "4")]
+    #[serde(
+        rename = "apiVersion",
+        default,
+        alias = "api_version",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub api_version: u32,
     /// Canonical bundle-relative entry path; guaranteed to be present in `files`.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "entry",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub entry: ::prost::alloc::string::String,
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "sdk",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub sdk: ::prost::alloc::string::String,
     #[prost(string, repeated, tag = "7")]
+    #[serde(
+        rename = "permissions",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub permissions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Every non-binary extension resource, sorted by canonical source path.
     #[prost(message, repeated, tag = "8")]
+    #[serde(
+        rename = "files",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub files: ::prost::alloc::vec::Vec<TuiExtensionFile>,
     /// True only when the loaded bundle came from the trusted first-party inventory.
     #[prost(bool, tag = "9")]
+    #[serde(
+        rename = "firstParty",
+        default,
+        alias = "first_party",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub first_party: bool,
     /// True when the client already has the prepared bundle cache.
     #[prost(bool, tag = "10")]
+    #[serde(
+        rename = "cached",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub cached: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TuiExtensionFile {
     /// Canonical bundle-relative source path.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// Lowercase hex SHA-256 digest of content bytes.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "sha256",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub sha256: ::prost::alloc::string::String,
     /// UTF-8 source text.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "content",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub content: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListTuiExtensionsResponse {
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "extensions",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub extensions: ::prost::alloc::vec::Vec<TuiExtensionDescriptor>,
 }
 /// Authentication state of a provider route.
@@ -1983,25 +3495,60 @@ pub mod catalog_client {
         }
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ListProviderAuthRequest {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListProviderAuthResponse {
     /// Sorted provider ids that have a stored credential file.
     #[prost(string, repeated, tag = "1")]
+    #[serde(
+        rename = "providerIds",
+        default,
+        alias = "provider_ids",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// OAuth tokens captured from a completed provider flow.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OauthTokens {
     /// Access token issued by the provider.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "accessToken",
+        default,
+        alias = "access_token",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub access_token: ::prost::alloc::string::String,
     /// Refresh token when the provider issued one.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "refreshToken",
+        default,
+        alias = "refresh_token",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub refresh_token: ::prost::alloc::string::String,
     /// Token expiry as unix epoch seconds; 0 when unknown.
     #[prost(int64, tag = "3")]
+    #[serde(
+        rename = "expiresAt",
+        default,
+        alias = "expires_at",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub expires_at: i64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2029,33 +3576,62 @@ pub mod set_provider_auth_request {
         Oauth(super::OauthTokens),
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetProviderAuthResponse {
     /// Resulting auth status for the provider.
     #[prost(enumeration = "AuthStatus", tag = "1")]
+    #[serde(
+        rename = "status",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::AuthStatus>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::AuthStatus>::de"
+    )]
     pub status: i32,
     /// The provider after the live rebuild; unset when the id is not a
     /// configured provider.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "provider", default, skip_serializing_if = "Option::is_none")]
     pub provider: ::core::option::Option<ProviderInfo>,
     /// Remote model-list fetch outcome when the save triggered one.
     #[prost(message, optional, tag = "3")]
+    #[serde(rename = "discovery", default, skip_serializing_if = "Option::is_none")]
     pub discovery: ::core::option::Option<DiscoveryOutcome>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RemoveProviderAuthRequest {
     /// Directory context for auth resolution.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Provider identifier whose credentials should be deleted.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "providerId",
+        default,
+        alias = "provider_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub provider_id: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RemoveProviderAuthResponse {
     /// The provider after the live rebuild; unset when the id is not a
     /// configured provider.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "provider", default, skip_serializing_if = "Option::is_none")]
     pub provider: ::core::option::Option<ProviderInfo>,
 }
 /// Generated client implementations.
@@ -2239,73 +3815,177 @@ pub mod auth_client {
         }
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListBundleApisRequest {
     /// Directory scope (absolute). Optional:
     /// with neither it nor `session`, the global view (installed and
     /// first-party bundles; no Project bundle) is listed.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// List the endpoints visible to this session (its own catalog scope,
     /// Project bundles included). Wins over `directory`.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
 /// One endpoint a published bundle registers.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BundleApiInfo {
     /// Bundle identity id (for example `hya-extra/token-summary`).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "bundle",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle: ::prost::alloc::string::String,
     /// Endpoint id declared in the bundle manifest.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "api",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub api: ::prost::alloc::string::String,
     /// HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "method",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub method: ::prost::alloc::string::String,
     /// Mount scope: `session` (`/v2/sessions/{session}/bundles/{bundle}/...`)
     /// or `global` (`/v2/bundles/{bundle}/api/...`).
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "scope",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub scope: ::prost::alloc::string::String,
     /// Path template below the mount, for example `/items/{id}`.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// Manifest description; empty when not declared.
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "description",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub description: ::prost::alloc::string::String,
     /// JSON Schema of the request body; absent when not declared.
     #[prost(message, optional, tag = "7")]
+    #[serde(
+        rename = "requestSchema",
+        default,
+        alias = "request_schema",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub request_schema: ::core::option::Option<crate::protobuf::Value>,
     /// JSON Schema of the response body; absent when not declared.
     #[prost(message, optional, tag = "8")]
+    #[serde(
+        rename = "responseSchema",
+        default,
+        alias = "response_schema",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub response_schema: ::core::option::Option<crate::protobuf::Value>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListBundleApisResponse {
     /// Endpoints sorted by bundle id, then endpoint id.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "apis",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub apis: ::prost::alloc::vec::Vec<BundleApiInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InvokeSessionBundleApiRequest {
     /// Session the endpoint is invoked for (must exist).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Bundle identity id; contains `/`, so HTTP carries it percent-encoded as
     /// one path segment.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "bundle",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle: ::prost::alloc::string::String,
     /// HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` (HTTP: the
     /// request method).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "method",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub method: ::prost::alloc::string::String,
     /// Request path below the bundle mount with a leading `/` (for example
     /// `/items/42`); segments may be percent-encoded.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// Query parameters passed to the process verbatim (HTTP: the query
     /// string).
     #[prost(map = "string, string", tag = "5")]
+    #[serde(
+        rename = "query",
+        default,
+        skip_serializing_if = "::std::collections::HashMap::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub query: ::std::collections::HashMap<
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
@@ -2313,57 +3993,137 @@ pub struct InvokeSessionBundleApiRequest {
     /// JSON request body; absent for none (HTTP: the request body, at most
     /// 512 KiB).
     #[prost(message, optional, tag = "6")]
+    #[serde(rename = "body", default, skip_serializing_if = "Option::is_none")]
     pub body: ::core::option::Option<crate::protobuf::Value>,
     /// Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field.
     #[prost(bytes = "vec", optional, tag = "7")]
+    #[serde(
+        rename = "bodyJson",
+        default,
+        alias = "body_json",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::protojson::ser_opt_bytes",
+        deserialize_with = "crate::protojson::de_opt_bytes"
+    )]
     pub body_json: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InvokeGlobalBundleApiRequest {
     /// Bundle identity id (HTTP: one percent-encoded path segment).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "bundle",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle: ::prost::alloc::string::String,
     /// HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "method",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub method: ::prost::alloc::string::String,
     /// Request path below the bundle mount with a leading `/`.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// Query parameters passed to the process verbatim.
     #[prost(map = "string, string", tag = "4")]
+    #[serde(
+        rename = "query",
+        default,
+        skip_serializing_if = "::std::collections::HashMap::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub query: ::std::collections::HashMap<
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
     /// JSON request body; absent for none (at most 512 KiB).
     #[prost(message, optional, tag = "5")]
+    #[serde(rename = "body", default, skip_serializing_if = "Option::is_none")]
     pub body: ::core::option::Option<crate::protobuf::Value>,
     /// Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field.
     #[prost(bytes = "vec", optional, tag = "6")]
+    #[serde(
+        rename = "bodyJson",
+        default,
+        alias = "body_json",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::protojson::ser_opt_bytes",
+        deserialize_with = "crate::protojson::de_opt_bytes"
+    )]
     pub body_json: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 /// One served bundle API call (the gRPC reply; HTTP returns `body` verbatim
 /// with `status` as the HTTP status).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BundleApiResponse {
     /// Bundle identity id.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "bundle",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle: ::prost::alloc::string::String,
     /// Matched endpoint id.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "api",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub api: ::prost::alloc::string::String,
     /// Status the bundle process answered, in 200..=599.
     #[prost(uint32, tag = "3")]
+    #[serde(
+        rename = "status",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub status: u32,
     /// Media type of `body`: `application/json`, or empty when there is no
     /// body.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "contentType",
+        default,
+        alias = "content_type",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub content_type: ::prost::alloc::string::String,
     /// Legacy JSON answer; numbers in this field are doubles.
     #[prost(message, optional, tag = "5")]
+    #[serde(rename = "body", default, skip_serializing_if = "Option::is_none")]
     pub body: ::core::option::Option<crate::protobuf::Value>,
     /// UTF-8 JSON answer preserving exact integer values; absent for an empty body.
     #[prost(bytes = "vec", optional, tag = "6")]
+    #[serde(
+        rename = "bodyJson",
+        default,
+        alias = "body_json",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::protojson::ser_opt_bytes",
+        deserialize_with = "crate::protojson::de_opt_bytes"
+    )]
     pub body_json: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 /// Generated client implementations.
@@ -2557,25 +4317,64 @@ pub mod bundle_api_client {
     }
 }
 /// One pending interaction request.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Interaction {
     /// Interaction identifier used in `RespondInteraction`.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Owning session identifier; empty for process-wide requests.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Whether this is a permission or a question request.
     #[prost(enumeration = "InteractionType", tag = "3")]
+    #[serde(
+        rename = "type",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::InteractionType>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::InteractionType>::de"
+    )]
     pub r#type: i32,
     /// Short human-readable title (for example the tool call summary).
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "title",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub title: ::prost::alloc::string::String,
     /// Longer explanation body when the backend provides one.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "detail",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub detail: ::prost::alloc::string::String,
     /// Selectable option labels when the request is multiple-choice.
     #[prost(string, repeated, tag = "6")]
+    #[serde(
+        rename = "options",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub options: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Structured payload as a JSON object. For a permission request:
     /// `action` (permission action, e.g. `bash`, `edit`), `resource` (the
@@ -2585,56 +4384,123 @@ pub struct Interaction {
     /// parsed arguments object exactly as recorded on the tool part: e.g.
     /// `command` for bash; the path and old/new text or patch for edit tools).
     #[prost(message, optional, tag = "7")]
+    #[serde(rename = "payload", default, skip_serializing_if = "Option::is_none")]
     pub payload: ::core::option::Option<crate::protobuf::Struct>,
     /// When the request was created.
     #[prost(message, optional, tag = "8")]
+    #[serde(
+        rename = "timeCreated",
+        default,
+        alias = "time_created",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub time_created: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Typed group details when the request supports grouped responses.
     #[prost(message, optional, tag = "9")]
+    #[serde(rename = "group", default, skip_serializing_if = "Option::is_none")]
     pub group: ::core::option::Option<PermissionGroupInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListInteractionsRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Restrict to one session when non-empty.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Restrict to one interaction type when set.
     #[prost(enumeration = "InteractionType", tag = "3")]
+    #[serde(
+        rename = "type",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::InteractionType>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::InteractionType>::de"
+    )]
     pub r#type: i32,
     /// Standard pagination controls.
     #[prost(message, optional, tag = "4")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListInteractionsResponse {
     /// Pending requests, oldest first.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "interactions",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub interactions: ::prost::alloc::vec::Vec<Interaction>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
 /// Response to a permission request.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct PermissionResponse {
     /// Whether the tool call is allowed to proceed.
     #[prost(bool, tag = "1")]
+    #[serde(
+        rename = "allowed",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub allowed: bool,
     /// Persist the decision as a saved rule for future matching calls.
     #[prost(bool, tag = "2")]
+    #[serde(
+        rename = "persist",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub persist: bool,
 }
 /// Response to a question request.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct QuestionResponse {
     /// Chosen answer text (a free-form answer or one of `options`).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "answer",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub answer: ::prost::alloc::string::String,
     /// Reject the question instead of answering it.
     #[prost(bool, tag = "2")]
+    #[serde(
+        rename = "rejected",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub rejected: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2663,182 +4529,479 @@ pub mod respond_interaction_request {
         PermissionGroup(super::PermissionGroupResponse),
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct RespondInteractionResponse {
     /// Whether the response was applied to a still-pending request. False
     /// means the request was already resolved elsewhere (idempotent replay).
     #[prost(bool, tag = "1")]
+    #[serde(
+        rename = "applied",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub applied: bool,
 }
 /// A persisted permission rule. Deleting it revokes it live.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SavedRule {
     /// Rule identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Effect of the rule.
     #[prost(enumeration = "RulePermission", tag = "2")]
+    #[serde(
+        rename = "permission",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::RulePermission>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::RulePermission>::de"
+    )]
     pub permission: i32,
     /// Tool the rule matches: the exact tool or MCP tool name for a tool grant,
     /// `bash` for a command grant, or the action name (`read`, `edit`,
     /// `webfetch`, ...) for an action-wide grant.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "tool",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tool: ::prost::alloc::string::String,
     /// Pattern the rule matches: the exact command for a `bash` grant, `*` for
     /// an action-wide grant, empty for an exact tool grant.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "pattern",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub pattern: ::prost::alloc::string::String,
     /// When the rule was saved; absent for rules saved before creation times
     /// were recorded.
     #[prost(message, optional, tag = "5")]
+    #[serde(
+        rename = "timeCreated",
+        default,
+        alias = "time_created",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub time_created: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Legacy Project ID for a SQLite grant, or `"global"` for a global rule.
     /// Project-scoped TOML rules use project_path.
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "projectId",
+        default,
+        alias = "project_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project_id: ::prost::alloc::string::String,
     /// Exact Claude Code rule text in permissions.toml.
     #[prost(string, optional, tag = "7")]
+    #[serde(rename = "rule", default, skip_serializing_if = "Option::is_none")]
     pub rule: ::core::option::Option<::prost::alloc::string::String>,
     /// One of allow, ask, or deny.
     #[prost(string, optional, tag = "8")]
+    #[serde(rename = "bucket", default, skip_serializing_if = "Option::is_none")]
     pub bucket: ::core::option::Option<::prost::alloc::string::String>,
     /// Canonical directory for a project-scoped rule, absent for global rules.
     #[prost(string, optional, tag = "9")]
+    #[serde(
+        rename = "projectPath",
+        default,
+        alias = "project_path",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub project_path: ::core::option::Option<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSavedRulesRequest {
     /// Accepted for symmetry and ignored. Rules from every scope are listed.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Standard pagination controls.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSavedRulesResponse {
     /// Saved rules in stable id order.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "rules",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub rules: ::prost::alloc::vec::Vec<SavedRule>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteSavedRuleRequest {
     /// Accepted for symmetry and ignored: a rule id is unique across every
     /// Project and the global scope.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Rule identifier to delete.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "rule",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub rule: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DeleteSavedRuleResponse {}
 /// A single permission check awaiting approval.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PermissionGroupMember {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "messageId",
+        default,
+        alias = "message_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message_id: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "callId",
+        default,
+        alias = "call_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub call_id: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "action",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub action: ::prost::alloc::string::String,
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "resource",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub resource: ::prost::alloc::string::String,
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "tool",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tool: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "7")]
+    #[serde(rename = "input", default, skip_serializing_if = "Option::is_none")]
     pub input: ::core::option::Option<crate::protobuf::Struct>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PermissionGroupInfo {
     /// Opaque identity of the normalized capability.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "groupKey",
+        default,
+        alias = "group_key",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub group_key: ::prost::alloc::string::String,
     /// Verbatim normalized pattern.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "groupPattern",
+        default,
+        alias = "group_pattern",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub group_pattern: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "effectClass",
+        default,
+        alias = "effect_class",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub effect_class: ::prost::alloc::string::String,
     #[prost(uint32, tag = "4")]
+    #[serde(
+        rename = "memberCount",
+        default,
+        alias = "member_count",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub member_count: u32,
     /// Up to three members, in request order, including the head.
     #[prost(message, repeated, tag = "5")]
+    #[serde(
+        rename = "sampleMembers",
+        default,
+        alias = "sample_members",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub sample_members: ::prost::alloc::vec::Vec<PermissionGroupMember>,
     #[prost(enumeration = "ApprovalScope", repeated, tag = "6")]
+    #[serde(
+        rename = "availableScopes",
+        default,
+        alias = "available_scopes",
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ApprovalScope>::ser_vec",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::ApprovalScope>::de_vec"
+    )]
     pub available_scopes: ::prost::alloc::vec::Vec<i32>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct PermissionGroupResponse {
     #[prost(enumeration = "PermissionGroupDecision", tag = "1")]
+    #[serde(
+        rename = "decision",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::PermissionGroupDecision>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::PermissionGroupDecision>::de"
+    )]
     pub decision: i32,
     /// Required for ALLOW only.
     #[prost(enumeration = "ApprovalScope", tag = "2")]
+    #[serde(
+        rename = "scope",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ApprovalScope>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::ApprovalScope>::de"
+    )]
     pub scope: i32,
     /// Positive execution limit for a temporary scoped grant. Absent means unlimited.
     #[prost(uint32, optional, tag = "3")]
+    #[serde(
+        rename = "budget",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::protojson::de_opt_num"
+    )]
     pub budget: ::core::option::Option<u32>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListInteractionMembersRequest {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "request",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub request: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListInteractionMembersResponse {
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "members",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub members: ::prost::alloc::vec::Vec<PermissionGroupMember>,
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
 /// An active grant issued by a session. Step and turn grants are live-only;
 /// session grants can be restored from the event log with their last durable budget.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionGrant {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "toolOrEffect",
+        default,
+        alias = "tool_or_effect",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tool_or_effect: ::prost::alloc::string::String,
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "pattern",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub pattern: ::prost::alloc::string::String,
     /// Current uses remaining. Omit when unlimited.
     #[prost(uint32, optional, tag = "5")]
+    #[serde(
+        rename = "remainingBudget",
+        default,
+        alias = "remaining_budget",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::protojson::de_opt_num"
+    )]
     pub remaining_budget: ::core::option::Option<u32>,
     #[prost(enumeration = "ApprovalScope", tag = "6")]
+    #[serde(
+        rename = "scope",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ApprovalScope>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::ApprovalScope>::de"
+    )]
     pub scope: i32,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSessionGrantsRequest {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSessionGrantsResponse {
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "grants",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub grants: ::prost::alloc::vec::Vec<SessionGrant>,
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RevokeSessionGrantRequest {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "grant",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub grant: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct RevokeSessionGrantResponse {
     #[prost(bool, tag = "1")]
+    #[serde(
+        rename = "revoked",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub revoked: bool,
 }
 /// Kind of a pending interaction.
@@ -3270,116 +5433,305 @@ pub mod interactions_client {
     }
 }
 /// Token accounting for one model round.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct TokenUsage {
     /// Uncached input tokens of the round; excludes `cache_read` and
     /// `cache_write`, so the whole prompt is their sum.
     #[prost(uint64, tag = "1")]
+    #[serde(
+        rename = "input",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub input: u64,
     /// All generated tokens of the round, thinking included.
     #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "output",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub output: u64,
     /// Thinking tokens within `output` when the provider reports them; 0 when it
     /// does not (the thinking split is then unknown, never estimated).
     #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "reasoning",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub reasoning: u64,
     /// Prompt tokens served from cache.
     #[prost(uint64, tag = "4")]
+    #[serde(
+        rename = "cacheRead",
+        default,
+        alias = "cache_read",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub cache_read: u64,
     /// Prompt tokens written to cache (cache creation).
     #[prost(uint64, tag = "5")]
+    #[serde(
+        rename = "cacheWrite",
+        default,
+        alias = "cache_write",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub cache_write: u64,
     /// The provider did not report the thinking share of `output` (for a sum:
     /// at least one summed call did not), so `reasoning` undercounts.
     #[prost(bool, tag = "6")]
+    #[serde(
+        rename = "reasoningUnknown",
+        default,
+        alias = "reasoning_unknown",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub reasoning_unknown: bool,
 }
 /// Text part of a message.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TextPart {
     /// Concatenated text content so far.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "text",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub text: ::prost::alloc::string::String,
 }
 /// Model reasoning trace part.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReasoningPart {
     /// Concatenated reasoning content so far.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "text",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub text: ::prost::alloc::string::String,
     /// Reasoning variant tag when the route exposes one.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "variant",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub variant: ::prost::alloc::string::String,
 }
 /// A tool invocation requested by the model. One part covers the whole call:
 /// arguments, execution state, and (once finished) its output or error.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolCallPart {
     /// Engine-issued call id.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "callId",
+        default,
+        alias = "call_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub call_id: ::prost::alloc::string::String,
     /// Canonical tool name.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "tool",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tool: ::prost::alloc::string::String,
     /// Tool input as JSON text, in every state (empty while the arguments are
     /// still streaming and unparsed).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "inputJson",
+        default,
+        alias = "input_json",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub input_json: ::prost::alloc::string::String,
     /// Execution state of the call.
     #[prost(enumeration = "ToolExecutionState", tag = "4")]
+    #[serde(
+        rename = "state",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ToolExecutionState>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::ToolExecutionState>::de"
+    )]
     pub state: i32,
     /// Stable structured error type when the call failed (e.g. `unknown`).
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "errorCode",
+        default,
+        alias = "error_code",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_code: ::prost::alloc::string::String,
     /// Error text when the call failed, denied, or was blocked.
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "errorMessage",
+        default,
+        alias = "error_message",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_message: ::prost::alloc::string::String,
     /// Tool output as JSON text when the call finished OK: the stored output,
     /// under the same size cap the model saw. For the `task` tool it is
     /// `{title, metadata: {sessionId, parentSessionId, subagent_type, status},
     /// output}`; `metadata.sessionId` is the child session.
     #[prost(string, tag = "7")]
+    #[serde(
+        rename = "outputJson",
+        default,
+        alias = "output_json",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub output_json: ::prost::alloc::string::String,
     /// Wall time of a finished OK call in milliseconds.
     #[prost(uint64, tag = "8")]
+    #[serde(
+        rename = "durationMs",
+        default,
+        alias = "duration_ms",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub duration_ms: u64,
 }
 /// The outcome of a tool invocation.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolResultPart {
     /// Matching call id from `ToolCallPart.call_id`.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "callId",
+        default,
+        alias = "call_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub call_id: ::prost::alloc::string::String,
     /// Tool output payload (text or serialized JSON).
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "output",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub output: ::prost::alloc::string::String,
     /// Stable error code when the call failed.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "errorCode",
+        default,
+        alias = "error_code",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_code: ::prost::alloc::string::String,
     /// Human-readable error text when the call failed.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "errorMessage",
+        default,
+        alias = "error_message",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_message: ::prost::alloc::string::String,
 }
 /// A binary or file attachment on a message (for example an image attached
 /// to a prompt turn).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AttachmentPart {
     /// Attachment file name.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// MIME type when known.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "mime",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub mime: ::prost::alloc::string::String,
     /// Inline payload. Transcript reads (`ListMessages`, `GetMessage`, the
     /// `partsAdded` stream frame) leave it empty: prompt images are stored
     /// once in the session's blob store and only sent to the model.
     #[prost(bytes = "vec", tag = "3")]
+    #[serde(
+        rename = "data",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::protojson::ser_bytes",
+        deserialize_with = "crate::protojson::de_bytes"
+    )]
     pub data: ::prost::alloc::vec::Vec<u8>,
     /// The client-side path the attachment was read from, when it sent one.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// Size of the attachment in bytes.
     #[prost(uint64, tag = "5")]
+    #[serde(
+        rename = "size",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub size: u64,
 }
 /// One part of a message body.
@@ -3415,163 +5767,374 @@ pub mod part_info {
     }
 }
 /// Projection snapshot of one message.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MessageInfo {
     /// Message identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Owning session identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Author role.
     #[prost(enumeration = "Role", tag = "3")]
+    #[serde(
+        rename = "role",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::Role>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::Role>::de"
+    )]
     pub role: i32,
     /// Agent the message's turn ran as (assistant messages); empty for user,
     /// system, and shell messages and for messages recorded before 0.41.0.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "agent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent: ::prost::alloc::string::String,
     /// Model that produced the message (`provider/model`): the model that
     /// served its latest round (after chat.params, fallback, or routing), else
     /// the model its turn requested. Empty when unknown.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "model",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model: ::prost::alloc::string::String,
     /// Terminal finish reason for assistant messages.
     #[prost(enumeration = "FinishReason", tag = "6")]
+    #[serde(
+        rename = "finish",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::FinishReason>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::FinishReason>::de"
+    )]
     pub finish: i32,
     /// Ordered message parts.
     #[prost(message, repeated, tag = "7")]
+    #[serde(
+        rename = "parts",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub parts: ::prost::alloc::vec::Vec<PartInfo>,
     /// When the message was created (its `MessageStarted` event).
     #[prost(message, optional, tag = "8")]
+    #[serde(
+        rename = "timeCreated",
+        default,
+        alias = "time_created",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub time_created: ::core::option::Option<crate::protobuf::Timestamp>,
     /// When the message projection last changed (parts, live deltas, usage,
     /// error, finish).
     #[prost(message, optional, tag = "9")]
+    #[serde(
+        rename = "timeUpdated",
+        default,
+        alias = "time_updated",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub time_updated: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Harness cause of the finish (cancel, shutdown, crash recovery, provider failure).
     #[prost(enumeration = "FinishCause", tag = "10")]
+    #[serde(
+        rename = "finishCause",
+        default,
+        alias = "finish_cause",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::FinishCause>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::FinishCause>::de"
+    )]
     pub finish_cause: i32,
     /// Why the turn that drove this assistant message failed; set only when
     /// the engine recorded an error for it (`finish` is then
     /// `FINISH_REASON_ERROR`).
     #[prost(message, optional, tag = "11")]
+    #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
     pub error: ::core::option::Option<MessageError>,
     /// Billed usage of the assistant message: the sum of its provider rounds
     /// (`TokensRecorded`), or the finish total for messages recorded before
     /// per-round usage. Unset when no usage was reported.
     #[prost(message, optional, tag = "12")]
+    #[serde(rename = "usage", default, skip_serializing_if = "Option::is_none")]
     pub usage: ::core::option::Option<TokenUsage>,
     /// Usage of the message's latest provider round (the request `model`
     /// served last). Its `input + cache_read + cache_write` is the prompt that
     /// round sent: the session's context occupancy against the model's
     /// `ModelSummary.context_limit`. Unset without per-round usage.
     #[prost(message, optional, tag = "13")]
+    #[serde(
+        rename = "roundUsage",
+        default,
+        alias = "round_usage",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub round_usage: ::core::option::Option<TokenUsage>,
 }
 /// Recorded failure of the turn behind an assistant message.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MessageError {
     /// Stable machine code (for example `provider_error`).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "code",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub code: ::prost::alloc::string::String,
     /// Human-readable error text as the engine recorded it.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListMessagesRequest {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Standard pagination controls.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
     /// When non-zero, return up to this many trailing messages (clamped to 500)
     /// in append order; `PageInfo.next_cursor` carries an opaque `before` cursor
     /// for loading older pages.
     #[prost(uint32, tag = "3")]
+    #[serde(
+        rename = "tail",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub tail: u32,
     /// Opaque cursor from `HydrateTuiResponse.older_messages_cursor` or a prior
     /// tail/reverse `ListMessagesResponse.page.next_cursor`: return up to
     /// `page.limit` (or `tail`, default 50) messages strictly preceding this
     /// position, in append order.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "before",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub before: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListMessagesResponse {
     /// Messages in append order.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "messages",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub messages: ::prost::alloc::vec::Vec<MessageInfo>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetMessageRequest {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Message identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteMessagePartRequest {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Message identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Part identifier within the message.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "part",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub part: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DeleteMessagePartResponse {}
 /// One todo item of a session's plan.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TodoItem {
     /// Stable item identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Item content text.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "content",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub content: ::prost::alloc::string::String,
     /// Lifecycle status of the item.
     #[prost(enumeration = "TodoStatus", tag = "3")]
+    #[serde(
+        rename = "status",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::TodoStatus>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::TodoStatus>::de"
+    )]
     pub status: i32,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetSessionTodoRequest {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
 /// A session's todo list projection.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TodoList {
     /// Ordered todo items.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "items",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub items: ::prost::alloc::vec::Vec<TodoItem>,
 }
 /// One file a session revert or unrevert wrote (or could not restore).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RevertedFile {
     /// Absolute path of the file.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// What happened: `restored` (content written back), `deleted` (the file
     /// did not exist at that point, so it was removed), `unchanged` (already
     /// in that state), `skipped` (its content was not kept — see `reason`),
     /// or `failed` (writing it failed — see `reason`).
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "action",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub action: ::prost::alloc::string::String,
     /// Why a file was `skipped` (`too_large`, `session_cap`,
     /// `snapshot_budget`, `unreadable`) or the error of a `failed` write;
     /// empty otherwise.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "reason",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub reason: ::prost::alloc::string::String,
 }
 /// Terminal reason of an assistant message.
@@ -4002,64 +6565,161 @@ pub mod messages_client {
         }
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListEventsRequest {
     /// Session identifier to replay.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Return only events with `seq` strictly greater than this value.
     #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "sinceSeq",
+        default,
+        alias = "since_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub since_seq: u64,
     /// Maximum events to return; 0 uses the server default.
     #[prost(uint32, tag = "3")]
+    #[serde(
+        rename = "limit",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub limit: u32,
     /// When true, also return the canonical durable envelope JSON lines in
     /// `raw_envelopes` for tooling and test harnesses. The internal envelope
     /// shape is not a stable contract; clients must treat it as opaque.
     #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "includeRaw",
+        default,
+        alias = "include_raw",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub include_raw: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListEventsResponse {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Replayed events in sequence order.
     #[prost(message, repeated, tag = "2")]
+    #[serde(
+        rename = "events",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub events: ::prost::alloc::vec::Vec<StreamEvent>,
     /// Highest `seq` contained in this response; pass as the next
     /// `since_seq`.
     #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "nextSeq",
+        default,
+        alias = "next_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub next_seq: u64,
     /// Canonical durable envelope JSON lines, present only when the request
     /// set `include_raw`. Internal shape; treat as opaque beyond replay.
     #[prost(string, repeated, tag = "4")]
+    #[serde(
+        rename = "rawEnvelopes",
+        default,
+        alias = "raw_envelopes",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub raw_envelopes: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StreamSessionEventsRequest {
     /// Session identifier to stream.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Skip durable events with `seq` at or below this watermark. Live-only
     /// frames (`seq = 0`) are always delivered. No history is replayed.
     #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "sinceSeq",
+        default,
+        alias = "since_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub since_seq: u64,
     /// Also deliver the live interaction frames (`permissionRequested`,
     /// `questionRequested`, `interactionResolved`) of every descendant session
     /// (subagents at any depth). Such a frame's `session` names the descendant
     /// that asked, not the streamed session. Durable events stay per session.
     #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "includeDescendants",
+        default,
+        alias = "include_descendants",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub include_descendants: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StreamGlobalEventsRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Skip durable events with `seq` at or below this watermark. Live-only
     /// frames (`seq = 0`) are always delivered. No history is replayed.
     #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "sinceSeq",
+        default,
+        alias = "since_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub since_seq: u64,
     /// Deliver only interaction and session-list frames: the live interaction
     /// frames (`permissionRequested`, `questionRequested`,
@@ -4076,6 +6736,13 @@ pub struct StreamGlobalEventsRequest {
     /// stream and needs only the asks of the others and live session and
     /// Project lists.
     #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "interactionsOnly",
+        default,
+        alias = "interactions_only",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub interactions_only: bool,
 }
 /// One frame on a live stream.
@@ -4099,11 +6766,21 @@ pub mod stream_frame {
     }
 }
 /// Typed lag signal replacing the legacy SSE `resync` event name.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ResyncFrame {
     /// The watermark the stream was opened with (`since_seq`); a client that
     /// tracks its own last applied durable `seq` should replay from that.
     #[prost(uint64, tag = "1")]
+    #[serde(
+        rename = "lastSeq",
+        default,
+        alias = "last_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub last_seq: u64,
 }
 /// One curated projected event from the event log.
@@ -4234,33 +6911,68 @@ pub mod stream_event {
     }
 }
 /// Bundle-owned extension event emitted on a session stream.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExtensionEvent {
     /// Owning session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "sessionId",
+        default,
+        alias = "session_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session_id: ::prost::alloc::string::String,
     /// Bundle identifier that emitted the event (for example `hya/multi-agent`).
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "bundle",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundle: ::prost::alloc::string::String,
     /// Bundle-defined event kind string.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub kind: ::prost::alloc::string::String,
     /// Bundle-defined JSON payload.
     #[prost(message, optional, tag = "4")]
+    #[serde(rename = "payload", default, skip_serializing_if = "Option::is_none")]
     pub payload: ::core::option::Option<crate::protobuf::Value>,
 }
 /// A catalog changed.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CatalogUpdated {
     /// The Project whose catalog tier changed; empty for a global change
     /// (provider/model catalog, or an unknown set of scopes).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "projectId",
+        default,
+        alias = "project_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project_id: ::prost::alloc::string::String,
 }
 /// The Project list changed; carries no fields.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ProjectsUpdated {}
 /// Why the server is going away.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerStopping {
     /// `stop`: stopped on purpose (`hya server stop`); do not start another.
@@ -4270,79 +6982,173 @@ pub struct ServerStopping {
     /// `stop`. A stream that ends without this frame lost its server
     /// unexpectedly (crash, kill, network).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "reason",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub reason: ::prost::alloc::string::String,
 }
 /// Complete parts added to a message in one step.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PartsAdded {
     /// Owning message identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// The added parts, in message order.
     #[prost(message, repeated, tag = "2")]
+    #[serde(
+        rename = "parts",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub parts: ::prost::alloc::vec::Vec<PartInfo>,
 }
 /// A part removed from a message.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PartDeleted {
     /// Owning message identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// The removed part's identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "part",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub part: ::prost::alloc::string::String,
 }
 /// A session revert or its undo.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionReverted {
     /// The reverted user message; empty for an undo.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "messageId",
+        default,
+        alias = "message_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message_id: ::prost::alloc::string::String,
     /// True for an undo (`RevertSession.undo`).
     #[prost(bool, tag = "2")]
+    #[serde(
+        rename = "undone",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub undone: bool,
     /// Files the operation wrote (or could not restore).
     #[prost(message, repeated, tag = "3")]
+    #[serde(
+        rename = "files",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub files: ::prost::alloc::vec::Vec<RevertedFile>,
 }
 /// A session was created.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionStarted {
     /// Agent name bound to the new session.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "agent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent: ::prost::alloc::string::String,
     /// Model reference string the session starts on.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "model",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model: ::prost::alloc::string::String,
     /// Absolute working directory of the session.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "workdir",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub workdir: ::prost::alloc::string::String,
     /// Parent session id when this is a child.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "parent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub parent: ::prost::alloc::string::String,
 }
 /// Session metadata changed.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionUpdated {
     /// New title when changed.
     #[prost(string, optional, tag = "1")]
+    #[serde(rename = "title", default, skip_serializing_if = "Option::is_none")]
     pub title: ::core::option::Option<::prost::alloc::string::String>,
     /// New model reference string when changed.
     #[prost(string, optional, tag = "2")]
+    #[serde(rename = "model", default, skip_serializing_if = "Option::is_none")]
     pub model: ::core::option::Option<::prost::alloc::string::String>,
     /// New agent name when changed.
     #[prost(string, optional, tag = "3")]
+    #[serde(rename = "agent", default, skip_serializing_if = "Option::is_none")]
     pub agent: ::core::option::Option<::prost::alloc::string::String>,
     /// New background flag when changed.
     #[prost(bool, optional, tag = "4")]
+    #[serde(rename = "background", default, skip_serializing_if = "Option::is_none")]
     pub background: ::core::option::Option<bool>,
     /// New permission mode of the session tree when changed (emitted on the
     /// root session only).
     #[prost(string, optional, tag = "5")]
+    #[serde(
+        rename = "permissionMode",
+        default,
+        alias = "permission_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub permission_mode: ::core::option::Option<::prost::alloc::string::String>,
     /// New archived flag of a root session when changed: `true` when it was
     /// archived, `false` when it was unarchived (explicitly or by a new turn).
     #[prost(bool, optional, tag = "6")]
+    #[serde(rename = "archived", default, skip_serializing_if = "Option::is_none")]
     pub archived: ::core::option::Option<bool>,
     /// New busy state of a root session (`SessionInfo.busy`). It is `true`
     /// while a server run, engine turn, or native service holds the session
@@ -4350,229 +7156,555 @@ pub struct SessionUpdated {
     /// (`seq` 0), set alone, and only on the global stream (also with
     /// `interactions_only`); never on session streams and never replayed.
     #[prost(bool, optional, tag = "7")]
+    #[serde(rename = "busy", default, skip_serializing_if = "Option::is_none")]
     pub busy: ::core::option::Option<bool>,
 }
 /// A session was deleted: its log is gone. Live-only (`seq` 0), for root
 /// sessions only, on the global stream (also with `interactions_only`).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct SessionDeleted {}
 /// A message started.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MessageStarted {
     /// Message identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Author role.
     #[prost(enumeration = "Role", tag = "2")]
+    #[serde(
+        rename = "role",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::Role>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::Role>::de"
+    )]
     pub role: i32,
     /// Agent the assistant turn runs as; empty for user, system, and shell
     /// messages.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "agent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent: ::prost::alloc::string::String,
     /// Model the assistant turn requested (`provider/model`); the model that
     /// finally served it is `MessageInfo.model`. Empty where `agent` is.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "model",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model: ::prost::alloc::string::String,
 }
 /// A message reached a terminal state.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MessageFinished {
     /// Message identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Terminal finish reason.
     #[prost(enumeration = "FinishReason", tag = "2")]
+    #[serde(
+        rename = "finish",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::FinishReason>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::FinishReason>::de"
+    )]
     pub finish: i32,
     /// Token usage of the final round when the backend accounts it here.
     #[prost(message, optional, tag = "3")]
+    #[serde(rename = "usage", default, skip_serializing_if = "Option::is_none")]
     pub usage: ::core::option::Option<TokenUsage>,
     /// Harness cause of the finish (cancel, shutdown, crash recovery, provider failure).
     #[prost(enumeration = "FinishCause", tag = "4")]
+    #[serde(
+        rename = "cause",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::FinishCause>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::FinishCause>::de"
+    )]
     pub cause: i32,
 }
 /// A part was appended to a message.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PartStarted {
     /// Owning message identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Part identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "part",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub part: ::prost::alloc::string::String,
     /// Part kind discriminator matching `PartInfo.kind`.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub kind: ::prost::alloc::string::String,
     /// Tool name when `kind` is `tool_call`.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "tool",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tool: ::prost::alloc::string::String,
     /// Tool call id when `kind` is `tool_call`.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "callId",
+        default,
+        alias = "call_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub call_id: ::prost::alloc::string::String,
 }
 /// Streaming delta appended to a part. Text, reasoning, and tool-input deltas
 /// are live-only (`seq = 0`); toolStateChanged supplies complete tool input.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PartAppended {
     /// Owning message identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Part identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "part",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub part: ::prost::alloc::string::String,
     /// Incremental delta: text for text/reasoning parts, a raw argument JSON
     /// fragment for `tool_call` parts (append to `ToolCallPart.input_json`).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "textDelta",
+        default,
+        alias = "text_delta",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub text_delta: ::prost::alloc::string::String,
 }
 /// A part reached its final form.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PartCompleted {
     /// Owning message identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Part identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "part",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub part: ::prost::alloc::string::String,
 }
 /// A text or reasoning part's text was replaced wholesale. Clients set the
 /// part's text to `text` (not append); it supersedes any live deltas they
 /// accumulated for the same part id.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PartReplaced {
     /// Owning message identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Part identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "part",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub part: ::prost::alloc::string::String,
     /// Full text of the part.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "text",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub text: ::prost::alloc::string::String,
 }
 /// A runtime error was recorded.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ErrorReported {
     /// Message whose turn failed; empty for errors not tied to a message.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Stable machine code (for example `provider_error`).
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "code",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub code: ::prost::alloc::string::String,
     /// Human-readable error text as the engine recorded it.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "errorMessage",
+        default,
+        alias = "error_message",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_message: ::prost::alloc::string::String,
 }
 /// A tool call's execution state changed.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToolStateChanged {
     /// Owning message identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Part identifier of the tool call.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "part",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub part: ::prost::alloc::string::String,
     /// Matching call id (empty on a direct part overwrite).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "callId",
+        default,
+        alias = "call_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub call_id: ::prost::alloc::string::String,
     /// New execution state.
     #[prost(enumeration = "ToolExecutionState", tag = "4")]
+    #[serde(
+        rename = "state",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ToolExecutionState>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::ToolExecutionState>::de"
+    )]
     pub state: i32,
     /// Stable error code when the call failed.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "errorCode",
+        default,
+        alias = "error_code",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_code: ::prost::alloc::string::String,
     /// Error text when the call failed, was denied, or was blocked.
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "errorMessage",
+        default,
+        alias = "error_message",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_message: ::prost::alloc::string::String,
     /// Full parsed arguments as JSON text; set when the call is requested
     /// (`RUNNING`) and replaces the streamed argument fragments.
     #[prost(string, tag = "7")]
+    #[serde(
+        rename = "inputJson",
+        default,
+        alias = "input_json",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub input_json: ::prost::alloc::string::String,
     /// Output as JSON text when the call finished OK (same cap as stored).
     #[prost(string, tag = "8")]
+    #[serde(
+        rename = "outputJson",
+        default,
+        alias = "output_json",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub output_json: ::prost::alloc::string::String,
     /// Wall time in milliseconds when the call finished OK.
     #[prost(uint64, tag = "9")]
+    #[serde(
+        rename = "durationMs",
+        default,
+        alias = "duration_ms",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub duration_ms: u64,
     /// Tool name when known (set on `RUNNING`).
     #[prost(string, tag = "10")]
+    #[serde(
+        rename = "tool",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tool: ::prost::alloc::string::String,
 }
 /// A permission decision is pending.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PermissionRequested {
     /// Pending interaction id; respond via `Interactions.RespondInteraction`.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "request",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub request: ::prost::alloc::string::String,
     /// Interaction summary (title, options, payload).
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "interaction", default, skip_serializing_if = "Option::is_none")]
     pub interaction: ::core::option::Option<Interaction>,
 }
 /// A question is pending.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct QuestionRequested {
     /// Pending interaction id; respond via `Interactions.RespondInteraction`.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "request",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub request: ::prost::alloc::string::String,
     /// Interaction summary (title, options, payload).
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "interaction", default, skip_serializing_if = "Option::is_none")]
     pub interaction: ::core::option::Option<Interaction>,
 }
 /// A pending interaction was resolved.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InteractionResolved {
     /// Resolved interaction id.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "request",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub request: ::prost::alloc::string::String,
 }
 /// The session todo list changed.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TodoUpdated {
     /// Full replacement todo list (the same rows `GetSessionTodo` returns).
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "items",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub items: ::prost::alloc::vec::Vec<TodoItem>,
 }
 /// Billed usage of one provider call. Durable: one per streaming round of an
 /// assistant message, plus side calls (title, summarizer) made for the
 /// session, which carry no `message`.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TokensRecorded {
     /// Assistant message the round belongs to; empty for a side call.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Usage of this one call (not a message sum).
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "usage", default, skip_serializing_if = "Option::is_none")]
     pub usage: ::core::option::Option<TokenUsage>,
     /// Model that served the call (`provider/model`).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "model",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model: ::prost::alloc::string::String,
 }
 /// A compaction folded part of the context behind a summary. Emitted by the
 /// automatic mid-turn strategies and by a manual `CompactSession`.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactionApplied {
     /// Sequence of this compaction record.
     #[prost(uint64, tag = "1")]
+    #[serde(
+        rename = "untilSeq",
+        default,
+        alias = "until_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub until_seq: u64,
     /// Strategy that fired: `native`, `local_summarizer`, `snap_compact`,
     /// `handoff`, or `rewrite` (a manual compaction reports `local_summarizer`).
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "strategy",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub strategy: ::prost::alloc::string::String,
     /// System message carrying the summary (the transcript divider).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Number of messages folded behind the summary.
     #[prost(uint32, tag = "4")]
+    #[serde(
+        rename = "foldedCount",
+        default,
+        alias = "folded_count",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub folded_count: u32,
     /// Whether a client asked for it (`CompactSession`) rather than the
     /// context crossing its threshold.
     #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "manual",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub manual: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionGrantChanged {
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "grant", default, skip_serializing_if = "Option::is_none")]
     pub grant: ::core::option::Option<SessionGrant>,
     #[prost(enumeration = "SessionGrantChange", tag = "2")]
+    #[serde(
+        rename = "change",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::SessionGrantChange>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::SessionGrantChange>::de"
+    )]
     pub change: i32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -4790,21 +7922,45 @@ pub mod events_client {
         }
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct IngestLogRequest {
     /// Which frontend surface emitted the entry (for example `tui`).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "service",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub service: ::prost::alloc::string::String,
     /// Entry severity.
     #[prost(enumeration = "LogLevel", tag = "2")]
+    #[serde(
+        rename = "level",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::LogLevel>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::LogLevel>::de"
+    )]
     pub level: i32,
     /// Entry message text.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "message",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message: ::prost::alloc::string::String,
     /// Structured extras as a JSON object.
     #[prost(message, optional, tag = "4")]
+    #[serde(rename = "extra", default, skip_serializing_if = "Option::is_none")]
     pub extra: ::core::option::Option<crate::protobuf::Struct>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct IngestLogResponse {}
 /// Severity of an ingested log entry.
@@ -4969,57 +8125,135 @@ pub mod logs_client {
     }
 }
 /// Status of one MCP server.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct McpServerStatus {
     /// Server name as configured.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// Connection state.
     #[prost(enumeration = "McpServerState", tag = "2")]
+    #[serde(
+        rename = "state",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::McpServerState>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::McpServerState>::de"
+    )]
     pub state: i32,
     /// Namespaced tools exposed by this server (`mcp__server__tool`).
     #[prost(string, repeated, tag = "3")]
+    #[serde(
+        rename = "tools",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tools: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Human-readable error when state is FAILED.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "error",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error: ::prost::alloc::string::String,
     /// Whether the server requires an OAuth login.
     #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "authRequired",
+        default,
+        alias = "auth_required",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub auth_required: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetMcpStatusRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetMcpStatusResponse {
     /// Status of every configured server.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "servers",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub servers: ::prost::alloc::vec::Vec<McpServerStatus>,
 }
 /// stdio transport: launch a local command.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommandTransport {
     /// Executable to launch.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "command",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub command: ::prost::alloc::string::String,
     /// Arguments passed to the executable.
     #[prost(string, repeated, tag = "2")]
+    #[serde(
+        rename = "args",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub args: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Extra environment variables for the child process.
     #[prost(map = "string, string", tag = "3")]
+    #[serde(
+        rename = "env",
+        default,
+        skip_serializing_if = "::std::collections::HashMap::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub env: ::std::collections::HashMap<
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
 }
 /// HTTP/SSE transport: connect to a URL.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UrlTransport {
     /// Server base URL.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "url",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub url: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -5050,116 +8284,296 @@ pub mod add_mcp_server_request {
         Url(super::UrlTransport),
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConnectMcpRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Server name to connect.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DisconnectMcpRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Server name to disconnect.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StartMcpAuthRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Server name to authenticate.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StartMcpAuthResponse {
     /// Authorization URL the client must open in a browser.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "authorizationUrl",
+        default,
+        alias = "authorization_url",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub authorization_url: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompleteMcpAuthRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Server name completing the flow.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// Authorization code returned by the provider callback.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "code",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub code: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RemoveMcpAuthRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Server name whose credentials should be removed.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct RemoveMcpAuthResponse {}
 /// A named MCP peer supplied by a local client: either a stdio server the
 /// client bridges through a private Unix socket (`socket`), or a remote
 /// server the backend connects to itself (`url`). Exactly one is set.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionMcpPeer {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// Private `/tmp/hya-acp-*/peer-*` socket owned by the daemon user.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "socket",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub socket: ::prost::alloc::string::String,
     /// `http`/`https` endpoint of a remote MCP server.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "url",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub url: ::prost::alloc::string::String,
     /// Remote transport: `http` (Streamable HTTP) or `sse` (HTTP+SSE).
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "transport",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub transport: ::prost::alloc::string::String,
     /// HTTP headers sent with every request to `url`.
     #[prost(message, repeated, tag = "5")]
+    #[serde(
+        rename = "headers",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub headers: ::prost::alloc::vec::Vec<McpHeader>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct McpHeader {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "value",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub value: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OpenMcpSessionRequest {
     /// Existing absolute workspace directory. Ignored with `session`.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "workdir",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub workdir: ::prost::alloc::string::String,
     /// Optional provider/model override. Ignored with `session`.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "model",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "3")]
+    #[serde(
+        rename = "peers",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub peers: ::prost::alloc::vec::Vec<SessionMcpPeer>,
     /// Attach the peers to this existing session instead of creating one.
     /// They replace any peers an earlier stream attached to it.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Create the new session ephemeral (see `CreateSessionRequest.ephemeral`).
     /// Ignored with `session`.
     #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "ephemeral",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub ephemeral: bool,
     /// Create the new session as a temp chat (see
     /// `CreateSessionRequest.temp_chat`). Ignored with `session`.
     #[prost(bool, tag = "6")]
+    #[serde(
+        rename = "tempChat",
+        default,
+        alias = "temp_chat",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub temp_chat: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OpenMcpSessionResponse {
     /// Session id for subsequent Turns, Events and Interactions requests.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
 /// Connection state of an MCP server.
@@ -5507,27 +8921,66 @@ pub mod mcp_client {
     }
 }
 /// One Project.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProjectInfo {
     /// Project identifier (`prj_...`).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Display name.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// Absolute root directories on the backend machine, primary root first.
     /// Never empty.
     #[prost(string, repeated, tag = "4")]
+    #[serde(
+        rename = "roots",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// When the Project was created.
     #[prost(message, optional, tag = "5")]
+    #[serde(
+        rename = "createdAt",
+        default,
+        alias = "created_at",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub created_at: ::core::option::Option<crate::protobuf::Timestamp>,
     /// When the Project was last renamed or its roots replaced.
     #[prost(message, optional, tag = "6")]
+    #[serde(
+        rename = "updatedAt",
+        default,
+        alias = "updated_at",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub updated_at: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Root sessions (not subagent sessions) of the Project that still exist,
     /// archived ones included.
     #[prost(uint32, tag = "7")]
+    #[serde(
+        rename = "sessionCount",
+        default,
+        alias = "session_count",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub session_count: u32,
     /// Whether any unarchived session of the Project is busy with a server
     /// run, engine turn, or native service lease. Archiving removes the
@@ -5535,230 +8988,539 @@ pub struct ProjectInfo {
     /// active session restores its contribution. Live changes arrive as
     /// `projectsUpdated` frames on the global event stream.
     #[prost(bool, tag = "8")]
+    #[serde(
+        rename = "busy",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub busy: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListProjectsRequest {
     /// Standard pagination controls.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListProjectsResponse {
     /// Projects, most recently updated first.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "projects",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub projects: ::prost::alloc::vec::Vec<ProjectInfo>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetCurrentProjectRequest {
     /// Directory scope (absolute). Required: without one the rpc fails with
     /// invalid_argument.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ResolveProjectRequest {
     /// Absolute path to match against every Project's roots.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ResolveProjectResponse {
     /// The Project whose root contains `path`; unset when none does.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "project", default, skip_serializing_if = "Option::is_none")]
     pub project: ::core::option::Option<ProjectInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EnsureProjectForPathRequest {
     /// Absolute working directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EnsureProjectForPathResponse {
     /// The matching or newly created Project.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "project", default, skip_serializing_if = "Option::is_none")]
     pub project: ::core::option::Option<ProjectInfo>,
     /// Whether this call created the Project.
     #[prost(bool, tag = "2")]
+    #[serde(
+        rename = "created",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub created: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateProjectRequest {
     /// Display name (non-empty after trimming).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// Absolute root directories, primary root first (at least one).
     #[prost(string, repeated, tag = "2")]
+    #[serde(
+        rename = "roots",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetProjectRequest {
     /// Project identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "project",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateProjectRequest {
     /// Project identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "project",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project: ::prost::alloc::string::String,
     /// New display name when set.
     #[prost(string, optional, tag = "2")]
+    #[serde(rename = "name", default, skip_serializing_if = "Option::is_none")]
     pub name: ::core::option::Option<::prost::alloc::string::String>,
     /// New root list, primary root first, replacing the whole list; empty
     /// keeps the current roots.
     #[prost(string, repeated, tag = "3")]
+    #[serde(
+        rename = "roots",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub roots: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteProjectRequest {
     /// Project identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "project",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DeleteProjectResponse {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListProjectDirectoriesRequest {
     /// Project identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "project",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListProjectDirectoriesResponse {
     /// The Project's roots, primary root first.
     #[prost(string, repeated, tag = "1")]
+    #[serde(
+        rename = "directories",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directories: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InitProjectGitRequest {
     /// Project identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "project",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct InitProjectGitResponse {
     /// Whether a new repository was initialized (false when one existed).
     #[prost(bool, tag = "1")]
+    #[serde(
+        rename = "initialized",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub initialized: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetVcsStatusRequest {
     /// Directory scope (absolute). Required:
     /// without one the rpc fails with invalid_argument (the backend has no
     /// working directory of its own).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
 }
 /// Repository status snapshot.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct VcsStatus {
     /// Current branch name; empty in detached HEAD.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "branch",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub branch: ::prost::alloc::string::String,
     /// Current HEAD commit hash.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "head",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub head: ::prost::alloc::string::String,
     /// Number of uncommitted changes.
     #[prost(uint32, tag = "3")]
+    #[serde(
+        rename = "dirty",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub dirty: u32,
     /// Commits ahead of the upstream when known.
     #[prost(uint32, tag = "4")]
+    #[serde(
+        rename = "ahead",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub ahead: u32,
     /// Commits behind the upstream when known.
     #[prost(uint32, tag = "5")]
+    #[serde(
+        rename = "behind",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub behind: u32,
     /// Changed files with their status.
     #[prost(message, repeated, tag = "6")]
+    #[serde(
+        rename = "files",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub files: ::prost::alloc::vec::Vec<VcsFileChange>,
 }
 /// One changed file.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct VcsFileChange {
     /// Repository-relative path.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// Change status.
     #[prost(enumeration = "VcsFileStatus", tag = "2")]
+    #[serde(
+        rename = "status",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::VcsFileStatus>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::VcsFileStatus>::de"
+    )]
     pub status: i32,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetVcsDiffRequest {
     /// Directory scope (absolute). Required:
     /// without one the rpc fails with invalid_argument (the backend has no
     /// working directory of its own).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Accepted and ignored: the diff is always git's unified patch
     /// (`git diff HEAD` plus untracked files).
     #[prost(bool, tag = "2")]
+    #[serde(
+        rename = "raw",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub raw: bool,
     /// Restrict to these paths (git pathspecs relative to the scope directory:
     /// a file or a directory prefix); empty diffs everything. Over HTTP repeat
     /// the query key (`?paths=a&paths=b`). A path that is absolute or contains
     /// `..` is `invalid_argument`.
     #[prost(string, repeated, tag = "3")]
+    #[serde(
+        rename = "paths",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub paths: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetVcsDiffResponse {
     /// Diff payload in the requested format.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "diff",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub diff: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ApplyPatchRequest {
     /// Directory scope (absolute). Required:
     /// without one the rpc fails with invalid_argument (the backend has no
     /// working directory of its own).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Unified diff patch to apply.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "patch",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub patch: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ApplyPatchResponse {
     /// Whether the patch applied cleanly.
     #[prost(bool, tag = "1")]
+    #[serde(
+        rename = "applied",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub applied: bool,
     /// Human-readable summary of the applied hunks.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "summary",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub summary: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetProjectTrustRequest {
     /// Absolute directory on the backend.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetProjectTrustResponse {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "canonicalPath",
+        default,
+        alias = "canonical_path",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub canonical_path: ::prost::alloc::string::String,
     /// Empty when undecided (omitted in JSON). Otherwise none, limited, or all.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "trust",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub trust: ::prost::alloc::string::String,
     #[prost(string, repeated, tag = "3")]
+    #[serde(
+        rename = "detectedArtifacts",
+        default,
+        alias = "detected_artifacts",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub detected_artifacts: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetProjectTrustRequest {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// One of none, limited, or all.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "trust",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub trust: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetProjectTrustResponse {
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "canonicalPath",
+        default,
+        alias = "canonical_path",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub canonical_path: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "trust",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub trust: ::prost::alloc::string::String,
 }
 /// Change status of one file.
@@ -6312,131 +10074,324 @@ pub mod project_client {
 }
 /// Session id string (`hysec_...`, `ses_...`, or legacy raw UUID accepted on
 /// input; canonical form on output).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionRef {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
 /// Projection summary of one session.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionInfo {
     /// Canonical session id.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Parent session id when this is a subagent/team child.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "parent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub parent: ::prost::alloc::string::String,
     /// Human-editable title; empty when unset.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "title",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub title: ::prost::alloc::string::String,
     /// Agent name bound to this session.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "agent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent: ::prost::alloc::string::String,
     /// Model the session currently runs on.
     #[prost(message, optional, tag = "5")]
+    #[serde(rename = "model", default, skip_serializing_if = "Option::is_none")]
     pub model: ::core::option::Option<ModelRef>,
     /// Absolute working directory of the session.
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "workdir",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub workdir: ::prost::alloc::string::String,
     /// Whether the session is flagged as background work.
     #[prost(bool, tag = "7")]
+    #[serde(
+        rename = "background",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub background: bool,
     /// When the session was created.
     #[prost(message, optional, tag = "8")]
+    #[serde(
+        rename = "timeCreated",
+        default,
+        alias = "time_created",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub time_created: ::core::option::Option<crate::protobuf::Timestamp>,
     /// When the session projection last changed.
     #[prost(message, optional, tag = "9")]
+    #[serde(
+        rename = "timeUpdated",
+        default,
+        alias = "time_updated",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub time_updated: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Highest event sequence number recorded for this session.
     #[prost(uint64, tag = "10")]
+    #[serde(
+        rename = "lastSeq",
+        default,
+        alias = "last_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub last_seq: u64,
     /// Whether a run currently owns the session's admission slot (derived
     /// from the process run registry, not the durable log).
     #[prost(bool, tag = "11")]
+    #[serde(
+        rename = "busy",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub busy: bool,
     /// Effective permission mode of the session tree. See ListPermissionModes.
     /// The mode is recorded on the root session and inherited by its children.
     /// Older sessions can report the compatibility IDs `manual` and `yolo`.
     #[prost(string, tag = "12")]
+    #[serde(
+        rename = "permissionMode",
+        default,
+        alias = "permission_mode",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub permission_mode: ::prost::alloc::string::String,
     /// Per-bundle extension state folded from `Event::Extension` events,
     /// keyed by bundle id (for example `hya/multi-agent`, `hya/workflow`).
     #[prost(message, optional, tag = "13")]
+    #[serde(rename = "extensions", default, skip_serializing_if = "Option::is_none")]
     pub extensions: ::core::option::Option<crate::protobuf::Struct>,
     /// Billed usage of the session: every provider call made for it (turn
     /// rounds plus title/summarizer side calls), summed. Never decreases
     /// (compaction, revert, and deletion keep billed usage). Unset when none.
     #[prost(message, optional, tag = "14")]
+    #[serde(rename = "usage", default, skip_serializing_if = "Option::is_none")]
     pub usage: ::core::option::Option<TokenUsage>,
     /// Source of a forked session; unset for sessions that are not forks.
     #[prost(message, optional, tag = "15")]
+    #[serde(
+        rename = "forkedFrom",
+        default,
+        alias = "forked_from",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub forked_from: ::core::option::Option<ForkSource>,
     /// Pending revert (`RevertSession`): its messages are hidden from
     /// `ListMessages` until an undo restores them or the next prompt or shell
     /// turn commits the revert. Unset when nothing is pending.
     #[prost(message, optional, tag = "16")]
+    #[serde(rename = "revert", default, skip_serializing_if = "Option::is_none")]
     pub revert: ::core::option::Option<SessionRevert>,
     /// Whether this root session is archived: hidden from `ListSessions`
     /// unless requested. Subagent child sessions are never archived; they
     /// follow their root. Archiving does not cancel a running turn.
     #[prost(bool, tag = "17")]
+    #[serde(
+        rename = "archived",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub archived: bool,
     /// When the session was archived; unset when it is not archived.
     #[prost(message, optional, tag = "18")]
+    #[serde(
+        rename = "archivedAt",
+        default,
+        alias = "archived_at",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub archived_at: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Whether this root session was created `ephemeral` and is still unused
     /// (no message, title, archive, or fork from it yet): the server deletes
     /// it once no client has a `StreamSessionEvents` stream open on it.
     #[prost(bool, tag = "19")]
+    #[serde(
+        rename = "ephemeral",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub ephemeral: bool,
     /// Project the session belongs to (a subagent session carries its root's);
     /// empty for a temporary session or one created before Projects existed.
     /// The id may name a Project that was deleted since.
     #[prost(string, tag = "20")]
+    #[serde(
+        rename = "projectId",
+        default,
+        alias = "project_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project_id: ::prost::alloc::string::String,
     /// Kind of the session: `SESSION_KIND_PROJECT` or `SESSION_KIND_TEMPORARY`.
     #[prost(enumeration = "SessionKind", tag = "21")]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::SessionKind>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::SessionKind>::de"
+    )]
     pub kind: i32,
     /// Effective reasoning effort selected for the current model. Empty means no effort.
     #[prost(string, tag = "22")]
+    #[serde(
+        rename = "effectiveEffort",
+        default,
+        alias = "effective_effort",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub effective_effort: ::prost::alloc::string::String,
     /// Precedence layer that selected effective_effort.
     #[prost(enumeration = "EffortSource", tag = "23")]
+    #[serde(
+        rename = "effortSource",
+        default,
+        alias = "effort_source",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::EffortSource>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::EffortSource>::de"
+    )]
     pub effort_source: i32,
     /// Whether this root session is a temp chat (`CreateSessionRequest.temp_chat`):
     /// the server deletes it, used or not, once no client watches it.
     #[prost(bool, tag = "24")]
+    #[serde(
+        rename = "tempChat",
+        default,
+        alias = "temp_chat",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub temp_chat: bool,
     /// The session tree is still using an older selection of stateless bundles.
     #[prost(bool, tag = "25")]
+    #[serde(
+        rename = "bundlesOutdated",
+        default,
+        alias = "bundles_outdated",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundles_outdated: bool,
 }
 /// Where a forked session came from.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ForkSource {
     /// Source session id.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Source user message the fork was cut before (the fork holds the
     /// messages strictly before it); empty for a head fork.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "messageId",
+        default,
+        alias = "message_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message_id: ::prost::alloc::string::String,
 }
 /// A pending revert of a session.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionRevert {
     /// The reverted user message (the first hidden message).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "messageId",
+        default,
+        alias = "message_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message_id: ::prost::alloc::string::String,
     /// Text of that user message, e.g. to put it back in the composer.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "text",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub text: ::prost::alloc::string::String,
     /// Number of hidden messages (the reverted message and every later one).
     #[prost(uint32, tag = "3")]
+    #[serde(
+        rename = "hiddenMessages",
+        default,
+        alias = "hidden_messages",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub hidden_messages: u32,
     /// Files the revert restored, each as the revert left it.
     #[prost(message, repeated, tag = "4")]
+    #[serde(
+        rename = "files",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub files: ::prost::alloc::vec::Vec<RevertedFile>,
 }
 /// Where a new root session works is chosen by the client (ADR-0024):
@@ -6458,29 +10413,62 @@ pub struct SessionRevert {
 /// `project_id` and `kind` must be unset (`invalid_argument`); `workdir`
 /// defaults to the parent's. `workdir` must be absolute without `..`
 /// components.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateSessionRequest {
     /// Agent name or catalog id to bind as the session's default agent.
     /// Empty: the server's default agent (config `default_agent`, else the
     /// built-in agent).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "agent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent: ::prost::alloc::string::String,
     /// Model reference the session starts on (`provider/model\[#variant\]`).
     /// Empty: that agent's effective model.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "model",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model: ::prost::alloc::string::String,
     /// Absolute workdir for tools and relative paths in this session; see the
     /// rules above.
     #[prost(string, optional, tag = "3")]
+    #[serde(rename = "workdir", default, skip_serializing_if = "Option::is_none")]
     pub workdir: ::core::option::Option<::prost::alloc::string::String>,
     /// When set, marks the new session as a child of this parent id.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "parent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub parent: ::prost::alloc::string::String,
     /// When true, run the directory initialization turn after creation.
     #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "initialize",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub initialize: bool,
     /// Initial title; empty lets the backend derive one.
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "title",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub title: ::prost::alloc::string::String,
     /// Create the session ephemeral: the server deletes it while it is still
     /// unused (no message, title, archive, or fork from it) once no client has
@@ -6488,12 +10476,32 @@ pub struct CreateSessionRequest {
     /// sessions a client opens before the user asked for one (the TUI's
     /// session on connect). Ignored with `parent` or `title` set.
     #[prost(bool, tag = "7")]
+    #[serde(
+        rename = "ephemeral",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub ephemeral: bool,
     /// Project of the new root session.
     #[prost(string, tag = "8")]
+    #[serde(
+        rename = "projectId",
+        default,
+        alias = "project_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project_id: ::prost::alloc::string::String,
     /// Kind of the new root session; unset means `SESSION_KIND_PROJECT`.
     #[prost(enumeration = "SessionKind", tag = "9")]
+    #[serde(
+        rename = "kind",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::SessionKind>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::SessionKind>::de"
+    )]
     pub kind: i32,
     /// Create a temp chat: a root session the server deletes, used or not,
     /// once no client has a `StreamSessionEvents` stream open on it (after the
@@ -6504,64 +10512,133 @@ pub struct CreateSessionRequest {
     /// `workdir`; no scratch directory). Ignored with `parent`; `title` and
     /// `ephemeral` do not keep it. A fork of a temp chat is an ordinary session.
     #[prost(bool, tag = "10")]
+    #[serde(
+        rename = "tempChat",
+        default,
+        alias = "temp_chat",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub temp_chat: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateSessionResponse {
     /// Projection summary of the new session.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "session", default, skip_serializing_if = "Option::is_none")]
     pub session: ::core::option::Option<SessionInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetSessionRequest {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSessionsRequest {
     /// Restrict to direct children of this session id when non-empty.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "parent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub parent: ::prost::alloc::string::String,
     /// Standard pagination controls.
     #[prost(message, optional, tag = "3")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageRequest>,
     /// Also list archived root sessions (default: they are left out).
     #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "includeArchived",
+        default,
+        alias = "include_archived",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub include_archived: bool,
     /// List only archived root sessions (implies `include_archived`).
     #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "archivedOnly",
+        default,
+        alias = "archived_only",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub archived_only: bool,
     /// Restrict to the sessions (root and subagent) of this Project when
     /// non-empty; an id that names no Project lists nothing.
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "projectId",
+        default,
+        alias = "project_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project_id: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSessionsResponse {
     /// Session summaries in reverse-creation order.
     #[prost(message, repeated, tag = "1")]
+    #[serde(
+        rename = "sessions",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub sessions: ::prost::alloc::vec::Vec<SessionInfo>,
     /// Pagination outcome.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "page", default, skip_serializing_if = "Option::is_none")]
     pub page: ::core::option::Option<PageInfo>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateSessionRequest {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// New title when set.
     #[prost(string, optional, tag = "2")]
+    #[serde(rename = "title", default, skip_serializing_if = "Option::is_none")]
     pub title: ::core::option::Option<::prost::alloc::string::String>,
     /// New model reference string when set.
     #[prost(string, optional, tag = "3")]
+    #[serde(rename = "model", default, skip_serializing_if = "Option::is_none")]
     pub model: ::core::option::Option<::prost::alloc::string::String>,
     /// New agent name when set.
     #[prost(string, optional, tag = "4")]
+    #[serde(rename = "agent", default, skip_serializing_if = "Option::is_none")]
     pub agent: ::core::option::Option<::prost::alloc::string::String>,
     /// New background flag when set.
     #[prost(bool, optional, tag = "5")]
+    #[serde(rename = "background", default, skip_serializing_if = "Option::is_none")]
     pub background: ::core::option::Option<bool>,
     /// New permission mode for the whole session tree. Accepts the IDs from
     /// `ListPermissionModes` and the compatibility IDs `manual` and `yolo`.
@@ -6569,6 +10646,12 @@ pub struct UpdateSessionRequest {
     /// Switching to `yolo` also allows (once) every pending permission ask of
     /// the tree.
     #[prost(string, optional, tag = "6")]
+    #[serde(
+        rename = "permissionMode",
+        default,
+        alias = "permission_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub permission_mode: ::core::option::Option<::prost::alloc::string::String>,
     /// Archive (`true`) or unarchive (`false`) a root session when set.
     /// Idempotent: archiving an archived session keeps its first `archived_at`.
@@ -6576,104 +10659,235 @@ pub struct UpdateSessionRequest {
     /// one is a no-op. Archiving does not cancel a running turn. A new prompt,
     /// command, or shell turn unarchives the session implicitly.
     #[prost(bool, optional, tag = "7")]
+    #[serde(rename = "archived", default, skip_serializing_if = "Option::is_none")]
     pub archived: ::core::option::Option<bool>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteSessionRequest {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DeleteSessionResponse {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ForkSessionRequest {
     /// Session identifier to fork from.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Copy the messages whose start was recorded at or before this sequence
     /// number; 0 forks at the current head. Ignored when `message_id` is set.
     #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "untilSeq",
+        default,
+        alias = "until_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub until_seq: u64,
     /// Fork before this user message of the source: the new session holds
     /// every message strictly before it. Empty forks at `until_seq` (or the
     /// head). A message that is not a visible user message of the source is
     /// `invalid_argument` (not a user message) or `not_found`.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "messageId",
+        default,
+        alias = "message_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message_id: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ForkSessionResponse {
     /// Projection summary of the forked session.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "session", default, skip_serializing_if = "Option::is_none")]
     pub session: ::core::option::Option<SessionInfo>,
     /// Text of the user message the fork was cut before (`message_id`), e.g.
     /// to prefill the composer; empty for a head or `until_seq` fork.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "promptText",
+        default,
+        alias = "prompt_text",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub prompt_text: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactSessionRequest {
     /// Session identifier to compact.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Deprecated and ignored: a manual compaction always folds the whole
     /// transcript at the head. The response's `compacted_until_seq` reports
     /// the watermark actually reached.
     #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "untilSeq",
+        default,
+        alias = "until_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub until_seq: u64,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactSessionResponse {
     /// Watermark the context was compacted up to.
     #[prost(uint64, tag = "1")]
+    #[serde(
+        rename = "compactedUntilSeq",
+        default,
+        alias = "compacted_until_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub compacted_until_seq: u64,
     /// Compaction strategy that ran, the same name the recorded
     /// `CompactionApplied.strategy` carries. A manual compaction is always
     /// `local_summarizer`.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "strategy",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub strategy: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SummarizeSessionRequest {
     /// Session identifier to summarize.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SummarizeSessionResponse {
     /// Id of the generated summary message.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "summaryMessage",
+        default,
+        alias = "summary_message",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub summary_message: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RefreshSessionContextRequest {
     /// Session whose recorded initial context is re-recorded.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct RefreshSessionContextResponse {
     /// True when a recorded context was discarded and the next turn records
     /// it anew; false when the session has not recorded one yet (its first
     /// turn reads the files as they are anyway).
     #[prost(bool, tag = "1")]
+    #[serde(
+        rename = "pending",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub pending: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RevertSessionRequest {
     /// Session identifier to revert.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Deprecated: sequence targets are not supported; a nonzero value is
     /// `invalid_argument`. Use `message_id`.
     #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "untilSeq",
+        default,
+        alias = "until_seq",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub until_seq: u64,
     /// When true, undo the pending revert (`/redo`): the hidden messages come
     /// back and the files are written back to their state before the revert.
     /// `invalid_argument` when no revert is pending (none, or committed by a
     /// later prompt).
     #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "undo",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub undo: bool,
     /// User message to revert to (it and every later message are hidden).
     /// Empty reverts the last visible user message (`/undo`); repeating it
@@ -6681,16 +10895,32 @@ pub struct RevertSessionRequest {
     /// session, `invalid_argument` when it is not a user message or already
     /// reverted.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "messageId",
+        default,
+        alias = "message_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub message_id: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RevertSessionResponse {
     /// Projection summary after the revert (`revert` set after a revert,
     /// unset after an undo).
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "session", default, skip_serializing_if = "Option::is_none")]
     pub session: ::core::option::Option<SessionInfo>,
     /// Files this call wrote (or could not restore).
     #[prost(message, repeated, tag = "2")]
+    #[serde(
+        rename = "files",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub files: ::prost::alloc::vec::Vec<RevertedFile>,
 }
 /// Source of a session's effective reasoning effort.
@@ -7150,248 +11380,625 @@ pub mod session_client {
         }
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct GetHealthRequest {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetHealthResponse {
     /// Always `true` when the endpoint answers successfully.
     #[prost(bool, tag = "1")]
+    #[serde(
+        rename = "ok",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub ok: bool,
     /// Backend aggregate release version.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "version",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub version: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLocationRequest {
     /// Directory scope (absolute), echoed in `LocationInfo.directory`.
     /// Optional: empty answers an empty `directory`.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
 }
 /// Where this backend runs and which directory it serves.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LocationInfo {
     /// The request's directory scope, empty when it named none: the backend
     /// has no working directory of its own.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Hostname of the machine running the backend.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "hostname",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub hostname: ::prost::alloc::string::String,
     /// OS process id of the backend.
     #[prost(uint32, tag = "3")]
+    #[serde(
+        rename = "pid",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub pid: u32,
     /// Backend aggregate release version.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "version",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub version: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetConfigRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetConfigResponse {
     /// Effective merged configuration as a JSON object.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "values", default, skip_serializing_if = "Option::is_none")]
     pub values: ::core::option::Option<crate::protobuf::Struct>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateConfigRequest {
     /// Ignored: this rpc does not depend on a directory.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// JSON object deep-merged into the stored config.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "patch", default, skip_serializing_if = "Option::is_none")]
     pub patch: ::core::option::Option<crate::protobuf::Struct>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetBootstrapRequest {
     /// Directory scope (absolute). Optional:
     /// empty lists the global view (no project sources).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
 }
 /// One-round-trip startup snapshot for frontends.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Bootstrap {
     /// Process identity (directory, hostname, pid, version).
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "location", default, skip_serializing_if = "Option::is_none")]
     pub location: ::core::option::Option<LocationInfo>,
     /// Effective runtime configuration for the directory.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "config", default, skip_serializing_if = "Option::is_none")]
     pub config: ::core::option::Option<crate::protobuf::Struct>,
     /// Available agents bound to this directory.
     #[prost(message, repeated, tag = "3")]
+    #[serde(
+        rename = "agents",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agents: ::prost::alloc::vec::Vec<AgentSummary>,
     /// Available models across providers.
     #[prost(message, repeated, tag = "4")]
+    #[serde(
+        rename = "models",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub models: ::prost::alloc::vec::Vec<ModelSummary>,
     /// Provider catalog with per-provider auth status.
     #[prost(message, repeated, tag = "5")]
+    #[serde(
+        rename = "providers",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub providers: ::prost::alloc::vec::Vec<ProviderSummary>,
     /// Slash-command catalog.
     #[prost(message, repeated, tag = "6")]
+    #[serde(
+        rename = "commands",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub commands: ::prost::alloc::vec::Vec<CommandSummary>,
     /// Skill catalog.
     #[prost(message, repeated, tag = "7")]
+    #[serde(
+        rename = "skills",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub skills: ::prost::alloc::vec::Vec<SkillSummary>,
     /// Tool catalog including hidden aliases for completion UIs.
     #[prost(message, repeated, tag = "8")]
+    #[serde(
+        rename = "tools",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tools: ::prost::alloc::vec::Vec<ToolSummary>,
     /// Pending permission/question requests across sessions.
     #[prost(message, repeated, tag = "9")]
+    #[serde(
+        rename = "interactions",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub interactions: ::prost::alloc::vec::Vec<Interaction>,
     /// Saved permission rules.
     #[prost(message, repeated, tag = "10")]
+    #[serde(
+        rename = "savedRules",
+        default,
+        alias = "saved_rules",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub saved_rules: ::prost::alloc::vec::Vec<SavedRule>,
     /// Cursor for the session list; fetch sessions with `Session.List`.
     #[prost(string, tag = "12")]
+    #[serde(
+        rename = "sessionsCursor",
+        default,
+        alias = "sessions_cursor",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub sessions_cursor: ::prost::alloc::string::String,
     /// `AGENTS.md` files a full-mode session in this directory reads into its
     /// initial context, parent first (from the directory up to `$HOME`).
     /// Empty without a directory scope and with `hya server run --pure`.
     #[prost(message, repeated, tag = "13")]
+    #[serde(
+        rename = "contextFiles",
+        default,
+        alias = "context_files",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub context_files: ::prost::alloc::vec::Vec<ContextFile>,
 }
 /// One context file (`AGENTS.md`) of `Bootstrap.context_files`.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ContextFile {
     /// Absolute path on the backend machine.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
     /// `project` (in the directory itself), `parent` (an ancestor directory),
     /// or `user` (`$HOME/AGENTS.md`).
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "scope",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub scope: ::prost::alloc::string::String,
     /// File size in bytes.
     #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "bytes",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub bytes: u64,
 }
 /// Request for one-round-trip TUI startup hydration.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HydrateTuiRequest {
     /// Absolute working directory on the backend machine; empty for remote or
     /// global startup.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Whether the frontend is connecting in remote mode (skips local trust
     /// enforcement and automatic project ensure).
     #[prost(bool, tag = "2")]
+    #[serde(
+        rename = "remote",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub remote: bool,
     /// Explicit session identifier to open (`--session <id>`).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Explicit session identifier to resume (`--resume <id>`).
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "resumeSession",
+        default,
+        alias = "resume_session",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub resume_session: ::prost::alloc::string::String,
     /// Whether `--resume` picker mode is active (do not auto-select or
     /// auto-create an initial session).
     #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "resumePicker",
+        default,
+        alias = "resume_picker",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub resume_picker: bool,
     /// Whether `--continue` was passed (select newest non-archived root
     /// session of the active project).
     #[prost(bool, tag = "6")]
+    #[serde(
+        rename = "continueSession",
+        default,
+        alias = "continue_session",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub continue_session: bool,
     /// Maximum trailing messages to include for `initial_session` (0 defaults
     /// to 50; clamped to 500).
     #[prost(uint32, tag = "7")]
+    #[serde(
+        rename = "tailMessages",
+        default,
+        alias = "tail_messages",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub tail_messages: u32,
     /// Known TUI extension prepared digests (64-character lowercase hex);
     /// matching descriptors omit `files` and set `cached = true`.
     #[prost(string, repeated, tag = "8")]
+    #[serde(
+        rename = "knownExtensions",
+        default,
+        alias = "known_extensions",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub known_extensions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// When true, `!remote`, and the directory is trusted, ensure a Project
     /// exists for `directory`.
     #[prost(bool, tag = "9")]
+    #[serde(
+        rename = "ensureProject",
+        default,
+        alias = "ensure_project",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub ensure_project: bool,
     /// When true, `!remote`, trusted, `!resume_picker`, `!continue_session`,
     /// and no session was selected, create an initial ephemeral session in the
     /// active project so cold startup finishes in one round trip.
     #[prost(bool, tag = "10")]
+    #[serde(
+        rename = "createEphemeralIfNone",
+        default,
+        alias = "create_ephemeral_if_none",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub create_ephemeral_if_none: bool,
     /// When true, unarchive `initial_session` if it was selected as an
     /// archived prior session to resume.
     #[prost(bool, tag = "11")]
+    #[serde(
+        rename = "unarchiveInitial",
+        default,
+        alias = "unarchive_initial",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub unarchive_initial: bool,
 }
 /// One-round-trip TUI startup hydration snapshot.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HydrateTuiResponse {
     /// Process identity (directory, hostname, pid, version); always populated.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "location", default, skip_serializing_if = "Option::is_none")]
     pub location: ::core::option::Option<LocationInfo>,
     /// Whether the requested local directory (and any enclosing project's
     /// roots) is trusted. Always true for `remote = true` or empty `directory`.
     /// When false, project-scoped catalogs and sessions are omitted and `trust`
     /// holds the entries to prompt or report on.
     #[prost(bool, tag = "2")]
+    #[serde(
+        rename = "trusted",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub trusted: bool,
     /// Resolved project for `directory` (or ensured project when trusted).
     #[prost(message, optional, tag = "3")]
+    #[serde(
+        rename = "activeProject",
+        default,
+        alias = "active_project",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub active_project: ::core::option::Option<ProjectInfo>,
     /// Whether `ensure_project` created `active_project` during this call.
     #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "projectCreated",
+        default,
+        alias = "project_created",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub project_created: bool,
     /// Project trust views for `\[directory, ...resolved_project.roots\]`
     /// (deduplicated by canonical path).
     #[prost(message, repeated, tag = "5")]
+    #[serde(
+        rename = "trust",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub trust: ::prost::alloc::vec::Vec<GetProjectTrustResponse>,
     /// Full scoped bootstrap snapshot (populated when `trusted = true`).
     #[prost(message, optional, tag = "6")]
+    #[serde(rename = "bootstrap", default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: ::core::option::Option<Bootstrap>,
     /// Non-archived projects, most recently updated first.
     #[prost(message, repeated, tag = "7")]
+    #[serde(
+        rename = "projects",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub projects: ::prost::alloc::vec::Vec<ProjectInfo>,
     /// Registered provider protocols (same as `ListProvidersResponse.protocols`).
     #[prost(message, repeated, tag = "8")]
+    #[serde(
+        rename = "protocols",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub protocols: ::prost::alloc::vec::Vec<ProviderProtocol>,
     /// Permission modes for the active scope (or `initial_session` when set).
     #[prost(message, repeated, tag = "9")]
+    #[serde(
+        rename = "permissionModes",
+        default,
+        alias = "permission_modes",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub permission_modes: ::prost::alloc::vec::Vec<PermissionModeSummary>,
     /// Slash-command catalog diagnostics for the active scope.
     #[prost(message, repeated, tag = "10")]
+    #[serde(
+        rename = "commandDiagnostics",
+        default,
+        alias = "command_diagnostics",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub command_diagnostics: ::prost::alloc::vec::Vec<CatalogDiagnostic>,
     /// Skill catalog diagnostics for the active scope.
     #[prost(message, repeated, tag = "11")]
+    #[serde(
+        rename = "skillDiagnostics",
+        default,
+        alias = "skill_diagnostics",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub skill_diagnostics: ::prost::alloc::vec::Vec<CatalogDiagnostic>,
     /// Non-archived sessions list.
     #[prost(message, repeated, tag = "12")]
+    #[serde(
+        rename = "sessions",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub sessions: ::prost::alloc::vec::Vec<SessionInfo>,
     /// Selected or newly created initial session, if any.
     #[prost(message, optional, tag = "13")]
+    #[serde(
+        rename = "initialSession",
+        default,
+        alias = "initial_session",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub initial_session: ::core::option::Option<SessionInfo>,
     /// Whether `initial_session` was freshly created as an ephemeral session.
     #[prost(bool, tag = "14")]
+    #[serde(
+        rename = "initialSessionCreated",
+        default,
+        alias = "initial_session_created",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub initial_session_created: bool,
     /// Whether `initial_session` was resumed from an existing prior or explicit
     /// session.
     #[prost(bool, tag = "15")]
+    #[serde(
+        rename = "initialSessionResumed",
+        default,
+        alias = "initial_session_resumed",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub initial_session_resumed: bool,
     /// Diagnostic notice when an explicit `session`, `resume_session`, or
     /// `continue_session` target was not found.
     #[prost(string, tag = "16")]
+    #[serde(
+        rename = "initialSessionMissing",
+        default,
+        alias = "initial_session_missing",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub initial_session_missing: ::prost::alloc::string::String,
     /// Trailing messages of `initial_session` in append order.
     #[prost(message, repeated, tag = "17")]
+    #[serde(
+        rename = "initialMessages",
+        default,
+        alias = "initial_messages",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub initial_messages: ::prost::alloc::vec::Vec<MessageInfo>,
     /// Whether `initial_session` has older messages preceding
     /// `initial_messages\[0\]`.
     #[prost(bool, tag = "18")]
+    #[serde(
+        rename = "hasOlderMessages",
+        default,
+        alias = "has_older_messages",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub has_older_messages: bool,
     /// Opaque `before` cursor for `Messages.ListMessages` to load the page
     /// preceding `initial_messages`.
     #[prost(string, tag = "19")]
+    #[serde(
+        rename = "olderMessagesCursor",
+        default,
+        alias = "older_messages_cursor",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub older_messages_cursor: ::prost::alloc::string::String,
     /// Todo list projection of `initial_session`.
     #[prost(message, optional, tag = "20")]
+    #[serde(
+        rename = "initialTodos",
+        default,
+        alias = "initial_todos",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub initial_todos: ::core::option::Option<TodoList>,
     /// Verified TUI extension descriptors for the active scope.
     #[prost(message, repeated, tag = "21")]
+    #[serde(
+        rename = "tuiExtensions",
+        default,
+        alias = "tui_extensions",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub tui_extensions: ::prost::alloc::vec::Vec<TuiExtensionDescriptor>,
     /// Bundle inventory for the active scope.
     #[prost(message, repeated, tag = "22")]
+    #[serde(
+        rename = "bundles",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub bundles: ::prost::alloc::vec::Vec<BundleSummary>,
 }
 /// Generated client implementations.
@@ -7645,97 +12252,237 @@ pub mod process_client {
     }
 }
 /// State snapshot of one PTY session.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PtySession {
     /// PTY session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Shell binary the session runs.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "shell",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub shell: ::prost::alloc::string::String,
     /// Current terminal width in columns.
     #[prost(uint32, tag = "3")]
+    #[serde(
+        rename = "cols",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub cols: u32,
     /// Current terminal height in rows.
     #[prost(uint32, tag = "4")]
+    #[serde(
+        rename = "rows",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub rows: u32,
     /// Working directory the session started in.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "cwd",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub cwd: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ListShellsRequest {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListShellsResponse {
     /// Absolute paths of available shell binaries.
     #[prost(string, repeated, tag = "1")]
+    #[serde(
+        rename = "shells",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub shells: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreatePtyRequest {
     /// Directory scope (absolute). Required
     /// when `cwd` is empty: without either the rpc fails with invalid_argument.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "directory",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub directory: ::prost::alloc::string::String,
     /// Shell binary name or path; empty picks the default shell.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "shell",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub shell: ::prost::alloc::string::String,
     /// Initial terminal width in columns.
     #[prost(uint32, tag = "3")]
+    #[serde(
+        rename = "cols",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub cols: u32,
     /// Initial terminal height in rows.
     #[prost(uint32, tag = "4")]
+    #[serde(
+        rename = "rows",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub rows: u32,
     /// Absolute working directory for the shell; defaults to the scope
     /// directory.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "cwd",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub cwd: ::prost::alloc::string::String,
     /// Extra environment variables for the shell process.
     #[prost(map = "string, string", tag = "6")]
+    #[serde(
+        rename = "env",
+        default,
+        skip_serializing_if = "::std::collections::HashMap::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub env: ::std::collections::HashMap<
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetPtyRequest {
     /// PTY session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdatePtyRequest {
     /// PTY session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// New terminal width in columns when resizing.
     #[prost(uint32, optional, tag = "2")]
+    #[serde(
+        rename = "cols",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::protojson::de_opt_num"
+    )]
     pub cols: ::core::option::Option<u32>,
     /// New terminal height in rows when resizing.
     #[prost(uint32, optional, tag = "3")]
+    #[serde(
+        rename = "rows",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::protojson::de_opt_num"
+    )]
     pub rows: ::core::option::Option<u32>,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeletePtyRequest {
     /// PTY session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DeletePtyResponse {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateConnectTokenRequest {
     /// PTY session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateConnectTokenResponse {
     /// One-time connection token.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "token",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub token: ::prost::alloc::string::String,
     /// WebSocket URL to connect to with the token.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "url",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub url: ::prost::alloc::string::String,
 }
 /// Client-to-server terminal frame.
@@ -7770,59 +12517,142 @@ pub mod pty_client_frame {
     }
 }
 /// One file uploaded from the browser.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PtyUpload {
     /// Client-chosen id, echoed in the answer.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// File name as the browser reported it; the host sanitizes it.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// MIME type the browser reported; may be empty.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "mime",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub mime: ::prost::alloc::string::String,
     /// File bytes.
     #[prost(bytes = "vec", tag = "4")]
+    #[serde(
+        rename = "data",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::protojson::ser_bytes",
+        deserialize_with = "crate::protojson::de_bytes"
+    )]
     pub data: ::prost::alloc::vec::Vec<u8>,
 }
 /// An upload stored on the host.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PtyUploaded {
     /// The `PtyUpload.id` it answers.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Absolute path of the stored file on the host machine.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
 }
 /// An upload the host refused.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PtyUploadFailed {
     /// The `PtyUpload.id` it answers.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Why, for the user.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "reason",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub reason: ::prost::alloc::string::String,
 }
 /// Session attachment envelope for the gRPC terminal stream.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PtyAttach {
     /// PTY session identifier to attach.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Optional one-time connect token.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "token",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub token: ::prost::alloc::string::String,
 }
 /// Terminal resize request.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct PtyResize {
     /// New width in columns.
     #[prost(uint32, tag = "1")]
+    #[serde(
+        rename = "cols",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub cols: u32,
     /// New height in rows.
     #[prost(uint32, tag = "2")]
+    #[serde(
+        rename = "rows",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub rows: u32,
 }
 /// Server-to-client terminal frame.
@@ -8112,87 +12942,215 @@ pub mod pty_client {
         }
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConnectRelayRequest {
     /// The relay's public URL: `<https://host[:port][/prefix]`> (TLS to the
     /// first hop) or `<http://…`> (plaintext, LAN/tailnet/dev). The same forms
     /// with `hya://` and `hya+insecure://` are accepted.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "proxyUrl",
+        default,
+        alias = "proxy_url",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub proxy_url: ::prost::alloc::string::String,
     /// Relay binding: `auto` (default when empty), `grpc`, or `ws`. Also the
     /// link's `t=` hint.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "transport",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub transport: ::prost::alloc::string::String,
     /// A PEM file of extra trusted CA certificates (private CAs). Optional.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "extraCaPath",
+        default,
+        alias = "extra_ca_path",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub extra_ca_path: ::prost::alloc::string::String,
     /// Use a throwaway identity for this connection instead of the database's
     /// identity file: the link dies with the connection.
     #[prost(bool, tag = "4")]
+    #[serde(
+        rename = "ephemeral",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub ephemeral: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConnectRelayResponse {
     /// The connector's state right after starting.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "status", default, skip_serializing_if = "Option::is_none")]
     pub status: ::core::option::Option<RelayStatus>,
     /// The full relay link (secret).
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "link",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub link: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DisconnectRelayRequest {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct GetRelayStatusRequest {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct GetRelayLinkRequest {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct RotateRelayKeyRequest {}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RelayStatus {
     /// Connector state.
     #[prost(enumeration = "RelayState", tag = "1")]
+    #[serde(
+        rename = "state",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::RelayState>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::RelayState>::de"
+    )]
     pub state: i32,
     /// The relay's public URL (`<https://host[:port][/prefix]`>), empty while
     /// disconnected.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "proxy",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub proxy: ::prost::alloc::string::String,
     /// The room this backend owns on the relay (26 base32 characters).
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "roomId",
+        default,
+        alias = "room_id",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub room_id: ::prost::alloc::string::String,
     /// The link without its secret part: `hya\[+insecure\]://host[:port][/prefix]/<room>`.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "redactedLink",
+        default,
+        alias = "redacted_link",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub redacted_link: ::prost::alloc::string::String,
     /// The configured binding: `auto`, `grpc`, or `ws`.
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "transport",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub transport: ::prost::alloc::string::String,
     /// The binding in use (`grpc` or `ws`), empty before the first
     /// negotiation.
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "binding",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub binding: ::prost::alloc::string::String,
     /// Why that binding: pinned, gRPC works, or why gRPC failed.
     #[prost(string, tag = "7")]
+    #[serde(
+        rename = "bindingReason",
+        default,
+        alias = "binding_reason",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub binding_reason: ::prost::alloc::string::String,
     /// The last connection or registration failure, empty after success.
     #[prost(string, tag = "8")]
+    #[serde(
+        rename = "lastError",
+        default,
+        alias = "last_error",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub last_error: ::prost::alloc::string::String,
     /// When the room was registered (unset unless connected).
     #[prost(message, optional, tag = "9")]
+    #[serde(
+        rename = "connectedSince",
+        default,
+        alias = "connected_since",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub connected_since: ::core::option::Option<crate::protobuf::Timestamp>,
     /// Relay streams (client connections) currently served.
     #[prost(uint32, tag = "10")]
+    #[serde(
+        rename = "activeStreams",
+        default,
+        alias = "active_streams",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub active_streams: u32,
     /// Whether the identity is a throwaway one (no identity file).
     #[prost(bool, tag = "11")]
+    #[serde(
+        rename = "ephemeral",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub ephemeral: bool,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RelayLinkResponse {
     /// The full relay link (secret); empty while not connected.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "link",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub link: ::prost::alloc::string::String,
     /// The connector's state.
     #[prost(message, optional, tag = "2")]
+    #[serde(rename = "status", default, skip_serializing_if = "Option::is_none")]
     pub status: ::core::option::Option<RelayStatus>,
 }
 /// The host connector's state.
@@ -8478,10 +13436,18 @@ pub mod relay_control_client {
     }
 }
 /// A plain user prompt turn.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PromptTurn {
     /// User text recorded as the next user message.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "text",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub text: ::prost::alloc::string::String,
     /// Images sent to the model with the text (at most 10 MiB each and 20 MiB
     /// per turn). Recorded atomically with the user message; listed back as
@@ -8489,42 +13455,101 @@ pub struct PromptTurn {
     /// model that declares no image input, fails the call with
     /// `invalid_argument` and admits nothing.
     #[prost(message, repeated, tag = "2")]
+    #[serde(
+        rename = "attachments",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub attachments: ::prost::alloc::vec::Vec<PromptAttachment>,
 }
 /// One image attached to a prompt turn.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PromptAttachment {
     /// File name shown in the transcript and sent to the model (required).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "name",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub name: ::prost::alloc::string::String,
     /// MIME type: `image/png`, `image/jpeg`, `image/gif`, or `image/webp`.
     /// Empty lets the server detect it from the bytes; when set it must match
     /// them.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "mime",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub mime: ::prost::alloc::string::String,
     /// The image bytes (standard base64 in protojson).
     #[prost(bytes = "vec", tag = "3")]
+    #[serde(
+        rename = "data",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::protojson::ser_bytes",
+        deserialize_with = "crate::protojson::de_bytes"
+    )]
     pub data: ::prost::alloc::vec::Vec<u8>,
     /// Where the client read the file from; recorded for display only, never
     /// read by the server.
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "path",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub path: ::prost::alloc::string::String,
 }
 /// A slash-command turn.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommandTurn {
     /// Command name without the leading `/` (for example `compact`).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "command",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub command: ::prost::alloc::string::String,
     /// Raw argument string after the command name.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "arguments",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub arguments: ::prost::alloc::string::String,
     /// Full composed text to store when the client already rendered the
     /// message body; empty lets the backend compose it.
     #[prost(string, tag = "3")]
+    #[serde(
+        rename = "text",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub text: ::prost::alloc::string::String,
     /// Model override for this turn (`provider/model\[#variant\]`).
     #[prost(string, tag = "4")]
+    #[serde(
+        rename = "model",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub model: ::prost::alloc::string::String,
 }
 /// A synthetic shell turn, the `!` command: the bundle that claims it
@@ -8534,16 +13559,31 @@ pub struct CommandTurn {
 /// in any mode (approved once); an explicit Deny rule still blocks it, a
 /// `tool.execute.before` hook can still veto it, and a directory outside the
 /// working directory still asks.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ShellTurn {
     /// Shell command line to execute.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "command",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub command: ::prost::alloc::string::String,
     /// Unused: the turn runs under the session's agent and records none.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "agent",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub agent: ::prost::alloc::string::String,
     /// Client model selection retained for session continuity.
     #[prost(message, optional, tag = "3")]
+    #[serde(rename = "model", default, skip_serializing_if = "Option::is_none")]
     pub model: ::core::option::Option<ModelRef>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -8571,10 +13611,13 @@ pub mod create_turn_request {
         Shell(super::ShellTurn),
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreateTurnResponse {
     /// Handle for the admitted turn.
     #[prost(message, optional, tag = "1")]
+    #[serde(rename = "turn", default, skip_serializing_if = "Option::is_none")]
     pub turn: ::core::option::Option<TurnInfo>,
 }
 /// Projection snapshot of one admitted turn. For prompt and command turns
@@ -8583,61 +13626,160 @@ pub struct CreateTurnResponse {
 /// (`messageStarted` with `ROLE_ASSISTANT`). For shell turns it is the id of
 /// the synthetic assistant message. Slash commands intercepted by workflow
 /// features return an empty id.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TurnInfo {
     /// Turn identifier (user message id for prompt/command turns).
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "id",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub id: ::prost::alloc::string::String,
     /// Owning session identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Current lifecycle state.
     #[prost(enumeration = "TurnState", tag = "3")]
+    #[serde(
+        rename = "state",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::TurnState>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::TurnState>::de"
+    )]
     pub state: i32,
     /// Terminal finish reason once state is FINISHED.
     #[prost(enumeration = "FinishReason", tag = "4")]
+    #[serde(
+        rename = "finish",
+        default,
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::FinishReason>::ser",
+        deserialize_with = "crate::protojson::EnumField::<crate::v2::FinishReason>::de"
+    )]
     pub finish: i32,
     /// Stable error code when state is FAILED and the engine recorded an
     /// error for the failed assistant message (for example `provider_error`).
     #[prost(string, tag = "5")]
+    #[serde(
+        rename = "errorCode",
+        default,
+        alias = "error_code",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_code: ::prost::alloc::string::String,
     /// Human-readable error message when state is FAILED (same source as
     /// `MessageInfo.error`).
     #[prost(string, tag = "6")]
+    #[serde(
+        rename = "errorMessage",
+        default,
+        alias = "error_message",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub error_message: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetTurnRequest {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Turn identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "turn",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub turn: ::prost::alloc::string::String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WaitTurnRequest {
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Turn identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "turn",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub turn: ::prost::alloc::string::String,
     /// Maximum time to wait in milliseconds; 0 waits indefinitely.
     #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "timeoutMs",
+        default,
+        alias = "timeout_ms",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str",
+        deserialize_with = "crate::protojson::de_num"
+    )]
     pub timeout_ms: u64,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CancelTurnRequest {
     /// Cancel only the admitted turn identified by turn. A stale ID is a no-op.
     /// By default cancellation targets the current session execution.
     #[prost(bool, tag = "3")]
+    #[serde(
+        rename = "onlyIfCurrent",
+        default,
+        alias = "only_if_current",
+        skip_serializing_if = "crate::protojson::is_default",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub only_if_current: bool,
     /// Session identifier.
     #[prost(string, tag = "1")]
+    #[serde(
+        rename = "session",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub session: ::prost::alloc::string::String,
     /// Turn identifier.
     #[prost(string, tag = "2")]
+    #[serde(
+        rename = "turn",
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "crate::protojson::de_default"
+    )]
     pub turn: ::prost::alloc::string::String,
 }
 /// Terminal state of a turn.

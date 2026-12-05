@@ -149,28 +149,16 @@ async fn run_epochs(epochs: usize, width: usize) -> (usize, usize) {
 }
 
 #[tokio::test]
-async fn wakeups_scale_with_edges_at_one_hundred_times_record_throughput() {
+async fn batch_conduit_wakeups_fairness_and_backpressure() {
     const EPOCHS: usize = 512;
-    for trial in 1..=3 {
+    for _ in 1..=3 {
         let low = run_epochs(EPOCHS, 1).await;
         let high = run_epochs(EPOCHS, 100).await;
         assert_eq!(low, (EPOCHS, EPOCHS));
         assert_eq!(high, low);
-        println!(
-            "trial {trial}: per direction {} -> {} records across {EPOCHS} epochs, \
-             READABLE {} -> {}, WRITABLE {} -> {}, wakeup count ratio 1.00",
-            EPOCHS,
-            EPOCHS * 100,
-            low.0,
-            high.0,
-            low.1,
-            high.1,
-        );
     }
-}
 
-#[tokio::test]
-async fn stalled_session_leaves_999_peers_independently_drainable() {
+    // Stalled session leaves 999 peers independently drainable.
     let conduits = Arc::new(Conduits::default());
     let edges = Edges::bind(&conduits);
     const SHARE: usize = 2 * 999;
@@ -183,7 +171,6 @@ async fn stalled_session_leaves_999_peers_independently_drainable() {
     let reader = conduits.take(id).unwrap();
     let stalled = (1..=SHARE as u64 + 1).map(|seq| item(1, seq)).collect();
     assert_eq!(producer_push(&reader.queue, stalled), SHARE);
-
     let pending = reader.wait_readable(2);
     tokio::pin!(pending);
     assert!(futures::poll!(&mut pending).is_pending());
@@ -192,7 +179,6 @@ async fn stalled_session_leaves_999_peers_independently_drainable() {
         .collect();
     assert_eq!(producer_push(&reader.queue, healthy), SHARE);
     pending.await.unwrap();
-
     let drain = |sessions: std::ops::RangeInclusive<u64>| {
         for id in sessions {
             let batch = reader.drain_batch(id, 2).unwrap();
@@ -206,10 +192,8 @@ async fn stalled_session_leaves_999_peers_independently_drainable() {
     });
     assert_eq!(reader.close(), SHARE as u64);
     edges.shutdown(&conduits).await;
-}
 
-#[tokio::test]
-async fn host_backpressure_waits_until_the_requested_session_fits() {
+    // Host backpressure waits until the requested session fits.
     let conduits = Arc::new(Conduits::default());
     let edges = Edges::bind(&conduits);
     let mut cfg = config(HOST_TO_BUNDLE, 1, 4);
@@ -225,30 +209,25 @@ async fn host_backpressure_waits_until_the_requested_session_fits() {
         (status, result.consumed, batch.len()),
         (STATUS_TRY_AGAIN, 2, 1)
     );
-    let retry = async {
+    {
         let wait = writer.wait_writable(batch.front().unwrap());
         tokio::pin!(wait);
         assert!(futures::poll!(&mut wait).is_pending());
-        // Global byte watermark (records still have space).
         writer.queue.drain(HOST_TO_BUNDLE, 2, 1).unwrap();
         wait.await.unwrap();
-    };
-    retry.await;
+    }
     assert_eq!(writer.push_batch(&mut batch).0, STATUS_OK);
     let next = item(1, 2);
     let waiting = writer.wait_writable(&next);
     tokio::pin!(waiting);
     assert!(futures::poll!(&mut waiting).is_pending());
-    // Draining another session frees global bytes but leaves session 1 full.
     writer.queue.drain(HOST_TO_BUNDLE, 3, 1).unwrap();
     assert!(futures::poll!(&mut waiting).is_pending());
     assert_eq!(writer.close(), 1);
     assert_eq!(waiting.await, Err(STATUS_CLOSED));
     edges.shutdown(&conduits).await;
-}
 
-#[tokio::test]
-async fn shrinking_one_session_wakes_its_writer_even_when_total_occupancy_grows() {
+    // Shrinking one session wakes its writer even when total occupancy grows.
     let conduits = Arc::new(Conduits::default());
     let edges = Edges::bind(&conduits);
     let record = |session, key, size| {
@@ -408,13 +387,8 @@ async fn explicit_close_and_unwind_reclaim_every_transferred_slab() {
     assert_eq!(edges.count(CONDUIT_CLOSED), ROUNDS * 2 + 1);
     assert_eq!(anchor.slabs.outstanding(), 0);
     lease.reclaim();
-    println!(
-        "{ROUNDS} closes, {ROUNDS} endpoint unwinds, and 1 caught generation panic: {allocated} slab allocations reclaimed, 0 leaked"
-    );
-}
 
-#[tokio::test]
-async fn observation_routes_exist_only_while_the_session_has_pending_records() {
+    // Observation routes exist only while the session has pending records.
     let conduits = Arc::new(Conduits::default());
     let edges = Edges::bind(&conduits);
     let id = conduits

@@ -22,22 +22,18 @@ impl Policy {
         struct Versions {
             version: String,
         }
-        // versions.toml is also the release clock for the CLI's embedded version.
-        let versions: Versions = toml::from_str(&fs::read_to_string(root.join("versions.toml"))?)
-            .context("parse versions.toml host version")?;
-        let version = semver::Version::parse(&versions.version).context("parse host release")?;
+        let versions: Versions = toml::from_str(&fs::read_to_string(root.join("versions.toml"))?)?;
+        let ver = semver::Version::parse(&versions.version)?;
         ensure!(
-            version.major == 0,
+            ver.major == 0,
             "expected a 0.x host release for the Native ABI v3 ledger"
         );
-        let ledger = serde_json::from_str(&fs::read_to_string(root.join(LEDGER_PATH))?)
-            .context("parse Native ABI v3 lifecycle ledger")?;
-        Self::new(ledger, version.minor)
+        let ledger: Ledger = serde_json::from_str(&fs::read_to_string(root.join(LEDGER_PATH))?)?;
+        Self::new(ledger, ver.minor)
     }
 
     pub(super) fn new(ledger: Ledger, host_minor: u64) -> Result<Self> {
-        let mut ids = BTreeSet::new();
-        let mut names = BTreeSet::new();
+        let (mut ids, mut names) = (BTreeSet::new(), BTreeSet::new());
         for entry in &ledger.interfaces {
             ensure!(
                 entry.id != 0 && ids.insert(entry.id) && names.insert(&entry.name),
@@ -46,26 +42,24 @@ impl Policy {
                 entry.id
             );
             ensure!(entry.revision > 0, "{} has a zero revision", entry.name);
-            let interface_intro = check_lifecycle(entry.lifecycle(), host_minor)
+            let intro = check_lifecycle(entry.lifecycle(), host_minor)
                 .with_context(|| entry.name.clone())?;
-            let mut ids = BTreeSet::new();
-            let mut names = BTreeSet::new();
-            for method in &entry.methods {
-                let name = format!("{}.{}", entry.name, method.name);
+            let (mut mids, mut mnames) = (BTreeSet::new(), BTreeSet::new());
+            for m in &entry.methods {
+                let name = format!("{}.{}", entry.name, m.name);
                 ensure!(
-                    method.id != 0 && ids.insert(method.id) && names.insert(&method.name),
+                    m.id != 0 && mids.insert(m.id) && mnames.insert(&m.name),
                     "duplicate or zero method ID/name in ledger: {name} ({})",
-                    method.id
+                    m.id
                 );
                 ensure!(
-                    (1..=entry.revision).contains(&method.revision),
+                    (1..=entry.revision).contains(&m.revision),
                     "{name} has an invalid method revision {}",
-                    method.revision
+                    m.revision
                 );
-                let method_intro = check_lifecycle(method.lifecycle(), host_minor)
-                    .with_context(|| name.clone())?;
                 ensure!(
-                    method_intro >= interface_intro,
+                    check_lifecycle(m.lifecycle(), host_minor).with_context(|| name.clone())?
+                        >= intro,
                     "{name} predates its interface"
                 );
             }
@@ -77,35 +71,27 @@ impl Policy {
         self.ledger
             .interfaces
             .iter()
-            .find(|row| row.id == id && row.name == name)
+            .find(|r| r.id == id && r.name == name)
     }
-
     pub(crate) fn retired_interface(&self, id: u32, name: &str) -> bool {
-        self.interface(id, name).is_some_and(|row| row.retired)
+        self.interface(id, name).is_some_and(|r| r.retired)
     }
-
-    pub(crate) fn retired_method(
-        &self,
-        id: u32,
-        name: &str,
-        method_id: u32,
-        method_name: &str,
-    ) -> bool {
-        self.interface(id, name).is_some_and(|row| {
-            row.methods.iter().any(|method| {
-                method.id == method_id && method.name == method_name && method.retired
-            })
+    pub(crate) fn retired_method(&self, id: u32, name: &str, mid: u32, mname: &str) -> bool {
+        self.interface(id, name).is_some_and(|r| {
+            r.methods
+                .iter()
+                .any(|m| m.id == mid && m.name == mname && m.retired)
         })
     }
 
     pub(super) fn check_live(&self, live: &BTreeMap<u32, (String, Service)>) -> Result<()> {
-        for (&id, (package, service)) in live {
-            let name = format!("{package}.{}", service.name);
+        for (&id, (pkg, svc)) in live {
+            let name = format!("{pkg}.{}", svc.name);
             let entry = self
                 .ledger
                 .interfaces
                 .iter()
-                .find(|row| row.id == id)
+                .find(|r| r.id == id)
                 .with_context(|| format!("missing ledger entry for {name} (interface ID {id})"))?;
             ensure!(
                 !entry.retired,
@@ -116,60 +102,52 @@ impl Policy {
                 entry.name == name,
                 "ledger assignment differs for {name} (interface ID {id})"
             );
-            let revision = service
+            let rev = svc
                 .options
                 .as_ref()
                 .context("missing interface assignment")?
                 .revision();
             ensure!(
-                entry.revision == revision,
-                "{name} ledger revision must be {revision}"
+                entry.revision == rev,
+                "{name} ledger revision must be {rev}"
             );
-            for method in &service.methods {
-                let options = method
-                    .options
-                    .as_ref()
-                    .context("missing method assignment")?;
-                let method_id = options.id;
+            for m in &svc.methods {
+                let opt = m.options.as_ref().context("missing method assignment")?;
                 let row = entry
                     .methods
                     .iter()
-                    .find(|row| row.id == method_id)
+                    .find(|r| r.id == opt.id)
                     .with_context(|| {
                         format!(
-                            "missing ledger entry for {name}.{} (method ID {method_id})",
-                            method.name
+                            "missing ledger entry for {name}.{} (method ID {})",
+                            m.name, opt.id
                         )
                     })?;
                 ensure!(
                     !row.retired,
-                    "reused retired method ID {method_id} in {name}"
+                    "reused retired method ID {} in {name}",
+                    opt.id
                 );
                 ensure!(
-                    row.name == method.name && row.revision == options.revision(),
-                    "ledger assignment differs for {name}.{} (method ID {method_id})",
-                    method.name
+                    row.name == m.name && row.revision == opt.revision(),
+                    "ledger assignment differs for {name}.{} (method ID {})",
+                    m.name,
+                    opt.id
                 );
             }
         }
-
-        for entry in &self.ledger.interfaces {
-            if entry.retired {
-                continue;
-            }
-            let (_, service) = live.get(&entry.id).with_context(|| {
+        for entry in self.ledger.interfaces.iter().filter(|e| !e.retired) {
+            let (_, svc) = live.get(&entry.id).with_context(|| {
                 format!(
                     "ledger interface {} is absent without retirement",
                     entry.name
                 )
             })?;
             for row in &entry.methods {
-                let present = service.methods.iter().any(|method| {
-                    method
-                        .options
-                        .as_ref()
-                        .is_some_and(|assignment| assignment.id == row.id)
-                });
+                let present = svc
+                    .methods
+                    .iter()
+                    .any(|m| m.options.as_ref().is_some_and(|a| a.id == row.id));
                 ensure!(
                     present || row.retired,
                     "ledger method {}.{} is absent without retirement",
@@ -182,40 +160,37 @@ impl Policy {
     }
 }
 
-fn check_lifecycle(lifecycle: Lifecycle<'_>, host_minor: u64) -> Result<u64> {
-    let parse = |release: &str| {
-        release_minor(release)
-            .with_context(|| format!("expected canonical host release 0.<minor>.0, got {release}"))
+fn check_lifecycle(lc: Lifecycle<'_>, host_minor: u64) -> Result<u64> {
+    let parse = |r: &str| {
+        release_minor(r)
+            .with_context(|| format!("expected canonical host release 0.<minor>.0, got {r}"))
     };
-    let introduced = parse(lifecycle.introduced_in)?;
+    let intro = parse(lc.introduced_in)?;
     ensure!(
-        introduced <= host_minor,
+        intro <= host_minor,
         "introduced_in is after the current host minor"
     );
-    match (lifecycle.deprecated_in, lifecycle.remove_after) {
-        (Some(deprecated), Some(removal)) => {
-            let deprecated = parse(deprecated)?;
-            let removal = parse(removal)?;
+    match (lc.deprecated_in, lc.remove_after) {
+        (Some(dep), Some(rem)) => {
+            let (dep, rem) = (parse(dep)?, parse(rem)?);
             ensure!(
-                (introduced..=host_minor).contains(&deprecated),
+                (intro..=host_minor).contains(&dep),
                 "deprecated_in must be between introduced_in and the current host minor"
             );
             ensure!(
-                removal
-                    .checked_sub(deprecated)
-                    .is_some_and(|distance| distance >= 3),
+                rem.checked_sub(dep).is_some_and(|d| d >= 3),
                 "remove_after must be at least three host minor releases after deprecated_in"
             );
             ensure!(
-                !lifecycle.retired || host_minor > removal,
-                "retirement requires a host release after 0.{removal}.0"
+                !lc.retired || host_minor > rem,
+                "retirement requires a host release after 0.{rem}.0"
             );
         }
         (None, None) => ensure!(
-            !lifecycle.retired,
+            !lc.retired,
             "retirement requires deprecated_in and remove_after"
         ),
         _ => anyhow::bail!("deprecated_in and remove_after must be set together"),
     }
-    Ok(introduced)
+    Ok(intro)
 }

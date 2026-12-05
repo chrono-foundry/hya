@@ -8,26 +8,32 @@ use anyhow::{Context as _, Result, bail, ensure};
 use flate2::{Compression, GzBuilder};
 use hya_version::{ABI_VERSION, TARGET};
 
-pub(crate) const RUNNER: &str = "hya-abi-v3-conformance";
+const RUNNER: &str = "hya-abi-v3-conformance";
+
 pub(crate) fn run(args: Vec<String>) -> Result<()> {
-    let [out_flag, out, runner_flag, runner, rust_flag, rust] = args.as_slice() else {
+    let [a, out, b, runner, c, rust] = args.as_slice() else {
         bail!(
             "usage: cargo run -p xtask -- package-abi-v3-kit --out <dir> --runner <path> --rust-fixture <path>"
         );
     };
     ensure!(
-        out_flag == "--out" && runner_flag == "--runner" && rust_flag == "--rust-fixture",
+        a == "--out" && b == "--runner" && c == "--rust-fixture",
         "expected --out <dir> --runner <path> --rust-fixture <path>"
     );
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     println!(
         "{}",
-        package(&root, Path::new(out), Path::new(runner), Path::new(rust))?.display()
+        package(
+            &crate::root(),
+            Path::new(out),
+            Path::new(runner),
+            Path::new(rust)
+        )?
+        .display()
     );
     Ok(())
 }
 
-pub(crate) fn package(root: &Path, out: &Path, runner: &Path, rust: &Path) -> Result<PathBuf> {
+fn package(root: &Path, out: &Path, runner: &Path, rust: &Path) -> Result<PathBuf> {
     let scratch = tempfile::tempdir()?;
     let header = root.join("crates/hya-native-v3-wire/include/hya_bundle.h");
     let source = root.join("crates/hya-tool-loader/tests/fixtures/conformance.c");
@@ -36,12 +42,11 @@ pub(crate) fn package(root: &Path, out: &Path, runner: &Path, rust: &Path) -> Re
     let c = scratch.path().join(&c_name);
     let output = Command::new("cc")
         .args([
-            "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-pthread",
+            "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-pthread", "-I",
         ])
-        .arg("-I")
         .arg(root.join("crates/hya-native-v3-wire/include"))
         .arg(&source)
-        .arg("-o")
+        .args(["-o"])
         .arg(&c)
         .output()?;
     ensure!(
@@ -51,20 +56,20 @@ pub(crate) fn package(root: &Path, out: &Path, runner: &Path, rust: &Path) -> Re
     );
     fs::create_dir_all(out)?;
     let archive = tempfile::NamedTempFile::new_in(out)?;
-    let encoder = GzBuilder::new().write(archive.reopen()?, Compression::default());
-    let mut tar = tar::Builder::new(encoder);
-    for (source, entry, mode) in [
+    let mut tar =
+        tar::Builder::new(GzBuilder::new().write(archive.reopen()?, Compression::default()));
+    for (src, entry, mode) in [
         (header, "hya_bundle.h", 0o644),
         (source, "conformance.c", 0o644),
         (c, c_name.as_str(), 0o644),
         (rust.to_owned(), rust_name.as_str(), 0o644),
         (runner.to_owned(), RUNNER, 0o755),
     ] {
-        let file = File::open(&source).with_context(|| format!("open {}", source.display()))?;
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(mode);
-        header.set_size(file.metadata()?.len());
-        tar.append_data(&mut header, entry, file)?;
+        let file = File::open(&src).with_context(|| format!("open {}", src.display()))?;
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(mode);
+        h.set_size(file.metadata()?.len());
+        tar.append_data(&mut h, entry, file)?;
     }
     crate::package_abi_v3_sdk::append_tree(&mut tar, root, Path::new("proto/hya/native/v3"))?;
     tar.into_inner()?.finish()?;

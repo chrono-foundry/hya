@@ -1,16 +1,15 @@
-//! Session todo rows: the shape the kernel todo tool writes, the
-//! `TodosUpdated` event records, and the projection folds.
+//! Session todo rows.
 
 use serde::{Deserialize, Serialize};
 
 /// One todo row stored for a session.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TodoItem {
-    /// Stable item identifier assigned by the kernel todo tool.
+    /// Stable item identifier.
     pub id: String,
-    /// Human-readable task text.
+    /// Task text.
     pub content: String,
-    /// Lifecycle status of the item.
+    /// Lifecycle status.
     pub status: TodoStatus,
 }
 
@@ -20,9 +19,9 @@ pub struct TodoItem {
 pub enum TodoStatus {
     /// Not started.
     Pending,
-    /// Currently being worked on.
+    /// Currently in progress.
     InProgress,
-    /// Waiting on an external unblock (dependency, user input, review).
+    /// Waiting on an external unblock.
     Blocked,
     /// Done.
     Completed,

@@ -4,54 +4,54 @@ use p::{MessageError, MessageProjection, PartProjection, Projection, SessionProj
 use w::host as h;
 
 /// Decode a complete agent descriptor. Omit the field mask on GetAgent.
-pub fn decode_agent(agent: h::AgentDescriptor) -> Result<PreparedAgent> {
-    let policy = required(agent.model_policy, "agent model policy")?;
-    let resources = required(agent.resources, "agent resources")?;
+pub fn decode_agent(a: h::AgentDescriptor) -> Result<PreparedAgent> {
+    let (pol, res) = (
+        required(a.model_policy, "agent model policy")?,
+        required(a.resources, "agent resources")?,
+    );
     Ok(PreparedAgent {
-        id: agent.name.into(),
-        description: agent.description,
-        role: match h::AgentRole::try_from(agent.role).unwrap_or_default() {
+        id: a.name.into(),
+        description: a.description,
+        role: match h::AgentRole::try_from(a.role).unwrap_or_default() {
             h::AgentRole::Main => AgentRole::Main,
             h::AgentRole::Child => AgentRole::Child,
             _ => return Err(invalid("missing agent role")),
         },
-        handoff: match h::HandoffPolicy::try_from(agent.handoff).unwrap_or_default() {
+        handoff: match h::HandoffPolicy::try_from(a.handoff).unwrap_or_default() {
             h::HandoffPolicy::Model => HandoffPolicy::Model,
             h::HandoffPolicy::Deterministic => HandoffPolicy::Deterministic,
             _ => return Err(invalid("missing handoff policy")),
         },
-        color: agent.color,
-        prompt: agent.system,
-        prompt_source: agent.prompt_source.map(decode_path_text).transpose()?,
-        prompt_digest: agent.prompt_digest,
+        color: a.color,
+        prompt: a.system,
+        prompt_source: a.prompt_source.map(utf8).transpose()?,
+        prompt_digest: a.prompt_digest,
         model_policy: ModelPolicy {
-            model: policy.model,
-            category: policy.category,
-            reasoning: policy.reasoning,
+            model: pol.model,
+            category: pol.category,
+            reasoning: pol.reasoning,
         },
-        workdir: agent.workdir.map(decode_path_text).transpose()?,
+        workdir: a.workdir.map(utf8).transpose()?,
         resource_view: ResourceView {
-            allow: resources.allow,
-            deny: resources.deny,
-            aliases: resources.aliases.into_iter().collect(),
-            namespace: resources.namespace,
+            allow: res.allow,
+            deny: res.deny,
+            aliases: res.aliases.into_iter().collect(),
+            namespace: res.namespace,
         },
-        can_spawn: agent.can_spawn.into_iter().map(Into::into).collect(),
-        private: agent.private,
-        advertise: agent.advertise,
-        hook_refs: agent.hook_refs,
+        can_spawn: a.can_spawn.into_iter().map(Into::into).collect(),
+        private: a.private,
+        advertise: a.advertise,
+        hook_refs: a.hook_refs,
     })
 }
 
-/// Decode a bounded projection view. The result contains only the fields and
-/// message page selected by the request. The wire archive bit maps to a zero
-/// timestamp sentinel. For full event-derived state, fold the event log.
+/// Decode a bounded projection view.
 pub fn decode_projection<M>(
-    packet: &Request<M>,
+    pkt: &Request<M>,
     view: h::ProjectionView,
-    encoding: w::Encoding,
+    enc: w::Encoding,
 ) -> Result<Projection> {
-    let mut session = SessionProjection {
+    let mut s = SessionProjection {
         kind: if view.session_kind == 0 {
             p::SessionKind::default()
         } else {
@@ -60,107 +60,80 @@ pub fn decode_projection<M>(
         permission_mode: view.permission_mode,
         initial_context: view.initial_context,
         ephemeral: view.ephemeral,
-        forked_from: view.forked_from.as_deref().map(parse).transpose()?,
-        forked_before: view.forked_before.as_deref().map(parse).transpose()?,
+        forked_from: WireField::from_wire(pkt, view.forked_from)?,
+        forked_before: WireField::from_wire(pkt, view.forked_before)?,
         file_revision: view.file_revision,
         agent_model_overrides: view
             .agent_model_overrides
             .into_iter()
-            .map(|(key, value)| (key, model_ref(&value)))
+            .map(|(k, v)| (k, model_ref(&v)))
             .collect(),
         ..Default::default()
     };
-    if let Some(meta) = view.session {
-        session.id = Some(parse(&meta.session)?);
-        session.parent = meta.parent.as_deref().map(parse).transpose()?;
-        session.agent = meta.agent.map(Into::into);
-        session.model = meta.model.as_ref().map(model_ref);
-        session.workdir = meta.workdir.map(decode_path_text).transpose()?;
-        session.project = meta.project.as_deref().map(parse).transpose()?;
-        session.title = meta.title;
-        session.metadata = decode_body(packet, &meta.metadata)?;
-        session.archived = meta.archived.then(|| 0.into());
+    if let Some(m) = view.session {
+        s.id = Some(parse(&m.session)?);
+        s.parent = WireField::from_wire(pkt, m.parent)?;
+        s.agent = m.agent.map(Into::into);
+        s.model = m.model.as_ref().map(model_ref);
+        s.workdir = m.workdir.map(utf8).transpose()?;
+        s.project = WireField::from_wire(pkt, m.project)?;
+        s.title = m.title;
+        s.metadata = decode_body(pkt, &m.metadata)?;
+        s.archived = m.archived.then(|| 0.into());
     }
-    for file in view.files {
-        let path = decode_path_text(file.path)?;
-        session.files.insert(
-            path.clone(),
-            p::event::FileStamp {
-                path,
-                mtime_ns: file.mtime_ns,
-                size: file.size,
-            },
-        );
+    let files: Vec<p::event::FileStamp> = WireField::from_wire(pkt, view.files)?;
+    for f in files {
+        s.files.insert(f.path.clone(), f);
     }
-    if let Some(todos) = view.todos {
-        session.todo_last_id = todos.last_id;
-        session.todos = Some(
-            todos
-                .items
-                .into_iter()
-                .map(|item| {
-                    Ok(p::TodoItem {
-                        id: item.id,
-                        content: item.content,
-                        status: decode_todo_status(item.status)?,
-                    })
-                })
-                .collect::<Result<_>>()?,
-        );
+    if let Some(t) = view.todos {
+        s.todo_last_id = t.last_id;
+        s.todos = Some(WireField::from_wire(pkt, t.items)?);
     }
     for row in view.usage {
-        let model = model_ref(&required(row.model, "serving model")?);
-        let purpose = decode_purpose(row.purpose)?;
-        let usage = required(row.usage, "usage totals")?;
-        let totals = p::UsageTotals {
-            input: usage.input,
-            output: usage.output,
-            cache_read: usage.cache_read,
-            cache_write: usage.cache_write,
-            reasoning: usage.reasoning,
-            reasoning_unknown_output: usage.reasoning_unknown_output,
-            rounds: usage.calls,
+        let (m, purp, u) = (
+            model_ref(&required(row.model, "serving model")?),
+            decode_purpose(row.purpose)?,
+            required(row.usage, "usage totals")?,
+        );
+        let t = p::UsageTotals {
+            input: u.input,
+            output: u.output,
+            cache_read: u.cache_read,
+            cache_write: u.cache_write,
+            reasoning: u.reasoning,
+            reasoning_unknown_output: u.reasoning_unknown_output,
+            rounds: u.calls,
         };
-        session
-            .usage
-            .by_model
-            .entry(model)
-            .or_default()
-            .merge(&totals);
-        session
-            .usage
-            .by_purpose
-            .entry(purpose)
-            .or_default()
-            .merge(&totals);
+        s.usage.by_model.entry(m).or_default().merge(&t);
+        s.usage.by_purpose.entry(purp).or_default().merge(&t);
     }
-    session.messages = view
+    s.messages = view
         .messages
         .into_iter()
-        .map(|row| projected_message(packet, row, encoding))
+        .map(|r| projected_message(pkt, r, enc))
         .collect::<Result<_>>()?;
     let extensions = view
         .extensions
         .into_iter()
-        .map(|row| Ok((row.bundle, body(packet, &row.value)?)))
+        .map(|r| Ok((r.bundle, body(pkt, &r.value)?)))
         .collect::<Result<_>>()?;
     Ok(Projection {
-        session,
+        session: s,
         extensions,
         last_seq: view.through_seq,
     })
 }
 
 fn projected_message<M>(
-    packet: &Request<M>,
+    pkt: &Request<M>,
     row: h::ProjectedMessage,
-    encoding: w::Encoding,
+    enc: w::Encoding,
 ) -> Result<MessageProjection> {
-    let message = match (row.message, row.message_body) {
-        (Some(message), None) => message,
-        (None, Some(reference)) => {
-            let (media, bytes) = attachment(packet, &reference)?;
-            let expected = if encoding == w::Encoding::Protojson {
+    let msg = match (row.message, row.message_body) {
+        (Some(m), None) => m,
+        (None, Some(r)) => {
+            let (media, bytes) = attachment(pkt, &r)?;
+            let expected = if enc == w::Encoding::Protojson {
                 MEDIA_JSON
             } else {
                 hya_native_v3_wire::ffi::MEDIA_OPAQUE
@@ -170,87 +143,80 @@ fn projected_message<M>(
                     "projected message media does not match call encoding",
                 ));
             }
-            hya_native_v3_wire::rpc::decode_message(bytes, encoding as u32)?
+            hya_native_v3_wire::rpc::decode_message(bytes, enc as u32)?
         }
         _ => return Err(invalid("expected one projected message body")),
     };
-    let mut parts = Vec::with_capacity(message.parts.len());
-    for part in message.parts {
+    let mut parts = Vec::with_capacity(msg.parts.len());
+    for part in msg.parts {
         use w::message_part::Content;
         let id = parse(&part.part_id)?;
         parts.push(match required(part.content, "projected part")? {
             Content::Text(text) => PartProjection::Text { id, text },
-            Content::TextBody(reference) => PartProjection::Text {
+            Content::TextBody(r) => PartProjection::Text {
                 id,
-                text: decode_text(packet, "", &Some(reference))?,
+                text: decode_text(pkt, "", &Some(r))?,
             },
-            Content::Reasoning(reasoning) => PartProjection::Reasoning {
+            Content::Reasoning(r) => PartProjection::Reasoning {
                 id,
-                reason: reasoning.reason,
-                text: decode_text(packet, &reasoning.text, &reasoning.text_body)?,
-                provider_data: decode_body(packet, &reasoning.provider_data)?,
+                reason: r.reason,
+                text: decode_text(pkt, &r.text, &r.text_body)?,
+                provider_data: decode_body(pkt, &r.provider_data)?,
             },
-            Content::Tool(tool) => {
-                let mut state = required(tool.state, "projected tool phase")?;
+            Content::Tool(t) => {
+                let mut state = required(t.state, "projected tool phase")?;
                 if state.phase == w::ToolPartPhase::Error as i32 && state.error_message.is_none() {
                     state.error_message = Some(String::new());
                 }
                 PartProjection::Tool {
                     id,
-                    call: parse(&tool.call_id)?,
-                    name: tool.name.into(),
-                    state: decode_tool_state(packet, &state)?,
-                    eviction_notice: tool.eviction_notice,
-                    provider_data: decode_body(packet, &tool.provider_data)?,
+                    call: parse(&t.call_id)?,
+                    name: t.name.into(),
+                    state: decode_tool_state(pkt, &state)?,
+                    eviction_notice: t.eviction_notice,
+                    provider_data: decode_body(pkt, &t.provider_data)?,
                 }
             }
             Content::Media(_) => continue,
         });
     }
-    let read_jsons = |refs: Vec<w::AttachmentRef>| {
-        refs.into_iter()
-            .map(|reference| body(packet, &Some(reference)))
-            .collect::<Result<Vec<_>>>()
-    };
     Ok(MessageProjection {
-        id: parse(&message.message_id)?,
-        role: decode_role(message.role)?,
-        agent: message.agent.map(Into::into),
-        model: message.model.as_ref().map(model_ref),
+        id: parse(&msg.message_id)?,
+        role: decode_role(msg.role)?,
+        agent: msg.agent.map(Into::into),
+        model: msg.model.as_ref().map(model_ref),
         time_created: row.created_millis,
         time_updated: row.updated_millis,
         config_generation: row.config_generation.map(p::ConfigGeneration::from_raw),
-        finish: (message.finish != 0)
-            .then(|| decode_finish(message.finish))
+        finish: (msg.finish != 0)
+            .then(|| decode_finish(msg.finish))
             .transpose()?,
         cause: (row.finish_cause != 0)
             .then(|| decode_cause(row.finish_cause))
             .transpose()?,
-        tokens: message.tokens.map(decode_usage),
+        tokens: msg.tokens.map(decode_usage),
         usage: None,
-        files: read_jsons(row.files)?,
-        agents: read_jsons(row.agents)?,
+        files: WireField::from_wire(pkt, row.files)?,
+        agents: WireField::from_wire(pkt, row.agents)?,
         parts,
-        last_step_start: message.last_step_start.map(|v| v as usize),
+        last_step_start: msg.last_step_start.map(|v| v as usize),
         folded_parts: row.folded_parts as usize,
         file_changes: row
             .file_changes
             .into_iter()
-            .map(|record| {
-                let file = required(record.file, "file change")?;
+            .map(|r| {
+                let f = required(r.file, "file change")?;
                 Ok(p::FileChangeRecord {
-                    call: record.call_id.as_deref().map(parse).transpose()?,
-                    path: decode_path_text(file.path)?,
-                    before: decode_file_state(file.before)?,
-                    observed: file.observed,
+                    call: WireField::from_wire(pkt, r.call_id)?,
+                    path: utf8(f.path)?,
+                    before: WireField::from_wire(pkt, f.before)?,
+                    observed: f.observed,
                 })
             })
             .collect::<Result<_>>()?,
-        error: row.error.map(|error| MessageError {
-            code: error
-                .detail
-                .map_or_else(|| error.code.to_string(), |detail| detail.reason),
-            message: error.message,
+        error: row.error.map(|e| MessageError {
+            code: e.detail.map_or_else(|| e.code.to_string(), |d| d.reason),
+            message: e.message,
         }),
     })
 }

@@ -1,121 +1,67 @@
 //! Stable error model shared by the HTTP and gRPC v2 bindings.
-//!
-//! HTTP exposes the stable string in the JSON error envelope and uses
-//! [Code::http_status] for its status. gRPC uses [Code::grpc_code] and
-//! sends the human-readable diagnostic.
 
 use std::fmt;
 
 macro_rules! wire_codes {
-    ($($(#[$attr:meta])* $variant:ident => $wire:literal),+ $(,)?) => {
+    ($($variant:ident => ($wire:literal, $http:literal, $grpc:ident)),+ $(,)?) => {
         /// Stable machine-readable error code for the v2 contract.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Code {
-            $($(#[$attr])* $variant),+
+            $(
+                #[doc = concat!("Wire error code `", $wire, "`.")]
+                $variant,
+            )+
         }
 
         impl Code {
             /// Stable wire string for the code.
             #[must_use]
             pub const fn as_str(&self) -> &'static str {
-                match self {
-                    $(Self::$variant => $wire),+
-                }
+                match self { $(Self::$variant => $wire),+ }
             }
 
             /// Look up a stable wire code shared by transport adapters.
             #[must_use]
             pub fn from_wire(value: &str) -> Option<Self> {
-                match value {
-                    $($wire => Some(Self::$variant),)+
-                    _ => None,
-                }
+                match value { $($wire => Some(Self::$variant),)+ _ => None }
+            }
+
+            /// Canonical HTTP status for the code.
+            #[must_use]
+            pub fn http_status(&self) -> u16 {
+                match self { $(Self::$variant => $http),+ }
+            }
+
+            /// Canonical gRPC status code for the error code.
+            #[must_use]
+            pub fn grpc_code(&self) -> tonic::Code {
+                match self { $(Self::$variant => tonic::Code::$grpc),+ }
             }
         }
     };
 }
 
 wire_codes! {
-    /// Request body or parameters are invalid.
-    InvalidArgument => "invalid_argument",
-    /// Requested resource does not exist.
-    NotFound => "not_found",
-    /// Session id does not exist (or was deleted).
-    SessionNotFound => "session_not_found",
-    /// Caller is not authorized for the operation.
-    PermissionDenied => "permission_denied",
-    /// A recorded Project trust decision refuses opening the directory.
-    ProjectUntrusted => "project_untrusted",
-    /// Another run already owns the session's single admission slot.
-    SessionBusy => "session_busy",
-    /// The operation is refused in the resource's current state (for
-    /// example deleting a Project that still has live sessions).
-    FailedPrecondition => "failed_precondition",
-    /// The operation conflicts with the current state (stale revisions,
-    /// idempotency replays, terminal rewrites).
-    Conflict => "conflict",
-    /// A required runtime capability is not configured (for example no
-    /// summarizer for compact/summarize).
-    Unavailable => "unavailable",
-    /// Admission capacity and its queue are full; retry later.
-    Overloaded => "overloaded",
-    /// Unhandled internal failure.
-    Internal => "internal",
-    /// No published bundle endpoint matches the request (unknown bundle, a
-    /// bundle without endpoints, or no template of the scope matches the
-    /// path under any method).
-    BundleApiNotFound => "bundle_api_not_found",
-    /// The path matches a bundle endpoint of the scope, but not under the
-    /// requested method.
-    BundleApiMethodNotAllowed => "bundle_api_method_not_allowed",
-    /// The bundle API request is malformed (non-JSON or oversized body, bad
-    /// path escape, unknown method, unparsable query).
-    BundleApiBadRequest => "bundle_api_bad_request",
-    /// The bundle process failed, timed out, or answered malformed data
-    /// while serving an endpoint.
-    BundleApiFailed => "bundle_api_failed",
-}
-
-impl Code {
-    /// Canonical HTTP status for the code.
-    #[must_use]
-    pub fn http_status(&self) -> u16 {
-        match self {
-            Self::InvalidArgument | Self::BundleApiBadRequest => 400,
-            Self::NotFound | Self::SessionNotFound | Self::BundleApiNotFound => 404,
-            Self::BundleApiMethodNotAllowed => 405,
-            Self::PermissionDenied | Self::ProjectUntrusted => 403,
-            Self::SessionBusy | Self::Conflict | Self::FailedPrecondition => 409,
-            Self::Overloaded => 429,
-            Self::Unavailable => 503,
-            Self::Internal => 500,
-            Self::BundleApiFailed => 502,
-        }
-    }
-
-    /// Canonical gRPC status code for the error code.
-    #[must_use]
-    pub fn grpc_code(&self) -> tonic::Code {
-        match self {
-            Self::InvalidArgument | Self::BundleApiBadRequest => tonic::Code::InvalidArgument,
-            Self::NotFound | Self::SessionNotFound | Self::BundleApiNotFound => {
-                tonic::Code::NotFound
-            }
-            Self::BundleApiMethodNotAllowed => tonic::Code::Unimplemented,
-            Self::PermissionDenied | Self::ProjectUntrusted => tonic::Code::PermissionDenied,
-            Self::SessionBusy | Self::Conflict | Self::FailedPrecondition => {
-                tonic::Code::FailedPrecondition
-            }
-            Self::Overloaded => tonic::Code::ResourceExhausted,
-            Self::Unavailable | Self::BundleApiFailed => tonic::Code::Unavailable,
-            Self::Internal => tonic::Code::Internal,
-        }
-    }
+    InvalidArgument          => ("invalid_argument",              400, InvalidArgument),
+    NotFound                 => ("not_found",                     404, NotFound),
+    SessionNotFound          => ("session_not_found",             404, NotFound),
+    PermissionDenied         => ("permission_denied",             403, PermissionDenied),
+    ProjectUntrusted         => ("project_untrusted",             403, PermissionDenied),
+    SessionBusy              => ("session_busy",                  409, FailedPrecondition),
+    FailedPrecondition       => ("failed_precondition",           409, FailedPrecondition),
+    Conflict                 => ("conflict",                      409, FailedPrecondition),
+    Unavailable              => ("unavailable",                   503, Unavailable),
+    Overloaded               => ("overloaded",                    429, ResourceExhausted),
+    Internal                 => ("internal",                      500, Internal),
+    BundleApiNotFound        => ("bundle_api_not_found",          404, NotFound),
+    BundleApiMethodNotAllowed => ("bundle_api_method_not_allowed", 405, Unimplemented),
+    BundleApiBadRequest      => ("bundle_api_bad_request",        400, InvalidArgument),
+    BundleApiFailed          => ("bundle_api_failed",             502, Unavailable),
 }
 
 impl fmt::Display for Code {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt.write_str(self.as_str())
     }
 }
 
@@ -124,50 +70,64 @@ mod tests {
     use super::Code;
 
     #[test]
-    fn stable_wire_codes_round_trip() {
-        for (code, name) in [
-            (Code::InvalidArgument, "invalid_argument"),
-            (Code::NotFound, "not_found"),
-            (Code::SessionNotFound, "session_not_found"),
-            (Code::PermissionDenied, "permission_denied"),
-            (Code::ProjectUntrusted, "project_untrusted"),
-            (Code::SessionBusy, "session_busy"),
-            (Code::FailedPrecondition, "failed_precondition"),
-            (Code::Conflict, "conflict"),
-            (Code::Unavailable, "unavailable"),
-            (Code::Overloaded, "overloaded"),
-            (Code::Internal, "internal"),
-            (Code::BundleApiNotFound, "bundle_api_not_found"),
+    fn wire_codes_round_trip_and_map_transports() {
+        for (code, wire, http, grpc) in [
             (
-                Code::BundleApiMethodNotAllowed,
-                "bundle_api_method_not_allowed",
+                Code::InvalidArgument,
+                "invalid_argument",
+                400,
+                tonic::Code::InvalidArgument,
             ),
-            (Code::BundleApiBadRequest, "bundle_api_bad_request"),
-            (Code::BundleApiFailed, "bundle_api_failed"),
-        ] {
-            assert_eq!(code.as_str(), name);
-            assert_eq!(Code::from_wire(name), Some(code));
-        }
-        assert_eq!(Code::from_wire("unknown"), None);
-    }
-
-    #[test]
-    fn codes_map_consistently_across_transports() {
-        assert_eq!(Code::SessionBusy.http_status(), 409);
-        assert_eq!(
-            Code::SessionBusy.grpc_code(),
-            tonic::Code::FailedPrecondition
-        );
-        assert_eq!(Code::FailedPrecondition.as_str(), "failed_precondition");
-        assert_eq!(Code::FailedPrecondition.http_status(), 409);
-        assert_eq!(
-            Code::FailedPrecondition.grpc_code(),
-            tonic::Code::FailedPrecondition
-        );
-        assert_eq!(Code::SessionNotFound.http_status(), 404);
-        assert_eq!(Code::SessionNotFound.grpc_code(), tonic::Code::NotFound);
-        assert_eq!(Code::InvalidArgument.as_str(), "invalid_argument");
-        for (code, name, http, grpc) in [
+            (Code::NotFound, "not_found", 404, tonic::Code::NotFound),
+            (
+                Code::SessionNotFound,
+                "session_not_found",
+                404,
+                tonic::Code::NotFound,
+            ),
+            (
+                Code::PermissionDenied,
+                "permission_denied",
+                403,
+                tonic::Code::PermissionDenied,
+            ),
+            (
+                Code::ProjectUntrusted,
+                "project_untrusted",
+                403,
+                tonic::Code::PermissionDenied,
+            ),
+            (
+                Code::SessionBusy,
+                "session_busy",
+                409,
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                Code::FailedPrecondition,
+                "failed_precondition",
+                409,
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                Code::Conflict,
+                "conflict",
+                409,
+                tonic::Code::FailedPrecondition,
+            ),
+            (
+                Code::Unavailable,
+                "unavailable",
+                503,
+                tonic::Code::Unavailable,
+            ),
+            (
+                Code::Overloaded,
+                "overloaded",
+                429,
+                tonic::Code::ResourceExhausted,
+            ),
+            (Code::Internal, "internal", 500, tonic::Code::Internal),
             (
                 Code::BundleApiNotFound,
                 "bundle_api_not_found",
@@ -193,9 +153,11 @@ mod tests {
                 tonic::Code::Unavailable,
             ),
         ] {
-            assert_eq!(code.as_str(), name);
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(Code::from_wire(wire), Some(code));
             assert_eq!(code.http_status(), http);
             assert_eq!(code.grpc_code(), grpc);
         }
+        assert_eq!(Code::from_wire("unknown"), None);
     }
 }

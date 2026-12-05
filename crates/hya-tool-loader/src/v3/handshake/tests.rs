@@ -51,7 +51,7 @@ fn load_fixture(mode: u32) -> Result<LoadedV3, V3Failure> {
 }
 
 #[test]
-fn negotiates_both_bootstrap_encodings_and_preserves_opaque_pairs() {
+fn handshake_negotiates_encodings_tables_and_revisions() {
     let json = load_fixture(0).unwrap();
     assert_eq!(json.encoding, wire::Encoding::Protobuf);
     assert_eq!(
@@ -65,12 +65,8 @@ fn negotiates_both_bootstrap_encodings_and_preserves_opaque_pairs() {
             (401, 7)
         ]
     );
-    let binary = load_fixture(8).unwrap();
-    assert_eq!(binary.encoding, wire::Encoding::Protobuf);
-}
+    assert_eq!(load_fixture(8).unwrap().encoding, wire::Encoding::Protobuf);
 
-#[test]
-fn uses_the_encoding_declared_in_bundle_yaml() {
     let payload = fixture(21);
     let metadata = hya_bundle::NativeV3Metadata {
         encoding: Some(hya_bundle::NativeV3Encoding::Protojson),
@@ -91,58 +87,7 @@ fn uses_the_encoding_declared_in_bundle_yaml() {
     )
     .unwrap();
     assert_eq!(loaded.encoding, wire::Encoding::Protojson);
-}
 
-#[test]
-fn rejects_wrong_major() {
-    assert!(matches!(
-        load_fixture(1),
-        Err(V3Failure::Major {
-            table: "bundle",
-            actual: 4
-        })
-    ));
-}
-
-#[test]
-fn rejects_malformed_handshake_manifest() {
-    assert!(matches!(
-        load_fixture(2),
-        Err(V3Failure::Manifest {
-            method: "Describe",
-            ..
-        })
-    ));
-}
-
-#[test]
-fn missing_required_interface_identifies_revision_and_host_release() {
-    let Err(V3Failure::RequiredInterface {
-        interface,
-        required,
-        available,
-        min_host_release,
-    }) = load_fixture(3)
-    else {
-        panic!("expected missing interface")
-    };
-    assert_eq!(interface, "hya.native.v3.host.SessionStore");
-    assert_eq!(required, 1);
-    assert_eq!(available, None);
-    assert_eq!(min_host_release, "0.60.0");
-}
-
-#[test]
-fn bundle_handshake_is_not_a_host_capability() {
-    assert!(matches!(
-        load_fixture(4),
-        Err(V3Failure::RequiredInterface { interface, required: 1, available: None, .. })
-            if interface == "hya.native.v3.handshake.Handshake"
-    ));
-}
-
-#[test]
-fn offered_revision_must_meet_the_minimum() {
     let name = "hya.native.v3.host.SessionStore";
     let mut describe = DescribeResponse {
         encodings: vec![wire::Encoding::Protobuf as i32],
@@ -167,78 +112,9 @@ fn offered_revision_must_meet_the_minimum() {
         negotiate(&describe, &offered).unwrap().granted[0].revision,
         1
     );
-}
 
-fn fixture_entry(mode: u32) -> ffi::EntryFn {
-    entry_from_fixture(fixture_library(mode))
-}
-
-fn entry_from_fixture(handle: usize) -> ffi::EntryFn {
-    let symbol = crate::library::symbol(handle, b"hya_v3_entry\0").unwrap();
-    unsafe { std::mem::transmute::<usize, ffi::EntryFn>(symbol) }
-}
-
-fn fixture_library(mode: u32) -> usize {
-    let payload = fixture(mode);
-    pinned_library(&payload, Sha256::digest(&payload).into()).unwrap()
-}
-
-#[test]
-fn missing_terminal_callbacks_time_out_in_both_bootstrap_calls() {
-    let timeout = Duration::from_millis(10);
-    for (mode, expected) in [(10, "Describe"), (11, "Negotiate")] {
-        let error = load_entry(
-            fixture_entry(mode),
-            "acme/v3-demo",
-            "1.0.0",
-            false,
-            HostRpc::default(),
-            timeout,
-            Some(&fixture_metadata(mode)),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, V3Failure::Timeout { method, timeout: elapsed }
-            if method == expected && elapsed == timeout)
-        );
-    }
-}
-
-#[test]
-fn rejects_sha256_mismatch_before_attempting_to_load() {
-    assert!(matches!(
-        load(
-            b"not a library",
-            &"0".repeat(64),
-            "acme/v3-demo",
-            "1.0.0",
-            false,
-            HostRpc::default(),
-            None,
-        ),
-        Err(V3Failure::Sha256 { .. }),
-    ));
-}
-
-#[test]
-fn rejects_incomplete_or_overreported_table_prefix() {
-    for mode in [6, 9] {
-        assert!(matches!(
-            load_fixture(mode),
-            Err(V3Failure::TableSize {
-                table: "bundle",
-                ..
-            })
-        ));
-    }
-}
-
-#[test]
-fn append_only_tables_work_in_both_directions() {
-    // Newer bundle built with extra host/bundle fields on a v3.0 host.
+    // Append-only tables in both directions & prefix-only writes into wider output.
     load_fixture(7).unwrap();
-
-    // A v3.0 bundle runs on a larger host table and writes only its prefix.
     #[repr(C)]
     struct WiderHost {
         prefix: ffi::HostTable,
@@ -290,10 +166,6 @@ fn append_only_tables_work_in_both_directions() {
         },
         Err(V3Failure::TableSize { table: "host", .. }),
     ));
-}
-
-#[test]
-fn old_bundle_writes_only_its_prefix_into_wider_output() {
     #[repr(C)]
     struct WiderOutput {
         prefix: ffi::BundleTable,
@@ -316,10 +188,9 @@ fn old_bundle_writes_only_its_prefix_into_wider_output() {
         },
         tail: 42,
     };
-    let (anchor, _inbound, _) = Anchor::open("acme/v3-demo", host_log).unwrap();
     let table = unsafe {
         enter(
-            fixture_entry(0),
+            entry,
             &anchor.get().table,
             size_of::<ffi::HostTable>(),
             (&raw mut output).cast(),
@@ -330,26 +201,114 @@ fn old_bundle_writes_only_its_prefix_into_wider_output() {
     assert_eq!(table.struct_size as usize, ffi::BUNDLE_TABLE_V3_0_SIZE);
     assert!(table.call.is_some());
     assert_eq!(output.tail, 42);
-}
 
-#[test]
-fn reuses_sha256_mapping_after_failed_negotiation() {
+    // Reuses SHA-256 mapping after failed negotiation.
     let payload = fixture(4);
-    let digest = Sha256::digest(&payload).into();
-    let handle = pinned_library(&payload, digest).unwrap();
+    let d = Sha256::digest(&payload).into();
+    let handle = pinned_library(&payload, d).unwrap();
     assert!(
         load(
             &payload,
-            &format!("{:x}", Sha256::digest(&payload)),
+            &digest(&payload),
             "acme/v3-demo",
             "1.0.0",
             false,
             HostRpc::default(),
-            None,
+            None
         )
         .is_err()
     );
-    assert_eq!(handle, pinned_library(&payload, digest).unwrap());
+    assert_eq!(handle, pinned_library(&payload, d).unwrap());
+}
+
+#[test]
+fn handshake_rejects_invalid_major_manifest_sha_tables_and_timeouts() {
+    assert!(matches!(
+        load_fixture(1),
+        Err(V3Failure::Major {
+            table: "bundle",
+            actual: 4
+        })
+    ));
+    assert!(matches!(
+        load_fixture(2),
+        Err(V3Failure::Manifest {
+            method: "Describe",
+            ..
+        })
+    ));
+    let Err(V3Failure::RequiredInterface {
+        interface,
+        required,
+        available,
+        min_host_release,
+    }) = load_fixture(3)
+    else {
+        panic!("expected missing interface")
+    };
+    assert_eq!(
+        (
+            interface.as_str(),
+            required,
+            available,
+            min_host_release.as_str()
+        ),
+        ("hya.native.v3.host.SessionStore", 1, None, "0.60.0")
+    );
+    assert!(
+        matches!(load_fixture(4), Err(V3Failure::RequiredInterface { interface, required: 1, available: None, .. }) if interface == "hya.native.v3.handshake.Handshake")
+    );
+    assert!(matches!(
+        load(
+            b"not a library",
+            &"0".repeat(64),
+            "acme/v3-demo",
+            "1.0.0",
+            false,
+            HostRpc::default(),
+            None
+        ),
+        Err(V3Failure::Sha256 { .. })
+    ));
+    for mode in [6, 9] {
+        assert!(matches!(
+            load_fixture(mode),
+            Err(V3Failure::TableSize {
+                table: "bundle",
+                ..
+            })
+        ));
+    }
+    let timeout = Duration::from_millis(10);
+    for (mode, expected) in [(10, "Describe"), (11, "Negotiate")] {
+        let error = load_entry(
+            fixture_entry(mode),
+            "acme/v3-demo",
+            "1.0.0",
+            false,
+            HostRpc::default(),
+            timeout,
+            Some(&fixture_metadata(mode)),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, V3Failure::Timeout { method, timeout: elapsed } if method == expected && elapsed == timeout)
+        );
+    }
+}
+
+fn fixture_entry(mode: u32) -> ffi::EntryFn {
+    entry_from_fixture(fixture_library(mode))
+}
+
+fn entry_from_fixture(handle: usize) -> ffi::EntryFn {
+    let symbol = crate::library::symbol(handle, b"hya_v3_entry\0").unwrap();
+    unsafe { std::mem::transmute::<usize, ffi::EntryFn>(symbol) }
+}
+
+fn fixture_library(mode: u32) -> usize {
+    let payload = fixture(mode);
+    pinned_library(&payload, Sha256::digest(&payload).into()).unwrap()
 }
 
 #[path = "tests/isolated.rs"]

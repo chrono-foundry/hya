@@ -1,41 +1,20 @@
 //! `hya-api` — the hya v2 dual-protocol contract crate.
-//!
-//! This crate is the single source of truth binding shared by the HTTP
-//! (axum, JSON+SSE) and gRPC (tonic) transports. It contains:
-//!
-//! - [`v2`] — generated Rust types and (with the `client` feature) tonic
-//!   clients for the `hya.v2` protobuf services, plus canonical protojson
-//!   serde implementations.
-//!   Regenerate with `cargo run -p xtask -- gen-api`; the output is committed so
-//!   normal builds never need `protoc`.
-//! - [`error`] — the stable error-code table mapped to HTTP statuses and
-//!   gRPC status codes.
-//! - [`cursor`] — opaque pagination cursor helpers for list operations.
-//! - [`protobuf`] — the `google.protobuf` well-known types the contract uses.
-//!
-//! The crate intentionally has no runtime dependencies beyond the protobuf
-//! stack: business logic lives behind the engine/app control handles, and
-//! both transport bindings call the same service implementations.
 
 #![deny(missing_docs)]
 
 pub mod cursor;
 pub mod error;
 pub mod protobuf;
+#[path = "../../hya-native-v3-wire/src/protojson.rs"]
+pub(crate) mod protojson;
 
 /// Generated protobuf code for the `hya.v2` contract.
-///
-/// The `#![allow]` inner attributes keep generated code outside the
-/// hand-written lint contract (doc coverage and pedantic clippy gates
-/// apply to authored code, not codegen output).
 pub mod generated {
     #![allow(missing_docs, clippy::all)]
 
     /// The `hya` proto package.
     pub mod hya {
-        /// The `hya.v2` proto package: all v2 services and messages, plus
-        /// canonical protojson serde implementations. Well-known protobuf
-        /// types resolve to [`crate::protobuf`].
+        /// The `hya.v2` proto package and canonical protojson serde impls.
         pub mod v2 {
             include!("gen/hya.v2.rs");
             include!("gen/hya.v2.serde.rs");
@@ -47,18 +26,58 @@ pub use generated::hya::v2;
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
-    fn generated_contract_types_are_reachable() {
-        // Compile-time reachability check for a representative type from
-        // each generated family; keeps the include tree honest.
-        fn assert_debug<T: std::fmt::Debug>() {}
-        assert_debug::<v2::SessionInfo>();
-        assert_debug::<v2::CreateTurnRequest>();
-        assert_debug::<v2::StreamFrame>();
-        assert_debug::<v2::ExtensionEvent>();
-        assert_debug::<v2::Interaction>();
-        assert_debug::<v2::TurnInfo>();
+    fn v2_protojson_round_trips_messages_enums_bytes_and_oneofs() {
+        // 64-bit string encoding, enum string names, camelCase + snake_case aliases, oneofs, bytes.
+        let ev = v2::StreamEvent {
+            seq: 9_007_199_254_740_993,
+            session: "s1".into(),
+            time_recorded: Some(protobuf::Timestamp {
+                seconds: 0,
+                nanos: 0,
+            }),
+            payload: Some(v2::stream_event::Payload::SessionDeleted(
+                v2::SessionDeleted {},
+            )),
+        };
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["seq"], "9007199254740993");
+        assert_eq!(json["timeRecorded"], "1970-01-01T00:00:00+00:00");
+        assert_eq!(json["sessionDeleted"], serde_json::json!({}));
+        assert_eq!(serde_json::from_value::<v2::StreamEvent>(json).unwrap(), ev);
+
+        // PTY oneof with base64 bytes + unknown field denial on v2.
+        let pty = v2::PtyServerFrame {
+            frame: Some(v2::pty_server_frame::Frame::Output(vec![0xff, 0x00])),
+        };
+        let pty_json = serde_json::to_value(&pty).unwrap();
+        assert_eq!(pty_json, serde_json::json!({"output": "/wA="}));
+        assert_eq!(
+            serde_json::from_value::<v2::PtyServerFrame>(pty_json).unwrap(),
+            pty
+        );
+        assert!(serde_json::from_str::<v2::SessionInfo>(r#"{"unknownField": 1}"#).is_err());
+
+        // Enum round-trip by name and integer + default omission.
+        let req = v2::CreateSessionRequest {
+            kind: v2::SessionKind::Temporary as i32,
+            ..Default::default()
+        };
+        let req_json = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            req_json,
+            serde_json::json!({"kind": "SESSION_KIND_TEMPORARY"})
+        );
+        assert_eq!(
+            serde_json::from_value::<v2::CreateSessionRequest>(req_json).unwrap(),
+            req
+        );
+        assert_eq!(
+            serde_json::from_str::<v2::CreateSessionRequest>(r#"{"kind": 2}"#).unwrap(),
+            req
+        );
     }
 }

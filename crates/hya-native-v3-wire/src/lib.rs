@@ -20,6 +20,7 @@ pub mod ffi;
 pub mod handles;
 pub mod lifecycle;
 pub mod panic;
+pub(crate) mod protojson;
 pub mod rpc;
 
 /// Assignments from the protobuf service and method options.

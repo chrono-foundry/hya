@@ -1,66 +1,51 @@
 //! Bundle-contributed `hya` CLI commands (`cli:` in `bundle.yaml`, ADR-0040).
-//!
-//! A bundle declares commands with their arguments; the `hya` binary adds
-//! them to its command line when the bundle is enabled and routes each
-//! invocation to the bundle's driver or BundleApi endpoint. An api route with
-//! `database: true` runs against `--db`, through the server that owns it when
-//! one does; one with `database: read` only reads `--db`, without claiming it.
-//!
-//! Commands may mount at the top level (`parent: []`, the default) or under any
-//! existing namespace command (`parent: [session]`, `parent: [workflow]`, …)
-//! without shadowing built-in or other bundle commands or reserved flags.
 
 use serde::{Deserialize, Serialize};
 
-/// One CLI contribution.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CliCommand {
-    /// Subcommand name (`[a-z][a-z0-9-]*`, max 64 chars, never `help`).
-    pub name: String,
-    /// Optional parent namespace path where this command mounts (e.g.
-    /// `["session"]` adds `hya session <name>`; empty mounts at `hya <name>`).
-    /// Only valid on top-level `cli:` entries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parent: Vec<String>,
-    /// One-line help text.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub about: String,
-    /// Route: this bundle's driver of that name (`<bundle-id>:<driver>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub driver: Option<String>,
-    /// Route: this bundle's BundleApi endpoint of that id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api: Option<String>,
-    /// Arguments, in help order (leaf commands only).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<CliArg>,
-    /// How the `api` route uses `--db` (default: not at all, an in-memory
-    /// store).
-    #[serde(default, skip_serializing_if = "CliDatabase::is_none")]
-    pub database: CliDatabase,
-    /// `database` routes only: refusals when the call would go through the
-    /// owning server, checked in order; the first set one exits 75.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub routed_refuse: Vec<CliRoutedRefusal>,
-    /// Nested subcommands; a command with subcommands has no route or args of
-    /// its own (pure namespace).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subcommands: Vec<CliCommand>,
+pub_struct! {
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(deny_unknown_fields)]
+    CliCommand {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] parent: Vec<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")] about: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] driver: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] api: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] args: Vec<CliArg>,
+        #[serde(default, skip_serializing_if = "CliDatabase::is_none")] database: CliDatabase,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] routed_refuse: Vec<CliRoutedRefusal>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] subcommands: Vec<CliCommand>,
+    };
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(deny_unknown_fields)]
+    CliArg {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] long: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] short: Option<char>,
+        #[serde(default, skip_serializing_if = "CliValue::is_string")] value: CliValue,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] required: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] default: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")] help: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] value_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] aliases: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] conflicts_with: Vec<String>,
+    };
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(deny_unknown_fields)]
+    CliRoutedRefusal {
+        #[serde(default, skip_serializing_if = "Option::is_none")] arg: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] flag: Option<CliGlobalFlag>,
+        reason: String,
+    };
 }
 
 /// [`CliCommand::database`]: `false` (default), `true`, or `read`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(from = "DatabaseRepr", into = "DatabaseRepr")]
 pub enum CliDatabase {
-    /// `false`: a headless in-memory store.
+    /// Headless in-memory store.
     #[default]
     None,
-    /// `true`: claim `--db`, or go through the server that owns it.
+    /// Claim `--db`, or route through owning server.
     Write,
-    /// `read`: never claim or route; resolve the working directory's Project
-    /// from an existing `--db` opened read-only, and run on an in-memory
-    /// store with the offline provider.
+    /// Open `--db` read-only for Project lookup.
     Read,
 }
 
@@ -76,7 +61,6 @@ enum DatabaseRepr {
     Flag(bool),
     Mode(DatabaseMode),
 }
-
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum DatabaseMode {
@@ -84,18 +68,17 @@ enum DatabaseMode {
 }
 
 impl From<DatabaseRepr> for CliDatabase {
-    fn from(repr: DatabaseRepr) -> Self {
-        match repr {
+    fn from(r: DatabaseRepr) -> Self {
+        match r {
             DatabaseRepr::Flag(false) => Self::None,
             DatabaseRepr::Flag(true) => Self::Write,
             DatabaseRepr::Mode(DatabaseMode::Read) => Self::Read,
         }
     }
 }
-
 impl From<CliDatabase> for DatabaseRepr {
-    fn from(database: CliDatabase) -> Self {
-        match database {
+    fn from(d: CliDatabase) -> Self {
+        match d {
             CliDatabase::None => Self::Flag(false),
             CliDatabase::Write => Self::Flag(true),
             CliDatabase::Read => Self::Mode(DatabaseMode::Read),
@@ -103,77 +86,26 @@ impl From<CliDatabase> for DatabaseRepr {
     }
 }
 
-/// One argument of a [`CliCommand`]. Without `long` or `short` it is positional.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CliArg {
-    /// Key of the parsed value in the route's JSON arguments.
-    pub id: String,
-    /// `--long` flag name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub long: Option<String>,
-    /// `-s` flag letter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub short: Option<char>,
-    /// Value type.
-    #[serde(default, skip_serializing_if = "CliValue::is_string")]
-    pub value: CliValue,
-    /// Whether the argument must be given.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub required: bool,
-    /// Default value, as typed on the command line.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
-    /// Help text.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub help: String,
-    /// Placeholder shown in help (`<VALUE_NAME>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value_name: Option<String>,
-    /// Extra `--long` names.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<String>,
-    /// Ids of arguments that may not be given together with this one.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conflicts_with: Vec<String>,
-}
-
 /// JSON type of a parsed [`CliArg`].
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CliValue {
-    /// A string.
+    /// String.
     #[default]
     String,
-    /// An unsigned 32-bit integer.
+    /// Unsigned 32-bit integer.
     Integer,
-    /// A boolean switch that takes no value.
+    /// Boolean flag.
     Flag,
-    /// A repeatable string (`--x a --x b` → `["a", "b"]`).
+    /// Repeatable string list.
     List,
-    /// An existing Session id (`database` routes only): a Session-scope
-    /// endpoint is called for it instead of a new Session.
+    /// Existing session id.
     Session,
 }
-
 impl CliValue {
     fn is_string(&self) -> bool {
         *self == Self::String
     }
-}
-
-/// One [`CliCommand::routed_refuse`] entry: exactly one of `arg` or `flag`.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CliRoutedRefusal {
-    /// Refuse when this argument of the command is given.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arg: Option<String>,
-    /// Refuse when this global flag is given.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flag: Option<CliGlobalFlag>,
-    /// Why the server cannot take the call, completing "…, and <reason>".
-    pub reason: String,
 }
 
 /// A global `hya` flag a [`CliRoutedRefusal`] can name.

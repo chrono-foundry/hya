@@ -17,73 +17,45 @@ pub struct Ledger {
     pub interfaces: Vec<Interface>,
 }
 
-/// An interface and its scoped method assignments.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Interface {
-    /// Fully qualified protobuf service name.
-    pub name: String,
-    /// Permanent wire ID.
-    pub id: u32,
-    /// Current interface revision.
-    pub revision: u32,
-    /// First host minor release carrying the assignment.
-    pub introduced_in: String,
-    /// Host minor release that announced deprecation.
-    pub deprecated_in: Option<String>,
-    /// Last host minor release that must carry the assignment.
-    pub remove_after: Option<String>,
-    /// Whether the assignment has been removed from the live contract.
-    #[serde(default)]
-    pub retired: bool,
-    /// Live and retired method entries.
-    pub methods: Vec<Method>,
-}
-
-/// A method assignment within an interface.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Method {
-    /// Protobuf method name within the service.
-    pub name: String,
-    /// Permanent method ID within the interface.
-    pub id: u32,
-    /// Interface revision that introduced the method.
-    pub revision: u32,
-    /// First host minor release carrying the assignment.
-    pub introduced_in: String,
-    /// Host minor release that announced deprecation.
-    pub deprecated_in: Option<String>,
-    /// Last host minor release that must carry the assignment.
-    pub remove_after: Option<String>,
-    /// Whether the assignment has been removed from the live contract.
-    #[serde(default)]
-    pub retired: bool,
-}
-
-impl Interface {
-    /// Borrow this assignment's host-release timeline.
-    pub fn lifecycle(&self) -> Lifecycle<'_> {
-        Lifecycle {
-            introduced_in: &self.introduced_in,
-            deprecated_in: self.deprecated_in.as_deref(),
-            remove_after: self.remove_after.as_deref(),
-            retired: self.retired,
+macro_rules! ledger_entry {
+    ($name:ident, $doc:literal $(, $extra:ident : $ty:ty => $edoc:literal)*) => {
+        #[doc = $doc]
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            /// Protobuf symbol name.
+            pub name: String,
+            /// Permanent wire ID.
+            pub id: u32,
+            /// Interface revision.
+            pub revision: u32,
+            /// First host minor release carrying the assignment.
+            pub introduced_in: String,
+            /// Host minor release that announced deprecation.
+            pub deprecated_in: Option<String>,
+            /// Last host minor release that must carry the assignment.
+            pub remove_after: Option<String>,
+            /// Whether removed from the live contract.
+            #[serde(default)]
+            pub retired: bool,
+            $(#[doc = $edoc] pub $extra: $ty,)*
         }
-    }
+        impl $name {
+            /// Borrow this assignment's host-release timeline.
+            pub fn lifecycle(&self) -> Lifecycle<'_> {
+                Lifecycle {
+                    introduced_in: &self.introduced_in,
+                    deprecated_in: self.deprecated_in.as_deref(),
+                    remove_after: self.remove_after.as_deref(),
+                    retired: self.retired,
+                }
+            }
+        }
+    };
 }
 
-impl Method {
-    /// Borrow this assignment's host-release timeline.
-    pub fn lifecycle(&self) -> Lifecycle<'_> {
-        Lifecycle {
-            introduced_in: &self.introduced_in,
-            deprecated_in: self.deprecated_in.as_deref(),
-            remove_after: self.remove_after.as_deref(),
-            retired: self.retired,
-        }
-    }
-}
+ledger_entry!(Interface, "An interface and its scoped method assignments.", methods: Vec<Method> => "Live and retired method entries.");
+ledger_entry!(Method, "A method assignment within an interface.");
 
 /// Borrowed host-release timeline for a dispatch assignment.
 pub struct Lifecycle<'a> {
@@ -93,7 +65,7 @@ pub struct Lifecycle<'a> {
     pub deprecated_in: Option<&'a str>,
     /// Last host minor release that must carry the assignment.
     pub remove_after: Option<&'a str>,
-    /// Whether the assignment has been removed from the live contract.
+    /// Whether removed from the live contract.
     pub retired: bool,
 }
 
@@ -101,12 +73,15 @@ impl Lifecycle<'_> {
     /// Compute the display status against the running host's minor release.
     pub fn status(&self, host_minor: u64) -> &'static str {
         if self.retired {
-            return "retired";
-        }
-        match self.remove_after.and_then(release_minor) {
-            Some(minor) if host_minor > minor => "removable",
-            Some(_) => "deprecated",
-            None => "active",
+            "retired"
+        } else if let Some(minor) = self.remove_after.and_then(release_minor) {
+            if host_minor > minor {
+                "removable"
+            } else {
+                "deprecated"
+            }
+        } else {
+            "active"
         }
     }
 }

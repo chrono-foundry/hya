@@ -15,7 +15,6 @@ workspace = true
 [dependencies]
 base64.workspace = true
 indexmap.workspace = true
-pbjson.workspace = true
 prost.workspace = true
 rand_core.workspace = true
 serde.workspace = true

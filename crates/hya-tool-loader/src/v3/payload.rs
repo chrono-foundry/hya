@@ -6,15 +6,13 @@ use super::ffi;
 
 pub(super) type Slabs = HandleTable<SlabAllocation>;
 
-/// Owns the allocation while a foreign peer holds the raw data pointer.
 #[derive(Debug)]
 pub(super) struct SlabAllocation(
     NonNull<[u8]>,
     #[cfg(test)] pub(super) Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 );
 
-// SAFETY: ownership is transferred between threads. The registry does not
-// access the data until its one owner takes it back from the peer.
+// SAFETY: ownership transfers between threads; only the sole owner accesses the data.
 unsafe impl Send for SlabAllocation {}
 
 impl SlabAllocation {
@@ -25,11 +23,9 @@ impl SlabAllocation {
             None,
         )
     }
-
     pub(super) fn ptr(&self) -> *mut u8 {
         self.0.as_ptr().cast::<u8>()
     }
-
     pub(super) fn len(&self) -> usize {
         self.0.len()
     }
@@ -37,7 +33,7 @@ impl SlabAllocation {
 
 impl Drop for SlabAllocation {
     fn drop(&mut self) {
-        // SAFETY: this owner is the only capability to reclaim the allocation.
+        // SAFETY: sole reclamation capability for the leaked boxed slice.
         drop(unsafe { Box::from_raw(self.0.as_ptr()) });
         #[cfg(test)]
         if let Some(count) = &self.1 {
@@ -81,16 +77,13 @@ impl Slab {
             range,
         }
     }
-
     /// ABI media tag.
     pub fn media(&self) -> u32 {
         self.media
     }
-
     /// Valid range within the slab.
     pub fn bytes(&self) -> &[u8] {
-        // SAFETY: receipt took exclusive ownership of the allocation and
-        // checked the range. A Rust borrow now keeps the buffer alive.
+        // SAFETY: exclusive ownership of the allocation and bounds checked on receipt.
         unsafe { &self.data.0.as_ref()[self.range.clone()] }
     }
 }
@@ -113,20 +106,17 @@ pub(super) const EMPTY: ffi::Bytes = ffi::Bytes {
     len: 0,
 };
 
-/// Caller must supply a live, initialized array for the duration of the borrow.
-pub(super) unsafe fn slice<'a, T>(pointer: *const T, len: usize) -> Option<&'a [T]> {
+pub(super) unsafe fn slice<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
     if len == 0 {
         Some(&[])
-    } else if pointer.is_null() || len > isize::MAX as usize / size_of::<T>() {
+    } else if ptr.is_null() || len > isize::MAX as usize / size_of::<T>() {
         None
     } else {
-        Some(unsafe { std::slice::from_raw_parts(pointer, len) })
+        Some(unsafe { std::slice::from_raw_parts(ptr, len) })
     }
 }
 
-// These pointers are lent through terminal completion by the ABI caller.
 pub(super) struct BorrowedPayload(pub ffi::Bytes, pub ffi::Attachments);
-
 // SAFETY: request descriptors and their bytes are immutable while lent.
 unsafe impl Send for BorrowedPayload {}
 
@@ -137,48 +127,43 @@ impl BorrowedPayload {
 }
 
 pub(super) unsafe fn discard(attachments: ffi::Attachments, slabs: &Slabs) {
-    if let Some(descriptors) = unsafe { slice(attachments.ptr, attachments.len) } {
-        for descriptor in descriptors {
-            if descriptor.kind == ffi::ATTACHMENT_SLAB {
-                slabs.remove(descriptor.slab_id);
-            }
+    if let Some(descs) = unsafe { slice(attachments.ptr, attachments.len) } {
+        for d in descs.iter().filter(|d| d.kind == ffi::ATTACHMENT_SLAB) {
+            slabs.remove(d.slab_id);
         }
     }
 }
 
-// Slab IDs are consumed on receipt. Validate the range against the
-// allocation and use the allocation's provenance to access its bytes.
 pub(super) unsafe fn receive(
     message: ffi::Bytes,
     attachments: ffi::Attachments,
     slabs: &Slabs,
 ) -> Option<Payload> {
-    let descriptors = unsafe { slice(attachments.ptr, attachments.len) }?;
+    let descs = unsafe { slice(attachments.ptr, attachments.len) }?;
     let mut valid = true;
-    let attachments = descriptors
+    let attachments = descs
         .iter()
-        .filter_map(|attachment| {
-            let result = match attachment.kind {
-                ffi::ATTACHMENT_BORROWED => unsafe {
-                    slice(attachment.bytes.ptr, attachment.bytes.len)
+        .filter_map(|a| {
+            let item = match a.kind {
+                ffi::ATTACHMENT_BORROWED => {
+                    unsafe { slice(a.bytes.ptr, a.bytes.len) }.map(|d| Attachment::Bytes {
+                        media: a.media,
+                        data: d.to_vec(),
+                    })
                 }
-                .map(|data| Attachment::Bytes {
-                    media: attachment.media,
-                    data: data.to_vec(),
-                }),
-                ffi::ATTACHMENT_SLAB => slabs.remove(attachment.slab_id).and_then(|data| {
-                    let start = (attachment.bytes.ptr as usize).checked_sub(data.ptr() as usize)?;
-                    let end = start.checked_add(attachment.bytes.len)?;
+                ffi::ATTACHMENT_SLAB => slabs.remove(a.slab_id).and_then(|data| {
+                    let start = (a.bytes.ptr as usize).checked_sub(data.ptr() as usize)?;
+                    let end = start.checked_add(a.bytes.len)?;
                     (end <= data.len()).then_some(Attachment::Slab(Slab {
-                        media: attachment.media,
+                        media: a.media,
                         data,
                         range: start..end,
                     }))
                 }),
                 _ => None,
             };
-            valid &= result.is_some();
-            result
+            valid &= item.is_some();
+            item
         })
         .collect();
     let message = unsafe { slice(message.ptr, message.len) }?.to_vec();
@@ -188,74 +173,73 @@ pub(super) unsafe fn receive(
     })
 }
 
-// Owns borrowed bytes until the caller or callback returns. Slabs transfer
-// independently of this backing storage.
 pub(super) struct EncodedPayload {
     message: Vec<u8>,
     borrowed: Vec<Vec<u8>>,
     descriptors: Vec<ffi::Attachment>,
 }
 
-// SAFETY: descriptors point into owned immutable buffers or into the host slab
-// table. Rust never dereferences the descriptors after transferring the slabs.
+// SAFETY: descriptors point into immutable buffers or the host slab table.
 unsafe impl Send for EncodedPayload {}
-// SAFETY: the borrowed buffers and descriptor array are immutable.
 unsafe impl Sync for EncodedPayload {}
 
 impl EncodedPayload {
     pub(super) fn new(payload: Payload, slabs: &Slabs) -> Result<Self, ffi::StatusCode> {
-        let mut encoded = Self {
+        let mut out = Self {
             message: payload.message,
             borrowed: Vec::new(),
             descriptors: Vec::with_capacity(payload.attachments.len()),
         };
-        for attachment in payload.attachments {
-            let desc = match attachment {
+        for a in payload.attachments {
+            let desc = match a {
                 Attachment::Bytes { media, data } => {
-                    let bytes = bytes(&data);
-                    encoded.borrowed.push(data);
+                    let b = bytes(&data);
+                    out.borrowed.push(data);
                     ffi::Attachment {
                         kind: ffi::ATTACHMENT_BORROWED,
-                        bytes,
+                        bytes: b,
                         slab_id: 0,
                         media,
                     }
                 }
                 Attachment::Slab(slab) => {
-                    let ptr = slab.data.ptr();
-                    let bytes = ffi::Bytes {
-                        ptr: ptr.wrapping_add(slab.range.start),
+                    let b = ffi::Bytes {
+                        ptr: slab.data.ptr().wrapping_add(slab.range.start),
                         len: slab.range.len(),
                     };
                     let Some(id) = slabs.insert(slab.data) else {
-                        for desc in &encoded.descriptors {
-                            if desc.kind == ffi::ATTACHMENT_SLAB {
-                                slabs.remove(desc.slab_id);
-                            }
+                        for d in out
+                            .descriptors
+                            .iter()
+                            .filter(|d| d.kind == ffi::ATTACHMENT_SLAB)
+                        {
+                            slabs.remove(d.slab_id);
                         }
                         return Err(ffi::STATUS_RESOURCE_EXHAUSTED);
                     };
                     ffi::Attachment {
                         kind: ffi::ATTACHMENT_SLAB,
-                        bytes,
+                        bytes: b,
                         slab_id: id.handle_id,
                         media: slab.media,
                     }
                 }
             };
-            encoded.descriptors.push(desc);
+            out.descriptors.push(desc);
         }
-        Ok(encoded)
+        Ok(out)
     }
-
     pub(super) fn message(&self) -> ffi::Bytes {
         bytes(&self.message)
     }
-
     pub(super) fn attachments(&self) -> ffi::Attachments {
         ffi::Attachments {
-            ptr: self.descriptors.as_ptr(),
+            ptr: out_ptr(&self.descriptors),
             len: self.descriptors.len(),
         }
     }
+}
+
+fn out_ptr<T>(v: &[T]) -> *const T {
+    v.as_ptr()
 }

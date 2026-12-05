@@ -11,7 +11,6 @@ use crate::{ffi, wire::AttachmentRef};
 
 /// A generated protobuf message with its canonical protojson codec.
 pub trait WireMessage: Message + Default + Serialize + DeserializeOwned {}
-
 impl<T: Message + Default + Serialize + DeserializeOwned> WireMessage for T {}
 
 /// A non-OK terminal status, with optional detail in the call encoding.
@@ -103,9 +102,8 @@ impl<M: WireMessage, A> Packet<M, A> {
 impl<A> Encoded<A> {
     /// Decode only the message. Unknown protojson keys are ignored.
     pub fn decode<M: WireMessage>(self, encoding: u32) -> Result<Packet<M, A>, CallError> {
-        let message = decode_message(&self.message, encoding)?;
         Ok(Packet {
-            message,
+            message: decode_message(&self.message, encoding)?,
             attachments: self.attachments,
         })
     }
@@ -186,7 +184,6 @@ impl<I: WireMessage, O: WireMessage> Method<I, O> {
     }
 
     /// Encode the request, invoke the wire transport and decode its OK reply.
-    /// A transport error or an old peer's UNIMPLEMENTED passes through unchanged.
     pub async fn call<A, F>(
         &self,
         encoding: u32,
@@ -203,56 +200,25 @@ impl<I: WireMessage, O: WireMessage> Method<I, O> {
 }
 
 macro_rules! service {
-    ($module:ident = ($interface:literal, $revision:literal);
-        $($constant:ident : $method:ident($input:path) -> $output:path = ($id:literal, $since:literal);)*
-    ) => {
+    ($module:ident = ($interface:literal, $revision:literal); $($constant:ident : $method:ident($input:path) -> $output:path = ($id:literal, $since:literal);)*) => {
         #[doc = concat!("Typed callers and dispatcher for ", stringify!($module), ".")]
         pub mod $module {
             use crate::ffi::STATUS_UNIMPLEMENTED;
             use crate::rpc::{CallError, Encoded, Method, Packet};
-
             /// Stable wire interface ID.
             pub const ID: u32 = $interface;
             /// Current interface revision.
             pub const REVISION: u32 = $revision;
-
-            $(
-                #[doc = concat!("Typed caller for ", stringify!($method), ".")]
-                pub const $constant: Method<$input, $output> = Method::new(ID, $id, $since);
-            )*
-
+            $(#[doc = concat!("Typed caller for ", stringify!($method), ".")] pub const $constant: Method<$input, $output> = Method::new(ID, $id, $since);)*
             /// Implement the methods offered by this peer.
             pub trait Handler<C, A>: Sync {
-                $(
-                    #[doc = concat!("Handle ", stringify!($method), ".")]
-                    fn $method<'a>(
-                        &'a self,
-                        _context: &'a C,
-                        _request: Packet<$input, A>,
-                    ) -> impl std::future::Future<Output = Result<Packet<$output, A>, CallError>> + Send + 'a
-                    {
-                        async { Err(STATUS_UNIMPLEMENTED.into()) }
-                    }
-                )*
+                $(#[doc = concat!("Handle ", stringify!($method), ".")]
+                fn $method<'a>(&'a self, _context: &'a C, _request: Packet<$input, A>) -> impl std::future::Future<Output = Result<Packet<$output, A>, CallError>> + Send + 'a { async { Err(STATUS_UNIMPLEMENTED.into()) } })*
             }
-
-            /// Dispatch a request routed to this interface. Revision is the
-            /// revision served by this peer after negotiation.
-            pub async fn dispatch<C, A>(
-                handler: &impl Handler<C, A>,
-                context: &C,
-                revision: u32,
-                method: u32,
-                encoding: u32,
-                request: Encoded<A>,
-            ) -> Result<Encoded<A>, CallError> {
+            /// Dispatch a request routed to this interface.
+            pub async fn dispatch<C, A>(handler: &impl Handler<C, A>, context: &C, revision: u32, method: u32, encoding: u32, request: Encoded<A>) -> Result<Encoded<A>, CallError> {
                 match method {
-                    $(
-                        $id if revision >= $since => {
-                            let request = request.decode(encoding)?;
-                            handler.$method(context, request).await?.encode(encoding)
-                        }
-                    )*
+                    $($id if revision >= $since => handler.$method(context, request.decode(encoding)?).await?.encode(encoding),)*
                     _ => Err(STATUS_UNIMPLEMENTED.into()),
                 }
             }

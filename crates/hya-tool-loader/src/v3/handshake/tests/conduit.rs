@@ -124,18 +124,14 @@ async fn plain_c_batch_conduits_transfer_and_reclaim_host_slabs() {
         .unwrap();
     assert_eq!(report.finish_status, Some(ffi::STATUS_OK));
     assert_eq!(report.leaked_slabs, 0);
-}
 
-#[tokio::test]
-async fn ordinary_internal_reply_preserves_live_conduits_and_new_opens() {
+    // Ordinary INTERNAL reply preserves live conduits and new opens.
     let loaded = load_fixture(16).unwrap();
     let client = loaded.client();
     let id = handle(call(&client, 5, ffi::STATUS_OK).await);
     let reader = client.take_conduit(id).unwrap();
-
     let reply = call(&client, 8, ffi::STATUS_INTERNAL).await;
     assert_eq!(reply.message, "storage error");
-
     let later = handle(call(&client, 5, ffi::STATUS_OK).await);
     assert_ne!(later, id);
     let later_reader = client.take_conduit(later).unwrap();

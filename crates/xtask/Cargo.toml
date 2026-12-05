@@ -17,7 +17,6 @@ workspace = true
 codegen = [
     "dep:heck",
     "dep:hya-native-v3-wire",
-    "dep:pbjson-build",
     "dep:prost",
     "dep:prost-build",
     "dep:prost-types",
@@ -41,7 +40,6 @@ tempfile = "3"
 toml = { workspace = true }
 heck = { version = "0.5", optional = true }
 hya-native-v3-wire = { path = "../hya-native-v3-wire", optional = true }
-pbjson-build = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 prost-build = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }

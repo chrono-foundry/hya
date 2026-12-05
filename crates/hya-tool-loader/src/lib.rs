@@ -7,44 +7,14 @@ mod v3;
 #[cfg(unix)]
 pub use library::register_native_cache_dir;
 pub use tool_descriptors::tool_effect_selector;
-pub use v3::ABI_V3_REVISIONS;
-pub use v3::ABI_VERSION_V3;
+pub use v3::{
+    ABI_V3_REVISIONS, ABI_VERSION_V3, Call, CallOptions, Conduit, EventStager, HOST_MESSAGE_BYTES,
+    HostRpc, Incoming, LazyV3Loader, LoadedV3, NativeTools, Payload, PreparedApi, PreparedApiReply,
+    RUNTIME_HOST_INTERFACES, Reply, ShutdownReport, Slab, V3Client, V3LoadError,
+    check_bundle_v3_compatibility, decode_v3_event, decode_v3_message, encode_v3_message,
+    has_v3_library_available, is_v3_bundle, load_bundle_v3, load_bundle_v3_with_host,
+    prepare_v3_tools, prepare_v3_tools_lazy, reserve_v3_scope_token, runtime_host_rpc,
+    runtime_host_rpc_with_events, stateful_reducer_lazy, wire_actor_claim, wire_model_ref,
+};
 #[cfg(unix)]
-pub use v3::Attachment;
-pub use v3::Call;
-pub use v3::CallOptions;
-pub use v3::Conduit;
-pub use v3::EventStager;
-pub use v3::HOST_MESSAGE_BYTES;
-pub use v3::HostRpc;
-pub use v3::Incoming;
-pub use v3::LazyV3Loader;
-pub use v3::LoadedV3;
-pub use v3::NativeTools;
-pub use v3::Payload;
-pub use v3::PreparedApi;
-pub use v3::PreparedApiReply;
-pub use v3::RUNTIME_HOST_INTERFACES;
-pub use v3::Reply;
-pub use v3::ShutdownReport;
-pub use v3::Slab;
-pub use v3::V3Client;
-pub use v3::V3LoadError;
-pub use v3::check_bundle_v3_compatibility;
-#[cfg(unix)]
-pub use v3::conformance;
-pub use v3::decode_v3_event;
-pub use v3::decode_v3_message;
-pub use v3::encode_v3_message;
-pub use v3::has_v3_library_available;
-pub use v3::is_v3_bundle;
-pub use v3::load_bundle_v3;
-pub use v3::load_bundle_v3_with_host;
-pub use v3::prepare_v3_tools;
-pub use v3::prepare_v3_tools_lazy;
-pub use v3::reserve_v3_scope_token;
-pub use v3::runtime_host_rpc;
-pub use v3::runtime_host_rpc_with_events;
-pub use v3::stateful_reducer_lazy;
-pub use v3::wire_actor_claim;
-pub use v3::wire_model_ref;
+pub use v3::{Attachment, conformance};
