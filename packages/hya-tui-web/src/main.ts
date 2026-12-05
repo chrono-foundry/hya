@@ -1,54 +1,122 @@
-import { resolve } from "node:path"
-import { startHost } from "./host"
+// Generic PTY WebUI host + CLI entrypoint (no domain knowledge of the spawned program).
+import type { Server, ServerWebSocket, Subprocess } from "bun"
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import page from "../web/index.html"
+import { decodeClientFrame, encodeServerFrame, type ServerFrame, type Upload } from "./protocol"
 
-const usage = "Usage: bun packages/hya-tui-web/src/main.ts [--host 127.0.0.1] [--port 7681] [--cwd DIR] [--shift-enter-lf] -- <command> [args...]\n"
+export const maxUploadBytes = 20 * 1024 * 1024, maxUploadsPerConnection = 32
+export const maxFrameBytes = Math.ceil((maxUploadBytes * 4) / 3) + 64 * 1024
+export const uploadRoot = (): string => join(tmpdir(), `hya-tui-web-${process.pid}`)
+export const usage = "Usage: bun packages/hya-tui-web/src/main.ts [--host 127.0.0.1] [--port 7681] [--cwd DIR] [--shift-enter-lf] -- <command> [args...]\n"
+export const sanitizeUploadName = (name: string): string => {
+  const s = (name.split(/[\\/]/).at(-1) ?? "").normalize("NFC").replace(/[^\p{L}\p{N} ._+@-]/gu, "_").replace(/^[.\s]+/, "").trim()
+  return (s.length > 120 ? s.slice(-120) : s) || "upload"
+}
 
-function parse(argv: string[]) {
-  const split = argv.indexOf("--")
-  const flags = split === -1 ? argv : argv.slice(0, split)
-  const command = split === -1 ? [] : argv.slice(split + 1)
-  let hostname = "127.0.0.1"
-  let port = 7681
-  let cwd = process.cwd()
-  let shiftEnterLf = false
-  for (let index = 0; index < flags.length; index++) {
-    const flag = flags[index]
-    if (flag === "--help" || flag === "-h") return null
-    if (flag === "--shift-enter-lf") {
-      shiftEnterLf = true
-      continue
-    }
-    const value = flags[index + 1]
-    if (flag === "--host" && value) hostname = value
-    else if (flag === "--port" && value && /^\d+$/.test(value)) port = Number(value)
-    else if (flag === "--cwd" && value) cwd = resolve(value)
-    else throw new Error(`Unknown or incomplete option: ${flag}`)
-    index++
+export class UploadStore {
+  private readonly dir: string
+  private count = 0
+  constructor(root: string, connection: number) { this.dir = join(root, String(connection)) }
+  store(u: Upload): ServerFrame {
+    const err = this.count >= maxUploadsPerConnection ? `at most ${maxUploadsPerConnection} files per tab` : u.data.byteLength > maxUploadBytes ? "larger than 20 MiB" : !u.data.byteLength ? "empty file" : null
+    if (err) return { uploadFailed: { id: u.id, reason: err } }
+    try {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 })
+      const base = sanitizeUploadName(u.name); let path = join(this.dir, base)
+      for (let n = 2; existsSync(path); n++) path = join(this.dir, `${n}-${base}`)
+      writeFileSync(path, u.data, { mode: 0o600 }); this.count++; return { uploaded: { id: u.id, path } }
+    } catch (e) { return { uploadFailed: { id: u.id, reason: `could not store it: ${e instanceof Error ? e.message : String(e)}` } } }
   }
-  if (command.length === 0) throw new Error("Missing command after --")
+  clear(): void { rmSync(this.dir, { recursive: true, force: true }) }
+}
+
+export type HostOptions = { command: string[]; cwd?: string; env?: Record<string, string>; hostname?: string; port?: number; stopGraceMs?: number; shiftEnterLf?: boolean }
+export type Host = { url: string; stop(): Promise<void> }
+type Conn = { cols: number; rows: number; proc?: Subprocess; uploads?: UploadStore }
+
+const clamp = (v: string | null, fb: number): number => { const n = Number(v); return Number.isInteger(n) && n > 0 && n <= 4096 ? n : fb }
+const sameOrigin = (req: Request): boolean => { const o = req.headers.get("origin"); if (!o) return true; try { return new URL(o).host === req.headers.get("host") } catch { return false } }
+const alive = (p: Subprocess): boolean => p.exitCode === null && p.signalCode === null
+
+export function startHost(options: HostOptions): Host {
+  const conns = new Set<ServerWebSocket<Conn>>(), procs = new Set<Subprocess>(), uploads = uploadRoot()
+  const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", ...options.env }
+  let ids = 0
+  const close = (ws: ServerWebSocket<Conn>) => { conns.delete(ws); ws.data.uploads?.clear(); if (ws.data.proc?.exitCode === null) ws.data.proc.kill("SIGHUP") }
+
+  const server: Server<Conn> = Bun.serve<Conn>({
+    hostname: options.hostname ?? "127.0.0.1", port: options.port ?? 7681, development: false, routes: { "/": page },
+    fetch(req, srv) {
+      const url = new URL(req.url)
+      if (url.pathname !== "/input-config" && url.pathname !== "/pty") return new Response("Not found", { status: 404 })
+      if (!sameOrigin(req)) return new Response("Forbidden", { status: 403 })
+      if (url.pathname === "/input-config") return Response.json({ shiftEnterLf: options.shiftEnterLf === true })
+      return srv.upgrade(req, { data: { cols: clamp(url.searchParams.get("cols"), 80), rows: clamp(url.searchParams.get("rows"), 24) } }) ? undefined : new Response("Expected a WebSocket upgrade", { status: 400 })
+    },
+    websocket: {
+      maxPayloadLength: maxFrameBytes, close,
+      open(ws) {
+        conns.add(ws); ws.data.uploads = new UploadStore(uploads, ++ids)
+        const proc = Bun.spawn(options.command, { cwd: options.cwd, env, terminal: { cols: ws.data.cols, rows: ws.data.rows, data: (_t, b) => ws.send(encodeServerFrame({ output: b })) } })
+        ws.data.proc = proc; procs.add(proc)
+        void proc.exited.then(async (code) => {
+          procs.delete(proc); await Bun.sleep(50); proc.terminal?.close()
+          if (ws.readyState === WebSocket.OPEN) { ws.send(encodeServerFrame({ exit: code })); ws.close(1000, "process exited") }
+        })
+      },
+      message(ws, text) {
+        const f = decodeClientFrame(String(text)), term = ws.data.proc?.terminal
+        if (!f || !term || term.closed) return
+        if ("input" in f) term.write(f.input)
+        else if ("resize" in f) term.resize(f.resize.cols, f.resize.rows)
+        else ws.send(encodeServerFrame("upload" in f ? ws.data.uploads!.store(f.upload) : { pong: true }))
+      },
+    },
+  })
+
+  return {
+    url: server.url.toString(),
+    async stop() {
+      for (const ws of conns) close(ws)
+      const running = [...procs], exited = Promise.all(running.map((p) => p.exited))
+      for (const p of running) if (alive(p)) p.kill("SIGHUP")
+      if (!(await Promise.race([exited.then(() => true), Bun.sleep(options.stopGraceMs ?? 3000).then(() => false)]))) {
+        for (const p of running) if (alive(p)) { try { process.kill(-p.pid, "SIGKILL") } catch { p.kill("SIGKILL") } }
+        await exited
+      }
+      if (running.length) await Bun.sleep(100)
+      await server.stop(true); rmSync(uploads, { recursive: true, force: true })
+    },
+  }
+}
+
+export function parseArgs(argv: string[]): HostOptions | null {
+  const split = argv.indexOf("--"), flags = split === -1 ? argv : argv.slice(0, split), command = split === -1 ? [] : argv.slice(split + 1)
+  let hostname = "127.0.0.1", port = 7681, cwd = process.cwd(), shiftEnterLf = false
+  for (let i = 0; i < flags.length; i++) {
+    const f = flags[i], v = flags[i + 1]
+    if (f === "--help" || f === "-h") return null
+    if (f === "--shift-enter-lf") { shiftEnterLf = true; continue }
+    if (f === "--host" && v) hostname = v
+    else if (f === "--port" && v && /^\d+$/.test(v)) port = Number(v)
+    else if (f === "--cwd" && v) cwd = resolve(v)
+    else throw new Error(`Unknown or incomplete option: ${f}`)
+    i++
+  }
+  if (!command.length) throw new Error("Missing command after --")
   return { hostname, port, cwd, shiftEnterLf, command }
 }
 
-try {
-  const options = parse(process.argv.slice(2))
-  if (!options) {
-    process.stdout.write(usage)
-  } else {
-    const host = startHost(options)
-    process.stdout.write(`hya-tui-web listening on ${host.url}\n`)
-    // SIGINT/SIGTERM/SIGHUP: stop serving and end every tab's process
-    // (SIGHUP, then SIGKILL after a grace period) before exiting.
-    let stopping = false
-    const stop = () => {
-      if (stopping) return
-      stopping = true
-      void host.stop().finally(() => process.exit(0))
+if (import.meta.main) {
+  try {
+    const opts = parseArgs(process.argv.slice(2))
+    if (!opts) process.stdout.write(usage)
+    else {
+      const host = startHost(opts); process.stdout.write(`hya-tui-web listening on ${host.url}\n`)
+      let stopping = false; const stop = () => { if (!stopping) { stopping = true; void host.stop().finally(() => process.exit(0)) } }
+      for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, stop)
     }
-    process.on("SIGINT", stop)
-    process.on("SIGTERM", stop)
-    process.on("SIGHUP", stop)
-  }
-} catch (error) {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${usage}`)
-  process.exit(2)
+  } catch (e) { process.stderr.write(`${e instanceof Error ? e.message : String(e)}\n${usage}`); process.exit(2) }
 }

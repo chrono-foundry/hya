@@ -1,188 +1,54 @@
-// Browser side: xterm.js fitted to the window, attached to the host's `/pty`
-// WebSocket. `window.hyaTerm` exposes the terminal to test drivers.
-
+// Browser side: xterm.js fitted to the viewport, attached to `/pty` WebSocket.
 import { FitAddon } from "@xterm/addon-fit"
 import { Terminal } from "@xterm/xterm"
-import { decodeServerFrame, encodeClientFrame } from "../src/frames"
-import { pastedPathsText } from "../src/uploadText"
-import { pageTitle } from "../src/title"
-import { createNotificationDeduper, notificationTag, osc777Notification, osc9Notification, shouldShowNotification, type NotificationRequest } from "../src/notify"
+import { createNotificationDeduper, decodeServerFrame, encodeClientFrame, notificationTag, osc777Notification, osc9Notification, pageTitle, pastedPathsText, shouldShowNotification, type NotificationRequest } from "../src/protocol"
 
-export type HyaTermHook = {
-  term: Terminal
-  /** True once the WebSocket is open. */
-  connected: boolean
-  /** Child exit code once the host reports it, else null. */
-  exitCode: number | null
-  /** Count of output frames written, for settle detection. */
-  frames: number
-}
+export type HyaTermHook = { term: Terminal; connected: boolean; exitCode: number | null; frames: number }
+declare global { interface Window { hyaTerm: HyaTermHook } }
 
-declare global {
-  interface Window {
-    hyaTerm: HyaTermHook
-  }
-}
+const params = new URLSearchParams(location.search), el = document.getElementById("terminal")!, fit = new FitAddon()
+const term = new Terminal({ allowProposedApi: true, cursorBlink: false, fontFamily: params.get("font") ?? "Menlo, 'DejaVu Sans Mono', monospace", fontSize: Number(params.get("fontSize") ?? 14), theme: { background: "#11151b" } })
+term.loadAddon(fit); term.open(el); fit.fit()
+const hook: HyaTermHook = (window.hyaTerm = { term, connected: false, exitCode: null, frames: 0 })
+const socket = new WebSocket(Object.assign(new URL(`pty?cols=${term.cols}&rows=${term.rows}`, location.href), { protocol: location.protocol === "https:" ? "wss:" : "ws:" }))
+const enc = new TextEncoder(), pendingUploads = new Map<string, (a: { path: string } | { reason: string }) => void>()
+const send = (t: string) => { if (socket.readyState === WebSocket.OPEN) socket.send(t) }
+let shiftEnterLf = false, uploadIds = 0
 
-const params = new URLSearchParams(location.search)
-const term = new Terminal({
-  allowProposedApi: true,
-  cursorBlink: false,
-  fontFamily: params.get("font") ?? "Menlo, 'DejaVu Sans Mono', monospace",
-  fontSize: Number(params.get("fontSize") ?? 14),
-  theme: { background: "#11151b" },
-})
-const fit = new FitAddon()
-term.loadAddon(fit)
-term.open(document.getElementById("terminal")!)
-fit.fit()
-
-const hook: HyaTermHook = { term, connected: false, exitCode: null, frames: 0 }
-window.hyaTerm = hook
-
-const socketUrl = new URL("pty", location.href)
-socketUrl.protocol = location.protocol === "https:" ? "wss:" : "ws:"
-socketUrl.searchParams.set("cols", String(term.cols))
-socketUrl.searchParams.set("rows", String(term.rows))
-const socket = new WebSocket(socketUrl)
-const encoder = new TextEncoder()
-
-socket.addEventListener("open", () => {
-  hook.connected = true
-})
-/** Answers to upload frames, by upload id. */
-const pendingUploads = new Map<string, (answer: { path: string } | { reason: string }) => void>()
-
-socket.addEventListener("message", (event) => {
-  const frame = decodeServerFrame(String(event.data))
-  if (!frame) return
-  if ("output" in frame) {
-    term.write(frame.output)
-    hook.frames++
-  } else if ("exit" in frame) {
-    hook.exitCode = frame.exit
-    term.write(`\r\n\x1b[2m[process exited with code ${frame.exit}]\x1b[0m\r\n`)
-  } else if ("uploaded" in frame) {
-    pendingUploads.get(frame.uploaded.id)?.({ path: frame.uploaded.path })
-  } else if ("uploadFailed" in frame) {
-    pendingUploads.get(frame.uploadFailed.id)?.({ reason: frame.uploadFailed.reason })
-  }
+socket.addEventListener("open", () => { hook.connected = true })
+socket.addEventListener("message", (ev) => {
+  const f = decodeServerFrame(String(ev.data))
+  if (!f) return
+  if ("output" in f) { term.write(f.output); hook.frames++ }
+  else if ("exit" in f) { hook.exitCode = f.exit; term.write(`\r\n\x1b[2m[process exited with code ${f.exit}]\x1b[0m\r\n`) }
+  else pendingUploads.get("uploaded" in f ? f.uploaded.id : "uploadFailed" in f ? f.uploadFailed.id : "")?.("uploaded" in f ? { path: f.uploaded.path } : "uploadFailed" in f ? { reason: f.uploadFailed.reason } : { reason: "" })
 })
 
-function send(text: string) {
-  if (socket.readyState === WebSocket.OPEN) socket.send(text)
-}
-
-// xterm.js does not expose Shift+Enter as a distinct terminal sequence. The
-// generic host enables this mapping only for programs that opt in with
-// `--shift-enter-lf`; otherwise it preserves xterm.js's ordinary CR behavior.
-let shiftEnterLf = false
-void fetch("/input-config")
-  .then(async (response) => response.ok ? await response.json() as { shiftEnterLf?: unknown } : undefined)
-  .then((config) => { shiftEnterLf = config?.shiftEnterLf === true })
-  .catch(() => undefined)
-const terminalElement = document.getElementById("terminal")!
-terminalElement.addEventListener("keydown", (event) => {
-  if (!shiftEnterLf || event.isComposing || event.key !== "Enter" || !event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return
-  event.preventDefault()
-  event.stopImmediatePropagation()
-  send(encodeClientFrame({ input: encoder.encode("\n") }))
-}, true)
-
-term.onData((data) => send(encodeClientFrame({ input: encoder.encode(data) })))
-term.onBinary((data) => send(encodeClientFrame({ input: Uint8Array.from(data, (char) => char.charCodeAt(0)) })))
+void fetch("/input-config").then(async (r) => r.ok && (await r.json() as { shiftEnterLf?: unknown }).shiftEnterLf === true).then((v) => { shiftEnterLf = v }).catch(() => undefined)
+el.addEventListener("keydown", (e) => { if (shiftEnterLf && !e.isComposing && e.key === "Enter" && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) { e.preventDefault(); e.stopImmediatePropagation(); send(encodeClientFrame({ input: enc.encode("\n") })) } }, true)
+term.onData((d) => send(encodeClientFrame({ input: enc.encode(d) })))
+term.onBinary((d) => send(encodeClientFrame({ input: Uint8Array.from(d, (c) => c.charCodeAt(0)) })))
 term.onResize(({ cols, rows }) => send(encodeClientFrame({ resize: { cols, rows } })))
-new ResizeObserver(() => fit.fit()).observe(document.getElementById("terminal")!)
-term.focus()
+new ResizeObserver(() => fit.fit()).observe(el); term.focus()
 
-// Desktop notifications (docs/tui-web.md "Desktop notifications", ADR-0021):
-// generic mapping of OSC 9 / OSC 777 to a browser Notification, regardless
-// of what runs on the PTY. A program may send more than one notify sequence
-// for the same event (OSC 9 and OSC 777 together, for terminals that honor
-// only one); the deduper drops a same-body repeat within a short window,
-// and `tag` also asks the browser itself to coalesce duplicates it lets
-// through (a second tab, or one past the window).
-const notificationDeduper = createNotificationDeduper()
-function showNotification(request: NotificationRequest): void {
-  if (typeof Notification === "undefined" || Notification.permission !== "granted") return
-  if (!shouldShowNotification({ hidden: document.hidden, focused: document.hasFocus() })) return
-  if (!notificationDeduper.shouldShow(request.body, Date.now())) return
-  new Notification(request.title || document.title || "Notification", { body: request.body, tag: notificationTag(request) })
+const deduper = createNotificationDeduper(), initialTitle = document.title
+const notify = (r: NotificationRequest) => { if (typeof Notification !== "undefined" && Notification.permission === "granted" && shouldShowNotification({ hidden: document.hidden, focused: document.hasFocus() }) && deduper.shouldShow(r.body, Date.now())) new Notification(r.title || document.title || "Notification", { body: r.body, tag: notificationTag(r) }) }
+const askPerm = () => { if (typeof Notification !== "undefined" && Notification.permission === "default") void Notification.requestPermission().catch(() => undefined) }
+el.addEventListener("pointerdown", askPerm, { once: true }); el.addEventListener("keydown", askPerm, { once: true })
+term.onTitleChange((t) => { document.title = pageTitle(t, initialTitle) })
+term.parser.registerOscHandler(9, (p) => (notify(osc9Notification(p)), true))
+term.parser.registerOscHandler(777, (p) => { const r = osc777Notification(p); if (r) notify(r); return true })
+
+async function uploadAndPaste(files: readonly File[]) {
+  const answers = await Promise.all(files.map((file) => file.arrayBuffer().then((buf) => new Promise<{ path: string } | { reason: string }>((res) => {
+    const id = `u${++uploadIds}`; pendingUploads.set(id, (a) => { pendingUploads.delete(id); res(a) })
+    send(encodeClientFrame({ upload: { id, name: file.name || "pasted", mime: file.type, data: new Uint8Array(buf) } }))
+  }))))
+  const paths = answers.flatMap((a) => "path" in a ? [a.path] : []), failed = answers.flatMap((a, i) => "reason" in a ? [`${files[i]!.name}: ${a.reason}`] : [])
+  if (failed.length) { const div = Object.assign(document.createElement("div"), { className: "notice", textContent: `Not uploaded · ${failed.join(" · ")}` }); document.body.append(div); setTimeout(() => div.remove(), 6000) }
+  if (paths.length) term.paste(pastedPathsText(paths)); term.focus()
 }
-
-// The Notification permission prompt only opens on a user gesture; ask once,
-// the first time the user interacts with the page. A denial or an
-// unsupported browser is silent — no retry, no error.
-function requestNotificationPermissionOnce(): void {
-  if (typeof Notification === "undefined" || Notification.permission !== "default") return
-  void Notification.requestPermission().catch(() => undefined)
-}
-terminalElement.addEventListener("pointerdown", requestNotificationPermissionOnce, { once: true })
-terminalElement.addEventListener("keydown", requestNotificationPermissionOnce, { once: true })
-
-// The tab title follows the terminal title (OSC 0/2), as in a terminal
-// emulator's tab bar (ADR-0030); a cleared title shows the page's own again.
-const initialTitle = document.title
-term.onTitleChange((title) => { document.title = pageTitle(title, initialTitle) })
-
-term.parser.registerOscHandler(9, (payload) => {
-  showNotification(osc9Notification(payload))
-  return true
-})
-term.parser.registerOscHandler(777, (payload) => {
-  const request = osc777Notification(payload)
-  if (request) showNotification(request)
-  return true
-})
-
-// Pasted and dropped files (ADR-0037): each file goes to the host as an
-// `upload` frame; once the host has stored them, their paths are pasted into
-// the terminal, as a native terminal pastes the path of a file dragged into it.
-// Text pastes keep xterm.js's own handling. The host stores files only; what
-// the program does with the pasted paths is its own business.
-let uploadIds = 0
-function upload(file: File): Promise<{ path: string } | { reason: string }> {
-  return file.arrayBuffer().then((buffer) => new Promise((resolve) => {
-    const id = `u${++uploadIds}`
-    pendingUploads.set(id, (answer) => {
-      pendingUploads.delete(id)
-      resolve(answer)
-    })
-    send(encodeClientFrame({ upload: { id, name: file.name || "pasted", mime: file.type, data: new Uint8Array(buffer) } }))
-  }))
-}
-
-function notice(text: string): void {
-  const element = document.createElement("div")
-  element.className = "notice"
-  element.textContent = text
-  document.body.append(element)
-  setTimeout(() => element.remove(), 6000)
-}
-
-async function uploadAndPaste(files: readonly File[]): Promise<void> {
-  if (!files.length) return
-  const answers = await Promise.all(files.map(upload))
-  const paths = answers.flatMap((answer) => "path" in answer ? [answer.path] : [])
-  const failed = answers.flatMap((answer, index) => "reason" in answer ? [`${files[index]!.name}: ${answer.reason}`] : [])
-  if (failed.length) notice(`Not uploaded · ${failed.join(" · ")}`)
-  if (paths.length) term.paste(pastedPathsText(paths))
-  term.focus()
-}
-
-terminalElement.addEventListener("paste", (event) => {
-  const files = [...(event.clipboardData?.files ?? [])]
-  if (!files.length) return
-  event.preventDefault()
-  event.stopImmediatePropagation()
-  void uploadAndPaste(files)
-}, true)
-terminalElement.addEventListener("dragover", (event) => {
-  if (event.dataTransfer?.types.includes("Files")) event.preventDefault()
-})
-terminalElement.addEventListener("drop", (event) => {
-  const files = [...(event.dataTransfer?.files ?? [])]
-  if (!files.length) return
-  event.preventDefault()
-  void uploadAndPaste(files)
-})
+const onFiles = (e: Event, list: FileList | undefined, stop = false) => { const f = [...(list ?? [])]; if (f.length) { e.preventDefault(); if (stop) e.stopImmediatePropagation(); void uploadAndPaste(f) } }
+el.addEventListener("paste", (e) => onFiles(e, e.clipboardData?.files, true), true)
+el.addEventListener("dragover", (e) => { if (e.dataTransfer?.types.includes("Files")) e.preventDefault() })
+el.addEventListener("drop", (e) => onFiles(e, e.dataTransfer?.files))

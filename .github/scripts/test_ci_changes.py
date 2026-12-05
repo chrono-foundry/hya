@@ -148,17 +148,6 @@ class ClassifyPathsTests(unittest.TestCase):
         self.assertFalse(res.frontend)
         self.assertFalse(res.build_bin)
 
-    def test_independent_builtin_bundle_ci_skips_main_ci(self) -> None:
-        res = classify_paths([
-            "scripts/bundle-ci/verify.mjs",
-        ])
-        self.assertEqual(res, ScopeResult())
-        self.assertFalse(res.rust)
-        self.assertFalse(res.frontend)
-        self.assertFalse(res.build_bin)
-        self.assertFalse(res.tui)
-        self.assertFalse(res.docs)
-
 
 class CheckWebHelpersTests(unittest.TestCase):
     def test_collect_ids_ignores_inert_templates_and_comments(self) -> None:

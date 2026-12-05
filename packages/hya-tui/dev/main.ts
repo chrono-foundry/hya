@@ -1,153 +1,130 @@
-/**
- * `bun run dev`: the TUI against a mock backend, reloading as you edit.
- * Starts the dev server (mock hya.v2 + the dev page) and dev/tui.ts, which
- * restarts the TUI on source changes, either in the WebUI host shown on the
- * page or, with --terminal, in this terminal. Bundle TUIs reload in place
- * when their folder changes. Scenarios (dev/scenario.ts) come from
- * dev/scenarios/ and each loaded bundle's tui/ folder. With --proxy the TUI
- * talks to a real server instead, and the page saves what it saw as a
- * scenario (dev/record.ts).
- *
- * Usage: bun run dev [--terminal] [--scenario NAME | --proxy URL] [--port 7680] [--tui-port PORT] [--bundles DIR] [--bundle DIR]... [--dir DIR]
- *        bun run dev sync-fixtures [--bundles DIR]   (dev/syncFixtures.ts)
- */
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { existsSync, mkdtempSync, rmSync, watch, type FSWatcher } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { discoverTuiBundles, type BundleSource } from "./bundles"
-import { builtinScenarios, loadScenarios, scenarioFiles } from "./scenarioRunner"
-import { startDevServer } from "./server"
-import { syncFixtures } from "./syncFixtures"
+import { reloadFileEnv, supervisorEnv } from "../src/reload"
+import { discoverTuiBundles, FakeBackend, tuiCatalogEntry } from "../test/support/mockBackend"
 
-const usage = `Usage: bun run dev [options]
-       bun run dev sync-fixtures [--bundles DIR]   refresh test/fixtures/registry-bundles
+const root = resolve(import.meta.dir, ".."), defaultBundles = resolve(root, "../../../hya-bundles/bundles")
+const sessionStreamRe = /^\/v2\/sessions\/([^/]+)\/events\/stream$/
 
-  --terminal      run the TUI in this terminal instead of the dev page
-  --scenario NAME start in this scenario (default: empty); the page switches scenarios
-  --proxy URL     send the TUI's requests to the hya server at URL instead of the
-                  mock; the page saves what the TUI saw as a scenario
-  --port N        dev page and mock backend port (default 7680; 0 picks a free one)
-  --tui-port N    terminal page port (default: --port + 1)
-  --bundles DIR   load every bundle with a TUI under DIR
-                  (default: hya-bundles/bundles beside this checkout, if present)
-  --bundle DIR    load the bundle in DIR (repeatable; replaces the --bundles default)
-  --dir DIR       the TUI's working directory (default: the current directory)
-`
-
-const root = resolve(import.meta.dir, "..")
-const defaultBundles = resolve(root, "../../../hya-bundles/bundles")
-
-function parse(argv: string[]) {
-  let port = 7680
-  let tuiPort: number | undefined
-  let bundlesRoot: string | undefined
-  const bundleDirs: string[] = []
-  let dir = process.cwd()
-  let terminal = false
-  let scenario: string | undefined
-  let proxy: string | undefined
-  for (let i = 0; i < argv.length; i++) {
-    const flag = argv[i]
-    if (flag === "-h" || flag === "--help") return undefined
-    if (flag === "--terminal") {
-      terminal = true
+export function withSession(args: readonly string[], session: string | undefined): string[] {
+  const out: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--session") { i++; continue }
+    if (args[i] === "--continue" || args[i] === "--resume") {
+      if (args[i] === "--resume" && args[i + 1] && !args[i + 1]!.startsWith("--")) i++
       continue
     }
-    const value = argv[++i]
-    if (value === undefined) throw new Error(`${flag} needs a value`)
-    if (flag === "--port" && /^\d+$/.test(value)) port = Number(value)
-    else if (flag === "--tui-port" && /^\d+$/.test(value)) tuiPort = Number(value)
-    else if (flag === "--bundles") bundlesRoot = resolve(value)
-    else if (flag === "--bundle") bundleDirs.push(resolve(value))
-    else if (flag === "--dir") dir = resolve(value)
-    else if (flag === "--scenario") scenario = value
-    else if (flag === "--proxy" && URL.canParse(value)) proxy = value
-    else throw new Error(`unknown or invalid option ${flag} ${value}`)
+    out.push(args[i]!)
   }
-  if (proxy && scenario) throw new Error("--proxy and --scenario cannot be combined")
-  return { port, tuiPort: tuiPort ?? port + 1, bundlesRoot, bundleDirs, dir, terminal, scenario, proxy }
+  return session ? [...out, "--session", session] : out
 }
 
-function bundleSources(options: NonNullable<ReturnType<typeof parse>>): BundleSource[] {
-  if (options.bundleDirs.length) return options.bundleDirs.flatMap((dir) => discoverTuiBundles(dir))
-  const rootDir = options.bundlesRoot ?? (existsSync(defaultBundles) ? defaultBundles : undefined)
-  if (!rootDir) return []
-  if (!existsSync(rootDir)) throw new Error(`--bundles ${rootDir} does not exist`)
-  return discoverTuiBundles(rootDir)
-}
-
-if (process.argv[2] === "sync-fixtures") {
-  const [flag, value] = process.argv.slice(3)
-  if (flag !== undefined && (flag !== "--bundles" || !value)) {
-    process.stderr.write(usage)
-    process.exit(2)
+export function createDevHandler(backend: Pick<FakeBackend, "fetcher">): (req: Request) => Promise<Response> {
+  let activeSession: string | undefined
+  return async (req: Request): Promise<Response> => {
+    const url = new URL(req.url), path = url.pathname
+    if (req.method === "GET" && path === "/__dev/session") return Response.json({ session: activeSession })
+    const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.text()
+    const res = await backend.fetcher(req.url, { method: req.method, headers: req.headers, body, signal: req.signal })
+    if (res.ok) {
+      // The foreground session's stream requests includeDescendants=true; child transcript panes do not.
+      const streamMatch = sessionStreamRe.exec(path)
+      if (streamMatch && url.searchParams.get("includeDescendants") === "true") activeSession = decodeURIComponent(streamMatch[1]!)
+      else if (req.method === "POST" && path === "/v2/tui-hydrate") {
+        try { const h = (await res.clone().json()) as { initialSession?: { id?: string } }; if (h.initialSession?.id) activeSession = h.initialSession.id } catch {}
+      } else if (req.method === "DELETE") {
+        const delMatch = /^\/v2\/sessions\/([^/]+)$/.exec(path)
+        if (delMatch && activeSession === decodeURIComponent(delMatch[1]!)) activeSession = undefined
+      }
+    }
+    return res
   }
-  const root = resolve(value ?? defaultBundles)
-  const head = Bun.spawnSync(["git", "-C", root, "log", "-1", "--format=%h %s"]).stdout.toString().trim()
-  for (const [id, files] of Object.entries(syncFixtures(root))) process.stdout.write(`${id}: ${files.join(" ")}\n`)
-  process.stdout.write(`synced from ${root}${head ? ` at ${head}` : ""}\n`)
-  process.exit(0)
 }
 
-let options: ReturnType<typeof parse>
-try {
-  options = parse(process.argv.slice(2))
-} catch (error) {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${usage}`)
-  process.exit(2)
+if (import.meta.main) {
+  if (process.argv[2] === "--supervise") {
+    const args = process.argv.slice(3), entry = join(root, "src/main.ts")
+    const serverIdx = args.indexOf("--server"), serverUrl = serverIdx >= 0 ? args[serverIdx + 1] : undefined
+    const env = { ...process.env, HYA_TUI_SOURCE: "1", [reloadFileEnv]: join(tmpdir(), `hya-tui-dev-${process.pid}-${randomUUID()}.json`), [supervisorEnv]: String(process.pid) }
+    let child: Bun.Subprocess | undefined, stopping = false, restarting = false, timer: Timer | undefined, chain: Promise<void> = Promise.resolve()
+    const watchers: FSWatcher[] = []
+    const closeWatchers = () => { if (timer) clearTimeout(timer); for (const w of watchers) try { w.close() } catch {} }
+    const openSession = async (): Promise<string | undefined> => {
+      if (!serverUrl) return undefined
+      try { const res = await fetch(`${serverUrl}/__dev/session`); if (res.ok) return ((await res.json()) as { session?: string }).session } catch {}
+      return undefined
+    }
+    const startChild = (session?: string) => {
+      const proc = Bun.spawn([process.execPath, entry, ...withSession(args, session)], { env, stdin: "inherit", stdout: "inherit", stderr: "inherit" })
+      child = proc
+      void proc.exited.then((code) => {
+        if (child !== proc || restarting) return
+        if (stopping || code === 0) { closeWatchers(); process.exit(code) }
+        process.stdout.write(`\r\nhya-tui-dev: TUI exited with code ${code}; waiting for next source change (Ctrl+C quits).\r\n`)
+      })
+    }
+    const restartChild = () => {
+      chain = chain.then(async () => {
+        if (stopping) return
+        restarting = true
+        const session = await openSession()
+        const prev = child
+        if (prev && prev.exitCode === null && prev.signalCode === null) { prev.kill("SIGTERM"); await prev.exited }
+        if (!stopping) { process.stdout.write("\x1b[2J\x1b[H"); startChild(session) }
+        restarting = false
+      })
+    }
+    for (const dir of [join(root, "src"), resolve(root, "../hya-tui-sdk/src")]) {
+      if (existsSync(dir)) watchers.push(watch(dir, { recursive: true }, () => { if (stopping) return; if (timer) clearTimeout(timer); timer = setTimeout(restartChild, 150) }))
+    }
+    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      process.on(sig, () => {
+        stopping = true; closeWatchers()
+        if (!child || child.exitCode !== null || child.signalCode !== null) process.exit(130)
+        child.kill(sig)
+      })
+    }
+    startChild()
+  } else {
+    const usage = "Usage: bun run dev [--terminal] [--port 7680] [--tui-port PORT] [--bundles DIR] [--bundle DIR]... [--dir DIR]\n"
+    let port = 7680, tuiPort: number | undefined, bundlesRoot: string | undefined, dir = process.cwd(), terminal = false
+    const bundleDirs: string[] = []
+    for (let i = 2; i < process.argv.length; i++) {
+      const f = process.argv[i]
+      if (f === "-h" || f === "--help") { process.stdout.write(usage); process.exit(0) }
+      if (f === "--terminal") { terminal = true; continue }
+      const v = process.argv[++i]; if (!v) { process.stderr.write(`${f} needs a value\n${usage}`); process.exit(2) }
+      if (f === "--port" && /^\d+$/.test(v)) port = Number(v)
+      else if (f === "--tui-port" && /^\d+$/.test(v)) tuiPort = Number(v)
+      else if (f === "--bundles") bundlesRoot = resolve(v)
+      else if (f === "--bundle") bundleDirs.push(resolve(v))
+      else if (f === "--dir") dir = resolve(v)
+      else { process.stderr.write(`unknown option ${f}\n${usage}`); process.exit(2) }
+    }
+    tuiPort ??= port + 1
+    const bRoot = bundlesRoot ?? (existsSync(defaultBundles) ? defaultBundles : undefined)
+    const bundles = bundleDirs.length ? bundleDirs.flatMap((d) => discoverTuiBundles(d)) : bRoot ? discoverTuiBundles(bRoot) : []
+    const backend = new FakeBackend({ directory: dir, autoReply: (text) => `(mock reply) ${text}`, tuiExtensions: bundles.map((b) => tuiCatalogEntry(b.dir)) })
+    const server = Bun.serve({ port, hostname: "127.0.0.1", idleTimeout: 0, fetch: createDevHandler(backend) })
+    const home = mkdtempSync(join(tmpdir(), "hya-tui-dev-")), env = { ...process.env, HYA_HOME: home, HYA_TUI_SOURCE: "1" }
+    const superCmd = [process.execPath, import.meta.path, "--supervise", "--server", server.url.toString().replace(/\/$/, ""), "--dir", dir]
+    process.stdout.write(`hya TUI dev: mock backend ${server.url}${terminal ? "" : ` · open http://127.0.0.1:${tuiPort}/`}\n`)
+    const host = terminal
+      ? Bun.spawn(superCmd, { env, stdin: "inherit", stdout: "inherit", stderr: "inherit" })
+      : Bun.spawn([process.execPath, resolve(root, "../hya-tui-web/src/main.ts"), "--port", String(tuiPort), "--cwd", dir, "--", ...superCmd], { env, stdout: "inherit", stderr: "inherit" })
+    let stopping = false
+    const stop = async (code: number) => {
+      if (stopping) return
+      stopping = true
+      host.kill("SIGTERM")
+      await host.exited
+      server.stop(true)
+      rmSync(home, { recursive: true, force: true })
+      process.exit(code)
+    }
+    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, () => void stop(0))
+    void host.exited.then((code) => { if (!stopping) void stop(terminal ? code : 1) })
+  }
 }
-if (!options) {
-  process.stdout.write(usage)
-  process.exit(0)
-}
-
-// With --proxy the real server serves the bundle TUIs.
-const bundles = options.proxy ? [] : bundleSources(options)
-const scenarios = await loadScenarios(scenarioFiles(builtinScenarios, bundles))
-for (const entry of scenarios) if (entry.error) process.stderr.write(`hya TUI dev: scenario not loaded: ${entry.error}\n`)
-if (options.scenario && !scenarios.some((e) => e.id === options.scenario && e.scenario)) {
-  process.stderr.write(`--scenario ${options.scenario}: no such loaded scenario; loaded: ${scenarios.filter((e) => e.scenario).map((e) => e.id).join(", ")}\n`)
-  process.exit(2)
-}
-const home = mkdtempSync(join(tmpdir(), "hya-tui-dev-home-"))
-const server = startDevServer({
-  port: options.port,
-  bundles,
-  scenarios,
-  ...(options.scenario ? { scenario: options.scenario } : {}),
-  watch: true,
-  tuiUrl: options.terminal ? undefined : `http://127.0.0.1:${options.tuiPort}/`,
-  seed: { directory: options.dir, autoReply: (text) => `(mock reply) ${text}` },
-  galleryDir: join(home, "gallery"),
-  ...(options.proxy ? { proxy: options.proxy } : {}),
-})
-process.stdout.write(`hya TUI dev: ${options.terminal ? "controls at" : "open"} ${server.url}/\n`)
-if (options.proxy) process.stdout.write(`  proxying to ${options.proxy}; save a recording on the page\n`)
-process.stdout.write(`  gallery ${server.url}/__dev/gallery/ (frames as text in ${join(home, "gallery")})\n`)
-process.stdout.write(`  ${bundles.length} bundle TUI${bundles.length === 1 ? "" : "s"}${bundles.length ? `: ${bundles.map((b) => b.id).join(", ")}` : ""}\n`)
-
-const tui = [process.execPath, join(import.meta.dir, "tui.ts"), "--server", server.url, "--dir", options.dir]
-const env = { ...process.env, HYA_HOME: home }
-// In the terminal the TUI owns stdin and the user quits it there; its exit ends the run.
-const host = options.terminal
-  ? Bun.spawn(tui, { env, stdin: "inherit", stdout: "inherit", stderr: "inherit" })
-  : Bun.spawn([process.execPath, resolve(root, "../hya-tui-web/src/main.ts"), "--port", String(options.tuiPort), "--cwd", options.dir, "--", ...tui], { env, stdout: "inherit", stderr: "inherit" })
-
-let stopping = false
-// A closing terminal sends more signals while this runs; only the first one stops.
-async function stop(code: number): Promise<void> {
-  if (stopping) return
-  stopping = true
-  host.kill("SIGTERM")
-  await host.exited
-  await server.stop()
-  rmSync(home, { recursive: true, force: true })
-  process.exit(code)
-}
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => void stop(0))
-void host.exited.then((code) => {
-  if (stopping) return
-  if (options.terminal) return void stop(code)
-  process.stderr.write(`hya TUI dev: the terminal host exited (${code})\n`)
-  void stop(1)
-})

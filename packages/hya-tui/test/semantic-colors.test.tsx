@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { TextAttributes, type RGBA } from "@opentui/core"
 import { testRender } from "@opentui/solid"
-import { PaneFrame } from "../src/components/PaneFrame"
+import { PaneFrame } from "../src/components/Workspace"
 import { RenderTree } from "../src/extensions/renderTree"
 import { validateRenderNode } from "../src/extensions/wire"
 import { colors, defaultThemeName, setTheme } from "../src/theme"
@@ -22,15 +22,15 @@ test("a focused frame has a blue border and an independently neutral title", asy
   expect(hex(span("Window title")?.fg)).toBe(colors.heading)
 })
 
-test("extension roles validate and render with the same meanings; legacy accent means focus", async () => {
-  const roles = ["fg", "muted", "focus", "heading", "link", "activity", "success", "warning", "error", "border", "accent"] as const
+test("extension roles validate and render with the same meanings", async () => {
+  const roles = ["fg", "muted", "focus", "heading", "link", "activity", "success", "warning", "error", "border"] as const
   const tree = { kind: "column" as const, children: roles.map((role) => ({ kind: "text" as const, text: `role-${role}`, style: { color: role } })) }
   expect(validateRenderNode(tree, { slot: "forbid", actions: false })).toEqual(tree)
   setup = await testRender(() => <RenderTree node={tree} />, { width: 40, height: 15 })
   for (const theme of ["hya", "light", "ember"]) {
     setTheme(theme)
     await setup.renderOnce()
-    for (const role of roles) expect(hex(span(`role-${role}`)?.fg)).toBe(role === "accent" ? colors.focus : colors[role])
+    for (const role of roles) expect(hex(span(`role-${role}`)?.fg)).toBe(colors[role])
     expect((span("role-link")?.attributes ?? 0) & TextAttributes.UNDERLINE).toBe(TextAttributes.UNDERLINE)
   }
 })

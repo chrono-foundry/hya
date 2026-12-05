@@ -1,173 +1,82 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
+import fs from "node:fs"
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
-
-import {
-  cleanupTempDirs,
-  initializeRequest,
-  makePluginDir,
-  makeTempDir,
-  runAdapterProcess,
-} from "./helpers"
 import { translatePlugin } from "../src/translate"
+import { cleanupTempDirs, initializeRequest, makePluginDir, makeTempDir, runAdapterProcess, runCli, writePluginDir } from "./helpers"
 
 afterEach(cleanupTempDirs)
 
-describe("runtime handshake", () => {
-  test("initialize declares the claude kind, configured id, and skills", async () => {
-    const dir = await makePluginDir({
-      name: "handshake",
-      agents: [{ name: "worker", body: "Work." }],
-      hooksJson: {
-        PreToolUse: [{ matcher: "", hooks: [{ type: "command", command: "true" }] }],
-      },
-    })
-    const { responses, exitCode } = await runAdapterProcess(
-      [initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "shutdown", params: {} }],
-      { argv: ["--plugin-dir", dir, "--plugin-id", "handshake"] },
-    )
-    expect(exitCode).toBe(0)
-    expect(responses).toHaveLength(2)
-    const init = responses[0]?.result as Record<string, unknown>
-    expect((init["plugin"] as Record<string, unknown>)["id"]).toBe("handshake")
-    expect((init["plugin"] as Record<string, unknown>)["kind"]).toBe("claude")
-    expect(init["protocol_version"]).toBe(1)
-    expect(init["tools"]).toEqual([])
-    const skills = init["skills"] as { id: string; digest: string }[]
-    expect(skills).toEqual([])
-    const hooks = init["hooks"] as { name: string }[]
-    expect(hooks.map((hook) => hook.name)).toEqual(["tool.execute.before"])
-  })
+test("CLI flags handle --help, --version, marketplace emit, and reject missing or unknown flags", async () => {
+  const help = await runCli(["--help"])
+  expect(help.exitCode).toBe(0); expect(help.stdout).toContain("hya-claude-adapter")
+  const ver = await runCli(["--version"])
+  expect(ver.exitCode).toBe(0); expect(ver.stdout.trim()).toBe("1.0.0")
+  for (const args of [[], ["--wat"], ["--plugin-dir"], ["--emit-bundle-manifest"]]) {
+    expect((await runCli(args)).exitCode).toBe(1)
+  }
 
-  test("initialize rejects a non-plugin directory", async () => {
-    const { responses } = await runAdapterProcess(
-      [initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "shutdown", params: {} }],
-      { argv: ["--plugin-dir", "/tmp/not-a-plugin"] },
-    )
-    expect(responses[0]?.error?.code).toBe(-32602)
-    expect(responses[0]?.error?.message).toContain("plugin.json")
-  })
-
-  test("initializes from a self-contained installed bundle runtime snapshot", async () => {
-    const plugin = await makePluginDir({
-      skills: [{ name: "scan", body: "Scan." }],
-      hooksJson: { PreToolUse: [{ hooks: [{ type: "command", command: "true" }] }] },
-    })
-    const translation = translatePlugin(plugin)
-    const snapshot = translation.files.find((file) => file.path === "runtime/claude-plugin.json")
-    expect(snapshot).toBeDefined()
-    const root = await makeTempDir()
-    await mkdir(path.join(root, "runtime"), { recursive: true })
-    const runtimeFile = path.join(root, "runtime/claude-plugin.json")
-    await writeFile(runtimeFile, snapshot?.content ?? "")
-    const { responses, exitCode } = await runAdapterProcess(
-      [initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "shutdown", params: {} }],
-      { argv: ["--bundle-runtime", runtimeFile, "--plugin-id", "installed"] },
-    )
-    expect(exitCode).toBe(0)
-    const init = responses[0]?.result as Record<string, unknown>
-    expect((init["skills"] as { id: string }[]).map((skill) => skill.id)).toEqual(["scan"])
-    expect((init["hooks"] as { name: string }[]).map((hook) => hook.name)).toEqual(["tool.execute.before"])
-  })
-
-  test("runs native lifecycle hooks from a materialized bundle after source removal", async () => {
-    const plugin = await makePluginDir({
-      hooksJson: {
-        SessionStart: [{ hooks: [{ type: "command", command: "printf started > ${CLAUDE_PLUGIN_ROOT}/marker" }] }],
-      },
-    })
-    const translation = translatePlugin(plugin)
-    const root = await makeTempDir()
-    for (const file of translation.files) {
-      const target = path.join(root, file.path)
-      await mkdir(path.dirname(target), { recursive: true })
-      await writeFile(target, file.content)
-    }
-    await rm(plugin, { recursive: true, force: true })
-    const runtimeFile = path.join(root, "runtime/claude-plugin.json")
-    const run = await runAdapterProcess([
-      initializeRequest(1),
-      { jsonrpc: "2.0", id: 3, method: "hook/session.start", params: { session: "ses_test" } },
-      { jsonrpc: "2.0", id: 2, method: "shutdown", params: {} },
-    ], { argv: ["--bundle-runtime", runtimeFile, "--plugin-id", "installed"] })
-    expect(run.exitCode).toBe(0)
-    expect(await readFile(path.join(root, "claude-plugin/marker"), "utf8")).toBe("started")
-  })
+  const root = await makeTempDir(), plugin = path.join(root, "plugins/demo")
+  fs.mkdirSync(plugin, { recursive: true })
+  await writePluginDir(plugin, { name: "market-demo" })
+  fs.writeFileSync(path.join(root, "marketplace.json"), JSON.stringify({ name: "fixture", plugins: [{ name: "demo", source: "./plugins/demo" }] }))
+  const emit = await runCli(["--emit-bundle-manifest", "--marketplace", root, "--entry", "demo"])
+  expect(emit.exitCode).toBe(0)
+  expect((JSON.parse(emit.stdout) as { manifest: string }).manifest).toContain('id: "claude/market-demo"')
 })
 
-describe("hook dispatch", () => {
-  test("translates a CC block decision into a hya veto", async () => {
-    const dir = await makePluginDir({
-      name: "veto",
-      hooksJson: {
-        PreToolUse: [
-          {
-            matcher: "Bash",
-            hooks: [
-              {
-                type: "command",
-                command: `input=$(cat); printf '%s' "$input" | grep -q '"tool_name":"Bash"' && printf '{"decision":"block","reason":"denied by policy"}'`,
-              },
-            ],
-          },
-        ],
-      },
-    })
-    const { responses } = await runAdapterProcess(
-      [
-        initializeRequest(1),
-        {
-          jsonrpc: "2.0",
-          id: 2,
-          method: "hook/tool.execute.before",
-          params: {
-            session: "s",
-            message: "m",
-            call: "c1",
-            tool: "bash",
-            input: { command: "ls" },
-          },
-        },
-        {
-          jsonrpc: "2.0",
-          id: 3,
-          method: "hook/tool.execute.before",
-          params: {
-            session: "s",
-            message: "m",
-            call: "c2",
-            tool: "read",
-            input: { path: "x" },
-          },
-        },
-        { jsonrpc: "2.0", id: 4, method: "shutdown", params: {} },
-      ],
-      { argv: ["--plugin-dir", dir] },
-    )
-    expect(responses).toHaveLength(4)
-    expect(responses.find((reply) => reply.id === 2)?.result).toEqual({ outcome: "veto", reason: "denied by policy" })
-    expect(responses.find((reply) => reply.id === 3)?.result).toEqual({ outcome: "continue", input: { path: "x" } })
-  })
-
-  test("tool/call is not served in v1", async () => {
-    const dir = await makePluginDir({ name: "notools" })
-    const { responses } = await runAdapterProcess(
-      [
-        initializeRequest(1),
-        { jsonrpc: "2.0", id: 5, method: "tool/call", params: { tool: "x", session: "s", call: "c", input: {} } },
-        { jsonrpc: "2.0", id: 6, method: "shutdown", params: {} },
-      ],
-      { argv: ["--plugin-dir", dir] },
-    )
-    expect(responses[1]?.error?.code).toBe(-32601)
-  })
-})
-
-test("failed guard blocks the tool with diagnostics", async () => {
+test("initialize declares claude kind, configured id, hooks, and rejects non-plugin directories", async () => {
   const dir = await makePluginDir({
-    name: "broken-guard",
-    hooksJson: { PreToolUse: [{ hooks: [{ type: "command", command: "echo unavailable >&2; exit 7" }] }] },
+    name: "handshake", agents: [{ name: "worker", body: "Work." }],
+    hooksJson: { PreToolUse: [{ matcher: "", hooks: [{ type: "command", command: "true" }] }] },
   })
+  const { responses, exitCode } = await runAdapterProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "shutdown", params: {} }], { argv: ["--plugin-dir", dir, "--plugin-id", "handshake"] })
+  expect(exitCode).toBe(0)
+  expect(responses[0]?.result).toMatchObject({ protocol_version: 1, plugin: { id: "handshake", kind: "claude" }, tools: [], skills: [], hooks: [{ name: "tool.execute.before" }] })
+
+  const bad = await runAdapterProcess([initializeRequest(1), { jsonrpc: "2.0", id: 2, method: "shutdown", params: {} }], { argv: ["--plugin-dir", "/tmp/not-a-plugin"] })
+  expect(bad.responses[0]?.error?.code).toBe(-32602); expect(bad.responses[0]?.error?.message).toContain("plugin.json")
+})
+
+test("initializes and runs lifecycle hooks from a materialized --bundle-runtime snapshot after source removal", async () => {
+  const plugin = await makePluginDir({
+    skills: [{ name: "scan", body: "Scan." }],
+    hooksJson: {
+      PreToolUse: [{ hooks: [{ type: "command", command: "true" }] }],
+      SessionStart: [{ hooks: [{ type: "command", command: "printf started > ${CLAUDE_PLUGIN_ROOT}/marker" }] }],
+    },
+  })
+  const tr = translatePlugin(plugin), root = await makeTempDir()
+  for (const f of tr.files) { const target = path.join(root, f.path); await mkdir(path.dirname(target), { recursive: true }); await writeFile(target, f.content) }
+  await rm(plugin, { recursive: true, force: true })
+  const runtimeFile = path.join(root, "runtime/claude-plugin.json")
+  const run = await runAdapterProcess([
+    initializeRequest(1),
+    { jsonrpc: "2.0", id: 3, method: "hook/session.start", params: { session: "ses_test" } },
+    { jsonrpc: "2.0", id: 2, method: "shutdown", params: {} },
+  ], { argv: ["--bundle-runtime", runtimeFile, "--plugin-id", "installed"] })
+  expect(run.exitCode).toBe(0)
+  expect(run.responses[0]?.result).toMatchObject({ skills: [{ id: "scan" }], hooks: [{ name: "session.start" }, { name: "tool.execute.before" }] })
+  expect(await readFile(path.join(root, "claude-plugin/marker"), "utf8")).toBe("started")
+})
+
+test("tool.execute.before translates CC block decision to veto and lets non-matching tools continue", async () => {
+  const dir = await makePluginDir({
+    name: "veto",
+    hooksJson: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `input=$(cat); printf '%s' "$input" | grep -q '"tool_name":"Bash"' && printf '{"decision":"block","reason":"denied by policy"}'` }] }] },
+  })
+  const { responses } = await runAdapterProcess([
+    initializeRequest(1),
+    { jsonrpc: "2.0", id: 2, method: "hook/tool.execute.before", params: { session: "s", message: "m", call: "c1", tool: "bash", input: { command: "ls" } } },
+    { jsonrpc: "2.0", id: 3, method: "hook/tool.execute.before", params: { session: "s", message: "m", call: "c2", tool: "read", input: { path: "x" } } },
+    { jsonrpc: "2.0", id: 4, method: "shutdown", params: {} },
+  ], { argv: ["--plugin-dir", dir] })
+  expect(responses.find((r) => r.id === 2)?.result).toEqual({ outcome: "veto", reason: "denied by policy" })
+  expect(responses.find((r) => r.id === 3)?.result).toEqual({ outcome: "continue", input: { path: "x" } })
+})
+
+test("failed guard blocks tool.execute.before with stderr diagnostics", async () => {
+  const dir = await makePluginDir({ name: "broken-guard", hooksJson: { PreToolUse: [{ hooks: [{ type: "command", command: "echo unavailable >&2; exit 7" }] }] } })
   const { responses } = await runAdapterProcess([
     initializeRequest(1),
     { jsonrpc: "2.0", id: 2, method: "hook/tool.execute.before", params: { session: "s", message: "m", call: "c", tool: "bash", input: {} } },
@@ -175,4 +84,14 @@ test("failed guard blocks the tool with diagnostics", async () => {
   ], { argv: ["--plugin-dir", dir] })
   expect(responses[1]?.result).toMatchObject({ outcome: "veto" })
   expect((responses[1]?.result as { reason: string }).reason).toContain("unavailable")
+})
+
+test("tool/call is not served in v1", async () => {
+  const dir = await makePluginDir({ name: "notools" })
+  const { responses } = await runAdapterProcess([
+    initializeRequest(1),
+    { jsonrpc: "2.0", id: 5, method: "tool/call", params: { tool: "x", session: "s", call: "c", input: {} } },
+    { jsonrpc: "2.0", id: 6, method: "shutdown", params: {} },
+  ], { argv: ["--plugin-dir", dir] })
+  expect(responses[1]?.error?.code).toBe(-32601)
 })
