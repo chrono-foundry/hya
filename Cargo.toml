@@ -221,6 +221,9 @@ strip = "symbols"
 # Code executed at startup is scattered across the binary, and the kernel
 # maps executable pages in 64 KiB fault-around windows, so text size drives
 # resident memory. Whole-program LTO in one unit cuts `.text` ~25% and bare
-# `text-8` peak RSS ~14 MiB, at ~2.3x the cold build time.
+# `text-8` peak RSS ~14 MiB, at ~2.3x the cold build time. Keeping fat LTO
+# but splitting into 16 units only saves ~11% of that build (the LTO step
+# stays serial) and grows `.text` ~15% and `text-8` RSS ~6 MiB; even 2 units
+# on hya-backend grow `.text` ~6%.
 lto = "fat"
 codegen-units = 1
