@@ -391,11 +391,11 @@ mod tests {
         assert!(main.starts_with("You are a coding assistant running inside hya"));
         assert!(main.ends_with("<cwd>\n/work\n</cwd>\n\nAGENT PROMPT\n\nINITIAL CONTEXT"));
         assert!(main[..kernel_end].contains("- bash: run a shell command\n"));
-        assert!(main.contains("- todo: record the task's completion criteria"));
-        let grep = "search file contents with a regular expression";
+        assert!(main.contains("- todo: track completion criteria"));
+        let grep = "search file contents by literal text or regex";
         assert!(main.contains(&format!("- grep: {grep}\n")));
         assert!(main.contains(&format!("<rules>\n- {rule}\n")));
-        assert!(!main.contains("Use bash for file operations"));
+        assert!(!main.contains("Use bash for shell commands"));
         assert!(!main.contains("- apply_patch:"));
 
         let gpt = round_prompt("hya-main", "openai/gpt-5.5")?;
@@ -406,7 +406,7 @@ mod tests {
         assert!(!scout.contains("Use bash"), "{scout}");
         assert!(!scout.contains("- apply_patch:"), "{scout}");
         assert!(
-            scout.contains("- read: read a text file or image\n"),
+            scout.contains("- read: read a text file, directory listing, or image\n"),
             "{scout}"
         );
         assert!(scout.contains(&format!("<rules>\n- {rule}\n")), "{scout}");

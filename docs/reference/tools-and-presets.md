@@ -44,7 +44,7 @@ in alphabetical order, with `/` appended to directory names before sorting.
   optional `path` and `glob` are strings. `path` defaults to the workdir.
   The optional booleans `literal` and `ignoreCase` default to false.
   Optional integer `context` defaults to 0 and is clamped to 0–5.
-  Optional integer `limit` defaults to 50 and ranges from 1 to 200.
+  Optional integer `limit` defaults to 50, must be at least 1, and values above 200 are clamped to 200 with a warning note.
   Results include an integer `total`, an array of `{file, line, text}`
   matches, and `metadata` with integer `matches` and `files`, boolean
   `truncated`, and `display.groups` for grouped match and context rows.
