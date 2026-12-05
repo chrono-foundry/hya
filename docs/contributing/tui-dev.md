@@ -112,9 +112,21 @@ export default defineScenario({
 })
 ```
 
-Every field except `name` and `description` is optional. `seed` takes the
-`FakeBackendSeed` fields in `dev/mock/backend.ts`. Loading checks every field
-and reports each problem as `<file>: <field>: <problem>`.
+Loading checks every field and reports each problem as
+`<file>: <field>: <problem>`. Every field except `name` and `description` is
+optional:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name` | string | Lowercase words joined by `-`. A bundle's scenarios get the ID `<bundle id>:<name>`. |
+| `description` | string | Shown on the page and in the gallery. |
+| `seed` | `FakeBackendSeed` | What the mock holds at the start: sessions, messages, models, agents, todos, asks, and more (`dev/mock/backend.ts`). |
+| `bundles` | bundle IDs | The bundle TUIs the scenario is about. The page warns when one is not loaded; `renderApp` loads them from the test fixtures. |
+| `mocks[id].api` | `{ "<METHOD> /path": body or handler }` | Bundle API routes, replacing the official defaults route by route. A handler gets `(call, backend)`, where `call` has `method`, `path`, `query`, `body`, and `session` for session-scoped calls. It returns the body or a `Response`. |
+| `mocks[id].state` | `{ [sessionId]: state }` | The bundle's extension state per seeded session. |
+| `onPrompt(ctx, prompt)` | function | Answers every prompt, `/command`, and `!shell` instead of the echo reply. `prompt` has `session`, `turn`, and `text`. The turn stays busy until a reply finishes with a reason other than `FINISH_REASON_TOOL_CALLS`. |
+| `actions` | `{ [label]: (ctx) => … }` | Buttons on the page. |
+| `timeline` | `{ label, delayMs?, run(ctx) }[]` | Steps that **Play** runs in order, waiting `delayMs` before each one. **Step** runs the next one now. |
 
 `ctx` is a `ScenarioContext` (`dev/scenarioContext.ts`). Its helpers act on
 the session the TUI last prompted, or else the newest session; pass
