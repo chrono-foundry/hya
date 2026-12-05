@@ -1,64 +1,81 @@
+//! Reconcile desired MCP and plugin sources into the runtime registry, plus MCP control.
+
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use crate::engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
+use crate::app::lock_unpoison;
 use crate::engine::{
     RuntimeRefreshError, RuntimeRegistry, RuntimeSource, RuntimeSourceExport, RuntimeSourceId,
     RuntimeSourceKind, RuntimeSourceOwner,
 };
 use crate::plugin::config::PluginSpec;
-use crate::plugin::mcp::McpServerConfig;
+use crate::plugin::mcp::{McpExposure, McpServerConfig, McpStatus, PreparedMcpServer};
+use crate::tool::{ToolNamespace, ToolPermission};
 use hya_native_v3_wire::domain::ConfigGeneration;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-#[cfg(test)]
-use crate::app::bundle_runtime::source::{
-    adapt_prepared_bundle_skills, prepared_static_bundle_source,
-};
-use crate::app::runtime_mcp_source::normalize_mcp;
-
 pub(crate) type SourceId = RuntimeSourceId;
+pub(crate) type PreparedResult = Result<(RuntimeSource, [u8; 32]), (SourceId, String)>;
+type ControlFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum DesiredSpec {
     Mcp(McpServerConfig),
     Plugin(PluginSpec),
 }
+impl DesiredSpec {
+    fn enabled(&self) -> bool {
+        !matches!(self, Self::Mcp(s) if s.enabled == Some(false))
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct DesiredSource {
-    id: SourceId,
-    spec: DesiredSpec,
+    pub(crate) id: SourceId,
+    pub(crate) spec: DesiredSpec,
+}
+impl DesiredSource {
+    pub(crate) fn mcp(id: SourceId, spec: McpServerConfig) -> Self {
+        Self {
+            id,
+            spec: DesiredSpec::Mcp(normalize_mcp(spec)),
+        }
+    }
+    pub(crate) fn plugin(id: SourceId, spec: PluginSpec) -> Self {
+        Self {
+            id,
+            spec: DesiredSpec::Plugin(spec),
+        }
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ObservedState {
     Connecting,
     Ready,
     Failed,
     Removed,
 }
-
 #[derive(Clone)]
 struct ObservedRecord {
-    /// Desired revision of the attempt that produced this state.
     ticket: Option<u64>,
     state: ObservedState,
     declaration_digest: Option<[u8; 32]>,
     typed_error: Option<String>,
 }
-
-#[derive(Clone)]
-pub(crate) struct SourceStatus {
-    pub(crate) desired: bool,
-    pub(crate) observed: ObservedState,
-    pub(crate) typed_error: Option<String>,
-    pub(crate) effective: bool,
-    pub(crate) effective_generation: ConfigGeneration,
-    pub(crate) observed_declaration_digest: Option<[u8; 32]>,
-    pub(crate) effective_declaration_digest: Option<[u8; 32]>,
+impl ObservedRecord {
+    fn plain(ticket: Option<u64>, state: ObservedState) -> Self {
+        Self {
+            ticket,
+            state,
+            declaration_digest: None,
+            typed_error: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -68,42 +85,14 @@ struct ReconcileState {
     attempt: BTreeMap<SourceId, u64>,
     observed: BTreeMap<SourceId, ObservedRecord>,
 }
-
 pub(crate) struct RuntimeReconciler {
     io_tasks: Option<tokio_util::task::TaskTracker>,
     pub(crate) registry: Arc<RuntimeRegistry>,
     state: Mutex<ReconcileState>,
 }
-
 pub(crate) struct ReconcilePlan {
-    /// Desired revision each planned source is attempted at.
     tickets: BTreeMap<SourceId, u64>,
     sources: Vec<DesiredSource>,
-}
-
-pub(crate) struct ReconcileOutcome {
-    pub(crate) published_generation: Option<ConfigGeneration>,
-}
-
-pub(crate) struct PreparedSource {
-    id: SourceId,
-    declaration_digest: [u8; 32],
-    owner: Arc<dyn RuntimeSourceOwner>,
-    exports: Vec<RuntimeSourceExport>,
-    skills: Vec<RuntimeSourceSkill>,
-    resources: BTreeMap<String, Value>,
-    schemas: Vec<SourceSchema>,
-    pub(crate) hooks: Option<Arc<dyn crate::engine::NativeHook>>,
-}
-
-pub(crate) struct PreparedFailure {
-    source: SourceId,
-    error: String,
-}
-
-pub(crate) enum PreparedResult {
-    Ready(PreparedSource),
-    Failed(PreparedFailure),
 }
 
 #[derive(Debug, Error)]
@@ -122,119 +111,6 @@ pub(crate) enum ReconcileError {
     Runtime(#[from] RuntimeRefreshError),
 }
 
-impl DesiredSource {
-    #[must_use]
-    pub(crate) fn mcp(id: SourceId, spec: McpServerConfig) -> Self {
-        Self {
-            id,
-            spec: DesiredSpec::Mcp(normalize_mcp(spec)),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn plugin(id: SourceId, spec: PluginSpec) -> Self {
-        Self {
-            id,
-            spec: DesiredSpec::Plugin(spec),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn id(&self) -> &SourceId {
-        &self.id
-    }
-
-    fn into_record(self) -> (SourceId, DesiredSpec) {
-        (self.id, self.spec)
-    }
-}
-
-impl DesiredSpec {
-    fn enabled(&self) -> bool {
-        match self {
-            Self::Mcp(spec) => spec.enabled != Some(false),
-            Self::Plugin(_) => true,
-        }
-    }
-}
-
-impl PreparedSource {
-    #[must_use]
-    pub fn new(
-        id: SourceId,
-        declaration_digest: [u8; 32],
-        owner: Arc<dyn RuntimeSourceOwner>,
-        exports: Vec<RuntimeSourceExport>,
-    ) -> Self {
-        Self {
-            id,
-            declaration_digest,
-            owner,
-            exports,
-            skills: Vec::new(),
-            resources: BTreeMap::new(),
-            schemas: Vec::new(),
-            hooks: None,
-        }
-    }
-    /// Attach parsed Skill contributions to this prepared runtime source.
-    #[must_use]
-    pub(crate) fn with_skills(mut self, skills: Vec<RuntimeSourceSkill>) -> Self {
-        self.skills = skills;
-        self
-    }
-
-    /// Attach opaque JSON resources to this prepared runtime source.
-    #[must_use]
-    pub(crate) fn with_resources(mut self, resources: BTreeMap<String, Value>) -> Self {
-        self.resources = resources;
-        self
-    }
-
-    /// Consume this validated candidate into the immutable runtime source shape.
-    pub(crate) fn into_runtime_source(self) -> RuntimeSource {
-        let source = RuntimeSource::new(self.id, self.declaration_digest, self.owner, self.exports)
-            .with_skills(self.skills)
-            .with_resources(self.resources)
-            .with_schemas(self.schemas);
-        match self.hooks {
-            Some(hooks) => source.with_hooks(hooks),
-            None => source,
-        }
-    }
-}
-
-impl PreparedFailure {
-    #[must_use]
-    pub fn new(source: SourceId, error: impl Into<String>) -> Self {
-        Self {
-            source,
-            error: error.into(),
-        }
-    }
-}
-
-impl From<PreparedSource> for PreparedResult {
-    fn from(source: PreparedSource) -> Self {
-        Self::Ready(source)
-    }
-}
-
-impl From<PreparedFailure> for PreparedResult {
-    fn from(failure: PreparedFailure) -> Self {
-        Self::Failed(failure)
-    }
-}
-
-impl PreparedResult {
-    fn source(&self) -> &SourceId {
-        match self {
-            Self::Ready(source) => &source.id,
-            Self::Failed(failure) => &failure.source,
-        }
-    }
-}
-
 impl RuntimeReconciler {
     #[must_use]
     pub fn new(registry: Arc<RuntimeRegistry>) -> Self {
@@ -244,116 +120,34 @@ impl RuntimeReconciler {
             io_tasks: None,
         }
     }
-
     pub(crate) fn with_io_tasks(mut self, tasks: tokio_util::task::TaskTracker) -> Self {
         self.io_tasks = Some(tasks);
         self
-    }
-
-    pub(crate) async fn reconcile_plan(
-        &self,
-        plan: ReconcilePlan,
-        stop: tokio_util::sync::CancellationToken,
-    ) -> Result<ReconcileOutcome, ReconcileError> {
-        if plan.is_complete() {
-            return Ok(ReconcileOutcome {
-                published_generation: None,
-            });
-        }
-        let mut set = tokio::task::JoinSet::new();
-        let mut tasks = BTreeMap::new();
-        for source in plan.sources().iter().cloned() {
-            let id = source.id().clone();
-            let handle = set.spawn(crate::plugin::child_io::io_tasks::scope(
-                self.io_tasks.clone(),
-                async move { prepare_desired_source(source).await },
-            ));
-            tasks.insert(handle.id(), id);
-        }
-        let mut first_error = None;
-        let mut published_generation = None;
-        loop {
-            let joined = tokio::select! {
-                biased;
-                () = stop.cancelled() => {
-                    set.abort_all();
-                    while set.join_next().await.is_some() {}
-                    return Err(ReconcileError::InvalidPrepared("runtime reconciliation cancelled".to_string()));
-                }
-                joined = set.join_next_with_id() => match joined {
-                    Some(joined) => joined,
-                    None => break,
-                },
-            };
-            let result = match joined {
-                Ok((id, result)) => {
-                    tasks.remove(&id);
-                    result
-                }
-                Err(error) => {
-                    let Some(source) = tasks.remove(&error.id()) else {
-                        return Err(ReconcileError::InvalidPrepared(format!(
-                            "source preparation task {} had no source ticket",
-                            error.id()
-                        )));
-                    };
-                    PreparedResult::Failed(PreparedFailure::new(
-                        source,
-                        format!("SOURCE_PREPARE_TASK_FAILED: {error}"),
-                    ))
-                }
-            };
-            match self.finish(&plan, result) {
-                Ok(Some(generation)) => published_generation = Some(generation),
-                Ok(None) => {}
-                Err(error) => {
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(ReconcileOutcome {
-                published_generation,
-            }),
-        }
     }
     pub(crate) fn replace_desired(
         &self,
         desired: Vec<DesiredSource>,
     ) -> Result<ReconcilePlan, ReconcileError> {
         let mut next = BTreeMap::new();
-        for source in desired {
-            let (id, record) = source.into_record();
-            if next.insert(id.clone(), record).is_some() {
-                return Err(ReconcileError::DuplicateSource(id));
+        for s in desired {
+            if next.insert(s.id.clone(), s.spec).is_some() {
+                return Err(ReconcileError::DuplicateSource(s.id));
             }
         }
-
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = lock_unpoison(&self.state);
         self.apply_desired_locked(&mut state, next, &BTreeSet::new())
     }
-
     pub(crate) fn replace_plugins(
         &self,
         specs: Option<Vec<PluginSpec>>,
         explicit: bool,
     ) -> Result<ReconcilePlan, ReconcileError> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = lock_unpoison(&self.state);
         let mut next = state.desired.clone();
-        // An unreadable declaration file preserves known source desires.
         if let Some(specs) = specs {
             next.retain(|id, _| id.kind() != RuntimeSourceKind::Plugin);
-            for spec in specs {
-                let (id, record) =
-                    DesiredSource::plugin(SourceId::plugin(spec.id.clone()), spec).into_record();
-                next.insert(id, record);
+            for s in specs {
+                next.insert(SourceId::plugin(s.id.clone()), DesiredSpec::Plugin(s));
             }
         }
         let retry = if explicit {
@@ -363,271 +157,384 @@ impl RuntimeReconciler {
         };
         self.apply_desired_locked(&mut state, next, &retry)
     }
-
     pub(crate) fn upsert_mcp(
         &self,
         name: String,
         config: McpServerConfig,
     ) -> Result<ReconcilePlan, ReconcileError> {
-        let source = DesiredSource::mcp(SourceId::mcp(name), config);
-        let (id, record) = source.into_record();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = SourceId::mcp(name);
+        let mut state = lock_unpoison(&self.state);
         let mut next = state.desired.clone();
-        next.insert(id.clone(), record);
+        next.insert(id.clone(), DesiredSpec::Mcp(normalize_mcp(config)));
         self.apply_desired_locked(&mut state, next, &BTreeSet::from([id]))
     }
-
     pub(crate) fn set_mcp_enabled(
         &self,
         name: &str,
         enabled: bool,
     ) -> Result<Option<ReconcilePlan>, ReconcileError> {
         let id = SourceId::mcp(name);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(record) = state.desired.get(&id) else {
+        let mut state = lock_unpoison(&self.state);
+        let Some(DesiredSpec::Mcp(mut cfg)) = state.desired.get(&id).cloned() else {
             return Ok(None);
         };
-        let DesiredSpec::Mcp(mut config) = record.clone() else {
-            return Ok(None);
-        };
-        config.enabled = Some(enabled);
-        let source = DesiredSource::mcp(id.clone(), config);
-        let (_, record) = source.into_record();
+        cfg.enabled = Some(enabled);
         let mut next = state.desired.clone();
-        next.insert(id.clone(), record);
+        next.insert(id.clone(), DesiredSpec::Mcp(normalize_mcp(cfg)));
         self.apply_desired_locked(&mut state, next, &BTreeSet::from([id]))
             .map(Some)
     }
-
     fn apply_desired_locked(
         &self,
         state: &mut ReconcileState,
         next: BTreeMap<SourceId, DesiredSpec>,
         retry: &BTreeSet<SourceId>,
     ) -> Result<ReconcilePlan, ReconcileError> {
-        let revision = state
+        let rev = state
             .desired_revision
             .checked_add(1)
             .ok_or(ReconcileError::RevisionExhausted)?;
-        let removed = state
+        let removed: BTreeSet<_> = state
             .desired
             .iter()
-            .filter(|(_, record)| record.enabled())
-            .filter(|(id, _)| next.get(*id).is_none_or(|record| !record.enabled()))
+            .filter(|(id, r)| r.enabled() && next.get(*id).is_none_or(|n| !n.enabled()))
             .map(|(id, _)| id.clone())
-            .collect::<BTreeSet<_>>();
-        let changed = next
+            .collect();
+        let changed: Vec<_> = next
             .iter()
-            .filter(|(_, record)| record.enabled())
-            .filter(|(id, record)| {
-                state
+            .filter(|(id, r)| {
+                let spec_diff = state
                     .desired
                     .get(*id)
-                    .is_none_or(|old| !old.enabled() || old != *record)
-                    || (retry.contains(*id)
-                        && !state.attempt.contains_key(*id)
-                        && state
-                            .observed
-                            .get(*id)
-                            .is_none_or(|observed| observed.state != ObservedState::Ready))
+                    .is_none_or(|o| !o.enabled() || o != *r);
+                let retry_failed = retry.contains(*id)
+                    && !state.attempt.contains_key(*id)
+                    && state
+                        .observed
+                        .get(*id)
+                        .is_none_or(|o| o.state != ObservedState::Ready);
+                r.enabled() && (spec_diff || retry_failed)
             })
             .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
+            .collect();
         let sources = changed
             .iter()
             .filter_map(|id| {
-                next.get(id).map(|spec| DesiredSource {
+                next.get(id).map(|s| DesiredSource {
                     id: id.clone(),
-                    spec: spec.clone(),
+                    spec: s.clone(),
                 })
             })
-            .collect::<Vec<_>>();
-
-        state.desired_revision = revision;
+            .collect();
+        state.desired_revision = rev;
         state.desired = next;
         state
             .attempt
-            .retain(|id, _| state.desired.get(id).is_some_and(|record| record.enabled()));
+            .retain(|id, _| state.desired.get(id).is_some_and(DesiredSpec::enabled));
         let mut tickets = BTreeMap::new();
-        for source in changed {
-            state.attempt.insert(source.clone(), revision);
+        for id in changed {
+            state.attempt.insert(id.clone(), rev);
             state.observed.insert(
-                source.clone(),
-                ObservedRecord {
-                    ticket: Some(revision),
-                    state: ObservedState::Connecting,
-                    declaration_digest: None,
-                    typed_error: None,
-                },
+                id.clone(),
+                ObservedRecord::plain(Some(rev), ObservedState::Connecting),
             );
-            tickets.insert(source, revision);
+            tickets.insert(id, rev);
         }
-
         if !removed.is_empty() {
-            self.registry.refresh(|candidate| {
-                candidate.remove_sources(&removed);
+            self.registry.refresh(|c| {
+                c.remove_sources(&removed);
                 Ok(())
             })?;
-            for source in removed {
-                state.attempt.remove(&source);
-                state.observed.insert(
-                    source,
-                    ObservedRecord {
-                        ticket: None,
-                        state: ObservedState::Removed,
-                        declaration_digest: None,
-                        typed_error: None,
-                    },
-                );
+            for id in removed {
+                state.attempt.remove(&id);
+                state
+                    .observed
+                    .insert(id, ObservedRecord::plain(None, ObservedState::Removed));
             }
         }
-
         Ok(ReconcilePlan { tickets, sources })
     }
-
-    /// Publish one prepared result of `plan` if its attempt is still current.
-    /// Returns the published generation when the registry changed.
-    pub(crate) fn finish(
+    fn finish(
         &self,
         plan: &ReconcilePlan,
         result: PreparedResult,
     ) -> Result<Option<ConfigGeneration>, ReconcileError> {
-        let id = result.source().clone();
-        let Some(&ticket) = plan.tickets.get(&id) else {
-            return Err(ReconcileError::InvalidPrepared(format!(
-                "unexpected source {id}"
-            )));
+        let id = match &result {
+            Ok((s, _)) => s.id().clone(),
+            Err((id, _)) => id.clone(),
         };
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        validate_ticket(&state, &id, ticket)?;
+        let &ticket = plan
+            .tickets
+            .get(&id)
+            .ok_or_else(|| ReconcileError::InvalidPrepared(format!("unexpected source {id}")))?;
+        let mut state = lock_unpoison(&self.state);
+        match state.attempt.get(&id) {
+            Some(&a) if a == ticket => {}
+            Some(&a) => {
+                return Err(ReconcileError::StaleAttempt {
+                    attempted: ticket,
+                    current: a,
+                });
+            }
+            None => match state.observed.get(&id).and_then(|o| o.ticket) {
+                Some(c) if c > ticket => {
+                    return Err(ReconcileError::StaleAttempt {
+                        attempted: ticket,
+                        current: c,
+                    });
+                }
+                _ if !state.desired.get(&id).is_some_and(DesiredSpec::enabled) => {
+                    return Err(ReconcileError::StaleAttempt {
+                        attempted: ticket,
+                        current: state.desired_revision,
+                    });
+                }
+                _ => {
+                    return Err(ReconcileError::InvalidPrepared(format!(
+                        "missing active attempt for {id}"
+                    )));
+                }
+            },
+        }
         let mut published = None;
         let outcome = match result {
-            PreparedResult::Failed(failure) => Err(ReconcileError::PreparationFailed {
+            Err((_, error)) => Err(ReconcileError::PreparationFailed {
                 source_id: id.clone(),
-                error: failure.error,
+                error,
             }),
-            PreparedResult::Ready(prepared) => {
-                let declaration_digest = prepared.declaration_digest;
-                let source = prepared.into_runtime_source();
+            Ok((src, digest)) => {
                 let before = self.registry.effective_manifest().generation;
                 self.registry
-                    .refresh(|candidate| candidate.upsert_sources(vec![source]))
-                    .map(|generation| {
-                        published = (generation != before).then_some(generation);
-                        Some(declaration_digest)
+                    .refresh(|c| c.upsert_sources(vec![src]))
+                    .map(|g| {
+                        published = (g != before).then_some(g);
+                        Some(digest)
                     })
                     .map_err(ReconcileError::Runtime)
             }
         };
         state.attempt.remove(&id);
-        let (observed, declaration_digest, typed_error) = match &outcome {
-            Ok(digest) => (ObservedState::Ready, *digest, None),
+        let (obs_state, digest, err) = match &outcome {
+            Ok(d) => (ObservedState::Ready, *d, None),
             Err(ReconcileError::PreparationFailed { error, .. }) => {
                 (ObservedState::Failed, None, Some(error.clone()))
             }
-            Err(error) => (ObservedState::Failed, None, Some(error.to_string())),
+            Err(e) => (ObservedState::Failed, None, Some(e.to_string())),
         };
         state.observed.insert(
             id,
             ObservedRecord {
                 ticket: Some(ticket),
-                state: observed,
-                declaration_digest,
-                typed_error,
+                state: obs_state,
+                declaration_digest: digest,
+                typed_error: err,
             },
         );
         outcome.map(|_| published)
     }
-
-    #[must_use]
-    pub(crate) fn status(&self) -> BTreeMap<SourceId, SourceStatus> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let effective = self.registry.effective_manifest();
-        let mut sources = state.desired.keys().cloned().collect::<BTreeSet<_>>();
-        sources.extend(state.observed.keys().cloned());
-        sources.extend(effective.sources.keys().cloned());
-        sources
-            .into_iter()
-            .map(|source| {
-                let observed = state.observed.get(&source);
-                let status = SourceStatus {
-                    desired: state.desired.contains_key(&source),
-                    observed: observed
-                        .map_or(ObservedState::Removed, |record| record.state.clone()),
-                    typed_error: observed.and_then(|record| record.typed_error.clone()),
-                    effective: effective.sources.contains_key(&source),
-                    effective_generation: effective.generation,
-                    observed_declaration_digest: observed
-                        .and_then(|record| record.declaration_digest),
-                    effective_declaration_digest: effective
-                        .sources
-                        .get(&source)
-                        .map(|manifest| manifest.declaration_digest),
-                };
-                (source, status)
-            })
-            .collect()
-    }
-}
-
-async fn prepare_desired_source(source: DesiredSource) -> PreparedResult {
-    let id = source.id().clone();
-    match source.spec {
-        DesiredSpec::Mcp(config) => crate::app::runtime_mcp_source::prepare(id, config).await,
-        DesiredSpec::Plugin(spec) => crate::app::plugin_adapter::source::prepare(id, spec).await,
-    }
-}
-
-impl ReconcilePlan {
-    #[must_use]
-    pub(crate) fn sources(&self) -> &[DesiredSource] {
-        &self.sources
-    }
-
-    #[must_use]
-    pub(crate) fn is_complete(&self) -> bool {
-        self.tickets.is_empty()
-    }
-}
-
-fn validate_ticket(
-    state: &ReconcileState,
-    source: &SourceId,
-    ticket: u64,
-) -> Result<(), ReconcileError> {
-    let stale = |current| ReconcileError::StaleAttempt {
-        attempted: ticket,
-        current,
-    };
-    match state.attempt.get(source) {
-        Some(&active) if active == ticket => Ok(()),
-        Some(&active) => Err(stale(active)),
-        None => match state
-            .observed
-            .get(source)
-            .and_then(|observed| observed.ticket)
-        {
-            Some(current) if current > ticket => Err(stale(current)),
-            _ if !state.desired.get(source).is_some_and(DesiredSpec::enabled) => {
-                Err(stale(state.desired_revision))
+    pub(crate) async fn reconcile_plan(
+        &self,
+        plan: ReconcilePlan,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Result<(), ReconcileError> {
+        if plan.tickets.is_empty() {
+            return Ok(());
+        }
+        let mut set = tokio::task::JoinSet::new();
+        let mut tasks = BTreeMap::new();
+        for source in plan.sources.iter().cloned() {
+            let id = source.id.clone();
+            let h = set.spawn(crate::plugin::child_io::io_tasks::scope(
+                self.io_tasks.clone(),
+                async move {
+                    match source.spec {
+                        DesiredSpec::Mcp(c) => prepare_mcp(source.id, c).await,
+                        DesiredSpec::Plugin(p) => {
+                            crate::app::plugin_adapter::prepare_plugin_source(source.id, p).await
+                        }
+                    }
+                },
+            ));
+            tasks.insert(h.id(), id);
+        }
+        let mut first_error = None;
+        loop {
+            let joined = tokio::select! {
+                biased;
+                () = stop.cancelled() => {
+                    set.abort_all();
+                    while set.join_next().await.is_some() {}
+                    return Err(ReconcileError::InvalidPrepared("runtime reconciliation cancelled".into()));
+                }
+                j = set.join_next_with_id() => match j { Some(j) => j, None => break },
+            };
+            let res = match joined {
+                Ok((id, r)) => {
+                    tasks.remove(&id);
+                    r
+                }
+                Err(e) => {
+                    let src = tasks.remove(&e.id()).ok_or_else(|| {
+                        ReconcileError::InvalidPrepared(format!(
+                            "source preparation task {} had no source ticket",
+                            e.id()
+                        ))
+                    })?;
+                    Err((src, format!("SOURCE_PREPARE_TASK_FAILED: {e}")))
+                }
+            };
+            if let Err(e) = self.finish(&plan, res) {
+                first_error.get_or_insert(e);
             }
-            _ => Err(ReconcileError::InvalidPrepared(format!(
-                "missing active attempt for {source}"
-            ))),
-        },
+        }
+        first_error.map_or(Ok(()), Err)
     }
+}
+
+pub(crate) struct RuntimeMcpControl {
+    reconciler: Arc<RuntimeReconciler>,
+}
+impl RuntimeMcpControl {
+    #[must_use]
+    pub fn new(reconciler: Arc<RuntimeReconciler>) -> Self {
+        Self { reconciler }
+    }
+    async fn run_plan<T>(&self, plan: ReconcilePlan, ok: T) -> Result<T, String> {
+        match self
+            .reconciler
+            .reconcile_plan(plan, tokio_util::sync::CancellationToken::new())
+            .await
+        {
+            Ok(()) | Err(ReconcileError::PreparationFailed { .. }) => Ok(ok),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+impl crate::server::McpControl for RuntimeMcpControl {
+    fn status(&self) -> ControlFuture<'_, BTreeMap<String, McpStatus>> {
+        Box::pin(async move {
+            let state = lock_unpoison(&self.reconciler.state);
+            let eff = self.reconciler.registry.effective_manifest();
+            let keys: BTreeSet<_> = state
+                .desired
+                .keys()
+                .chain(state.observed.keys())
+                .chain(eff.sources.keys())
+                .filter(|s| s.kind() == RuntimeSourceKind::Mcp)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .map(|src| {
+                    let obs = state.observed.get(&src);
+                    let eff_src = eff.sources.get(&src);
+                    let matched = obs.and_then(|o| o.declaration_digest).is_some()
+                        && obs.and_then(|o| o.declaration_digest)
+                            == eff_src.map(|m| m.declaration_digest);
+                    let v = match obs.map_or(ObservedState::Removed, |o| o.state) {
+                        ObservedState::Connecting => McpStatus::Connecting,
+                        ObservedState::Ready if eff_src.is_some() && matched => {
+                            McpStatus::Connected
+                        }
+                        ObservedState::Failed => McpStatus::Failed {
+                            error: obs
+                                .and_then(|o| o.typed_error.clone())
+                                .unwrap_or_else(|| "MCP reconciliation failed".into()),
+                        },
+                        ObservedState::Removed if state.desired.contains_key(&src) => {
+                            McpStatus::Disabled
+                        }
+                        ObservedState::Ready | ObservedState::Removed => McpStatus::Failed {
+                            error: format!(
+                                "MCP source is not effective in generation {}",
+                                eff.generation.get()
+                            ),
+                        },
+                    };
+                    (src.configured_id().to_string(), v)
+                })
+                .collect()
+        })
+    }
+    fn upsert(
+        &self,
+        name: String,
+        config: McpServerConfig,
+    ) -> ControlFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            if !crate::plugin::mcp::bridge::valid_server_name(&name) {
+                return Err(format!(
+                    "MCP server name `{name}` must be a valid namespace segment"
+                ));
+            }
+            let plan = self
+                .reconciler
+                .upsert_mcp(name, config)
+                .map_err(|e| e.to_string())?;
+            self.run_plan(plan, ()).await
+        })
+    }
+    fn set_enabled(&self, name: String, enabled: bool) -> ControlFuture<'_, Result<bool, String>> {
+        Box::pin(async move {
+            let Some(plan) = self
+                .reconciler
+                .set_mcp_enabled(&name, enabled)
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(false);
+            };
+            self.run_plan(plan, true).await
+        })
+    }
+    fn resources(&self) -> ControlFuture<'_, BTreeMap<String, Value>> {
+        Box::pin(async move {
+            self.reconciler
+                .registry
+                .effective_manifest()
+                .sources
+                .into_iter()
+                .filter(|(s, _)| s.kind() == RuntimeSourceKind::Mcp)
+                .flat_map(|(_, m)| {
+                    m.resources
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+    }
+    fn tools(&self) -> ControlFuture<'_, BTreeMap<String, Vec<String>>> {
+        Box::pin(async move {
+            self.reconciler
+                .registry
+                .effective_manifest()
+                .sources
+                .into_iter()
+                .filter(|(s, _)| s.kind() == RuntimeSourceKind::Mcp)
+                .map(|(s, m)| (s.configured_id().to_string(), m.exports))
+                .collect()
+        })
+    }
+}
+
+struct McpOwner(PreparedMcpServer);
+impl RuntimeSourceOwner for McpOwner {
+    fn shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(self.0.shutdown())
+    }
+}
+
+fn normalize_mcp(mut spec: McpServerConfig) -> McpServerConfig {
+    spec.enabled = Some(spec.enabled != Some(false));
+    spec.env = Some(spec.env.unwrap_or_default());
+    let default_ms = crate::plugin::mcp::client::DEFAULT_CALL_TIMEOUT.as_millis() as u64;
+    spec.timeout_ms = Some(spec.timeout_ms.unwrap_or(default_ms));
+    spec.transport = Some(match (spec.url.is_some(), spec.transport.as_deref()) {
+        (false, _) => "stdio".into(),
+        (true, None | Some("http" | "streamable_http")) => "http".into(),
+        (true, Some(v)) => v.into(),
+    });
+    spec
 }
 
 pub(crate) fn update_bytes(digest: &mut Sha256, value: &[u8]) {
@@ -635,600 +542,60 @@ pub(crate) fn update_bytes(digest: &mut Sha256, value: &[u8]) {
     digest.update(value);
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::app::test_env::StableEnvGuard;
-
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use crate::bundle::{
-        AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
-    };
-    use crate::engine::{AgentCatalog, RuntimeRegistry};
-    use crate::plugin::config::PluginSpec;
-    use crate::plugin::mcp::McpServerConfig;
-    use crate::plugin::messages::PluginKindWire;
-    use crate::tool::{Tool, ToolCtx, ToolError, ToolPermission};
-    use futures::future::BoxFuture;
-    use hya_native_v3_wire::domain::{AgentName, ToolName, ToolSchema};
-    use serde_json::{Value, json};
-    use sha2::{Digest as _, Sha256};
-
-    use super::{
-        DesiredSource, ObservedState, PreparedFailure, PreparedSource, ReconcileError,
-        RuntimeReconciler, RuntimeSourceExport, SourceId,
-    };
-
-    struct MarkerTool(&'static str);
-
-    impl Tool for MarkerTool {
-        fn name(&self) -> &str {
-            self.0
-        }
-
-        fn schema(&self) -> ToolSchema {
-            ToolSchema {
-                name: ToolName::new(self.0),
-                description: format!("{} marker", self.0),
-                input_schema: json!({ "type": "object" }),
-                output_schema: None,
-            }
-        }
-
-        fn execute<'a>(
-            &'a self,
-            _ctx: &'a ToolCtx,
-            _input: Value,
-        ) -> BoxFuture<'a, Result<Value, ToolError>> {
-            Box::pin(async move { Ok(json!({ "source": self.0 })) })
+async fn prepare_mcp(id: SourceId, mut config: McpServerConfig) -> PreparedResult {
+    for v in config.env.iter_mut().flat_map(|e| e.values_mut()) {
+        match crate::app::config::resolve_secret(v) {
+            Ok(r) => *v = r,
+            Err(e) => return Err((id, format!("MCP_ENV_FAILED: {e:#}"))),
         }
     }
-
-    struct CloseCounter(Arc<AtomicUsize>);
-    impl crate::engine::RuntimeSourceOwner for CloseCounter {}
-
-    impl Drop for CloseCounter {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+    let server = crate::plugin::mcp::prepare(id.configured_id().to_string(), config.clone())
+        .await
+        .map_err(|e| (id.clone(), format!("MCP_START_FAILED: {e}")))?;
+    let (tools, resources) = (server.tools_with_effects(), server.resources());
+    let prefix = format!("mcp__{}__", server.name());
+    let ns = Arc::new(ToolNamespace {
+        name: format!("mcp__{}", server.name()),
+        description: config.description.clone(),
+        instructions: server.instructions().map(str::to_owned),
+    });
+    let mut h = Sha256::new();
+    h.update(b"hya:mcp-declaration:v2\0");
+    for p in [
+        serde_json::to_vec(&ns),
+        serde_json::to_vec(&(config.exposure, &config.tool_exposure)),
+        serde_json::to_vec(&resources),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        update_bytes(&mut h, &p);
+    }
+    for (t, eff) in tools {
+        if let Ok(b) = serde_json::to_vec(&t.schema()) {
+            update_bytes(&mut h, &b);
         }
-    }
-
-    fn desired(source: &SourceId, revision_marker: &str) -> DesiredSource {
-        DesiredSource::mcp(
-            source.clone(),
-            McpServerConfig {
-                command: vec![revision_marker.to_string()],
-                ..McpServerConfig::default()
-            },
-        )
-    }
-
-    fn desired_plugin(source: &SourceId, revision_marker: &str) -> DesiredSource {
-        DesiredSource::plugin(
-            source.clone(),
-            PluginSpec {
-                id: source.configured_id().to_string(),
-                kind: PluginKindWire::Rust,
-                command: vec![revision_marker.to_string()],
-                timeout_ms: None,
-                env: BTreeMap::new(),
-                config: Default::default(),
-                plugin_dir: None,
-                launch: Default::default(),
-            },
-        )
-    }
-
-    fn prepared(
-        source: SourceId,
-        declaration_digest: [u8; 32],
-        tool_name: &'static str,
-        closes: Arc<AtomicUsize>,
-    ) -> PreparedSource {
-        prepared_with_permission(
-            source,
-            declaration_digest,
-            tool_name,
-            closes,
-            ToolPermission::Mcp,
-        )
-    }
-
-    fn prepared_with_permission(
-        source: SourceId,
-        declaration_digest: [u8; 32],
-        tool_name: &'static str,
-        closes: Arc<AtomicUsize>,
-        permission: ToolPermission,
-    ) -> PreparedSource {
-        PreparedSource::new(
-            source,
-            declaration_digest,
-            Arc::new(CloseCounter(closes)),
-            vec![RuntimeSourceExport::tool(
-                tool_name,
-                tool_name,
-                Vec::new(),
-                Arc::new(MarkerTool(tool_name)),
-                permission,
-            )],
-        )
-    }
-
-    #[tokio::test]
-    async fn cancelled_plan_and_ticket_fencing_protect_effective_snapshot() -> anyhow::Result<()> {
-        let _env = StableEnvGuard::new();
-        let registry = Arc::new(RuntimeRegistry::new(
-            crate::tool::ToolRegistry::default(),
-            crate::app::runtime::builtin_agent_catalog()?,
-        ));
-        let reconciler = RuntimeReconciler::new(registry.clone());
-
-        // 1. Cancelled plan does not publish or advance observed state.
-        let before = registry.effective_manifest().generation;
-        let cancelled = SourceId::mcp("cancelled");
-        let cplan = reconciler.upsert_mcp(
-            cancelled.configured_id().into(),
-            McpServerConfig {
-                command: vec!["/nonexistent/hya-mcp-missing-binary".into()],
-                ..Default::default()
-            },
-        )?;
-        let stop = tokio_util::sync::CancellationToken::new();
-        stop.cancel();
-        assert!(matches!(
-            reconciler.reconcile_plan(cplan, stop).await,
-            Err(ReconcileError::InvalidPrepared(ref e)) if e == "runtime reconciliation cancelled"
-        ));
-        assert_eq!(
-            reconciler.status()[&cancelled].observed,
-            ObservedState::Connecting
-        );
-        assert_eq!(registry.effective_manifest().generation, before);
-
-        // 2. Unrelated upsert preserves pending ticket; remote endpoint/transport diffs replan.
-        let a = SourceId::mcp("a");
-        let p1 = reconciler.replace_desired(vec![desired(&a, "a")])?;
-        let p2 = reconciler.upsert_mcp(
-            "remote".into(),
-            McpServerConfig {
-                url: Some("http://localhost/1".into()),
-                ..Default::default()
-            },
-        )?;
-        assert_eq!(p2.sources().len(), 1);
-        assert_eq!(
-            reconciler
-                .upsert_mcp(
-                    "remote".into(),
-                    McpServerConfig {
-                        url: Some("http://localhost/2".into()),
-                        transport: Some("sse".into()),
-                        ..Default::default()
-                    }
-                )?
-                .sources()
-                .len(),
-            1
-        );
-        reconciler.finish(
-            &p1,
-            prepared(
-                a.clone(),
-                [1; 32],
-                "mcp__a__tool",
-                Arc::new(AtomicUsize::new(0)),
-            )
-            .into(),
-        )?;
-        assert!(reconciler.status()[&a].effective);
-
-        // 3. Stale attempt is closed without overwriting newer ticket.
-        let alpha = SourceId::mcp("alpha");
-        let old_plan = reconciler.replace_desired(vec![desired(&alpha, "old")])?;
-        let new_plan = reconciler.replace_desired(vec![desired(&alpha, "new")])?;
-        let new_closes = Arc::new(AtomicUsize::new(0));
-        assert!(
-            reconciler
-                .finish(
-                    &new_plan,
-                    prepared(
-                        alpha.clone(),
-                        [2; 32],
-                        "mcp__alpha__new",
-                        new_closes.clone()
-                    )
-                    .into()
-                )?
-                .is_some()
-        );
-        let stale_closes = Arc::new(AtomicUsize::new(0));
-        assert!(matches!(
-            reconciler.finish(
-                &old_plan,
-                prepared(alpha, [1; 32], "mcp__alpha__old", stale_closes.clone()).into()
-            ),
-            Err(ReconcileError::StaleAttempt { .. })
-        ));
-        assert_eq!(
-            (
-                stale_closes.load(Ordering::SeqCst),
-                new_closes.load(Ordering::SeqCst)
-            ),
-            (1, 0)
-        );
-        let names: Vec<_> = registry
-            .tool_schemas()
-            .into_iter()
-            .map(|s| s.name.as_str().to_string())
-            .collect();
-        assert!(
-            names.contains(&"mcp__alpha__new".into()) && !names.contains(&"mcp__alpha__old".into())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn removal_partial_failure_retry_and_candidate_rejection() -> anyhow::Result<()> {
-        let _env = StableEnvGuard::new();
-        let registry = Arc::new(RuntimeRegistry::new(
-            crate::tool::ToolRegistry::default(),
-            crate::app::runtime::builtin_agent_catalog()?,
-        ));
-        let reconciler = RuntimeReconciler::new(registry.clone());
-        let workdir = std::env::temp_dir().join("hya-reconcile-test");
-
-        // 1. Removal drops immediately while old binding retains owner until dropped, even when new source fails.
-        let removed = SourceId::mcp("removed");
-        let init = reconciler.replace_desired(vec![desired(&removed, "init")])?;
-        let retained_closes = Arc::new(AtomicUsize::new(0));
-        reconciler.finish(
-            &init,
-            prepared(
-                removed,
-                [3; 32],
-                "mcp__removed__tool",
-                retained_closes.clone(),
-            )
-            .into(),
-        )?;
-        let old_binding = registry.bind_turn(&workdir)?;
-        let failing = SourceId::mcp("failing");
-        let repl = reconciler.replace_desired(vec![desired(&failing, "fails")])?;
-        let gen_after_drop = registry.effective_manifest().generation;
-        assert!(matches!(
-            reconciler.finish(
-                &repl,
-                PreparedFailure::new(failing.clone(), "MCP_HANDSHAKE_FAILED").into()
-            ),
-            Err(ReconcileError::PreparationFailed { .. })
-        ));
-        assert_eq!(registry.effective_manifest().generation, gen_after_drop);
-        assert!(
-            registry
-                .bind_turn(&workdir)?
-                .resolve_tool("mcp__removed__tool")
-                .is_none()
-        );
-        assert_eq!(retained_closes.load(Ordering::SeqCst), 0);
-        drop(old_binding);
-        assert_eq!(retained_closes.load(Ordering::SeqCst), 1);
-
-        // 2. Identical failed source can retry on explicit upsert.
-        let retry = reconciler.upsert_mcp(
-            "failing".into(),
-            McpServerConfig {
-                command: vec!["fails".into()],
-                ..Default::default()
-            },
-        )?;
-        assert_eq!(retry.sources().len(), 1);
-        reconciler.finish(
-            &retry,
-            prepared(
-                failing.clone(),
-                [4; 32],
-                "mcp__failing__ok",
-                Arc::new(AtomicUsize::new(0)),
-            )
-            .into(),
-        )?;
-        assert_eq!(reconciler.status()[&failing].observed, ObservedState::Ready);
-
-        // 3. Partial failure publishes ready peers; runtime candidate rejection closes owner and invalidates ticket.
-        let ready = SourceId::mcp("ready");
-        let bad = SourceId::mcp("bad");
-        let plan = reconciler.replace_desired(vec![desired(&ready, "r"), desired(&bad, "b")])?;
-        let ready_closes = Arc::new(AtomicUsize::new(0));
-        assert!(matches!(
-            {
-                reconciler.finish(
-                    &plan,
-                    prepared(ready, [5; 32], "mcp__ready__t", ready_closes.clone()).into(),
-                )?;
-                reconciler.finish(&plan, PreparedFailure::new(bad.clone(), "ERR").into())
-            },
-            Err(ReconcileError::PreparationFailed { .. })
-        ));
-        assert_eq!(ready_closes.load(Ordering::SeqCst), 0);
-        assert!(
-            registry
-                .bind_turn(&workdir)?
-                .resolve_tool("mcp__ready__t")
-                .is_some()
-        );
-        assert_eq!(
-            reconciler.status()[&bad].typed_error.as_deref(),
-            Some("ERR")
-        );
-
-        let col = SourceId::plugin("collision");
-        let cplan = reconciler.replace_desired(vec![desired_plugin(&col, "c")])?;
-        let c1 = Arc::new(AtomicUsize::new(0));
-        assert!(matches!(
-            reconciler.finish(
-                &cplan,
-                prepared_with_permission(
-                    col.clone(),
-                    [20; 32],
-                    "mcp__reserved__tool",
-                    c1.clone(),
-                    ToolPermission::Tool
-                )
-                .into()
-            ),
-            Err(ReconcileError::Runtime(_))
-        ));
-        assert_eq!(c1.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            reconciler.finish(
-                &cplan,
-                prepared_with_permission(
-                    col,
-                    [21; 32],
-                    "retry_ok",
-                    Arc::new(AtomicUsize::new(0)),
-                    ToolPermission::Tool
-                )
-                .into()
-            ),
-            Err(ReconcileError::InvalidPrepared(_))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn mixed_mcp_plugin_plan_publishes_complete_sources_and_tracks_digests() -> anyhow::Result<()> {
-        let _env = StableEnvGuard::new();
-        let registry = Arc::new(RuntimeRegistry::new(
-            crate::tool::ToolRegistry::default(),
-            crate::app::runtime::builtin_agent_catalog()?,
-        ));
-        let reconciler = RuntimeReconciler::new(registry.clone());
-        let mcp = SourceId::mcp("mixed-mcp");
-        let plugin = SourceId::plugin("mixed-plugin");
-        let initial =
-            reconciler.replace_desired(vec![desired(&mcp, "m1"), desired_plugin(&plugin, "p1")])?;
+        if let Some(e) = eff
+            && let Ok(b) = serde_json::to_vec(e)
         {
-            reconciler.finish(
-                &initial,
-                prepared(
-                    mcp.clone(),
-                    [10; 32],
-                    "mcp__mixed__lookup",
-                    Arc::new(AtomicUsize::new(0)),
-                )
-                .into(),
-            )?;
-            reconciler.finish(
-                &initial,
-                prepared_with_permission(
-                    plugin.clone(),
-                    [11; 32],
-                    "mixed-plugin__lookup",
-                    Arc::new(AtomicUsize::new(0)),
-                    ToolPermission::Tool,
-                )
-                .into(),
-            )
-        }?;
-
-        // Each result of the plan publishes and records its declaration digest.
-        let repl =
-            reconciler.replace_desired(vec![desired(&mcp, "m2"), desired_plugin(&plugin, "p2")])?;
-        let outcome = {
-            reconciler.finish(
-                &repl,
-                prepared(
-                    mcp.clone(),
-                    [12; 32],
-                    "mcp__mixed__lookup",
-                    Arc::new(AtomicUsize::new(0)),
-                )
-                .into(),
-            )?;
-            reconciler.finish(
-                &repl,
-                prepared_with_permission(
-                    plugin.clone(),
-                    [13; 32],
-                    "mixed-plugin__lookup",
-                    Arc::new(AtomicUsize::new(0)),
-                    ToolPermission::Tool,
-                )
-                .into(),
-            )
-        }?;
-        assert_eq!(outcome, Some(registry.effective_manifest().generation));
-        let status = reconciler.status();
-        assert_eq!(status[&mcp].effective_declaration_digest, Some([12; 32]));
-        assert_eq!(status[&plugin].effective_declaration_digest, Some([13; 32]));
-        Ok(())
-    }
-
-    #[test]
-    fn prepared_static_bundle_skills_require_exact_contributions_and_preserve_metadata()
-    -> anyhow::Result<()> {
-        let _env = StableEnvGuard::new();
-        use crate::bundle::PreparedResource;
-        use crate::plugin::messages::{PluginContributionSet, SkillContribution};
-
-        let bundle_id = "hya/static-skill";
-        let source_path = "resources/skills/reviewer.md";
-        let content = "---\nname: reviewer\ndescription: reviews code\nallowed-tools: [read, grep]\nmodel: anthropic/claude-sonnet-4-6\n---\nBODY TEXT\n";
-        let digest = format!("{:x}", Sha256::digest(content.as_bytes()));
-        let prepared = PreparedResource {
-            local_id: "reviewer".into(),
-            stable_id: format!("bundle:{bundle_id}/skill/reviewer"),
-            source_path: source_path.into(),
-            digest: digest.clone(),
-            content: content.into(),
-            binary_base64: None,
-            aliases: Vec::new(),
-            overrides: None,
-        };
-        let valid = PluginContributionSet {
-            skills: vec![SkillContribution {
-                id: "reviewer".into(),
-                content: content.into(),
-                digest,
-            }],
-            ..Default::default()
-        };
-
-        let entries = super::adapt_prepared_bundle_skills(
-            bundle_id,
-            std::slice::from_ref(&prepared),
-            &valid,
-        )?;
-        assert_eq!(entries.len(), 1);
-        let entry = &entries[0];
-        assert_eq!(
-            (
-                entry.name.as_str(),
-                entry.content.as_str(),
-                entry.model.as_deref()
-            ),
-            (
-                "reviewer",
-                "BODY TEXT\n",
-                Some("anthropic/claude-sonnet-4-6")
-            )
-        );
-        assert_eq!(entry.allowed_tools, ["read", "grep"]);
-        assert!(
-            super::adapt_prepared_bundle_skills(
-                bundle_id,
-                std::slice::from_ref(&prepared),
-                &PluginContributionSet::default()
-            )
-            .is_ok()
-        );
-
-        // Mismatched id, content, digest, extra, or duplicate all fail closed.
-        let mut wrong_id = valid.clone();
-        wrong_id.skills[0].id = "other".into();
-        let mut wrong_content = valid.clone();
-        wrong_content.skills[0].content.push_str("tampered");
-        wrong_content.skills[0].digest = format!(
-            "{:x}",
-            Sha256::digest(wrong_content.skills[0].content.as_bytes())
-        );
-        let mut wrong_digest = valid.clone();
-        wrong_digest.skills[0].digest = "0".repeat(64);
-        let mut extra = valid.clone();
-        extra.skills.push(SkillContribution {
-            id: "extra".into(),
-            content: "---\nname: extra\ndescription: e\n---\ne\n".into(),
-            digest: format!(
-                "{:x}",
-                Sha256::digest(b"---\nname: extra\ndescription: e\n---\ne\n")
-            ),
-        });
-        let mut dup = valid.clone();
-        dup.skills.push(valid.skills[0].clone());
-        for bad in [&wrong_id, &wrong_content, &wrong_digest, &extra, &dup] {
-            assert!(
-                super::adapt_prepared_bundle_skills(
-                    bundle_id,
-                    std::slice::from_ref(&prepared),
-                    bad
-                )
-                .is_err()
-            );
+            update_bytes(&mut h, &b);
         }
-
-        // Static bundle source publishes parsed skill metadata into RuntimeRegistry.
-        let bundle = Bundle {
-            check: None,
-            tui: None,
-            format_version: 5,
-            identity: BundleIdentity {
-                id: bundle_id.into(),
-                version: "1.0.0".into(),
-                publisher: "hya-tests".into(),
-            },
-            namespace: None,
-            overrides: None,
-            tool_plane: crate::bundle::BundleToolPlane::InternalPublic,
-            digest: "test-only".into(),
-            agents: vec![PreparedAgent {
-                private: false,
-                id: AgentName::new("static-agent"),
-                description: None,
-                role: AgentRole::Main,
-                color: None,
-                prompt: Some("static".into()),
-                prompt_source: None,
-                prompt_digest: None,
-                model_policy: ModelPolicy::default(),
-                workdir: None,
-                resource_view: ResourceView {
-                    allow: vec![prepared.stable_id.clone()],
-                    deny: Vec::new(),
-                    aliases: BTreeMap::new(),
-                    namespace: None,
-                },
-                can_spawn: Vec::new(),
-                hook_refs: Vec::new(),
-                advertise: Vec::new(),
-                handoff: crate::bundle::HandoffPolicy::Model,
-            }],
-            tools: Vec::new(),
-            skills: vec![prepared.clone()],
-            mcp: Vec::new(),
-            hooks: Vec::new(),
-            extensions: Vec::new(),
-            schemas: vec![],
-            process: None,
-            apis: vec![],
-            commands: Vec::new(),
-            runtime: None,
-            permission_modes: vec![],
-            cli: Vec::new(),
-            requires: Vec::new(),
-            default_agent: None,
-        };
-        let registry = Arc::new(RuntimeRegistry::new(
-            crate::tool::ToolRegistry::default(),
-            Arc::new(AgentCatalog::new(Arc::new(BundleCatalog::from_prepared(
-                &[bundle],
-            )?))?),
-        ));
-        let source = super::prepared_static_bundle_source(bundle_id, &[prepared], &valid)?
-            .into_runtime_source();
-        registry.refresh(|c| {
-            c.replace_sources_of_kind(crate::engine::RuntimeSourceKind::Bundle, vec![source])
-        })?;
-        let manifest = registry
-            .effective_manifest()
-            .sources
-            .remove(&SourceId::bundle(bundle_id))
-            .ok_or_else(|| anyhow::anyhow!("missing bundle source"))?;
-        assert_eq!(manifest.skill_entries.len(), 1);
-        assert_eq!(manifest.skill_entries[0].name, "reviewer");
-        Ok(())
     }
+    let exports = tools
+        .iter()
+        .filter_map(|(t, eff)| {
+            let name = t.name();
+            let exp = config.exposure_of(name.strip_prefix(&prefix).unwrap_or(name));
+            (exp != McpExposure::Hidden).then(|| {
+                RuntimeSourceExport::tool(name, name, Vec::new(), t.clone(), ToolPermission::Mcp)
+                    .with_effect_selector(eff.clone())
+                    .with_code_only(exp == McpExposure::Code)
+                    .with_namespace(Some(ns.clone()))
+            })
+        })
+        .collect();
+    let digest: [u8; 32] = h.finalize().into();
+    let src = RuntimeSource::new(id, digest, Arc::new(McpOwner(server)), exports)
+        .with_resources(resources);
+    Ok((src, digest))
 }

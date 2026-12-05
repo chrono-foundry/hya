@@ -51,6 +51,11 @@ resources:
 }
 
 #[test]
+fn prepared_and_source_only_archives_decode_and_reject_tampering() {
+    prepared_and_source_only_archives_decode_and_tampering_is_rejected();
+    prepared_archive_rejects_divergent_agent_prompts();
+}
+
 fn prepared_and_source_only_archives_decode_and_tampering_is_rejected() {
     let source = sample_source();
     let (prepared, closure) = package_closure_with_prepared(&source).expect("prepare");
@@ -100,7 +105,6 @@ fn prepared_and_source_only_archives_decode_and_tampering_is_rejected() {
     ));
 }
 
-#[test]
 fn prepared_archive_rejects_divergent_agent_prompts() {
     let benign = BundleSource::new(
         "agent-prompts",

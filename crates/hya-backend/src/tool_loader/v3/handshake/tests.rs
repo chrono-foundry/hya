@@ -3,7 +3,7 @@
 use super::*;
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../hya-backend/tests/fixtures/build_v3.rs"
+    "/tests/fixtures/build_v3.rs"
 ));
 
 fn fixture(mode: u32) -> Vec<u8> {

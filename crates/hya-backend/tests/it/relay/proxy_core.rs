@@ -280,7 +280,6 @@ fn spawn_echo_host(core: ProxyCore, mut host: HostEnd) {
 
 // ---- registration ----
 
-#[tokio::test]
 async fn registration_challenge_heartbeat_and_duplicate_register_rejection() {
     let core = ProxyCore::new(ProxyLimits::default());
     let mut a = start_host(&core, "a");
@@ -317,7 +316,6 @@ async fn registration_challenge_heartbeat_and_duplicate_register_rejection() {
     assert_eq!(host_error(&mut a).await, RelayErrorCode::FailedPrecondition);
 }
 
-#[tokio::test]
 async fn registration_rejects_bad_auth_frames_and_token_hashes() {
     let core = ProxyCore::new(ProxyLimits::default());
     let k = key(1);
@@ -400,7 +398,6 @@ async fn registration_rejects_bad_auth_frames_and_token_hashes() {
     }
 }
 
-#[tokio::test(start_paused = true)]
 async fn registration_times_out() {
     let core = ProxyCore::new(ProxyLimits::default());
     let mut host = start_host(&core, "host");
@@ -413,7 +410,6 @@ async fn registration_times_out() {
     assert!(started.elapsed() >= ProxyLimits::default().handshake_timeout);
 }
 
-#[tokio::test]
 async fn replacement_evicts_old_host_and_closes_existing_streams() {
     let core = ProxyCore::new(ProxyLimits::default());
     let k = key(1);
@@ -433,7 +429,6 @@ async fn replacement_evicts_old_host_and_closes_existing_streams() {
     assert!(!id.is_empty());
 }
 
-#[tokio::test]
 async fn host_disconnect_evicts_the_room_and_its_streams() {
     let core = ProxyCore::new(ProxyLimits::default());
     let k = key(1);
@@ -455,7 +450,6 @@ async fn host_disconnect_evicts_the_room_and_its_streams() {
 
 // ---- open / accept ----
 
-#[tokio::test]
 async fn open_and_accept_protocol_errors() {
     let core = ProxyCore::new(ProxyLimits::default());
     let k = key(1);
@@ -503,7 +497,6 @@ async fn open_and_accept_protocol_errors() {
     assert_eq!(chunk_error(&mut dup).await, RelayErrorCode::NotFound);
 }
 
-#[tokio::test]
 async fn stream_ids_echo_splice_data_integrity_and_opened_ordering() {
     let core = ProxyCore::new(ProxyLimits::default());
     let k = key(1);
@@ -550,7 +543,6 @@ async fn stream_ids_echo_splice_data_integrity_and_opened_ordering() {
     expect_end(&mut opener).await;
 }
 
-#[tokio::test]
 async fn early_opener_data_and_half_close_delivered_after_accept() {
     let core = ProxyCore::new(ProxyLimits::default());
     let k = key(1);
@@ -583,7 +575,6 @@ async fn early_opener_data_and_half_close_delivered_after_accept() {
     expect_end(&mut opener2).await;
 }
 
-#[tokio::test(start_paused = true)]
 async fn early_data_is_bounded_per_stream_and_globally() {
     // Per-stream limit backpressures then drains on accept.
     let core = ProxyCore::new(ProxyLimits {
@@ -644,7 +635,6 @@ async fn early_data_is_bounded_per_stream_and_globally() {
     .unwrap();
 }
 
-#[tokio::test(start_paused = true)]
 async fn accept_timeout_fails_the_opener_with_unavailable() {
     let core = ProxyCore::new(ProxyLimits::default());
     let k = key(1);
@@ -659,7 +649,6 @@ async fn accept_timeout_fails_the_opener_with_unavailable() {
     assert_eq!(core.stats().streams, 0);
 }
 
-#[tokio::test]
 async fn data_heartbeats_before_during_and_after_half_close() {
     let core = ProxyCore::new(ProxyLimits::default());
     let k = key(1);
@@ -696,7 +685,6 @@ async fn data_heartbeats_before_during_and_after_half_close() {
     expect_end(&mut host_leg).await;
 }
 
-#[tokio::test]
 async fn peer_error_frame_and_transport_drop_propagate() {
     let core = ProxyCore::new(ProxyLimits::default());
     let (_host, mut opener, mut host_leg) = spliced(&core, &key(1)).await;
@@ -729,7 +717,6 @@ async fn peer_error_frame_and_transport_drop_propagate() {
 
 // ---- limits ----
 
-#[tokio::test]
 async fn room_limits_global_per_peer_replacement_and_eviction() {
     // Global max_rooms.
     let core = ProxyCore::new(ProxyLimits {
@@ -781,7 +768,6 @@ async fn room_limits_global_per_peer_replacement_and_eviction() {
     let _a3 = register_as(&core, &key(4), "10.0.0.1").await;
 }
 
-#[tokio::test]
 async fn pending_registration_limits_per_peer_global_and_release() {
     // Per-peer cap + release on completion & failure.
     let core = ProxyCore::new(ProxyLimits {
@@ -830,7 +816,6 @@ async fn pending_registration_limits_per_peer_global_and_release() {
     let _ = challenge(&mut g4).await;
 }
 
-#[tokio::test]
 async fn stream_limits_per_room_per_peer_and_global() {
     // Per-room cap.
     let core = ProxyCore::new(ProxyLimits {
@@ -883,7 +868,6 @@ async fn stream_limits_per_room_per_peer_and_global() {
     assert_eq!(core.stats().streams, 2);
 }
 
-#[tokio::test]
 async fn stream_slots_are_released_when_streams_end() {
     let core = ProxyCore::new(ProxyLimits {
         max_streams_per_room: 1,
@@ -900,7 +884,6 @@ async fn stream_slots_are_released_when_streams_end() {
     let _ = incoming(&mut host).await;
 }
 
-#[tokio::test(start_paused = true)]
 async fn idle_timeouts_evict_streams_and_control_unless_kept_alive() {
     let limits = ProxyLimits {
         idle_timeout: Duration::from_secs(30),
@@ -969,7 +952,6 @@ async fn idle_timeouts_evict_streams_and_control_unless_kept_alive() {
     assert_eq!(core.stats().rooms, 0);
 }
 
-#[tokio::test(start_paused = true)]
 async fn stream_byte_rate_is_capped() {
     let limits = ProxyLimits {
         stream_rate_bytes_per_sec: 1_000,
@@ -996,7 +978,6 @@ async fn stream_byte_rate_is_capped() {
     let _opener = writer.await.unwrap();
 }
 
-#[tokio::test]
 async fn oversized_chunks_are_resource_exhausted_before_and_after_accept() {
     // Spliced stream.
     let core = ProxyCore::new(ProxyLimits {
@@ -1031,7 +1012,6 @@ async fn oversized_chunks_are_resource_exhausted_before_and_after_accept() {
     );
 }
 
-#[test]
 fn limits_have_documented_defaults() {
     let l = ProxyLimits::default();
     assert_eq!(l.max_rooms, 1024);
@@ -1053,7 +1033,6 @@ fn limits_have_documented_defaults() {
 
 // ---- shutdown ----
 
-#[tokio::test]
 async fn shutdown_closes_everything_and_refuses_new_work() {
     let core = ProxyCore::new(ProxyLimits::default());
     let k = key(1);
@@ -1085,7 +1064,6 @@ async fn shutdown_closes_everything_and_refuses_new_work() {
 
 // ---- open tokens (link-holder gating) ----
 
-#[tokio::test]
 async fn wrong_open_tokens_look_offline_before_room_limits_apply() {
     let core = ProxyCore::new(ProxyLimits {
         max_streams_per_room: 1,
@@ -1121,7 +1099,6 @@ async fn wrong_open_tokens_look_offline_before_room_limits_apply() {
     assert_eq!(chunk_error(&mut guess).await, RelayErrorCode::NotFound);
 }
 
-#[tokio::test]
 async fn open_token_update_requires_valid_signature_and_invalidates_old_tokens() {
     let core = ProxyCore::new(ProxyLimits::default());
     let k = key(1);
@@ -1164,4 +1141,55 @@ async fn open_token_update_requires_valid_signature_and_invalidates_old_tokens()
     expect_no_incoming(&mut host).await;
     let _new = start_open_with(&core, &room, token_gen(&room, 1), "client").await;
     let _ = incoming(&mut host).await;
+}
+
+#[tokio::test]
+async fn proxy_registration_auth_and_open_token_update() {
+    limits_have_documented_defaults();
+    registration_challenge_heartbeat_and_duplicate_register_rejection().await;
+    registration_rejects_bad_auth_frames_and_token_hashes().await;
+    open_token_update_requires_valid_signature_and_invalidates_old_tokens().await;
+}
+
+#[tokio::test]
+async fn proxy_room_lifecycle_limits_and_shutdown() {
+    replacement_evicts_old_host_and_closes_existing_streams().await;
+    host_disconnect_evicts_the_room_and_its_streams().await;
+    room_limits_global_per_peer_replacement_and_eviction().await;
+    pending_registration_limits_per_peer_global_and_release().await;
+    shutdown_closes_everything_and_refuses_new_work().await;
+}
+
+#[tokio::test]
+async fn proxy_open_accept_protocol_and_token_gating() {
+    open_and_accept_protocol_errors().await;
+    wrong_open_tokens_look_offline_before_room_limits_apply().await;
+}
+
+#[tokio::test]
+async fn proxy_splice_early_data_heartbeats_and_errors() {
+    stream_ids_echo_splice_data_integrity_and_opened_ordering().await;
+    early_opener_data_and_half_close_delivered_after_accept().await;
+    data_heartbeats_before_during_and_after_half_close().await;
+    peer_error_frame_and_transport_drop_propagate().await;
+    oversized_chunks_are_resource_exhausted_before_and_after_accept().await;
+}
+
+#[tokio::test]
+async fn proxy_stream_limits_and_slot_release() {
+    stream_limits_per_room_per_peer_and_global().await;
+    stream_slots_are_released_when_streams_end().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn proxy_timeouts_and_early_data_bounds() {
+    registration_times_out().await;
+    early_data_is_bounded_per_stream_and_globally().await;
+    accept_timeout_fails_the_opener_with_unavailable().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn proxy_idle_timeouts_and_rate_limiting() {
+    idle_timeouts_evict_streams_and_control_unless_kept_alive().await;
+    stream_byte_rate_is_capped().await;
 }

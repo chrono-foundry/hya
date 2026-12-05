@@ -597,7 +597,6 @@ async fn round_trip(target: &Target, host_binding: Binding, open_binding: Bindin
 
 // ---- tests ----
 
-#[tokio::test]
 async fn grpc_and_ws_same_and_cross_binding_splices() {
     let server = start(config()).await;
     let target = Target::new(&server);
@@ -612,7 +611,6 @@ async fn grpc_and_ws_same_and_cross_binding_splices() {
     server.shutdown().await;
 }
 
-#[tokio::test]
 async fn offline_room_errors_and_ws_text_rejection() {
     let server = start(config()).await;
     let target = Target::new(&server);
@@ -663,7 +661,6 @@ async fn http_get(target: &Target, path: &str) -> String {
     String::from_utf8(response).unwrap()
 }
 
-#[tokio::test]
 async fn path_prefix_validation_routing_and_404_fallback() {
     for bad in ["/a b", "/../x", "/./x", "/a//b", "/a?b", "/é"] {
         assert!(config().path_prefix(bad).is_err(), "{bad:?} accepted");
@@ -712,7 +709,6 @@ async fn path_prefix_validation_routing_and_404_fallback() {
     server.shutdown().await;
 }
 
-#[tokio::test]
 async fn tls_serves_both_bindings_and_missing_files_fail_bind() {
     let result = RelayServer::bind(
         config().tls(TlsFiles {
@@ -761,7 +757,6 @@ async fn register_outcome(
     }
 }
 
-#[tokio::test]
 async fn forwarded_headers_trusted_and_untrusted_client_identity() {
     // 1. Untrusted mode ignores all forwarding headers.
     {
@@ -840,7 +835,6 @@ async fn forwarded_headers_trusted_and_untrusted_client_identity() {
     }
 }
 
-#[tokio::test]
 async fn pending_registrations_per_client_are_limited_across_bindings() {
     let server = start(config().limits(ProxyLimits {
         max_pending_registrations_per_peer: 1,
@@ -863,7 +857,6 @@ async fn pending_registrations_per_client_are_limited_across_bindings() {
     server.shutdown().await;
 }
 
-#[tokio::test]
 async fn graceful_shutdown_ends_streams_and_drains_promptly() {
     let server = start(config().drain_timeout(Duration::from_millis(500))).await;
     let target = Target::new(&server);
@@ -897,7 +890,6 @@ async fn graceful_shutdown_ends_streams_and_drains_promptly() {
     );
 }
 
-#[tokio::test]
 async fn a_dropped_client_ends_the_other_leg_with_unavailable() {
     let server = start(config()).await;
     let target = Target::new(&server);
@@ -955,4 +947,24 @@ async fn grpc_open_cuttable(target: &Target) -> (Leg<Chunk, Chunk>, std::net::Tc
     let (tx, rx) = mpsc::channel(16);
     let response = client.open(ReceiverStream::new(rx)).await.unwrap();
     (grpc_leg(tx, response.into_inner()), handle)
+}
+
+#[tokio::test]
+async fn server_bindings_splices_errors_and_drop() {
+    grpc_and_ws_same_and_cross_binding_splices().await;
+    offline_room_errors_and_ws_text_rejection().await;
+    a_dropped_client_ends_the_other_leg_with_unavailable().await;
+}
+
+#[tokio::test]
+async fn server_prefix_forwarded_headers_and_limits() {
+    path_prefix_validation_routing_and_404_fallback().await;
+    forwarded_headers_trusted_and_untrusted_client_identity().await;
+    pending_registrations_per_client_are_limited_across_bindings().await;
+}
+
+#[tokio::test]
+async fn server_tls_and_graceful_shutdown() {
+    tls_serves_both_bindings_and_missing_files_fail_bind().await;
+    graceful_shutdown_ends_streams_and_drains_promptly().await;
 }

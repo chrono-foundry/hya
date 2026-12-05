@@ -1,590 +1,331 @@
-//! The end-to-end encrypted tunnel carried inside a relay data stream.
-//!
-//! [`NoiseStream`] runs `Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s` over a
-//! [`ChunkTransport`](crate::relay_net::transport::ChunkTransport) (any
-//! [`RelayTransport<Chunk, Chunk>`]) and then exposes the decrypted byte
-//! stream as tokio [`AsyncRead`] + [`AsyncWrite`], so `hyper` (host) and a
-//! TCP splice (client bridge) can run over it unchanged.
-//!
-//! - **Roles.** The client is the initiator: it knows the backend's static
-//!   X25519 public key and the PSK from the relay link. The backend is the
-//!   responder: it holds the static keypair and the PSK.
-//! - **Prologue.** [`PROLOGUE_CONTEXT`] followed by the room id, so a session
-//!   is bound to the room it was opened for.
-//! - **Handshake.** Two messages, each one `Chunk.data`: the initiator sends
-//!   `-> psk, e, es` as soon as it is constructed; the responder answers
-//!   `<- e, ee`. A wrong PSK, server key, or room fails on the responder at
-//!   the first message, before any application byte exists.
-//! - **Records.** Every Noise transport message is exactly one `Chunk.data`
-//!   (the protobuf field is the length prefix). Plaintext is split into
-//!   records of at most [`TunnelConfig::max_record_plaintext`] bytes
-//!   (default [`DEFAULT_RECORD_PLAINTEXT`], never above
-//!   [`MAX_RECORD_PLAINTEXT`]).
-//! - **Close.** Shutting down the write side sends an encrypted empty record
-//!   (the authenticated close record) and then `Chunk.close{}`. The peer's
-//!   read side then reports EOF while its write side stays usable
-//!   (half-close). A `Chunk.close` or end of stream *without* the close
-//!   record is a truncation and fails with [`TunnelError::Truncated`].
-//! - **Failures.** A record that fails authentication, arrives out of order,
-//!   or is malformed is fatal: no plaintext from it is delivered, and every
-//!   later read and write fails. A peer `Chunk.error` (or transport status)
-//!   surfaces as [`TunnelError::Relay`] carrying the relay code.
-//! - **Liveness frames.** `Chunk.heartbeat` frames are invisible to the byte
-//!   stream; a probe (`pong = false`) is answered with a pong echoing its
-//!   `seq`. Any other frame kind (for example a proxy acknowledgement) is
-//!   ignored.
-//!
-//! The tunnel has no built-in timeouts; callers wrap the handshake (and idle
-//! reads, if they want them) in `tokio::time::timeout`.
+//! End-to-end encrypted Noise `NKpsk0` tunnel exposed as tokio `AsyncRead` + `AsyncWrite`.
 
-use std::fmt;
-use std::io;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::{
+    fmt, io,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    task::{Context, Poll, Waker},
+};
 
-use futures::task::{ArcWake, waker};
-use futures::{FutureExt, SinkExt, StreamExt};
-use snow::params::NoiseParams;
-use snow::{Builder, TransportState};
+use futures::{
+    FutureExt, SinkExt, StreamExt,
+    task::{ArcWake, waker},
+};
+use snow::{Builder, TransportState, params::NoiseParams};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::relay_net::keys::{Psk, StaticKeypair};
 use crate::relay_net::link::{RelayLink, RoomId};
-use crate::relay_net::proto::{Chunk, Close, Heartbeat, RelayErrorCode, chunk};
+use crate::relay_net::proto::{Chunk, Close, Heartbeat, RelayErrorCode, chunk::Frame as CF};
 use crate::relay_net::transport::{RelayTransport, TransportError};
+use TunnelError as E;
 
-/// The Noise protocol name.
 pub const NOISE_PATTERN: &str = "Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s";
-
-/// Domain-separation prefix of the Noise prologue; the room id follows it.
 pub const PROLOGUE_CONTEXT: &[u8] = b"hya.relay.v1/noise\0";
-
-/// Largest Noise message (handshake or record ciphertext), in bytes.
 pub const MAX_NOISE_MESSAGE: usize = 65535;
-
-/// ChaChaPoly authentication tag length, in bytes.
 pub const TAG_LEN: usize = 16;
-
-/// Largest plaintext a single record can carry.
 pub const MAX_RECORD_PLAINTEXT: usize = MAX_NOISE_MESSAGE - TAG_LEN;
-
-/// Default plaintext bytes per record (16 KiB).
 pub const DEFAULT_RECORD_PLAINTEXT: usize = 16 * 1024;
 
-/// The Noise prologue for a session in `room_id`.
-#[must_use]
 pub fn prologue(room_id: &RoomId) -> Vec<u8> {
-    let mut out = Vec::with_capacity(PROLOGUE_CONTEXT.len() + room_id.as_str().len());
-    out.extend_from_slice(PROLOGUE_CONTEXT);
-    out.extend_from_slice(room_id.as_str().as_bytes());
-    out
+    [PROLOGUE_CONTEXT, room_id.as_str().as_bytes()].concat()
 }
 
-/// Tunnel tuning knobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TunnelConfig {
     max_record_plaintext: usize,
 }
-
 impl Default for TunnelConfig {
     fn default() -> Self {
-        TunnelConfig {
+        Self {
             max_record_plaintext: DEFAULT_RECORD_PLAINTEXT,
         }
     }
 }
-
 impl TunnelConfig {
-    /// Set the largest plaintext per record.
-    ///
-    /// # Errors
-    /// [`TunnelError::InvalidConfig`] unless `1 <= bytes <=
-    /// MAX_RECORD_PLAINTEXT`.
     pub fn with_max_record_plaintext(self, bytes: usize) -> Result<Self, TunnelError> {
         if bytes == 0 || bytes > MAX_RECORD_PLAINTEXT {
-            return Err(TunnelError::InvalidConfig(format!(
-                "record size {bytes} must be between 1 and {MAX_RECORD_PLAINTEXT}"
+            return Err(E::InvalidConfig(format!(
+                "record size {bytes} out of range 1..={MAX_RECORD_PLAINTEXT}"
             )));
         }
-        Ok(TunnelConfig {
+        Ok(Self {
             max_record_plaintext: bytes,
         })
     }
-
-    /// The largest plaintext per record.
-    #[must_use]
-    pub fn max_record_plaintext(&self) -> usize {
-        self.max_record_plaintext
-    }
+    getters!(self; max_record_plaintext -> usize : self.max_record_plaintext);
 }
 
-/// Tunnel failure. Data-path failures reach callers as [`io::Error`]s whose
-/// inner error (`io::Error::get_ref`) is a `TunnelError`. Messages never
-/// contain key material or payload bytes.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TunnelError {
-    /// A [`TunnelConfig`] value is out of range.
-    #[error("invalid tunnel config: {0}")]
-    InvalidConfig(String),
-    /// The Noise handshake failed: wrong PSK, server key, or room, or the
-    /// peer closed the stream before completing it.
-    #[error("noise handshake failed: {0}")]
-    Handshake(String),
-    /// The relay transport failed.
-    #[error("relay transport failed: {0}")]
-    Transport(String),
-    /// The proxy or peer ended the stream with a relay error.
-    #[error("relay error {code:?}: {message}")]
-    Relay {
-        /// Failure class.
-        code: RelayErrorCode,
-        /// Human-readable detail.
-        message: String,
-    },
-    /// A record failed authentication (tampered, replayed, or out of order).
-    #[error("tunnel record failed authentication")]
-    Decrypt,
-    /// The peer's direction ended without the authenticated close record.
-    #[error("tunnel ended without a close record (truncated)")]
-    Truncated,
-    /// The peer violated the tunnel framing.
-    #[error("tunnel protocol violation: {0}")]
-    Protocol(String),
-}
-
+err_enum!(#[derive(Clone, PartialEq, Eq)] TunnelError {
+    InvalidConfig(String) => "invalid tunnel config: {0}",
+    Handshake(String) => "noise handshake failed: {0}",
+    Transport(String) => "relay transport failed: {0}",
+    Relay { code: RelayErrorCode, message: String } => "relay error {code:?}: {message}",
+    Decrypt => "tunnel record failed authentication",
+    Truncated => "tunnel ended without a close record (truncated)",
+    Protocol(String) => "tunnel protocol violation: {0}",
+});
 impl From<TransportError> for TunnelError {
-    fn from(error: TransportError) -> Self {
-        match error {
-            TransportError::Status { code, message } => TunnelError::Relay { code, message },
-            other => TunnelError::Transport(other.to_string()),
+    fn from(e: TransportError) -> Self {
+        match e {
+            TransportError::Status { code, message } => Self::Relay { code, message },
+            other => Self::Transport(other.to_string()),
         }
     }
 }
-
-impl TunnelError {
-    fn io_kind(&self) -> io::ErrorKind {
-        match self {
-            TunnelError::InvalidConfig(_) => io::ErrorKind::InvalidInput,
-            TunnelError::Handshake(_) => io::ErrorKind::PermissionDenied,
-            TunnelError::Transport(_) => io::ErrorKind::ConnectionAborted,
-            TunnelError::Relay { code, .. } => match code {
-                RelayErrorCode::NotFound => io::ErrorKind::NotFound,
-                RelayErrorCode::PermissionDenied | RelayErrorCode::Unauthenticated => {
-                    io::ErrorKind::PermissionDenied
-                }
-                RelayErrorCode::DeadlineExceeded => io::ErrorKind::TimedOut,
-                RelayErrorCode::Cancelled | RelayErrorCode::Unavailable => {
-                    io::ErrorKind::ConnectionReset
-                }
-                _ => io::ErrorKind::Other,
-            },
-            TunnelError::Decrypt | TunnelError::Protocol(_) => io::ErrorKind::InvalidData,
-            TunnelError::Truncated => io::ErrorKind::UnexpectedEof,
-        }
-    }
-}
-
 impl From<TunnelError> for io::Error {
     fn from(error: TunnelError) -> Self {
-        io::Error::new(error.io_kind(), error)
+        use io::ErrorKind as K;
+        let kind = match &error {
+            E::InvalidConfig(_) => K::InvalidInput,
+            E::Handshake(_) => K::PermissionDenied,
+            E::Transport(_) => K::ConnectionAborted,
+            E::Relay { code, .. } => match code {
+                RelayErrorCode::NotFound => K::NotFound,
+                RelayErrorCode::PermissionDenied | RelayErrorCode::Unauthenticated => {
+                    K::PermissionDenied
+                }
+                RelayErrorCode::DeadlineExceeded => K::TimedOut,
+                RelayErrorCode::Cancelled | RelayErrorCode::Unavailable => K::ConnectionReset,
+                _ => K::Other,
+            },
+            E::Decrypt | E::Protocol(_) => K::InvalidData,
+            E::Truncated => K::UnexpectedEof,
+        };
+        Self::new(kind, error)
     }
 }
 
-fn setup_error(error: snow::Error) -> TunnelError {
-    TunnelError::Handshake(format!("noise setup failed: {error}"))
+fn setup_err(e: snow::Error) -> TunnelError {
+    E::Handshake(format!("noise setup: {e}"))
+}
+fn mk_c(f: CF) -> Chunk {
+    Chunk { frame: Some(f) }
 }
 
-fn frame(frame: chunk::Frame) -> Chunk {
-    Chunk { frame: Some(frame) }
-}
-
-/// Receive the next handshake message, answering heartbeat probes and
-/// skipping frames the tunnel does not use.
-async fn next_handshake_message<T>(transport: &mut T) -> Result<Vec<u8>, TunnelError>
-where
-    T: RelayTransport<Chunk, Chunk> + Unpin,
-{
+async fn next_hs<T: RelayTransport<Chunk, Chunk> + Unpin>(
+    t: &mut T,
+) -> Result<Vec<u8>, TunnelError> {
     loop {
-        let item = transport.next().await.ok_or_else(|| {
-            TunnelError::Handshake("peer ended the stream during the handshake".into())
-        })?;
+        let item = t
+            .next()
+            .await
+            .ok_or_else(|| E::Handshake("stream ended in handshake".into()))?;
         match item?.frame {
-            Some(chunk::Frame::Data(bytes)) => {
-                if bytes.len() > MAX_NOISE_MESSAGE {
-                    return Err(TunnelError::Handshake("oversized handshake message".into()));
-                }
-                return Ok(bytes);
-            }
-            Some(chunk::Frame::Close(_)) => {
-                return Err(TunnelError::Handshake(
-                    "peer closed the stream during the handshake".into(),
-                ));
-            }
-            Some(chunk::Frame::Error(error)) => {
-                return Err(TransportError::from(error).into());
-            }
-            Some(chunk::Frame::Heartbeat(Heartbeat { seq, pong: false })) => {
-                transport
-                    .send(frame(chunk::Frame::Heartbeat(Heartbeat {
-                        seq,
-                        pong: true,
-                    })))
-                    .await?;
+            Some(CF::Data(b)) if b.len() <= MAX_NOISE_MESSAGE => return Ok(b),
+            Some(CF::Data(_)) => return Err(E::Handshake("oversized handshake".into())),
+            Some(CF::Close(_)) => return Err(E::Handshake("closed in handshake".into())),
+            Some(CF::Error(e)) => return Err(TransportError::from(e).into()),
+            Some(CF::Heartbeat(Heartbeat { seq, pong: false })) => {
+                t.send(mk_c(CF::Heartbeat(Heartbeat { seq, pong: true })))
+                    .await?
             }
             _ => {}
         }
     }
 }
 
-fn noise_params() -> Result<NoiseParams, TunnelError> {
-    NOISE_PATTERN.parse().map_err(setup_error)
-}
-
-/// Which half of the stream is polling the shared sink.
-#[derive(Clone, Copy)]
-enum Side {
-    Read,
-    Write,
-}
-
-/// Both halves (reader answering probes, writer sending records) poll the
-/// same sink, possibly from different tasks (`tokio::io::split`). A sink
-/// keeps one waker, so the sink is always polled with this combined waker,
-/// which wakes whichever halves are waiting on it.
 #[derive(Default)]
-struct SinkWakers {
-    read: Mutex<Option<Waker>>,
-    write: Mutex<Option<Waker>>,
-}
-
-impl SinkWakers {
-    fn register(&self, side: Side, waker: &Waker) {
-        let slot = match side {
-            Side::Read => &self.read,
-            Side::Write => &self.write,
-        };
-        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if !slot
-            .as_ref()
-            .is_some_and(|current| current.will_wake(waker))
-        {
-            *slot = Some(waker.clone());
-        }
-    }
-}
-
+struct SinkWakers(Mutex<[Option<Waker>; 2]>);
 impl ArcWake for SinkWakers {
-    fn wake_by_ref(arc_self: &Arc<Self>) {
-        for slot in [&arc_self.read, &arc_self.write] {
-            let waiting = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-            if let Some(waker) = waiting {
-                waker.wake();
-            }
+    fn wake_by_ref(arc: &Arc<Self>) {
+        let woken = {
+            let mut s = arc.0.lock().unwrap_or_else(PoisonError::into_inner);
+            [s[0].take(), s[1].take()]
+        };
+        for w in woken.into_iter().flatten() {
+            w.wake();
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriteState {
+enum WState {
     Open,
-    SendCloseFrame,
+    SendClose,
     Flushing,
     Closed,
 }
 
-/// An established Noise tunnel over a relay data stream, usable as a tokio
-/// byte stream. See the [module docs](self) for the wire contract.
-///
-/// Reads and writes may be driven from one task or split across two
-/// (`tokio::io::split`).
 pub struct NoiseStream<T> {
     transport: T,
     noise: TransportState,
-    max_record_plaintext: usize,
-    /// Plaintext of the last authenticated record not yet handed out.
+    max_plain: usize,
     read_buf: Vec<u8>,
     read_pos: usize,
-    /// The peer's authenticated close record arrived.
     read_eof: bool,
-    write_state: WriteState,
-    /// A heartbeat probe seq still to be answered.
+    wstate: WState,
     pending_pong: Option<u64>,
-    /// A pong was queued on the sink but not yet flushed.
     pong_unflushed: bool,
-    /// Fatal failure: every later read and write fails with it.
     fatal: Option<TunnelError>,
-    /// Sending failed (for example the peer went away); reads may still
-    /// drain frames already received.
-    write_error: Option<TunnelError>,
+    write_err: Option<TunnelError>,
     wakers: Arc<SinkWakers>,
     sink_waker: Waker,
 }
-
 impl<T> fmt::Debug for NoiseStream<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NoiseStream")
-            .field("max_record_plaintext", &self.max_record_plaintext)
+            .field("max_record_plaintext", &self.max_plain)
             .field("read_eof", &self.read_eof)
-            .field("write_state", &self.write_state)
+            .field("write_state", &self.wstate)
             .field("fatal", &self.fatal)
             .finish_non_exhaustive()
     }
 }
 
-impl<T> NoiseStream<T>
-where
-    T: RelayTransport<Chunk, Chunk> + Unpin,
-{
-    /// Client side: run the initiator handshake to the backend whose static
-    /// public key is `server_public`, in room `room_id`.
-    ///
-    /// The first handshake message is sent immediately; the call completes
-    /// once the responder's answer authenticates the backend.
-    ///
-    /// # Errors
-    /// [`TunnelError::Handshake`] when the backend rejects or cannot prove
-    /// its key (wrong key, PSK, or room close the stream), or a transport /
-    /// relay error.
-    pub async fn initiate(
+impl<T: RelayTransport<Chunk, Chunk> + Unpin> NoiseStream<T> {
+    async fn handshake(
         mut transport: T,
         room_id: &RoomId,
-        server_public: &[u8; 32],
+        key: &[u8; 32],
         psk: &Psk,
-        config: TunnelConfig,
+        init: bool,
+        cfg: TunnelConfig,
     ) -> Result<Self, TunnelError> {
-        let prologue = prologue(room_id);
-        let mut handshake = Builder::new(noise_params()?)
-            .prologue(&prologue)
-            .and_then(|b| b.remote_public_key(server_public))
-            .and_then(|b| b.psk(0, psk.as_bytes()))
-            .and_then(Builder::build_initiator)
-            .map_err(setup_error)?;
-        let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
-        let len = handshake
-            .write_message(&[], &mut buf)
-            .map_err(setup_error)?;
-        transport
-            .send(frame(chunk::Frame::Data(buf[..len].to_vec())))
-            .await?;
-        let reply = next_handshake_message(&mut transport).await?;
-        handshake
-            .read_message(&reply, &mut buf)
-            .map_err(|_| TunnelError::Handshake("backend failed authentication".into()))?;
-        let noise = handshake.into_transport_mode().map_err(setup_error)?;
-        Ok(Self::established(transport, noise, config))
-    }
-
-    /// Client side from a relay link: room, server key, and PSK come from
-    /// `link`. See [`NoiseStream::initiate`].
-    ///
-    /// # Errors
-    /// As [`NoiseStream::initiate`].
-    pub async fn initiate_link(
-        transport: T,
-        link: &RelayLink,
-        config: TunnelConfig,
-    ) -> Result<Self, TunnelError> {
-        let psk = link.psk_key();
-        Self::initiate(transport, link.room_id(), link.server_key(), &psk, config).await
-    }
-
-    /// Backend side: wait for the client's first handshake message, verify
-    /// it against `keypair`, `psk`, and `room_id`, and answer.
-    ///
-    /// On failure the responder sends `Chunk.close{}` (best effort) and
-    /// drops the transport; no application data is ever read.
-    ///
-    /// # Errors
-    /// [`TunnelError::Handshake`] for a client with the wrong PSK, server
-    /// key, or room, or a transport / relay error.
-    pub async fn respond(
-        mut transport: T,
-        room_id: &RoomId,
-        keypair: &StaticKeypair,
-        psk: &Psk,
-        config: TunnelConfig,
-    ) -> Result<Self, TunnelError> {
-        let prologue = prologue(room_id);
-        let mut handshake = Builder::new(noise_params()?)
-            .prologue(&prologue)
-            .and_then(|b| b.local_private_key(keypair.secret()))
-            .and_then(|b| b.psk(0, psk.as_bytes()))
-            .and_then(Builder::build_responder)
-            .map_err(setup_error)?;
-        let hello = next_handshake_message(&mut transport).await?;
-        let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
-        if handshake.read_message(&hello, &mut buf).is_err() {
-            // Best effort: never block on a stalled peer while rejecting it.
-            let _ = transport
-                .send(frame(chunk::Frame::Close(Close {})))
-                .now_or_never();
-            return Err(TunnelError::Handshake(
-                "client failed authentication (wrong psk, server key, or room)".into(),
-            ));
+        let params: NoiseParams = NOISE_PATTERN.parse().map_err(setup_err)?;
+        let pro = prologue(room_id);
+        let b = Builder::new(params)
+            .prologue(&pro)
+            .and_then(|b| b.psk(0, psk.as_bytes()));
+        let mut hs = if init {
+            b.and_then(|b| b.remote_public_key(key))
+                .and_then(Builder::build_initiator)
+        } else {
+            b.and_then(|b| b.local_private_key(key))
+                .and_then(Builder::build_responder)
         }
-        let len = handshake
-            .write_message(&[], &mut buf)
-            .map_err(setup_error)?;
-        transport
-            .send(frame(chunk::Frame::Data(buf[..len].to_vec())))
-            .await?;
-        let noise = handshake.into_transport_mode().map_err(setup_error)?;
-        Ok(Self::established(transport, noise, config))
-    }
-
-    fn established(transport: T, noise: TransportState, config: TunnelConfig) -> Self {
+        .map_err(setup_err)?;
+        let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
+        if init {
+            let n = hs.write_message(&[], &mut buf).map_err(setup_err)?;
+            transport.send(mk_c(CF::Data(buf[..n].to_vec()))).await?;
+            let reply = next_hs(&mut transport).await?;
+            hs.read_message(&reply, &mut buf)
+                .map_err(|_| E::Handshake("backend auth failed".into()))?;
+        } else {
+            let hello = next_hs(&mut transport).await?;
+            if hs.read_message(&hello, &mut buf).is_err() {
+                let _ = transport.send(mk_c(CF::Close(Close {}))).now_or_never();
+                return Err(E::Handshake("client auth failed".into()));
+            }
+            let n = hs.write_message(&[], &mut buf).map_err(setup_err)?;
+            transport.send(mk_c(CF::Data(buf[..n].to_vec()))).await?;
+        }
         let wakers = Arc::new(SinkWakers::default());
-        let sink_waker = waker(wakers.clone());
-        NoiseStream {
+        let (sink_waker, noise) = (
+            waker(wakers.clone()),
+            hs.into_transport_mode().map_err(setup_err)?,
+        );
+        Ok(Self {
             transport,
             noise,
-            max_record_plaintext: config.max_record_plaintext,
+            max_plain: cfg.max_record_plaintext,
             read_buf: Vec::new(),
             read_pos: 0,
             read_eof: false,
-            write_state: WriteState::Open,
+            wstate: WState::Open,
             pending_pong: None,
             pong_unflushed: false,
             fatal: None,
-            write_error: None,
+            write_err: None,
             wakers,
             sink_waker,
-        }
+        })
+    }
+    pub async fn initiate(
+        t: T,
+        r: &RoomId,
+        pk: &[u8; 32],
+        psk: &Psk,
+        cfg: TunnelConfig,
+    ) -> Result<Self, TunnelError> {
+        Self::handshake(t, r, pk, psk, true, cfg).await
+    }
+    pub async fn initiate_link(
+        t: T,
+        link: &RelayLink,
+        cfg: TunnelConfig,
+    ) -> Result<Self, TunnelError> {
+        Self::initiate(t, link.room_id(), link.server_key(), &link.psk_key(), cfg).await
+    }
+    pub async fn respond(
+        t: T,
+        r: &RoomId,
+        kp: &StaticKeypair,
+        psk: &Psk,
+        cfg: TunnelConfig,
+    ) -> Result<Self, TunnelError> {
+        Self::handshake(t, r, kp.secret(), psk, false, cfg).await
     }
 
-    /// Record a fatal failure (the first one wins) and return it as I/O.
-    fn fail(&mut self, error: TunnelError) -> io::Error {
-        let error = self.fatal.get_or_insert(error).clone();
+    fn fail(&mut self, e: TunnelError) -> io::Error {
+        let e = self.fatal.get_or_insert(e).clone();
         self.read_buf.clear();
         self.read_pos = 0;
-        error.into()
+        e.into()
     }
-
-    /// Record a send failure (the first one wins) and return it as I/O.
-    fn fail_write(&mut self, error: TunnelError) -> io::Error {
-        self.write_error.get_or_insert(error).clone().into()
+    fn check_w(&self) -> io::Result<()> {
+        self.fatal
+            .as_ref()
+            .or(self.write_err.as_ref())
+            .map_or(Ok(()), |e| Err(e.clone().into()))
     }
-
-    fn check_writable(&self) -> io::Result<()> {
-        if let Some(error) = self.fatal.as_ref().or(self.write_error.as_ref()) {
-            return Err(error.clone().into());
-        }
-        Ok(())
-    }
-
-    fn poll_sink_ready(&mut self, cx: &mut Context<'_>, side: Side) -> Poll<io::Result<()>> {
-        self.wakers.register(side, cx.waker());
-        let sink_waker = self.sink_waker.clone();
-        let mut sink_cx = Context::from_waker(&sink_waker);
-        match Pin::new(&mut self.transport).poll_ready(&mut sink_cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(self.fail_write(error.into()))),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn poll_sink_flush(&mut self, cx: &mut Context<'_>, side: Side) -> Poll<io::Result<()>> {
-        self.wakers.register(side, cx.waker());
-        let sink_waker = self.sink_waker.clone();
-        let mut sink_cx = Context::from_waker(&sink_waker);
-        match Pin::new(&mut self.transport).poll_flush(&mut sink_cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(self.fail_write(error.into()))),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn start_send(&mut self, chunk: chunk::Frame) -> io::Result<()> {
-        Pin::new(&mut self.transport)
-            .start_send(frame(chunk))
-            .map_err(|error| self.fail_write(error.into()))
-    }
-
-    /// Encrypt `plaintext` (at most one record) and queue it. The sink must
-    /// be ready.
-    fn send_record(&mut self, plaintext: &[u8]) -> io::Result<()> {
-        let mut record = vec![0u8; plaintext.len() + TAG_LEN];
-        let len = match self.noise.write_message(plaintext, &mut record) {
-            Ok(len) => len,
-            Err(error) => {
-                return Err(self.fail(TunnelError::Protocol(format!("encrypt failed: {error}"))));
+    fn poll_sink(
+        &mut self,
+        cx: &mut Context<'_>,
+        side: usize,
+        flush: bool,
+    ) -> Poll<io::Result<()>> {
+        {
+            let mut s = self.wakers.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if !s[side].as_ref().is_some_and(|c| c.will_wake(cx.waker())) {
+                s[side] = Some(cx.waker().clone());
             }
+        }
+        let sw = self.sink_waker.clone();
+        let mut scx = Context::from_waker(&sw);
+        let t = Pin::new(&mut self.transport);
+        let res = if flush {
+            t.poll_flush(&mut scx)
+        } else {
+            t.poll_ready(&mut scx)
         };
-        record.truncate(len);
-        self.start_send(chunk::Frame::Data(record))
+        res.map_err(|e| self.write_err.get_or_insert(e.into()).clone().into())
     }
-
-    /// Queue a pending pong once the sink has room.
-    fn poll_send_pong(&mut self, cx: &mut Context<'_>, side: Side) -> Poll<io::Result<()>> {
+    fn send_f(&mut self, f: CF) -> io::Result<()> {
+        Pin::new(&mut self.transport)
+            .start_send(mk_c(f))
+            .map_err(|e| self.write_err.get_or_insert(e.into()).clone().into())
+    }
+    fn send_rec(&mut self, plain: &[u8]) -> io::Result<()> {
+        let mut rec = vec![0u8; plain.len() + TAG_LEN];
+        let n = match self.noise.write_message(plain, &mut rec) {
+            Ok(n) => n,
+            Err(e) => return Err(self.fail(E::Protocol(format!("encrypt: {e}")))),
+        };
+        rec.truncate(n);
+        self.send_f(CF::Data(rec))
+    }
+    fn poll_pong(&mut self, cx: &mut Context<'_>, side: usize) -> Poll<io::Result<()>> {
         if let Some(seq) = self.pending_pong {
-            if self.write_error.is_some() {
+            if self.write_err.is_some() {
                 self.pending_pong = None;
                 return Poll::Ready(Ok(()));
             }
-            match self.poll_sink_ready(cx, side) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
+            std::task::ready!(self.poll_sink(cx, side, false))?;
             self.pending_pong = None;
-            self.start_send(chunk::Frame::Heartbeat(Heartbeat { seq, pong: true }))?;
+            self.send_f(CF::Heartbeat(Heartbeat { seq, pong: true }))?;
             self.pong_unflushed = true;
         }
         Poll::Ready(Ok(()))
     }
-
-    /// Read side: answer probes without ever blocking or failing the read.
-    fn drive_pong(&mut self, cx: &mut Context<'_>) {
-        if self.poll_send_pong(cx, Side::Read).is_pending() {
-            return;
-        }
-        if self.pong_unflushed
-            && self.write_error.is_none()
-            && self.poll_sink_flush(cx, Side::Read).is_ready()
-        {
-            self.pong_unflushed = false;
-        }
-    }
-
-    /// Handle one received frame. Returns `Some(error)` when the read call
-    /// must fail now; `None` to keep reading.
-    fn on_frame(&mut self, chunk: Chunk) -> Option<io::Error> {
-        match chunk.frame {
-            Some(chunk::Frame::Data(bytes)) => {
-                if bytes.len() > MAX_NOISE_MESSAGE {
-                    return Some(self.fail(TunnelError::Protocol("oversized record".into())));
-                }
-                self.read_buf.clear();
-                self.read_buf.resize(bytes.len(), 0);
-                match self.noise.read_message(&bytes, &mut self.read_buf) {
-                    Ok(len) => {
-                        self.read_buf.truncate(len);
-                        self.read_pos = 0;
-                        if len == 0 {
-                            self.read_eof = true;
-                        }
-                        None
-                    }
-                    Err(_) => Some(self.fail(TunnelError::Decrypt)),
-                }
-            }
-            Some(chunk::Frame::Close(_)) => Some(self.fail(TunnelError::Truncated)),
-            Some(chunk::Frame::Error(error)) => Some(self.fail(TransportError::from(error).into())),
-            Some(chunk::Frame::Heartbeat(Heartbeat { seq, pong: false })) => {
-                self.pending_pong = Some(seq);
-                None
-            }
-            // Pongs, handshake frames, and unknown kinds carry no tunnel data.
-            _ => None,
-        }
+    fn ready_sink(&mut self, cx: &mut Context<'_>, flush: bool) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_pong(cx, 1))?;
+        self.poll_sink(cx, 1, flush)
     }
 }
 
-impl<T> AsyncRead for NoiseStream<T>
-where
-    T: RelayTransport<Chunk, Chunk> + Unpin,
-{
+impl<T: RelayTransport<Chunk, Chunk> + Unpin> AsyncRead for NoiseStream<T> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -593,9 +334,8 @@ where
         let this = self.get_mut();
         loop {
             if this.read_pos < this.read_buf.len() {
-                let available = &this.read_buf[this.read_pos..];
-                let n = available.len().min(buf.remaining());
-                buf.put_slice(&available[..n]);
+                let n = (this.read_buf.len() - this.read_pos).min(buf.remaining());
+                buf.put_slice(&this.read_buf[this.read_pos..this.read_pos + n]);
                 this.read_pos += n;
                 if this.read_pos == this.read_buf.len() {
                     this.read_buf.clear();
@@ -603,101 +343,106 @@ where
                 }
                 return Poll::Ready(Ok(()));
             }
-            if let Some(error) = &this.fatal {
-                return Poll::Ready(Err(error.clone().into()));
+            if let Some(e) = &this.fatal {
+                return Poll::Ready(Err(e.clone().into()));
             }
             if this.read_eof {
                 return Poll::Ready(Ok(()));
             }
-            this.drive_pong(cx);
+            if this.poll_pong(cx, 0).is_ready()
+                && this.pong_unflushed
+                && this.write_err.is_none()
+                && this.poll_sink(cx, 0, true).is_ready()
+            {
+                this.pong_unflushed = false;
+            }
             match Pin::new(&mut this.transport).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Err(this.fail(TunnelError::Truncated))),
-                Poll::Ready(Some(Err(error))) => {
-                    return Poll::Ready(Err(this.fail(error.into())));
-                }
-                Poll::Ready(Some(Ok(chunk))) => {
-                    if let Some(error) = this.on_frame(chunk) {
-                        return Poll::Ready(Err(error));
+                Poll::Ready(None) => return Poll::Ready(Err(this.fail(E::Truncated))),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(this.fail(e.into()))),
+                Poll::Ready(Some(Ok(Chunk { frame }))) => match frame {
+                    Some(CF::Data(b)) if b.len() > MAX_NOISE_MESSAGE => {
+                        return Poll::Ready(Err(this.fail(E::Protocol("oversized".into()))));
                     }
-                }
+                    Some(CF::Data(b)) => {
+                        this.read_buf.resize(b.len(), 0);
+                        match this.noise.read_message(&b, &mut this.read_buf) {
+                            Ok(n) => {
+                                this.read_buf.truncate(n);
+                                this.read_pos = 0;
+                                this.read_eof = n == 0;
+                            }
+                            Err(_) => return Poll::Ready(Err(this.fail(E::Decrypt))),
+                        }
+                    }
+                    Some(CF::Close(_)) => return Poll::Ready(Err(this.fail(E::Truncated))),
+                    Some(CF::Error(e)) => {
+                        return Poll::Ready(Err(this.fail(TransportError::from(e).into())));
+                    }
+                    Some(CF::Heartbeat(Heartbeat { seq, pong: false })) => {
+                        this.pending_pong = Some(seq)
+                    }
+                    _ => {}
+                },
             }
         }
     }
 }
 
-impl<T> AsyncWrite for NoiseStream<T>
-where
-    T: RelayTransport<Chunk, Chunk> + Unpin,
-{
+impl<T: RelayTransport<Chunk, Chunk> + Unpin> AsyncWrite for NoiseStream<T> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.check_writable()?;
-        if this.write_state != WriteState::Open {
+        this.check_w()?;
+        if this.wstate != WState::Open {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "tunnel write side is shut down",
+                "tunnel write shut down",
             )));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        std::task::ready!(this.poll_send_pong(cx, Side::Write))?;
-        // Backpressure: encrypt only once the transport can take the record,
-        // so at most the transport's own buffer is ever queued.
-        std::task::ready!(this.poll_sink_ready(cx, Side::Write))?;
-        let len = buf.len().min(this.max_record_plaintext);
-        this.send_record(&buf[..len])?;
-        Poll::Ready(Ok(len))
+        std::task::ready!(this.ready_sink(cx, false))?;
+        let n = buf.len().min(this.max_plain);
+        this.send_rec(&buf[..n])?;
+        Poll::Ready(Ok(n))
     }
-
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.check_writable()?;
-        std::task::ready!(this.poll_send_pong(cx, Side::Write))?;
-        std::task::ready!(this.poll_sink_flush(cx, Side::Write))?;
+        this.check_w()?;
+        std::task::ready!(this.ready_sink(cx, true))?;
         this.pong_unflushed = false;
         Poll::Ready(Ok(()))
     }
-
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
-            if this.write_state == WriteState::Closed {
+            if this.wstate == WState::Closed {
                 return Poll::Ready(Ok(()));
             }
-            this.check_writable()?;
-            match this.write_state {
-                WriteState::Open => {
-                    std::task::ready!(this.poll_send_pong(cx, Side::Write))?;
-                    std::task::ready!(this.poll_sink_ready(cx, Side::Write))?;
-                    // The empty record is the authenticated end of stream.
-                    this.send_record(&[])?;
-                    this.write_state = WriteState::SendCloseFrame;
+            this.check_w()?;
+            match this.wstate {
+                WState::Open => {
+                    std::task::ready!(this.ready_sink(cx, false))?;
+                    this.send_rec(&[])?;
+                    this.wstate = WState::SendClose;
                 }
-                WriteState::SendCloseFrame => {
-                    std::task::ready!(this.poll_sink_ready(cx, Side::Write))?;
-                    this.start_send(chunk::Frame::Close(Close {}))?;
-                    this.write_state = WriteState::Flushing;
+                WState::SendClose => {
+                    std::task::ready!(this.poll_sink(cx, 1, false))?;
+                    this.send_f(CF::Close(Close {}))?;
+                    this.wstate = WState::Flushing;
                 }
-                WriteState::Flushing => {
-                    std::task::ready!(this.poll_sink_flush(cx, Side::Write))?;
+                WState::Flushing => {
+                    std::task::ready!(this.poll_sink(cx, 1, true))?;
                     this.pong_unflushed = false;
-                    this.write_state = WriteState::Closed;
+                    this.wstate = WState::Closed;
                 }
-                WriteState::Closed => {}
+                WState::Closed => {}
             }
         }
     }
 }
-
-// `NoiseStream` must stay usable behind `Box<dyn AsyncRead + AsyncWrite +
-// Send>` and across tasks.
-const _: fn() = || {
-    fn assert_send<X: Send>() {}
-    assert_send::<NoiseStream<crate::relay_net::transport::ChunkTransport>>();
-};

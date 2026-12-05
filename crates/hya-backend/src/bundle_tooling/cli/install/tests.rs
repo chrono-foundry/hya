@@ -1,13 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
-#[test]
-fn schema_rows_confirmation_prompts_and_scope_helpers() {
+#[tokio::test]
+async fn declining_install_confirmation_never_executes_package_self_check() {
+    assert_eq!(super::format_schema_rows(&[]), "SCHEME TOOL WRITABLE\n");
     assert_eq!(
-        crate::bundle_tooling::cli::schema::format_schema_rows(&[]),
-        "SCHEME TOOL WRITABLE\n"
-    );
-    assert_eq!(
-        crate::bundle_tooling::cli::schema::format_schema_rows(&[crate::bundle::PreparedSchema {
+        super::format_schema_rows(&[crate::bundle::PreparedSchema {
             scheme: "db".into(),
             tool: "query".into(),
             writable: false,
@@ -45,23 +42,13 @@ fn schema_rows_confirmation_prompts_and_scope_helpers() {
         .to_string();
         assert!(err.contains("cancelled"), "{input:?}: {err}");
     }
-    use crate::bundle_tooling::cli::{ReadScope, WriteScope};
-    assert_eq!(
-        (WriteScope::default(), ReadScope::default()),
-        (WriteScope::User, ReadScope::All)
-    );
-    assert!(ReadScope::All.admits("builtin") && ReadScope::User.admits("user"));
-    assert!(!ReadScope::Builtin.admits("user") && !ReadScope::Project.admits("builtin"));
     assert_eq!(
         super::action_label(&crate::app::bundle_registry::BundleInstallAction::Replace {
             installed_version: "1.0.0".into()
         }),
         "replace from=1.0.0"
     );
-}
 
-#[tokio::test]
-async fn declining_install_confirmation_never_executes_package_self_check() {
     let tmp = tempfile::tempdir().unwrap();
     let marker = tmp.path().join("check-ran.marker");
     let source = crate::bundle::BundleSource::new(

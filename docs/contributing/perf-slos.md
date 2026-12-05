@@ -24,17 +24,9 @@ describe acceptance at target load.
 
 ## Usage
 
-From the repository root, run the active isolated performance probes documented in [Performance Bottleneck Harness](perf-harness.md) (the earlier `counters` structural test and `xtask perf-gate` harness from the HT-0/HT-19 campaigns were retired after the milestone baselines were recorded):
+From the repository root, run the active isolated performance probes documented in [Performance Bottleneck Harness](perf-harness.md) (the earlier `counters` structural test, `xtask perf-gate`, `hub_cost_per_event`, and `round_emit_cpu_at_5000_tokens_per_second` probes were retired after the milestone baselines were recorded):
 
 ```sh
-# Round consumer CPU probe (HT-9.3)
-CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --lib \
-  round_emit_cpu_at_5000_tokens_per_second -- --ignored --nocapture --test-threads=1
-
-# Event hub fan-out probe (E6)
-CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --lib \
-  hub_cost_per_event -- --ignored --nocapture
-
 # SSE frame decoder and loopback transport probes (E5a / E5b)
 CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --test it \
   perf_decoder_per_frame -- --ignored --nocapture --test-threads=1
@@ -77,16 +69,9 @@ The shared host exposed 32 logical CPUs with a soft descriptor limit of
 host's observed spread and should be calibrated before using another host
 for milestone acceptance.
 
-### Round consumer CPU (HT-9.3)
+### Round consumer CPU (HT-9.3, historical baseline)
 
-Run the Linux release probe serially from the repository root:
-
-```sh
-CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --lib \
-  round_emit_cpu_at_5000_tokens_per_second -- --ignored --nocapture --test-threads=1
-```
-
-The fixture feeds one round 500 canonical reads with 10 logical tokens each
+The Linux release probe `round_emit_cpu_at_5000_tokens_per_second` (retired after the HT-9.3 baseline was recorded) fed one round 500 canonical reads with 10 logical tokens each
 at 2 ms intervals. Eight subscribers drain the client event bus and a
 registered in-process global plugin observes live and durable frames. Each sample
 checks complete text delivery, plugin delivery, and zero observer drops.

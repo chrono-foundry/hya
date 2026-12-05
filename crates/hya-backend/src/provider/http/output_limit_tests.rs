@@ -53,7 +53,7 @@ fn body(route: &HttpProvider, req: CompletionRequest) -> Value {
 }
 
 #[test]
-fn openai_compatible_sends_max_tokens_only_when_the_limit_is_known() {
+fn output_limits_shape_max_tokens_and_catalog_rows() {
     let route = route(OpenAiChatProtocol, 131_072);
     assert_eq!(
         body(&route, request(LIMITED, None, None))["max_tokens"],
@@ -69,16 +69,10 @@ fn openai_compatible_sends_max_tokens_only_when_the_limit_is_known() {
         body(&route, request(UNLIMITED, Some(64), None))["max_tokens"],
         64
     );
-}
-
-#[test]
-fn catalog_rows_advertise_the_known_output_limit() {
-    let route = route(OpenAiChatProtocol, 131_072);
     let caps = route
         .capabilities(&ModelRef::new("12th/glm-5.3-flash"))
         .unwrap();
-    assert_eq!(caps.max_output, 131_072);
-    assert_eq!(caps.max_context, 1_048_576);
+    assert_eq!((caps.max_output, caps.max_context), (131_072, 1_048_576));
     let row = route
         .catalog()
         .into_iter()

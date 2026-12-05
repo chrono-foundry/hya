@@ -248,7 +248,6 @@ async fn collect_stream(
     (round, log.0.into_inner().unwrap())
 }
 
-#[tokio::test(start_paused = true)]
 async fn reasoning_deadline_drains_at_most_sixteen_ready_frames() {
     for finish_frame in [16, 17] {
         let from = secs(600);
@@ -319,7 +318,6 @@ async fn reasoning_deadline_drains_at_most_sixteen_ready_frames() {
     }
 }
 
-#[tokio::test(start_paused = true)]
 async fn reasoning_deadline_preserves_ready_eof_and_error() {
     for error in [false, true] {
         let from = secs(600);
@@ -355,7 +353,6 @@ async fn reasoning_deadline_preserves_ready_eof_and_error() {
 
 /// Round-level reasoning guard: untold-stage cut,
 /// disarming on text/tool/first-byte/finish, and reasoning grace windows.
-#[tokio::test(start_paused = true)]
 async fn round_reasoning_guard_cuts_and_disarms() {
     // 1. Reasoning-only stream runs until WrapUp and persists open thought.
     {
@@ -489,7 +486,6 @@ async fn round_reasoning_guard_cuts_and_disarms() {
     }
 }
 
-#[tokio::test(start_paused = true)]
 async fn wrap_up_allows_45_seconds_of_reasoning_before_tool_call() {
     for from in [WRAP_UP - secs(5), secs(600)] {
         let _d = deadline::install_scoped(BUDGET);
@@ -505,7 +501,6 @@ async fn wrap_up_allows_45_seconds_of_reasoning_before_tool_call() {
     }
 }
 
-#[tokio::test(start_paused = true)]
 async fn reasoning_only_steps_cut_at_wrap_up_and_final() {
     for (from, wait, stage) in [
         (secs(600), secs(90), Stage::WrapUp),
@@ -539,7 +534,6 @@ async fn reasoning_only_steps_cut_at_wrap_up_and_final() {
     }
 }
 
-#[tokio::test(start_paused = true)]
 async fn ready_output_at_reasoning_deadline_preserves_round() {
     for tool in [false, true] {
         let from = secs(600);
@@ -601,4 +595,19 @@ async fn ready_output_at_reasoning_deadline_preserves_round() {
             )));
         }
     }
+}
+
+// Consolidated scenario suites.
+#[tokio::test(start_paused = true)]
+async fn reasoning_deadline_guard_suite_1() {
+    reasoning_deadline_drains_at_most_sixteen_ready_frames().await;
+    reasoning_deadline_preserves_ready_eof_and_error().await;
+    round_reasoning_guard_cuts_and_disarms().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reasoning_deadline_guard_suite_2() {
+    wrap_up_allows_45_seconds_of_reasoning_before_tool_call().await;
+    reasoning_only_steps_cut_at_wrap_up_and_final().await;
+    ready_output_at_reasoning_deadline_preserves_round().await;
 }

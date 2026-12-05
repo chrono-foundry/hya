@@ -1,108 +1,29 @@
 //! Durable control for per-Agent base-model preferences.
-//!
-//! The control owns the boundary between the owner-fenced auxiliary store and
-//! the immutable preference view captured by [`crate::engine::TurnBinding`]. Core
-//! remains the execution-policy owner; the control retains the same category
-//! registry only to project the effective server/TUI default before root
-//! Session creation.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::engine::{
-    AgentModelConfiguration, AgentOrigin, CategoryRegistry, RuntimeRegistry, SessionEngine,
-    TurnBinding, resolve_configured_agent_model,
-};
-use crate::provider::ProviderRouter;
-use crate::store::{AgentModelPreference, SessionStore, StoreError};
-use hya_native_v3_wire::domain::now_millis;
-use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId};
+use hya_api::{error::Code, v2 as pb};
+use hya_native_v3_wire::domain::{AgentName, ModelRef, OwnerRunId, now_millis};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::app::agent_model_config::AgentModelConfigFiles;
+use crate::engine::{
+    AgentDefinition, AgentModelConfiguration, AgentOrigin, CategoryRegistry, RuntimeRegistry,
+    SessionEngine, TurnBinding, resolve_configured_agent_model,
+};
+use crate::provider::{ProviderModel, ProviderRouter};
 use crate::server::ApiError;
-use hya_api::error::Code;
-use hya_api::v2 as pb;
+use crate::store::{AgentModelPreference, SessionStore, StoreError};
 
-/// Stable provider/model identity persisted for one catalog Agent.
-///
-/// Only the provider id and provider-local model id are retained. Credentials,
-/// request options, reasoning variants, and provider responses never cross
-/// this control boundary.
+type Res<T = ()> = Result<T, AgentModelControlError>;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentModelIdentity {
-    /// Provider route id that owns the model.
     pub provider_id: String,
-    /// Provider-local model id, including any model-local slashes.
     pub model_id: String,
 }
-
-impl AgentModelIdentity {
-    /// Construct a stable provider/model identity.
-    ///
-    /// # Arguments
-    ///
-    /// * `provider` - Exact provider route id from the current catalog.
-    /// * `model` - Exact provider-local model id from the current catalog.
-    #[must_use]
-    pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
-        Self {
-            provider_id: provider.into(),
-            model_id: model.into(),
-        }
-    }
-
-    /// Build the canonical `provider/model` reference without reparsing the
-    /// provider-local model id.
-    #[must_use]
-    pub(crate) fn model_ref(&self) -> ModelRef {
-        ModelRef::new(format!("{}/{}", self.provider_id, self.model_id))
-    }
-}
-
-/// Typed failures from the durable Agent model preference control.
-#[derive(Debug, Error)]
-pub enum AgentModelControlError {
-    /// The requested stable Agent id is absent from the supplied binding.
-    #[error("unknown Agent `{agent_id}`")]
-    UnknownAgent {
-        /// Stable Agent id supplied by the caller.
-        agent_id: String,
-    },
-    /// The Agent has an explicit direct model or category policy.
-    #[error("Agent `{agent_id}` has an explicit model policy")]
-    ConfiguredAgent {
-        /// Stable Agent id whose configured policy cannot be replaced.
-        agent_id: String,
-    },
-    /// The requested provider/model pair is absent from the current router
-    /// catalog.
-    #[error("model `{provider_id}/{model_id}` is unavailable in the provider catalog")]
-    ModelUnavailable {
-        /// Provider route id supplied by the caller.
-        provider_id: String,
-        /// Provider-local model id supplied by the caller.
-        model_id: String,
-    },
-    /// The effort preference request is malformed.
-    #[error("invalid model effort preference: {0}")]
-    InvalidRequest(String),
-    /// The durable preference store rejected or could not complete an
-    /// operation.
-    #[error(transparent)]
-    Store(#[from] StoreError),
-    /// Owning configuration could not be read or atomically updated.
-    #[error("Agent model configuration failed: {0}")]
-    Configuration(#[source] anyhow::Error),
-}
-
-/// Cloneable owner-fenced control for durable Agent model preferences.
-///
-/// Clones share one asynchronous mutation lock and the complete published map.
-/// Each mutation therefore serializes validation, durable commit, map update,
-/// and live snapshot publication, which keeps attached clients from publishing
-/// partial maps. Publication after a successful commit is infallible.
 #[derive(Clone)]
 pub struct PersistentAgentModelControl {
     store: SessionStore,
@@ -115,440 +36,332 @@ pub struct PersistentAgentModelControl {
     configuration: Arc<Mutex<AgentModelConfiguration>>,
 }
 
+impl AgentModelIdentity {
+    #[must_use]
+    pub fn new(p: impl Into<String>, m: impl Into<String>) -> Self {
+        Self {
+            provider_id: p.into(),
+            model_id: m.into(),
+        }
+    }
+
+    pub(crate) fn model_ref(&self) -> ModelRef {
+        ModelRef::new(format!("{}/{}", self.provider_id, self.model_id))
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum AgentModelControlError {
+    #[error("unknown Agent `{agent_id}`")]
+    UnknownAgent { agent_id: String },
+    #[error("Agent `{agent_id}` has an explicit model policy")]
+    ConfiguredAgent { agent_id: String },
+    #[error("model `{provider_id}/{model_id}` is unavailable in the provider catalog")]
+    ModelUnavailable {
+        provider_id: String,
+        model_id: String,
+    },
+    #[error("invalid model effort preference: {0}")]
+    InvalidRequest(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("Agent model configuration failed: {0}")]
+    Configuration(#[source] anyhow::Error),
+}
+
+impl From<AgentModelControlError> for ApiError {
+    fn from(e: AgentModelControlError) -> Self {
+        use AgentModelControlError as E;
+        match e {
+            E::InvalidRequest(m) => Self::invalid_argument(m),
+            E::Store(s) => Self::internal(format!("Agent model preference store failed: {s}")),
+            E::UnknownAgent { .. } => Self::new(Code::NotFound, e.to_string()),
+            E::ConfiguredAgent { .. } => Self::new(Code::Conflict, e.to_string()),
+            E::ModelUnavailable { .. } => Self::new(Code::Unavailable, e.to_string()),
+            E::Configuration(_) => Self::new(Code::Internal, e.to_string()),
+        }
+    }
+}
+
+async fn run_cfg_io<T: Send + 'static>(
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Res<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| AgentModelControlError::Configuration(e.into()))?
+        .map_err(AgentModelControlError::Configuration)
+}
+
 impl PersistentAgentModelControl {
-    /// Load all stored preferences, publish the complete immutable map, and
-    /// return an owner-fenced control handle.
-    ///
-    /// Stored rows are not checked against the provider catalog here. Stale
-    /// rows remain durable and are filtered by core execution when a binding
-    /// resolves an Agent.
-    ///
-    /// # Arguments
-    ///
-    /// * `store` - Session store whose runtime owner has already been claimed.
-    /// * `owner` - Runtime owner identity used for subsequent mutations.
-    /// * `runtime` - Registry receiving the immutable preference snapshot.
-    /// * `engine` - Engine supplying current routes for mutation-time catalog checks.
-    ///
-    /// # Errors
-    /// Returns [`AgentModelControlError::Store`] when the preference rows cannot
-    /// be listed or decoded. In that case no live preference snapshot is
-    /// published.
     pub async fn load(
         store: SessionStore,
         owner: OwnerRunId,
         runtime: Arc<RuntimeRegistry>,
         engine: Arc<SessionEngine>,
-    ) -> Result<Self, AgentModelControlError> {
-        let preferences = stored_preferences(&store).await?;
-        runtime.publish_agent_model_preferences(preferences.clone());
+    ) -> Res<Self> {
+        let prefs: BTreeMap<_, _> = store
+            .list_agent_model_preferences()
+            .await?
+            .into_iter()
+            .map(|r| {
+                (
+                    r.agent.as_str().into(),
+                    ModelRef::new(format!("{}/{}", r.provider_id, r.model_id)),
+                )
+            })
+            .collect();
+        runtime.publish_agent_model_preferences(prefs.clone());
         Ok(Self {
             store,
             owner,
             runtime,
             engine,
             categories: Arc::new(CategoryRegistry::default()),
-            preferences: Arc::new(Mutex::new(preferences)),
+            preferences: Arc::new(Mutex::new(prefs)),
             configuration_files: None,
             configuration: Arc::new(Mutex::new(AgentModelConfiguration::default())),
         })
     }
 
-    /// The provider routes serving requests now.
-    fn router(&self) -> Arc<ProviderRouter> {
-        self.engine.provider_router()
-    }
-
-    /// Install the runtime's model-category registry for root and state resolution.
-    ///
-    /// The registry is immutable for this runtime generation and resolves both
-    /// new root Session defaults and the same effective state reported to the
-    /// server/TUI. Durable preference eligibility remains unchanged.
-    #[must_use]
-    pub(crate) fn with_categories(mut self, categories: Arc<CategoryRegistry>) -> Self {
-        self.categories = categories;
+    pub(crate) fn with_categories(mut self, cats: Arc<CategoryRegistry>) -> Self {
+        self.categories = cats;
         self
     }
 
-    /// Load user-owned model configuration before publishing runtime readiness.
-    ///
-    /// Pure preference controls remain filesystem-independent until this is called.
-    /// Configuration read/parse failures leave the prior runtime snapshot intact.
-    pub async fn with_configuration(
-        mut self,
-        files: AgentModelConfigFiles,
-    ) -> Result<Self, AgentModelControlError> {
-        let files = Arc::new(files);
-        let reader = files.clone();
-        let router = self.router();
-        let (configuration, efforts) = tokio::task::spawn_blocking(move || {
-            reader.load_with_efforts(|model| router.resolve(model).is_some())
-        })
-        .await
-        .map_err(|error| AgentModelControlError::Configuration(error.into()))?
-        .map_err(AgentModelControlError::Configuration)?;
-        self.runtime
-            .publish_agent_model_configuration(configuration.clone());
-        self.runtime.publish_agent_effort_configuration(efforts);
-        *self.configuration.lock().await = configuration;
-        self.configuration_files = Some(files);
-        Ok(self)
+    pub async fn with_configuration(self, files: AgentModelConfigFiles) -> Res<Self> {
+        let (r, router) = (files.clone(), self.engine.provider_router());
+        let (cfg, eff) =
+            run_cfg_io(move || r.load_with_efforts(|m| router.resolve(m).is_some())).await?;
+        self.runtime.publish_agent_effort_configuration(eff);
+        Ok(self.with_configuration_snapshot(files, cfg).await)
     }
 
     pub(crate) async fn with_configuration_snapshot(
         mut self,
         files: AgentModelConfigFiles,
-        configuration: AgentModelConfiguration,
+        cfg: AgentModelConfiguration,
     ) -> Self {
-        self.runtime
-            .publish_agent_model_configuration(configuration.clone());
-        *self.configuration.lock().await = configuration;
+        self.runtime.publish_agent_model_configuration(cfg.clone());
+        *self.configuration.lock().await = cfg;
         self.configuration_files = Some(Arc::new(files));
         self
     }
 
-    /// Resolve one Agent's effective model from a captured runtime binding.
-    ///
-    /// Captured Session and user-file models override authored direct/category
-    /// policy. An available remembered model wins over the process base only
-    /// when none of those explicit model layers applies.
-    ///
-    /// # Errors
-    /// Returns [`AgentModelControlError::UnknownAgent`] when `stable_id` does
-    /// not exact-resolve in `binding`.
     pub fn effective_model(
         &self,
         binding: &TurnBinding,
-        stable_id: &str,
-        base_model: &ModelRef,
-    ) -> Result<ModelRef, AgentModelControlError> {
-        let definition = binding
-            .resolve_agent(stable_id)
-            .filter(|definition| definition.stable_id == stable_id)
+        id: &str,
+        base: &ModelRef,
+    ) -> Res<ModelRef> {
+        let def = binding
+            .resolve_agent(id)
+            .filter(|d| d.stable_id == id)
             .ok_or_else(|| AgentModelControlError::UnknownAgent {
-                agent_id: stable_id.to_string(),
+                agent_id: id.into(),
             })?;
-        Ok(effective_model_for_definition(
+        Ok(effective(
             &self.categories,
-            &self.router(),
-            base_model,
-            binding.agent_model_preference(definition.stable_id),
-            &definition,
+            &self.engine.provider_router(),
+            base,
+            binding.agent_model_preference(def.stable_id),
+            &def,
         ))
     }
 
-    /// Set or clear one Agent's remembered base model.
-    ///
-    /// The Agent is resolved against the caller's immutable [`TurnBinding`]. A
-    /// set operation rejects direct/category Agent policy and requires an exact
-    /// provider-catalog row. A clear operation is idempotent, including for a
-    /// stale stored row, but still requires the Agent to resolve exactly.
-    ///
-    /// Durable mutation happens before the cached complete map is changed and
-    /// published. A failed store operation therefore leaves both cached and
-    /// live snapshots unchanged; post-commit publication is infallible.
-    ///
-    /// # Arguments
-    ///
-    /// * `binding` - Immutable catalog view used for exact Agent resolution.
-    /// * `stable_id` - Exact stable catalog Agent id to mutate.
-    /// * `identity` - New provider/model identity, or `None` to clear it.
-    ///
-    /// # Errors
-    /// Returns [`AgentModelControlError::UnknownAgent`] for an unknown Agent,
-    /// [`AgentModelControlError::ConfiguredAgent`] when setting an explicitly
-    /// routed Agent, [`AgentModelControlError::ModelUnavailable`] when the
-    /// identity is absent from the current catalog, or
-    /// [`AgentModelControlError::Store`] for a durable mutation failure.
-    pub async fn set(
-        &self,
-        binding: &TurnBinding,
-        stable_id: &str,
-        identity: Option<AgentModelIdentity>,
-    ) -> Result<(), AgentModelControlError> {
-        self.set_and_publish(binding, stable_id, identity)
-            .await
-            .map(|_| ())
+    pub async fn set(&self, b: &TurnBinding, id: &str, ident: Option<AgentModelIdentity>) -> Res {
+        self.set_and_publish(b, id, ident).await.map(|_| ())
     }
 
     async fn set_and_publish(
         &self,
-        binding: &TurnBinding,
-        stable_id: &str,
-        identity: Option<AgentModelIdentity>,
-    ) -> Result<Option<ModelRef>, AgentModelControlError> {
-        let mut preferences = self.preferences.lock().await;
-        let definition = binding
-            .agent_catalog()
-            .resolve(stable_id)
-            .filter(|definition| definition.stable_id == stable_id)
-            .ok_or_else(|| AgentModelControlError::UnknownAgent {
-                agent_id: stable_id.to_string(),
-            })?;
-
-        let published = match identity {
-            Some(identity) => {
-                if binding.configured_agent_model(stable_id).is_some()
-                    || definition.model_policy.model.is_some()
-                    || definition.model_policy.category.is_some()
+        b: &TurnBinding,
+        id: &str,
+        ident: Option<AgentModelIdentity>,
+    ) -> Res<Option<ModelRef>> {
+        let (mut prefs, def) = (self.preferences.lock().await, def_of(b, id)?);
+        let out = match ident {
+            Some(m) => {
+                if b.configured_agent_model(id).is_some()
+                    || def.model_policy.model.is_some()
+                    || def.model_policy.category.is_some()
                 {
                     return Err(AgentModelControlError::ConfiguredAgent {
-                        agent_id: stable_id.to_string(),
+                        agent_id: id.into(),
                     });
                 }
-                if !self.router().catalog().iter().any(|row| {
-                    row.provider_id == identity.provider_id && row.model_id == identity.model_id
-                }) {
-                    return Err(AgentModelControlError::ModelUnavailable {
-                        provider_id: identity.provider_id,
-                        model_id: identity.model_id,
-                    });
-                }
-                let model = identity.model_ref();
+                check_avail(&self.engine.provider_router().catalog(), &m)?;
+                let mref = m.model_ref();
                 self.store
                     .upsert_agent_model_preference(
                         self.owner,
                         &AgentModelPreference {
-                            agent: AgentName::new(stable_id),
-                            provider_id: identity.provider_id,
-                            model_id: identity.model_id,
+                            agent: AgentName::new(id),
+                            provider_id: m.provider_id,
+                            model_id: m.model_id,
                         },
                     )
                     .await?;
-                preferences.insert(stable_id.to_string(), model.clone());
-                Some(model)
+                prefs.insert(id.into(), mref.clone());
+                Some(mref)
             }
             None => {
                 self.store
-                    .remove_agent_model_preference(self.owner, &AgentName::new(stable_id))
+                    .remove_agent_model_preference(self.owner, &AgentName::new(id))
                     .await?;
-                preferences.remove(stable_id);
+                prefs.remove(id);
                 None
             }
         };
-        self.runtime
-            .publish_agent_model_preferences(preferences.clone());
-        Ok(published)
+        self.runtime.publish_agent_model_preferences(prefs.clone());
+        Ok(out)
     }
 
-    /// List server-persisted per-model effort preferences.
     pub(crate) async fn list_model_effort_preferences(
         &self,
-    ) -> Result<Vec<crate::store::ModelEffortPreference>, AgentModelControlError> {
+    ) -> Res<Vec<crate::store::ModelEffortPreference>> {
         Ok(self.store.list_model_effort_preferences().await?)
     }
 
-    /// Set or clear one per-model effort preference and publish the next
-    /// request's preference snapshot through the normal runtime path.
-    pub(crate) async fn set_model_effort_preference(
-        &self,
-        provider_id: &str,
-        model_id: &str,
-        effort: &str,
-    ) -> Result<(), AgentModelControlError> {
-        if provider_id.trim().is_empty() || model_id.trim().is_empty() {
+    pub(crate) async fn set_model_effort_preference(&self, pid: &str, mid: &str, eff: &str) -> Res {
+        if pid.trim().is_empty() || mid.trim().is_empty() {
             return Err(AgentModelControlError::InvalidRequest(
-                "provider_id and model_id must not be empty".to_string(),
+                "provider_id and model_id must not be empty".into(),
             ));
         }
-        if effort.trim().is_empty() {
+        if eff.trim().is_empty() {
             self.store
-                .clear_model_effort_preference(self.owner, provider_id, model_id)
+                .clear_model_effort_preference(self.owner, pid, mid)
                 .await?;
         } else {
-            if crate::provider::ReasoningEffort::parse(effort).is_none() {
-                return Err(AgentModelControlError::InvalidRequest(format!(
-                    "invalid effort `{effort}`"
-                )));
-            }
+            check_effort(eff)?;
             self.store
-                .upsert_model_effort_preference(
-                    self.owner,
-                    provider_id,
-                    model_id,
-                    effort,
-                    now_millis(),
-                )
+                .upsert_model_effort_preference(self.owner, pid, mid, eff, now_millis())
                 .await?;
         }
         Ok(())
     }
 
-    /// Set or clear (`None`) one Agent's default thinking effort. It applies
-    /// to the Agent's next request (the engine reads it per request).
-    ///
-    /// # Errors
-    ///
-    /// [`AgentModelControlError::InvalidRequest`] for an unknown label;
-    /// [`AgentModelControlError::Store`] for a durable mutation failure.
-    pub(crate) async fn set_agent_effort(
-        &self,
-        agent_id: &str,
-        effort: Option<&str>,
-    ) -> Result<(), AgentModelControlError> {
-        match effort.map(str::trim).filter(|effort| !effort.is_empty()) {
+    pub(crate) async fn set_agent_effort(&self, id: &str, eff: Option<&str>) -> Res {
+        match eff.map(str::trim).filter(|e| !e.is_empty()) {
             None => {
                 self.store
-                    .clear_agent_effort_preference(self.owner, agent_id)
+                    .clear_agent_effort_preference(self.owner, id)
                     .await?;
             }
-            Some(effort) => {
-                if crate::provider::ReasoningEffort::parse(effort).is_none() {
-                    return Err(AgentModelControlError::InvalidRequest(format!(
-                        "invalid effort `{effort}`"
-                    )));
-                }
+            Some(e) => {
+                check_effort(e)?;
                 self.store
-                    .upsert_agent_effort_preference(self.owner, agent_id, effort, now_millis())
+                    .upsert_agent_effort_preference(self.owner, id, e, now_millis())
                     .await?;
             }
         }
         Ok(())
     }
-}
 
-/// The wire rows of the server's `AgentModels` rpcs.
-impl PersistentAgentModelControl {
-    /// Where an explicit save writes, as rows report it.
-    fn configuration_path(&self) -> String {
+    fn cfg_path(&self) -> String {
         self.configuration_files
             .as_ref()
-            .map(|files| files.global_path().to_string_lossy().into_owned())
+            .map(|f| f.global_path().to_string_lossy().into_owned())
             .unwrap_or_default()
     }
 
-    /// Every Agent of one immutable catalog/preference binding.
-    pub(crate) fn states(
-        &self,
-        binding: &TurnBinding,
-        base_model: &ModelRef,
-    ) -> Vec<pb::AgentModelState> {
-        let router = self.router();
-        let models = router.catalog();
-        binding
-            .agent_catalog()
+    pub(crate) fn states(&self, b: &TurnBinding, base: &ModelRef) -> Vec<pb::AgentModelState> {
+        let (r, p) = (self.engine.provider_router(), self.cfg_path());
+        let ms = r.catalog();
+        b.agent_catalog()
             .all()
             .into_iter()
-            .map(|agent| {
-                let preference = binding.agent_model_preference(agent.stable_id);
-                let mut row =
-                    self.project(binding, &router, &models, base_model, preference, agent);
-                row.configuration_path = self.configuration_path();
-                row
+            .map(|a| {
+                self.project(
+                    b,
+                    &r,
+                    &ms,
+                    base,
+                    b.agent_model_preference(a.stable_id),
+                    a,
+                    p.clone(),
+                )
             })
             .collect()
     }
 
-    /// Set or clear one Agent preference and return its post-commit row.
     pub(crate) async fn set_state(
         &self,
-        binding: &TurnBinding,
-        agent_id: &str,
-        preference: Option<AgentModelIdentity>,
-        base_model: &ModelRef,
+        b: &TurnBinding,
+        id: &str,
+        pref: Option<AgentModelIdentity>,
+        base: &ModelRef,
     ) -> Result<pb::AgentModelState, ApiError> {
-        let preference = self.set_and_publish(binding, agent_id, preference).await?;
-        let agent = definition(binding, agent_id)?;
-        let router = self.router();
-        let models = router.catalog();
-        let mut row = self.project(
-            binding,
-            &router,
-            &models,
-            base_model,
-            preference.as_ref(),
-            agent,
-        );
-        row.configuration_path = self.configuration_path();
-        Ok(row)
+        let p = self.set_and_publish(b, id, pref).await?;
+        let (a, r) = (def_of(b, id)?, self.engine.provider_router());
+        Ok(self.project(b, &r, &r.catalog(), base, p.as_ref(), a, self.cfg_path()))
     }
 
-    /// Persist only the configured default, preserving any distinct Session override.
-    ///
-    /// # Errors
-    /// `unavailable` without configuration files, `not_found` for an unknown
-    /// Agent, `unavailable` for a model absent from the catalog, `internal`
-    /// when the file cannot be written.
     pub async fn save_configuration(
         &self,
-        binding: &TurnBinding,
-        agent_id: &str,
+        b: &TurnBinding,
+        id: &str,
         model: Option<AgentModelIdentity>,
-        base_model: &ModelRef,
+        base: &ModelRef,
     ) -> Result<pb::AgentModelState, ApiError> {
         let files = self
             .configuration_files
             .clone()
             .ok_or_else(|| ApiError::unavailable("Agent model control is unavailable"))?;
-        let agent = definition(binding, agent_id)?;
-        let router = self.router();
-        let models = router.catalog();
-        if let Some(identity) = &model
-            && !model_is_available(&models, &identity.provider_id, &identity.model_id)
-        {
-            return Err(AgentModelControlError::ModelUnavailable {
-                provider_id: identity.provider_id.clone(),
-                model_id: identity.model_id.clone(),
-            }
-            .into());
+        let (a, r) = (def_of(b, id)?, self.engine.provider_router());
+        let ms = r.catalog();
+        if let Some(m) = &model {
+            check_avail(&ms, m)?;
         }
-        let model = model.map(|identity| identity.model_ref());
-        let writer_agent = agent_id.to_owned();
-        let writer_model = model.clone();
-        let _mutation = self.preferences.lock().await;
-        let mut configuration = self.configuration.lock().await;
-        let path = tokio::task::spawn_blocking(move || {
-            files.set_model(AgentOrigin::Builtin, &writer_agent, writer_model.as_ref())
-        })
-        .await
-        .map_err(|error| AgentModelControlError::Configuration(error.into()))?
-        .map_err(AgentModelControlError::Configuration)?;
-        if let Some(model) = model {
-            configuration.builtin.insert(agent_id.to_owned(), model);
+        let mref = model.map(|m| m.model_ref());
+        let (wa, wm) = (id.to_owned(), mref.clone());
+        let (_m, mut cfg) = (
+            self.preferences.lock().await,
+            self.configuration.lock().await,
+        );
+        let path =
+            run_cfg_io(move || files.set_model(AgentOrigin::Builtin, &wa, wm.as_ref())).await?;
+        if let Some(m) = mref {
+            cfg.builtin.insert(id.into(), m);
         } else {
-            configuration.builtin.remove(agent_id);
+            cfg.builtin.remove(id);
         }
-        self.runtime
-            .publish_agent_model_configuration(configuration.clone());
-        let fresh = binding
-            .clone()
-            .with_agent_model_configuration(configuration.clone());
-        let preference = fresh.agent_model_preference(agent_id);
-        let mut row = self.project(&fresh, &router, &models, base_model, preference, agent);
-        row.configuration_path = path.to_string_lossy().into_owned();
-        Ok(row)
+        self.runtime.publish_agent_model_configuration(cfg.clone());
+        let fresh = b.clone().with_agent_model_configuration(cfg.clone());
+        Ok(self.project(
+            &fresh,
+            &r,
+            &ms,
+            base,
+            fresh.agent_model_preference(id),
+            a,
+            path.to_string_lossy().into_owned(),
+        ))
     }
 
-    /// One catalog Agent with an explicitly selected preference snapshot.
+    #[allow(clippy::too_many_arguments)]
     fn project(
         &self,
-        binding: &TurnBinding,
-        router: &ProviderRouter,
-        models: &[crate::provider::ProviderModel],
-        base_model: &ModelRef,
-        preference_model: Option<&ModelRef>,
-        agent: crate::engine::AgentDefinition<'_>,
+        b: &TurnBinding,
+        r: &ProviderRouter,
+        ms: &[ProviderModel],
+        base: &ModelRef,
+        pref: Option<&ModelRef>,
+        a: AgentDefinition<'_>,
+        path: String,
     ) -> pb::AgentModelState {
-        let configuration = binding
-            .configured_agent_model(agent.stable_id)
-            .map(selection);
+        let configuration = b.configured_agent_model(a.stable_id).map(sel);
         let configured = configuration.is_some()
-            || agent.model_policy.model.is_some()
-            || agent.model_policy.category.is_some();
-        let session_override = binding.session_agent_model(agent.stable_id).map(selection);
-        let agent = binding.resolve_agent(agent.stable_id).unwrap_or(agent);
-        let preference = preference_model.map(selection);
+            || a.model_policy.model.is_some()
+            || a.model_policy.category.is_some();
+        let session_override = b.session_agent_model(a.stable_id).map(sel);
+        let a = b.resolve_agent(a.stable_id).unwrap_or(a);
+        let preference = pref.map(sel);
         let preference_available = preference
             .as_ref()
-            .is_some_and(|row| model_is_available(models, &row.provider_id, &row.model_id));
-        let effective = effective_model_for_definition(
-            &self.categories,
-            router,
-            base_model,
-            preference_model,
-            &agent,
-        );
-        let source = if session_override.is_some() {
+            .is_some_and(|x| avail(ms, &x.provider_id, &x.model_id));
+        let eff = effective(&self.categories, r, base, pref, &a);
+        let src = if session_override.is_some() {
             pb::AgentModelSource::Session
         } else if configured {
             pb::AgentModelSource::Configured
@@ -558,113 +371,75 @@ impl PersistentAgentModelControl {
             pb::AgentModelSource::Default
         };
         pb::AgentModelState {
-            agent_id: agent.stable_id.to_string(),
-            description: agent.description.unwrap_or_default().to_string(),
-            mode: agent.selector_mode().to_string(),
-            hidden: agent.private,
+            agent_id: a.stable_id.into(),
+            description: a.description.unwrap_or_default().into(),
+            mode: a.selector_mode().into(),
+            hidden: a.private,
             configured,
             settable: !configured,
             preference,
             preference_available,
-            effective: Some(selection(&effective)),
-            source: source as i32,
+            effective: Some(sel(&eff)),
+            source: src as i32,
             configuration,
             session_override,
+            configuration_path: path,
             effort_source: pb::AgentEffortSource::None as i32,
             ..Default::default()
         }
     }
 }
 
-/// The catalog Agent whose stable id is `agent_id`.
-fn definition<'a>(
-    binding: &'a TurnBinding,
-    agent_id: &str,
-) -> Result<crate::engine::AgentDefinition<'a>, AgentModelControlError> {
-    binding
-        .agent_catalog()
-        .resolve(agent_id)
-        .filter(|definition| definition.stable_id == agent_id)
+fn def_of<'a>(b: &'a TurnBinding, id: &str) -> Res<AgentDefinition<'a>> {
+    b.agent_catalog()
+        .resolve(id)
+        .filter(|d| d.stable_id == id)
         .ok_or_else(|| AgentModelControlError::UnknownAgent {
-            agent_id: agent_id.to_string(),
+            agent_id: id.into(),
         })
 }
 
-/// The stable wire code of each failure.
-impl From<AgentModelControlError> for ApiError {
-    fn from(error: AgentModelControlError) -> Self {
-        let code = match &error {
-            AgentModelControlError::InvalidRequest(message) => {
-                return Self::invalid_argument(message.clone());
-            }
-            AgentModelControlError::Store(error) => {
-                return Self::internal(format!("Agent model preference store failed: {error}"));
-            }
-            AgentModelControlError::UnknownAgent { .. } => Code::NotFound,
-            AgentModelControlError::ConfiguredAgent { .. } => Code::Conflict,
-            AgentModelControlError::ModelUnavailable { .. } => Code::Unavailable,
-            AgentModelControlError::Configuration(_) => Code::Internal,
-        };
-        Self::new(code, error.to_string())
+fn check_effort(e: &str) -> Res {
+    crate::provider::ReasoningEffort::parse(e)
+        .map(|_| ())
+        .ok_or_else(|| AgentModelControlError::InvalidRequest(format!("invalid effort `{e}`")))
+}
+
+fn avail(ms: &[ProviderModel], p: &str, m: &str) -> bool {
+    ms.iter().any(|r| r.provider_id == p && r.model_id == m)
+}
+
+fn check_avail(ms: &[ProviderModel], id: &AgentModelIdentity) -> Res {
+    if avail(ms, &id.provider_id, &id.model_id) {
+        Ok(())
+    } else {
+        Err(AgentModelControlError::ModelUnavailable {
+            provider_id: id.provider_id.clone(),
+            model_id: id.model_id.clone(),
+        })
     }
 }
 
-/// Resolve configured, remembered, and process-base tiers for one Agent.
-fn effective_model_for_definition(
-    categories: &CategoryRegistry,
-    router: &ProviderRouter,
-    base_model: &ModelRef,
-    preference: Option<&ModelRef>,
-    agent: &crate::engine::AgentDefinition<'_>,
+fn effective(
+    cats: &CategoryRegistry,
+    r: &ProviderRouter,
+    base: &ModelRef,
+    pref: Option<&ModelRef>,
+    a: &AgentDefinition<'_>,
 ) -> ModelRef {
-    if agent.model_policy.model.is_some() || agent.model_policy.category.is_some() {
-        return resolve_configured_agent_model(&agent.model_policy, categories, &|model| {
-            router.resolve(model).is_some()
-        })
-        .unwrap_or_else(|| base_model.clone());
+    if a.model_policy.model.is_some() || a.model_policy.category.is_some() {
+        return resolve_configured_agent_model(&a.model_policy, cats, &|m| r.resolve(m).is_some())
+            .unwrap_or_else(|| base.clone());
     }
-    preference
-        .filter(|model| router.resolve(model).is_some())
+    pref.filter(|m| r.resolve(m).is_some())
         .cloned()
-        .unwrap_or_else(|| base_model.clone())
+        .unwrap_or_else(|| base.clone())
 }
 
-/// Split one canonical model reference at only its provider separator.
-fn selection(model: &ModelRef) -> pb::AgentModelSelection {
-    let (provider, model) = model
-        .as_str()
-        .split_once('/')
-        .unwrap_or(("hya", model.as_str()));
+fn sel(m: &ModelRef) -> pb::AgentModelSelection {
+    let (p, m) = m.as_str().split_once('/').unwrap_or(("hya", m.as_str()));
     pb::AgentModelSelection {
-        provider_id: provider.to_owned(),
-        model_id: model.to_owned(),
+        provider_id: p.into(),
+        model_id: m.into(),
     }
-}
-
-/// Return whether a provider/model pair exists in the exact provider catalog.
-fn model_is_available(
-    models: &[crate::provider::ProviderModel],
-    provider: &str,
-    model: &str,
-) -> bool {
-    models
-        .iter()
-        .any(|row| row.provider_id == provider && row.model_id == model)
-}
-
-/// Load the complete durable preference map for startup publication.
-async fn stored_preferences(
-    store: &SessionStore,
-) -> Result<BTreeMap<String, ModelRef>, AgentModelControlError> {
-    Ok(store
-        .list_agent_model_preferences()
-        .await?
-        .into_iter()
-        .map(|row| {
-            (
-                row.agent.as_str().to_string(),
-                ModelRef::new(format!("{}/{}", row.provider_id, row.model_id)),
-            )
-        })
-        .collect())
 }

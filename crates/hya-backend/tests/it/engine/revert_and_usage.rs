@@ -175,7 +175,6 @@ fn git_cmd(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "{out:?}");
 }
 
-#[tokio::test]
 async fn write_revert_redo_and_prompt_commit() {
     let dir = support::TestDir::new("revert-write");
     let canon = dir.path().canonicalize().unwrap();
@@ -282,7 +281,6 @@ async fn write_revert_redo_and_prompt_commit() {
     ));
 }
 
-#[tokio::test]
 async fn bash_git_and_concurrent_edit_revert_and_redo() {
     // 1. Direct bash deletes, creates, and modifies tracked/untracked files in a git repo.
     let dir = support::TestDir::new("revert-git");
@@ -386,7 +384,6 @@ async fn bash_git_and_concurrent_edit_revert_and_redo() {
     );
 }
 
-#[tokio::test]
 async fn shared_bash_span_and_file_tool_keep_revert_attribution() {
     let dir = support::TestDir::new("revert-bash-span");
     let root = dir.path().canonicalize().unwrap();
@@ -546,17 +543,14 @@ async fn undo_after_git_exclude_changes(linked: bool) {
     assert_eq!(read_opt(&root.join("scratch")).as_deref(), Some("original"));
 }
 
-#[tokio::test]
 async fn undo_after_git_exclude_edit() {
     undo_after_git_exclude_changes(false).await;
 }
 
-#[tokio::test]
 async fn undo_after_linked_worktree_git_exclude_edit() {
     undo_after_git_exclude_changes(true).await;
 }
 
-#[tokio::test]
 async fn undo_keeps_earlier_bash_receipt_when_later_call_ignores_file() {
     let dir = support::TestDir::new("revert-bash-ignore");
     let root = dir.path();
@@ -579,7 +573,6 @@ async fn undo_keeps_earlier_bash_receipt_when_later_call_ignores_file() {
     assert!(!root.join(".gitignore").exists());
 }
 
-#[tokio::test]
 async fn undo_keeps_earlier_bash_receipt_when_later_call_replaces_git_dir() {
     let dir = support::TestDir::new("revert-bash-reinit");
     let root = dir.path().join("repo");
@@ -602,7 +595,6 @@ async fn undo_keeps_earlier_bash_receipt_when_later_call_replaces_git_dir() {
     assert_eq!(read_opt(&root.join("scratch")).as_deref(), Some("original"));
 }
 
-#[tokio::test]
 async fn abort_preserves_published_and_interrupted_bash_file_receipts() {
     let dir = support::TestDir::new("revert-bash-abort");
     let root = dir.path();
@@ -658,7 +650,6 @@ async fn abort_preserves_published_and_interrupted_bash_file_receipts() {
     assert!(!root.join("interrupted").exists());
 }
 
-#[tokio::test]
 async fn failed_bash_breaks_clean_span_before_the_next_mutation() {
     for failed in [
         json!({"command": "true", "timeout": 0}),
@@ -702,7 +693,6 @@ async fn failed_bash_breaks_clean_span_before_the_next_mutation() {
     }
 }
 
-#[tokio::test]
 async fn revert_validation_busy_oversized_and_read_timeout() {
     // 1. Target validation + busy refusal.
     let dir = support::TestDir::new("revert-val");
@@ -1055,7 +1045,6 @@ async fn usage_records(
         .collect()
 }
 
-#[tokio::test]
 async fn usage_attribution_across_fallback_retry_cancel_and_error() {
     let a = ModelRef::new("model-a");
     let b = ModelRef::new("model-b");
@@ -1231,7 +1220,6 @@ async fn usage_attribution_across_fallback_retry_cancel_and_error() {
     );
 }
 
-#[tokio::test]
 async fn usage_projection_records_reported_and_never_estimates_missing() {
     let dir = support::TestDir::new("usage-proj");
     let engine = support::engine_with_provider(
@@ -1308,7 +1296,6 @@ async fn usage_projection_records_reported_and_never_estimates_missing() {
     }
 }
 
-#[tokio::test]
 async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
     let store = SessionStore::connect_memory().await.unwrap();
     let (root, child, grandchild) = (SessionId::new(), SessionId::new(), SessionId::new());
@@ -1468,7 +1455,6 @@ fn rel_err(predicted: usize, truth: usize) -> f64 {
     (predicted as f64 - truth as f64) / truth as f64
 }
 
-#[test]
 fn calibrated_tokenizer_accuracy_safety_and_blobs() {
     let tok = CalibratedTokenizer;
     assert_eq!((tok.count_text(""), tok.name()), (0, "calibrated"));
@@ -1522,7 +1508,6 @@ fn assistant_msg(parts: Vec<Part>, tokens: Option<TokenUsage>) -> Message {
     }
 }
 
-#[test]
 fn token_accounting_modes_cache_anchor_and_tool_payloads() {
     let make = |reported| {
         vec![
@@ -1646,7 +1631,6 @@ fn token_accounting_modes_cache_anchor_and_tool_payloads() {
     assert!(est_mode.estimate(&tool_only) > 400);
 }
 
-#[test]
 fn reasoning_replay_estimation_matches_route_policies() {
     let reasoning = |text: &str, signed: bool| Part::Reasoning {
         id: PartId::new(),
@@ -1697,4 +1681,37 @@ fn reasoning_replay_estimation_matches_route_policies() {
         accounting.estimate_with_reasoning_policy(&with_chat, ReasoningReplayPolicy::None)
             + chat_replayed
     );
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn revert_and_usage_suite_1() {
+    write_revert_redo_and_prompt_commit().await;
+    bash_git_and_concurrent_edit_revert_and_redo().await;
+    shared_bash_span_and_file_tool_keep_revert_attribution().await;
+    undo_after_git_exclude_edit().await;
+    undo_after_linked_worktree_git_exclude_edit().await;
+}
+
+#[tokio::test]
+async fn revert_and_usage_suite_2() {
+    undo_keeps_earlier_bash_receipt_when_later_call_ignores_file().await;
+    undo_keeps_earlier_bash_receipt_when_later_call_replaces_git_dir().await;
+    abort_preserves_published_and_interrupted_bash_file_receipts().await;
+    failed_bash_breaks_clean_span_before_the_next_mutation().await;
+    revert_validation_busy_oversized_and_read_timeout().await;
+}
+
+#[tokio::test]
+async fn revert_and_usage_suite_3() {
+    usage_attribution_across_fallback_retry_cancel_and_error().await;
+    usage_projection_records_reported_and_never_estimates_missing().await;
+    bundle_usage_tree_scope_folds_descendants_and_merges_totals().await;
+}
+
+#[test]
+fn revert_and_usage_suite_4() {
+    calibrated_tokenizer_accuracy_safety_and_blobs();
+    token_accounting_modes_cache_anchor_and_tool_payloads();
+    reasoning_replay_estimation_matches_route_policies();
 }

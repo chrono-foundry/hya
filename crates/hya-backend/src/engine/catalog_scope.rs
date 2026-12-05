@@ -1,240 +1,89 @@
-//! Catalog scopes: which catalog tier a turn binds.
-//!
-//! The [`crate::engine::RuntimeRegistry`] keeps one process-wide base snapshot. A
-//! [`CatalogScope`] names the view a turn wants on top of it: the base alone
-//! ([`CatalogScope::Global`] and [`CatalogScope::Directory`] without an
-//! overlay) or the base plus one published [`ScopeOverlay`] (typically a
-//! registered Project's bundles and plugins). Overlays are published and
-//! dropped by [`ScopeKey`]; the registry composes each scope snapshot lazily
-//! and rebuilds it when the base generation moves.
-
-use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
+use crate::engine::{agent_catalog::AgentCatalog, runtime_registry::RuntimeSource};
+use hashlink::LinkedHashMap;
 use hya_native_v3_wire::domain::{ModelRef, ProjectId};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
-pub(crate) mod cache;
-
-pub use cache::CatalogScopeCacheConfig;
-pub(crate) use cache::ScopePin;
-
-use crate::engine::agent_catalog::AgentCatalog;
-use crate::engine::runtime_registry::RuntimeSource;
-
-/// The catalog tier one turn or catalog read binds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CatalogScope {
-    /// No directory: the base snapshot (user skills only).
     Global,
-    /// A directory outside any registered Project, with its own trust and inert tiers.
     Directory(PathBuf),
-    /// A registered Project: the base snapshot plus the Project's overlay.
-    Project {
-        /// Project identity; the overlay key.
-        id: ProjectId,
-        /// The Project's workspace roots in order (first root wins).
-        roots: Vec<PathBuf>,
-    },
+    Project { id: ProjectId, roots: Vec<PathBuf> },
 }
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ScopeKey {
+    Global,
+    Directory(PathBuf),
+    Project(ProjectId),
+}
+#[derive(Clone)]
+pub struct ScopeOverlay {
+    pub catalog: Arc<AgentCatalog>,
+    pub bundle_sources: Vec<RuntimeSource>,
+    pub plugin_sources: Vec<RuntimeSource>,
+    pub bundle_models: BTreeMap<String, BTreeMap<String, ModelRef>>,
+    pub bundle_efforts: BTreeMap<String, BTreeMap<String, crate::provider::ReasoningEffort>>,
+    pub project_bundle_dirs: BTreeMap<String, PathBuf>,
+    pub fingerprint: [u8; 32],
+    pub trusted_skill_roots: Option<Vec<PathBuf>>,
+    pub permission: Option<crate::tool::PermissionPlane>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogScopeCacheConfig {
+    pub max_directory_scopes: usize,
+    pub max_project_scopes: usize,
+    pub idle_ttl: Duration,
+}
+type Tier = (HashMap<ScopeKey, usize>, LinkedHashMap<ScopeKey, Instant>);
+#[derive(Default)]
+pub(crate) struct ScopeCache {
+    admission: RwLock<()>,
+    state: Mutex<(CatalogScopeCacheConfig, [Tier; 2])>,
+}
+#[derive(Clone)]
+pub(crate) struct ScopePin(Arc<ScopeLease>);
+struct ScopeLease(Arc<ScopeCache>, ScopeKey);
 
 impl CatalogScope {
-    /// The overlay key for this scope. Project roots are not part of the
-    /// key: one Project has one overlay whatever its current root list.
-    #[must_use]
     pub fn key(&self) -> ScopeKey {
         match self {
             Self::Global => ScopeKey::Global,
-            Self::Directory(path) => ScopeKey::Directory(path.clone()),
+            Self::Directory(p) => ScopeKey::Directory(p.clone()),
             Self::Project { id, .. } => ScopeKey::Project(*id),
         }
     }
-
-    /// The Project id, when this is a Project scope.
-    #[must_use]
     pub fn project_id(&self) -> Option<ProjectId> {
         match self {
             Self::Project { id, .. } => Some(*id),
-            Self::Global | Self::Directory(_) => None,
+            _ => None,
         }
     }
-
-    /// The scope's roots: a Project's roots, a Directory's path, or none.
-    #[must_use]
     pub fn roots(&self) -> &[PathBuf] {
         match self {
             Self::Global => &[],
-            Self::Directory(path) => std::slice::from_ref(path),
+            Self::Directory(p) => std::slice::from_ref(p),
             Self::Project { roots, .. } => roots,
         }
     }
-
-    /// The registered Project roots. Directory and global scopes have none.
-    #[must_use]
     pub fn project_roots(&self) -> &[PathBuf] {
         match self {
             Self::Project { roots, .. } => roots,
-            Self::Global | Self::Directory(_) => &[],
+            _ => &[],
         }
     }
 }
-
-/// Resolve a directory's identity, including aliases in the existing prefix
-/// of a path whose final components do not exist yet.
-///
-/// # Errors
-/// Returns path resolution errors.
-pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
-    let absolute = std::path::absolute(path)?;
-    let mut missing = Vec::new();
-    for prefix in absolute.ancestors() {
-        match prefix.canonicalize() {
-            Ok(mut resolved) => {
-                for component in missing.into_iter().rev() {
-                    resolved.push(component);
-                }
-                return Ok(resolved);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = prefix.file_name() else {
-                    return Err(error);
-                };
-                missing.push(name);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!("an absolute path has a root")
-}
-
-/// Resolve the registered Project whose canonical root most specifically
-/// contains the workdir. The store's recency order breaks ties.
-///
-/// # Errors
-/// Returns database errors or a failure to resolve the working directory.
-pub async fn resolve_project(
-    store: &crate::store::SessionStore,
-    workdir: &Path,
-) -> Result<Option<crate::store::Project>, crate::core_kernel::CoreError> {
-    let workdir = canonical_project_path(workdir).map_err(|error| {
-        crate::core_kernel::CoreError::Invalid(format!("resolve {}: {error}", workdir.display()))
-    })?;
-    let mut best = None;
-    let mut depth = 0;
-    for row in store
-        .list_projects()
-        .await?
-        .into_iter()
-        .filter(|row| !row.project.archived)
-    {
-        let candidate = row
-            .project
-            .roots
-            .iter()
-            .filter_map(|root| canonical_project_path(Path::new(root)).ok())
-            .filter(|root| workdir.starts_with(root))
-            .map(|root| root.components().count())
-            .max();
-        if let Some(candidate) = candidate
-            && candidate > depth
-        {
-            depth = candidate;
-            best = Some(row.project);
-        }
-    }
-    Ok(best)
-}
-
-/// Workdir-first order for inert catalog discovery. Keep each directory once,
-/// then preserve the registered roots' order. Live Project sources use only
-/// the registered roots.
-#[must_use]
-pub fn inert_catalog_dirs<'a>(workdir: Option<&'a Path>, roots: &'a [PathBuf]) -> Vec<&'a Path> {
-    let mut seen = HashSet::new();
-    workdir
-        .into_iter()
-        .chain(roots.iter().map(PathBuf::as_path))
-        .filter(|directory| seen.insert(*directory))
-        .collect()
-}
-
-/// Whether the workdir belongs to a trusted root, preferring the most specific root.
-#[must_use]
-pub fn trusted_workdir(workdir: &Path, roots: &[PathBuf], trusted_roots: &[PathBuf]) -> bool {
-    if trusted_roots.is_empty() {
-        return false;
-    }
-    let Some(workdir) = workdir.canonicalize().ok() else {
-        return false;
-    };
-    roots
-        .iter()
-        .filter_map(|root| Some((root, root.canonicalize().ok()?)))
-        .filter(|(_, root)| workdir.starts_with(root))
-        .max_by_key(|(_, root)| root.components().count())
-        .is_some_and(|(root, _)| trusted_roots.contains(root))
-}
-
-/// Identity of one scope overlay in the registry.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ScopeKey {
-    /// The global scope.
-    Global,
-    /// One directory outside every registered Project.
-    Directory(PathBuf),
-    /// One registered Project.
-    Project(ProjectId),
-}
-
 impl std::fmt::Display for ScopeKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Global => f.write_str("global"),
-            Self::Directory(path) => write!(f, "directory:{}", path.display()),
+            Self::Directory(p) => write!(f, "directory:{}", p.display()),
             Self::Project(id) => write!(f, "project:{id}"),
         }
     }
 }
-
-/// Everything one scope adds on top of the base snapshot.
-///
-/// The scope snapshot is the base snapshot with `catalog` replacing the
-/// catalog, `bundle_sources` replacing the Bundle-kind sources except matching
-/// installed stateful sources inherited from the base, and `plugin_sources` added (a scope Plugin source whose id the base already
-/// publishes is skipped: configured plugins beat project manifests). The
-/// same validation as a base publication applies.
-#[derive(Clone)]
-pub struct ScopeOverlay {
-    /// The complete Agent/Bundle catalog of this scope (installed plus
-    /// scope bundles).
-    pub catalog: Arc<AgentCatalog>,
-    /// The scope's Bundle-kind sources, including inherited stateless bundles.
-    /// Matching installed stateful sources are inherited when a binding is made.
-    pub bundle_sources: Vec<RuntimeSource>,
-    /// Extra Plugin-kind sources (typically project plugins carrying hooks).
-    /// Their hooks reach only bindings of this scope.
-    pub plugin_sources: Vec<RuntimeSource>,
-    /// Model leaves of the scope's bundles (`bundle id -> agent id ->
-    /// model`), read from each scope bundle's own `config.yml`.
-    pub bundle_models: BTreeMap<String, BTreeMap<String, ModelRef>>,
-    /// Effort leaves read in the same transaction as the scope models.
-    pub bundle_efforts: BTreeMap<String, BTreeMap<String, crate::provider::ReasoningEffort>>,
-    /// Scope bundle id to the bundle's source directory. These ids shadow
-    /// the user-scope model configuration of the same bundle id.
-    pub project_bundle_dirs: BTreeMap<String, PathBuf>,
-    /// Caller-defined digest of the inputs this overlay was built from;
-    /// compare it with [`crate::engine::RuntimeRegistry::scope_overlay`] to skip a
-    /// rebuild. The registry never interprets it.
-    pub fingerprint: [u8; 32],
-    /// Trusted roots for repository skill discovery. Absent preserves the host's default.
-    pub trusted_skill_roots: Option<Vec<PathBuf>>,
-    /// Isolated Project permission slot shared with existing turn bindings.
-    pub permission: Option<crate::tool::PermissionPlane>,
-}
-
 impl ScopeOverlay {
-    /// An overlay with `catalog` and nothing else.
-    #[must_use]
     pub fn new(catalog: Arc<AgentCatalog>) -> Self {
         Self {
             catalog,
@@ -247,5 +96,213 @@ impl ScopeOverlay {
             trusted_skill_roots: None,
             permission: None,
         }
+    }
+}
+impl Default for CatalogScopeCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_directory_scopes: 1024,
+            max_project_scopes: 32,
+            idle_ttl: Duration::from_secs(1800),
+        }
+    }
+}
+impl Drop for ScopeLease {
+    fn drop(&mut self) {
+        let mut s = mlock(&self.0.state);
+        let t = &mut s.1[tier_idx(&self.1).unwrap_or_else(|| unreachable!("global"))];
+        let n =
+            t.0.get_mut(&self.1)
+                .unwrap_or_else(|| unreachable!("pinned"));
+        *n -= 1;
+        if *n == 0 {
+            t.0.remove(&self.1);
+            t.1.insert(self.1.clone(), Instant::now());
+        }
+    }
+}
+impl ScopePin {
+    pub(crate) fn key(&self) -> &ScopeKey {
+        &self.0.1
+    }
+}
+impl ScopeCache {
+    pub(crate) fn admit(&self) -> RwLockReadGuard<'_, ()> {
+        self.admission
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+    pub(crate) fn set_config(&self, cfg: CatalogScopeCacheConfig) {
+        mlock(&self.state).0 = cfg;
+    }
+    pub(crate) fn pin(
+        self: &Arc<Self>,
+        k: ScopeKey,
+        _: &RwLockReadGuard<'_, ()>,
+    ) -> Option<ScopePin> {
+        let idx = tier_idx(&k)?;
+        let mut s = mlock(&self.state);
+        let t = &mut s.1[idx];
+        *t.0.entry(k.clone()).or_insert_with(|| {
+            t.1.remove(&k);
+            0
+        }) += 1;
+        Some(ScopePin(Arc::new(ScopeLease(Arc::clone(self), k))))
+    }
+    pub(crate) fn evict<T>(
+        &self,
+        f: impl FnOnce(Vec<ScopeKey>, &RwLockWriteGuard<'_, ()>) -> T,
+    ) -> T {
+        let g = self
+            .admission
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let victims = {
+            let mut s = mlock(&self.state);
+            let (mut out, now, cfg) = (Vec::new(), Instant::now(), s.0);
+            for (t, max) in
+                s.1.iter_mut()
+                    .zip([cfg.max_directory_scopes, cfg.max_project_scopes])
+            {
+                while t.1.front().is_some_and(|(_, idle)| {
+                    t.0.len() + t.1.len() > max || now - *idle >= cfg.idle_ttl
+                }) {
+                    if let Some((k, _)) = t.1.pop_front() {
+                        out.push(k);
+                    }
+                }
+            }
+            out
+        };
+        f(victims, &g)
+    }
+}
+fn mlock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+fn tier_idx(k: &ScopeKey) -> Option<usize> {
+    match k {
+        ScopeKey::Global => None,
+        ScopeKey::Directory(_) => Some(0),
+        ScopeKey::Project(_) => Some(1),
+    }
+}
+pub fn inert_catalog_dirs<'a>(w: Option<&'a Path>, rs: &'a [PathBuf]) -> Vec<&'a Path> {
+    let mut seen = HashSet::new();
+    w.into_iter()
+        .chain(rs.iter().map(PathBuf::as_path))
+        .filter(|d| seen.insert(*d))
+        .collect()
+}
+pub fn trusted_workdir(w: &Path, rs: &[PathBuf], tr: &[PathBuf]) -> bool {
+    let Ok(dir) = w.canonicalize() else {
+        return false;
+    };
+    if tr.is_empty() {
+        return false;
+    }
+    rs.iter()
+        .filter_map(|r| {
+            r.canonicalize()
+                .ok()
+                .filter(|c| dir.starts_with(c))
+                .map(|c| (r, c))
+        })
+        .max_by_key(|(_, c)| c.components().count())
+        .is_some_and(|(r, _)| tr.contains(r))
+}
+pub fn canonical_project_path(path: &Path) -> std::io::Result<PathBuf> {
+    let (abs, mut missing) = (std::path::absolute(path)?, Vec::new());
+    for p in abs.ancestors() {
+        match p.canonicalize() {
+            Ok(mut r) => {
+                missing.into_iter().rev().for_each(|c| r.push(c));
+                return Ok(r);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(p.file_name().ok_or(e)?)
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("an absolute path has a root")
+}
+pub async fn resolve_project(
+    store: &crate::store::SessionStore,
+    w: &Path,
+) -> Result<Option<crate::store::Project>, crate::core_kernel::CoreError> {
+    let dir = canonical_project_path(w).map_err(|e| {
+        crate::core_kernel::CoreError::Invalid(format!("resolve {}: {e}", w.display()))
+    })?;
+    let (mut best, mut depth) = (None, 0);
+    for r in store
+        .list_projects()
+        .await?
+        .into_iter()
+        .filter(|r| !r.project.archived)
+    {
+        let d = r
+            .project
+            .roots
+            .iter()
+            .filter_map(|p| {
+                canonical_project_path(Path::new(p))
+                    .ok()
+                    .filter(|c| dir.starts_with(c))
+            })
+            .map(|p| p.components().count())
+            .max()
+            .unwrap_or(0);
+        if d > depth {
+            (depth, best) = (d, Some(r.project));
+        }
+    }
+    Ok(best)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    #[test]
+    fn scope_cache_respects_pins_and_capacity_lru() {
+        let c = Arc::new(ScopeCache::default());
+        c.set_config(CatalogScopeCacheConfig {
+            max_directory_scopes: 1,
+            max_project_scopes: 1,
+            idle_ttl: Duration::from_secs(60),
+        });
+        let (a, b) = (
+            ScopeKey::Directory("/a".into()),
+            ScopeKey::Directory("/b".into()),
+        );
+        let pa = {
+            let g = c.admit();
+            assert!(c.pin(ScopeKey::Global, &g).is_none());
+            c.pin(a.clone(), &g).unwrap()
+        };
+        let pb = {
+            let g = c.admit();
+            c.pin(b.clone(), &g).unwrap()
+        };
+        assert!(c.evict(|v, _| v).is_empty());
+        drop(pa);
+        assert_eq!(c.evict(|v, _| v), vec![a]);
+        drop(pb);
+        assert!(c.evict(|v, _| v).is_empty());
+    }
+    #[test]
+    fn trusted_workdir_prefers_most_specific_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        let inner = outer.join("inner");
+        let work = inner.join("pkg");
+        std::fs::create_dir_all(&work).unwrap();
+        assert!(!trusted_workdir(
+            &work,
+            &[outer.clone(), inner.clone()],
+            std::slice::from_ref(&outer)
+        ));
+        assert!(trusted_workdir(&work, &[outer, inner.clone()], &[inner]));
     }
 }

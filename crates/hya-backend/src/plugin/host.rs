@@ -1,343 +1,256 @@
-//! `PluginHost` — spawns every configured plugin, preserves declared load
-//! order, runs the hook chains the bridges drive, and supervises each child:
-//! a crash (EOF mid-call) marks the plugin `Dead`, the next call respawns it,
-//! and exceeding the restart budget moves it to `Disabled`.
-
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
-use crate::tool::{Tool, ToolCtx};
-use hya_native_v3_wire::domain::{Envelope, SessionId, ToolCallId};
+use crate::plugin::child_io::{io_tasks, lock};
+use crate::plugin::client::{
+    ChildGuard, DEFAULT_CALL_TIMEOUT, HostCapabilityHandler, PluginClient,
+};
+use crate::plugin::config::{PluginSpec, ProcessLaunch};
+use crate::plugin::error::PluginError;
+use crate::plugin::messages::{
+    ApiInfo, ApiRequestParams, ApiRequestResult, ChatParamsScope, EventNotificationParams,
+    FULL_HISTORY_FRAME_BYTES, HookId, HookName, HostInfo, InitializeResult, METHOD_EVENT,
+    PROTOCOL_VERSION, PluginContributionSet, PluginKindWire, ToolCallReply, ToolInfo,
+};
+use crate::plugin::native_capability::{BundleCapability, SessionUsageReader};
+use crate::tool::{Action, Resource, Tool, ToolCtx, ToolError};
+use futures::future::BoxFuture;
+use hya_native_v3_wire::domain::{Envelope, SessionId, ToolCallId, ToolName, ToolSchema};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
-
-use crate::plugin::client::{ChildGuard, PluginClient};
-use crate::plugin::config::PluginSpec;
-use crate::plugin::error::PluginError;
-use crate::plugin::messages::{
-    ApiRequestParams, ApiRequestResult, EventNotificationParams, HookName, HostInfo, METHOD_EVENT,
-    PluginContributionSet, ToolCallReply,
-};
-
-use crate::plugin::native_capability::{BundleCapability, SessionUsageReader};
-use crate::plugin::plugin_tool::PluginTool;
-
-mod connection;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 const EVENT_QUEUE_CAP: usize = 256;
 const EVENT_DROP_WARN_EVERY: u64 = 256;
 const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 
-/// Lifecycle status of one loaded plugin connection.
+macro_rules! fwd {
+    ($($vis:vis fn $name:ident(&$self:ident $(, $a:ident: $at:ty)*) -> $ret:ty { $($body:tt)* })*) => {
+        $($vis fn $name(&$self $(, $a: $at)*) -> $ret { $($body)* })*
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginStatus {
-    /// Child is running and accepting calls.
     Alive,
-    /// Child exited or EOF; next call may respawn within the restart budget.
     Dead,
-    /// Respawned child changed its initialize declaration; no longer usable.
     DeclarationDrift,
-    /// Restart budget exceeded; host will not respawn.
     Disabled,
 }
 
-/// Multi-plugin manager: connect-all, tools, hooks, and crash/restart policy.
 pub struct PluginHost {
     plugins: Vec<Arc<PluginConn>>,
 }
-
-/// One successfully connected plugin, ready for tool registration and dispatch.
 pub type PreparedPlugin = Arc<PluginConn>;
-
 struct LiveClient {
     client: PluginClient,
     guard: ChildGuard,
 }
 
-/// A configured plugin process with its validated declaration and restart policy.
 pub struct PluginConn {
-    io_tasks: Option<tokio_util::task::TaskTracker>,
+    io_tasks: Option<TaskTracker>,
     pub(crate) id: String,
-    pub(crate) hooks: HashSet<crate::plugin::messages::HookId>,
+    pub(crate) hooks: HashSet<HookId>,
     pub(crate) contributions: PluginContributionSet,
     canonical_declaration: Arc<[u8]>,
     pub(crate) timeout: Duration,
     spec: PluginSpec,
     host_info: HostInfo,
-    live: std::sync::Mutex<Option<LiveClient>>,
+    live: StdMutex<Option<LiveClient>>,
     connecting: Mutex<()>,
     restarts: Mutex<Vec<Instant>>,
     disabled: AtomicBool,
     stopped: AtomicBool,
-    activation_loss: Option<tokio_util::sync::CancellationToken>,
+    activation_loss: Option<CancellationToken>,
     declaration_drift: AtomicBool,
-    tool_observations: std::sync::Mutex<tokio_util::task::TaskTracker>,
+    tool_observations: StdMutex<TaskTracker>,
     event_tx: mpsc::Sender<Envelope>,
     event_drops: AtomicU64,
     #[cfg(test)]
     event_clones: AtomicU64,
-    event_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Read-only host services behind bundle capabilities (bundle processes
-    /// only; `None` for configured plugins and hosts without a store).
+    event_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     host_reads: Option<SessionUsageReader>,
 }
 
 impl Drop for PluginConn {
     fn drop(&mut self) {
-        if let Some(task) = self
+        if let Some(t) = self
             .event_task
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            task.abort();
+            t.abort();
         }
-        if let Some(live) = self
+        if let Some(l) = self
             .live
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
         {
-            live.guard.stop_now();
+            l.guard.stop_now();
         }
     }
 }
 
+async fn reap(live: Option<LiveClient>, force: bool, ctx: &str) -> Result<(), PluginError> {
+    let Some(mut l) = live else {
+        return Ok(());
+    };
+    let res = if force || l.client.is_closed() {
+        l.guard.terminate().await
+    } else {
+        l.guard.shutdown().await
+    };
+    if let Err(e) = &res
+        && !ctx.is_empty()
+    {
+        tracing::warn!(%e, "{ctx}");
+    }
+    res.map(drop)
+}
+
 impl PluginConn {
-    /// The hooks the plugin registered during initialization.
-    pub fn hook_ids(&self) -> impl Iterator<Item = &crate::plugin::messages::HookId> {
-        self.hooks.iter()
+    fwd! {
+        pub fn hook_ids(&self) -> impl Iterator<Item = &HookId> { self.hooks.iter() }
+        pub fn id(&self) -> &str { &self.id }
+        pub fn canonical_declaration(&self) -> &[u8] { &self.canonical_declaration }
+        pub fn contributions(&self) -> &PluginContributionSet { &self.contributions }
+        pub fn loss_token(&self) -> Option<CancellationToken> { self.activation_loss.clone() }
+        pub fn is_activation(&self) -> bool { self.spec.is_activation() }
+        pub fn has_hook(&self, hook: HookName) -> bool { self.hooks.contains(&HookId::Core(hook)) }
+        pub fn declares(&self, point: &str) -> bool { self.hooks.contains(&HookId::Declared(point.into())) }
+        pub fn track_observation(&self) -> Option<TaskTrackerToken> { let o = lock(&self.tool_observations); (!o.is_closed()).then(|| o.token()) }
+        pub fn chat_params_scope(&self) -> ChatParamsScope { self.contributions.hooks.iter().find(|h| h.name == HookName::ChatParams.into()).map_or_else(Default::default, |h| h.scope) }
+        fn lock_live(&self) -> std::sync::MutexGuard<'_, Option<LiveClient>> { lock(&self.live) }
+        fn close_tool_observations(&self) -> TaskTracker { let o = lock(&self.tool_observations); o.close(); o.clone() }
+        fn activation_is_lost(&self) -> bool { !self.stopped.load(Ordering::Relaxed) && self.activation_loss.as_ref().is_some_and(CancellationToken::is_cancelled) }
     }
 
-    /// Call a registered bundle-declared hook point with JSON params.
-    ///
-    /// # Errors
-    /// Returns a diagnostic for transport or reply failures.
-    pub async fn call_declared(&self, point: &str, params: Value) -> Result<Value, String> {
-        self.call_hook_value(
-            crate::plugin::messages::HookId::Declared(point.to_string()),
-            params,
-        )
-        .await
-        .map_err(|error| error.to_string())
-    }
-
-    /// Send typed hook params and decode the reply for a registered hook.
-    ///
-    /// # Errors
-    /// Returns a diagnostic for serialization, transport, or reply decoding failures.
-    pub async fn call_hook<P: Serialize, O: DeserializeOwned>(
-        &self,
-        hook: HookName,
-        params: P,
-    ) -> Result<O, String> {
-        let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
-        let reply = self
-            .call_hook_value(hook, params)
-            .await
-            .map_err(|error| error.to_string())?;
-        serde_json::from_value(reply).map_err(|error| error.to_string())
-    }
-
-    /// Track an accepted observation, or return `None` when shutdown has closed admission.
-    pub fn track_observation(&self) -> Option<tokio_util::task::task_tracker::TaskTrackerToken> {
-        let observations = self
-            .tool_observations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (!observations.is_closed()).then(|| observations.token())
-    }
-
-    /// Deliver best-effort observation to the connected process.
-    pub async fn observe_hook(&self, hook: HookName, params: impl Serialize) -> Result<(), String> {
-        let client = self
-            .lock_live()
-            .as_ref()
-            .map(|live| live.client.clone())
-            .ok_or_else(|| PluginError::Closed.to_string())?;
-        let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
-        client
-            .call_observation(&hook.method(), params, self.timeout)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    }
-
-    /// Deliver a notification-style hook and log any failure.
-    pub async fn notify_hook(&self, hook: HookName, params: impl Serialize) {
-        let value = match serde_json::to_value(params) {
-            Ok(value) => value,
-            Err(failed) => {
-                tracing::warn!(
-                    plugin = %self.id(),
-                    hook = hook.as_str(),
-                    "hook params failed to serialize: {failed}"
-                );
-                return;
-            }
-        };
-        if let Err(failed) = self.call_hook_value(hook, value).await {
-            tracing::warn!(
-                plugin = %self.id(),
-                hook = hook.as_str(),
-                "notification hook failed: {failed}"
-            );
-        }
-    }
-
-    /// Stop this connection and join its I/O even while tools retain it.
-    pub async fn shutdown(&self) -> Result<(), PluginError> {
-        self.close(false).await
-    }
-
-    /// Transport-loss signal for a session-private activation. Shared sources respawn instead.
-    #[must_use]
-    pub fn loss_token(&self) -> Option<tokio_util::sync::CancellationToken> {
-        self.activation_loss.clone()
-    }
-
-    /// Bind an exported tool under a consumer's canonical name.
-    /// Selection changes the adapter only; the connection retains all exports.
     #[must_use]
     pub fn tool(self: &Arc<Self>, local: &str, canonical: &str) -> Option<Arc<dyn Tool>> {
-        let info = self
-            .contributions
+        self.contributions
             .tools
             .iter()
-            .find(|tool| tool.name == local)?;
-        Some(PluginTool::named(Arc::clone(self), info.clone(), canonical))
+            .find(|t| t.name == local)
+            .map(|i| bind_tool(Arc::clone(self), i.clone(), canonical))
     }
-
-    /// Configured plugin id.
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// Canonical bytes of the initialize declaration (identity / drift checks).
-    #[must_use]
-    pub fn canonical_declaration(&self) -> &[u8] {
-        &self.canonical_declaration
-    }
-
-    /// Typed tool, Skill, hook, and workspace-adapter declarations.
-    #[must_use]
-    pub fn contributions(&self) -> &PluginContributionSet {
-        &self.contributions
-    }
-
-    /// Tool adapters for this plugin's validated complete declaration.
     #[must_use]
     pub fn tools(self: &Arc<Self>) -> Vec<Arc<dyn Tool>> {
         self.contributions
             .tools
             .iter()
-            .map(|tool| PluginTool::bind(Arc::clone(self), tool.clone()))
+            .map(|t| bind_tool(Arc::clone(self), t.clone(), &t.name))
             .collect()
+    }
+
+    pub async fn shutdown(&self) -> Result<(), PluginError> {
+        self.close(false).await
+    }
+
+    pub async fn call_declared(&self, point: &str, params: Value) -> Result<Value, String> {
+        self.call_hook_value(HookId::Declared(point.into()), params)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn call_hook<P: Serialize, O: DeserializeOwned>(
+        &self,
+        hook: HookName,
+        params: P,
+    ) -> Result<O, String> {
+        let p = serde_json::to_value(params).map_err(|e| e.to_string())?;
+        let r = self
+            .call_hook_value(hook, p)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::from_value(r).map_err(|e| e.to_string())
+    }
+
+    pub async fn observe_hook(&self, hook: HookName, params: impl Serialize) -> Result<(), String> {
+        let client = self
+            .lock_live()
+            .as_ref()
+            .map(|l| l.client.clone())
+            .ok_or_else(|| PluginError::Closed.to_string())?;
+        let p = serde_json::to_value(params).map_err(|e| e.to_string())?;
+        client
+            .call_observation(&hook.method(), p, self.timeout)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn notify_hook(&self, hook: HookName, params: impl Serialize) {
+        if let Ok(v) = serde_json::to_value(params).map_err(|e| tracing::warn!(plugin = %self.id, hook = hook.as_str(), "hook serialize failed: {e}"))
+            && let Err(e) = self.call_hook_value(hook, v).await
+        {
+            tracing::warn!(plugin = %self.id, hook = hook.as_str(), "notification hook failed: {e}");
+        }
     }
 
     async fn close(&self, force: bool) -> Result<(), PluginError> {
         self.stopped.store(true, Ordering::Relaxed);
-        let observations = self.close_tool_observations();
+        let obs = self.close_tool_observations();
         if !force {
-            observations.wait().await;
+            obs.wait().await;
         }
-        let _connecting = self.connecting.lock().await;
-        let task = self
-            .event_task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(task) = task {
-            task.abort();
-            let _ = task.await;
+        let _c = self.connecting.lock().await;
+        let task = lock(&self.event_task).take();
+        if let Some(t) = task {
+            t.abort();
+            let _ = t.await;
         }
-        if let Some(mut live) = self.stop() {
-            if force || live.client.is_closed() {
-                live.guard.terminate().await?;
-            } else {
-                live.guard.shutdown().await?;
-            }
+        let live = self.lock_live().take();
+        reap(live, force, "").await
+    }
+
+    async fn with_client<T, Fut: std::future::Future<Output = Result<T, PluginError>>>(
+        &self,
+        f: impl FnOnce(PluginClient) -> Fut,
+    ) -> Result<T, PluginError> {
+        let c = self.ensure_client().await?;
+        let res = f(c.clone()).await;
+        if res.is_err() && c.is_closed() {
+            let _c = self.connecting.lock().await;
+            let prev = {
+                let mut l = self.lock_live();
+                l.as_ref()
+                    .is_some_and(|cur| cur.client.same_connection(&c))
+                    .then(|| l.take())
+                    .flatten()
+            };
+            let _ = reap(prev, true, "reap closed plugin connection").await;
         }
-        Ok(())
-    }
-
-    fn close_tool_observations(&self) -> tokio_util::task::TaskTracker {
-        let observations = self
-            .tool_observations
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        observations.close();
-        observations.clone()
-    }
-
-    /// Whether this connection belongs to a session-private activation.
-    pub fn is_activation(&self) -> bool {
-        self.spec.is_activation()
-    }
-
-    pub(crate) fn activation_is_lost(&self) -> bool {
-        !self.stopped.load(Ordering::Relaxed)
-            && self
-                .activation_loss
-                .as_ref()
-                .is_some_and(|token| token.is_cancelled())
-    }
-
-    /// Whether the plugin declared this hook during initialization.
-    pub fn has_hook(&self, hook: HookName) -> bool {
-        self.hooks
-            .contains(&crate::plugin::messages::HookId::Core(hook))
-    }
-
-    /// Whether the plugin registered the bundle-declared hook point `point`.
-    pub fn declares(&self, point: &str) -> bool {
-        self.hooks
-            .contains(&crate::plugin::messages::HookId::Declared(
-                point.to_string(),
-            ))
-    }
-
-    /// Scope declared by this plugin's chat-params hook.
-    pub fn chat_params_scope(&self) -> crate::plugin::messages::ChatParamsScope {
-        self.contributions
-            .hooks
-            .iter()
-            .find(|hook| hook.name == HookName::ChatParams.into())
-            .map_or_else(Default::default, |hook| hook.scope)
+        res
     }
 
     pub(crate) async fn call_hook_value(
         &self,
-        hook: impl Into<crate::plugin::messages::HookId>,
+        hook: impl Into<HookId>,
         params: Value,
     ) -> Result<Value, PluginError> {
         let hook = hook.into();
-        let limit = if hook == HookName::ChatParams.into()
-            && self.chat_params_scope() == crate::plugin::messages::ChatParamsScope::FullHistory
+        let lim = if hook == HookName::ChatParams.into()
+            && self.chat_params_scope() == ChatParamsScope::FullHistory
         {
-            crate::plugin::messages::FULL_HISTORY_FRAME_BYTES
+            FULL_HISTORY_FRAME_BYTES
         } else {
             crate::plugin::child_io::codec::MAX_LINE_BYTES
         };
-        let client = self.ensure_client().await?;
-        match client
-            .call_with_limit(&hook.method(), params, self.timeout, limit)
-            .await
-        {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                self.invalidate_client(&client).await;
-                Err(error)
-            }
-        }
+        self.with_client(|c| async move {
+            c.call_with_limit(&hook.method(), params, self.timeout, lim)
+                .await
+        })
+        .await
     }
 
-    pub(crate) async fn call_tool(
+    async fn call_tool(
         &self,
         ctx: &ToolCtx,
         tool: &str,
@@ -345,52 +258,34 @@ impl PluginConn {
         call: ToolCallId,
         input: Value,
     ) -> Result<ToolCallReply, PluginError> {
-        let client = self.ensure_client().await?;
-        // Every installed-bundle process (any kind) receives a call-scoped,
-        // read-only / permission-checked capability; configured plugins never do.
-        let capability = self.spec.has_capabilities().then(|| {
+        let cap = self.spec.has_capabilities().then(|| {
             Arc::new(BundleCapability::tool_call(ctx, self.host_reads.clone()))
-                as Arc<dyn crate::plugin::client::HostCapabilityHandler>
+                as Arc<dyn HostCapabilityHandler>
         });
-        let reply = client
-            .call_tool(tool, session, call, input, capability, self.timeout)
-            .await;
-        match reply {
-            Ok(reply) => Ok(reply),
-            Err(error) => {
-                self.invalidate_client(&client).await;
-                Err(error)
-            }
-        }
+        self.with_client(|c| async move {
+            c.call_tool(tool, session, call, input, cap, self.timeout)
+                .await
+        })
+        .await
     }
 
-    /// Forward one routed bundle API request to this bundle process.
-    pub(crate) async fn request_api(
-        &self,
-        request: ApiRequestParams,
-    ) -> Result<ApiRequestResult, PluginError> {
+    async fn request_api(&self, req: ApiRequestParams) -> Result<ApiRequestResult, PluginError> {
         if !self.spec.has_capabilities() {
             return Err(PluginError::Json(
-                "only bundle processes serve API endpoints".to_string(),
+                "only bundle processes serve API endpoints".into(),
             ));
         }
-        let client = self.ensure_client().await?;
-        let capability = Arc::new(BundleCapability::api(
-            &request.api,
-            request.session,
-            request.call,
+        let cap = Arc::new(BundleCapability::api(
+            &req.api,
+            req.session,
+            req.call,
             self.host_reads.clone(),
         ));
-        match client.request_api(request, capability, self.timeout).await {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                self.invalidate_client(&client).await;
-                Err(error)
-            }
-        }
+        self.with_client(|c| async move { c.request_api(req, cap, self.timeout).await })
+            .await
     }
 
-    pub(crate) async fn status(&self) -> PluginStatus {
+    async fn status(&self) -> PluginStatus {
         if self.disabled.load(Ordering::Relaxed) {
             PluginStatus::Disabled
         } else if self.declaration_drift.load(Ordering::Relaxed) {
@@ -398,7 +293,7 @@ impl PluginConn {
         } else if self
             .lock_live()
             .as_ref()
-            .is_some_and(|live| !live.client.is_closed())
+            .is_some_and(|l| !l.client.is_closed())
         {
             PluginStatus::Alive
         } else {
@@ -406,42 +301,8 @@ impl PluginConn {
         }
     }
 
-    fn lock_live(&self) -> std::sync::MutexGuard<'_, Option<LiveClient>> {
-        self.live
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    async fn invalidate_client(&self, used: &PluginClient) {
-        if !used.is_closed() {
-            return;
-        }
-        let _connecting = self.connecting.lock().await;
-        let previous = {
-            let mut live = self.lock_live();
-            if live
-                .as_ref()
-                .is_some_and(|current| current.client.same_connection(used))
-            {
-                live.take()
-            } else {
-                None
-            }
-        };
-        if let Some(mut previous) = previous
-            && let Err(error) = previous.guard.terminate().await
-        {
-            tracing::warn!(%error, "reap closed plugin connection");
-        }
-    }
-
-    fn stop(&self) -> Option<LiveClient> {
-        self.stopped.store(true, Ordering::Relaxed);
-        self.lock_live().take()
-    }
-
     async fn ensure_client(&self) -> Result<PluginClient, PluginError> {
-        let _connecting = self.connecting.lock().await;
+        let _c = self.connecting.lock().await;
         if self.disabled.load(Ordering::Relaxed) {
             return Err(PluginError::Disabled);
         }
@@ -450,35 +311,35 @@ impl PluginConn {
                 plugin: self.id.clone(),
             });
         }
-        let previous = {
-            let mut live = self.lock_live();
+        let prev = {
+            let mut l = self.lock_live();
             if self.stopped.load(Ordering::Relaxed) {
                 return Err(PluginError::Closed);
             }
-            if let Some(current) = live.as_ref()
-                && !current.client.is_closed()
+            if let Some(cur) = l.as_ref()
+                && !cur.client.is_closed()
             {
-                return Ok(current.client.clone());
+                return Ok(cur.client.clone());
             }
-            live.take()
+            l.take()
         };
-        if let Some(mut previous) = previous
-            && let Err(error) = previous.guard.terminate().await
-        {
-            tracing::warn!(%error, "reap previous plugin connection");
-        }
-        // Session-private state must be recovered by the session supervisor.
+        let _ = reap(prev, true, "reap previous plugin connection").await;
         if self.spec.is_activation() {
             return Err(PluginError::Closed);
         }
-        if !self.charge_restart().await {
-            self.disabled.store(true, Ordering::Relaxed);
-            tracing::warn!(plugin = %self.id, "plugin disabled after exceeding restart budget");
-            return Err(PluginError::Disabled);
+        {
+            let (mut r, now) = (self.restarts.lock().await, Instant::now());
+            r.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+            if r.len() >= MAX_RESTARTS {
+                self.disabled.store(true, Ordering::Relaxed);
+                tracing::warn!(plugin = %self.id, "plugin disabled after exceeding restart budget");
+                return Err(PluginError::Disabled);
+            }
+            r.push(now);
         }
-        let (mut started, init) = crate::plugin::child_io::io_tasks::scope(
+        let (mut started, init) = io_tasks::scope(
             self.io_tasks.clone(),
-            connection::start_client(&self.spec, &self.host_info),
+            start_client(&self.spec, &self.host_info),
         )
         .await?;
         if canonical_initialize(&init)?.as_slice() != self.canonical_declaration.as_ref() {
@@ -494,19 +355,7 @@ impl PluginConn {
         }
         let client = started.client.clone();
         *self.lock_live() = Some(started);
-        tracing::info!(plugin = %self.id, "plugin respawned");
         Ok(client)
-    }
-
-    async fn charge_restart(&self) -> bool {
-        let mut restarts = self.restarts.lock().await;
-        let now = Instant::now();
-        restarts.retain(|stamp| now.duration_since(*stamp) < RESTART_WINDOW);
-        if restarts.len() >= MAX_RESTARTS {
-            return false;
-        }
-        restarts.push(now);
-        true
     }
 
     fn enqueue_event(&self, envelope: &Envelope) {
@@ -514,297 +363,341 @@ impl PluginConn {
             #[cfg(test)]
             self.event_clones.fetch_add(1, Ordering::Relaxed);
             permit.send(envelope.clone());
-        } else {
-            let dropped = self.event_drops.fetch_add(1, Ordering::Relaxed) + 1;
-            if dropped % EVENT_DROP_WARN_EVERY == 1 {
-                tracing::warn!(plugin = %self.id, dropped, "event backpressure; dropping notification");
-            }
-        }
-    }
-
-    async fn notify_event(client: PluginClient, envelope: Envelope) {
-        match serde_json::to_value(EventNotificationParams { envelope }) {
-            Ok(params) => {
-                let _ = client.notify(METHOD_EVENT, params).await;
-            }
-            Err(error) => tracing::warn!(%error, "event notification serialize failed"),
+        } else if (self.event_drops.fetch_add(1, Ordering::Relaxed) + 1) % EVENT_DROP_WARN_EVERY
+            == 1
+        {
+            tracing::warn!(plugin = %self.id, "event backpressure; dropping notification");
         }
     }
 }
 
-fn validate_initialize(
-    spec: &PluginSpec,
-    init: &crate::plugin::messages::InitializeResult,
-) -> Result<(), PluginError> {
-    if init.protocol_version != crate::plugin::messages::PROTOCOL_VERSION {
-        return Err(PluginError::ProtocolMismatch {
-            expected: crate::plugin::messages::PROTOCOL_VERSION,
-            got: init.protocol_version,
-        });
-    }
-    if !spec.is_activation() && init.plugin.id != spec.id {
-        return Err(PluginError::IdentityMismatch {
-            expected: spec.id.clone(),
-            got: init.plugin.id.clone(),
-        });
-    }
-    if spec.is_activation() && init.plugin.kind != crate::plugin::messages::PluginKindWire::Bun {
-        return Err(PluginError::Json(
-            "bundle sidecar initialize declaration is incompatible".into(),
-        ));
-    }
-    init.contributions.validate(&spec.id)
+struct PluginTool(Arc<PluginConn>, String, ToolSchema);
+
+fn bind_tool(conn: Arc<PluginConn>, info: ToolInfo, name: &str) -> Arc<dyn Tool> {
+    Arc::new(PluginTool(
+        conn,
+        info.name,
+        ToolSchema {
+            name: ToolName::new(name),
+            description: info.description,
+            input_schema: info.input_schema,
+            output_schema: None,
+        },
+    ))
 }
 
-#[allow(
-    deprecated,
-    reason = "preserve legacy adapter declaration canonicalization"
-)]
-fn canonical_initialize(
-    init: &crate::plugin::messages::InitializeResult,
-) -> Result<Vec<u8>, PluginError> {
-    let mut declaration = init.clone();
-    declaration
+impl Tool for PluginTool {
+    fn name(&self) -> &str {
+        self.2.name.as_str()
+    }
+    fn schema(&self) -> ToolSchema {
+        self.2.clone()
+    }
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a ToolCtx,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Value, ToolError>> {
+        Box::pin(async move {
+            let act = self.0.is_activation();
+            if act && ctx.cancel.is_cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            let session = ctx.session.ok_or_else(|| {
+                ToolError::Other(
+                    if act {
+                        "bundle sidecar tool requires a session"
+                    } else {
+                        "plugin tool requires a session"
+                    }
+                    .into(),
+                )
+            })?;
+            if act {
+                ctx.permission
+                    .assert(Action::Tool, Resource::Tool(self.name().into()))
+                    .await?;
+            }
+            let call = if act {
+                ctx.operation.source_tool_call_id()
+            } else {
+                ToolCallId::new()
+            };
+            let req = self.0.call_tool(ctx, &self.1, session, call, input);
+            let res = if act {
+                tokio::select! { _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled), r = req => r }
+            } else {
+                req.await
+            };
+            let reply = res.map_err(|e| {
+                if act && self.0.activation_is_lost() {
+                    ctx.cancel.cancel();
+                    ToolError::Cancelled
+                } else if act {
+                    ToolError::Other(format!("bundle sidecar tool call: {e}"))
+                } else {
+                    ToolError::Other(e.to_string())
+                }
+            })?;
+            if !reply.ok {
+                return Err(ToolError::Other(reply.output.to_string()));
+            }
+            Ok(reply.output)
+        })
+    }
+}
+
+async fn connect_one(
+    spec: PluginSpec,
+    host: HostInfo,
+    host_reads: Option<SessionUsageReader>,
+) -> Result<Arc<PluginConn>, PluginError> {
+    let timeout = spec
+        .timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_CALL_TIMEOUT);
+    let (live, init) = start_client(&spec, &host).await?;
+    let canonical_declaration = Arc::<[u8]>::from(canonical_initialize(&init)?);
+    let hooks: HashSet<_> = init
         .contributions
         .hooks
-        .sort_by(|left, right| left.name.cmp(&right.name));
-    declaration.contributions.tools.sort_by(|left, right| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.description.cmp(&right.description))
-            .then_with(|| {
-                canonical_json(&left.input_schema)
-                    .to_string()
-                    .cmp(&canonical_json(&right.input_schema).to_string())
-            })
+        .iter()
+        .map(|h| h.name.clone())
+        .collect();
+    let has_event = hooks.contains(&HookId::Core(HookName::Event));
+    let (event_tx, mut event_rx) = mpsc::channel(EVENT_QUEUE_CAP);
+    let conn = Arc::new(PluginConn {
+        io_tasks: io_tasks::current(),
+        id: spec.id.clone(),
+        hooks,
+        contributions: init.contributions,
+        canonical_declaration,
+        timeout,
+        host_reads: spec.has_capabilities().then_some(host_reads).flatten(),
+        activation_loss: spec.is_activation().then(|| live.client.closed_token()),
+        spec,
+        host_info: host,
+        live: StdMutex::new(Some(live)),
+        connecting: Mutex::new(()),
+        restarts: Mutex::new(Vec::new()),
+        disabled: AtomicBool::new(false),
+        stopped: AtomicBool::new(false),
+        declaration_drift: AtomicBool::new(false),
+        tool_observations: Default::default(),
+        event_tx,
+        event_drops: AtomicU64::new(0),
+        #[cfg(test)]
+        event_clones: AtomicU64::new(0),
+        event_task: StdMutex::new(None),
     });
-    declaration.contributions.skills.sort_by(|left, right| {
-        left.id
-            .cmp(&right.id)
-            .then_with(|| left.content.cmp(&right.content))
-            .then_with(|| left.digest.cmp(&right.digest))
-    });
-    declaration.contributions.apis.sort_by(|left, right| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.description.cmp(&right.description))
-    });
-    let value =
-        serde_json::to_value(declaration).map_err(|error| PluginError::Json(error.to_string()))?;
-    serde_json::to_vec(&canonical_json(&value))
-        .map_err(|error| PluginError::Json(error.to_string()))
+    if has_event {
+        let weak: Weak<PluginConn> = Arc::downgrade(&conn);
+        *lock(&conn.event_task) = Some(io_tasks::spawn(async move {
+            while let Some(envelope) = event_rx.recv().await {
+                let Some(c) = weak
+                    .upgrade()
+                    .and_then(|c| c.lock_live().as_ref().map(|l| l.client.clone()))
+                else {
+                    break;
+                };
+                if let Ok(p) = serde_json::to_value(EventNotificationParams { envelope }) {
+                    let _ = c.notify(METHOD_EVENT, p).await;
+                }
+            }
+        }));
+    }
+    Ok(conn)
 }
 
-fn canonical_json(value: &Value) -> Value {
-    match value {
-        Value::Object(object) => {
-            let mut entries = object.iter().collect::<Vec<_>>();
-            entries.sort_by_key(|(left, _)| *left);
+async fn start_client(
+    spec: &PluginSpec,
+    host: &HostInfo,
+) -> Result<(LiveClient, InitializeResult), PluginError> {
+    let mut env = spec.env.clone();
+    if !spec.config.is_empty() {
+        env.insert(
+            "HYA_PLUGIN_CONFIG_JSON".into(),
+            serde_json::to_string(&spec.config).map_err(|e| PluginError::Json(e.to_string()))?,
+        );
+    }
+    let (cwd, bundle, act) = match &spec.launch {
+        ProcessLaunch::Config => (None, false, None),
+        ProcessLaunch::Project(r) => (Some(r.as_path()), false, None),
+        ProcessLaunch::Bundle { root, activation } => {
+            (Some(root.as_path()), true, activation.clone())
+        }
+    };
+    let (client, mut guard) = PluginClient::spawn(
+        &spec.command,
+        cwd,
+        (!env.is_empty()).then_some(&env),
+        bundle,
+    )?;
+    let init = client.initialize(host.clone(), act).await.and_then(|init| {
+        if init.protocol_version != PROTOCOL_VERSION {
+            return Err(PluginError::ProtocolMismatch {
+                expected: PROTOCOL_VERSION,
+                got: init.protocol_version,
+            });
+        }
+        if !spec.is_activation() && init.plugin.id != spec.id {
+            return Err(PluginError::IdentityMismatch {
+                expected: spec.id.clone(),
+                got: init.plugin.id.clone(),
+            });
+        }
+        if spec.is_activation() && init.plugin.kind != PluginKindWire::Bun {
+            return Err(PluginError::Json(
+                "bundle sidecar initialize declaration is incompatible".into(),
+            ));
+        }
+        init.contributions.validate(&spec.id)?;
+        Ok(init)
+    });
+    match init {
+        Ok(init) => Ok((LiveClient { client, guard }, init)),
+        Err(e) => {
+            let _ = guard.terminate().await;
+            Err(e)
+        }
+    }
+}
+
+fn canonical_initialize(init: &InitializeResult) -> Result<Vec<u8>, PluginError> {
+    let mut val =
+        canonical_json(&serde_json::to_value(init).map_err(|e| PluginError::Json(e.to_string()))?);
+    if let Value::Object(ref mut o) = val {
+        for k in ["hooks", "tools", "skills", "apis"] {
+            if let Some(Value::Array(arr)) = o.get_mut(k) {
+                arr.sort_by_cached_key(Value::to_string);
+            }
+        }
+    }
+    serde_json::to_vec(&val).map_err(|e| PluginError::Json(e.to_string()))
+}
+
+fn canonical_json(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => {
+            let mut e: Vec<_> = o.iter().collect();
+            e.sort_by_key(|(k, _)| *k);
             Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key.clone(), canonical_json(value)))
+                e.into_iter()
+                    .map(|(k, v)| (k.clone(), canonical_json(v)))
                     .collect(),
             )
         }
-        Value::Array(values) => Value::Array(values.iter().map(canonical_json).collect()),
-        scalar => scalar.clone(),
+        Value::Array(a) => Value::Array(a.iter().map(canonical_json).collect()),
+        s => s.clone(),
     }
 }
 
 impl PluginHost {
-    /// Signal connections and kill synchronously, even when views survive.
-    /// Retain handles so explicit shutdown can join the I/O and reap processes.
+    fwd! {
+        pub fn is_empty(&self) -> bool { self.plugins.is_empty() }
+        pub fn len(&self) -> usize { self.plugins.len() }
+        pub fn is_healthy(&self) -> bool { self.plugins.iter().all(|c| !c.stopped.load(Ordering::Relaxed) && c.activation_loss.as_ref().is_none_or(|t| !t.is_cancelled())) }
+        pub fn declared_apis(&self) -> Vec<ApiInfo> { self.plugins.iter().flat_map(|c| c.contributions.apis.iter().cloned()).collect() }
+        pub fn contributions(&self) -> Vec<(&str, &PluginContributionSet)> { self.plugins.iter().map(|c| (c.id.as_str(), &c.contributions)).collect() }
+        pub fn tools(&self) -> Vec<Arc<dyn Tool>> { self.plugins.iter().flat_map(PluginConn::tools).collect() }
+        pub fn prepared_plugins(&self) -> Vec<PreparedPlugin> { self.plugins.clone() }
+        pub(crate) fn plugins(&self) -> &[Arc<PluginConn>] { &self.plugins }
+    }
+
     pub fn stop_now(&self) {
-        for conn in &self.plugins {
-            conn.stopped.store(true, Ordering::Relaxed);
-            conn.close_tool_observations();
-            if let Some(task) = conn
-                .event_task
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-            {
-                task.abort();
+        for c in &self.plugins {
+            c.stopped.store(true, Ordering::Relaxed);
+            c.close_tool_observations();
+            if let Some(t) = lock(&c.event_task).as_ref() {
+                t.abort();
             }
-            if let Some(live) = conn.lock_live().as_mut() {
-                live.guard.stop_now();
+            if let Some(l) = c.lock_live().as_mut() {
+                l.guard.stop_now();
             }
         }
     }
-
-    /// Gracefully stop and reap this owner's processes. Retained views cannot respawn them.
     pub async fn shutdown(&self) -> Result<(), PluginError> {
         self.stop(false).await
     }
-
-    /// Terminate and reap this owner's processes without a shutdown handshake.
     pub async fn terminate(&self) -> Result<(), PluginError> {
         self.stop(true).await
     }
-
     async fn stop(&self, force: bool) -> Result<(), PluginError> {
-        let mut first_error = None;
-        for conn in &self.plugins {
-            if let Err(error) = conn.close(force).await {
-                first_error.get_or_insert(error);
+        let mut first = None;
+        for c in &self.plugins {
+            if let Err(e) = c.close(force).await {
+                first.get_or_insert(e);
             }
         }
-        first_error.map_or(Ok(()), Err)
+        first.map_or(Ok(()), Err)
     }
-
-    /// Whether all connections are unstopped and private activations still have transport.
-    #[must_use]
-    pub fn is_healthy(&self) -> bool {
-        self.plugins.iter().all(|conn| {
-            !conn.stopped.load(Ordering::Relaxed)
-                && conn
-                    .activation_loss
-                    .as_ref()
-                    .is_none_or(|token| !token.is_cancelled())
-        })
-    }
-
-    /// Connect one descriptor, retaining its launch policy and process handle.
-    /// `reads` backs the read-only capabilities of generation-owned bundle processes.
     pub async fn connect(
         spec: PluginSpec,
         host: HostInfo,
         reads: Option<SessionUsageReader>,
     ) -> Result<Self, PluginError> {
-        let conn = connection::connect_one(spec, host, reads).await?;
         Ok(Self {
-            plugins: vec![conn],
+            plugins: vec![connect_one(spec, host, reads).await?],
         })
     }
-
-    /// API endpoints declared by this host's processes in their initialize
-    /// replies.
-    #[must_use]
-    pub fn declared_apis(&self) -> Vec<crate::plugin::messages::ApiInfo> {
-        self.plugins
-            .iter()
-            .flat_map(|conn| conn.contributions.apis.iter().cloned())
-            .collect()
-    }
-
-    /// Connect every spec in parallel; failed plugins are logged and omitted.
     pub async fn connect_all(specs: Vec<PluginSpec>, host: HostInfo) -> Self {
         Self::connect_all_observed(specs, host).await.0
     }
-
-    /// Like [`PluginHost::connect_all`], but also returns per-id connect failures.
-    ///
-    /// Successful plugins keep their original `specs` order. Failures map plugin
-    /// id → [`PluginError`].
     pub async fn connect_all_observed(
         specs: Vec<PluginSpec>,
         host: HostInfo,
     ) -> (Self, BTreeMap<String, PluginError>) {
         let mut set = tokio::task::JoinSet::new();
-        for (index, spec) in specs.into_iter().enumerate() {
-            let host = host.clone();
-            let id = spec.id.clone();
-            set.spawn(crate::plugin::child_io::io_tasks::scope(
-                crate::plugin::child_io::io_tasks::current(),
-                async move { (index, id, connection::connect_one(spec, host, None).await) },
-            ));
+        for (idx, spec) in specs.into_iter().enumerate() {
+            let (host, id) = (host.clone(), spec.id.clone());
+            set.spawn(io_tasks::scope(io_tasks::current(), async move {
+                (idx, id, connect_one(spec, host, None).await)
+            }));
         }
-        let mut collected: Vec<(usize, Arc<PluginConn>)> = Vec::new();
-        let mut failures = BTreeMap::new();
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((index, _, Ok(conn))) => collected.push((index, conn)),
-                Ok((index, id, Err(error))) => {
-                    tracing::warn!(%error, index, "plugin unavailable");
-                    failures.insert(id, error);
+        let (mut ok, mut fail) = (Vec::new(), BTreeMap::new());
+        while let Some(j) = set.join_next().await {
+            match j {
+                Ok((idx, _, Ok(c))) => ok.push((idx, c)),
+                Ok((idx, id, Err(e))) => {
+                    tracing::warn!(%e, idx, "plugin unavailable");
+                    fail.insert(id, e);
                 }
-                Err(error) => tracing::warn!(%error, "plugin connect task failed"),
+                Err(e) => tracing::warn!(%e, "plugin connect task failed"),
             }
         }
-        collected.sort_by_key(|(index, _)| *index);
-        let plugins = collected.into_iter().map(|(_, conn)| conn).collect();
-        (Self { plugins }, failures)
+        ok.sort_by_key(|(idx, _)| *idx);
+        (
+            Self {
+                plugins: ok.into_iter().map(|(_, c)| c).collect(),
+            },
+            fail,
+        )
     }
-
-    /// Whether no plugins connected successfully.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.plugins.is_empty()
-    }
-
-    /// Number of successfully connected plugins.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.plugins.len()
-    }
-
-    /// Typed contribution sets per plugin id in declared load order.
-    #[must_use]
-    pub fn contributions(&self) -> Vec<(&str, &PluginContributionSet)> {
-        self.plugins
-            .iter()
-            .map(|conn| (conn.id.as_str(), &conn.contributions))
-            .collect()
-    }
-
-    /// All plugin tools as host [`Tool`] adapters.
-    #[must_use]
-    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        self.plugins.iter().flat_map(PluginConn::tools).collect()
-    }
-
-    /// Connected plugins as [`PreparedPlugin`] handles (same order as connect).
-    #[must_use]
-    pub fn prepared_plugins(&self) -> Vec<PreparedPlugin> {
-        self.plugins.clone()
-    }
-
-    /// Current lifecycle status for `id`, if that plugin is loaded.
     pub async fn plugin_status(&self, id: &str) -> Option<PluginStatus> {
-        for conn in &self.plugins {
-            if conn.id == id {
-                return Some(conn.status().await);
+        for c in &self.plugins {
+            if c.id == id {
+                return Some(c.status().await);
             }
         }
         None
     }
-
-    pub(crate) fn plugins(&self) -> &[Arc<PluginConn>] {
-        &self.plugins
-    }
-
-    /// Queue an event for every connection that declared the event hook.
     pub fn fan_out_event(&self, envelope: &Envelope) {
-        for conn in &self.plugins {
-            if conn.has_hook(HookName::Event) {
-                conn.enqueue_event(envelope);
+        for c in &self.plugins {
+            if c.has_hook(HookName::Event) {
+                c.enqueue_event(envelope);
             }
         }
     }
-
-    /// Send a routed API request to the bundle process that declares the endpoint.
-    ///
-    /// Supply a fresh synthetic call id. The client fills the host capability token.
-    ///
-    /// # Errors
-    /// Returns a diagnostic when no bundle process declares the endpoint or it cannot reply.
     pub async fn request_api(&self, request: ApiRequestParams) -> Result<ApiRequestResult, String> {
         let conn = self
             .plugins
             .iter()
-            .find(|conn| {
-                conn.spec.has_capabilities()
-                    && conn
-                        .contributions
-                        .apis
-                        .iter()
-                        .any(|declared| declared.name == request.api)
+            .find(|c| {
+                c.spec.has_capabilities()
+                    && c.contributions.apis.iter().any(|a| a.name == request.api)
             })
             .ok_or_else(|| format!("no bundle process declares API endpoint `{}`", request.api))?;
-        conn.request_api(request)
-            .await
-            .map_err(|error| error.to_string())
+        conn.request_api(request).await.map_err(|e| e.to_string())
     }
 }
 
@@ -881,7 +774,7 @@ for line in sys.stdin:
             },
         };
         let (conn, control) = tokio::join!(
-            super::connection::connect_one(
+            super::connect_one(
                 spec,
                 crate::plugin::messages::HostInfo {
                     name: "test".into(),
@@ -894,7 +787,6 @@ for line in sys.stdin:
         (conn.unwrap(), listener, control)
     }
 
-    #[tokio::test]
     async fn full_event_queue_skips_clones_and_worker_joins_on_shutdown() {
         let spec = crate::plugin::config::PluginSpec {
             id: "events".into(), kind: PluginKindWire::Rust,
@@ -910,7 +802,7 @@ for line in sys.stdin:
 "#.into()],
             timeout_ms: Some(1000), env: Default::default(), config: Default::default(), plugin_dir: None, launch: Default::default(),
         };
-        let conn = super::connection::connect_one(
+        let conn = super::connect_one(
             spec,
             crate::plugin::messages::HostInfo {
                 name: "test".into(),
@@ -970,7 +862,6 @@ for line in sys.stdin:
             .unwrap();
     }
 
-    #[tokio::test]
     async fn concurrent_old_failures_do_not_invalidate_replacement() {
         let (conn, listener, mut child) = controlled_connection(5000).await;
         let mut calls = (0..8)
@@ -1017,7 +908,6 @@ for line in sys.stdin:
         assert_eq!(restarts, 1, "one crash must cost one restart");
     }
 
-    #[tokio::test]
     async fn ordinary_hook_timeout_reuses_the_live_sidecar() {
         let (conn, _listener, mut child) = controlled_connection(100).await;
         let old = conn.ensure_client().await.unwrap();
@@ -1047,7 +937,6 @@ for line in sys.stdin:
         .unwrap();
     }
 
-    #[tokio::test]
     async fn ensure_client_replaces_sidecar_after_shutdown_timeout() {
         let (conn, listener, mut child) = controlled_connection(100).await;
         let old = conn.ensure_client().await.unwrap();
@@ -1137,7 +1026,6 @@ for line in sys.stdin:
         }
     }
 
-    #[test]
     fn initialize_declaration_is_order_independent_and_complete() {
         let original = declaration();
         let mut reordered = original.clone();
@@ -1170,5 +1058,18 @@ for line in sys.stdin:
             canonical,
             canonical_initialize(&changed_tool).unwrap_or_default()
         );
+    }
+
+    #[tokio::test]
+    async fn sidecar_supervision_respawn_and_timeout_reuse() {
+        concurrent_old_failures_do_not_invalidate_replacement().await;
+        ordinary_hook_timeout_reuses_the_live_sidecar().await;
+        ensure_client_replaces_sidecar_after_shutdown_timeout().await;
+    }
+
+    #[tokio::test]
+    async fn event_queue_backpressure_and_canonical_declaration() {
+        initialize_declaration_is_order_independent_and_complete();
+        full_event_queue_skips_clones_and_worker_joins_on_shutdown().await;
     }
 }

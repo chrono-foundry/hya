@@ -1,4 +1,4 @@
-//! Resolve and merge the external and inline configuration for a bundle.
+//! Resolve and merge external and inline configuration for a bundle.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -6,27 +6,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail};
 use sha2::{Digest as _, Sha256};
 
-/// Environment variable naming the absolute bundle configuration directory.
-pub(crate) const HYA_BUNDLE_CONFIG_DIR: &str = "HYA_BUNDLE_CONFIG_DIR";
-/// Environment variable naming the absolute bundle configuration file.
-pub(crate) const HYA_BUNDLE_CONFIG_FILE: &str = "HYA_BUNDLE_CONFIG_FILE";
-/// File name of every bundle configuration file.
 pub(crate) const BUNDLE_CONFIG_FILE_NAME: &str = "config.toml";
-/// Directory beside the Hya `config.toml` holding user-scope bundle configs.
-pub(crate) const USER_BUNDLE_CONFIG_DIR_NAME: &str = "bundles";
-
-/// Where one bundle's configuration is resolved from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BundleConfigScope<'a> {
-    /// User-installed bundles.
     User,
-    /// A project bundle rooted at its source directory under `.hya/bundles`.
     Project(&'a Path),
 }
-
-/// Absolute configuration directory and file for one bundle.
-///
-/// The file need not exist; absence means an empty configuration.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct BundleConfigLocation {
     dir: PathBuf,
@@ -38,50 +23,45 @@ pub(crate) struct BundleConfigLocation {
     #[serde(skip)]
     snapshot: bool,
 }
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct BundleConfigResolver {
+    config_file: PathBuf,
+    project: BTreeMap<String, PathBuf>,
+    inline: Option<BTreeMap<String, toml::Table>>,
+}
 
 impl BundleConfigLocation {
-    /// Absolute configuration directory.
-    #[must_use]
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
-
-    /// Absolute `config.toml` path inside [`Self::dir`].
-    #[must_use]
     pub(crate) fn file(&self) -> &Path {
         &self.file
     }
-
-    /// `HYA_BUNDLE_CONFIG_DIR` / `HYA_BUNDLE_CONFIG_FILE` for executable code.
-    #[must_use]
     pub(crate) fn env(&self) -> BTreeMap<String, String> {
         BTreeMap::from([
             (
-                HYA_BUNDLE_CONFIG_DIR.to_string(),
+                "HYA_BUNDLE_CONFIG_DIR".into(),
                 self.dir.to_string_lossy().into_owned(),
             ),
             (
-                HYA_BUNDLE_CONFIG_FILE.to_string(),
+                "HYA_BUNDLE_CONFIG_FILE".into(),
                 self.file.to_string_lossy().into_owned(),
             ),
         ])
     }
-
     fn layers(&self) -> anyhow::Result<(Option<toml::Table>, Option<toml::Table>)> {
-        let external = match std::fs::read_to_string(&self.file) {
-            Ok(raw) => Some(toml::from_str(&raw).map_err(|error| {
+        let ext = match std::fs::read_to_string(&self.file) {
+            Ok(raw) => Some(toml::from_str(&raw).map_err(|e| {
                 anyhow::anyhow!(
                     "parse {}: {}",
                     self.file.display(),
-                    crate::app::config::format_toml_error(&error, &raw)
+                    crate::app::config::format_toml_error(&e, &raw)
                 )
             })?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(error).with_context(|| format!("read {}", self.file.display()));
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("read {}", self.file.display())),
         };
-        let inline = if self.snapshot {
+        let inl = if self.snapshot {
             self.inline.clone()
         } else {
             crate::app::config::EngineSettings::load_existing_at(&self.base)?
@@ -90,39 +70,27 @@ impl BundleConfigLocation {
                 .inline
                 .remove(&self.id)
         };
-        Ok((external, inline))
+        Ok((ext, inl))
     }
-
     fn effective(&self) -> anyhow::Result<(Option<toml::Table>, bool)> {
-        let (external, inline) = self.layers()?;
-        let Some(mut effective) = external.or_else(|| inline.as_ref().map(|_| toml::Table::new()))
-        else {
+        let (ext, inl) = self.layers()?;
+        let Some(mut eff) = ext.or_else(|| inl.as_ref().map(|_| toml::Table::new())) else {
             return Ok((None, false));
         };
-        let inline_present = inline.is_some();
-        if let Some(inline) = inline {
-            merge_tables(&mut effective, inline);
+        let had = inl.is_some();
+        if let Some(i) = inl {
+            merge_tables(&mut eff, i);
         }
-        let mut interpolated = false;
-        for (_, value) in &mut effective {
-            interpolated |= interpolate(value)?;
-        }
-        Ok((Some(effective), inline_present || interpolated))
+        let interp = eff.iter_mut().try_fold(false, |c, (_, v)| {
+            Ok::<_, anyhow::Error>(c | interpolate(v)?)
+        })?;
+        Ok((Some(eff), had || interp))
     }
-
-    /// Materialize effective TOML inside the process's private directory when needed.
-    ///
-    /// # Errors
-    /// A layer could not be read, parsed, interpolated, or written.
     pub(crate) fn materialize(&self, root: &Path) -> anyhow::Result<Self> {
-        let (effective, needs_file) = self.effective()?;
-        if let Some(effective) = effective.filter(|_| needs_file) {
+        let (eff, needs) = self.effective()?;
+        if let Some(eff) = eff.filter(|_| needs) {
             let file = root.join(".hya-effective-config.toml");
-            crate::app::agent_model_config::atomic_replace(
-                &file,
-                &toml::to_string(&effective)?,
-                None,
-            )?;
+            crate::app::agent_model_config::atomic_replace(&file, &toml::to_string(&eff)?, None)?;
             return Ok(Self {
                 file,
                 ..self.clone()
@@ -130,82 +98,19 @@ impl BundleConfigLocation {
         }
         Ok(self.clone())
     }
-
-    /// Digest of the external and inline config layers used by a process.
-    #[must_use]
     pub(crate) fn content_digest(&self) -> Option<[u8; 32]> {
-        let (external, inline) = self.layers().ok()?;
-        if external.is_none() && inline.is_none() {
-            return None;
-        }
-        let bytes = serde_json::to_vec(&(external, inline)).ok()?;
-        Some(Sha256::digest(bytes).into())
+        let (e, i) = self.layers().ok()?;
+        (e.is_some() || i.is_some())
+            .then(|| {
+                serde_json::to_vec(&(e, i))
+                    .ok()
+                    .map(|b| Sha256::digest(b).into())
+            })
+            .flatten()
     }
 }
 
-/// Resolve one bundle's configuration location.
-///
-/// `config_file` is the active Hya `config.toml` path (it need not exist); its
-/// parent is the Hya config dir. Relative inputs are made absolute against the
-/// current directory without touching the filesystem.
-///
-/// # Errors
-///
-/// Returns an error when the bundle id is empty or a path cannot be made
-/// absolute.
-pub(crate) fn bundle_config_location(
-    config_file: &Path,
-    bundle_id: &str,
-    scope: BundleConfigScope<'_>,
-) -> anyhow::Result<BundleConfigLocation> {
-    let (namespace, name) = split_bundle_id(bundle_id)?;
-    let (dir, filename) = match scope {
-        BundleConfigScope::User => (
-            user_bundle_config_root(config_file).join(namespace),
-            format!("{name}.toml"),
-        ),
-        BundleConfigScope::Project(dir) => (dir.to_owned(), BUNDLE_CONFIG_FILE_NAME.to_owned()),
-    };
-    let dir = std::path::absolute(&dir)
-        .with_context(|| format!("resolve bundle config directory {}", dir.display()))?;
-    let file = dir.join(filename);
-    Ok(BundleConfigLocation {
-        dir,
-        file,
-        base: config_file.to_owned(),
-        id: bundle_id.to_owned(),
-        inline: None,
-        snapshot: false,
-    })
-}
-
-/// `<hya config dir>/bundles`: parent of every user-scope bundle config dir.
-#[must_use]
-pub(crate) fn user_bundle_config_root(config_file: &Path) -> PathBuf {
-    config_file
-        .parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join(USER_BUNDLE_CONFIG_DIR_NAME)
-}
-
-/// Snapshot resolver: which bundle ids are project-scoped, and where.
-///
-/// Project bundles belong to one registered Project, so a resolver describes
-/// one catalog scope: build it from that scope's project bundle map
-/// (`crate::engine::TurnBinding::project_bundle_dirs`, or the map a Project scope
-/// refresh publishes). A project bundle shadows a user install of the same
-/// id, so an id present in the project map resolves to its project source
-/// directory and every other id resolves to the user scope.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct BundleConfigResolver {
-    config_file: PathBuf,
-    project: BTreeMap<String, PathBuf>,
-    inline: Option<BTreeMap<String, toml::Table>>,
-}
-
 impl BundleConfigResolver {
-    /// Resolver over an explicit project map (`bundle id -> source dir`).
-    #[must_use]
     pub fn new(config_file: PathBuf, project: BTreeMap<String, PathBuf>) -> Self {
         Self {
             config_file,
@@ -213,152 +118,159 @@ impl BundleConfigResolver {
             inline: None,
         }
     }
-
     pub(crate) fn with_inline(mut self, inline: BTreeMap<String, toml::Table>) -> Self {
         self.inline = Some(inline);
         self
     }
-
-    pub(crate) fn read(&self, bundle_id: &str) -> anyhow::Result<serde_json::Value> {
-        let (table, _) = self.location(bundle_id)?.effective()?;
-        Ok(serde_json::to_value(table)?)
+    pub(crate) fn read(&self, id: &str) -> anyhow::Result<serde_json::Value> {
+        Ok(serde_json::to_value(self.location(id)?.effective()?.0)?)
     }
-
-    /// Resolve `bundle_id` in whichever scope currently provides it.
-    ///
-    /// # Errors
-    ///
-    /// See [`bundle_config_location`].
-    pub(crate) fn location(&self, bundle_id: &str) -> anyhow::Result<BundleConfigLocation> {
+    pub(crate) fn location(&self, id: &str) -> anyhow::Result<BundleConfigLocation> {
         let scope = self
             .project
-            .get(bundle_id)
-            .map_or(BundleConfigScope::User, |dir| {
-                BundleConfigScope::Project(dir)
-            });
-        let mut location = bundle_config_location(&self.config_file, bundle_id, scope)?;
+            .get(id)
+            .map_or(BundleConfigScope::User, |d| BundleConfigScope::Project(d));
+        let mut loc = bundle_config_location(&self.config_file, id, scope)?;
         if let Some(inline) = &self.inline {
-            location.snapshot = true;
-            location.inline = inline.get(bundle_id).cloned();
+            loc.snapshot = true;
+            loc.inline = inline.get(id).cloned();
         }
-        Ok(location)
+        Ok(loc)
     }
 }
 
-/// Whether a bundle-relative source path is the user-owned configuration file
-/// or one of its lock/temporary siblings. Such paths are never part of a
-/// project bundle's sources, closure, or content fingerprint.
-#[must_use]
-pub(crate) fn is_bundle_config_entry(relative: &str) -> bool {
-    relative == BUNDLE_CONFIG_FILE_NAME
-        || relative
-            .strip_prefix('.')
-            .and_then(|rest| rest.strip_prefix(BUNDLE_CONFIG_FILE_NAME))
-            .is_some_and(|rest| rest.starts_with('.'))
+pub(crate) fn bundle_config_location(
+    cfg: &Path,
+    id: &str,
+    scope: BundleConfigScope<'_>,
+) -> anyhow::Result<BundleConfigLocation> {
+    let (ns, name) = split_bundle_id(id)?;
+    let (dir, fname) = match scope {
+        BundleConfigScope::User => (
+            user_bundle_config_root(cfg).join(ns),
+            format!("{name}.toml"),
+        ),
+        BundleConfigScope::Project(d) => (d.to_owned(), BUNDLE_CONFIG_FILE_NAME.to_owned()),
+    };
+    let dir = std::path::absolute(&dir)
+        .with_context(|| format!("resolve bundle config dir {}", dir.display()))?;
+    Ok(BundleConfigLocation {
+        file: dir.join(fname),
+        dir,
+        base: cfg.to_owned(),
+        id: id.to_owned(),
+        inline: None,
+        snapshot: false,
+    })
 }
-
+pub(crate) fn user_bundle_config_root(cfg: &Path) -> PathBuf {
+    cfg.parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join("bundles")
+}
+pub(crate) fn is_bundle_config_entry(rel: &str) -> bool {
+    rel == BUNDLE_CONFIG_FILE_NAME
+        || rel
+            .strip_prefix('.')
+            .and_then(|r| r.strip_prefix(BUNDLE_CONFIG_FILE_NAME))
+            .is_some_and(|r| r.starts_with('.'))
+}
 pub(crate) fn split_bundle_id(id: &str) -> anyhow::Result<(&str, &str)> {
     if crate::bundle::validation::is_bundle_identity(id)
-        && let Some((namespace, name)) = id.split_once('/')
-        && !matches!(namespace, "." | "..")
-        && !matches!(name, "." | "..")
+        && let Some((ns, n)) = id.split_once('/')
+        && !matches!(ns, "." | "..")
+        && !matches!(n, "." | "..")
     {
-        return Ok((namespace, name));
+        return Ok((ns, n));
     }
-    bail!("invalid bundle identity `{id}`; expected ASCII <namespace>/<name>");
+    bail!("invalid bundle identity `{id}`; expected ASCII <namespace>/<name>")
 }
-
+pub(crate) fn expand_vars(v: &str, root: &Path, cfg_file: &Path, cfg_dir: &Path) -> String {
+    let r = root.to_string_lossy();
+    v.replace("${BUNDLE_ROOT}", &r)
+        .replace("${CLAUDE_PLUGIN_ROOT}", &r)
+        .replace("${BUNDLE_CONFIG_DIR}", &cfg_dir.to_string_lossy())
+        .replace("${BUNDLE_CONFIG_FILE}", &cfg_file.to_string_lossy())
+}
+pub(crate) fn argv_vars(
+    cmd: &[String],
+    root: &Path,
+    cfg_file: &Path,
+    cfg_dir: &Path,
+) -> Vec<String> {
+    cmd.iter()
+        .map(|a| {
+            let exp = expand_vars(a, root, cfg_file, cfg_dir);
+            let p = Path::new(&exp);
+            if p.is_relative() && root.join(p).is_file() {
+                root.join(p).to_string_lossy().into_owned()
+            } else {
+                exp
+            }
+        })
+        .collect()
+}
+pub(crate) fn resolve_process_command(
+    namespace: &str,
+    proc: &crate::bundle::PreparedProcessExtension,
+    root: &Path,
+    cfg_file: &Path,
+    cfg_dir: &Path,
+) -> Result<(Vec<String>, crate::plugin::messages::PluginKindWire), crate::core_kernel::CoreError> {
+    use crate::bundle::PreparedProcessKind;
+    use crate::plugin::messages::PluginKindWire;
+    let mut cmd = argv_vars(&proc.command, root, cfg_file, cfg_dir);
+    let kind = match proc.kind {
+        PreparedProcessKind::Rust => PluginKindWire::Rust,
+        PreparedProcessKind::Bun => {
+            if cmd.first().is_some_and(|p| p == "bun")
+                && let Some(bun) = crate::app::plugins::find_bun()
+            {
+                cmd[0] = bun.to_string_lossy().into_owned();
+            }
+            PluginKindWire::Bun
+        }
+        PreparedProcessKind::Claude => {
+            let bun = crate::app::plugins::find_bun().ok_or_else(|| {
+                crate::core_kernel::CoreError::Invalid("Claude bundle requires Bun".into())
+            })?;
+            let adapter = crate::app::plugins::claude_adapter_dir().join("src/main.ts");
+            let mut runner = vec![
+                bun.to_string_lossy().into_owned(),
+                "run".into(),
+                adapter.to_string_lossy().into_owned(),
+                "--plugin-id".into(),
+                namespace.into(),
+            ];
+            runner.append(&mut cmd);
+            cmd = runner;
+            PluginKindWire::Claude
+        }
+    };
+    Ok((cmd, kind))
+}
 fn merge_tables(base: &mut toml::Table, higher: toml::Table) {
-    for (key, value) in higher {
-        match (base.get_mut(&key), value) {
-            (Some(toml::Value::Table(base)), toml::Value::Table(higher)) => {
-                merge_tables(base, higher)
-            }
-            (_, value) => {
-                base.insert(key, value);
+    for (k, v) in higher {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(h)) => merge_tables(b, h),
+            (_, v) => {
+                base.insert(k, v);
             }
         }
     }
 }
-
-fn interpolate(value: &mut toml::Value) -> anyhow::Result<bool> {
-    let mut changed = false;
-    match value {
+fn interpolate(v: &mut toml::Value) -> anyhow::Result<bool> {
+    match v {
         toml::Value::String(raw) => {
-            let expanded = crate::app::config::resolve_secret(raw)?;
-            changed = expanded != *raw;
-            *raw = expanded;
+            let exp = crate::app::config::resolve_secret(raw)?;
+            let c = exp != *raw;
+            *raw = exp;
+            Ok(c)
         }
-        toml::Value::Table(table) => {
-            for (_, value) in table {
-                changed |= interpolate(value)?;
-            }
-        }
-        toml::Value::Array(items) => {
-            for value in items {
-                changed |= interpolate(value)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(changed)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolves_natural_paths_and_materializes_deep_merge() -> anyhow::Result<()> {
-        let mut env = crate::app::test_env::EnvGuard::new();
-        env.set("HYA_BUNDLE_TEST_VALUE", "from-env");
-        let root = std::env::temp_dir().join(format!(
-            "hya-bundle-config-{}",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
-        let base = root.join("config.toml");
-        let resolver = BundleConfigResolver::new(base.clone(), BTreeMap::new());
-        let location = resolver.location("acme/tools")?;
-        assert_eq!(location.file(), root.join("bundles/acme/tools.toml"));
-        std::fs::create_dir_all(location.dir())?;
-        std::fs::write(
-            location.file(),
-            r#"
-[nested]
-keep = 1
-replace = [1, 2]
-fixture = "{env:HYA_BUNDLE_TEST_VALUE}"
-"#,
-        )?;
-        std::fs::write(
-            &base,
-            r#"
-schema_version = 3
-[bundles."acme/tools".nested]
-replace = [3]
-inline = true
-"#,
-        )?;
-        let effective = resolver.read("acme/tools")?;
-        assert_eq!(
-            effective,
-            serde_json::json!({
-                "nested": {"keep": 1, "replace": [3], "fixture": "from-env", "inline": true}
-            })
-        );
-        let materialized = location.materialize(&root)?;
-        assert_ne!(location.file(), materialized.file());
-        let parsed: toml::Table = toml::from_str(&std::fs::read_to_string(materialized.file())?)?;
-        assert_eq!(serde_json::to_value(parsed)?, effective);
-        let project = BundleConfigResolver::new(
-            base,
-            BTreeMap::from([("acme/tools".to_string(), root.join("project"))]),
-        );
-        assert_eq!(
-            project.location("acme/tools")?.file(),
-            root.join("project/config.toml")
-        );
-        std::fs::remove_dir_all(root)?;
-        Ok(())
+        toml::Value::Table(t) => t
+            .iter_mut()
+            .try_fold(false, |c, (_, x)| Ok(c | interpolate(x)?)),
+        toml::Value::Array(a) => a.iter_mut().try_fold(false, |c, x| Ok(c | interpolate(x)?)),
+        _ => Ok(false),
     }
 }

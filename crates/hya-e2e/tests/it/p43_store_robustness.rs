@@ -17,9 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::common::{
+    FakeLlm, ScriptStep, default_backend_bin, parse_listen_url, text_step, tool_step,
+};
 use hya_api::sdk::Sdk;
 use hya_backend::store::SessionStore;
-use hya_e2e::{FakeLlm, ScriptStep, default_backend_bin, parse_listen_url, text_step, tool_step};
 use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, ModelRef, PartProjection, Projection, Role, SessionId, SessionKind,
 };
@@ -336,7 +338,7 @@ async fn p43_clean_exit_durability_and_strict_open_smoke() {
         let fake = FakeLlm::start(vec![text_step("CLEAN_SMOKE_OK")])
             .await
             .expect("start fake llm");
-        let env = IsolatedRunEnv::new("smoke-clean", Some(&fake.base_url()));
+        let env = IsolatedRunEnv::new("smoke-clean", Some(&fake.base_url));
         let db = env.root.join("hya.db");
         let output = tokio::time::timeout(
             Duration::from_secs(15),
@@ -394,7 +396,7 @@ async fn p43_clean_exit_durability_and_strict_open_smoke() {
         let fake = FakeLlm::start(vec![text_step("FALLBACK_SMOKE_OK")])
             .await
             .expect("start fake llm");
-        let env = IsolatedRunEnv::new("smoke-unopenable", Some(&fake.base_url()));
+        let env = IsolatedRunEnv::new("smoke-unopenable", Some(&fake.base_url));
         let dir_db = env.root.join("db-as-directory");
         fs::create_dir(&dir_db).expect("create dir blocker");
 
@@ -434,8 +436,19 @@ async fn p43_clean_exit_durability_and_strict_open_smoke() {
     }
 }
 
+/// Nightly OS fault/soak suite for T2.54 (external locks, unopenable paths, open stall, DB replace, signal drain).
 #[tokio::test]
 #[ignore = "nightly OS fault/soak"]
+async fn p43_nightly_os_fault_and_signal_drain_suite() {
+    p43_external_write_lock_bare_and_full_recover_and_persist().await;
+    p43_unopenable_db_paths_run_in_memory_bare_and_full().await;
+    p43_open_stall_exceeding_open_timeout_falls_back_to_memory().await;
+    p43_replaced_db_file_halts_writer_and_fails_turn_bare_and_full().await;
+    p43_serve_shutdown_and_short_command_report_exit_durability().await;
+    p43_signal_exit_paths_drain_store().await;
+    p43_first_signal_during_exit_drain_reports_and_exits_with_signal_code().await;
+}
+
 async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
     for (bare, json) in [(true, false), (true, true), (false, false), (false, true)] {
         let mode = format!("bare={bare},json={json}");
@@ -458,7 +471,7 @@ async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
         ];
 
         let fake = FakeLlm::start(script).await.expect("start fake llm");
-        let env = IsolatedRunEnv::new("lock", Some(&fake.base_url()));
+        let env = IsolatedRunEnv::new("lock", Some(&fake.base_url));
         let db = env.root.join("hya.db");
 
         let mut cmd = env.exec_command(&db, bare, json, "run step and finish");
@@ -517,8 +530,6 @@ async fn p43_external_write_lock_bare_and_full_recover_and_persist() {
     }
 }
 
-#[tokio::test]
-#[ignore = "nightly OS fault/soak"]
 async fn p43_unopenable_db_paths_run_in_memory_bare_and_full() {
     let is_non_root = unsafe { libc::geteuid() } != 0;
     for kind in ["regular-file-parent", "ro-0500-dir"] {
@@ -534,7 +545,7 @@ async fn p43_unopenable_db_paths_run_in_memory_bare_and_full() {
             ])
             .await
             .expect("start fake llm");
-            let mut env = IsolatedRunEnv::new("unopenable", Some(&fake.base_url()));
+            let mut env = IsolatedRunEnv::new("unopenable", Some(&fake.base_url));
             let db = if kind == "ro-0500-dir" {
                 env.make_read_only_dir("ro").join("hya.db")
             } else {
@@ -577,8 +588,6 @@ async fn p43_unopenable_db_paths_run_in_memory_bare_and_full() {
     }
 }
 
-#[tokio::test]
-#[ignore = "nightly OS fault/soak"]
 async fn p43_open_stall_exceeding_open_timeout_falls_back_to_memory() {
     for bare in [true, false] {
         let mode = format!("open-stall,bare={bare}");
@@ -589,7 +598,7 @@ async fn p43_open_stall_exceeding_open_timeout_falls_back_to_memory() {
         ])
         .await
         .expect("start fake llm");
-        let env = IsolatedRunEnv::new("open-stall", Some(&fake.base_url()));
+        let env = IsolatedRunEnv::new("open-stall", Some(&fake.base_url));
         let db = env.root.join("stalled.db");
 
         // Pre-create the file in DELETE (rollback) journal mode and hold an
@@ -669,8 +678,6 @@ async fn p43_open_stall_exceeding_open_timeout_falls_back_to_memory() {
     }
 }
 
-#[tokio::test]
-#[ignore = "nightly OS fault/soak"]
 async fn p43_replaced_db_file_halts_writer_and_fails_turn_bare_and_full() {
     for (bare, json) in [(true, false), (true, true), (false, false), (false, true)] {
         let mode = format!("replace,bare={bare},json={json}");
@@ -681,7 +688,7 @@ async fn p43_replaced_db_file_halts_writer_and_fails_turn_bare_and_full() {
         let fake = FakeLlm::start(sync_bash_script(&ready, &go, "REPLACED_SURVIVED_OK"))
             .await
             .expect("start fake llm");
-        let env = IsolatedRunEnv::new("replace", Some(&fake.base_url()));
+        let env = IsolatedRunEnv::new("replace", Some(&fake.base_url));
         let db = env.root.join("hya.db");
         let orig = env.root.join("hya.db.orig");
 
@@ -855,8 +862,6 @@ async fn assert_strict_open_rejects(env: &IsolatedRunEnv, bad_db: &Path, label: 
     );
 }
 
-#[tokio::test]
-#[ignore = "nightly OS fault/soak"]
 async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
     let is_non_root = unsafe { libc::geteuid() } != 0;
 
@@ -882,7 +887,7 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
             .await
             .expect("start fake llm");
 
-        let env = IsolatedRunEnv::new("serve-replace", Some(&fake.base_url()));
+        let env = IsolatedRunEnv::new("serve-replace", Some(&fake.base_url));
         let healthy_db = env.root.join("hya.db");
         let orig_db = env.root.join("hya.db.orig");
 
@@ -1063,8 +1068,6 @@ async fn p43_serve_shutdown_and_short_command_report_exit_durability() {
     }
 }
 
-#[tokio::test]
-#[ignore = "nightly OS fault/soak"]
 async fn p43_signal_exit_paths_drain_store() {
     for (bare, sig, expected_code) in [
         (true, libc::SIGINT, 130),
@@ -1086,7 +1089,7 @@ async fn p43_signal_exit_paths_drain_store() {
         .await
         .expect("start fake llm");
 
-        let env = IsolatedRunEnv::new("signal", Some(&fake.base_url()));
+        let env = IsolatedRunEnv::new("signal", Some(&fake.base_url));
         let db = env.root.join("db-as-directory");
         fs::create_dir(&db).expect("create directory db blocker");
 
@@ -1126,7 +1129,7 @@ async fn p43_signal_exit_paths_drain_store() {
     let fake = FakeLlm::start(vec![text_step("unreachable")])
         .await
         .expect("start fake llm for full-mode startup");
-    let mcp_env = IsolatedRunEnv::new("sig-startup", Some(&fake.base_url()));
+    let mcp_env = IsolatedRunEnv::new("sig-startup", Some(&fake.base_url));
     let mcp_ready = mcp_env.root.join("mcp.started");
     let mcp_cmd = serde_json::to_string(&format!("touch '{}' && sleep 30", mcp_ready.display()))
         .expect("serialize mcp command");
@@ -1159,8 +1162,6 @@ async fn p43_signal_exit_paths_drain_store() {
     );
 }
 
-#[tokio::test]
-#[ignore = "nightly OS fault/soak"]
 async fn p43_first_signal_during_exit_drain_reports_and_exits_with_signal_code() {
     for (bare, sig, expected_code) in [
         (true, libc::SIGINT, 130),
@@ -1176,7 +1177,7 @@ async fn p43_first_signal_during_exit_drain_reports_and_exits_with_signal_code()
         let fake = FakeLlm::start(sync_bash_script(&ready, &go, "SIGNAL_DRAIN_ANSWER"))
             .await
             .expect("start fake llm");
-        let env = IsolatedRunEnv::new("drain-sig", Some(&fake.base_url()));
+        let env = IsolatedRunEnv::new("drain-sig", Some(&fake.base_url));
         let db = env.root.join("hya.db");
 
         let mut cmd = StdCommand::new(&env.binary);

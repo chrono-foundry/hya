@@ -131,7 +131,6 @@ async fn wait_tcp_notice_and_quiet(
     matches
 }
 
-#[tokio::test]
 async fn unknown_grpc_paths_answer_unimplemented() {
     let mut grpc = tonic::client::Grpc::new(grpc_channel(parity_state().await).await);
     for path in [
@@ -151,7 +150,6 @@ async fn unknown_grpc_paths_answer_unimplemented() {
     }
 }
 
-#[tokio::test]
 async fn http_and_grpc_answers_and_errors_match_across_representative_calls() {
     use pb::agent_models_client::AgentModelsClient;
     use pb::catalog_client::CatalogClient;
@@ -385,7 +383,6 @@ async fn http_and_grpc_answers_and_errors_match_across_representative_calls() {
     );
 }
 
-#[tokio::test]
 async fn vcs_diff_honors_paths_over_http_and_grpc() {
     if !support::git_available() {
         return;
@@ -441,7 +438,6 @@ async fn vcs_diff_honors_paths_over_http_and_grpc() {
     let _ = std::fs::remove_dir_all(&repo);
 }
 
-#[tokio::test]
 async fn every_list_rpc_has_http_grpc_page_parity() {
     use pb::agent_models_client::AgentModelsClient;
     use pb::auth_client::AuthClient;
@@ -760,7 +756,6 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     assert_eq!(covered, expected);
 }
 
-#[tokio::test]
 async fn one_server_and_extra_listener_share_http_grpc_state() {
     let gate = Arc::new(Semaphore::new(0));
     let state = state_with_provider(GatedProvider::new(Arc::clone(&gate)))
@@ -897,7 +892,6 @@ async fn one_server_and_extra_listener_share_http_grpc_state() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
 async fn one_state_runs_the_background_drivers_once() {
     let gate = Arc::new(Semaphore::new(0));
     let app = state_with_provider(GatedProvider::new(Arc::clone(&gate)))
@@ -971,4 +965,19 @@ async fn one_state_runs_the_background_drivers_once() {
         wait_tcp_notice_and_quiet(&mut global, is_proj, Duration::from_millis(60)).await,
         1
     );
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn v2_grpc_parity_suite_1() {
+    unknown_grpc_paths_answer_unimplemented().await;
+    http_and_grpc_answers_and_errors_match_across_representative_calls().await;
+    vcs_diff_honors_paths_over_http_and_grpc().await;
+}
+
+#[tokio::test]
+async fn v2_grpc_parity_suite_2() {
+    every_list_rpc_has_http_grpc_page_parity().await;
+    one_server_and_extra_listener_share_http_grpc_state().await;
+    one_state_runs_the_background_drivers_once().await;
 }

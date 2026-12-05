@@ -73,7 +73,6 @@ fn is_probe(frame: &Chunk) -> bool {
 
 // ---- heartbeats ----
 
-#[tokio::test(start_paused = true)]
 async fn heartbeat_probing_suppression_one_way_upload_and_peer_probes() {
     // Idle leg sends probes every interval.
     let (_ours, mut peer) = wrapped();
@@ -127,7 +126,6 @@ async fn heartbeat_probing_suppression_one_way_upload_and_peer_probes() {
     assert_eq!(ours.next().await.unwrap().unwrap(), data(b"x"));
 }
 
-#[tokio::test(start_paused = true)]
 async fn heartbeat_dead_peer_detection_and_configuration() {
     let (mut ours, mut peer) = wrapped();
     let start = Instant::now();
@@ -159,7 +157,6 @@ async fn heartbeat_dead_peer_detection_and_configuration() {
     assert!(start.elapsed() < 15 * SECOND);
 }
 
-#[tokio::test(start_paused = true)]
 async fn heartbeat_half_close_and_failed_pong_resilience() {
     // Peer closed its direction: no probes, local direction stays open.
     let (mut ours, mut peer) = wrapped();
@@ -188,7 +185,6 @@ async fn heartbeat_half_close_and_failed_pong_resilience() {
     assert_eq!(ours.next().await.unwrap().unwrap(), data(b"still"));
 }
 
-#[tokio::test(start_paused = true)]
 async fn queued_frames_are_delivered_after_drop() {
     let (mut ours, mut peer) = wrapped();
     ours.send(data(b"a")).await.unwrap();
@@ -201,7 +197,6 @@ async fn queued_frames_are_delivered_after_drop() {
 
 // ---- reconnect policy ----
 
-#[test]
 fn backoff_growth_jitter_and_conflict_classification() {
     let mut backoff = Backoff::with_seed(ReconnectPolicy::default(), 7);
     for attempt in 0..12u32 {
@@ -244,7 +239,6 @@ fn backoff_growth_jitter_and_conflict_classification() {
     );
 }
 
-#[tokio::test(start_paused = true)]
 async fn a_stable_connection_resets_the_backoff() {
     let mut backoff = Backoff::with_seed(ReconnectPolicy::default(), 1);
     for _ in 0..6 {
@@ -289,7 +283,6 @@ async fn next(open: &mut ChunkTransport) -> Option<Result<Chunk, TransportError>
     timeout(5 * SECOND, open.next()).await.unwrap()
 }
 
-#[tokio::test]
 async fn binding_selection_pinned_and_auto_cache() {
     let relay = Relay::start(support::relay_config()).await;
 
@@ -311,7 +304,6 @@ async fn binding_selection_pinned_and_auto_cache() {
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn offline_open_and_unknown_accept_errors_on_both_bindings() {
     let relay = Relay::start(support::relay_config()).await;
     for transport in [Transport::Grpc, Transport::Ws] {
@@ -344,7 +336,6 @@ async fn offline_open_and_unknown_accept_errors_on_both_bindings() {
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn a_wrong_prefix_is_reported_as_such_on_both_bindings() {
     let relay = Relay::start(support::relay_config().path_prefix("/relay").unwrap()).await;
     let address =
@@ -368,7 +359,6 @@ async fn a_wrong_prefix_is_reported_as_such_on_both_bindings() {
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn tls_untrusted_cert_and_unreadable_ca_errors() {
     let bad_ca_addr = RelayAddress::new(true, "localhost", Some(1), "").unwrap();
     let error = RelayClient::new(
@@ -392,7 +382,6 @@ async fn tls_untrusted_cert_and_unreadable_ca_errors() {
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn stream_close_delivery_and_unclosed_drop_abort_on_both_bindings() {
     use hya_backend::relay_net::client::register_host;
     use hya_backend::relay_net::proto::proxy_to_host;
@@ -501,7 +490,6 @@ async fn stream_close_delivery_and_unclosed_drop_abort_on_both_bindings() {
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn only_link_holders_get_past_the_proxy_on_both_bindings() {
     use hya_backend::relay_net::keys::Psk;
     use hya_backend::relay_net::link::RelayLink;
@@ -540,7 +528,6 @@ async fn only_link_holders_get_past_the_proxy_on_both_bindings() {
     relay.stop().await;
 }
 
-#[tokio::test]
 async fn the_client_refuses_oversized_relay_messages_on_both_bindings() {
     use hya_backend::relay_net::client::{MAX_CLIENT_MESSAGE_SIZE, register_host};
     use hya_backend::relay_net::proto::proxy_to_host;
@@ -589,4 +576,33 @@ async fn the_client_refuses_oversized_relay_messages_on_both_bindings() {
         assert!(matches!(item, Some(Err(_)) | None), "{transport}: {item:?}");
     }
     relay.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_heartbeats_and_backoff_timers() {
+    heartbeat_probing_suppression_one_way_upload_and_peer_probes().await;
+    heartbeat_dead_peer_detection_and_configuration().await;
+    heartbeat_half_close_and_failed_pong_resilience().await;
+    queued_frames_are_delivered_after_drop().await;
+    backoff_growth_jitter_and_conflict_classification();
+    a_stable_connection_resets_the_backoff().await;
+}
+
+#[tokio::test]
+async fn client_binding_selection_prefix_and_tls() {
+    binding_selection_pinned_and_auto_cache().await;
+    a_wrong_prefix_is_reported_as_such_on_both_bindings().await;
+    tls_untrusted_cert_and_unreadable_ca_errors().await;
+}
+
+#[tokio::test]
+async fn client_errors_and_link_token_gating() {
+    offline_open_and_unknown_accept_errors_on_both_bindings().await;
+    only_link_holders_get_past_the_proxy_on_both_bindings().await;
+}
+
+#[tokio::test]
+async fn client_close_abort_and_oversized_limits() {
+    stream_close_delivery_and_unclosed_drop_abort_on_both_bindings().await;
+    the_client_refuses_oversized_relay_messages_on_both_bindings().await;
 }

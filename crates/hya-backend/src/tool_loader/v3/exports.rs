@@ -60,22 +60,12 @@ impl<T> LazyTarget<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Stateful Reducer
-// ---------------------------------------------------------------------------
-
 impl LoadedV3 {
     /// Bind this generation's reducer descriptor to the store interface.
     pub fn stateful_reducer(&self) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
-        let Some((h, descriptor)) = parse_reducer_desc(&self.description)? else {
-            return Ok(None);
-        };
-        let target = LazyTarget::eager(ReducerCalls::new(self, h));
-        Ok(Some(Arc::new(NativeReducer {
-            descriptor,
-            handle: h,
-            target,
-        })))
+        make_reducer(&self.description, |h| {
+            LazyTarget::eager(ReducerCalls::new(self, h))
+        })
     }
 }
 
@@ -84,19 +74,13 @@ pub fn stateful_reducer_lazy(
     description: &DescribeResponse,
     loader: Arc<dyn LazyV3Loader>,
 ) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
-    let Some((handle, descriptor)) = parse_reducer_desc(description)? else {
-        return Ok(None);
-    };
-    Ok(Some(Arc::new(NativeReducer {
-        descriptor,
-        handle,
-        target: LazyTarget::lazy(loader),
-    })))
+    make_reducer(description, |_| LazyTarget::lazy(loader))
 }
 
-fn parse_reducer_desc(
+fn make_reducer(
     desc: &DescribeResponse,
-) -> Result<Option<(u64, b::ReducerRegistration)>, StoreError> {
+    target: impl FnOnce(u64) -> LazyTarget<Arc<ReducerCalls>>,
+) -> Result<Option<Arc<dyn StatefulReducer>>, StoreError> {
     let mut it = desc
         .registrations
         .iter()
@@ -104,7 +88,7 @@ fn parse_reducer_desc(
             Some(Descriptor::Reducer(d)) => Some((e.handle, d)),
             _ => None,
         });
-    let Some((h, d)) = it.next() else {
+    let Some((handle, d)) = it.next() else {
         return Ok(None);
     };
     let b = &desc.bundle_id;
@@ -117,7 +101,11 @@ fn parse_reducer_desc(
             "{b}: invalid reducer registration"
         )));
     }
-    Ok(Some((h, d.clone())))
+    Ok(Some(Arc::new(NativeReducer {
+        descriptor: d.clone(),
+        handle,
+        target: target(handle),
+    })))
 }
 
 struct NativeReducer {

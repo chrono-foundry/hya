@@ -176,7 +176,6 @@ async fn send_body(app: &axum::Router, method: Method, uri: &str, body: Body) ->
     }
 }
 
-#[tokio::test]
 async fn bundle_apis_list_session_and_global_passthrough_all_methods() {
     let app = router(bundle_api_state().await);
     let listed = ok_get(&app, "/v2/bundle-apis").await;
@@ -266,7 +265,6 @@ async fn bundle_apis_list_session_and_global_passthrough_all_methods() {
     );
 }
 
-#[tokio::test]
 async fn bundle_api_host_errors_and_grpc_invocation() {
     let state = bundle_api_state().await;
     let app = router(state.clone());
@@ -454,7 +452,6 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
     );
 }
 
-#[tokio::test]
 async fn bundle_apis_dispatch_uniformly_over_http_and_grpc() {
     const NATIVE_BUNDLE: &str = "hya/server-tests-native-api-test";
     const NATIVE_SEG: &str = "hya%2Fserver-tests-native-api-test";
@@ -591,7 +588,6 @@ fn write_rel(dir: &std::path::Path, rel: &str, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-#[tokio::test]
 async fn skill_listing_reports_diagnostics_and_manual_only_skills() {
     let app = skill_app().await;
     let dir = support::tempdir("skill-diagnostics");
@@ -636,7 +632,6 @@ async fn skill_listing_reports_diagnostics_and_manual_only_skills() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
 async fn session_lists_and_expands_agent_bundle_skills() {
     let app = skill_app().await;
     let dir = support::tempdir("skill-session");
@@ -699,4 +694,18 @@ async fn session_lists_and_expands_agent_bundle_skills() {
         StatusCode::NOT_FOUND
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn v2_bundles_and_skills_suite_1() {
+    bundle_apis_list_session_and_global_passthrough_all_methods().await;
+    bundle_api_host_errors_and_grpc_invocation().await;
+    bundle_apis_dispatch_uniformly_over_http_and_grpc().await;
+}
+
+#[tokio::test]
+async fn v2_bundles_and_skills_suite_2() {
+    skill_listing_reports_diagnostics_and_manual_only_skills().await;
+    session_lists_and_expands_agent_bundle_skills().await;
 }

@@ -9,6 +9,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::common::{
+    BackendExt as _, E2eEnv, E2eEnvBuilder, EnvExt as _, FakeExt as _, fake_requests_from,
+    text_step, tool_step, unique_temp_dir,
+};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
@@ -16,7 +20,6 @@ use axum::{Json, Router};
 use hya_api::v2 as pb;
 use hya_backend::bundle::BundleSource;
 use hya_backend::bundle_tooling::write_public_package;
-use hya_e2e::{E2eEnv, E2eEnvBuilder, fake_requests_from, text_step, tool_step, unique_temp_dir};
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
 
@@ -77,8 +80,14 @@ fn uninstall_bundle(env: &E2eEnv, id: &str) {
     );
 }
 
-/// T2.26 — `hya-extra/zvec-grep` MCP tool + `hya-extra/scout` subagent bundle via fake `zg`.
+/// T2.26–T2.28, T2.30, T2.50–T2.52 — extra bundles and Code Mode modes.
 #[tokio::test]
+async fn extras_and_code_mode() {
+    extra_zvec_grep_and_scout_bundles().await;
+    extra_jev_router_model_fallback_and_token_summary().await;
+    code_mode_only_with_tools_and_default().await;
+}
+
 async fn extra_zvec_grep_and_scout_bundles() {
     const FAKE_ZG: &str = r#"#!/usr/bin/env python3
 import json, sys
@@ -236,7 +245,7 @@ async fn create_session_with_model(env: &E2eEnv, model: &str) -> SessionId {
     let resp = env
         .client
         .create_session(&pb::CreateSessionRequest {
-            agent: env.agent.clone(),
+            agent: "hya-bare".into(),
             model: model.to_string(),
             workdir: Some(env.backend.workdir_str()),
             ..Default::default()
@@ -248,9 +257,6 @@ async fn create_session_with_model(env: &E2eEnv, model: &str) -> SessionId {
         .expect("session id")
 }
 
-/// T2.27 (`hya-extra/jev-model-router`), T2.28 (`hya-extra/model-fallback`),
-/// and T2.30 (`hya-extra/token-summary`) on one booted backend.
-#[tokio::test]
 async fn extra_jev_router_model_fallback_and_token_summary() {
     const JEV_KEY: &str = "e2e-jev-key";
     let tmp = TempDir::new("extra-bun-bundles");
@@ -267,7 +273,7 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
         .expect("e2e env");
 
     // --- Phase A: T2.27 hya-extra/jev-model-router ---
-    let jev_cfg_dir = env.backend.xdg_config_home.join("hya/bundles/hya-extra");
+    let jev_cfg_dir = env.backend.xdg_config_home().join("hya/bundles/hya-extra");
     std::fs::create_dir_all(&jev_cfg_dir).unwrap();
     std::fs::write(
         jev_cfg_dir.join("jev-model-router.toml"),
@@ -341,7 +347,7 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
     uninstall_bundle(&env, "hya-extra/jev-model-router");
 
     // --- Phase B: T2.28 hya-extra/model-fallback ---
-    let fb_cfg_dir = env.backend.xdg_config_home.join("hya/bundles/hya-extra");
+    let fb_cfg_dir = env.backend.xdg_config_home().join("hya/bundles/hya-extra");
     std::fs::create_dir_all(&fb_cfg_dir).unwrap();
     std::fs::write(
         fb_cfg_dir.join("model-fallback.toml"),
@@ -391,7 +397,7 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
     install_extra(&env, tmp.path(), "token-summary");
 
     let s_ts = env.create_session().await.unwrap();
-    let child = env.create_child_session(s_ts, &env.agent).await.unwrap();
+    let child = env.create_child_session(s_ts, "hya-bare").await.unwrap();
     let child_turn = env.prompt(child, CHILD_PROMPT).await.unwrap();
     assert_eq!(child_turn.state, pb::TurnState::Finished as i32);
 
@@ -445,8 +451,6 @@ async fn extra_jev_router_model_fallback_and_token_summary() {
     );
 }
 
-/// T2.50 (`only`), T2.51 (`with_tools`), T2.52 (default `normal`) on one `E2eEnv` via `reopen()`.
-#[tokio::test]
 async fn code_mode_only_with_tools_and_default() {
     const TOOL: &str = "code-mode__run";
     const MARKER: &str = "CODE_MODE_FILE_MARKER";
@@ -471,7 +475,7 @@ async fn code_mode_only_with_tools_and_default() {
         .build()
         .await
         .expect("e2e env");
-    let config_path = env.backend.xdg_config_home.join("hya/config.toml");
+    let config_path = env.backend.xdg_config_home().join("hya/config.toml");
 
     // 1. T2.50: `only` mode.
     let before = env.fake.requests().unwrap().len();

@@ -135,7 +135,6 @@ async fn provider_state() -> AppState {
 
 /// Catalog reads, validation, and the model probe; the mutations against a
 /// real provider manager are in `tests/app/provider_control.rs`.
-#[tokio::test]
 async fn providers_models_validation_and_test_probe() {
     let app = router(provider_state().await);
 
@@ -304,7 +303,6 @@ async fn providers_models_validation_and_test_probe() {
     }
 }
 
-#[tokio::test]
 async fn provider_rpcs_match_between_http_and_grpc() {
     let state = provider_state().await;
     let app = router(state.clone());
@@ -397,7 +395,6 @@ async fn agent_models_app(claimed: bool, config: &std::path::Path) -> axum::Rout
     )
 }
 
-#[tokio::test]
 async fn agent_models_crud_config_body_scope_and_error_codes() {
     let dir = support::tempdir("agent-models");
     let config = dir.join("config.toml");
@@ -576,7 +573,6 @@ impl Provider for EffortProvider {
     }
 }
 
-#[tokio::test]
 async fn reasoning_effort_variants_and_session_info_effort_sources() {
     let dir = support::tempdir("effort").canonicalize().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -694,7 +690,6 @@ impl Provider for EchoAttributionProvider {
     }
 }
 
-#[tokio::test]
 async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_override() {
     let runtime = support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default()));
     runtime.publish_agent_model_configuration(AgentModelConfiguration {
@@ -789,4 +784,18 @@ async fn message_attribution_reports_per_turn_agent_model_times_and_explicit_ove
         (&started["message"], &started["agent"], &started["model"]),
         (&assistants[1]["id"], &json!("plan"), &json!("fake/beta"))
     );
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn v2_providers_and_agents_suite_1() {
+    providers_models_validation_and_test_probe().await;
+    provider_rpcs_match_between_http_and_grpc().await;
+    agent_models_crud_config_body_scope_and_error_codes().await;
+}
+
+#[tokio::test]
+async fn v2_providers_and_agents_suite_2() {
+    reasoning_effort_variants_and_session_info_effort_sources().await;
+    message_attribution_reports_per_turn_agent_model_times_and_explicit_override().await;
 }

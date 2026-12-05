@@ -1,12 +1,9 @@
-//! Bridges `permission.ask` onto `crate::tool::PermissionInterceptor`: the first
-//! plugin that returns a non-`defer` answer decides; all-defer falls through to
-//! the host's normal user-ask flow (`None`).
-
 use std::sync::Arc;
 
 use crate::tool::{Action, Decision, PermissionInterceptor, Resource};
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::SessionId;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::plugin::host::PluginHost;
@@ -14,140 +11,79 @@ use crate::plugin::messages::{
     HookName, PermissionApproveParams, PermissionAskParams, PermissionOutcomeWire, WireResource,
 };
 
-const PERMISSION_BRIDGE_SEMANTIC_IDENTITY_DOMAIN_V1: &[u8] =
-    b"hya.plugin.permission-bridge.semantic-identity/v1";
+const IDENTITY_DOMAIN_V1: &[u8] = b"hya.plugin.permission-bridge.semantic-identity/v1";
 
-/// `PermissionInterceptor` that asks each loaded plugin's `permission.ask` hook.
-///
-/// The first non-`defer` outcome decides; if every plugin defers (or none handle
-/// the hook), the interceptor returns `None` so the host can fall through to
-/// the normal user-ask path.
-pub struct PermissionBridge {
-    host: Arc<PluginHost>,
-}
-
+pub struct PermissionBridge(Arc<PluginHost>);
 impl PermissionBridge {
-    /// Create a bridge over a shared [`PluginHost`].
     #[must_use]
     pub fn new(host: Arc<PluginHost>) -> Self {
-        Self { host }
+        Self(host)
     }
 }
 
 impl PermissionInterceptor for PermissionBridge {
     fn semantic_identity_v1(&self) -> Option<[u8; 32]> {
-        self.host.permission_semantic_identity_v1()
+        self.0.permission_semantic_identity_v1()
     }
-
     fn intercept<'a>(
         &'a self,
         session: Option<SessionId>,
         action: Action,
         resource: &'a Resource,
     ) -> BoxFuture<'a, Option<Decision>> {
-        Box::pin(async move { self.host.permission_ask(session, action, resource).await })
+        Box::pin(async move { self.0.permission_ask(session, action, resource).await })
     }
 }
 
 impl PluginHost {
-    /// Hash the ordered declarations that participate in permission interception.
     #[must_use]
     pub fn permission_semantic_identity_v1(&self) -> Option<[u8; 32]> {
-        let prepared = self.prepared_plugins();
-        let participants = self
+        let ps: Vec<_> = self
             .plugins()
             .iter()
-            .zip(prepared.iter())
-            .filter_map(|(conn, plugin)| conn.has_hook(HookName::PermissionAsk).then_some(plugin))
-            .collect::<Vec<_>>();
-
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(PERMISSION_BRIDGE_SEMANTIC_IDENTITY_DOMAIN_V1);
-        bytes.push(1); // participant count field
-        append_identity_count(&mut bytes, participants.len())?;
-
-        for plugin in participants {
-            bytes.push(1); // participant record
-            bytes.push(1); // stable plugin ID field
-            append_identity_bytes(&mut bytes, plugin.id().as_bytes())?;
-            bytes.push(2); // canonical declaration field
-            append_identity_bytes(&mut bytes, plugin.canonical_declaration())?;
+            .filter(|c| c.has_hook(HookName::PermissionAsk))
+            .collect();
+        let mut b = Vec::from(IDENTITY_DOMAIN_V1);
+        b.push(1);
+        b.extend_from_slice(&u64::try_from(ps.len()).ok()?.to_be_bytes());
+        for p in ps {
+            for (tag, data) in [(1u8, p.id().as_bytes()), (2u8, p.canonical_declaration())] {
+                if tag == 1 {
+                    b.push(1);
+                }
+                b.push(tag);
+                b.extend_from_slice(&u64::try_from(data.len()).ok()?.to_be_bytes());
+                b.extend_from_slice(data);
+            }
         }
-
-        Some(Sha256::digest(bytes).into())
+        Some(Sha256::digest(b).into())
     }
 
-    /// Walk plugins in load order and return the first non-defer permission decision.
-    ///
-    /// Plugins without a registered `permission.ask` hook are skipped. Serialize
-    /// or RPC failures are logged and treated as continue-to-next-plugin.
     pub async fn permission_ask(
         &self,
         session: Option<SessionId>,
         action: Action,
         resource: &Resource,
     ) -> Option<Decision> {
-        for conn in self.plugins() {
-            if !conn.has_hook(HookName::PermissionAsk) {
-                continue;
-            }
-            let params = PermissionAskParams {
+        self.ask_perm(
+            HookName::PermissionAsk,
+            &PermissionAskParams {
                 session,
-                action: action.clone(),
+                action,
                 resource: resource.into(),
-            };
-            let value = match serde_json::to_value(&params) {
-                Ok(value) => value,
-                Err(error) => {
-                    tracing::warn!(%error, plugin = %conn.id, "permission.ask serialize failed");
-                    continue;
-                }
-            };
-            let Ok(reply) = conn.call_hook_value(HookName::PermissionAsk, value).await else {
-                continue;
-            };
-            match serde_json::from_value::<PermissionOutcomeWire>(reply) {
-                Ok(PermissionOutcomeWire::AllowOnce) => return Some(Decision::AllowOnce),
-                Ok(PermissionOutcomeWire::AllowAlways) => return Some(Decision::AllowAlways),
-                Ok(PermissionOutcomeWire::Reject { feedback }) => {
-                    return Some(Decision::Reject { feedback });
-                }
-                Ok(PermissionOutcomeWire::Defer) | Err(_) => continue,
-            }
-        }
-        None
+            },
+        )
+        .await
     }
-}
-
-impl PluginHost {
-    /// Ask the loaded plugins' `permission.approve` hooks in load order and
-    /// return the first non-defer decision.
-    ///
-    /// The engine calls this only on the host of the bundle that declared the
-    /// active session permission mode. Plugins without the hook are skipped;
-    /// `defer`, RPC failures, timeouts, and malformed replies continue, so an
-    /// all-defer result (`None`) falls through to the user ask.
     pub async fn permission_approve(&self, params: PermissionApproveParams) -> Option<Decision> {
-        let value = match serde_json::to_value(&params) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(%error, "permission.approve serialize failed");
-                return None;
-            }
-        };
-        for conn in self.plugins() {
-            if !conn.has_hook(HookName::PermissionApprove) {
+        self.ask_perm(HookName::PermissionApprove, &params).await
+    }
+
+    async fn ask_perm(&self, hook: HookName, params: &impl Serialize) -> Option<Decision> {
+        let val = serde_json::to_value(params).ok()?;
+        for c in self.plugins().iter().filter(|c| c.has_hook(hook)) {
+            let Ok(reply) = c.call_hook_value(hook, val.clone()).await else {
                 continue;
-            }
-            let reply = match conn
-                .call_hook_value(HookName::PermissionApprove, value.clone())
-                .await
-            {
-                Ok(reply) => reply,
-                Err(error) => {
-                    tracing::warn!(%error, plugin = %conn.id, "permission.approve failed; asking the user");
-                    continue;
-                }
             };
             match serde_json::from_value::<PermissionOutcomeWire>(reply) {
                 Ok(PermissionOutcomeWire::AllowOnce) => return Some(Decision::AllowOnce),
@@ -155,57 +91,25 @@ impl PluginHost {
                 Ok(PermissionOutcomeWire::Reject { feedback }) => {
                     return Some(Decision::Reject { feedback });
                 }
-                Ok(PermissionOutcomeWire::Defer) => continue,
-                Err(error) => {
-                    tracing::warn!(%error, plugin = %conn.id, "permission.approve reply malformed; asking the user");
-                    continue;
-                }
+                Ok(PermissionOutcomeWire::Defer) | Err(_) => {}
             }
         }
         None
     }
-}
-
-fn append_identity_count(bytes: &mut Vec<u8>, count: usize) -> Option<()> {
-    let count = u64::try_from(count).ok()?;
-    bytes.extend_from_slice(&count.to_be_bytes());
-    Some(())
-}
-
-fn append_identity_bytes(bytes: &mut Vec<u8>, value: &[u8]) -> Option<()> {
-    append_identity_count(bytes, value.len())?;
-    bytes.extend_from_slice(value);
-    Some(())
 }
 
 impl From<&Resource> for WireResource {
-    fn from(resource: &Resource) -> Self {
-        match resource {
-            Resource::Tool(value) => WireResource::Tool {
-                value: value.clone(),
-            },
-            Resource::Path(value) => WireResource::Path {
-                value: value.clone(),
-            },
-            Resource::Glob(value) => WireResource::Glob {
-                value: value.clone(),
-            },
-            Resource::Command(value) => WireResource::Command {
-                value: value.clone(),
-            },
-            Resource::Agent(value) => WireResource::Agent {
-                value: value.clone(),
-            },
-            Resource::Url(value) => WireResource::Url {
-                value: value.clone(),
-            },
-            Resource::WebSearch(value) => WireResource::WebSearch {
-                value: value.clone(),
-            },
-            Resource::Skill(value) => WireResource::Skill {
-                value: value.clone(),
-            },
-            Resource::Any => WireResource::Any,
+    fn from(r: &Resource) -> Self {
+        match r {
+            Resource::Tool(s) => Self::Tool { value: s.clone() },
+            Resource::Path(s) => Self::Path { value: s.clone() },
+            Resource::Glob(s) => Self::Glob { value: s.clone() },
+            Resource::Command(s) => Self::Command { value: s.clone() },
+            Resource::Agent(s) => Self::Agent { value: s.clone() },
+            Resource::Url(s) => Self::Url { value: s.clone() },
+            Resource::WebSearch(s) => Self::WebSearch { value: s.clone() },
+            Resource::Skill(s) => Self::Skill { value: s.clone() },
+            Resource::Any => Self::Any,
         }
     }
 }

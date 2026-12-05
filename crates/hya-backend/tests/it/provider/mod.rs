@@ -2,6 +2,7 @@
 
 mod catalog;
 mod conformance;
+mod helpers;
 mod http_headers;
 mod kinds;
 mod perf_sse;

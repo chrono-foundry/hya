@@ -1,100 +1,39 @@
-use std::collections::HashMap;
-use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-
-use crate::tool::path::{absolutize, normalize};
-use crate::tool::permission_batch::{ShellCommand, Subject, Target};
-use crate::tool::project_scope::{Unresolved, resolve_path};
-
-use super::{
-    Action, Invocation, InvocationDecision, Mode, PermissionModel, Resource, glob_match,
-    grant_directory,
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    ffi::OsString,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
 };
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-/// Whether a project's local configuration may be loaded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProjectTrust {
-    /// Refuse to open the project.
-    None,
-    /// Open without project-local configuration or skills.
-    Limited,
-    /// Load project-local configuration and skills.
-    All,
-}
+use super::{
+    Action, Invocation, InvocationDecision, Mode, PermissionModel, PermissionTarget, Resource,
+    glob_match, grant_directory,
+};
+use crate::tool::{
+    path::{absolutize, normalize},
+    project_scope::{Unresolved, resolve_path},
+};
 
-impl ProjectTrust {
-    /// Parse the lowercase configuration label.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "none" => Some(Self::None),
-            "limited" => Some(Self::Limited),
-            "all" => Some(Self::All),
-            _ => None,
-        }
-    }
-
-    /// Lowercase configuration label.
-    #[must_use]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Limited => "limited",
-            Self::All => "all",
-        }
-    }
-}
-
-impl std::fmt::Display for ProjectTrust {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// A recorded trust decision, or an undecided project that needs user input.
+pub(crate) type PathResolver<'a> = dyn FnMut(&Path) -> Result<PathBuf, Unresolved> + 'a;
 pub type ProjectTrustStatus = Option<ProjectTrust>;
 
-/// User-authored lists of Claude Code-style permission rules.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PermissionRuleSpec {
-    /// Fallback mode after configured rules.
-    pub default_mode: PermissionModel,
-    /// Let bypass ignore explicit deny entries.
-    pub bypass_ignores_deny: bool,
-    /// Denials evaluated first.
-    pub deny: Vec<String>,
-    /// Prompts evaluated before allows.
-    pub ask: Vec<String>,
-    /// Grants evaluated before the fallback mode.
-    pub allow: Vec<String>,
-    /// Absolute directories trusted for external-directory checks.
-    pub additional_directories: Vec<PathBuf>,
-    /// Effective trust of the bound Project roots.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_trust: Option<ProjectTrust>,
-}
+str_enum! { #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")] pub enum ProjectTrust { None => "none", Limited => "limited", All => "all" } }
 
-/// An invalid entry in a permission policy.
 #[derive(Debug, thiserror::Error)]
 pub enum PermissionRuleError {
-    /// A rule has invalid syntax or a selector unsupported by its tool.
     #[error("invalid permission rule {0:?}: {1}")]
     Syntax(String, &'static str),
-    /// A Bash regex failed to compile.
     #[error("invalid Bash regex in {0:?}: {1}")]
     Regex(String, #[source] regex::Error),
-    /// Additional directories must be absolute and resolvable.
     #[error("invalid additional directory {0:?}: {1}")]
     Directory(PathBuf, #[source] std::io::Error),
 }
-
 #[derive(Clone, Debug)]
-enum Pattern {
+pub(crate) enum Pattern {
     Any,
     Glob(Glob),
     Regex(Regex),
@@ -105,109 +44,149 @@ enum Pattern {
         canonical: Option<PathBuf>,
     },
 }
+pub(crate) enum Target {
+    Shell(ShellCommand),
+    Paths {
+        spellings: Vec<(bool, String)>,
+        canonical: Result<PathBuf, Unresolved>,
+    },
+    Text(String),
+    Url {
+        raw: String,
+        host: Option<String>,
+    },
+    Directory {
+        lexical: PathBuf,
+        canonical: Option<PathBuf>,
+    },
+    Unspecified,
+}
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PermissionRuleSpec {
+    pub default_mode: PermissionModel,
+    pub bypass_ignores_deny: bool,
+    pub deny: Vec<String>,
+    pub ask: Vec<String>,
+    pub allow: Vec<String>,
+    pub additional_directories: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_trust: Option<ProjectTrust>,
+}
 #[derive(Clone, Debug)]
-struct Glob {
-    pattern: String,
+pub(crate) struct Glob {
+    pub(crate) pattern: String,
     prefix_len: usize,
-    absolute: bool,
-    argument_prefix: Option<Box<Glob>>,
-    tab_arguments: Option<Box<Glob>>,
+    pub(crate) absolute: bool,
+    arg_prefix: bool,
+}
+#[derive(Clone, Debug)]
+pub struct ParsedRule {
+    pub(crate) selector: Arc<str>,
+    action: Action,
+    pub(crate) pattern: Pattern,
+}
+pub(crate) struct Subject {
+    pub(crate) action: Action,
+    pub(crate) target: Target,
+}
+pub(crate) struct ShellCommand {
+    pub(crate) full: String,
+    pub(crate) units: Vec<String>,
+    inner_units: Vec<String>,
+    requires_explicit_allow: bool,
+}
+#[derive(Clone, Debug)]
+pub struct PermissionPolicy {
+    pub(crate) spec: PermissionRuleSpec,
+    pub(crate) deny: RuleTier,
+    pub(crate) ask: RuleTier,
+    pub(crate) allow: RuleTier,
+    pub(crate) additional_directories: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for ProjectTrust {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl Glob {
-    fn new(pattern: &str, action: &Action) -> Self {
-        let pattern = if is_file_action(action) {
-            pattern.trim_start_matches("./")
+    fn new(pat: &str, a: &Action) -> Self {
+        let mut g = Self::plain(if is_file_action(a) {
+            pat.trim_start_matches("./")
         } else {
-            pattern
-        };
-        let mut glob = Self::plain(pattern);
-        if *action == Action::Bash
-            && let Some(prefix) = pattern.strip_suffix(" *")
-        {
-            glob.argument_prefix = Some(Box::new(Self::plain(prefix)));
-            glob.tab_arguments = Some(Box::new(Self::plain(&format!("{prefix}\t*"))));
-        }
-        glob
+            pat
+        });
+        g.arg_prefix = *a == Action::Bash && g.pattern.ends_with(" *");
+        g
     }
-
-    fn plain(pattern: &str) -> Self {
+    fn plain(p: &str) -> Self {
         Self {
-            pattern: pattern.to_owned(),
-            prefix_len: pattern.find('*').unwrap_or(pattern.len()),
-            absolute: Path::new(pattern).is_absolute(),
-            argument_prefix: None,
-            tab_arguments: None,
+            pattern: p.into(),
+            prefix_len: p.find('*').unwrap_or(p.len()),
+            absolute: Path::new(p).is_absolute(),
+            arg_prefix: false,
         }
     }
-
-    fn is_exact(&self) -> bool {
-        self.prefix_len == self.pattern.len()
+    getters! { pub(crate) fn is_exact -> bool: |s| s.prefix_len == s.pattern.len(); }
+    fn matches(&self, t: &str) -> bool {
+        match_glob(&self.pattern, self.prefix_len, t)
     }
-
-    fn matches(&self, target: &str) -> bool {
-        if self.is_exact() {
-            self.pattern == target
-        } else {
-            target.starts_with(&self.pattern[..self.prefix_len])
-                && glob_match(&self.pattern[self.prefix_len..], &target[self.prefix_len..])
+    fn matches_command(&self, c: &str) -> bool {
+        if self.matches(c) {
+            return true;
         }
-    }
-
-    fn matches_command(&self, command: &str) -> bool {
-        self.matches(command)
-            || self
-                .argument_prefix
-                .as_ref()
-                .is_some_and(|prefix| prefix.matches(command))
-            || self
-                .tab_arguments
-                .as_ref()
-                .is_some_and(|glob| glob.matches(command))
+        if !self.arg_prefix {
+            return false;
+        }
+        let pre = &self.pattern[..self.pattern.len() - 2];
+        let pl = pre.find('*').unwrap_or(pre.len());
+        match_glob(pre, pl, c)
+            || if pl == pre.len() {
+                c.starts_with(pre) && c.as_bytes().get(pre.len()) == Some(&b'\t')
+            } else {
+                glob_match(&format!("{pre}\t*"), c)
+            }
     }
 }
 
-/// Compiled Claude Code-style rule for a single tool or operation.
-#[derive(Clone, Debug)]
-pub struct ParsedRule {
-    selector: Arc<str>,
-    action: Action,
-    pattern: Pattern,
+fn match_glob(pat: &str, pl: usize, t: &str) -> bool {
+    if pl == pat.len() {
+        pat == t
+    } else {
+        t.starts_with(&pat[..pl]) && glob_match(&pat[pl..], &t[pl..])
+    }
 }
 
 impl ParsedRule {
-    /// Parse a bare tool name or a `Tool(pattern)` rule.
-    ///
-    /// # Errors
-    /// Returns an error for malformed syntax, invalid Bash regexes, or invalid directories.
     pub fn parse(rule: &str) -> Result<Self, PermissionRuleError> {
         let rule = rule.trim();
-        let invalid = |reason| PermissionRuleError::Syntax(rule.to_owned(), reason);
-        let (name, selector) = match rule.split_once('(') {
-            Some((name, tail)) => {
-                let selector = tail
-                    .strip_suffix(')')
-                    .map(str::trim)
-                    .filter(|selector| !selector.is_empty())
-                    .ok_or_else(|| {
-                        invalid("expected a nonempty pattern and closing parenthesis")
-                    })?;
-                (name.trim(), Some(selector))
-            }
+        let bad = |m| PermissionRuleError::Syntax(rule.into(), m);
+        let (name, sel) = match rule.split_once('(') {
+            Some((n, t)) => (
+                n.trim(),
+                Some(
+                    t.strip_suffix(')')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            bad("expected a nonempty pattern and closing parenthesis")
+                        })?,
+                ),
+            ),
             None => (rule, None),
         };
         if name.is_empty()
             || !name
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.*".contains(&byte))
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.*".contains(&b))
             || (name.contains('*') && !name.starts_with("mcp__"))
         {
-            return Err(invalid("invalid tool name"));
+            return Err(bad("invalid tool name"));
         }
-
-        let name_lower = name.to_ascii_lowercase();
-        let action = match name_lower.as_str() {
+        let action = match name.to_ascii_lowercase().as_str() {
             "bash" => Action::Bash,
             "read" => Action::Read,
             "edit" => Action::Edit,
@@ -218,56 +197,50 @@ impl ParsedRule {
             "skill" => Action::Skill,
             "externaldir" => Action::ExternalDirectory,
             "tool" => Action::Tool,
-            _ if name.starts_with("mcp__") => {
-                if selector.is_some() {
-                    return Err(invalid("use Mcp(pattern) for an MCP selector"));
-                }
-                return Ok(Self {
-                    selector: Arc::from(rule),
-                    action: Action::Mcp,
-                    pattern: Pattern::Glob(Glob::plain(name)),
-                });
-            }
             _ => {
-                if selector.is_some() {
-                    return Err(invalid("use Tool(pattern) for custom tool names"));
+                let mcp = name.starts_with("mcp__");
+                if sel.is_some() {
+                    return Err(bad(if mcp {
+                        "use Mcp(pattern) for an MCP selector"
+                    } else {
+                        "use Tool(pattern) for custom tool names"
+                    }));
                 }
                 return Ok(Self {
                     selector: Arc::from(rule),
-                    action: Action::Tool,
+                    action: if mcp { Action::Mcp } else { Action::Tool },
                     pattern: Pattern::Glob(Glob::plain(name)),
                 });
             }
         };
-        let pattern = match (&action, selector) {
-            (Action::ExternalDirectory, Some(path))
-                if clean_absolute(Path::new(path)) && !path.contains('*') =>
+        let pattern = match (&action, sel) {
+            (Action::ExternalDirectory, Some(p))
+                if clean_absolute(Path::new(p)) && !p.contains('*') =>
             {
-                let path = Path::new(path);
+                let path = Path::new(p);
                 Pattern::Directory {
-                    raw: path.to_owned(),
+                    raw: path.into(),
                     lexical: normalize(path),
                     canonical: resolve_path(path).ok(),
                 }
             }
             (Action::ExternalDirectory, _) => {
-                return Err(invalid("expected an exact absolute directory"));
+                return Err(bad("expected an exact absolute directory"));
             }
             (_, None) => Pattern::Any,
-            (Action::Bash, Some(regex)) if regex.starts_with("re:") => Pattern::Regex(
-                Regex::new(&regex[3..])
-                    .map_err(|error| PermissionRuleError::Regex(rule.to_owned(), error))?,
+            (Action::Bash, Some(re)) if re.starts_with("re:") => Pattern::Regex(
+                Regex::new(&re["re:".len()..])
+                    .map_err(|e| PermissionRuleError::Regex(rule.into(), e))?,
             ),
-            (Action::WebFetch, Some(domain)) if domain.starts_with("domain:") => {
-                let domain = &domain[7..];
-                let host = domain.strip_prefix("*.").unwrap_or(domain);
-                if !dns_name(host) {
-                    return Err(invalid("expected a DNS host or *.host after domain:"));
+            (Action::WebFetch, Some(d)) if d.starts_with("domain:") => {
+                let dom = &d["domain:".len()..];
+                if !dns_name(dom.strip_prefix("*.").unwrap_or(dom)) {
+                    return Err(bad("expected a DNS host or *.host after domain:"));
                 }
-                Pattern::Domain(domain.to_ascii_lowercase())
+                Pattern::Domain(dom.to_ascii_lowercase())
             }
-            (Action::Mcp, Some(pattern)) => Pattern::Glob(Glob::plain(&normalize_mcp(pattern))),
-            (_, Some(pattern)) => Pattern::Glob(Glob::new(pattern, &action)),
+            (Action::Mcp, Some(p)) => Pattern::Glob(Glob::plain(&normalize_mcp(p))),
+            (_, Some(p)) => Pattern::Glob(Glob::new(p, &action)),
         };
         Ok(Self {
             selector: Arc::from(rule),
@@ -275,148 +248,107 @@ impl ParsedRule {
             pattern,
         })
     }
-
-    /// Check whether a rule matches a resource or any of its resolved forms.
-    ///
-    /// For Bash this tests the full command and each shell unit. Compound
-    /// allows are evaluated across all configured rules by [`PermissionPolicy`].
-    #[must_use]
-    pub fn matches(&self, action: &Action, resource: &Resource, workdir: Option<&Path>) -> bool {
-        let subject = Subject::new(action.clone(), resource, workdir);
+    pub fn matches(&self, a: &Action, r: &Resource, wd: Option<&Path>) -> bool {
+        let sub = Subject::new(a.clone(), r, wd);
         if let Pattern::Directory { raw, lexical, .. } = &self.pattern {
-            let current = Self {
-                selector: self.selector.clone(),
-                action: self.action.clone(),
-                pattern: Pattern::Directory {
-                    raw: raw.clone(),
-                    lexical: lexical.clone(),
-                    canonical: canonical_path(raw),
-                },
-            };
-            return current.matches_subject(&subject);
+            return self.covers(&sub.action)
+                && matches!(
+                    &sub.target,
+                    Target::Directory { lexical: t, canonical: res }
+                        if t.is_absolute()
+                            && (t.starts_with(lexical)
+                                || resolve_path(raw)
+                                    .ok()
+                                    .as_ref()
+                                    .zip(res.as_ref())
+                                    .is_some_and(|(r, c)| c.starts_with(r)))
+                );
         }
-        self.matches_subject(&subject)
+        self.matches_subject(&sub)
     }
-
-    fn covers(&self, action: &Action) -> bool {
-        &self.action == action
-            || (self.action == Action::Read && *action == Action::Grep)
-            || (self.action == Action::Edit && action.as_str() == "write")
+    fn covers(&self, a: &Action) -> bool {
+        self.action == *a
+            || (self.action == Action::Read && *a == Action::Grep)
+            || (self.action == Action::Edit && a.as_str() == "write")
     }
-
-    fn matches_subject(&self, subject: &Subject) -> bool {
-        self.covers(&subject.action) && self.matches_target(&subject.target)
+    pub(crate) fn matches_subject(&self, s: &Subject) -> bool {
+        self.covers(&s.action) && self.matches_target(&s.target)
     }
-
     fn matches_target(&self, target: &Target) -> bool {
-        if let Target::Shell(shell) = target {
-            return shell.targets().any(|unit| self.matches_command(unit));
+        if let Target::Shell(sh) = target {
+            return sh.targets().any(|u| self.matches_command(u));
         }
         match (&self.pattern, target) {
             (Pattern::Any, _) => true,
-            (
-                Pattern::Glob(glob),
-                Target::Paths {
-                    spellings: paths, ..
-                },
-            ) => paths
+            (Pattern::Glob(g), Target::Paths { spellings, .. }) => spellings
                 .iter()
-                .any(|(absolute, path)| *absolute == glob.absolute && glob.matches(path)),
-            (Pattern::Glob(glob), Target::Text(target)) => glob.matches(target),
-            (Pattern::Glob(glob), Target::Url { raw, .. }) => glob.matches(raw),
-            (
-                Pattern::Domain(domain),
-                Target::Url {
-                    host: Some(host), ..
-                },
-            ) => {
-                if let Some(suffix) = domain.strip_prefix("*.") {
-                    host.strip_suffix(suffix)
-                        .is_some_and(|prefix| prefix.ends_with('.'))
-                } else {
-                    host == domain
-                }
+                .any(|(abs, p)| *abs == g.absolute && g.matches(p)),
+            (Pattern::Glob(g), Target::Text(t)) => g.matches(t),
+            (Pattern::Glob(g), Target::Url { raw, .. }) => g.matches(raw),
+            (Pattern::Domain(dom), Target::Url { host: Some(h), .. }) => {
+                dom.strip_prefix("*.").map_or_else(
+                    || h == dom,
+                    |suf| h.strip_suffix(suf).is_some_and(|pre| pre.ends_with('.')),
+                )
             }
             (
                 Pattern::Directory {
                     lexical, canonical, ..
                 },
                 Target::Directory {
-                    lexical: target,
-                    canonical: resolved,
+                    lexical: t,
+                    canonical: res,
                 },
             ) => {
-                target.is_absolute()
-                    && (target.starts_with(lexical)
+                t.is_absolute()
+                    && (t.starts_with(lexical)
                         || canonical
                             .as_ref()
-                            .zip(resolved.as_ref())
-                            .is_some_and(|(rule, target)| target.starts_with(rule)))
+                            .zip(res.as_ref())
+                            .is_some_and(|(r, c)| c.starts_with(r)))
             }
             _ => false,
         }
     }
-
-    fn matches_command(&self, command: &str) -> bool {
+    fn matches_command(&self, c: &str) -> bool {
         self.action == Action::Bash
             && match &self.pattern {
                 Pattern::Any => true,
-                Pattern::Glob(glob) => glob.matches_command(command),
-                Pattern::Regex(regex) => regex.is_match(command),
+                Pattern::Glob(g) => g.matches_command(c),
+                Pattern::Regex(re) => re.is_match(c),
                 _ => false,
             }
     }
-
-    fn explicitly_allows_command(&self, command: &str) -> bool {
+    fn explicitly_allows_command(&self, c: &str) -> bool {
         self.action == Action::Bash
             && match &self.pattern {
-                Pattern::Glob(glob) => glob.is_exact() && glob.pattern == command,
-                Pattern::Regex(regex) => regex.is_match(command),
+                Pattern::Glob(g) => g.is_exact() && g.pattern == c,
+                Pattern::Regex(re) => re.is_match(c),
                 _ => false,
             }
     }
-}
-
-type PathResolver<'a> = dyn FnMut(&Path) -> Result<PathBuf, Unresolved> + 'a;
-
-fn resolve_once(
-    paths: &mut HashMap<OsString, Result<PathBuf, Unresolved>>,
-    path: &Path,
-    canonical: &dyn Fn(&Path) -> Result<PathBuf, Unresolved>,
-) -> Result<PathBuf, Unresolved> {
-    if let Some(resolved) = paths.get(path.as_os_str()) {
-        return resolved.clone();
-    }
-    let resolved = canonical(path);
-    paths.insert(path.as_os_str().to_owned(), resolved.clone());
-    resolved
-}
-
-fn canonical_path(path: &Path) -> Option<PathBuf> {
-    resolve_path(path).ok()
 }
 
 impl Subject {
-    fn new(action: Action, resource: &Resource, workdir: Option<&Path>) -> Self {
-        Self::resolve(action, resource, workdir, &mut resolve_path)
+    fn new(a: Action, r: &Resource, wd: Option<&Path>) -> Self {
+        Self::resolve(a, r, wd, &mut resolve_path)
     }
-
-    fn resolve(
+    pub(crate) fn resolve(
         action: Action,
         resource: &Resource,
-        workdir: Option<&Path>,
+        wd: Option<&Path>,
         resolve: &mut PathResolver<'_>,
     ) -> Self {
         let target = match (&action, resource) {
-            (Action::Bash, Resource::Command(command)) => Target::Shell(ShellCommand::new(command)),
-            (_, Resource::Path(path)) if is_file_action(&action) => {
-                path_candidates(Path::new(path), workdir, resolve)
+            (Action::Bash, Resource::Command(c)) => Target::Shell(ShellCommand::new(c)),
+            (_, Resource::Path(p)) if is_file_action(&action) => {
+                path_candidates(Path::new(p), wd, resolve)
             }
             (Action::ExternalDirectory, _) => {
-                let path = PathBuf::from(grant_directory(&resource.pattern()));
+                let p = PathBuf::from(grant_directory(&resource.pattern()));
                 Target::Directory {
-                    lexical: normalize(&path),
-                    canonical: path.is_absolute().then(|| resolve(&path).ok()).flatten(),
+                    lexical: normalize(&p),
+                    canonical: p.is_absolute().then(|| resolve(&p).ok()).flatten(),
                 }
             }
             (Action::Mcp, _) => Target::Text(normalize_mcp(&resource.pattern())),
@@ -425,7 +357,6 @@ impl Subject {
                 let host = http_host(&raw).map(str::to_ascii_lowercase);
                 Target::Url { raw, host }
             }
-            // A grep query is not a file path.
             _ if is_file_action(&action) => Target::Unspecified,
             _ => Target::Text(resource.pattern()),
         };
@@ -433,98 +364,86 @@ impl Subject {
     }
 }
 
-fn is_file_action(action: &Action) -> bool {
-    matches!(
-        action,
-        Action::Read | Action::Grep | Action::Glob | Action::Edit
-    ) || action.as_str() == "write"
+pub(crate) fn is_file_action(a: &Action) -> bool {
+    matches!(a, Action::Read | Action::Grep | Action::Glob | Action::Edit) || a.as_str() == "write"
 }
 
-fn clean_absolute(path: &Path) -> bool {
-    path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
+pub(crate) fn resolve_once(
+    paths: &mut HashMap<OsString, Result<PathBuf, Unresolved>>,
+    p: &Path,
+    can: &dyn Fn(&Path) -> Result<PathBuf, Unresolved>,
+) -> Result<PathBuf, Unresolved> {
+    if let Some(r) = paths.get(p.as_os_str()) {
+        return r.clone();
+    }
+    let r = can(p);
+    paths.insert(p.as_os_str().to_owned(), r.clone());
+    r
 }
 
-fn path_candidates(path: &Path, workdir: Option<&Path>, resolve: &mut PathResolver<'_>) -> Target {
-    let base = workdir.map(|path| {
-        if path.is_absolute() {
-            std::borrow::Cow::Borrowed(path)
+fn clean_absolute(p: &Path) -> bool {
+    p.is_absolute() && !p.components().any(|c| c == Component::ParentDir)
+}
+
+fn path_candidates(path: &Path, wd: Option<&Path>, resolve: &mut PathResolver<'_>) -> Target {
+    let base = wd.map(|w| {
+        if w.is_absolute() {
+            Cow::Borrowed(w)
         } else {
-            std::borrow::Cow::Owned(absolutize(path))
+            Cow::Owned(absolutize(w))
         }
     });
-    let absolute = match &base {
-        Some(base) => base.join(path),
-        None => absolutize(path),
-    };
-    let mut canonical = resolve(&absolute);
-    if let Some(base) = &base
-        && path.file_name() == Some(path.as_os_str())
-        && canonical.as_deref().ok().map(Path::as_os_str) == Some(absolute.as_os_str())
-        && resolve(base).as_deref().ok().map(Path::as_os_str) == Some(base.as_os_str())
-    {
-        return Target::Paths {
-            spellings: vec![
-                (false, path.to_string_lossy().into_owned()),
-                (
-                    true,
-                    absolute
-                        .into_os_string()
-                        .into_string()
-                        .unwrap_or_else(|raw| raw.to_string_lossy().into_owned()),
-                ),
-            ],
-            canonical,
-        };
-    }
-    let lexical = normalize(&absolute);
-    let mut spellings = Vec::with_capacity(4);
-    let mut push = |path: &Path| {
-        let candidate = (path.is_absolute(), path.to_string_lossy());
+    let absolute = base
+        .as_ref()
+        .map_or_else(|| absolutize(path), |b| b.join(path));
+    let (lexical, mut spellings) = (normalize(&absolute), Vec::with_capacity(4));
+    let mut push = |p: &Path| {
+        let (abs, txt) = (p.is_absolute(), p.to_string_lossy());
         if !spellings
             .iter()
-            .any(|(absolute, text)| *absolute == candidate.0 && text == candidate.1.as_ref())
+            .any(|(a, t)| *a == abs && t == txt.as_ref())
         {
-            spellings.push((candidate.0, candidate.1.into_owned()));
+            spellings.push((abs, txt.into_owned()));
         }
     };
-    if let Some(base) = &base {
-        let relative = if clean_absolute(base) {
-            lexical.strip_prefix(base.as_ref())
+    if let Some(b) = &base {
+        let rel = if clean_absolute(b) {
+            lexical.strip_prefix(b.as_ref())
         } else {
-            lexical.strip_prefix(normalize(base))
+            lexical.strip_prefix(normalize(b))
         };
-        if let Ok(relative) = relative {
-            push(relative);
+        if let Ok(r) = rel {
+            push(r);
         }
     } else if path.is_relative() {
         push(&normalize(path));
     }
     push(&lexical);
-    // Check the raw spelling and the lexical spelling used by file tools.
+    let mut canonical = resolve(&absolute);
     if lexical != absolute {
         if let Ok(raw) = &canonical {
-            if let Some(base) = &base
-                && let Ok(base) = resolve(base)
-                && let Ok(relative) = raw.strip_prefix(base)
+            if let Some(b) = &base
+                && let Ok(cb) = resolve(b)
+                && let Ok(r) = raw.strip_prefix(cb)
             {
-                push(relative);
+                push(r);
             }
             push(raw);
         }
         canonical = resolve(&lexical);
     }
-    if let Ok(canonical_path) = &canonical {
-        let canonical_base = match base {
-            Some(base) => resolve(&base).ok(),
+    if let Ok(cp) = &canonical {
+        let cbase = match base {
+            Some(b) => resolve(&b).ok(),
             None if path.is_relative() => std::env::current_dir().ok(),
             None => None,
         };
-        if let Some(base) = canonical_base
-            && let Ok(relative) = canonical_path.strip_prefix(base)
+        if let Some(b) = cbase
+            && let Ok(r) = cp.strip_prefix(b)
         {
-            push(relative);
+            push(r);
         }
-        push(canonical_path);
+        push(cp);
     }
     Target::Paths {
         spellings,
@@ -532,529 +451,336 @@ fn path_candidates(path: &Path, workdir: Option<&Path>, resolve: &mut PathResolv
     }
 }
 
-mod batch;
-mod snapshot;
-
-const MAX_SHELL_PARSE_DEPTH: usize = 32;
-
 impl ShellCommand {
-    fn new(command: &str) -> Self {
-        let full = command.trim();
-        let mut units = Vec::new();
-        let mut inner_units = Vec::new();
-        let mut requires_explicit_allow = false;
-        parse_shell_fragment(
-            full,
-            0,
-            &mut units,
-            &mut inner_units,
-            &mut requires_explicit_allow,
-            true,
-        );
+    fn new(cmd: &str) -> Self {
+        let full = cmd.trim();
+        let (mut units, mut inner_units, mut req) = (Vec::new(), Vec::new(), false);
+        parse_shell(full, 0, &mut units, &mut inner_units, &mut req, true);
         Self {
-            full: full.to_owned(),
+            full: full.into(),
             units,
             inner_units,
-            requires_explicit_allow,
+            requires_explicit_allow: req,
         }
     }
-
     fn targets(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.full.as_str())
             .chain(self.units.iter().map(String::as_str))
             .chain(self.inner_units.iter().map(String::as_str))
     }
-
     fn is_compound(&self) -> bool {
         self.requires_explicit_allow || self.units.len() > 1 || !self.inner_units.is_empty()
     }
-
     fn allowed_by(&self, rules: &[ParsedRule]) -> bool {
         rules
             .iter()
-            .any(|rule| rule.explicitly_allows_command(&self.full))
+            .any(|r| r.explicitly_allows_command(&self.full))
             || (!self.requires_explicit_allow
                 && !self.units.is_empty()
                 && self
                     .units
                     .iter()
-                    .all(|unit| rules.iter().any(|rule| rule.matches_command(unit))))
+                    .all(|u| rules.iter().any(|r| r.matches_command(u))))
+    }
+    pub(crate) fn group_prefix(&self) -> Option<String> {
+        if self.is_compound()
+            || self.units.as_slice() != [self.full.as_str()]
+            || self.full.contains([
+                '`', '$', '<', '>', '|', ';', '&', '\n', '\r', '\\', '\'', '"', '(', ')', '#', '*',
+                '?', '[', ']', '{', '}',
+            ])
+        {
+            return None;
+        }
+        let mut w = self.full.split_ascii_whitespace();
+        let exe = w.next().filter(|x| !x.contains('='))?;
+        let sub = w.next().filter(|x| {
+            x.starts_with(|c: char| c.is_ascii_alphabetic())
+                && x.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        });
+        Some(sub.map_or_else(|| format!("{exe} *"), |s| format!("{exe} {s} *")))
     }
 }
 
-fn parse_shell_fragment(
+fn step_shell_common<'a>(
+    s: &'a str,
+    i: &mut usize,
+    quote: &mut Option<u8>,
+    depth: usize,
+    mut on_sub: impl FnMut(&'a str),
+    req: Option<&mut bool>,
+) -> Option<bool> {
+    let bytes = s.as_bytes();
+    let (b, next) = (bytes[*i], bytes.get(*i + 1).copied());
+    if b == b'\\'
+        && *quote != Some(b'\'')
+        && (*quote != Some(b'"') || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
+    {
+        if let Some(r) = req {
+            *r |= next.is_none() || next == Some(b'\n');
+        }
+        *i += usize::from(next.is_some()) + 1;
+        return Some(false);
+    }
+    if let Some(q) = *quote {
+        if b == if q == b'$' { b'\'' } else { q } {
+            *quote = None;
+            *i += 1;
+        } else if q == b'"' && b == b'$' && next == Some(b'(') {
+            let (sub, a) = find_delim(s, *i + 2, b'(', b')', depth);
+            on_sub(sub);
+            *i = a;
+        } else if q == b'"' && b == b'\x60' {
+            let (sub, a) = find_backtick(s, *i + 1);
+            on_sub(sub);
+            *i = a;
+        } else {
+            *i += 1;
+        }
+        return Some(true);
+    }
+    match (b, next) {
+        (b'$', Some(b'\'')) => {
+            *quote = Some(b'$');
+            if let Some(r) = req {
+                *r = true;
+            }
+            *i += 2;
+            Some(false)
+        }
+        (b'\'' | b'"', _) => {
+            *quote = Some(b);
+            *i += 1;
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+fn parse_shell(
     input: &str,
     depth: usize,
     units: &mut Vec<String>,
-    inner_units: &mut Vec<String>,
-    requires_explicit_allow: &mut bool,
-    collect_top_units: bool,
+    inner: &mut Vec<String>,
+    req: &mut bool,
+    top: bool,
 ) {
     let full = input.trim();
     if full.is_empty() {
         return;
     }
-    if depth >= MAX_SHELL_PARSE_DEPTH {
-        *requires_explicit_allow = true;
-        record_shell_unit(full, units, inner_units, collect_top_units);
-        return;
+    if depth >= 32 {
+        *req = true;
+        return record_unit(full, units, inner, top);
     }
-    let bytes = full.as_bytes();
-    let mut start = 0;
-    let mut index = 0;
-    let mut quote = None;
-    let mut word_start = true;
-    while let Some(&byte) = bytes.get(index) {
-        let next = bytes.get(index + 1).copied();
-        if byte == b'\\'
-            && quote != Some(b'\'')
-            && (quote != Some(b'"') || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
-        {
-            *requires_explicit_allow |= next.is_none() || next == Some(b'\n');
-            index += if next.is_some() { 2 } else { 1 };
-            word_start = false;
-            continue;
-        }
-        if let Some(active) = quote {
-            if byte == if active == b'$' { b'\'' } else { active } {
-                quote = None;
-                index += 1;
-            } else if active == b'"' && byte == b'$' && next == Some(b'(') {
-                *requires_explicit_allow = true;
-                let (inner, after) = find_matching_paren(full, index + 2, depth + 1);
-                parse_shell_fragment(
-                    inner,
-                    depth + 1,
-                    units,
-                    inner_units,
-                    requires_explicit_allow,
-                    false,
-                );
-                index = after;
-            } else if active == b'"' && byte == b'\x60' {
-                *requires_explicit_allow = true;
-                let (inner, after) = find_matching_backtick(full, index + 1);
-                parse_shell_fragment(
-                    inner,
-                    depth + 1,
-                    units,
-                    inner_units,
-                    requires_explicit_allow,
-                    false,
-                );
-                index = after;
-            } else {
-                index += 1;
+    let (bytes, mut start, mut i, mut quote, mut ws) = (full.as_bytes(), 0, 0, None, true);
+    while let Some(&b) = bytes.get(i) {
+        let mut sub_hit = None;
+        if let Some(in_q) = step_shell_common(
+            full,
+            &mut i,
+            &mut quote,
+            depth + 1,
+            |sub| sub_hit = Some(sub),
+            Some(req),
+        ) {
+            if let Some(sub) = sub_hit {
+                *req = true;
+                parse_shell(sub, depth + 1, units, inner, req, false);
+            }
+            if !in_q {
+                ws = false;
             }
             continue;
         }
-
-        match (byte, next) {
-            (b'$', Some(b'\'')) => {
-                // ANSI-C quoting can change the spelling of a command.
-                quote = Some(b'$');
-                *requires_explicit_allow = true;
-                index += 2;
-                word_start = false;
-                continue;
-            }
-            (b'\'' | b'"', _) => {
-                quote = Some(byte);
-                index += 1;
-                word_start = false;
-                continue;
-            }
-            (b'#', _) if word_start => {
-                record_shell_unit(&full[start..index], units, inner_units, collect_top_units);
-                index += bytes[index..]
+        match (b, bytes.get(i + 1).copied()) {
+            (b'#', _) if ws => {
+                record_unit(&full[start..i], units, inner, top);
+                i += bytes[i..]
                     .iter()
-                    .position(|&b| b == b'\n')
-                    .unwrap_or(bytes.len() - index);
-                start = index;
-                word_start = true;
-                continue;
+                    .position(|&c| c == b'\n')
+                    .unwrap_or(bytes.len() - i);
+                start = i;
+                ws = true;
             }
-            (b'$' | b'<' | b'>', Some(b'(')) => {
-                *requires_explicit_allow = true;
-                let (inner, after) = find_matching_paren(full, index + 2, depth + 1);
-                parse_shell_fragment(
-                    inner,
+            (b'$' | b'<' | b'>', Some(b'(')) | (b'(', _) => {
+                *req = true;
+                let (sub, a) = find_delim(
+                    full,
+                    i + if b == b'(' { 1 } else { 2 },
+                    b'(',
+                    b')',
                     depth + 1,
-                    units,
-                    inner_units,
-                    requires_explicit_allow,
-                    false,
                 );
-                index = after;
-                word_start = false;
-                continue;
-            }
-            (b'(', _) => {
-                *requires_explicit_allow = true;
-                let (inner, after) = find_matching_paren(full, index + 1, depth + 1);
-                parse_shell_fragment(
-                    inner,
-                    depth + 1,
-                    units,
-                    inner_units,
-                    requires_explicit_allow,
-                    false,
-                );
-                index = after;
-                word_start = false;
-                continue;
+                parse_shell(sub, depth + 1, units, inner, req, false);
+                i = a;
+                ws = false;
             }
             (b'\x60', _) => {
-                *requires_explicit_allow = true;
-                let (inner, after) = find_matching_backtick(full, index + 1);
-                parse_shell_fragment(
-                    inner,
-                    depth + 1,
-                    units,
-                    inner_units,
-                    requires_explicit_allow,
-                    false,
-                );
-                index = after;
-                word_start = false;
-                continue;
+                *req = true;
+                let (sub, a) = find_backtick(full, i + 1);
+                parse_shell(sub, depth + 1, units, inner, req, false);
+                i = a;
+                ws = false;
             }
-            (b'{', _) if full[start..index].trim().is_empty() => {
-                *requires_explicit_allow = true;
-                let (inner, after) = find_matching_brace(full, index + 1, depth + 1);
-                parse_shell_fragment(
-                    inner,
-                    depth + 1,
-                    units,
-                    inner_units,
-                    requires_explicit_allow,
-                    false,
-                );
-                index = after;
-                word_start = false;
-                continue;
+            (b'{', _) if full[start..i].trim().is_empty() => {
+                *req = true;
+                let (sub, a) = find_delim(full, i + 1, b'{', b'}', depth + 1);
+                parse_shell(sub, depth + 1, units, inner, req, false);
+                i = a;
+                ws = false;
             }
             (b'&', Some(b'>')) => {
-                *requires_explicit_allow = true;
-                index += 2;
-                word_start = false;
-                continue;
+                *req = true;
+                i += 2;
+                ws = false;
             }
             (b'>' | b'<' | b')', _) => {
-                *requires_explicit_allow = true;
-                index += 1;
-                word_start = false;
-                continue;
+                *req = true;
+                i += 1;
+                ws = false;
             }
             (b'&' | b'|' | b';' | b'\n', _) => {
-                record_shell_unit(&full[start..index], units, inner_units, collect_top_units);
-                start = index + 1;
-                word_start = true;
-                index += 1;
-                continue;
+                record_unit(&full[start..i], units, inner, top);
+                start = i + 1;
+                ws = true;
+                i += 1;
             }
-            _ => {}
+            _ => {
+                ws = matches!(b, b' ' | b'\t');
+                i += 1;
+            }
         }
-        word_start = matches!(byte, b' ' | b'\t');
-        index += 1;
     }
-    record_shell_unit(&full[start..], units, inner_units, collect_top_units);
+    record_unit(&full[start..], units, inner, top);
     if quote.is_some() {
-        *requires_explicit_allow = true;
+        *req = true;
     }
 }
 
-fn find_matching_paren(full: &str, open_after: usize, depth: usize) -> (&str, usize) {
-    if depth > MAX_SHELL_PARSE_DEPTH {
+fn find_delim(full: &str, open_after: usize, open: u8, close: u8, depth: usize) -> (&str, usize) {
+    if depth > 32 {
         return (&full[open_after..], full.len());
     }
-    let bytes = full.as_bytes();
-    let mut index = open_after;
-    let mut nesting = 1usize;
-    let mut quote = None;
-    let mut word_start = true;
-    while let Some(&byte) = bytes.get(index) {
-        let next = bytes.get(index + 1).copied();
-        if byte == b'\\'
-            && quote != Some(b'\'')
-            && (quote != Some(b'"') || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
-        {
-            index += if next.is_some() { 2 } else { 1 };
-            word_start = false;
-            continue;
-        }
-        if let Some(active) = quote {
-            if byte == if active == b'$' { b'\'' } else { active } {
-                quote = None;
-                index += 1;
-            } else if active == b'"' && byte == b'$' && next == Some(b'(') {
-                let (_, after) = find_matching_paren(full, index + 2, depth + 1);
-                index = after;
-            } else if active == b'"' && byte == b'\x60' {
-                let (_, after) = find_matching_backtick(full, index + 1);
-                index = after;
-            } else {
-                index += 1;
+    let (bytes, mut i, mut nest, mut quote, mut ws) =
+        (full.as_bytes(), open_after, 1usize, None, true);
+    while let Some(&b) = bytes.get(i) {
+        if let Some(in_q) = step_shell_common(full, &mut i, &mut quote, depth + 1, |_| {}, None) {
+            if !in_q {
+                ws = false;
             }
             continue;
         }
-        match (byte, next) {
-            (b'$', Some(b'\'')) => {
-                quote = Some(b'$');
-                index += 2;
-                word_start = false;
+        match b {
+            b'\x60' => {
+                i = find_backtick(full, i + 1).1;
+                ws = false;
             }
-            (b'\'' | b'"', _) => {
-                quote = Some(byte);
-                index += 1;
-                word_start = false;
-            }
-            (b'\x60', _) => {
-                let (_, after) = find_matching_backtick(full, index + 1);
-                index = after;
-                word_start = false;
-            }
-            (b'#', _) if word_start => {
-                index += bytes[index..]
+            b'#' if ws => {
+                i += bytes[i..]
                     .iter()
-                    .position(|&b| b == b'\n')
-                    .unwrap_or(bytes.len() - index);
-                word_start = true;
+                    .position(|&c| c == b'\n')
+                    .unwrap_or(bytes.len() - i);
+                ws = true;
             }
-            (b'(', _) => {
-                nesting += 1;
-                index += 1;
-                word_start = true;
+            c if c == open => {
+                nest += 1;
+                i += 1;
+                ws = true;
             }
-            (b')', _) => {
-                nesting -= 1;
-                if nesting == 0 {
-                    return (&full[open_after..index], index + 1);
+            c if c == close => {
+                nest -= 1;
+                if nest == 0 {
+                    return (&full[open_after..i], i + 1);
                 }
-                index += 1;
-                word_start = false;
+                i += 1;
+                ws = false;
             }
             _ => {
-                word_start = matches!(byte, b' ' | b'\t' | b';' | b'&' | b'|' | b'\n');
-                index += 1;
+                ws = matches!(b, b' ' | b'\t' | b';' | b'&' | b'|' | b'\n');
+                i += 1;
             }
         }
     }
     (&full[open_after..], full.len())
 }
 
-fn find_matching_brace(full: &str, open_after: usize, depth: usize) -> (&str, usize) {
-    if depth > MAX_SHELL_PARSE_DEPTH {
-        return (&full[open_after..], full.len());
-    }
-    let bytes = full.as_bytes();
-    let mut index = open_after;
-    let mut nesting = 1usize;
-    let mut quote = None;
-    let mut word_start = true;
-    while let Some(&byte) = bytes.get(index) {
-        let next = bytes.get(index + 1).copied();
-        if byte == b'\\'
-            && quote != Some(b'\'')
-            && (quote != Some(b'"') || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
-        {
-            index += if next.is_some() { 2 } else { 1 };
-            word_start = false;
-            continue;
-        }
-        if let Some(active) = quote {
-            if byte == if active == b'$' { b'\'' } else { active } {
-                quote = None;
-                index += 1;
-            } else if active == b'"' && byte == b'$' && next == Some(b'(') {
-                let (_, after) = find_matching_paren(full, index + 2, depth + 1);
-                index = after;
-            } else if active == b'"' && byte == b'\x60' {
-                let (_, after) = find_matching_backtick(full, index + 1);
-                index = after;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        match (byte, next) {
-            (b'$', Some(b'\'')) => {
-                quote = Some(b'$');
-                index += 2;
-                word_start = false;
-            }
-            (b'\'' | b'"', _) => {
-                quote = Some(byte);
-                index += 1;
-                word_start = false;
-            }
-            (b'\x60', _) => {
-                let (_, after) = find_matching_backtick(full, index + 1);
-                index = after;
-                word_start = false;
-            }
-            (b'#', _) if word_start => {
-                index += bytes[index..]
-                    .iter()
-                    .position(|&b| b == b'\n')
-                    .unwrap_or(bytes.len() - index);
-                word_start = true;
-            }
-            (b'{', _) => {
-                nesting += 1;
-                index += 1;
-                word_start = true;
-            }
-            (b'}', _) => {
-                nesting -= 1;
-                if nesting == 0 {
-                    return (&full[open_after..index], index + 1);
-                }
-                index += 1;
-                word_start = false;
-            }
-            _ => {
-                word_start = matches!(byte, b' ' | b'\t' | b';' | b'&' | b'|' | b'\n');
-                index += 1;
-            }
+fn find_backtick(full: &str, open_after: usize) -> (&str, usize) {
+    let (bytes, mut i) = (full.as_bytes(), open_after);
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\\' {
+            i += usize::from(bytes.get(i + 1).is_some()) + 1;
+        } else if b == b'\x60' {
+            return (&full[open_after..i], i + 1);
+        } else {
+            i += 1;
         }
     }
     (&full[open_after..], full.len())
 }
 
-fn find_matching_backtick(full: &str, open_after: usize) -> (&str, usize) {
-    let bytes = full.as_bytes();
-    let mut index = open_after;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == b'\\' {
-            index += if bytes.get(index + 1).is_some() { 2 } else { 1 };
-            continue;
-        }
-        if byte == b'\x60' {
-            return (&full[open_after..index], index + 1);
-        }
-        index += 1;
-    }
-    (&full[open_after..], full.len())
-}
-
-fn record_shell_unit(
-    unit: &str,
-    units: &mut Vec<String>,
-    inner_units: &mut Vec<String>,
-    collect_top_units: bool,
-) {
-    let unit = unit.trim();
-    if unit.is_empty() {
+fn record_unit(u: &str, units: &mut Vec<String>, inner: &mut Vec<String>, top: bool) {
+    let u = u.trim();
+    if u.is_empty() {
         return;
     }
-    if collect_top_units {
-        units.push(unit.to_owned());
-    } else {
-        inner_units.push(unit.to_owned());
-    }
-    if let Some(stripped) = strip_leading_env_assignments(unit) {
-        inner_units.push(stripped.to_owned());
+    (if top { &mut *units } else { &mut *inner }).push(u.into());
+    if let Some(s) = strip_leading_env(u) {
+        inner.push(s.into());
     }
 }
 
-fn strip_leading_env_assignments(unit: &str) -> Option<&str> {
-    let bytes = unit.as_bytes();
-    let mut index = 0;
-    let mut stripped_any = false;
+fn strip_leading_env(unit: &str) -> Option<&str> {
+    let (bytes, mut idx, mut stripped) = (unit.as_bytes(), 0, false);
     loop {
-        while matches!(bytes.get(index), Some(b' ' | b'\t')) {
-            index += 1;
+        while matches!(bytes.get(idx), Some(b' ' | b'\t')) {
+            idx += 1;
         }
-        let word_start = index;
-        let Some(&first) = bytes.get(index) else {
-            break;
-        };
+        let Some(&first) = bytes.get(idx) else { break };
         if !(first.is_ascii_alphabetic() || first == b'_') {
             break;
         }
-        let mut name_end = index + 1;
-        while let Some(&b) = bytes.get(name_end) {
-            if b.is_ascii_alphanumeric() || b == b'_' {
-                name_end += 1;
-            } else {
-                break;
-            }
+        let mut end = idx + 1;
+        while bytes
+            .get(end)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            end += 1;
         }
-        let eq_end = match (bytes.get(name_end), bytes.get(name_end + 1)) {
-            (Some(b'='), _) => name_end + 1,
-            (Some(b'+'), Some(b'=')) => name_end + 2,
+        let mut i = match (bytes.get(end), bytes.get(end + 1)) {
+            (Some(b'='), _) => end + 1,
+            (Some(b'+'), Some(b'=')) => end + 2,
             _ => break,
         };
-        let mut i = eq_end;
         let mut quote = None;
         while let Some(&b) = bytes.get(i) {
-            let next = bytes.get(i + 1).copied();
-            if b == b'\\'
-                && quote != Some(b'\'')
-                && (quote != Some(b'"')
-                    || matches!(next, Some(b'"' | b'\\' | b'$' | b'\x60' | b'\n')))
-            {
-                i += if next.is_some() { 2 } else { 1 };
+            if step_shell_common(unit, &mut i, &mut quote, 0, |_| {}, None).is_some() {
                 continue;
             }
-            if let Some(active) = quote {
-                if b == if active == b'$' { b'\'' } else { active } {
-                    quote = None;
-                    i += 1;
-                } else if active == b'"' && b == b'$' && next == Some(b'(') {
-                    let (_, after) = find_matching_paren(unit, i + 2, 0);
-                    i = after;
-                } else if active == b'"' && b == b'\x60' {
-                    let (_, after) = find_matching_backtick(unit, i + 1);
-                    i = after;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            match (b, next) {
+            match (b, bytes.get(i + 1).copied()) {
                 (b' ' | b'\t', _) => break,
-                (b'$', Some(b'\'')) => {
-                    quote = Some(b'$');
-                    i += 2;
-                }
-                (b'\'' | b'"', _) => {
-                    quote = Some(b);
-                    i += 1;
-                }
-                (b'$', Some(b'(')) => {
-                    let (_, after) = find_matching_paren(unit, i + 2, 0);
-                    i = after;
-                }
-                (b'\x60', _) => {
-                    let (_, after) = find_matching_backtick(unit, i + 1);
-                    i = after;
-                }
+                (b'$', Some(b'(')) => i = find_delim(unit, i + 2, b'(', b')', 0).1,
+                (b'\x60', _) => i = find_backtick(unit, i + 1).1,
                 _ => i += 1,
             }
         }
-        if i == word_start {
+        if i == idx {
             break;
         }
-        stripped_any = true;
-        index = i;
+        stripped = true;
+        idx = i;
     }
-    if !stripped_any {
-        return None;
-    }
-    let rest = unit[index..].trim();
-    (!rest.is_empty()).then_some(rest)
+    let rest = unit[idx..].trim();
+    (stripped && !rest.is_empty()).then_some(rest)
 }
 
 fn dns_name(host: &str) -> bool {
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    host.split('.').all(|l| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 
@@ -1062,30 +788,28 @@ fn http_host(url: &str) -> Option<&str> {
     let (scheme, tail) = url.split_once("://")?;
     if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
         || url.contains('\\')
-        || url.bytes().any(|byte| byte.is_ascii_control())
+        || url.bytes().any(|b| b.is_ascii_control())
     {
         return None;
     }
-    let authority = tail.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    let host = match host_port.split_once(':') {
-        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+    let auth = tail.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    let host = match auth.split_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => h,
         Some(_) => return None,
-        None => host_port,
+        None => auth,
     };
     let host = host.strip_suffix('.').unwrap_or(host);
     dns_name(host).then_some(host)
 }
 
-fn normalize_mcp(name: &str) -> String {
-    if name == "*" || name.starts_with("mcp__") {
-        return name.to_owned();
+fn normalize_mcp(n: &str) -> String {
+    if n == "*" || n.starts_with("mcp__") {
+        n.into()
+    } else {
+        format!("mcp__{}", n.replace(':', "__"))
     }
-    format!("mcp__{}", name.replace(':', "__"))
 }
 
-/// Convert an action and grant pattern into a TOML-compatible permission rule.
-#[must_use]
 pub fn format_rule_for_grant(action: Action, pattern: &str) -> String {
     let name = match action {
         Action::Bash => "Bash",
@@ -1105,1011 +829,272 @@ pub fn format_rule_for_grant(action: Action, pattern: &str) -> String {
 }
 
 #[derive(Clone, Debug, Default)]
-struct RuleTier(HashMap<Action, Vec<ParsedRule>>);
+pub(crate) struct RuleTier(pub(crate) HashMap<Action, Vec<ParsedRule>>);
 
 impl RuleTier {
-    fn compile(selectors: &[String]) -> Result<Self, PermissionRuleError> {
-        let mut tier = Self::default();
-        for selector in selectors {
-            let rule = ParsedRule::parse(selector)?;
-            tier.0.entry(rule.action.clone()).or_default().push(rule);
+    fn compile(sels: &[String]) -> Result<Self, PermissionRuleError> {
+        let mut t = Self::default();
+        for s in sels {
+            let r = ParsedRule::parse(s)?;
+            t.0.entry(r.action.clone()).or_default().push(r);
         }
-        Ok(tier)
+        Ok(t)
     }
-
-    fn for_action(&self, action: &Action) -> &[ParsedRule] {
-        self.0.get(action).map_or(&[], Vec::as_slice)
+    pub(crate) fn for_action(&self, a: &Action) -> &[ParsedRule] {
+        self.0.get(a).map_or(&[], Vec::as_slice)
     }
-
-    fn matches(&self, subjects: &[Subject]) -> bool {
-        self.matching(subjects).is_some()
+    pub(crate) fn matches(&self, subs: &[Subject]) -> bool {
+        self.matching(subs).is_some()
     }
-
-    fn matching(&self, subjects: &[Subject]) -> Option<&ParsedRule> {
-        subjects.iter().find_map(|subject| {
-            let aliased = match &subject.action {
+    fn matching(&self, subs: &[Subject]) -> Option<&ParsedRule> {
+        subs.iter().find_map(|s| {
+            let aliased = match &s.action {
                 Action::Grep | Action::Glob => self.for_action(&Action::Read),
-                action if action.as_str() == "write" => self.for_action(&Action::Edit),
+                a if a.as_str() == "write" => self.for_action(&Action::Edit),
                 _ => &[],
             };
-            self.for_action(&subject.action)
+            self.for_action(&s.action)
                 .iter()
                 .chain(aliased)
-                .find(|rule| rule.matches_target(&subject.target))
+                .find(|r| r.matches_target(&s.target))
         })
     }
 }
 
-/// Compiled policy for one project or the user default scope.
-#[derive(Clone, Debug)]
-pub struct PermissionPolicy {
-    pub(super) spec: PermissionRuleSpec,
-    deny: RuleTier,
-    ask: RuleTier,
-    allow: RuleTier,
-    pub(super) additional_directories: Vec<PathBuf>,
-}
-
 impl PermissionPolicy {
-    /// Compile all rules and canonicalize externally authorized directories.
-    ///
-    /// # Errors
-    /// Returns the first invalid rule or additional directory.
     pub fn compile(spec: PermissionRuleSpec) -> Result<Self, PermissionRuleError> {
-        let additional_directories = spec
+        let dirs = spec
             .additional_directories
             .iter()
-            .map(|path| {
-                if !path.is_absolute() {
+            .map(|p| {
+                if !p.is_absolute() {
                     return Err(PermissionRuleError::Directory(
-                        path.clone(),
+                        p.clone(),
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
                             "expected an absolute path",
                         ),
                     ));
                 }
-                path.canonicalize()
-                    .map_err(|error| PermissionRuleError::Directory(path.clone(), error))
+                p.canonicalize()
+                    .map_err(|e| PermissionRuleError::Directory(p.clone(), e))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Self::compile_with_directories(spec, additional_directories)
-    }
-
-    fn compile_with_directories(
-        spec: PermissionRuleSpec,
-        additional_directories: Vec<PathBuf>,
-    ) -> Result<Self, PermissionRuleError> {
-        let deny = RuleTier::compile(&spec.deny)?;
-        let ask = RuleTier::compile(&spec.ask)?;
-        let allow = RuleTier::compile(&spec.allow)?;
         Ok(Self {
+            deny: RuleTier::compile(&spec.deny)?,
+            ask: RuleTier::compile(&spec.ask)?,
+            allow: RuleTier::compile(&spec.allow)?,
             spec,
-            deny,
-            ask,
-            allow,
-            additional_directories,
+            additional_directories: dirs,
         })
     }
-
-    /// Configured fallback mode.
-    #[must_use]
-    pub fn default_mode(&self) -> PermissionModel {
-        self.spec.default_mode
+    getters! { pub fn default_mode -> PermissionModel: |s| s.spec.default_mode; }
+    pub fn resolve_subject_path(p: &Path) -> Option<PathBuf> {
+        resolve_path(p).ok()
     }
-
-    fn decision(&self, model: PermissionModel, subjects: &[Subject]) -> Option<Mode> {
-        self.decision_with_rules(model, subjects, |_, _| {})
+    pub(crate) fn decision(&self, m: PermissionModel, subs: &[Subject]) -> Option<Mode> {
+        self.decision_with_rules(m, subs, |_, _| {})
     }
-
-    fn decision_with_rules(
+    pub(crate) fn decision_with_rules(
         &self,
-        model: PermissionModel,
-        subjects: &[Subject],
+        m: PermissionModel,
+        subs: &[Subject],
         mut matched: impl FnMut(&str, &str),
     ) -> Option<Mode> {
-        if model == PermissionModel::Danger {
+        if m == PermissionModel::Danger {
             return Some(Mode::Allow);
         }
-        // Compare every spelling at each tier before considering mode fallback.
-        if !(model == PermissionModel::Bypass && self.spec.bypass_ignores_deny)
-            && let Some(rule) = self.deny.matching(subjects)
+        if !(m == PermissionModel::Bypass && self.spec.bypass_ignores_deny)
+            && let Some(r) = self.deny.matching(subs)
         {
-            matched("deny", &rule.selector);
+            matched("deny", &r.selector);
             return Some(Mode::Deny);
         }
-        if let Some(rule) = self.ask.matching(subjects) {
-            matched("ask", &rule.selector);
-            return Some(model.resolve_ask());
+        if let Some(r) = self.ask.matching(subs) {
+            matched("ask", &r.selector);
+            return Some(m.resolve_ask());
         }
         let compound = || {
-            subjects.iter().filter_map(|subject| match &subject.target {
-                Target::Shell(shell) if shell.is_compound() => Some(shell),
+            subs.iter().filter_map(|s| match &s.target {
+                Target::Shell(sh) if sh.is_compound() => Some(sh),
                 _ => None,
             })
         };
         let rules = self.allow.for_action(&Action::Bash);
-        let mut commands = compound().peekable();
-        if commands.peek().is_some() {
-            if !commands.all(|shell| shell.allowed_by(rules)) {
+        if compound().next().is_some() {
+            if !compound().all(|sh| sh.allowed_by(rules)) {
                 return None;
             }
-            for shell in compound() {
-                if let Some(rule) = rules
-                    .iter()
-                    .find(|rule| rule.explicitly_allows_command(&shell.full))
-                {
-                    matched("allow", &rule.selector);
+            for sh in compound() {
+                if let Some(r) = rules.iter().find(|r| r.explicitly_allows_command(&sh.full)) {
+                    matched("allow", &r.selector);
                 } else {
-                    for unit in &shell.units {
-                        if let Some(rule) = rules.iter().find(|rule| rule.matches_command(unit)) {
-                            matched("allow", &rule.selector);
+                    for u in &sh.units {
+                        if let Some(r) = rules.iter().find(|r| r.matches_command(u)) {
+                            matched("allow", &r.selector);
                         }
                     }
                 }
             }
             Some(Mode::Allow)
         } else {
-            let rule = self.allow.matching(subjects)?;
-            matched("allow", &rule.selector);
+            let r = self.allow.matching(subs)?;
+            matched("allow", &r.selector);
             Some(Mode::Allow)
         }
     }
-
-    fn live_decision(&self, model: PermissionModel, subjects: &[Subject]) -> Option<Mode> {
-        if subjects
+    fn live_decision(&self, m: PermissionModel, subs: &[Subject]) -> Option<Mode> {
+        if subs
             .iter()
-            .any(|subject| matches!(subject.target, Target::Directory { .. }))
-            && let Some(policy) = snapshot::refresh_selectors(self, &mut resolve_path)
+            .any(|s| matches!(s.target, Target::Directory { .. }))
+            && let Some(p) = self.refresh_selectors(&mut resolve_path)
         {
-            return policy.decision(model, subjects);
+            return p.decision(m, subs);
         }
-        self.decision(model, subjects)
+        self.decision(m, subs)
     }
-
-    pub(super) fn resource_rule(
+    pub(crate) fn refresh_selectors(&self, resolve: &mut PathResolver<'_>) -> Option<Self> {
+        let mut upd: Option<Self> = None;
+        for (idx, tier) in [&self.deny, &self.ask, &self.allow].into_iter().enumerate() {
+            for (pos, r) in tier
+                .for_action(&Action::ExternalDirectory)
+                .iter()
+                .enumerate()
+            {
+                let Pattern::Directory { raw, canonical, .. } = &r.pattern else {
+                    continue;
+                };
+                let res = resolve(raw).ok();
+                if *canonical != res {
+                    let next = upd.get_or_insert_with(|| self.clone());
+                    if let Some(Pattern::Directory { canonical: c, .. }) =
+                        [&mut next.deny, &mut next.ask, &mut next.allow][idx]
+                            .0
+                            .get_mut(&Action::ExternalDirectory)
+                            .and_then(|v| v.get_mut(pos))
+                            .map(|r| &mut r.pattern)
+                    {
+                        *c = res;
+                    }
+                }
+            }
+        }
+        upd
+    }
+    pub(crate) fn resource_rule(
         &self,
-        model: PermissionModel,
-        action: &Action,
-        resource: &Resource,
-        workdir: Option<&Path>,
+        m: PermissionModel,
+        a: &Action,
+        r: &Resource,
+        wd: Option<&Path>,
     ) -> Option<Mode> {
-        self.live_decision(model, &[Subject::new(action.clone(), resource, workdir)])
+        self.live_decision(m, &[Subject::new(a.clone(), r, wd)])
     }
-
-    pub(super) fn resource_fallback(
-        &self,
-        model: PermissionModel,
-        action: &Action,
-        resource: &Resource,
-    ) -> Mode {
-        if *action == Action::ExternalDirectory
-            && let Resource::Path(target) = resource
-            && let path = Path::new(grant_directory(target))
-            && clean_absolute(path)
-            && resolve_path(path).is_ok_and(|resolved| {
+    pub(crate) fn resource_fallback(&self, m: PermissionModel, a: &Action, r: &Resource) -> Mode {
+        if *a == Action::ExternalDirectory
+            && let Resource::Path(t) = r
+            && let p = Path::new(grant_directory(t))
+            && clean_absolute(p)
+            && resolve_path(p).is_ok_and(|res| {
                 self.spec
                     .additional_directories
                     .iter()
-                    .filter_map(|dir| canonical_path(dir))
-                    .any(|dir| resolved.starts_with(dir))
+                    .filter_map(|d| resolve_path(d).ok())
+                    .any(|d| res.starts_with(d))
             })
         {
             return Mode::Allow;
         }
-        model.fallback(
-            *action == Action::Read || *action == Action::Grep || *action == Action::Glob,
-            *action == Action::Edit || action.as_str() == "write",
+        m.fallback(
+            matches!(a, Action::Read | Action::Grep | Action::Glob),
+            *a == Action::Edit || a.as_str() == "write",
         )
     }
-
-    /// Evaluate a resource. File checks rely on the caller's separate workspace boundary check.
-    #[must_use]
-    pub fn evaluate_resource(
-        &self,
-        action: &Action,
-        resource: &Resource,
-        workdir: Option<&Path>,
-    ) -> Mode {
-        let model = self.default_mode();
-        self.resource_rule(model, action, resource, workdir)
-            .unwrap_or_else(|| self.resource_fallback(model, action, resource))
+    pub fn evaluate_resource(&self, a: &Action, r: &Resource, wd: Option<&Path>) -> Mode {
+        let m = self.default_mode();
+        self.resource_rule(m, a, r, wd)
+            .unwrap_or_else(|| self.resource_fallback(m, a, r))
     }
-
-    /// Evaluate the invocation's tool name, classification, and any concrete resource.
-    #[must_use]
-    pub fn evaluate_invocation(
-        &self,
-        invocation: &Invocation,
-        workdir: Option<&Path>,
-    ) -> InvocationDecision {
-        self.invocation_decision(self.default_mode(), invocation, workdir)
+    pub fn evaluate_invocation(&self, inv: &Invocation, wd: Option<&Path>) -> InvocationDecision {
+        self.invocation_decision(self.default_mode(), inv, wd)
     }
-
-    pub(super) fn invocation_decision(
+    pub(crate) fn invocation_decision(
         &self,
-        model: PermissionModel,
-        invocation: &Invocation,
-        workdir: Option<&Path>,
+        m: PermissionModel,
+        inv: &Invocation,
+        wd: Option<&Path>,
     ) -> InvocationDecision {
-        let (action, resource) = invocation.permission();
-        let matched = self.live_decision(model, &invocation_subjects(invocation, workdir));
-        let mode = matched.unwrap_or_else(|| {
-            if action == Action::Tool {
-                model.fallback(
-                    invocation.fallback == Mode::Allow,
-                    invocation
-                        .operation()
-                        .is_some_and(|op| op == Action::Edit || op.as_str() == "write"),
-                )
-            } else {
-                self.resource_fallback(model, &action, &resource)
-            }
-        });
+        let (a, r) = inv.permission();
+        let mode = self
+            .live_decision(m, &invocation_subjects(inv, wd))
+            .unwrap_or_else(|| {
+                if a == Action::Tool {
+                    m.fallback(
+                        inv.fallback == Mode::Allow,
+                        inv.operation()
+                            .is_some_and(|op| op == Action::Edit || op.as_str() == "write"),
+                    )
+                } else {
+                    self.resource_fallback(m, &a, &r)
+                }
+            });
         InvocationDecision {
             mode,
-            subject: invocation.primary.clone(),
+            subject: inv.primary.clone(),
         }
     }
-
-    pub(super) fn combined_resource(
+    pub(crate) fn combined_resource(
         &self,
-        model: PermissionModel,
-        action: &Action,
-        resource: &Resource,
-        invocation: Option<&Invocation>,
-        workdir: Option<&Path>,
+        m: PermissionModel,
+        a: &Action,
+        r: &Resource,
+        inv: Option<&Invocation>,
+        wd: Option<&Path>,
     ) -> Mode {
-        let mut subjects = vec![Subject::new(action.clone(), resource, workdir)];
-        if let Some(invocation) = invocation {
-            subjects.extend(invocation_subjects(invocation, workdir));
+        let mut subs = vec![Subject::new(a.clone(), r, wd)];
+        if let Some(i) = inv {
+            subs.extend(invocation_subjects(i, wd));
         }
-        self.live_decision(model, &subjects).unwrap_or_else(|| {
-            if let Some(invocation) = invocation
-                && matches!(action, Action::Custom(_))
-                && invocation.fallback == Mode::Allow
+        self.live_decision(m, &subs).unwrap_or_else(|| {
+            if let Some(i) = inv
+                && matches!(a, Action::Custom(_))
+                && i.fallback == Mode::Allow
             {
-                model.fallback(true, false)
+                m.fallback(true, false)
             } else {
-                self.resource_fallback(model, action, resource)
+                self.resource_fallback(m, a, r)
             }
         })
     }
 }
 
-impl super::PolicyEvaluator for PermissionPolicy {
-    fn default_mode(&self) -> PermissionModel {
-        Self::default_mode(self)
-    }
-
-    fn invocation_decision(
-        &self,
-        model: PermissionModel,
-        invocation: &Invocation,
-        workdir: Option<&Path>,
-    ) -> InvocationDecision {
-        Self::invocation_decision(self, model, invocation, workdir)
-    }
-
-    fn resource_rule(
-        &self,
-        model: PermissionModel,
-        action: &Action,
-        resource: &Resource,
-        workdir: Option<&Path>,
-    ) -> Option<Mode> {
-        Self::resource_rule(self, model, action, resource, workdir)
-    }
-
-    fn resource_fallback(
-        &self,
-        model: PermissionModel,
-        action: &Action,
-        resource: &Resource,
-    ) -> Mode {
-        Self::resource_fallback(self, model, action, resource)
-    }
-
-    fn combined_resource(
-        &self,
-        model: PermissionModel,
-        action: &Action,
-        resource: &Resource,
-        invocation: Option<&Invocation>,
-        workdir: Option<&Path>,
-    ) -> Mode {
-        Self::combined_resource(self, model, action, resource, invocation, workdir)
-    }
-
-    fn semantic_spec_json(&self) -> Option<Vec<u8>> {
-        serde_json::to_vec(&self.spec).ok()
-    }
-
-    fn additional_directories(&self) -> &[PathBuf] {
-        &self.additional_directories
-    }
+fn invocation_subjects(inv: &Invocation, wd: Option<&Path>) -> Vec<Subject> {
+    let mut p = HashMap::new();
+    resolved_invocation_subjects(inv, wd, &mut |x| resolve_once(&mut p, x, &resolve_path))
 }
 
-impl super::PermissionPlane {
-    /// Derive an isolated policy slot for one Project while retaining the ask channel.
-    #[must_use]
-    pub fn with_policy(&self, policy: PermissionPolicy) -> Self {
-        self.with_policy_evaluator(std::sync::Arc::new(policy))
-    }
-
-    /// Publish a compiled policy to this Project's slot and its derived planes.
-    ///
-    /// # Panics
-    /// Panics if this plane has no policy slot. Install one with [`Self::with_policy`].
-    pub fn replace_policy(&self, policy: PermissionPolicy) {
-        self.replace_policy_evaluator(std::sync::Arc::new(policy));
-    }
-}
-
-fn invocation_subjects(invocation: &Invocation, workdir: Option<&Path>) -> Vec<Subject> {
-    let mut paths = HashMap::new();
-    resolved_invocation_subjects(invocation, workdir, &mut |path| {
-        resolve_once(&mut paths, path, &resolve_path)
-    })
-}
-
-fn resolved_invocation_subjects(
-    invocation: &Invocation,
-    workdir: Option<&Path>,
+pub(crate) fn resolved_invocation_subjects(
+    inv: &Invocation,
+    wd: Option<&Path>,
     resolve: &mut PathResolver<'_>,
 ) -> Vec<Subject> {
-    let mut subjects = Vec::with_capacity(invocation.subjects.len() + 1);
-    subjects.extend(invocation.subjects.iter().map(|subject| {
-        let (action, resource) = subject.permission();
-        Subject::resolve(action, &resource, workdir, resolve)
-    }));
-    if let Some((action, resource)) = &invocation.resource {
-        subjects.push(Subject::resolve(action.clone(), resource, workdir, resolve));
-    } else if invocation.primary.target == super::PermissionTarget::Tool
-        && let Some(action) = invocation.operation()
+    let mut subs: Vec<_> = inv
+        .subjects
+        .iter()
+        .map(|s| {
+            let (a, r) = s.permission();
+            Subject::resolve(a, &r, wd, resolve)
+        })
+        .collect();
+    if let Some((a, r)) = &inv.resource {
+        subs.push(Subject::resolve(a.clone(), r, wd, resolve));
+    } else if inv.primary.target == PermissionTarget::Tool
+        && let Some(action) = inv.operation()
     {
-        subjects.push(Subject {
+        subs.push(Subject {
             action,
             target: Target::Unspecified,
         });
     }
-    subjects
-}
-
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-mod tests {
-    use super::*;
-    use crate::tool::PermissionPlane;
-
-    fn policy(
-        mode: PermissionModel,
-        deny: &[&str],
-        ask: &[&str],
-        allow: &[&str],
-    ) -> PermissionPolicy {
-        let strings = |rules: &[&str]| rules.iter().map(|rule| (*rule).to_owned()).collect();
-        PermissionPolicy::compile(PermissionRuleSpec {
-            default_mode: mode,
-            deny: strings(deny),
-            ask: strings(ask),
-            allow: strings(allow),
-            ..PermissionRuleSpec::default()
-        })
-        .expect("compile policy")
-    }
-
-    #[test]
-    fn matches_each_rule_family() {
-        let workdir = Path::new("/repo");
-        for (rule, action, resource, expected) in [
-            (
-                "Bash(ls *)",
-                Action::Bash,
-                Resource::Command("ls -la ".into()),
-                true,
-            ),
-            (
-                "Bash(ls *)",
-                Action::Bash,
-                Resource::Command("lsof".into()),
-                false,
-            ),
-            (
-                "Bash(re:^git (status|diff)$)",
-                Action::Bash,
-                Resource::Command("git diff".into()),
-                true,
-            ),
-            (
-                "Read(./.env)",
-                Action::Read,
-                Resource::Path("/repo/.env".into()),
-                true,
-            ),
-            (
-                "Read(.env)",
-                Action::Read,
-                Resource::Path("/elsewhere/.env".into()),
-                false,
-            ),
-            (
-                "Read(src/**)",
-                Action::Grep,
-                Resource::Path("src/deep/lib.rs".into()),
-                true,
-            ),
-            (
-                "Edit(src/**)",
-                Action::custom("write"),
-                Resource::Path("src/lib.rs".into()),
-                true,
-            ),
-            (
-                "Write(src/**)",
-                Action::Edit,
-                Resource::Path("src/lib.rs".into()),
-                false,
-            ),
-            (
-                "WebFetch(domain:*.example.org)",
-                Action::WebFetch,
-                Resource::Url("https://docs.EXAMPLE.org:443/a".into()),
-                true,
-            ),
-            (
-                "WebFetch(domain:example.org)",
-                Action::WebFetch,
-                Resource::Url("https://example.org@evil.org/a".into()),
-                false,
-            ),
-            (
-                "WebFetch(domain:example.org)",
-                Action::WebFetch,
-                Resource::Url("https://example.org.evil.org/a".into()),
-                false,
-            ),
-            (
-                "WebFetch(https://example.org/*)",
-                Action::WebFetch,
-                Resource::Url("https://example.org/a".into()),
-                true,
-            ),
-            (
-                "WebSearch",
-                Action::WebSearch,
-                Resource::WebSearch("rust".into()),
-                true,
-            ),
-            (
-                "mcp__github__*",
-                Action::Mcp,
-                Resource::Command("github:list".into()),
-                true,
-            ),
-            (
-                "Mcp(github:list)",
-                Action::Mcp,
-                Resource::Command("mcp__github__list".into()),
-                true,
-            ),
-            (
-                "Skill(deploy)",
-                Action::Skill,
-                Resource::Skill("deploy".into()),
-                true,
-            ),
-            (
-                "Tool(custom*)",
-                Action::Tool,
-                Resource::Tool("custom_run".into()),
-                true,
-            ),
-            (
-                "my_plugin__run",
-                Action::Tool,
-                Resource::Tool("my_plugin__run".into()),
-                true,
-            ),
-            (
-                "ExternalDir(/tmp/out)",
-                Action::ExternalDirectory,
-                Resource::Path("/tmp/out/*".into()),
-                true,
-            ),
-            (
-                "ExternalDir(/tmp/out)",
-                Action::ExternalDirectory,
-                Resource::Path("/tmp/out/nested/*".into()),
-                true,
-            ),
-            (
-                "ExternalDir(/tmp/out)",
-                Action::ExternalDirectory,
-                Resource::Path("/tmp/out-sibling/*".into()),
-                false,
-            ),
-        ] {
-            assert_eq!(
-                ParsedRule::parse(rule).expect("valid rule").matches(
-                    &action,
-                    &resource,
-                    Some(workdir)
-                ),
-                expected,
-                "{rule}: {resource:?}"
-            );
-        }
-        for invalid in [
-            "",
-            "Bash(",
-            "Bash()",
-            "Bash(re:[)",
-            "ExternalDir(relative)",
-            "ExternalDir(/tmp/*)",
-            "WebFetch(domain:../)",
-        ] {
-            assert!(ParsedRule::parse(invalid).is_err(), "{invalid}");
-        }
-        assert_eq!(
-            format_rule_for_grant(Action::Mcp, "github:list"),
-            "mcp__github__list"
-        );
-        assert_eq!(
-            format_rule_for_grant(Action::ExternalDirectory, "/tmp/out/*"),
-            "ExternalDir(/tmp/out)"
-        );
-    }
-
-    #[test]
-    fn invocation_precedence_and_modes() {
-        let invocation = Invocation::command("bash", "git status");
-        let evaluate =
-            |policy: PermissionPolicy| policy.evaluate_invocation(&invocation, None).mode;
-        assert_eq!(
-            evaluate(policy(
-                PermissionModel::Default,
-                &["Bash"],
-                &["Bash"],
-                &["Bash"]
-            )),
-            Mode::Deny
-        );
-        assert_eq!(
-            evaluate(policy(
-                PermissionModel::Default,
-                &[],
-                &["Tool(bash)"],
-                &["Bash"]
-            )),
-            Mode::Ask
-        );
-        assert_eq!(
-            evaluate(policy(PermissionModel::DontAsk, &[], &["Bash"], &["Bash"])),
-            Mode::Deny
-        );
-        assert_eq!(
-            evaluate(policy(PermissionModel::DontAsk, &[], &[], &["Bash"])),
-            Mode::Allow
-        );
-        assert_eq!(
-            evaluate(policy(PermissionModel::Bypass, &["Bash"], &[], &[])),
-            Mode::Deny
-        );
-        assert_eq!(
-            evaluate(policy(PermissionModel::Bypass, &[], &["Bash"], &[])),
-            Mode::Allow
-        );
-        assert_eq!(
-            evaluate(
-                PermissionPolicy::compile(PermissionRuleSpec {
-                    default_mode: PermissionModel::Bypass,
-                    bypass_ignores_deny: true,
-                    deny: vec!["Bash".into()],
-                    ..PermissionRuleSpec::default()
-                })
-                .expect("compile policy")
-            ),
-            Mode::Allow
-        );
-
-        let write = Invocation::tool("write", Mode::Ask);
-        let evaluate_write = |model| {
-            policy(model, &[], &[], &[])
-                .evaluate_invocation(&write, None)
-                .mode
-        };
-        assert_eq!(evaluate_write(PermissionModel::AcceptEdits), Mode::Allow);
-        assert_eq!(evaluate_write(PermissionModel::Plan), Mode::Ask);
-        assert_eq!(evaluate_write(PermissionModel::DontAsk), Mode::Deny);
-
-        let read = Invocation::tool("read", Mode::Allow)
-            .with_resource(Action::Read, Resource::Path("/repo/.env".into()));
-        assert_eq!(
-            policy(PermissionModel::Default, &["Read(.env)"], &[], &["Read"])
-                .evaluate_invocation(&read, Some(Path::new("/repo")))
-                .mode,
-            Mode::Deny,
-        );
-    }
-
-    #[test]
-    fn bash_glob_space_star_uses_a_shell_word_boundary() {
-        for (rule, expected) in [
-            ("Bash(git diff *)", [true, true, true, false]),
-            ("Bash(git diff*)", [true, true, true, true]),
-            ("Bash(git diff)", [true, false, false, false]),
-        ] {
-            let policy = policy(PermissionModel::Default, &[], &[], &[rule]);
-            for (command, allowed) in [
-                "git diff",
-                "git diff --stat",
-                "git diff\t--stat",
-                "git diff-index",
-            ]
-            .into_iter()
-            .zip(expected)
-            {
-                let invocation = Invocation::command("bash", command);
-                assert_eq!(
-                    policy.evaluate_invocation(&invocation, None).mode == Mode::Allow,
-                    allowed,
-                    "{rule}: {command:?}",
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn bash_checks_units_and_requires_explicit_rules_for_complex_syntax() {
-        let policy = policy(
-            PermissionModel::Default,
-            &["Bash(rm -rf *)", "Bash(git diff && git status --blocked)"],
-            &["Bash(git status --review)"],
-            &[
-                "Bash(git diff *)",
-                "Bash(git status *)",
-                "Tool(bash)",
-                "Bash(git diff > /tmp/approved)",
-                r"Bash(re:^git diff > /tmp/approved-\d+$)",
-                "Bash(re:^git diff && get-exact$)",
-            ],
-        );
-        for (command, expected) in [
-            ("git diff && rm -rf /", Mode::Deny),
-            ("git diff; rm -rf /", Mode::Deny),
-            ("git diff | rm -rf /", Mode::Deny),
-            ("git diff & rm -rf /", Mode::Deny),
-            ("git diff || rm -rf /", Mode::Deny),
-            ("git diff\nrm -rf /", Mode::Deny),
-            ("git diff && git status --blocked", Mode::Deny),
-            ("git diff && git status --review; rm -rf /", Mode::Deny),
-            ("git diff; git status --review", Mode::Ask),
-            ("git diff; unapproved", Mode::Ask),
-            ("git diff $(rm -rf /)", Mode::Deny),
-            ("git diff \"$(rm -rf /)\"", Mode::Deny),
-            ("git diff \x60rm -rf /\x60", Mode::Deny),
-            ("git diff \"`rm -rf /`\"", Mode::Deny),
-            ("git diff <(rm -rf /)", Mode::Deny),
-            ("git diff >(rm -rf /)", Mode::Deny),
-            ("(rm -rf /)", Mode::Deny),
-            ("git diff && (rm -rf /)", Mode::Deny),
-            ("{ rm -rf /; }", Mode::Deny),
-            ("FOO=1 rm -rf /", Mode::Deny),
-            ("FOO=1 BAR=\"a b\" rm -rf /", Mode::Deny),
-            ("git diff $(echo text)", Mode::Ask),
-            ("git diff \"$(echo text)\"", Mode::Ask),
-            ("git diff \x60echo text\x60", Mode::Ask),
-            ("git diff <(echo text)", Mode::Ask),
-            ("git diff >(echo text)", Mode::Ask),
-            ("git diff < /tmp/in", Mode::Ask),
-            ("git diff > /tmp/out", Mode::Ask),
-            ("git diff &> /tmp/out", Mode::Ask),
-            ("git diff 'unclosed", Mode::Ask),
-            ("git diff; ( git status )", Mode::Ask),
-            ("git diff; { git status; }", Mode::Ask),
-            ("FOO=1 git diff", Mode::Ask),
-            ("git diff '$(rm -rf /); >' && git status", Mode::Allow),
-            ("git diff \"\\\"\\\\\\$\\\x60;>\" | git status", Mode::Allow),
-            (r"git diff \; \> \|", Mode::Allow),
-            ("git diff > /tmp/approved", Mode::Allow),
-            ("git diff > /tmp/approved-12", Mode::Allow),
-            ("git diff && get-exact", Mode::Allow),
-        ] {
-            let invocation = Invocation::command("bash", command);
-            assert_eq!(
-                policy.evaluate_invocation(&invocation, None).mode,
-                expected,
-                "invocation: {command:?}",
-            );
-            assert_eq!(
-                policy.evaluate_resource(&Action::Bash, &Resource::Command(command.into()), None),
-                expected,
-                "resource: {command:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn bash_nested_substitutions_env_prefixes_and_input_redirection_cannot_bypass_rules() {
-        for mode in [PermissionModel::Default, PermissionModel::Bypass] {
-            let deny_policy = PermissionPolicy::compile(PermissionRuleSpec {
-                default_mode: mode,
-                bypass_ignores_deny: false,
-                deny: vec!["Bash(rm -rf *)".into()],
-                allow: vec!["Bash(echo *)".into(), "Bash(git diff *)".into()],
-                ..PermissionRuleSpec::default()
-            })
-            .expect("compile deny policy");
-            for command in [
-                "(rm -rf /)",
-                "echo $(rm -rf /)",
-                "echo \"$(rm -rf /)\"",
-                "echo \x60rm -rf /\x60",
-                "echo \"\x60rm -rf /\x60\"",
-                "{ rm -rf /; }",
-                "git diff && (rm -rf /)",
-                "git diff <(rm -rf /)",
-                "git diff >(rm -rf /)",
-                "FOO=1 rm -rf /",
-                "FOO=1 BAR='x y' rm -rf /",
-                "echo $(echo $(rm -rf /))",
-            ] {
-                let invocation = Invocation::command("bash", command);
-                assert_eq!(
-                    deny_policy.evaluate_invocation(&invocation, None).mode,
-                    Mode::Deny,
-                    "mode={mode:?}, invocation={command:?}"
-                );
-                assert_eq!(
-                    deny_policy.evaluate_resource(
-                        &Action::Bash,
-                        &Resource::Command(command.into()),
-                        None
-                    ),
-                    Mode::Deny,
-                    "mode={mode:?}, resource={command:?}"
-                );
-            }
-        }
-
-        let grep_policy = policy(PermissionModel::Default, &[], &[], &["Bash(grep *)"]);
-        let redirect = Invocation::command("bash", r#"grep "" < .env"#);
-        assert_eq!(
-            grep_policy.evaluate_invocation(&redirect, None).mode,
-            Mode::Ask
-        );
-        assert_eq!(
-            grep_policy.evaluate_resource(
-                &Action::Bash,
-                &Resource::Command(r#"grep "" < .env"#.into()),
-                None
-            ),
-            Mode::Ask
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn file_rules_evaluate_lexical_and_resolved_paths_at_each_tier() {
-        use std::fs;
-        use std::os::unix::fs::symlink;
-
-        let root = std::env::temp_dir().join(format!(
-            "hya-policy-{}",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
-        let workdir = root.join("workdir");
-        fs::create_dir_all(workdir.join("sub")).expect("create workdir");
-        fs::write(workdir.join(".env"), "").expect("create file");
-        symlink(".env", workdir.join("link")).expect("link to secret");
-        symlink("sub", workdir.join("linked-dir")).expect("link to directory");
-        symlink("workdir", root.join("workdir-alias")).expect("link to workdir");
-        let canonical_workdir = workdir.canonicalize().expect("canonical workdir");
-        for (name, action) in [
-            ("Read", Action::Read),
-            ("Read", Action::Grep),
-            ("Edit", Action::Edit),
-            ("Write", Action::custom("write")),
-        ] {
-            let relative = format!("{name}(.env)");
-            let absolute = format!("{name}({})", canonical_workdir.join(".env").display());
-            let allow = format!("{name}(link)");
-            for rule in [&relative, &absolute] {
-                let deny = policy(PermissionModel::Default, &[rule], &[], &[&allow]);
-                let ask = policy(PermissionModel::Default, &[], &[rule], &[&allow]);
-                for path in [
-                    PathBuf::from("link"),
-                    PathBuf::from("sub/../.env"),
-                    workdir.join("link"),
-                ] {
-                    let resource = Resource::Path(path.to_string_lossy().into_owned());
-                    assert_eq!(
-                        deny.evaluate_resource(&action, &resource, Some(&workdir)),
-                        Mode::Deny
-                    );
-                    assert_eq!(
-                        ask.evaluate_resource(&action, &resource, Some(&workdir)),
-                        Mode::Ask
-                    );
-                    assert_eq!(
-                        deny.evaluate_resource(
-                            &action,
-                            &resource,
-                            Some(&root.join("workdir-alias"))
-                        ),
-                        Mode::Deny
-                    );
-                }
-            }
-        }
-        let write = Action::custom("write");
-        let deny = policy(
-            PermissionModel::Default,
-            &["Write(sub/new/.env)"],
-            &[],
-            &["Write"],
-        );
-        assert_eq!(
-            deny.evaluate_resource(
-                &write,
-                &Resource::Path("linked-dir/new/.env".into()),
-                Some(&workdir)
-            ),
-            Mode::Deny,
-        );
-        let deny = policy(
-            PermissionModel::Default,
-            &["Read(link)"],
-            &[],
-            &["Read(.env)"],
-        );
-        assert_eq!(
-            deny.evaluate_resource(
-                &Action::Read,
-                &Resource::Path("link".into()),
-                Some(&workdir)
-            ),
-            Mode::Deny,
-        );
-        let allow = policy(PermissionModel::Strict, &[], &[], &["Read(.env)"]);
-        assert_eq!(
-            allow.evaluate_resource(
-                &Action::Read,
-                &Resource::Path("link".into()),
-                Some(&workdir)
-            ),
-            Mode::Allow,
-        );
-        fs::remove_dir_all(root).expect("remove test directory");
-    }
-
-    #[tokio::test]
-    async fn derived_planes_reload_independently_and_preserve_explicit_resource_rules() {
-        let (root, mut asks) = PermissionPlane::new(super::super::PermissionRules::default());
-        let project = root.with_policy(policy(
-            PermissionModel::AcceptEdits,
-            &[],
-            &["Write(secret)"],
-            &["Edit"],
-        ));
-        let sibling = root.with_policy(policy(PermissionModel::Bypass, &[], &[], &[]));
-        let invocation = Invocation::tool("write", Mode::Ask);
-        let authorized = project
-            .authorize(&invocation)
-            .await
-            .expect("edit allowed at invocation");
-        let worker = authorized.clone();
-        let writing = tokio::spawn(async move {
-            worker
-                .assert(Action::Edit, Resource::Path("secret".into()))
-                .await
-        });
-        let ask = asks
-            .recv()
-            .await
-            .expect("resource rule asks despite invocation approval");
-        assert_eq!(ask.action.as_str(), "write");
-        assert_eq!(ask.remember.pattern(), "secret");
-        ask.reply
-            .send(super::super::Decision::AllowOnce)
-            .expect("send reply");
-        writing.await.expect("join").expect("approved once");
-        let before = authorized.semantic_identity_v1();
-
-        project.replace_policy(policy(
-            PermissionModel::Bypass,
-            &["Write(secret)"],
-            &[],
-            &[],
-        ));
-        assert_ne!(before, authorized.semantic_identity_v1());
-        assert!(
-            authorized
-                .assert(Action::Edit, Resource::Path("secret".into()))
-                .await
-                .is_err()
-        );
-        assert!(
-            sibling
-                .assert(Action::Edit, Resource::Path("secret".into()))
-                .await
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn additional_directories_are_component_bounded_and_rules_win() {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .expect("canonical temp directory");
-        let policy = PermissionPolicy::compile(PermissionRuleSpec {
-            additional_directories: vec![root.clone()],
-            ask: vec![format!("ExternalDir({})", root.join("blocked").display())],
-            ..PermissionRuleSpec::default()
-        })
-        .expect("compile policy");
-        let check = |path: &Path| {
-            policy.evaluate_resource(
-                &Action::ExternalDirectory,
-                &Resource::Path(path.join("*").display().to_string()),
-                None,
-            )
-        };
-        assert_eq!(check(&root.join("one/two")), Mode::Allow);
-        assert_eq!(check(&root.join("blocked")), Mode::Ask);
-        assert_eq!(check(&root.join("blocked/nested")), Mode::Ask);
-        assert_eq!(check(&root.join("../outside")), Mode::Ask);
-        assert_eq!(check(&root.with_extension("sibling")), Mode::Ask);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn external_dir_rules_match_subdirectories_and_canonical_symlinks() {
-        use std::fs;
-        use std::os::unix::fs::symlink;
-
-        let root = std::env::temp_dir().join(format!(
-            "hya-extdir-policy-{}",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
-        let allowed = root.join("allowed");
-        let secret = allowed.join("secret");
-        let secret_sub = secret.join("sub");
-        let outside = root.join("outside");
-        fs::create_dir_all(&secret_sub).expect("create secret sub");
-        fs::create_dir_all(&outside).expect("create outside");
-        symlink(&secret, allowed.join("link-to-secret")).expect("link to secret");
-        symlink(&outside, allowed.join("escape")).expect("link outside");
-        symlink(&allowed, root.join("allowed-alias")).expect("link to allowed");
-
-        let policy = PermissionPolicy::compile(PermissionRuleSpec {
-            additional_directories: vec![allowed.clone()],
-            deny: vec![format!("ExternalDir({})", secret.display())],
-            ..PermissionRuleSpec::default()
-        })
-        .expect("compile policy");
-        let check = |path: &Path| {
-            policy.evaluate_resource(
-                &Action::ExternalDirectory,
-                &Resource::Path(path.join("*").display().to_string()),
-                None,
-            )
-        };
-
-        assert_eq!(check(&allowed), Mode::Allow);
-        assert_eq!(check(&allowed.join("public/sub")), Mode::Allow);
-        assert_eq!(check(&root.join("allowed-alias/public")), Mode::Allow);
-        assert_eq!(check(&secret), Mode::Deny);
-        assert_eq!(check(&secret_sub), Mode::Deny);
-        assert_eq!(check(&secret_sub.join("file")), Mode::Deny);
-        assert_eq!(check(&allowed.join("link-to-secret")), Mode::Deny);
-        assert_eq!(check(&allowed.join("link-to-secret/sub/file")), Mode::Deny);
-        assert_eq!(check(&root.join("allowed-alias/secret/sub")), Mode::Deny);
-        // Symlink inside additional_directories escaping outside must not be allowed.
-        assert_eq!(check(&allowed.join("escape")), Mode::Ask);
-        assert_eq!(check(&allowed.join("escape/nested")), Mode::Ask);
-
-        fs::remove_dir_all(root).expect("cleanup");
-    }
+    subs
 }

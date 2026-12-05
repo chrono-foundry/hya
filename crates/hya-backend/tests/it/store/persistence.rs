@@ -264,3 +264,44 @@ async fn read_pool_reads_do_not_block_on_open_write_transaction() {
     );
     drop(tx);
 }
+
+#[tokio::test]
+async fn degraded_ram_ack_recovers_on_exit_drain() {
+    use std::time::Duration;
+    let db = TempDb::new();
+    let blocker = SessionStore::connect(&db.0).await.unwrap();
+    let store = SessionStore::connect_with_write_timeout(&db.0, Duration::from_millis(80))
+        .await
+        .unwrap();
+    let tx = blocker.begin_transaction().await.unwrap();
+    let s = SessionId::new();
+    let (seq, _) = store
+        .append_event(
+            s,
+            &Event::SessionCreated {
+                session: s,
+                parent: None,
+                agent: "build".into(),
+                model: "fake".into(),
+                workdir: "/tmp".into(),
+                project: None,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(seq.0, 1);
+    assert!(matches!(
+        store.health(),
+        hya_backend::store::StoreHealth::Degraded { .. }
+    ));
+    assert!(store.read_projection(s).await.unwrap().session.id == Some(s));
+    tx.rollback().await.unwrap();
+    let report = store.drain_for_exit(Duration::from_secs(5)).await;
+    assert!(matches!(
+        report,
+        hya_backend::store::ExitDrainReport::Recovered { .. }
+    ));
+    assert_eq!(store.health(), hya_backend::store::StoreHealth::Healthy);
+    assert_eq!(blocker.replay(s).await.unwrap().len(), 1);
+}

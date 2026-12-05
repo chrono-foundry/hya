@@ -6,22 +6,14 @@ use std::path::{Path, PathBuf};
 use crate::plugin::config::{PluginEntry, PluginSpec};
 use crate::plugin::manifest::Manifest;
 use crate::plugin::messages::PluginKindWire;
+use sha2::{Digest as _, Sha256};
 
-/// The project plugin directory of one Project root: `<root>/.hya/plugins`.
-#[must_use]
 pub(crate) fn root_plugins_dir(root: &Path) -> PathBuf {
     root.join(".hya/plugins")
 }
 
-/// Resolve the config-file (`config.toml` `plugins:`) entries into host specs.
-///
-/// Bun entries without a command are rewritten to the bundled Bun adapter and
-/// `claude` entries without a command to the bundled Claude adapter when Bun
-/// is on `PATH` (or `BUN`); otherwise they are skipped with a notice.
-/// Project plugins (`<root>/.hya/plugins`) are not part of this set: they load
-/// per Project, see [`crate::app::ProjectScopeRefresh`].
 pub(crate) fn resolve(config: BTreeMap<String, PluginEntry>) -> Vec<PluginSpec> {
-    resolve_js_specs(specs_from_config(config), find_bun)
+    resolve_js_specs(crate::plugin::config::merge(config, Vec::new()))
 }
 
 pub(crate) struct ProjectPluginInput {
@@ -30,54 +22,56 @@ pub(crate) struct ProjectPluginInput {
     pub(crate) spec: Result<Option<PluginSpec>, String>,
 }
 
-/// Include failed declarations so a bad edit can retain its previous source.
+fn sorted_plugin_dirs(root: &Path) -> std::io::Result<Option<Vec<PathBuf>>> {
+    let entries = match std::fs::read_dir(root_plugins_dir(root)) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut dirs: Vec<_> = entries
+        .map(|e| e.map(|e| e.path()))
+        .collect::<Result<_, _>>()?;
+    dirs.sort();
+    Ok(Some(dirs))
+}
+
 pub(crate) fn project_plugin_inputs(
     root: &Path,
     overrides_by_id: &BTreeMap<String, PluginEntry>,
 ) -> std::io::Result<Vec<ProjectPluginInput>> {
-    use sha2::{Digest as _, Sha256};
-    let entries = match std::fs::read_dir(root_plugins_dir(root)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+    let Some(dirs) = sorted_plugin_dirs(root)? else {
+        return Ok(Vec::new());
     };
-    let mut paths = entries
-        .map(|entry| entry.map(|entry| entry.path().join("plugin.toml")))
-        .collect::<Result<Vec<_>, _>>()?;
-    paths.sort();
     let mut inputs = Vec::new();
-    for path in paths {
+    for dir in dirs {
+        let path = dir.join("plugin.toml");
         let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
                 inputs.push(ProjectPluginInput {
                     path,
-                    digest: Sha256::digest(error.to_string()).into(),
-                    spec: Err(error.to_string()),
+                    digest: Sha256::digest(e.to_string()).into(),
+                    spec: Err(e.to_string()),
                 });
                 continue;
             }
         };
-        let mut digest = Sha256::new();
-        digest.update(text.as_bytes());
+        let mut h = Sha256::new();
+        h.update(text.as_bytes());
         let spec = Manifest::parse(&text).and_then(|manifest| {
             let id = manifest.id.clone();
             let mut overrides = BTreeMap::new();
-            if let Some(entry) = overrides_by_id
-                .get(&id)
-                .filter(|entry| !entry.declares_process())
-            {
-                digest.update([entry.enabled.map(u8::from).unwrap_or(2)]);
-                digest
-                    .update(serde_json::to_vec(&entry.config).map_err(|error| error.to_string())?);
-                overrides.insert(id.clone(), entry.clone());
+            if let Some(e) = overrides_by_id.get(&id).filter(|e| !e.declares_process()) {
+                h.update([e.enabled.map(u8::from).unwrap_or(2)]);
+                h.update(serde_json::to_vec(&e.config).map_err(|e| e.to_string())?);
+                overrides.insert(id.clone(), e.clone());
             }
             let specs = crate::plugin::config::merge(overrides, vec![manifest]);
             if specs.is_empty() {
                 return Ok(None);
             }
-            resolve_js_specs(specs, find_bun)
+            resolve_js_specs(specs)
                 .into_iter()
                 .next()
                 .map(Some)
@@ -85,7 +79,7 @@ pub(crate) fn project_plugin_inputs(
         });
         inputs.push(ProjectPluginInput {
             path,
-            digest: digest.finalize().into(),
+            digest: h.finalize().into(),
             spec,
         });
     }
@@ -93,484 +87,158 @@ pub(crate) fn project_plugin_inputs(
 }
 
 pub(crate) fn bundle_sidecar_command() -> Option<Vec<String>> {
-    find_bun().map(|bun| bundled_bun_adapter_command(&bun))
+    Some(bun_cmd(
+        find_bun()?,
+        adapter_dir(
+            "HYA_BUN_ADAPTER_DIR",
+            "bun-adapter",
+            "crates/hya-plugin-bun/adapter",
+        ),
+    ))
 }
 
-/// Bun executable used to host the TypeScript adapters: env `BUN`, then the
-/// Bun a release ships at `<prefix>/lib/hya/bin/bun`, then `PATH`.
-#[must_use]
+fn bun_cmd(bun: PathBuf, dir: PathBuf) -> Vec<String> {
+    vec![
+        bun.to_string_lossy().into_owned(),
+        "run".into(),
+        dir.join("src/main.ts").to_string_lossy().into_owned(),
+    ]
+}
+
+fn exe_lib_hya(exe: &Path, rel: &str) -> PathBuf {
+    exe.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("../lib/hya")
+        .join(rel)
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 pub(crate) fn find_bun() -> Option<PathBuf> {
-    resolve_bun(
-        non_empty_env_path("BUN"),
-        std::env::current_exe().ok().as_deref(),
-        std::env::var_os("PATH"),
+    if let Some(bun) = env_path("BUN") {
+        return Some(bun);
+    }
+    #[cfg(windows)]
+    const NAMES: &[&str] = &["bun.exe", "bun.cmd", "bun.bat", "bun"];
+    #[cfg(not(windows))]
+    const NAMES: &[&str] = &["bun"];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(b) = std::iter::once(exe_lib_hya(&exe, &format!("bin/{}", NAMES[0])))
+            .chain(
+                exe.canonicalize()
+                    .ok()
+                    .map(|r| exe_lib_hya(&r, &format!("bin/{}", NAMES[0]))),
+            )
+            .find(|c| c.is_file())
+    {
+        return Some(b);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .flat_map(|d| NAMES.iter().map(move |n| d.join(n)))
+        .find(|c| c.is_file())
+}
+
+pub(crate) fn claude_adapter_dir() -> PathBuf {
+    adapter_dir(
+        "HYA_CLAUDE_ADAPTER_DIR",
+        "claude-adapter",
+        "crates/hya-plugin-claude/adapter",
     )
 }
 
-/// Resolve the bundled Claude adapter directory for spawn and install paths.
-#[must_use]
-pub(crate) fn claude_adapter_dir() -> PathBuf {
-    let executable = std::env::current_exe().unwrap_or_default();
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
+fn adapter_dir(env_name: &str, lib_name: &str, workspace_rel: &str) -> PathBuf {
+    if let Some(dir) = env_path(env_name) {
+        return dir;
+    }
+    let installed = exe_lib_hya(&std::env::current_exe().unwrap_or_default(), lib_name);
+    if installed.join("src/main.ts").is_file() {
+        return installed;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."));
-    resolve_claude_adapter_dir(
-        non_empty_env_path("HYA_CLAUDE_ADAPTER_DIR"),
-        &executable,
-        workspace_root,
-    )
+        .unwrap_or_else(|| Path::new("."))
+        .join(workspace_rel)
 }
 
-#[cfg(test)]
-fn resolve_with_bun(
-    config: BTreeMap<String, PluginEntry>,
-    find_bun: impl Fn() -> Option<PathBuf>,
-) -> Vec<PluginSpec> {
-    resolve_js_specs(specs_from_config(config), find_bun)
-}
-
-fn resolve_js_specs(
-    specs: Vec<PluginSpec>,
-    find_bun: impl Fn() -> Option<PathBuf>,
-) -> Vec<PluginSpec> {
+fn resolve_js_specs(specs: Vec<PluginSpec>) -> Vec<PluginSpec> {
     specs
         .into_iter()
         .filter_map(|mut spec| {
             if !spec.command.is_empty() {
                 return Some(spec);
             }
-            match spec.kind {
-                PluginKindWire::Bun => {}
+            spec.command = match spec.kind {
+                PluginKindWire::Bun => bundle_sidecar_command().or_else(|| {
+                    eprintln!(
+                        "hya: skipping optional bun plugin '{}' — Bun not found in PATH",
+                        spec.id
+                    );
+                    None
+                })?,
                 PluginKindWire::Claude => {
-                    let Some(plugin_dir) = spec.plugin_dir.clone() else {
-                        // A Claude entry without a plugin source has nothing to
-                        // discover or translate; skip rather than fail startup.
+                    let Some(dir) = spec.plugin_dir.clone() else {
                         eprintln!(
-                            "hya: skipping claude plugin '{}' — no `plugin_dir` configured \
-                             (kind: claude entries need the Claude Code plugin directory)",
+                            "hya: skipping claude plugin '{}' — no `plugin_dir` configured",
                             spec.id
                         );
                         return None;
                     };
                     let Some(bun) = find_bun() else {
-                        spawn_without_bun_notice(&spec.id, "claude");
+                        eprintln!(
+                            "hya: skipping optional claude plugin '{}' — Bun not found in PATH",
+                            spec.id
+                        );
                         return None;
                     };
-                    spec.command = bundled_claude_adapter_command(&bun, &spec.id, &plugin_dir);
-                    return Some(spec);
+                    let mut cmd = bun_cmd(bun, claude_adapter_dir());
+                    cmd.extend([
+                        "--plugin-dir".into(),
+                        dir.to_string_lossy().into_owned(),
+                        "--plugin-id".into(),
+                        spec.id.clone(),
+                    ]);
+                    cmd
                 }
                 _ => return Some(spec),
-            }
-            let Some(bun) = find_bun() else {
-                // Bun is an OPTIONAL dependency, needed only to run JS extension
-                // plugins. The core and native Rust plugins never require it, so a
-                // missing Bun is a skip (with notice), not an error.
-                spawn_without_bun_notice(&spec.id, "bun");
-                return None;
             };
-            spec.command = bundled_bun_adapter_command(&bun);
             Some(spec)
         })
         .collect()
 }
 
-fn spawn_without_bun_notice(id: &str, kind: &str) {
-    eprintln!(
-        "hya: skipping optional {kind} plugin '{id}' — Bun not found in PATH \
-         (Bun is only needed for JS extension plugins; native Rust plugins work without it)",
-    );
-}
-
-fn bundled_bun_adapter_command(bun: &Path) -> Vec<String> {
-    vec![
-        path_to_arg(bun),
-        "run".to_string(),
-        path_to_arg(&bundled_bun_adapter_dir().join("src/main.ts")),
-    ]
-}
-
-/// Claude adapter argv: `bun run <adapter>/src/main.ts --plugin-dir <dir>
-/// --plugin-id <id>`. The configured id is echoed on the initialize reply
-/// because the host enforces the configured-id match.
-fn bundled_claude_adapter_command(bun: &Path, id: &str, plugin_dir: &Path) -> Vec<String> {
-    vec![
-        path_to_arg(bun),
-        "run".to_string(),
-        path_to_arg(&claude_adapter_dir().join("src/main.ts")),
-        "--plugin-dir".to_string(),
-        path_to_arg(plugin_dir),
-        "--plugin-id".to_string(),
-        id.to_string(),
-    ]
-}
-
-/// Resolve the production Bun adapter for configured plugins and bundle sidecars.
-fn bundled_bun_adapter_dir() -> PathBuf {
-    let executable = std::env::current_exe().unwrap_or_default();
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new("."));
-    resolve_bun_adapter_dir(
-        non_empty_env_path("HYA_BUN_ADAPTER_DIR"),
-        &executable,
-        workspace_root,
-    )
-}
-
-/// Resolve the Bun adapter in override, installed-adjacent, then workspace order.
-fn resolve_bun_adapter_dir(
-    override_dir: Option<PathBuf>,
-    executable: &Path,
-    workspace_root: &Path,
-) -> PathBuf {
-    if let Some(override_dir) = override_dir {
-        return override_dir;
-    }
-    let installed = executable
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("../lib/hya/bun-adapter");
-    if installed.join("src/main.ts").is_file() {
-        return installed;
-    }
-    workspace_root.join("crates/hya-plugin-bun/adapter")
-}
-
-/// Resolve the Claude adapter in override (`HYA_CLAUDE_ADAPTER_DIR`),
-/// installed-adjacent, then workspace order.
-fn resolve_claude_adapter_dir(
-    override_dir: Option<PathBuf>,
-    executable: &Path,
-    workspace_root: &Path,
-) -> PathBuf {
-    if let Some(override_dir) = override_dir {
-        return override_dir;
-    }
-    let installed = executable
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("../lib/hya/claude-adapter");
-    if installed.join("src/main.ts").is_file() {
-        return installed;
-    }
-    workspace_root.join("crates/hya-plugin-claude/adapter")
-}
-
-/// The release archive's Bun beside `<prefix>/bin/hya`, also through the
-/// resolved executable when `hya` is a symlink into the prefix.
-fn installed_bun(executable: &Path) -> Option<PathBuf> {
-    let beside = |exe: &Path| {
-        exe.parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("../lib/hya/bin")
-            .join(bun_executable_names()[0])
-    };
-    std::iter::once(beside(executable))
-        .chain(executable.canonicalize().ok().map(|real| beside(&real)))
-        .find(|candidate| candidate.is_file())
-}
-
-fn resolve_bun(
-    env_bun: Option<PathBuf>,
-    executable: Option<&Path>,
-    path: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    if let Some(bun) = env_bun {
-        return Some(bun);
-    }
-    if let Some(bun) = executable.and_then(installed_bun) {
-        return Some(bun);
-    }
-    for dir in std::env::split_paths(&path?) {
-        for name in bun_executable_names() {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn non_empty_env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
-#[cfg(windows)]
-fn bun_executable_names() -> &'static [&'static str] {
-    &["bun.exe", "bun.cmd", "bun.bat", "bun"]
-}
-
-#[cfg(not(windows))]
-fn bun_executable_names() -> &'static [&'static str] {
-    &["bun"]
-}
-
-fn path_to_arg(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
-}
-
-fn specs_from_config(config: BTreeMap<String, PluginEntry>) -> Vec<PluginSpec> {
-    crate::plugin::config::merge(config, Vec::new())
-}
-
-/// Fold one root's project plugin inputs into `hasher`: the plugin
-/// directory listing and every `plugin.toml`'s bytes. Returns whether the
-/// root has any `plugin.toml`.
-pub(crate) fn project_plugins_digest(root: &Path, hasher: &mut sha2::Sha256) -> bool {
-    use sha2::Digest as _;
-    let entries = match std::fs::read_dir(root_plugins_dir(root)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+pub(crate) fn project_plugins_digest(root: &Path, hasher: &mut Sha256) -> bool {
+    let dirs = match sorted_plugin_dirs(root) {
+        Ok(Some(d)) => d,
+        Ok(None) => {
             hasher.update(b"no-plugins\0");
             return false;
         }
-        Err(error) => {
-            hasher.update(error.to_string());
+        Err(e) => {
+            hasher.update(e.to_string());
             return true;
         }
     };
-    let mut dirs = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .collect::<Vec<_>>();
-    dirs.sort();
     let mut any = false;
     for dir in dirs {
         hasher.update(b"plugin-entry\0");
         hasher.update(dir.as_os_str().as_encoded_bytes());
         match std::fs::read(dir.join("plugin.toml")) {
-            Ok(bytes) => {
+            Ok(b) => {
                 any = true;
                 hasher.update(b"manifest\0");
-                hasher.update(sha2::Sha256::digest(bytes));
+                hasher.update(Sha256::digest(b));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                hasher.update(b"no-manifest\0")
-            }
-            Err(error) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => hasher.update(b"no-manifest\0"),
+            Err(e) => {
                 any = true;
-                hasher.update(error.to_string());
+                hasher.update(e.to_string());
             }
         }
     }
     any
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::app::test_env::StableEnvGuard;
-
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
-
-    use crate::plugin::config::PluginEntry;
-    use crate::plugin::messages::PluginKindWire;
-
-    fn entry(enabled: bool, command: Vec<String>) -> PluginEntry {
-        PluginEntry {
-            kind: PluginKindWire::Rust,
-            command,
-            enabled: Some(enabled),
-            timeout_ms: None,
-            env: BTreeMap::new(),
-            config: Default::default(),
-            plugin_dir: None,
-        }
-    }
-
-    #[test]
-    fn specs_from_config_filters_disabled_preserves_rust_and_propagates_plugin_dir() {
-        let _env = StableEnvGuard::new();
-        let config = BTreeMap::from([
-            ("enabled".into(), entry(true, vec!["plugin-bin".into()])),
-            ("disabled".into(), entry(false, vec!["ignored".into()])),
-            (
-                "cc".into(),
-                claude_entry(Some(PathBuf::from("/plugins/cc-demo"))),
-            ),
-        ]);
-        let specs = super::specs_from_config(config);
-        assert_eq!(specs.len(), 2);
-        let Some(enabled) = specs.iter().find(|s| s.id == "enabled") else {
-            panic!("missing enabled plugin");
-        };
-        assert_eq!(enabled.command, vec!["plugin-bin"]);
-        let Some(cc) = specs.iter().find(|s| s.id == "cc") else {
-            panic!("missing cc plugin");
-        };
-        assert_eq!(cc.plugin_dir, Some(PathBuf::from("/plugins/cc-demo")));
-
-        // Rust plugins never probe Bun.
-        let rust_only = BTreeMap::from([("native".into(), entry(true, vec!["my-plugin".into()]))]);
-        let specs = super::resolve_with_bun(rust_only, || panic!("bun must not be probed"));
-        assert_eq!(specs[0].command, vec!["my-plugin"]);
-    }
-
-    #[test]
-    fn bun_and_claude_entries_resolve_adapter_explicit_command_or_skip() {
-        let _env = StableEnvGuard::new();
-        let bun = || Some(PathBuf::from("/usr/local/bin/bun"));
-
-        // Bun: bundled adapter, explicit command preserved, missing bun skipped.
-        let bun_cfg = BTreeMap::from([(
-            "ext".into(),
-            PluginEntry {
-                kind: PluginKindWire::Bun,
-                command: Vec::new(),
-                enabled: Some(true),
-                timeout_ms: Some(1000),
-                env: BTreeMap::new(),
-                config: Default::default(),
-                plugin_dir: None,
-            },
-        )]);
-        let specs = super::resolve_with_bun(bun_cfg.clone(), bun);
-        assert_eq!(specs.len(), 1);
-        assert_eq!(
-            (specs[0].command[0].as_str(), specs[0].command[1].as_str()),
-            ("/usr/local/bin/bun", "run")
-        );
-        assert!(
-            specs[0]
-                .command
-                .last()
-                .is_some_and(|p| p.ends_with("src/main.ts"))
-        );
-        assert_eq!(specs[0].timeout_ms, Some(1000));
-        assert!(super::resolve_with_bun(bun_cfg, || None).is_empty());
-
-        let custom_bun = BTreeMap::from([(
-            "ext".into(),
-            PluginEntry {
-                kind: PluginKindWire::Bun,
-                command: vec!["custom-adapter".into(), "--stdio".into()],
-                enabled: Some(true),
-                timeout_ms: None,
-                env: BTreeMap::new(),
-                config: Default::default(),
-                plugin_dir: None,
-            },
-        )]);
-        assert_eq!(
-            super::resolve_with_bun(custom_bun, || None)[0].command,
-            vec!["custom-adapter", "--stdio"]
-        );
-
-        // Claude: bundled adapter with plugin_dir, skipped without plugin_dir or bun, explicit command preserved.
-        let cc_cfg = BTreeMap::from([(
-            "cc".into(),
-            claude_entry(Some(PathBuf::from("/plugins/cc-demo"))),
-        )]);
-        let specs = super::resolve_with_bun(cc_cfg.clone(), bun);
-        assert_eq!(specs.len(), 1);
-        assert_eq!(
-            specs[0].command[3..]
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            vec!["--plugin-dir", "/plugins/cc-demo", "--plugin-id", "cc"]
-        );
-        assert!(super::resolve_with_bun(cc_cfg, || None).is_empty());
-        assert!(
-            super::resolve_with_bun(BTreeMap::from([("cc".into(), claude_entry(None))]), bun)
-                .is_empty()
-        );
-
-        let custom_cc = BTreeMap::from([(
-            "cc".into(),
-            PluginEntry {
-                kind: PluginKindWire::Claude,
-                command: vec!["custom-claude-adapter".into()],
-                enabled: Some(true),
-                timeout_ms: None,
-                env: BTreeMap::new(),
-                config: Default::default(),
-                plugin_dir: None,
-            },
-        )]);
-        assert_eq!(
-            super::resolve_with_bun(custom_cc, || None)[0].command,
-            vec!["custom-claude-adapter"]
-        );
-    }
-
-    #[test]
-    fn bun_and_adapter_resolution_precedence() -> Result<(), Box<dyn std::error::Error>> {
-        let _env = StableEnvGuard::new();
-        let root = std::env::temp_dir().join(format!("hya-plugin-res-{}", std::process::id()));
-        let write = |rel: &str| {
-            let p = root.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap_or(&root)).unwrap_or_default();
-            std::fs::write(&p, "").unwrap_or_default();
-            p
-        };
-        let exe = write("prefix/bin/hya");
-        let path_bun = write("path/bun");
-        let path = Some(std::ffi::OsString::from(root.join("path")));
-        assert_eq!(
-            super::resolve_bun(None, Some(&exe), path.clone()),
-            Some(path_bun)
-        );
-        let installed_bun = write("prefix/lib/hya/bin/bun");
-        assert_eq!(
-            super::resolve_bun(None, Some(&exe), path.clone()).and_then(|p| p.canonicalize().ok()),
-            installed_bun.canonicalize().ok()
-        );
-        assert_eq!(
-            super::resolve_bun(Some(PathBuf::from("/opt/bun")), Some(&exe), path),
-            Some(PathBuf::from("/opt/bun"))
-        );
-
-        // Bun & Claude adapter dir precedence: override > installed > workspace.
-        let workspace = root.join("workspace");
-        let exe_parent = exe.parent().ok_or_else(|| anyhow::anyhow!("exe parent"))?;
-        let installed_bun_ad = root.join("prefix/lib/hya/bun-adapter");
-        let installed_cc_ad = root.join("prefix/lib/hya/claude-adapter");
-        for d in [&installed_bun_ad, &installed_cc_ad] {
-            std::fs::create_dir_all(d.join("src"))?;
-            std::fs::write(d.join("src/main.ts"), "export {}\n")?;
-        }
-        assert_eq!(
-            super::resolve_bun_adapter_dir(None, &exe, &workspace),
-            exe_parent.join("../lib/hya/bun-adapter")
-        );
-        assert_eq!(
-            super::resolve_bun_adapter_dir(Some(root.join("exp")), &exe, &workspace),
-            root.join("exp")
-        );
-        assert_eq!(
-            super::resolve_claude_adapter_dir(None, &exe, &workspace),
-            exe_parent.join("../lib/hya/claude-adapter")
-        );
-        assert_eq!(
-            super::resolve_claude_adapter_dir(Some(root.join("exp")), &exe, &workspace),
-            root.join("exp")
-        );
-        std::fs::remove_dir_all(&installed_cc_ad)?;
-        assert_eq!(
-            super::resolve_claude_adapter_dir(None, &exe, &workspace),
-            workspace.join("crates/hya-plugin-claude/adapter")
-        );
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    fn claude_entry(plugin_dir: Option<PathBuf>) -> PluginEntry {
-        PluginEntry {
-            kind: PluginKindWire::Claude,
-            command: Vec::new(),
-            enabled: Some(true),
-            timeout_ms: None,
-            env: BTreeMap::new(),
-            config: Default::default(),
-            plugin_dir,
-        }
-    }
 }

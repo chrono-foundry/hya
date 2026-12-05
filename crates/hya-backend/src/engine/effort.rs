@@ -1,231 +1,106 @@
-use crate::provider::ReasoningEffort;
-use hya_native_v3_wire::domain::ModelRef;
+use crate::provider::ReasoningEffort as E;
+use hya_native_v3_wire::domain::ModelRef as M;
 
-/// Origin of an effective reasoning effort selection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EffortSource {
-    /// Explicit `#variant` model suffix.
     Suffix,
-    /// The Agent's own default effort (see [`AgentEffortSource`]).
     Agent,
-    /// Persisted per-model user preference.
     Preference,
-    /// Configured model default.
     ModelDefault,
-    /// Configured global default.
     GlobalDefault,
-    /// No effort will be sent.
     None,
 }
-
-/// Effective effort and the layer that supplied it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EffectiveEffort {
-    /// Typed effort, or `None` when the request omits effort.
-    pub effort: Option<ReasoningEffort>,
-    /// Precedence layer that supplied `effort`.
-    pub source: EffortSource,
-}
-
-/// Which Agent-level layer chose an Agent's default effort, highest first.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentEffortSource {
-    /// Set by the user at runtime (durable, per Agent).
     Preference,
-    /// `agents.<id>.reasoning` in the user's configuration file.
     Configured,
-    /// The bundle Agent's authored `model_policy.reasoning`.
     Authored,
 }
-
-/// Pick an Agent's default effort: runtime preference > configuration >
-/// authored policy. `None` when the Agent has no effort of its own.
-#[must_use]
-pub(crate) fn agent_effort(
-    preference: Option<ReasoningEffort>,
-    configured: Option<ReasoningEffort>,
-    authored: Option<ReasoningEffort>,
-) -> Option<(ReasoningEffort, AgentEffortSource)> {
-    preference
-        .map(|effort| (effort, AgentEffortSource::Preference))
-        .or_else(|| configured.map(|effort| (effort, AgentEffortSource::Configured)))
-        .or_else(|| authored.map(|effort| (effort, AgentEffortSource::Authored)))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EffectiveEffort {
+    pub effort: Option<E>,
+    pub source: EffortSource,
 }
-
-/// Resolve the effective effort using suffix, agent, preference, model-default,
-/// and global-default precedence.
-///
-/// `variants` contains the advertised labels for the base model. An invalid
-/// selected effort is omitted and logged rather than falling through.
-#[must_use]
+pub(crate) fn agent_effort(
+    p: Option<E>,
+    c: Option<E>,
+    a: Option<E>,
+) -> Option<(E, AgentEffortSource)> {
+    use AgentEffortSource as A;
+    [(p, A::Preference), (c, A::Configured), (a, A::Authored)]
+        .into_iter()
+        .find_map(|(e, s)| Some((e?, s)))
+}
 pub(crate) fn resolve_effort(
-    model: &ModelRef,
-    agent: Option<ReasoningEffort>,
-    preference: Option<ReasoningEffort>,
-    model_default: Option<ReasoningEffort>,
-    global_default: Option<ReasoningEffort>,
-    variants: Option<&[String]>,
+    m: &M,
+    a: Option<E>,
+    p: Option<E>,
+    md: Option<E>,
+    gd: Option<E>,
+    vs: Option<&[String]>,
 ) -> EffectiveEffort {
-    let valid = |effort: ReasoningEffort| {
-        effort == ReasoningEffort::Off
-            || variants.is_none_or(|labels| {
-                labels.iter().any(|label| {
-                    ReasoningEffort::parse(label).is_some_and(|candidate| candidate == effort)
-                })
-            })
+    use EffortSource as S;
+    let pick = match m.as_str().rsplit_once('#') {
+        Some((_, sfx)) => E::parse(sfx).map(|e| (e, S::Suffix)),
+        None => [
+            (a, S::Agent),
+            (p, S::Preference),
+            (md, S::ModelDefault),
+            (gd, S::GlobalDefault),
+        ]
+        .into_iter()
+        .find_map(|(e, s)| Some((e?, s))),
     };
-    let invalid = || {
-        tracing::warn!(model = %model, "invalid reasoning effort for model; omitting effort");
-        EffectiveEffort {
-            effort: None,
-            source: EffortSource::None,
-        }
-    };
-
-    if let Some((_, suffix)) = model.as_str().rsplit_once('#') {
-        let Some(effort) = ReasoningEffort::parse(suffix) else {
-            return invalid();
-        };
-        return if valid(effort) {
-            EffectiveEffort {
-                effort: Some(effort),
-                source: EffortSource::Suffix,
-            }
-        } else {
-            invalid()
+    let ok = |e: E| e == E::Off || vs.is_none_or(|vs| vs.iter().any(|v| E::parse(v) == Some(e)));
+    if let Some((e, source)) = pick.filter(|(e, _)| ok(*e)) {
+        return EffectiveEffort {
+            effort: Some(e),
+            source,
         };
     }
-    for (candidate, source) in [
-        (agent, EffortSource::Agent),
-        (preference, EffortSource::Preference),
-        (model_default, EffortSource::ModelDefault),
-        (global_default, EffortSource::GlobalDefault),
-    ] {
-        if let Some(effort) = candidate {
-            return if valid(effort) {
-                EffectiveEffort {
-                    effort: Some(effort),
-                    source,
-                }
-            } else {
-                invalid()
-            };
-        }
+    if pick.is_some() || m.as_str().contains('#') {
+        tracing::warn!(model = %m, "invalid reasoning effort for model; omitting effort");
     }
     EffectiveEffort {
         effort: None,
-        source: EffortSource::None,
+        source: S::None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn model(name: &str) -> ModelRef {
-        ModelRef::new(name)
-    }
-    fn all() -> Vec<String> {
-        vec!["low".into(), "medium".into(), "high".into()]
-    }
-
     #[test]
-    fn precedence_each_layer_wins_over_lower_layers() {
-        let variants = all();
-        let cases = [
-            (
-                "m#high",
-                Some(ReasoningEffort::High),
-                Some(ReasoningEffort::Medium),
-                Some(ReasoningEffort::Low),
-                Some(ReasoningEffort::Low),
-                EffortSource::Suffix,
-                Some(ReasoningEffort::High),
-            ),
-            (
-                "m",
-                Some(ReasoningEffort::High),
-                Some(ReasoningEffort::Medium),
-                Some(ReasoningEffort::Low),
-                Some(ReasoningEffort::Low),
-                EffortSource::Agent,
-                Some(ReasoningEffort::High),
-            ),
-            (
-                "m",
-                None,
-                Some(ReasoningEffort::Medium),
-                Some(ReasoningEffort::Low),
-                Some(ReasoningEffort::Low),
-                EffortSource::Preference,
-                Some(ReasoningEffort::Medium),
-            ),
-            (
-                "m",
-                None,
-                None,
-                Some(ReasoningEffort::Low),
-                Some(ReasoningEffort::Medium),
-                EffortSource::ModelDefault,
-                Some(ReasoningEffort::Low),
-            ),
-            (
-                "m",
-                None,
-                None,
-                None,
-                Some(ReasoningEffort::Medium),
-                EffortSource::GlobalDefault,
-                Some(ReasoningEffort::Medium),
-            ),
-            ("m", None, None, None, None, EffortSource::None, None),
-        ];
-        for (name, agent, preference, model_default, global_default, source, effort) in cases {
-            let got = resolve_effort(
-                &model(name),
-                agent,
-                preference,
-                model_default,
-                global_default,
-                Some(&variants),
-            );
-            assert_eq!(got.source, source, "{name}");
-            assert_eq!(got.effort, effort, "{name}");
-        }
-    }
-
-    #[test]
-    fn invalid_suffix_or_layer_value_resolves_to_none() {
-        let variants = all();
-        let got = resolve_effort(
-            &model("m#invalid"),
-            Some(ReasoningEffort::High),
-            None,
-            None,
-            None,
-            Some(&variants),
+    fn effort_precedence_and_invalid_values() {
+        let vs: Vec<String> = ["low", "medium", "high"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let r = |m, a, p, md, gd| resolve_effort(&M::new(m), a, p, md, gd, Some(&vs));
+        let mk = |effort, source| EffectiveEffort { effort, source };
+        assert_eq!(
+            r("m#high", Some(E::Low), None, None, None),
+            mk(Some(E::High), EffortSource::Suffix)
         );
         assert_eq!(
-            got,
-            EffectiveEffort {
-                effort: None,
-                source: EffortSource::None
-            }
-        );
-        let got = resolve_effort(
-            &model("m"),
-            Some(ReasoningEffort::Max),
-            None,
-            None,
-            None,
-            Some(&variants),
+            r("m", Some(E::High), Some(E::Medium), None, None),
+            mk(Some(E::High), EffortSource::Agent)
         );
         assert_eq!(
-            got,
-            EffectiveEffort {
-                effort: None,
-                source: EffortSource::None
-            }
+            r("m", None, Some(E::Medium), Some(E::Low), None),
+            mk(Some(E::Medium), EffortSource::Preference)
         );
+        assert_eq!(
+            r("m", None, None, Some(E::Low), Some(E::Medium)),
+            mk(Some(E::Low), EffortSource::ModelDefault)
+        );
+        assert_eq!(
+            r("m", None, None, None, Some(E::Medium)),
+            mk(Some(E::Medium), EffortSource::GlobalDefault)
+        );
+        let none = mk(None, EffortSource::None);
+        assert_eq!(r("m", None, None, None, None), none);
+        assert_eq!(r("m#bad", Some(E::High), None, None, None), none);
+        assert_eq!(r("m", Some(E::Max), None, None, None), none);
     }
 }

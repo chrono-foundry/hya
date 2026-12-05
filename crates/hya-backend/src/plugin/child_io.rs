@@ -1,0 +1,907 @@
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::plugin::protocol::{JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
+
+pub(crate) fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __impl_plugin_rpc_error {
+    ($err:ty, $over_arm:pat => $over_val:expr, $over_fn:expr) => {
+        impl From<$crate::plugin::child_io::codec::FrameError> for $err {
+            fn from(e: $crate::plugin::child_io::codec::FrameError) -> Self {
+                use $crate::plugin::child_io::codec::FrameError;
+                match e {
+                    e @ FrameError::ReplyQueueFull => Self::Io(e.to_string()),
+                    FrameError::Closed => Self::Closed,
+                    FrameError::Io(m) => Self::Io(m),
+                    FrameError::Json(m) => Self::Json(m),
+                    $over_arm => $over_val,
+                }
+            }
+        }
+        impl $crate::plugin::child_io::RpcError for $err {
+            fn overloaded() -> Self {
+                Self::Overloaded
+            }
+            fn timeout(m: &str) -> Self {
+                Self::Timeout { method: m.into() }
+            }
+            fn oversized(l: usize) -> Self {
+                ($over_fn)(l)
+            }
+            fn empty_command() -> Self {
+                Self::EmptyCommand
+            }
+            fn missing_pipe(p: &'static str) -> Self {
+                Self::MissingPipe(p)
+            }
+            fn rpc(code: i64, message: String) -> Self {
+                Self::Rpc { code, message }
+            }
+        }
+    };
+}
+pub(crate) use __impl_plugin_rpc_error as impl_rpc_error;
+
+pub mod io_tasks {
+    use std::future::Future;
+    use tokio::task::JoinHandle;
+    use tokio_util::task::TaskTracker;
+    tokio::task_local! { static TRACKER: Option<TaskTracker>; }
+
+    #[must_use]
+    pub fn current() -> Option<TaskTracker> {
+        TRACKER.try_with(Clone::clone).ok().flatten()
+    }
+    pub fn scope<F: Future>(t: Option<TaskTracker>, f: F) -> impl Future<Output = F::Output> {
+        TRACKER.scope(t, f)
+    }
+    pub fn spawn<F: Future + Send + 'static>(f: F) -> JoinHandle<F::Output>
+    where
+        F::Output: Send + 'static,
+    {
+        spawn_in(current(), f)
+    }
+    pub fn spawn_in<F: Future + Send + 'static>(
+        t: Option<TaskTracker>,
+        f: F,
+    ) -> JoinHandle<F::Output>
+    where
+        F::Output: Send + 'static,
+    {
+        let s = scope(t.clone(), f);
+        match t {
+            Some(t) => t.spawn(s),
+            None => tokio::spawn(s),
+        }
+    }
+}
+
+pub mod codec {
+    use serde::Serialize;
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+    pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+    #[derive(Debug, thiserror::Error)]
+    pub enum FrameError {
+        #[error("io: {0}")]
+        Io(String),
+        #[error("json: {0}")]
+        Json(String),
+        #[error("stdio writer closed")]
+        Closed,
+        #[error("stdio reply queue full")]
+        ReplyQueueFull,
+        #[error("line exceeded {limit} bytes")]
+        OversizedLine { limit: usize, id: Option<u64> },
+    }
+
+    pub async fn read_line_with_limit<R: AsyncRead + Unpin>(
+        r: &mut BufReader<R>,
+        buf: &mut Vec<u8>,
+        max_limit: impl Fn() -> usize,
+    ) -> Result<usize, FrameError> {
+        buf.clear();
+        let (mut over, mut limit) = (None::<ResponseId>, MAX_LINE_BYTES);
+        loop {
+            let avail = r
+                .fill_buf()
+                .await
+                .map_err(|e| FrameError::Io(e.to_string()))?;
+            let nl = avail.iter().position(|&b| b == b'\n');
+            let take = nl.map_or(avail.len(), |i| i + 1);
+            if over.is_none() && buf.len() + take > limit {
+                limit = max_limit();
+            }
+            if let Some(s) = &mut over {
+                s.feed(&avail[..take]);
+            } else if buf.len() + take > limit {
+                let mut s = ResponseId::default();
+                s.feed(buf);
+                s.feed(&avail[..take]);
+                buf.clear();
+                buf.shrink_to_fit();
+                over = Some(s);
+            } else {
+                buf.extend_from_slice(&avail[..take]);
+            }
+            r.consume(take);
+            if take == 0 || nl.is_some() {
+                return over.map_or(Ok(buf.len()), |s| {
+                    Err(FrameError::OversizedLine { limit, id: s.id() })
+                });
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn response_id(line: &[u8]) -> Option<u64> {
+        let mut s = ResponseId::default();
+        s.feed(line);
+        s.id()
+    }
+
+    #[derive(Default)]
+    struct ResponseId {
+        depth: usize,
+        // st: 0=norm 1=str 2=esc 3=digits 4=ws; fl: 1=root 2=key 4=has_id 8=reject 16=done
+        st: u8,
+        fl: u8,
+        field: u8,
+        tok: Vec<u8>,
+        id: Option<u64>,
+    }
+
+    impl ResponseId {
+        fn feed(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                if self.fl & 16 != 0 {
+                    break;
+                }
+                if self.st == 1 || self.st == 2 {
+                    if self.fl & 2 != 0 && self.tok.len() <= 44 {
+                        self.tok.push(b);
+                    }
+                    self.st = match (self.st, b) {
+                        (2, _) => 1,
+                        (_, b'\\') => 2,
+                        (_, b'"') => {
+                            if self.fl & 2 != 0 {
+                                self.field =
+                                    match serde_json::from_slice::<String>(&self.tok).as_deref() {
+                                        Ok("id") => 1,
+                                        Ok("method") => 2,
+                                        _ => 0,
+                                    };
+                                self.fl &= !2;
+                            }
+                            0
+                        }
+                        _ => 1,
+                    };
+                    continue;
+                }
+                if self.st == 3 || self.st == 4 {
+                    match b {
+                        b',' | b'}' => {
+                            self.id = serde_json::from_slice(&self.tok).ok();
+                            self.st = 0;
+                        }
+                        b if b.is_ascii_whitespace() => {
+                            if !self.tok.is_empty() {
+                                self.st = 4;
+                            }
+                            continue;
+                        }
+                        b'0'..=b'9' if self.st == 3 => {
+                            if self.tok.len() <= 20 {
+                                self.tok.push(b);
+                            }
+                            continue;
+                        }
+                        _ => self.st = 0,
+                    }
+                }
+                match b {
+                    b'{' | b'[' => {
+                        if self.depth == 0 && b == b'{' {
+                            self.fl |= 3;
+                        }
+                        self.depth += 1;
+                    }
+                    b'}' | b']' => {
+                        self.depth = self.depth.saturating_sub(1);
+                        if self.depth == 0 {
+                            self.fl |= 16;
+                        }
+                    }
+                    b',' if self.depth == 1 && self.fl & 1 != 0 => self.fl |= 2,
+                    b'"' => {
+                        self.st = 1;
+                        if self.fl & 2 != 0 {
+                            self.tok.clear();
+                            self.tok.push(b);
+                        }
+                    }
+                    b':' if self.depth == 1 && self.fl & 1 != 0 => {
+                        match std::mem::take(&mut self.field) {
+                            1 if self.fl & 4 == 0 => {
+                                self.fl |= 4;
+                                self.st = 3;
+                                self.tok.clear();
+                            }
+                            1 | 2 => self.fl |= 8,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn id(&self) -> Option<u64> {
+            (self.fl & 24 == 16).then_some(self.id).flatten()
+        }
+    }
+
+    pub(crate) fn encode_frame(f: &impl Serialize) -> Result<Vec<u8>, FrameError> {
+        let mut l = serde_json::to_vec(f).map_err(|e| FrameError::Json(e.to_string()))?;
+        l.push(b'\n');
+        Ok(l)
+    }
+
+    pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
+        w: &mut W,
+        f: &T,
+    ) -> Result<(), FrameError> {
+        let io = |e: std::io::Error| FrameError::Io(e.to_string());
+        w.write_all(&encode_frame(f)?).await.map_err(io)?;
+        w.flush().await.map_err(io)
+    }
+}
+
+pub mod rpc {
+    use super::{codec::MAX_LINE_BYTES, lock};
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::sync::Mutex;
+    use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError, oneshot};
+
+    pub const REQUEST_CAPACITY: usize = 64;
+    pub const METHOD_INITIALIZE: &str = "initialize";
+    pub const METHOD_SHUTDOWN: &str = "shutdown";
+    tokio::task_local! { static IN_REVERSE_RPC: (); }
+
+    pub async fn scope_reverse_rpc<T>(op: impl Future<Output = T>) -> T {
+        IN_REVERSE_RPC.scope((), op).await
+    }
+
+    pub struct RequestAdmission(Semaphore);
+    impl Default for RequestAdmission {
+        fn default() -> Self {
+            Self(Semaphore::new(REQUEST_CAPACITY))
+        }
+    }
+    impl RequestAdmission {
+        pub async fn wait(&self) -> SemaphorePermit<'_> {
+            let Ok(p) = self.0.acquire().await else {
+                unreachable!("semaphore never closes");
+            };
+            p
+        }
+        pub fn try_acquire(&self, m: &str) -> Result<Option<SemaphorePermit<'_>>, TryAcquireError> {
+            if matches!(m, METHOD_INITIALIZE | METHOD_SHUTDOWN)
+                || IN_REVERSE_RPC.try_with(|()| ()).is_ok()
+            {
+                Ok(None)
+            } else {
+                self.0.try_acquire().map(Some)
+            }
+        }
+    }
+
+    type Slots<T> = Option<HashMap<u64, (oneshot::Sender<T>, usize)>>;
+    pub struct PendingReplies<T>(Mutex<Slots<T>>);
+    impl<T> Default for PendingReplies<T> {
+        fn default() -> Self {
+            Self(Mutex::new(Some(HashMap::new())))
+        }
+    }
+    impl<T> PendingReplies<T> {
+        pub fn register(&self, id: u64, tx: oneshot::Sender<T>) -> Option<PendingReply<'_, T>> {
+            self.register_with_limit(id, tx, MAX_LINE_BYTES)
+        }
+        pub fn register_with_limit(
+            &self,
+            id: u64,
+            tx: oneshot::Sender<T>,
+            lim: usize,
+        ) -> Option<PendingReply<'_, T>> {
+            lock(&self.0).as_mut()?.insert(id, (tx, lim));
+            Some(PendingReply(self, id))
+        }
+        pub fn take(&self, id: u64) -> Option<oneshot::Sender<T>> {
+            lock(&self.0).as_mut()?.remove(&id).map(|(tx, _)| tx)
+        }
+        pub fn reply_limit(&self, id: u64) -> usize {
+            lock(&self.0)
+                .as_ref()
+                .and_then(|e| e.get(&id))
+                .map_or(MAX_LINE_BYTES, |(_, l)| *l)
+        }
+        pub fn max_reply_limit(&self) -> usize {
+            lock(&self.0)
+                .as_ref()
+                .and_then(|e| e.values().map(|(_, l)| *l).max())
+                .unwrap_or(MAX_LINE_BYTES)
+        }
+        pub fn close(&self, reply: T)
+        where
+            T: Clone,
+        {
+            for (_, (tx, _)) in lock(&self.0).take().into_iter().flatten() {
+                let _ = tx.send(reply.clone());
+            }
+        }
+        pub fn pending_count(&self) -> usize {
+            lock(&self.0).as_ref().map_or(0, HashMap::len)
+        }
+    }
+
+    pub struct PendingReply<'a, T>(&'a PendingReplies<T>, u64);
+    impl<T> Drop for PendingReply<'_, T> {
+        fn drop(&mut self) {
+            self.0.take(self.1);
+        }
+    }
+}
+
+pub mod writer {
+    use super::codec::{FrameError, encode_frame};
+    use super::rpc::REQUEST_CAPACITY;
+    use serde::Serialize;
+    use std::sync::{Arc, OnceLock};
+    use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
+
+    pub(crate) const BATCH_BYTES: usize = 8 * 1024;
+    type Frame = (Vec<u8>, Option<oneshot::Sender<()>>);
+
+    #[derive(Clone)]
+    pub struct WriterLane(mpsc::Sender<Frame>, Arc<OnceLock<String>>);
+
+    impl WriterLane {
+        async fn enqueue(
+            &self,
+            b: Vec<u8>,
+            ack: Option<oneshot::Sender<()>>,
+        ) -> Result<(), FrameError> {
+            self.0
+                .reserve()
+                .await
+                .map_err(|_| self.stopped())?
+                .send((b, ack));
+            Ok(())
+        }
+        pub async fn send(&self, f: &impl Serialize) -> Result<(), FrameError> {
+            self.send_bytes(encode_frame(f)?).await
+        }
+        async fn send_bytes(&self, b: Vec<u8>) -> Result<(), FrameError> {
+            let (tx, rx) = oneshot::channel();
+            self.enqueue(b, Some(tx)).await?;
+            rx.await.map_err(|_| self.stopped())
+        }
+        pub async fn request<T, E>(
+            &self,
+            f: &impl Serialize,
+            mut resp: oneshot::Receiver<Result<T, E>>,
+            limit: usize,
+            map: impl Fn(FrameError) -> E,
+        ) -> Result<T, E> {
+            let b = encode_frame(f).map_err(&map)?;
+            if b.len() > limit {
+                return Err(map(FrameError::OversizedLine { limit, id: None }));
+            }
+            tokio::select! {
+                biased;
+                res = &mut resp => return res.map_err(|_| map(FrameError::Closed))?,
+                sent = self.send_bytes(b) => match sent {
+                    Ok(()) | Err(FrameError::Closed) => {}
+                    Err(e) => return Err(map(e)),
+                }
+            }
+            resp.await.map_err(|_| map(FrameError::Closed))?
+        }
+        pub fn try_reply(&self, f: &impl Serialize) -> Result<(), FrameError> {
+            let b = encode_frame(f)?;
+            let p = self.0.try_reserve().map_err(|e| match e {
+                mpsc::error::TrySendError::Full(()) => FrameError::ReplyQueueFull,
+                mpsc::error::TrySendError::Closed(()) => self.stopped(),
+            })?;
+            p.send((b, None));
+            Ok(())
+        }
+        pub async fn reply(&self, f: &impl Serialize) -> Result<(), FrameError> {
+            self.enqueue(encode_frame(f)?, None).await
+        }
+        fn stopped(&self) -> FrameError {
+            self.1
+                .get()
+                .cloned()
+                .map_or(FrameError::Closed, FrameError::Io)
+        }
+    }
+
+    pub fn spawn<W: AsyncWrite + Send + Unpin + 'static>(
+        w: W,
+        stop: CancellationToken,
+        on_err: impl FnOnce(FrameError) + Send + 'static,
+    ) -> (WriterLane, WriterLane, JoinHandle<()>) {
+        let (req_tx, mut req_rx) = mpsc::channel(REQUEST_CAPACITY);
+        let (pri_tx, mut pri_rx) = mpsc::channel(REQUEST_CAPACITY);
+        let fail = Arc::new(OnceLock::new());
+        let wf = fail.clone();
+        let task = super::io_tasks::spawn(async move {
+            let res = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                r = write_batches(w, &mut req_rx, &mut pri_rx, &wf) => r,
+            };
+            if let Err(e) = res {
+                on_err(FrameError::Io(e.to_string()));
+            }
+        });
+        (
+            WriterLane(req_tx, fail.clone()),
+            WriterLane(pri_tx, fail),
+            task,
+        )
+    }
+
+    async fn next_in(rx: &mut mpsc::Receiver<Frame>, def: &mut Option<Frame>) -> Option<Frame> {
+        match def.take() {
+            Some(f) => Some(f),
+            None => rx.recv().await,
+        }
+    }
+
+    async fn write_batches<W: AsyncWrite + Unpin>(
+        writer: W,
+        req_rx: &mut mpsc::Receiver<Frame>,
+        pri_rx: &mut mpsc::Receiver<Frame>,
+        fail: &OnceLock<String>,
+    ) -> std::io::Result<()> {
+        let mut w = BufWriter::with_capacity(BATCH_BYTES, writer);
+        let (mut batch, mut dp, mut dr) = (Vec::with_capacity(REQUEST_CAPACITY), None, None);
+        let res: std::io::Result<()> = async {
+            loop {
+                let mut bytes = 0;
+                while batch.len() < REQUEST_CAPACITY && bytes < BATCH_BYTES {
+                    let (frame, slot) = tokio::select! {
+                        biased;
+                        Some(f) = next_in(pri_rx, &mut dp) => (f, &mut dp),
+                        Some(f) = next_in(req_rx, &mut dr) => (f, &mut dr),
+                        () = std::future::ready(()), if !batch.is_empty() => break,
+                        else => return Ok(()),
+                    };
+                    if bytes != 0 && frame.0.len() > BATCH_BYTES - bytes {
+                        *slot = Some(frame);
+                        break;
+                    }
+                    if frame.1.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                        continue;
+                    }
+                    bytes += frame.0.len();
+                    batch.push(frame.1);
+                    w.write_all(&frame.0).await?;
+                }
+                w.flush().await?;
+                for tx in batch.drain(..).flatten() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        .await;
+        if let Err(e) = &res {
+            let _ = fail.set(e.to_string());
+        }
+        res
+    }
+}
+
+pub(crate) trait RpcError: From<codec::FrameError> + Clone + Send + Sync + 'static {
+    fn overloaded() -> Self;
+    fn timeout(method: &str) -> Self;
+    fn oversized(limit: usize) -> Self;
+    fn empty_command() -> Self;
+    fn missing_pipe(pipe: &'static str) -> Self;
+    fn rpc(code: i64, message: String) -> Self;
+}
+
+pub(crate) struct ChildReaper {
+    io_tasks: Option<TaskTracker>,
+    child: StdMutex<Option<Child>>,
+}
+
+impl ChildReaper {
+    pub(crate) fn new(child: Child) -> Self {
+        Self {
+            io_tasks: io_tasks::current(),
+            child: StdMutex::new(Some(child)),
+        }
+    }
+    pub(crate) fn pid(&self) -> Option<u32> {
+        lock(&self.child).as_ref().and_then(Child::id)
+    }
+    pub(crate) fn take(&self) -> Option<Child> {
+        lock(&self.child).take()
+    }
+    pub(crate) fn kill_now(&self) {
+        if let Some(c) = lock(&self.child).as_mut() {
+            let _ = c.start_kill();
+        }
+    }
+    pub(crate) fn drop_reap<F: Future<Output = ()> + Send + 'static>(
+        &self,
+        f: impl FnOnce(Child) -> F,
+    ) {
+        self.kill_now();
+        if let Some(c) = self.take()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            io_tasks::spawn_in(self.io_tasks.clone(), f(c));
+        }
+    }
+}
+
+pub(crate) fn spawn_child<E: RpcError>(
+    command: &[String],
+    cwd: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    clear_env: bool,
+    inherit_stderr: bool,
+) -> Result<(ChildReaper, ChildStdout, ChildStdin), E> {
+    let (prog, args) = command.split_first().ok_or_else(E::empty_command)?;
+    let mut cmd = Command::new(prog);
+    if clear_env {
+        cmd.env_clear();
+    }
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(if inherit_stderr {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
+        .kill_on_drop(true);
+    if let Some(env) = env {
+        cmd.envs(env);
+    }
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| codec::FrameError::Io(e.to_string()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| E::missing_pipe("stdout"))?;
+    let stdin = child.stdin.take().ok_or_else(|| E::missing_pipe("stdin"))?;
+    Ok((ChildReaper::new(child), stdout, stdin))
+}
+
+pub(crate) fn response_result<E: RpcError>(r: JsonRpcResponse, null_ok: bool) -> Result<Value, E> {
+    match (r.result, r.error) {
+        (Some(v), None) => Ok(v),
+        (Some(v), Some(_)) if null_ok => Ok(v),
+        (_, Some(e)) => Err(E::rpc(e.code, e.message)),
+        (None, None) if null_ok => Ok(Value::Null),
+        (None, None) => Err(codec::FrameError::Closed.into()),
+    }
+}
+
+pub(crate) type SpawnedHandler = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+#[derive(Clone)]
+pub(crate) struct Closer<E> {
+    pub(crate) closed: Arc<AtomicBool>,
+    pub(crate) token: CancellationToken,
+    pub(crate) pending: Arc<rpc::PendingReplies<Result<Value, E>>>,
+}
+
+impl<E: RpcError> Closer<E> {
+    pub(crate) fn close(&self, err: E) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.pending.close(Err(err));
+            self.token.cancel();
+        }
+    }
+    pub(crate) fn complete(&self, r: JsonRpcResponse, null_ok: bool) {
+        if let Some(tx) = self.pending.take(r.id) {
+            let _ = tx.send(response_result(r, null_ok));
+        }
+    }
+}
+
+pub(crate) struct StdioTransport<E> {
+    pub(crate) writer: writer::WriterLane,
+    next_id: AtomicU64,
+    pub(crate) admission: rpc::RequestAdmission,
+    pub(crate) closer: Closer<E>,
+    pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl<E> Drop for StdioTransport<E> {
+    fn drop(&mut self) {
+        self.closer.token.cancel();
+    }
+}
+
+impl<E: RpcError> StdioTransport<E> {
+    pub(crate) fn new<
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+        F,
+    >(
+        reader: R,
+        writer: W,
+        mut on_line: F,
+    ) -> Arc<Self>
+    where
+        F: FnMut(&[u8], &writer::WriterLane, &Closer<E>) -> Result<Option<SpawnedHandler>, E>
+            + Send
+            + 'static,
+    {
+        let closer = Closer {
+            closed: Arc::default(),
+            token: CancellationToken::new(),
+            pending: Arc::default(),
+        };
+        let (c, rc) = (closer.clone(), closer.clone());
+        let (writer, pri, wt) =
+            writer::spawn(writer, closer.token.clone(), move |e| c.close(e.into()));
+        let rt = io_tasks::spawn(async move {
+            let (p, mut reqs, mut r, mut buf) = (
+                &rc.pending,
+                JoinSet::new(),
+                BufReader::new(reader),
+                Vec::new(),
+            );
+            let reject_over = |id: Option<u64>, lim: usize| {
+                let lim = id.map_or(lim, |id| p.reply_limit(id));
+                if let Some(tx) = id.and_then(|id| p.take(id)) {
+                    let _ = tx.send(Err(E::oversized(lim)));
+                }
+            };
+            let err = loop {
+                while reqs.try_join_next().is_some() {}
+                let next = tokio::select! {
+                    biased;
+                    () = rc.token.cancelled() => break codec::FrameError::Closed.into(),
+                    n = codec::read_line_with_limit(&mut r, &mut buf, || p.max_reply_limit()) => n,
+                };
+                match next {
+                    Ok(0) => break codec::FrameError::Closed.into(),
+                    Ok(sz) if sz > codec::MAX_LINE_BYTES => {
+                        let id = codec::response_id(&buf);
+                        if sz > id.map_or(codec::MAX_LINE_BYTES, |id| p.reply_limit(id)) {
+                            reject_over(id, codec::MAX_LINE_BYTES);
+                            buf.clear();
+                            buf.shrink_to_fit();
+                            continue;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(codec::FrameError::OversizedLine { id, limit }) => {
+                        reject_over(id, limit);
+                        continue;
+                    }
+                    Err(e) => break e.into(),
+                }
+                let handled = on_line(buf.trim_ascii_end(), &pri, &rc);
+                if buf.capacity() > codec::MAX_LINE_BYTES {
+                    buf.clear();
+                    buf.shrink_to_fit();
+                }
+                match handled {
+                    Ok(Some(fut)) => {
+                        reqs.spawn(fut);
+                    }
+                    Ok(None) => {}
+                    Err(e) => break e,
+                }
+            };
+            rc.close(err);
+            reqs.abort_all();
+            while reqs.join_next().await.is_some() {}
+        });
+        Arc::new(Self {
+            writer,
+            next_id: AtomicU64::new(1),
+            admission: Default::default(),
+            closer,
+            tasks: Mutex::new(vec![rt, wt]),
+        })
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.closer.close(codec::FrameError::Closed.into());
+        let mut tasks = self.tasks.lock().await;
+        while let Some(t) = tasks.last_mut() {
+            let _ = t.await;
+            tasks.pop();
+        }
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closer.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn request_once(
+        &self,
+        method: &str,
+        params: Value,
+        req_lim: usize,
+        rep_lim: usize,
+    ) -> Result<Value, E> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        let _p = self
+            .closer
+            .pending
+            .register_with_limit(id, tx, rep_lim)
+            .ok_or(codec::FrameError::Closed)?;
+        self.writer
+            .request(
+                &JsonRpcRequest::new(id, method, params),
+                rx,
+                req_lim,
+                Into::into,
+            )
+            .await
+    }
+
+    pub(crate) async fn call_with_limit(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        limit: usize,
+        wait: bool,
+    ) -> Result<Value, E> {
+        let _p = if wait {
+            let tok = self.closer.token.clone();
+            Some(tokio::select! {
+                biased;
+                () = tok.cancelled() => return Err(codec::FrameError::Closed.into()),
+                p = self.admission.wait() => p,
+            })
+        } else {
+            if self.is_closed() {
+                return Err(codec::FrameError::Closed.into());
+            }
+            self.admission
+                .try_acquire(method)
+                .map_err(|_| E::overloaded())?
+        };
+        tokio::time::timeout(timeout, self.request_once(method, params, limit, limit))
+            .await
+            .unwrap_or_else(|_| {
+                if matches!(method, rpc::METHOD_INITIALIZE | rpc::METHOD_SHUTDOWN) {
+                    self.closer.close(codec::FrameError::Closed.into());
+                }
+                Err(E::timeout(method))
+            })
+    }
+
+    pub(crate) async fn notify(&self, method: &str, params: Value) -> Result<(), E> {
+        if self.is_closed() {
+            return Err(codec::FrameError::Closed.into());
+        }
+        self.writer
+            .send(&JsonRpcNotification::new(method, params))
+            .await
+            .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::writer::{BATCH_BYTES, spawn};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, BufReader};
+    use tokio_util::sync::CancellationToken;
+
+    struct FlushCount(Arc<AtomicUsize>);
+    impl AsyncWrite for FlushCount {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_batching_and_priority_overtake() {
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let (req, pri, task) = spawn(FlushCount(flushes.clone()), CancellationToken::new(), |e| {
+            panic!("{e}")
+        });
+        let (a, b, c) = tokio::join!(req.send(&1), req.send(&2), pri.send(&3));
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        assert_eq!(flushes.load(Ordering::Relaxed), 1);
+        drop((req, pri));
+        task.await.unwrap();
+
+        let (w, peer) = tokio::io::duplex(256);
+        let (req, pri, task) = spawn(w, CancellationToken::new(), |e| panic!("{e}"));
+        let (first, deferred) = ("a".repeat(1024), "b".repeat(BATCH_BYTES - 512));
+        let peer_fut = async {
+            let mut r = BufReader::new(peer);
+            assert_eq!(r.read_u8().await.unwrap(), b'"');
+            pri.try_reply(&"priority").unwrap();
+            let mut tail = String::new();
+            r.read_line(&mut tail).await.unwrap();
+            assert_eq!(tail, format!("{first}\"\n"));
+            let mut lines = r.lines();
+            for exp in ["priority", deferred.as_str(), "last"] {
+                assert_eq!(
+                    serde_json::from_str::<String>(&lines.next_line().await.unwrap().unwrap())
+                        .unwrap(),
+                    exp
+                );
+            }
+        };
+        let (a, b, c, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(
+                req.send(&first),
+                req.send(&deferred),
+                req.send(&"last"),
+                peer_fut
+            )
+        })
+        .await
+        .unwrap();
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        drop((req, pri));
+        task.await.unwrap();
+    }
+}

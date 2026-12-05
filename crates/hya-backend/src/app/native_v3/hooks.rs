@@ -6,29 +6,170 @@ use std::sync::{Arc, Mutex};
 use crate::engine::hooks::*;
 use crate::tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
 use crate::tool::{Action, Decision, Resource, glob_match};
-use crate::tool_loader::{Attachment, CallOptions, EventStager, LoadedV3, Slab, V3Client};
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, FinishReason, ModelRef, SessionId};
+use crate::tool_loader::{
+    Attachment, EventStager, LoadedV3, v3_event_kind, wire_finish_cause, wire_model_ref,
+};
+use futures::future::BoxFuture;
+use hya_native_v3_wire::domain::{Envelope, Event, FinishReason, ModelRef, SessionId};
 use hya_native_v3_wire::{
     dispatch::bundle::hook,
-    ffi::{self, MEDIA_JSON},
-    rpc::{CallError, Encoded, Method, Packet, WireMessage},
+    ffi,
+    rpc::{CallError, Packet},
     wire::{self as w, bundle as b},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{AppHostRuntime, LazyLoaded, Peer};
-
-pub(super) mod observe;
-use futures::future::BoxFuture;
-use observe::{ObservationSink, event_kind};
-
-/// Stage intercept events: the stager and the setter for the request's staging token.
-type Staging<I> = Option<(Arc<EventStager>, fn(&mut I, u64))>;
+use super::{AppHostRuntime, LazyLoaded, Peer, attach_json_val, box_async, decode_json_as, lock};
 
 type Input = b::intercept_request::Input;
 type Outcome = b::intercept_response::Outcome;
 type Result<T> = std::result::Result<T, HostError>;
+
+pub(super) mod observe {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    use crate::tool_loader::{Conduit, Slab};
+    use hya_native_v3_wire::domain::SessionId;
+    use hya_native_v3_wire::{ffi::*, rpc::Packet, wire::stream::HookObservation};
+    use serde::Serialize;
+
+    use crate::app::native_v3::LazyLoaded;
+
+    struct Resolved {
+        conduit: Conduit,
+        encoding: u32,
+        max_bytes: usize,
+    }
+    enum Target {
+        Eager(Resolved),
+        Lazy(
+            Arc<LazyLoaded>,
+            String,
+            OnceLock<std::result::Result<Resolved, String>>,
+        ),
+    }
+
+    pub(in crate::app::native_v3) struct ObservationSink {
+        target: Target,
+        dropped: AtomicU64,
+        key: AtomicU64,
+    }
+
+    impl ObservationSink {
+        pub(in crate::app::native_v3) fn new(conduit: Conduit, encoding: u32) -> Self {
+            let max_bytes =
+                conduit.config().session_byte_cap as usize - size_of::<ConduitRecordHeader>();
+            Self {
+                target: Target::Eager(Resolved {
+                    conduit,
+                    encoding,
+                    max_bytes,
+                }),
+                key: AtomicU64::new(1),
+                dropped: AtomicU64::new(0),
+            }
+        }
+
+        pub(in crate::app::native_v3) fn lazy(loaded: Arc<LazyLoaded>, name: String) -> Self {
+            Self {
+                target: Target::Lazy(loaded, name, OnceLock::new()),
+                key: AtomicU64::new(1),
+                dropped: AtomicU64::new(0),
+            }
+        }
+
+        fn resolve(&self) -> std::result::Result<&Resolved, &str> {
+            match &self.target {
+                Target::Eager(r) => Ok(r),
+                Target::Lazy(loaded, name, cell) => cell
+                    .get_or_init(|| {
+                        let raw = loaded.get_or_load_sync()?;
+                        let id = raw
+                            .conduits
+                            .iter()
+                            .find(|g| g.name == *name)
+                            .and_then(|g| g.conduit.as_ref())
+                            .ok_or_else(|| format!("missing observe conduit {name:?}"))?
+                            .id;
+                        let conduit = raw
+                            .client()
+                            .take_conduit(id)
+                            .map_err(|c| format!("take observe conduit {name:?}: status {c}"))?;
+                        let max_bytes = conduit.config().session_byte_cap as usize
+                            - size_of::<ConduitRecordHeader>();
+                        Ok(Resolved {
+                            conduit,
+                            encoding: raw.encoding as u32,
+                            max_bytes,
+                        })
+                    })
+                    .as_ref()
+                    .map_err(String::as_str),
+            }
+        }
+
+        pub(super) fn next_key(&self) -> u64 {
+            self.key.fetch_add(1, Ordering::Relaxed)
+        }
+
+        pub(in crate::app::native_v3) fn send(
+            &self,
+            key: u64,
+            handle: u64,
+            point: &str,
+            session: Option<SessionId>,
+            value: &impl Serialize,
+        ) {
+            let r = match self.resolve() {
+                Ok(r) => r,
+                Err(error) => {
+                    tracing::warn!(%error, point, "cannot load observe conduit for hook observation");
+                    return;
+                }
+            };
+            let obs = serde_json::to_vec(value)
+                .map_err(|e| e.to_string())
+                .and_then(|payload_json| {
+                    let o = HookObservation {
+                        handle,
+                        hook_point_id: point.into(),
+                        session: session.map(|s| s.to_string()),
+                        payload_json,
+                    };
+                    Packet::<_, ()>::new(o)
+                        .encode(r.encoding)
+                        .map(|p| p.message)
+                        .map_err(|e| e.to_string())
+                });
+            match obs {
+                Ok(data) if data.len() <= r.max_bytes => {
+                    let media = if r.encoding == ENCODING_PROTOJSON {
+                        MEDIA_JSON
+                    } else {
+                        MEDIA_OPAQUE
+                    };
+                    let status = r.conduit.push_observation(
+                        session,
+                        key,
+                        Slab::new(media, data.into_boxed_slice()),
+                    );
+                    if status != STATUS_OK {
+                        let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                        if total.is_power_of_two() {
+                            tracing::warn!(%status, total, point, "hook observation dropped");
+                        }
+                    }
+                }
+                Ok(_) => tracing::warn!(point, "hook observation exceeds the conduit record limit"),
+                Err(error) => tracing::warn!(%error, point, "cannot encode hook observation"),
+            }
+        }
+    }
+}
+
+use observe::ObservationSink;
 
 #[derive(Clone, Copy)]
 enum HookSource<'a> {
@@ -37,48 +178,42 @@ enum HookSource<'a> {
 }
 
 impl<'a> HookSource<'a> {
-    fn description(self) -> &'a w::handshake::DescribeResponse {
+    fn desc(self) -> &'a w::handshake::DescribeResponse {
         match self {
-            Self::Eager(loaded) => &loaded.description,
-            Self::Lazy(loaded) => &loaded.description,
+            Self::Eager(l) => &l.description,
+            Self::Lazy(l) => &l.description,
         }
     }
-
     fn peer(self) -> Peer {
         match self {
-            Self::Eager(loaded) => Peer::new(loaded),
-            Self::Lazy(loaded) => Peer::new(loaded),
+            Self::Eager(l) => Peer::new(l),
+            Self::Lazy(l) => Peer::new(l),
         }
     }
-
-    fn observation_sink(self, conduit_name: &str) -> Result<Arc<ObservationSink>> {
+    fn sink(self, name: &str) -> Result<Arc<ObservationSink>> {
         match self {
-            Self::Eager(loaded) => {
-                let id = loaded
+            Self::Eager(l) => {
+                let id = l
                     .conduits
                     .iter()
-                    .find(|grant| grant.name == conduit_name)
-                    .and_then(|grant| grant.conduit.as_ref())
-                    .ok_or_else(|| bad(format!("missing observe conduit {conduit_name:?}")))?
+                    .find(|g| g.name == name)
+                    .and_then(|g| g.conduit.as_ref())
+                    .ok_or_else(|| bad(format!("missing observe conduit {name:?}")))?
                     .id;
-                let conduit = loaded.client().take_conduit(id).map_err(status)?;
                 Ok(Arc::new(ObservationSink::new(
-                    conduit,
-                    loaded.encoding as u32,
+                    l.client()
+                        .take_conduit(id)
+                        .map_err(|c| hook_err(c.into()))?,
+                    l.encoding as u32,
                 )))
             }
-            Self::Lazy(loaded) => {
-                if !loaded
-                    .description
-                    .conduits
-                    .iter()
-                    .any(|conduit| conduit.name == conduit_name)
-                {
-                    return Err(bad(format!("missing observe conduit {conduit_name:?}")));
+            Self::Lazy(l) => {
+                if !l.description.conduits.iter().any(|c| c.name == name) {
+                    return Err(bad(format!("missing observe conduit {name:?}")));
                 }
                 Ok(Arc::new(ObservationSink::lazy(
-                    Arc::clone(loaded),
-                    conduit_name.to_owned(),
+                    Arc::clone(l),
+                    name.to_owned(),
                 )))
             }
         }
@@ -89,83 +224,69 @@ pub(crate) fn entries(
     bundle: &crate::bundle::Bundle,
     loaded: &LoadedV3,
     host: &Arc<AppHostRuntime>,
-    requires_approver: bool,
+    req_appr: bool,
 ) -> std::result::Result<Vec<HookEntry>, crate::core_kernel::CoreError> {
-    entries_from(bundle, HookSource::Eager(loaded), host, requires_approver)
+    entries_from(bundle, HookSource::Eager(loaded), host, req_appr)
 }
-
 pub(crate) fn entries_lazy(
     bundle: &crate::bundle::Bundle,
     loaded: &Arc<LazyLoaded>,
     host: &Arc<AppHostRuntime>,
-    requires_approver: bool,
+    req_appr: bool,
 ) -> std::result::Result<Vec<HookEntry>, crate::core_kernel::CoreError> {
-    entries_from(bundle, HookSource::Lazy(loaded), host, requires_approver)
+    entries_from(bundle, HookSource::Lazy(loaded), host, req_appr)
 }
 
 fn entries_from(
     bundle: &crate::bundle::Bundle,
-    source: HookSource<'_>,
+    src: HookSource<'_>,
     host: &Arc<AppHostRuntime>,
-    requires_approver: bool,
+    req_appr: bool,
 ) -> std::result::Result<Vec<HookEntry>, crate::core_kernel::CoreError> {
-    use w::handshake::registration::Descriptor;
     let id = &bundle.identity().id;
-    let invalid = |error: HostError| {
-        crate::core_kernel::CoreError::Invalid(format!("bundle `{id}` native hooks: {error}"))
+    let inv = |e: HostError| {
+        crate::core_kernel::CoreError::Invalid(format!("bundle `{id}` native hooks: {e}"))
     };
-    let mut entries = Vec::new();
-    let mut has_approver = false;
-    let mut sinks = HashMap::new();
-    for registration in &source.description().registrations {
-        let Some(Descriptor::Hook(descriptor)) = &registration.descriptor else {
+    let (mut out, mut has_appr, mut sinks) = (Vec::new(), false, HashMap::new());
+    for reg in &src.desc().registrations {
+        let Some(w::handshake::registration::Descriptor::Hook(desc)) = &reg.descriptor else {
             continue;
         };
-        if !bundle.runtime().is_some_and(|runtime| {
-            runtime
-                .capabilities
+        if !bundle.runtime().is_some_and(|r| {
+            r.capabilities
                 .contains(&crate::bundle::PreparedNativeCapability::Hooks)
         }) {
-            return Err(invalid(bad("registration requires the hooks capability")));
+            return Err(inv(bad("registration requires the hooks capability")));
         }
-        let hook = Hook::new(
-            id,
-            source,
-            registration.handle,
-            descriptor,
-            host,
-            &mut sinks,
-        )
-        .map_err(invalid)?;
-        has_approver |= hook
+        let hook = Arc::new(Hook::new(id, src, reg.handle, desc, host, &mut sinks).map_err(inv)?);
+        has_appr |= hook
             .rows("permission.approve")
             .iter()
-            .any(|row| row.sink.is_none());
-        let hook = Arc::new(hook);
+            .any(|r| r.sink.is_none());
         let mut tool_hooks = Vec::new();
-        for (point, rows) in &hook.interests {
-            let Some(point @ (HookPoint::ToolExecuteBefore | HookPoint::ToolExecuteAfter)) =
-                HookPoint::from_name(point)
+        for (pt, rows) in &hook.interests {
+            let Some(pt @ (HookPoint::ToolExecuteBefore | HookPoint::ToolExecuteAfter)) =
+                HookPoint::from_name(pt)
             else {
                 continue;
             };
-            for interest in rows {
-                // Retain engine-side matching and the turn-local grant lifetime.
+            for i in rows {
+                let mode = if i.sink.is_some() {
+                    HookMode::Observe
+                } else {
+                    HookMode::Intercept
+                };
                 let mut row = HostToolHook::new(
-                    point,
-                    interest.tool_matcher.clone(),
-                    if interest.sink.is_some() {
-                        HookMode::Observe
-                    } else {
-                        HookMode::Intercept
-                    },
+                    pt,
+                    i.tool_matcher.clone(),
+                    mode,
                     Arc::new(ToolHook {
                         hook: hook.clone(),
-                        interest: interest.clone(),
+                        interest: i.clone(),
                     }),
                 );
-                if interest.sink.is_none() {
-                    row = if point == HookPoint::ToolExecuteBefore {
+                if i.sink.is_none() {
+                    row = if pt == HookPoint::ToolExecuteBefore {
                         row.caching_grants()
                     } else {
                         row.ordered_completion()
@@ -174,19 +295,19 @@ fn entries_from(
                 tool_hooks.push(row);
             }
         }
-        entries.push(
+        out.push(
             HookEntry::new(hook.clone())
                 .with_tool_hooks(tool_hooks.into())
                 .with_chat_params_hook(hook.clone())
                 .with_scoped_hook(hook),
         );
     }
-    if requires_approver && !has_approver {
-        return Err(invalid(bad(
+    if req_appr && !has_appr {
+        return Err(inv(bad(
             "permission modes require a permission.approve interceptor",
         )));
     }
-    Ok(entries)
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -203,22 +324,22 @@ struct Interest {
 impl Interest {
     fn matches(&self, agent: Option<&str>, kind: Option<&str>) -> bool {
         (self.agents.is_empty()
-            || agent.is_some_and(|agent| self.agents.iter().any(|p| glob_match(p, agent))))
+            || agent.is_some_and(|a| self.agents.iter().any(|p| glob_match(p, a))))
             && (self.event_kinds.is_empty()
-                || kind.is_some_and(|kind| self.event_kinds.iter().any(|p| glob_match(p, kind))))
+                || kind.is_some_and(|k| self.event_kinds.iter().any(|p| glob_match(p, k))))
     }
-
-    fn observe(
-        &self,
-        handle: u64,
-        point: &str,
-        session: Option<SessionId>,
-        value: &impl Serialize,
-    ) {
+    fn observe(&self, handle: u64, point: &str, session: Option<SessionId>, val: &impl Serialize) {
         if let Some(sink) = &self.sink {
-            sink.send(self.key, handle, point, session, value);
+            sink.send(self.key, handle, point, session, val);
         }
     }
+}
+
+#[derive(Default)]
+struct Decisions {
+    turn: Option<u64>,
+    turn_replies: HashMap<Vec<u8>, b::InterceptResponse>,
+    session_replies: HashMap<Vec<u8>, b::InterceptResponse>,
 }
 
 struct Hook {
@@ -231,13 +352,6 @@ struct Hook {
     interests: HashMap<String, Vec<Interest>>,
     permission_identity: Option<[u8; 32]>,
     decisions: Mutex<HashMap<SessionId, Arc<Mutex<Decisions>>>>,
-}
-
-#[derive(Default)]
-struct Decisions {
-    turn: Option<u64>,
-    turn_replies: HashMap<Vec<u8>, b::InterceptResponse>,
-    session_replies: HashMap<Vec<u8>, b::InterceptResponse>,
 }
 
 const CHAT_FIELDS: &[&str] = &[
@@ -255,55 +369,54 @@ const CHAT_FIELDS: &[&str] = &[
 impl Hook {
     fn new(
         bundle: &str,
-        source: HookSource<'_>,
+        src: HookSource<'_>,
         handle: u64,
-        descriptor: &b::HookRegistration,
+        desc: &b::HookRegistration,
         host: &Arc<AppHostRuntime>,
         sinks: &mut HashMap<String, Arc<ObservationSink>>,
     ) -> Result<Self> {
+        let permission_identity = desc
+            .permission_identity
+            .as_deref()
+            .map(|b| {
+                b.try_into()
+                    .map_err(|_| bad("permission_identity must contain 32 bytes"))
+            })
+            .transpose()?;
         let mut hook = Self {
             id: format!("{bundle}/hook/{handle}"),
             handle,
-            peer: source.peer(),
+            peer: src.peer(),
             host: host.clone(),
             points: Vec::new(),
             declared: Vec::new(),
             interests: HashMap::new(),
-            permission_identity: descriptor
-                .permission_identity
-                .as_deref()
-                .map(|bytes| {
-                    bytes
-                        .try_into()
-                        .map_err(|_| bad("permission_identity must contain 32 bytes"))
-                })
-                .transpose()?,
+            permission_identity,
             decisions: Mutex::default(),
         };
-        let mut declared = HashSet::new();
-        for point in descriptor
+        let is_custom = |pt: &str| {
+            pt.split_once(':')
+                .is_some_and(|(o, l)| o == bundle && !l.is_empty())
+        };
+        let mut seen_decl = HashSet::new();
+        for pt in desc
             .declared_points
             .iter()
-            .chain(&source.description().declared_points)
+            .chain(&src.desc().declared_points)
         {
-            if !point
-                .split_once(':')
-                .is_some_and(|(owner, local)| owner == bundle && !local.is_empty())
-            {
-                return Err(bad(format!("invalid custom point {point:?}")));
+            if !is_custom(pt) {
+                return Err(bad(format!("invalid custom point {pt:?}")));
             }
-            if declared.insert(point.as_str()) && descriptor.declared_points.contains(point) {
-                hook.declared.push(point.clone());
+            if seen_decl.insert(pt.as_str()) && desc.declared_points.contains(pt) {
+                hook.declared.push(pt.clone());
             }
         }
-        for row in &descriptor.interests {
-            let point = resolve_point(row)?;
-            let builtin = HookPoint::from_name(point);
-            let custom = point
-                .split_once(':')
-                .is_some_and(|(owner, local)| owner == bundle && !local.is_empty());
-            let observe_only = matches!(
-                point,
+        for row in &desc.interests {
+            let pt = resolve_point(row)?;
+            let builtin = HookPoint::from_name(pt);
+            let custom = is_custom(pt);
+            let obs_only = matches!(
+                pt,
                 "event"
                     | "session.start"
                     | "session.end"
@@ -311,66 +424,62 @@ impl Hook {
                     | "session.error"
                     | "compaction.after"
             );
-            if builtin.is_none() && !observe_only && !custom {
-                return Err(bad(format!("unknown hook point {point:?}")));
+            if builtin.is_none() && !obs_only && !custom {
+                return Err(bad(format!("unknown hook point {pt:?}")));
             }
-            if custom && !hook.declared.iter().any(|name| name == point) {
-                hook.declared.push(point.to_owned());
+            if custom && !hook.declared.iter().any(|n| n == pt) {
+                hook.declared.push(pt.to_owned());
             }
             let sink = match row.mode() {
-                b::HookMode::Observe => {
-                    let sink = if let Some(sink) = sinks.get(&row.observe_conduit) {
-                        sink.clone()
-                    } else {
-                        let sink = source.observation_sink(&row.observe_conduit)?;
-                        sinks.insert(row.observe_conduit.clone(), sink.clone());
-                        sink
-                    };
-                    Some(sink)
-                }
-                b::HookMode::Intercept if !observe_only && row.observe_conduit.is_empty() => None,
-                _ => return Err(bad(format!("invalid mode for {point}"))),
+                b::HookMode::Observe => Some(match sinks.get(&row.observe_conduit) {
+                    Some(s) => s.clone(),
+                    None => {
+                        let s = src.sink(&row.observe_conduit)?;
+                        sinks.insert(row.observe_conduit.clone(), s.clone());
+                        s
+                    }
+                }),
+                b::HookMode::Intercept if !obs_only && row.observe_conduit.is_empty() => None,
+                _ => return Err(bad(format!("invalid mode for {pt}"))),
             };
-            let tool_point = matches!(
+            let tool_pt = matches!(
                 builtin,
                 Some(HookPoint::ToolExecuteBefore | HookPoint::ToolExecuteAfter)
             );
-            if !tool_point && (!row.tools.is_empty() || !row.tool_matcher.is_empty())
-                || !row.event_kinds.is_empty()
-                    && !matches!(point, "event" | "session.idle" | "session.error")
-                || !row.agents.is_empty()
+            let bad_match = (!tool_pt && (!row.tools.is_empty() || !row.tool_matcher.is_empty()))
+                || (!row.event_kinds.is_empty()
+                    && !matches!(pt, "event" | "session.idle" | "session.error"))
+                || (!row.agents.is_empty()
                     && !matches!(
-                        point,
+                        pt,
                         "tool.visibility"
                             | "turn.admit"
                             | "chat.params"
                             | "model.fallback"
                             | "permission.approve"
-                    )
-                || !row.tools.is_empty() && !row.tool_matcher.is_empty()
-            {
-                return Err(bad(format!("unsupported matcher for {point}")));
+                    ))
+                || (!row.tools.is_empty() && !row.tool_matcher.is_empty());
+            if bad_match {
+                return Err(bad(format!("unsupported matcher for {pt}")));
             }
-            let matcher = if row.tools.is_empty() {
+            let pat = if row.tools.is_empty() {
                 row.tool_matcher.clone()
             } else {
                 row.tools.join("|")
             };
-            let tool_matcher = if matcher.is_empty() {
+            let tool_matcher = if pat.is_empty() {
                 HookMatcher::default()
             } else {
-                HookMatcher::parse(&matcher, point == "tool.execute.after").map_err(bad)?
+                HookMatcher::parse(&pat, pt == "tool.execute.after").map_err(bad)?
             };
             let fields = row
                 .chat_fields
                 .as_ref()
-                .map_or_else(Vec::new, |mask| mask.paths.clone());
-            if fields
-                .iter()
-                .any(|field| !CHAT_FIELDS.contains(&field.as_str()))
-                || (row.chat_history != 0 || row.chat_fields.is_some()) && point != "chat.params"
+                .map_or_else(Vec::new, |m| m.paths.clone());
+            if fields.iter().any(|f| !CHAT_FIELDS.contains(&f.as_str()))
+                || ((row.chat_history != 0 || row.chat_fields.is_some()) && pt != "chat.params")
             {
-                return Err(bad(format!("invalid chat field projection for {point}")));
+                return Err(bad(format!("invalid chat field projection for {pt}")));
             }
             let history = match b::ChatHistory::try_from(row.chat_history) {
                 Ok(b::ChatHistory::ParamsOnly) => ChatParamsScope::ParamsOnly,
@@ -378,11 +487,11 @@ impl Hook {
                 Ok(b::ChatHistory::FullHistory) => ChatParamsScope::FullHistory,
                 Err(_) => return Err(bad("invalid chat history scope")),
             };
-            let key = sink.as_ref().map_or(0, |sink| sink.next_key());
-            let rows = hook.interests.entry(point.to_owned()).or_default();
-            if sink.is_none() && !tool_point && rows.iter().any(|row| row.sink.is_none()) {
+            let key = sink.as_ref().map_or(0, |s| s.next_key());
+            let rows = hook.interests.entry(pt.to_owned()).or_default();
+            if sink.is_none() && !tool_pt && rows.iter().any(|r| r.sink.is_none()) {
                 return Err(bad(format!(
-                    "only one interceptor per registration for {point}"
+                    "only one interceptor per registration for {pt}"
                 )));
             }
             rows.push(Interest {
@@ -394,16 +503,16 @@ impl Hook {
                 history,
                 fields,
             });
-            if let Some(point) = builtin.or_else(|| {
-                matches!(point, "session.idle" | "session.error").then_some(HookPoint::EventObserve)
-            }) && !hook.points.contains(&point)
+            if let Some(hp) = builtin.or_else(|| {
+                matches!(pt, "session.idle" | "session.error").then_some(HookPoint::EventObserve)
+            }) && !hook.points.contains(&hp)
             {
-                hook.points.push(point);
+                hook.points.push(hp);
             }
         }
-        if hook.points.iter().any(|point| {
+        if hook.points.iter().any(|p| {
             matches!(
-                point,
+                p,
                 HookPoint::PermissionAsk | HookPoint::PermissionApprove | HookPoint::ToolVisibility
             )
         }) && !hook.points.contains(&HookPoint::SessionEnd)
@@ -417,63 +526,6 @@ impl Hook {
         self.interests.get(point).map_or(&[], Vec::as_slice)
     }
 
-    async fn rpc<I: WireMessage, O: WireMessage>(
-        &self,
-        method: Method<I, O>,
-        session: Option<SessionId>,
-        packet: Packet<I, Attachment>,
-        stage: Staging<I>,
-    ) -> Result<Packet<O, Attachment>> {
-        let (client, encoding) = self.peer.resolve().await?;
-        let options = CallOptions {
-            interface_id: method.id.interface,
-            method_id: method.id.method,
-            encoding,
-            deadline_mono_ns: 0,
-            budget_ns: 0,
-            context_token: 0,
-        };
-        let encode = |packet: Packet<I, Attachment>| {
-            let payload = packet.encode(encoding).map_err(|error| error.code)?;
-            if payload.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
-                return Err(ffi::STATUS_RESOURCE_EXHAUSTED);
-            }
-            Ok(payload)
-        };
-        let running = match (session, stage) {
-            (Some(session), Some((stage, set_token))) => {
-                let mut packet = packet;
-                client.invoke_with_staging_token(session, options, stage, |token| {
-                    set_token(&mut packet.message, token);
-                    encode(packet)
-                })
-            }
-            (Some(session), None) => {
-                client.invoke_for_session(session, options, encode(packet).map_err(status)?, None)
-            }
-            (None, _) => client.invoke(options, encode(packet).map_err(status)?, None),
-        }
-        .map_err(status)?;
-
-        struct Cancel<'a>(&'a V3Client, Option<u64>);
-        impl Drop for Cancel<'_> {
-            fn drop(&mut self) {
-                if let Some(id) = self.1 {
-                    self.0.cancel(id);
-                }
-            }
-        }
-        let mut guard = Cancel(&client, Some(running.id()));
-        let reply = running.wait().await;
-        guard.1 = None;
-        let payload = std::result::Result::<Encoded<Attachment>, CallError>::from(reply)
-            .map_err(rpc_error)?;
-        if payload.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
-            return Err(status(ffi::STATUS_RESOURCE_EXHAUSTED));
-        }
-        payload.decode(encoding).map_err(rpc_error)
-    }
-
     fn intercept(
         &self,
         point: HookPoint,
@@ -481,7 +533,7 @@ impl Hook {
     ) -> Packet<b::InterceptRequest, Attachment> {
         Packet::new(b::InterceptRequest {
             handle: self.handle,
-            session: session.map(|session| session.to_string()),
+            session: session.map(|s| s.to_string()),
             point: wire_point(point) as i32,
             input: None,
         })
@@ -493,10 +545,11 @@ impl Hook {
         session: Option<SessionId>,
         input: Input,
     ) -> Result<Option<Outcome>> {
-        let mut packet = self.intercept(point, session);
-        packet.message.input = Some(input);
+        let mut pkt = self.intercept(point, session);
+        pkt.message.input = Some(input);
         Ok(self
-            .rpc(hook::INTERCEPT, session, packet, None)
+            .peer
+            .call_staged(hook::INTERCEPT, session, pkt, None, hook_err)
             .await?
             .message
             .outcome)
@@ -507,16 +560,16 @@ impl Hook {
         point: HookPoint,
         session: Option<SessionId>,
         agent: Option<&str>,
-        value: &T,
+        val: &T,
     ) -> bool {
         let mut intercept = false;
         for row in self
             .rows(point.name())
             .iter()
-            .filter(|row| row.matches(agent, None))
+            .filter(|r| r.matches(agent, None))
         {
             if row.sink.is_some() {
-                row.observe(self.handle, point.name(), session, value);
+                row.observe(self.handle, point.name(), session, val);
             } else {
                 intercept = true;
             }
@@ -530,138 +583,91 @@ impl Hook {
         session: Option<SessionId>,
         input: Input,
     ) -> Result<Option<Outcome>> {
-        let mut packet = self.intercept(point, session);
-        packet.message.input = Some(input);
+        let mut pkt = self.intercept(point, session);
+        pkt.message.input = Some(input);
         let Some(session) = session else {
             return Ok(self
-                .rpc(hook::INTERCEPT, None, packet, None)
+                .peer
+                .call_staged(hook::INTERCEPT, None, pkt, None, hook_err)
                 .await?
                 .message
                 .outcome);
         };
-        const MAX_SESSIONS: usize = 1024;
-        const MAX_DECISIONS: usize = 256;
         let engine = self.host.engine()?;
-        let key = serde_json::to_vec(&packet.message).map_err(|error| bad(error.to_string()))?;
+        let key = serde_json::to_vec(&pkt.message).map_err(|e| bad(e.to_string()))?;
         let cache = {
-            let mut sessions = self
-                .decisions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if sessions.len() == MAX_SESSIONS && !sessions.contains_key(&session) {
-                sessions.clear();
+            let mut m = lock(&self.decisions);
+            if m.len() == 1024 && !m.contains_key(&session) {
+                m.clear();
             }
-            sessions.entry(session).or_default().clone()
+            m.entry(session).or_default().clone()
         };
         let turn = {
-            let mut decisions = cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut d = lock(&cache);
             let turn = engine.active_turn_identity(session);
-            if decisions.turn != turn {
-                decisions.turn = turn;
-                decisions.turn_replies.clear();
+            if d.turn != turn {
+                d.turn = turn;
+                d.turn_replies.clear();
             }
-            if let Some(reply) = decisions
+            if let Some(r) = d
                 .turn_replies
                 .get(&key)
-                .or_else(|| decisions.session_replies.get(&key))
+                .or_else(|| d.session_replies.get(&key))
             {
-                return Ok(reply.outcome.clone());
+                return Ok(r.outcome.clone());
             }
             turn
         };
-        let response = self
-            .rpc(hook::INTERCEPT, Some(session), packet, None)
+        let res = self
+            .peer
+            .call_staged(hook::INTERCEPT, Some(session), pkt, None, hook_err)
             .await?
             .message;
-        validate_decision(point, response.outcome.as_ref())?;
-        let mut decisions = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let replies = match b::DecisionScope::try_from(response.decision_scope) {
-            Ok(b::DecisionScope::Session) => Some(&mut decisions.session_replies),
+        validate_decision(point, res.outcome.as_ref())?;
+        let mut d = lock(&cache);
+        let replies = match b::DecisionScope::try_from(res.decision_scope) {
+            Ok(b::DecisionScope::Session) => Some(&mut d.session_replies),
             Ok(b::DecisionScope::Turn)
                 if turn.is_some()
-                    && decisions.turn == turn
+                    && d.turn == turn
                     && engine.active_turn_identity(session) == turn =>
             {
-                Some(&mut decisions.turn_replies)
+                Some(&mut d.turn_replies)
             }
             Ok(_) => None,
             Err(_) => return Err(bad("invalid decision_scope")),
         };
-        if let Some(replies) = replies {
-            if replies.len() == MAX_DECISIONS && !replies.contains_key(&key) {
-                replies.clear();
+        if let Some(map) = replies {
+            if map.len() == 256 && !map.contains_key(&key) {
+                map.clear();
             }
-            replies.insert(key, response.clone());
+            map.insert(key, res.clone());
         }
-        Ok(response.outcome)
+        Ok(res.outcome)
     }
 }
 
-fn bad(message: impl Into<String>) -> HostError {
-    HostError::InvalidInput(message.into())
+fn bad(m: impl Into<String>) -> HostError {
+    HostError::InvalidInput(m.into())
 }
-
-fn status(code: u32) -> HostError {
-    rpc_error(code.into())
-}
-
-fn rpc_error(error: CallError) -> HostError {
-    match error.code {
+fn hook_err(e: CallError) -> HostError {
+    match e.code {
         ffi::STATUS_CANCELLED => HostError::Cancelled,
-        ffi::STATUS_PERMISSION_DENIED => HostError::PermissionDenied(error.to_string()),
-        ffi::STATUS_INVALID_ARGUMENT => bad(error.to_string()),
-        _ => HostError::Unavailable(error.to_string()),
+        ffi::STATUS_PERMISSION_DENIED => HostError::PermissionDenied(e.to_string()),
+        ffi::STATUS_INVALID_ARGUMENT => bad(e.to_string()),
+        _ => HostError::Unavailable(e.to_string()),
     }
 }
-
-fn attach<M>(
-    packet: &mut Packet<M, Attachment>,
-    value: &impl Serialize,
-) -> Result<w::AttachmentRef> {
-    let data = serde_json::to_vec(value).map_err(|e| bad(e.to_string()))?;
-    packet
-        .attach(Attachment::Slab(Slab::new(
-            MEDIA_JSON,
-            data.into_boxed_slice(),
-        )))
-        .map_err(rpc_error)
+fn attach<M>(pkt: &mut Packet<M, Attachment>, val: &impl Serialize) -> Result<w::AttachmentRef> {
+    attach_json_val(pkt, val, hook_err)
 }
-
-fn body<M, T: DeserializeOwned>(
-    packet: &Packet<M, Attachment>,
-    reference: &w::AttachmentRef,
-) -> Result<T> {
-    let (media, bytes) = match packet.attachment(reference).map_err(rpc_error)? {
-        Attachment::Bytes { media, data } => (*media, data.as_slice()),
-        Attachment::Slab(slab) => (slab.media(), slab.bytes()),
-    };
-    if media != MEDIA_JSON {
-        return Err(bad("expected JSON attachment"));
-    }
-    serde_json::from_slice(bytes).map_err(|e| bad(e.to_string()))
-}
-
-fn resolve_point(row: &b::HookInterest) -> Result<&str> {
-    let point = HookPoint::ALL
-        .into_iter()
-        .find(|&point| wire_point(point) as i32 == row.point);
-    match (row.hook_point_id.as_str(), point, row.point) {
-        ("", Some(point), _) => Ok(point.name()),
-        (id, _, 0) if !id.is_empty() => Ok(id),
-        (id, Some(point), _) if id == point.name() => Ok(id),
-        _ => Err(bad("missing or inconsistent hook_point_id")),
-    }
+fn body<M, T: DeserializeOwned>(pkt: &Packet<M, Attachment>, r: &w::AttachmentRef) -> Result<T> {
+    decode_json_as(pkt, r, hook_err)
 }
 
 fn wire_point(point: HookPoint) -> b::HookPoint {
-    macro_rules! points {
-        ($($name:ident),+ $(,)?) => { match point { $(HookPoint::$name => b::HookPoint::$name,)+ } };
-    }
-    points!(
+    macro_rules! pts { ($($n:ident),+) => { match point { $(HookPoint::$n => b::HookPoint::$n,)+ } }; }
+    pts!(
         ToolExecuteBefore,
         ToolExecuteAfter,
         ToolVisibility,
@@ -686,28 +692,28 @@ fn wire_point(point: HookPoint) -> b::HookPoint {
     )
 }
 
-fn model(value: &ModelRef) -> w::ModelRef {
-    let (provider, model) = value
-        .as_str()
-        .split_once('/')
-        .unwrap_or(("", value.as_str()));
-    w::ModelRef {
-        provider: provider.into(),
-        model: model.into(),
-        reasoning: None,
+fn resolve_point(row: &b::HookInterest) -> Result<&str> {
+    let pt = HookPoint::ALL
+        .into_iter()
+        .find(|&p| wire_point(p) as i32 == row.point);
+    match (row.hook_point_id.as_str(), pt, row.point) {
+        ("", Some(p), _) => Ok(p.name()),
+        (id, _, 0) if !id.is_empty() => Ok(id),
+        (id, Some(p), _) if id == p.name() => Ok(id),
+        _ => Err(bad("missing or inconsistent hook_point_id")),
     }
 }
 
-fn model_ref(value: w::ModelRef) -> ModelRef {
-    if value.provider.is_empty() {
-        value.model.into()
+fn from_wire_model(m: w::ModelRef) -> ModelRef {
+    if m.provider.is_empty() {
+        m.model.into()
     } else {
-        format!("{}/{}", value.provider, value.model).into()
+        format!("{}/{}", m.provider, m.model).into()
     }
 }
 
-fn permission(action: &Action, resource: &Resource) -> b::PermissionAskInput {
-    let kind = match resource {
+fn perm_input(action: &Action, res: &Resource) -> b::PermissionAskInput {
+    let kind = match res {
         Resource::Tool(_) => "tool",
         Resource::Path(_) => "path",
         Resource::Glob(_) => "glob",
@@ -724,503 +730,245 @@ fn permission(action: &Action, resource: &Resource) -> b::PermissionAskInput {
         }),
         resource: Some(w::PermissionResource {
             kind: kind.into(),
-            identifier: (!matches!(resource, Resource::Path(_) | Resource::Any))
-                .then(|| resource.pattern()),
-            path: match resource {
-                Resource::Path(path) => Some(path.as_bytes().to_vec()),
+            identifier: (!matches!(res, Resource::Path(_) | Resource::Any)).then(|| res.pattern()),
+            path: match res {
+                Resource::Path(p) => Some(p.as_bytes().to_vec()),
                 _ => None,
             },
         }),
     }
 }
 
-fn permission_decision(value: &w::PermissionOutcome) -> Result<Option<Decision>> {
-    Ok(match w::PermissionDecision::try_from(value.decision) {
-        Ok(w::PermissionDecision::Unspecified) => None,
-        Ok(w::PermissionDecision::AllowOnce) => Some(Decision::AllowOnce),
-        Ok(w::PermissionDecision::AllowAlways) => Some(Decision::AllowAlways),
-        Ok(w::PermissionDecision::Reject) => Some(Decision::Reject {
-            feedback: value.feedback.clone(),
-        }),
-        Err(_) => return Err(bad("invalid permission decision")),
-    })
+fn perm_decision(v: &w::PermissionOutcome) -> Result<Option<Decision>> {
+    match w::PermissionDecision::try_from(v.decision) {
+        Ok(w::PermissionDecision::Unspecified) => Ok(None),
+        Ok(w::PermissionDecision::AllowOnce) => Ok(Some(Decision::AllowOnce)),
+        Ok(w::PermissionDecision::AllowAlways) => Ok(Some(Decision::AllowAlways)),
+        Ok(w::PermissionDecision::Reject) => Ok(Some(Decision::Reject {
+            feedback: v.feedback.clone(),
+        })),
+        Err(_) => Err(bad("invalid permission decision")),
+    }
 }
 
-fn visibility(value: b::VisibilityOutcome) -> Result<ToolVisibilityOutcome> {
-    Ok(match b::VisibilityDecision::try_from(value.decision) {
-        Ok(b::VisibilityDecision::Preserve) => ToolVisibilityOutcome::Preserve,
-        Ok(b::VisibilityDecision::Hide) => ToolVisibilityOutcome::Hide { tools: value.tools },
+fn vis_decision(v: b::VisibilityOutcome) -> Result<ToolVisibilityOutcome> {
+    match b::VisibilityDecision::try_from(v.decision) {
+        Ok(b::VisibilityDecision::Preserve) => Ok(ToolVisibilityOutcome::Preserve),
+        Ok(b::VisibilityDecision::Hide) => Ok(ToolVisibilityOutcome::Hide { tools: v.tools }),
         Ok(b::VisibilityDecision::AllowOnly) => {
-            ToolVisibilityOutcome::AllowOnly { tools: value.tools }
+            Ok(ToolVisibilityOutcome::AllowOnly { tools: v.tools })
         }
-        _ => return Err(bad("invalid visibility decision")),
-    })
+        _ => Err(bad("invalid visibility decision")),
+    }
 }
 
-fn validate_decision(point: HookPoint, outcome: Option<&Outcome>) -> Result<()> {
-    match (point, outcome) {
+fn validate_decision(pt: HookPoint, out: Option<&Outcome>) -> Result<()> {
+    match (pt, out) {
         (_, None) => Ok(()),
-        (HookPoint::PermissionAsk, Some(Outcome::PermissionAsk(value)))
-        | (HookPoint::PermissionApprove, Some(Outcome::PermissionApprove(value))) => {
-            permission_decision(value).map(|_| ())
+        (HookPoint::PermissionAsk, Some(Outcome::PermissionAsk(v)))
+        | (HookPoint::PermissionApprove, Some(Outcome::PermissionApprove(v))) => {
+            perm_decision(v).map(|_| ())
         }
-        (HookPoint::ToolVisibility, Some(Outcome::Visibility(value))) => {
-            visibility(value.clone()).map(|_| ())
+        (HookPoint::ToolVisibility, Some(Outcome::Visibility(v))) => {
+            vis_decision(v.clone()).map(|_| ())
         }
         _ => Err(bad("unexpected intercept outcome")),
     }
+}
+
+macro_rules! hook_fn {
+    ($self:ident; $($name:ident ( $($arg:ident : $ty:ty),* ) -> $ret:ty { $($body:tt)* })*) => {
+        $(fn $name<'a>(&'a $self, $($arg: $ty),*) -> BoxFuture<'a, Result<$ret>> { Box::pin(async move { $($body)* }) })*
+    };
+}
+macro_rules! hook_simple {
+    ($self:ident; $(
+        $name:ident ($i:ident : $in_ty:ty) -> $ret:ty
+        | $pt:ident, $sess:expr, $obs:expr, $req:expr, $default:expr, $pat:pat => $map:expr, $err:literal;
+    )*) => {
+        $(fn $name<'a>(&'a $self, $i: $in_ty) -> BoxFuture<'a, Result<$ret>> {
+            Box::pin(async move {
+                if !$self.selected(HookPoint::$pt, $sess, None, $obs) { return Ok($default); }
+                match $self.call(HookPoint::$pt, $sess, $req).await? {
+                    Some($pat) => Ok($map),
+                    None => Ok($default),
+                    _ => Err(bad($err)),
+                }
+            })
+        })*
+    };
+}
+macro_rules! hook_empty {
+    ($self:ident; $($name:ident ($($arg:ident : $ty:ty),*) | $pt:ident, $sess:expr, $var:ident;)*) => {
+        $(fn $name<'a>(&'a $self, $($arg: $ty),*) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                if $self.selected(HookPoint::$pt, $sess, None, &json!({}))
+                    && $self.call(HookPoint::$pt, $sess, Input::$var(w::Empty {})).await?.is_some()
+                {
+                    return Err(bad("expected an empty hook outcome"));
+                }
+                Ok(())
+            })
+        })*
+    };
 }
 
 impl NativeHook for Hook {
     fn id(&self) -> &str {
         &self.id
     }
-
     fn hook_points(&self) -> &[HookPoint] {
         &self.points
     }
-
     fn declared_points(&self) -> &[String] {
         &self.declared
     }
-
     fn permission_identity(&self) -> Option<[u8; 32]> {
         self.permission_identity
     }
 
-    fn permission_ask<'a>(
-        &'a self,
-        session: Option<SessionId>,
-        action: Action,
-        resource: &'a Resource,
-    ) -> BoxFuture<'a, Result<Option<Decision>>> {
-        Box::pin(async move {
-            let point = HookPoint::PermissionAsk;
-            let input = permission(&action, resource);
-            if !self.selected(point, session, None, &input) {
-                return Ok(None);
-            }
-            match self
-                .decision(point, session, Input::PermissionAsk(input))
-                .await?
-            {
-                Some(Outcome::PermissionAsk(value)) => permission_decision(&value),
+    hook_fn! { self;
+        permission_ask(session: Option<SessionId>, action: Action, resource: &'a Resource) -> Option<Decision> {
+            let input = perm_input(&action, resource);
+            if !self.selected(HookPoint::PermissionAsk, session, None, &input) { return Ok(None); }
+            match self.decision(HookPoint::PermissionAsk, session, Input::PermissionAsk(input)).await? {
+                Some(Outcome::PermissionAsk(v)) => perm_decision(&v),
                 None => Ok(None),
                 _ => Err(bad("unexpected permission.ask outcome")),
             }
-        })
-    }
-
-    fn permission_approve<'a>(
-        &'a self,
-        input: NativePermissionApproveInput,
-    ) -> BoxFuture<'a, Result<Option<Decision>>> {
-        Box::pin(async move {
-            let point = HookPoint::PermissionApprove;
-            let session = Some(input.session);
-            let value = b::PermissionApproveInput {
-                root_session: input.root_session.to_string(),
-                agent: input.agent.as_ref().map(ToString::to_string),
-                mode: input.mode,
-                permission: Some(permission(&input.action, &input.resource)),
+        }
+        permission_approve(i: NativePermissionApproveInput) -> Option<Decision> {
+            let val = b::PermissionApproveInput {
+                root_session: i.root_session.to_string(), agent: i.agent.as_ref().map(ToString::to_string),
+                mode: i.mode, permission: Some(perm_input(&i.action, &i.resource)),
             };
-            if !self.selected(point, session, value.agent.as_deref(), &value) {
-                return Ok(None);
-            }
-            match self
-                .decision(point, session, Input::PermissionApprove(value))
-                .await?
-            {
-                Some(Outcome::PermissionApprove(value)) => permission_decision(&value),
+            if !self.selected(HookPoint::PermissionApprove, Some(i.session), val.agent.as_deref(), &val) { return Ok(None); }
+            match self.decision(HookPoint::PermissionApprove, Some(i.session), Input::PermissionApprove(val)).await? {
+                Some(Outcome::PermissionApprove(v)) => perm_decision(&v),
                 None => Ok(None),
                 _ => Err(bad("unexpected permission.approve outcome")),
             }
-        })
-    }
-
-    fn tool_visibility<'a>(
-        &'a self,
-        input: ToolVisibilityInput,
-    ) -> BoxFuture<'a, Result<ToolVisibilityOutcome>> {
-        Box::pin(async move {
-            let point = HookPoint::ToolVisibility;
-            let session = Some(input.session);
-            let value = b::ToolVisibilityInput {
-                agent: input.agent.as_ref().map(ToString::to_string),
-                candidate_tools: input.candidate_tools,
-                interactive: input.interactive,
-                depth: input.depth,
+        }
+        tool_visibility(i: ToolVisibilityInput) -> ToolVisibilityOutcome {
+            let val = b::ToolVisibilityInput {
+                agent: i.agent.as_ref().map(ToString::to_string), candidate_tools: i.candidate_tools,
+                interactive: i.interactive, depth: i.depth,
             };
-            if !self.selected(point, session, value.agent.as_deref(), &value) {
-                return Ok(ToolVisibilityOutcome::Preserve);
-            }
-            match self
-                .decision(point, session, Input::Visibility(value))
-                .await?
-            {
-                Some(Outcome::Visibility(value)) => visibility(value),
+            if !self.selected(HookPoint::ToolVisibility, Some(i.session), val.agent.as_deref(), &val) { return Ok(ToolVisibilityOutcome::Preserve); }
+            match self.decision(HookPoint::ToolVisibility, Some(i.session), Input::Visibility(val)).await? {
+                Some(Outcome::Visibility(v)) => vis_decision(v),
                 None => Ok(ToolVisibilityOutcome::Preserve),
                 _ => Err(bad("unexpected tool.visibility outcome")),
             }
-        })
-    }
-
-    fn turn_admit<'a>(
-        &'a self,
-        input: NativeTurnAdmitInput,
-    ) -> BoxFuture<'a, Result<NativeTurnAdmitOutcome>> {
-        Box::pin(async move {
-            use NativeTurnAdmitOutcome as Admission;
+        }
+        turn_admit(i: NativeTurnAdmitInput) -> NativeTurnAdmitOutcome {
+            use NativeTurnAdmitOutcome as A;
             use b::turn_admit_outcome::Decision::*;
-            let point = HookPoint::TurnAdmit;
-            let session = Some(input.session);
-            let value = b::TurnAdmitInput {
-                root_session: input.root.to_string(),
-                agent: input.agent.as_ref().map(ToString::to_string),
-                actor_claim: input.actor_claim.map(|claim| w::SessionFence {
-                    session: claim.actor_id.to_string(),
-                    epoch: claim.epoch.get(),
-                    owner_run_id: claim.owner_run_id.as_uuid().to_string(),
-                    ..Default::default()
+            let val = b::TurnAdmitInput {
+                root_session: i.root.to_string(), agent: i.agent.as_ref().map(ToString::to_string),
+                actor_claim: i.actor_claim.map(|c| w::SessionFence {
+                    session: c.actor_id.to_string(), epoch: c.epoch.get(), owner_run_id: c.owner_run_id.as_uuid().to_string(), ..Default::default()
                 }),
             };
-            if !self.selected(point, session, value.agent.as_deref(), &value) {
-                return Ok(Admission::Admit);
-            }
-            match self.call(point, session, Input::TurnAdmit(value)).await? {
-                Some(Outcome::TurnAdmit(value)) => match value.decision {
-                    Some(Admit(_)) => Ok(Admission::Admit),
-                    Some(RefuseReason(reason)) => Ok(Admission::Refuse { reason }),
-                    Some(SteerText(message)) => Ok(Admission::Steer { message }),
-                    Some(ReadinessHandle(readiness_handle)) if readiness_handle != 0 => {
-                        return self
-                            .await_readiness(session, readiness_handle)
-                            .await
-                            .map(|()| Admission::Admit);
+            if !self.selected(HookPoint::TurnAdmit, Some(i.session), val.agent.as_deref(), &val) { return Ok(A::Admit); }
+            match self.call(HookPoint::TurnAdmit, Some(i.session), Input::TurnAdmit(val)).await? {
+                Some(Outcome::TurnAdmit(v)) => match v.decision {
+                    Some(Admit(_)) => Ok(A::Admit),
+                    Some(RefuseReason(reason)) => Ok(A::Refuse { reason }),
+                    Some(SteerText(message)) => Ok(A::Steer { message }),
+                    Some(ReadinessHandle(h)) if h != 0 => {
+                        let req = Packet::new(b::AwaitReadinessRequest { handle: self.handle, readiness_handle: h });
+                        self.peer.call_staged(hook::AWAIT_READINESS, Some(i.session), req, None, hook_err).await?;
+                        Ok(A::Admit)
                     }
                     _ => Err(bad("turn.admit requires an explicit decision")),
                 },
                 _ => Err(bad("turn.admit requires an explicit decision")),
             }
-        })
-    }
-
-    fn command_execute_before<'a>(
-        &'a self,
-        input: NativeCommandBeforeInput,
-    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome>> {
-        Box::pin(async move {
-            use NativeCommandBeforeOutcome as Command;
+        }
+        command_execute_before(i: NativeCommandBeforeInput) -> NativeCommandBeforeOutcome {
+            use NativeCommandBeforeOutcome as C;
             use b::command_outcome::Decision::*;
-            let point = HookPoint::CommandExecuteBefore;
-            let session = Some(input.session);
-            if !self.selected(point, session, None, &input) {
-                return Ok(Command::Continue { text: input.text });
-            }
-            let mut packet = self.intercept(point, session);
-            packet.message.input = Some(Input::Command(b::CommandInput {
-                command: input.command,
-                arguments: input.arguments,
-                text: input.text.clone(),
-            }));
-            let response = self.rpc(hook::INTERCEPT, session, packet, None).await?;
-            match response.message.outcome.as_ref() {
-                Some(Outcome::Command(value)) => match &value.decision {
-                    Some(RewrittenText(text)) => Ok(Command::Continue { text: text.clone() }),
-                    Some(ExecuteUserTool(call)) => {
-                        let arguments = call
-                            .arguments
-                            .as_ref()
-                            .ok_or_else(|| bad("missing command tool arguments"))?;
-                        Ok(Command::ExecuteUserTool {
-                            tool: call.tool.clone(),
-                            input: body(&response, arguments)?,
-                        })
+            if !self.selected(HookPoint::CommandExecuteBefore, Some(i.session), None, &i) { return Ok(C::Continue { text: i.text }); }
+            let mut pkt = self.intercept(HookPoint::CommandExecuteBefore, Some(i.session));
+            pkt.message.input = Some(Input::Command(b::CommandInput { command: i.command, arguments: i.arguments, text: i.text.clone() }));
+            let res = self.peer.call_staged(hook::INTERCEPT, Some(i.session), pkt, None, hook_err).await?;
+            match res.message.outcome.as_ref() {
+                Some(Outcome::Command(v)) => match &v.decision {
+                    Some(RewrittenText(t)) => Ok(C::Continue { text: t.clone() }),
+                    Some(ExecuteUserTool(c)) => {
+                        let args = c.arguments.as_ref().ok_or_else(|| bad("missing command tool arguments"))?;
+                        Ok(C::ExecuteUserTool { tool: c.tool.clone(), input: body(&res, args)? })
                     }
                     None => Err(bad("missing command decision")),
                 },
-                None => Ok(Command::Continue { text: input.text }),
+                None => Ok(C::Continue { text: i.text }),
                 _ => Err(bad("unexpected command.execute.before outcome")),
             }
-        })
-    }
-
-    fn message_user_before<'a>(
-        &'a self,
-        input: NativeMessageUserBeforeInput,
-    ) -> BoxFuture<'a, Result<String>> {
-        Box::pin(async move {
-            let point = HookPoint::MessageUserBefore;
-            let session = Some(input.session);
-            if !self.selected(point, session, None, &input) {
-                return Ok(input.text);
-            }
-            match self
-                .call(point, session, Input::UserText(input.text.clone()))
-                .await?
-            {
-                Some(Outcome::UserText(text)) => Ok(text),
-                None => Ok(input.text),
-                _ => Err(bad("unexpected message.user.before outcome")),
-            }
-        })
-    }
-
-    fn text_complete<'a>(
-        &'a self,
-        input: NativeTextCompleteInput,
-    ) -> BoxFuture<'a, Result<String>> {
-        Box::pin(async move {
-            let point = HookPoint::TextComplete;
-            let session = Some(input.session);
-            if !self.selected(point, session, None, &input) {
-                return Ok(input.text);
-            }
-            let request = b::TextCompleteInput {
-                message_id: input.message.to_string(),
-                part_id: input.part.to_string(),
-                text: input.text.clone(),
+        }
+        model_fallback(i: NativeModelFallbackInput) -> Option<ModelRef> {
+            let val = b::ModelFallbackInput {
+                root_session: i.root_session.to_string(), agent: i.agent.as_ref().map(ToString::to_string),
+                message_id: i.message.to_string(), model: Some(wire_model_ref(&i.model)), error_class: i.error_class,
+                error_message: i.error_message, attempt: i.attempt, tried: i.tried.iter().map(wire_model_ref).collect(),
             };
-            match self
-                .call(point, session, Input::TextComplete(request))
-                .await?
-            {
-                Some(Outcome::TextComplete(text)) => Ok(text),
-                None => Ok(input.text),
-                _ => Err(bad("unexpected experimental.text.complete outcome")),
+            if !self.selected(HookPoint::ModelFallback, Some(i.session), val.agent.as_deref(), &val) { return Ok(None); }
+            match self.call(HookPoint::ModelFallback, Some(i.session), Input::ModelFallback(val)).await? {
+                Some(Outcome::ModelFallback(m)) => Ok(Some(from_wire_model(m))), None => Ok(None), _ => Err(bad("unexpected model.fallback outcome")),
             }
-        })
-    }
-
-    fn model_fallback<'a>(
-        &'a self,
-        input: NativeModelFallbackInput,
-    ) -> BoxFuture<'a, Result<Option<ModelRef>>> {
-        Box::pin(async move {
-            let point = HookPoint::ModelFallback;
-            let session = Some(input.session);
-            let value = b::ModelFallbackInput {
-                root_session: input.root_session.to_string(),
-                agent: input.agent.as_ref().map(ToString::to_string),
-                message_id: input.message.to_string(),
-                model: Some(model(&input.model)),
-                error_class: input.error_class,
-                error_message: input.error_message,
-                attempt: input.attempt,
-                tried: input.tried.iter().map(model).collect(),
-            };
-            if !self.selected(point, session, value.agent.as_deref(), &value) {
-                return Ok(None);
-            }
-            match self
-                .call(point, session, Input::ModelFallback(value))
-                .await?
-            {
-                Some(Outcome::ModelFallback(model)) => Ok(Some(model_ref(model))),
-                None => Ok(None),
-                _ => Err(bad("unexpected model.fallback outcome")),
-            }
-        })
-    }
-
-    fn compaction_before<'a>(
-        &'a self,
-        input: NativeCompactionBeforeInput,
-    ) -> BoxFuture<'a, Result<NativeCompactionDecision>> {
-        Box::pin(async move {
-            use NativeCompactionDecision as Compaction;
+        }
+        compaction_before(i: NativeCompactionBeforeInput) -> NativeCompactionDecision {
             use b::compaction_outcome::Decision::*;
-            let point = HookPoint::CompactionBefore;
-            let session = Some(input.session);
-            if !self.selected(point, session, None, &input) {
-                return Ok(Compaction::Proceed);
-            }
-            let value = b::CompactionInput {
-                trigger: match input.trigger {
-                    NativeCompactionTrigger::Overflow => "overflow",
-                    NativeCompactionTrigger::Proactive => "proactive",
-                }
-                .into(),
-                messages_token_estimate: input.messages_token_estimate as u64,
-            };
-            match self
-                .call(point, session, Input::CompactionBefore(value))
-                .await?
-            {
-                Some(Outcome::CompactionBefore(outcome)) => match outcome.decision {
-                    Some(ReplacementInstructions(instructions)) => {
-                        Ok(Compaction::Replace { instructions })
-                    }
-                    Some(SkipReason(reason)) => Ok(Compaction::Skip { reason }),
-                    None => Ok(Compaction::Proceed),
+            if !self.selected(HookPoint::CompactionBefore, Some(i.session), None, &i) { return Ok(NativeCompactionDecision::Proceed); }
+            let trigger = match i.trigger { NativeCompactionTrigger::Overflow => "overflow", NativeCompactionTrigger::Proactive => "proactive" }.into();
+            let val = b::CompactionInput { trigger, messages_token_estimate: i.messages_token_estimate as u64 };
+            match self.call(HookPoint::CompactionBefore, Some(i.session), Input::CompactionBefore(val)).await? {
+                Some(Outcome::CompactionBefore(o)) => match o.decision {
+                    Some(ReplacementInstructions(instructions)) => Ok(NativeCompactionDecision::Replace { instructions }),
+                    Some(SkipReason(reason)) => Ok(NativeCompactionDecision::Skip { reason }),
+                    None => Ok(NativeCompactionDecision::Proceed),
                 },
-                None => Ok(Compaction::Proceed),
+                None => Ok(NativeCompactionDecision::Proceed),
                 _ => Err(bad("unexpected compaction.before outcome")),
             }
-        })
-    }
-
-    fn compaction_after<'a>(
-        &'a self,
-        input: NativeCompactionAfterInput,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.selected(
-                HookPoint::CompactionAfter,
-                Some(input.session),
-                None,
-                &input,
-            );
+        }
+        compaction_after(i: NativeCompactionAfterInput) -> () { self.selected(HookPoint::CompactionAfter, Some(i.session), None, &i); Ok(()) }
+        session_start(i: NativeSessionLifecycleInput) -> () { self.selected(HookPoint::SessionStart, Some(i.session), None, &json!({"session": i.session})); Ok(()) }
+        session_end(i: NativeSessionLifecycleInput) -> () {
+            lock(&self.decisions).remove(&i.session);
+            self.selected(HookPoint::SessionEnd, Some(i.session), None, &json!({"session": i.session}));
             Ok(())
-        })
-    }
-
-    fn session_start<'a>(
-        &'a self,
-        input: NativeSessionLifecycleInput,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.selected(
-                HookPoint::SessionStart,
-                Some(input.session),
-                None,
-                &json!({"session": input.session}),
-            );
-            Ok(())
-        })
-    }
-
-    fn session_end<'a>(&'a self, input: NativeSessionLifecycleInput) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            self.decisions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&input.session);
-            self.selected(
-                HookPoint::SessionEnd,
-                Some(input.session),
-                None,
-                &json!({"session": input.session}),
-            );
-            Ok(())
-        })
-    }
-
-    fn turn_stop<'a>(&'a self, input: NativeTurnStopInput) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move {
-            let point = HookPoint::TurnStop;
-            let session = Some(input.session);
-            if !self.selected(point, session, None, &json!({"cause": input.cause})) {
-                return Ok(false);
-            }
-            let cause = match input.cause {
-                FinishCause::UserCancel => w::FinishCause::UserCancel,
-                FinishCause::Shutdown => w::FinishCause::Shutdown,
-                FinishCause::LeaderFailed => w::FinishCause::LeaderFailed,
-                FinishCause::Interrupted => w::FinishCause::Interrupted,
-                FinishCause::ProviderError => w::FinishCause::ProviderError,
-                FinishCause::Archived => w::FinishCause::Archived,
-                FinishCause::Other => w::FinishCause::Other,
-            };
-            match self
-                .call(point, session, Input::TurnStop(cause as i32))
-                .await?
-            {
-                Some(Outcome::HeldWork(held)) => Ok(held),
-                None => Ok(false),
-                _ => Err(bad("unexpected turn.stop outcome")),
-            }
-        })
-    }
-
-    fn session_close<'a>(&'a self, input: NativeSessionCloseInput) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let point = HookPoint::SessionClose;
-            let session = Some(input.session);
-            if self.selected(point, session, None, &json!({})) {
-                expect_empty(
-                    self.call(point, session, Input::SessionClose(w::Empty {}))
-                        .await?,
-                )?;
-            }
-            Ok(())
-        })
-    }
-
-    fn headless_run<'a>(
-        &'a self,
-        input: NativeHeadlessRunInput,
-    ) -> BoxFuture<'a, Result<Option<String>>> {
-        Box::pin(async move {
-            let point = HookPoint::HeadlessRun;
-            let session = Some(input.session);
-            if !self.selected(point, session, None, &input) {
-                return Ok(None);
-            }
-            let (phase, finish) = match input.phase {
+        }
+        headless_run(i: NativeHeadlessRunInput) -> Option<String> {
+            if !self.selected(HookPoint::HeadlessRun, Some(i.session), None, &i) { return Ok(None); }
+            let (phase, finish) = match i.phase {
                 HeadlessRunPhase::Start => (b::HeadlessPhase::Start, w::FinishReason::Unspecified),
                 HeadlessRunPhase::End => (b::HeadlessPhase::End, w::FinishReason::Unspecified),
-                HeadlessRunPhase::TurnEnded { finish } => (
-                    b::HeadlessPhase::TurnEnded,
-                    match finish {
-                        FinishReason::Stop => w::FinishReason::Stop,
-                        FinishReason::Length => w::FinishReason::Length,
-                        FinishReason::ToolCalls => w::FinishReason::ToolCalls,
-                        FinishReason::Cancelled => w::FinishReason::Cancelled,
-                        FinishReason::Error => w::FinishReason::Error,
-                    },
-                ),
+                HeadlessRunPhase::TurnEnded { finish } => (b::HeadlessPhase::TurnEnded, match finish {
+                    FinishReason::Stop => w::FinishReason::Stop, FinishReason::Length => w::FinishReason::Length,
+                    FinishReason::ToolCalls => w::FinishReason::ToolCalls, FinishReason::Cancelled => w::FinishReason::Cancelled,
+                    FinishReason::Error => w::FinishReason::Error,
+                }),
             };
-            match self
-                .call(
-                    point,
-                    session,
-                    Input::Headless(b::HeadlessInput {
-                        phase: phase as i32,
-                        finish_reason: finish as i32,
-                    }),
-                )
-                .await?
-            {
-                Some(Outcome::PendingLine(text)) => Ok(Some(text)),
-                None => Ok(None),
-                _ => Err(bad("unexpected run.headless outcome")),
+            let val = Input::Headless(b::HeadlessInput { phase: phase as i32, finish_reason: finish as i32 });
+            match self.call(HookPoint::HeadlessRun, Some(i.session), val).await? {
+                Some(Outcome::PendingLine(t)) => Ok(Some(t)), None => Ok(None), _ => Err(bad("unexpected run.headless outcome")),
             }
-        })
+        }
     }
-
-    fn session_restore<'a>(
-        &'a self,
-        input: NativeSessionRestoreInput,
-    ) -> BoxFuture<'a, Result<Option<String>>> {
-        Box::pin(async move {
-            let point = HookPoint::SessionRestore;
-            let session = Some(input.session);
-            if !self.selected(point, session, None, &json!({})) {
-                return Ok(None);
-            }
-            match self
-                .call(point, session, Input::SessionRestore(w::Empty {}))
-                .await?
-            {
-                Some(Outcome::RestoreText(text)) => Ok(Some(text)),
-                None => Ok(None),
-                _ => Err(bad("unexpected session.restore outcome")),
-            }
-        })
+    hook_simple! { self;
+        message_user_before(i: NativeMessageUserBeforeInput) -> String
+            | MessageUserBefore, Some(i.session), &i, Input::UserText(i.text.clone()), i.text, Outcome::UserText(t) => t, "unexpected message.user.before outcome";
+        text_complete(i: NativeTextCompleteInput) -> String
+            | TextComplete, Some(i.session), &i, Input::TextComplete(b::TextCompleteInput { message_id: i.message.to_string(), part_id: i.part.to_string(), text: i.text.clone() }), i.text, Outcome::TextComplete(t) => t, "unexpected experimental.text.complete outcome";
+        turn_stop(i: NativeTurnStopInput) -> bool
+            | TurnStop, Some(i.session), &json!({"cause": i.cause}), Input::TurnStop(wire_finish_cause(i.cause)), false, Outcome::HeldWork(h) => h, "unexpected turn.stop outcome";
+        session_restore(i: NativeSessionRestoreInput) -> Option<String>
+            | SessionRestore, Some(i.session), &json!({}), Input::SessionRestore(w::Empty {}), None, Outcome::RestoreText(t) => Some(t), "unexpected session.restore outcome";
     }
-
-    fn runtime_restored<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let point = HookPoint::RuntimeRestored;
-            if self.selected(point, None, None, &json!({})) {
-                expect_empty(
-                    self.call(point, None, Input::RuntimeRestored(w::Empty {}))
-                        .await?,
-                )?;
-            }
-            Ok(())
-        })
+    hook_empty! { self;
+        session_close(i: NativeSessionCloseInput) | SessionClose, Some(i.session), SessionClose;
+        runtime_restored() | RuntimeRestored, None, RuntimeRestored;
     }
 }
 
@@ -1228,13 +976,11 @@ impl ScopedHook for Hook {
     fn observes(&self, admits: &dyn Fn(&str) -> bool) -> bool {
         ["event", "session.idle", "session.error"]
             .into_iter()
-            .any(|point| admits(point) && !self.rows(point).is_empty())
+            .any(|p| admits(p) && !self.rows(p).is_empty())
     }
-
-    fn observe(&self, envelope: &Envelope, admits: &dyn Fn(&str) -> bool) {
-        let session = envelope.event.session();
-        let kind = event_kind(&envelope.event);
-        let lifecycle = match &envelope.event {
+    fn observe(&self, env: &Envelope, admits: &dyn Fn(&str) -> bool) {
+        let (session, kind) = (env.event.session(), v3_event_kind(&env.event));
+        let lc = match &env.event {
             Event::Error {
                 session: Some(_), ..
             } => Some("session.error"),
@@ -1244,154 +990,69 @@ impl ScopedHook for Hook {
             } => Some("session.idle"),
             _ => None,
         };
-        for point in std::iter::once("event")
-            .chain(lifecycle)
-            .filter(|point| admits(point))
-        {
-            for row in self
-                .rows(point)
-                .iter()
-                .filter(|row| row.matches(None, Some(kind)))
-            {
-                row.observe(self.handle, point, session, envelope);
+        for pt in std::iter::once("event").chain(lc).filter(|p| admits(p)) {
+            for r in self.rows(pt).iter().filter(|r| r.matches(None, Some(kind))) {
+                r.observe(self.handle, pt, session, env);
             }
         }
     }
-
-    fn invoke_declared<'a>(
-        &'a self,
-        session: Option<SessionId>,
-        point: &'a str,
-        input: Value,
-    ) -> BoxFuture<'a, Result<Option<Value>>> {
-        Box::pin(async move {
+    box_async! { self;
+        invoke_declared(session: Option<SessionId>, point: &'a str, input: Value) -> Result<Option<Value>> {
             let rows = self.rows(point);
-            for row in rows {
-                row.observe(self.handle, point, session, &input);
-            }
-            if !rows.is_empty() && rows.iter().all(|row| row.sink.is_some()) {
-                return Ok(None);
-            }
-            let mut packet = Packet::new(b::InvokeDeclaredRequest {
-                handle: self.handle,
-                session: session.map(|session| session.to_string()),
-                declared: None,
-            });
-            packet.message.declared = Some(b::DeclaredHookInput {
-                point: point.into(),
-                input: Some(attach(&mut packet, &input)?),
-            });
-            let response = self
-                .rpc(hook::INVOKE_DECLARED, session, packet, None)
-                .await?;
-            response
-                .message
-                .output
-                .as_ref()
-                .map(|value| body(&response, value))
-                .transpose()
-        })
-    }
-}
-
-impl Hook {
-    async fn await_readiness(
-        &self,
-        session: Option<SessionId>,
-        readiness_handle: u64,
-    ) -> Result<()> {
-        self.rpc(
-            hook::AWAIT_READINESS,
-            session,
-            Packet::new(b::AwaitReadinessRequest {
-                handle: self.handle,
-                readiness_handle,
-            }),
-            None,
-        )
-        .await?;
-        Ok(())
-    }
-}
-
-fn expect_empty(outcome: Option<Outcome>) -> Result<()> {
-    if outcome.is_some() {
-        Err(bad("expected an empty hook outcome"))
-    } else {
-        Ok(())
+            for r in rows { r.observe(self.handle, point, session, &input); }
+            if !rows.is_empty() && rows.iter().all(|r| r.sink.is_some()) { return Ok(None); }
+            let mut pkt = Packet::new(b::InvokeDeclaredRequest { handle: self.handle, session: session.map(|s| s.to_string()), declared: None });
+            pkt.message.declared = Some(b::DeclaredHookInput { point: point.into(), input: Some(attach(&mut pkt, &input)?) });
+            let res = self.peer.call_staged(hook::INVOKE_DECLARED, session, pkt, None, hook_err).await?;
+            res.message.output.as_ref().map(|v| body(&res, v)).transpose()
+        }
     }
 }
 
 impl ChatParamsHook for Hook {
     fn patch_chat_params<'a, 'b>(
         &'a self,
-        context: &'a ChatParamsContext,
+        ctx: &'a ChatParamsContext,
         state: &'a mut ChatParamsState<'b>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             for row in self
                 .rows("chat.params")
                 .iter()
-                .filter(|row| row.matches(context.agent.as_ref().map(|a| a.as_str()), None))
+                .filter(|r| r.matches(ctx.agent.as_ref().map(|a| a.as_str()), None))
             {
-                if let Err(error) = self.patch_chat(row, context, state).await {
+                let res: Result<()> = async {
+                    let params = state.project(row.history, &row.fields);
+                    if row.sink.is_some() {
+                        row.observe(self.handle, "chat.params", Some(ctx.session), &json!({"root_session": ctx.root_session, "agent": ctx.agent, "message": ctx.message, "params": params}));
+                        return Ok(());
+                    }
+                    let mut pkt = self.intercept(HookPoint::ChatParams, Some(ctx.session));
+                    pkt.message.input = Some(Input::ChatParams(b::ChatParamsInput {
+                        root_session: ctx.root_session.to_string(), agent: ctx.agent.as_ref().map(ToString::to_string),
+                        message_id: ctx.message.to_string(), params: Some(attach(&mut pkt, &params)?),
+                    }));
+                    let res = self.peer.call_staged(hook::INTERCEPT, Some(ctx.session), pkt, None, hook_err).await?;
+                    match res.message.outcome.as_ref() {
+                        Some(Outcome::ChatParams(p)) => {
+                            let patch: Value = body(&res, p)?;
+                            let ok = patch.as_object().is_some_and(|o| o.keys().all(|k| {
+                                CHAT_FIELDS.contains(&k.as_str())
+                                    && (row.fields.is_empty() || row.fields.contains(k))
+                                    && match k.as_str() { "messages" => row.history != ChatParamsScope::ParamsOnly, "tools" => row.history == ChatParamsScope::FullHistory, _ => true }
+                            }));
+                            if !ok { return Err(bad("chat.params patch includes an unprojected field")); }
+                            state.apply_patch(row.history, patch)
+                        }
+                        None => Ok(()),
+                        _ => Err(bad("unexpected chat.params outcome")),
+                    }
+                }.await;
+                if let Err(error) = res {
                     tracing::warn!(hook_id = self.id, %error, "native chat.params hook failed");
                 }
             }
         })
-    }
-}
-
-impl Hook {
-    async fn patch_chat(
-        &self,
-        row: &Interest,
-        context: &ChatParamsContext,
-        state: &mut ChatParamsState<'_>,
-    ) -> Result<()> {
-        let params = state.project(row.history, &row.fields);
-        if row.sink.is_some() {
-            row.observe(
-                self.handle,
-                "chat.params",
-                Some(context.session),
-                &json!({
-                    "root_session": context.root_session, "agent": context.agent,
-                    "message": context.message, "params": params,
-                }),
-            );
-            return Ok(());
-        }
-        let session = Some(context.session);
-        let mut packet = self.intercept(HookPoint::ChatParams, session);
-        packet.message.input = Some(Input::ChatParams(b::ChatParamsInput {
-            root_session: context.root_session.to_string(),
-            agent: context.agent.as_ref().map(ToString::to_string),
-            message_id: context.message.to_string(),
-            params: Some(attach(&mut packet, &params)?),
-        }));
-        let response = self.rpc(hook::INTERCEPT, session, packet, None).await?;
-        match response.message.outcome.as_ref() {
-            Some(Outcome::ChatParams(patch)) => {
-                let patch: Value = body(&response, patch)?;
-                if !patch.as_object().is_some_and(|object| {
-                    object.keys().all(|key| {
-                        CHAT_FIELDS.contains(&key.as_str())
-                            && (row.fields.is_empty() || row.fields.contains(key))
-                            && match key.as_str() {
-                                "messages" => row.history != ChatParamsScope::ParamsOnly,
-                                "tools" => row.history == ChatParamsScope::FullHistory,
-                                _ => true,
-                            }
-                    })
-                }) {
-                    return Err(bad("chat.params patch includes an unprojected field"));
-                }
-                state.apply_patch(row.history, patch)
-            }
-            None => Ok(()),
-            _ => Err(bad("unexpected chat.params outcome")),
-        }
     }
 }
 
@@ -1404,188 +1065,75 @@ impl HostHook for ToolHook {
     fn id(&self) -> &str {
         self.hook.id()
     }
-
-    fn enqueue_before(&self, input: &NativeToolBeforeInput) -> bool {
-        self.interest.observe(
-            self.hook.handle,
-            "tool.execute.before",
-            Some(input.session),
-            input,
-        );
+    fn enqueue_before(&self, i: &NativeToolBeforeInput) -> bool {
+        self.interest
+            .observe(self.hook.handle, "tool.execute.before", Some(i.session), i);
+        true
+    }
+    fn enqueue_after(&self, i: &NativeToolAfterInput) -> bool {
+        self.interest
+            .observe(self.hook.handle, "tool.execute.after", Some(i.session), i);
         true
     }
 
-    fn enqueue_after(&self, input: &NativeToolAfterInput) -> bool {
-        self.interest.observe(
-            self.hook.handle,
-            "tool.execute.after",
-            Some(input.session),
-            input,
-        );
-        true
-    }
-
-    fn before<'a>(
-        &'a self,
-        input: Arc<NativeToolBeforeInput>,
-    ) -> BoxFuture<'a, Result<BeforeHookOutcome>> {
-        Box::pin(async move {
+    box_async! { self;
+        before(i: Arc<NativeToolBeforeInput>) -> Result<BeforeHookOutcome> {
             use b::tool_before_outcome::Decision::*;
-            let point = HookPoint::ToolExecuteBefore;
-            let session = Some(input.session);
-            let mut packet = self.hook.intercept(point, session);
-            packet.message.input = Some(Input::ToolBefore(b::ToolBeforeInput {
-                message_id: input.message.to_string(),
-                call: Some(tool_call(
-                    &mut packet,
-                    input.call,
-                    &input.tool,
-                    &input.input,
-                )?),
+            let mut pkt = self.hook.intercept(HookPoint::ToolExecuteBefore, Some(i.session));
+            let args = Some(attach(&mut pkt, &i.input)?);
+            pkt.message.input = Some(Input::ToolBefore(b::ToolBeforeInput {
+                message_id: i.message.to_string(),
+                call: Some(w::ToolInvocation { call_id: i.call.to_string(), tool: i.tool.clone(), arguments: args }),
             }));
-            let response = self
-                .hook
-                .rpc(hook::INTERCEPT, session, packet, None)
-                .await?;
-            match response.message.outcome.as_ref() {
-                Some(Outcome::ToolBefore(outcome)) => Ok(match &outcome.decision {
-                    Some(Arguments(arguments)) => {
-                        BeforeHookOutcome::Rewrite(body(&response, arguments)?)
-                    }
-                    Some(Veto(reason)) => BeforeHookOutcome::Veto(reason.clone()),
-                    Some(Grant(grant)) => BeforeHookOutcome::Grant {
-                        directory: grant
-                            .directory
-                            .clone()
-                            .map(OsString::from_vec)
-                            .map(Into::into),
-                    },
+            let res = self.hook.peer.call_staged(hook::INTERCEPT, Some(i.session), pkt, None, hook_err).await?;
+            match res.message.outcome.as_ref() {
+                Some(Outcome::ToolBefore(o)) => Ok(match &o.decision {
+                    Some(Arguments(a)) => BeforeHookOutcome::Rewrite(body(&res, a)?),
+                    Some(Veto(r)) => BeforeHookOutcome::Veto(r.clone()),
+                    Some(Grant(g)) => BeforeHookOutcome::Grant { directory: g.directory.clone().map(OsString::from_vec).map(Into::into) },
                     None => BeforeHookOutcome::Continue,
                 }),
                 None => Ok(BeforeHookOutcome::Continue),
                 _ => Err(bad("unexpected tool.execute.before outcome")),
             }
-        })
-    }
-
-    fn after<'a>(
-        &'a self,
-        input: Arc<NativeToolAfterInput>,
-    ) -> BoxFuture<'a, Result<Option<NativeToolResult>>> {
-        Box::pin(async move {
-            let point = HookPoint::ToolExecuteAfter;
-            let session = Some(input.session);
-            let mut packet = self.hook.intercept(point, session);
-            packet.message.input = Some(Input::ToolAfter(b::ToolAfterInput {
-                message_id: input.message.to_string(),
-                call: Some(tool_call(
-                    &mut packet,
-                    input.call,
-                    &input.tool,
-                    &input.input,
-                )?),
-                result: Some(encode_result(&mut packet, &input.result)?),
-                notices: input.notices,
-                staging_token: 0,
+        }
+        after(i: Arc<NativeToolAfterInput>) -> Result<Option<NativeToolResult>> {
+            use w::tool_result::Outcome as TO;
+            let mut pkt = self.hook.intercept(HookPoint::ToolExecuteAfter, Some(i.session));
+            let args = Some(attach(&mut pkt, &i.input)?);
+            let (to, time_millis) = match &i.result {
+                NativeToolResult::Ok { output, time_ms } => (TO::Output(attach(&mut pkt, output)?), Some(*time_ms)),
+                NativeToolResult::Err { message } => (TO::Error(w::OperationError { code: ffi::STATUS_UNKNOWN, message: message.clone(), detail: None }), None),
+            };
+            pkt.message.input = Some(Input::ToolAfter(b::ToolAfterInput {
+                message_id: i.message.to_string(),
+                call: Some(w::ToolInvocation { call_id: i.call.to_string(), tool: i.tool.clone(), arguments: args }),
+                result: Some(w::ToolResult { outcome: Some(to), time_millis, notices: 0 }),
+                notices: i.notices, staging_token: 0,
             }));
-            let stager = self.hook.host.engine()?.capture_event_stager(input.session);
+            let stager = self.hook.host.engine()?.capture_event_stager(i.session);
             let staged = Arc::new(Mutex::new(Vec::new()));
             let stage = stager.as_ref().map(|_| {
-                let staged = staged.clone();
-                let collect: Arc<EventStager> = Arc::new(move |event, receipt| {
-                    staged
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push((event, receipt));
-                    Ok(())
-                });
-                (
-                    collect,
-                    set_staging_token as fn(&mut b::InterceptRequest, u64),
-                )
+                let s = staged.clone();
+                let collect: Arc<EventStager> = Arc::new(move |ev, rcpt| { lock(&s).push((ev, rcpt)); Ok(()) });
+                let set: fn(&mut b::InterceptRequest, u64) = |req, tok| { if let Some(Input::ToolAfter(t)) = &mut req.input { t.staging_token = tok; } };
+                (collect, set)
             });
-            let response = self
-                .hook
-                .rpc(hook::INTERCEPT, session, packet, stage)
-                .await?;
-            let result = match response.message.outcome.as_ref() {
-                Some(Outcome::ToolAfter(result)) => Some(decode_result(&response, result)?),
+            let res = self.hook.peer.call_staged(hook::INTERCEPT, Some(i.session), pkt, stage, hook_err).await?;
+            let out = match res.message.outcome.as_ref() {
+                Some(Outcome::ToolAfter(r)) => Some(match r.outcome.as_ref() {
+                    Some(TO::Output(a)) => NativeToolResult::Ok { output: body(&res, a)?, time_ms: r.time_millis.unwrap_or_default() },
+                    Some(TO::Error(e)) if e.code != ffi::STATUS_OK => NativeToolResult::Err { message: e.message.clone() },
+                    _ => return Err(bad("invalid tool result outcome")),
+                }),
                 None => None,
                 _ => return Err(bad("unexpected tool.execute.after outcome")),
             };
             if let Some(stager) = stager {
-                let offers = std::mem::take(
-                    &mut *staged
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                for (event, receipt) in offers {
-                    stager(event, receipt)?;
-                }
+                let offers = std::mem::take(&mut *lock(&staged));
+                for (ev, rcpt) in offers { stager(ev, rcpt)?; }
             }
-            Ok(result)
-        })
-    }
-}
-
-fn set_staging_token(request: &mut b::InterceptRequest, token: u64) {
-    let Some(Input::ToolAfter(input)) = &mut request.input else {
-        unreachable!()
-    };
-    input.staging_token = token;
-}
-
-fn tool_call<M>(
-    packet: &mut Packet<M, Attachment>,
-    call: hya_native_v3_wire::domain::ToolCallId,
-    tool: &str,
-    arguments: &Value,
-) -> Result<w::ToolInvocation> {
-    Ok(w::ToolInvocation {
-        call_id: call.to_string(),
-        tool: tool.into(),
-        arguments: Some(attach(packet, arguments)?),
-    })
-}
-
-fn encode_result<M>(
-    packet: &mut Packet<M, Attachment>,
-    result: &NativeToolResult,
-) -> Result<w::ToolResult> {
-    use w::tool_result::Outcome::*;
-    let (outcome, time_millis) = match result {
-        NativeToolResult::Ok { output, time_ms } => {
-            (Output(attach(packet, output)?), Some(*time_ms))
+            Ok(out)
         }
-        NativeToolResult::Err { message } => (
-            Error(w::OperationError {
-                code: ffi::STATUS_UNKNOWN,
-                message: message.clone(),
-                detail: None,
-            }),
-            None,
-        ),
-    };
-    Ok(w::ToolResult {
-        outcome: Some(outcome),
-        time_millis,
-        notices: 0,
-    })
-}
-
-fn decode_result<M>(
-    packet: &Packet<M, Attachment>,
-    result: &w::ToolResult,
-) -> Result<NativeToolResult> {
-    use w::tool_result::Outcome::*;
-    match result.outcome.as_ref() {
-        Some(Output(reference)) => Ok(NativeToolResult::Ok {
-            output: body(packet, reference)?,
-            time_ms: result.time_millis.unwrap_or_default(),
-        }),
-        Some(Error(error)) if error.code != ffi::STATUS_OK => Ok(NativeToolResult::Err {
-            message: error.message.clone(),
-        }),
-        _ => Err(bad("invalid tool result outcome")),
     }
 }

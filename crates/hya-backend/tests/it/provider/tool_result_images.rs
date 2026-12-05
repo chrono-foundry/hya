@@ -4,11 +4,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use hya_backend::provider::{OpenAiChatProtocol, Protocol};
-use hya_e2e::provider_test_support::tool_images::{
+use crate::provider::helpers::tool_images::{
     NOT_SHOWN, PNG, READ_TEXT, assert_images_follow_latest_tool_round, assert_not_sent_again,
     assert_tool_result_image_budget, continuing, read_image, text, tool,
 };
+use hya_backend::provider::{OpenAiChatProtocol, Protocol};
 use serde_json::json;
 
 #[test]
@@ -53,14 +53,6 @@ fn chat_attaches_tool_result_images_on_first_round_only_and_gates_non_vision_mod
     let s = chat_no["messages"][2]["content"].as_str().unwrap();
     assert!(s.starts_with(READ_TEXT) && s.contains(NOT_SHOWN), "{s}");
     assert_eq!(OpenAiChatProtocol.encode(&first).unwrap(), chat_no);
-}
-
-#[test]
-fn chat_tool_result_images_enforce_two_mib_budget_preserving_first_image() {
     assert_tool_result_image_budget(&OpenAiChatProtocol);
-}
-
-#[test]
-fn chat_tool_result_images_follow_latest_tool_round_only() {
     assert_images_follow_latest_tool_round(&OpenAiChatProtocol);
 }

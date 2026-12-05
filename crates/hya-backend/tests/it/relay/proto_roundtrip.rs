@@ -14,7 +14,6 @@ fn round_trip<M: Message + Default + PartialEq + std::fmt::Debug>(message: M) {
     assert_eq!(decoded, message);
 }
 
-#[test]
 fn all_frames_round_trip_and_opened_uses_field_7() {
     for frame in [
         host_frame::Frame::Register(Register {
@@ -80,7 +79,6 @@ fn all_frames_round_trip_and_opened_uses_field_7() {
     assert_eq!(bytes, vec![0x3a, 0x00]);
 }
 
-#[test]
 fn error_codes_mirror_grpc_status_codes() {
     use hya_backend::relay_net::proto::relay_error_code_to_grpc;
     assert_eq!(
@@ -114,7 +112,6 @@ fn error_codes_mirror_grpc_status_codes() {
     }
 }
 
-#[test]
 fn register_signing_message_is_domain_separated_and_versioned() {
     let nonce = [5u8; 32];
     let hash = [9u8; 32];
@@ -132,4 +129,11 @@ fn register_signing_message_is_domain_separated_and_versioned() {
         hya_backend::relay_net::proto::register_signing_message(&nonce, &[8u8; 32]),
         message
     );
+}
+
+#[test]
+fn proto_frames_error_codes_and_signing_messages() {
+    all_frames_round_trip_and_opened_uses_field_7();
+    error_codes_mirror_grpc_status_codes();
+    register_signing_message_is_domain_separated_and_versioned();
 }

@@ -39,6 +39,7 @@ use super::{Attachment, CallOptions, HostRpc, Incoming, Reply, Slab};
 )]
 #[path = "../../../../hya-native-v3-wire/src/codec.rs"]
 mod shared;
+pub(crate) use shared::cause as wire_finish_cause;
 use shared::*;
 pub(super) use shared::{attachment, body};
 pub use shared::{
@@ -398,7 +399,7 @@ async fn cancellable<T>(
     }
 }
 
-fn event_kind(event: &p::Event) -> &'static str {
+pub(crate) fn event_kind(event: &p::Event) -> &'static str {
     macro_rules! ek { ($($v:ident => $s:literal),+ $(,)?) => { match event { $(p::Event::$v { .. } => $s,)+ } }; }
     ek! {
         SessionCreated => "session_created", InitialContextRecorded => "initial_context_recorded",
@@ -898,6 +899,11 @@ impl ToolScope {
             res = fut => Ok(res),
         }
     }
+    async fn perm(&self, call: &Incoming, act: Action, res: Resource) -> Result<()> {
+        self.interruptible(call, self.ctx.permission.assert(act, res))
+            .await?
+            .map_err(perm_err)
+    }
     async fn authorize_path(&self, call: &Incoming, p: &Path, action: Action) -> Result<()> {
         let ws = ProjectScope::for_ctx(&self.ctx);
         self.interruptible(
@@ -906,14 +912,12 @@ impl ToolScope {
         )
         .await?
         .map_err(perm_err)?;
-        self.interruptible(
+        self.perm(
             call,
-            self.ctx
-                .permission
-                .assert(action, Resource::Path(p.to_string_lossy().into_owned())),
+            action,
+            Resource::Path(p.to_string_lossy().into_owned()),
         )
-        .await?
-        .map_err(perm_err)
+        .await
     }
     async fn extend_targets(
         &self,
@@ -928,6 +932,12 @@ impl ToolScope {
                 ToolError::Cancelled => STATUS_CANCELLED.into(),
                 _ => error(STATUS_FAILED_PRECONDITION, e.to_string()),
             })
+    }
+    async fn maybe_extend(&self, call: &Incoming, target: String, write: bool) -> Result<()> {
+        if self.extend.is_some() {
+            self.extend_targets(call, vec![target], write).await?;
+        }
+        Ok(())
     }
     async fn nested<M, O>(
         &self,
@@ -1009,7 +1019,7 @@ async fn apply_effect(
             let mut canon = Vec::with_capacity(i.targets.len());
             for t in i.targets {
                 let t = if t.contains("://") {
-                    scope.interruptible(call, ctx.permission.assert(act.clone(), Resource::Path(t.clone()))).await?.map_err(perm_err)?;
+                    scope.perm(call, act.clone(), Resource::Path(t.clone())).await?;
                     t
                 } else {
                     let f = crate::tool::project_scope::resolve_path(&crate::tool::path::resolve_file(&ctx.workdir, &t)).map_err(|e| invalid(format!("{e:?}")))?;
@@ -1074,8 +1084,8 @@ async fn apply_effect(
             }) }).collect() })
         },
         E::ReadUri(uri) => {
-            scope.interruptible(call, ctx.permission.assert(Action::Read, Resource::Path(uri.clone()))).await?.map_err(perm_err)?;
-            if scope.extend.is_some() { scope.extend_targets(call, vec![uri.clone()], false).await?; }
+            scope.perm(call, Action::Read, Resource::Path(uri.clone())).await?;
+            scope.maybe_extend(call, uri.clone(), false).await?;
             let c = scope.interruptible(call, ctx.handles().resolve_uri(ctx.session, &uri)).await?.map_err(|e| error(STATUS_NOT_FOUND, e.to_string()))?;
             O::UriContent(h::UriContent { body: Some(text_att(reply, c.body)?), media_type: c.media_type, metadata: c.metadata.as_ref().map(|v| json(reply, v)).transpose()? })
         },
@@ -1083,13 +1093,13 @@ async fn apply_effect(
             let (media, data) = attachment(req, &required(i.content, "URI content")?)?;
             if media != MEDIA_TEXT { return Err(invalid("expected a UTF-8 text attachment")); }
             let content = std::str::from_utf8(data).map_err(|e| invalid(e.to_string()))?.to_owned();
-            scope.interruptible(call, ctx.permission.assert(Action::Edit, Resource::Path(i.uri.clone()))).await?.map_err(perm_err)?;
-            if scope.extend.is_some() { scope.extend_targets(call, vec![i.uri.clone()], true).await?; }
+            scope.perm(call, Action::Edit, Resource::Path(i.uri.clone())).await?;
+            scope.maybe_extend(call, i.uri.clone(), true).await?;
             let val = match ctx.handles().write_uri(ctx.session, &i.uri, &content).await.map_err(|e| error(STATUS_FAILED_PRECONDITION, e.to_string()))? {
                 crate::tool::handle::WriteHandleOutcome::Handled(v) => v,
                 crate::tool::handle::WriteHandleOutcome::LocalPath(p) => {
                     scope.authorize_path(call, &p, Action::Edit).await?;
-                    if scope.extend.is_some() { scope.extend_targets(call, vec![p.to_str().ok_or_else(|| invalid("target path must be UTF-8"))?.to_owned()], true).await?; }
+                    scope.maybe_extend(call, p.to_str().ok_or_else(|| invalid("target path must be UTF-8"))?.to_owned(), true).await?;
                     let parent = p.parent().ok_or_else(|| invalid("missing parent directory for local URI"))?;
                     tokio::fs::create_dir_all(parent).await.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?;
                     tokio::fs::write(p, &content).await.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?;
@@ -1102,6 +1112,22 @@ async fn apply_effect(
 }
 
 macro_rules! rpc_impl {
+    (tool { $($m:ident ($c:ident, $scope:ident, $r:ident: $in:ty) -> $out:ty => $body:expr),* $(,)? }) => {
+        impl tool_host::Handler<Incoming, Attachment> for Services {
+            $(async fn $m(&self, $c: &Incoming, mut $r: Request<$in>) -> Response<$out> {
+                let _ = &mut $r;
+                let $scope = $c.tool_scope()?;
+                let _active = $scope.active()?;
+                #[allow(dead_code)]
+                fn ok_with(f: impl FnOnce(&mut Request<$out>) -> Result<()>) -> Response<$out> {
+                    let mut out = Packet::<$out, _>::default();
+                    f(&mut out)?;
+                    Ok(out)
+                }
+                $body
+            })*
+        }
+    };
     ($svc:ident { $($m:ident ($s:ident, $c:ident, $r:ident: $in:ty) -> $out:ty => $body:expr),* $(,)? }) => {
         impl $svc::Handler<Incoming, Attachment> for Services {
             $(async fn $m(&$s, $c: &Incoming, mut $r: Request<$in>) -> Response<$out> {
@@ -1586,26 +1612,7 @@ rpc_impl! { extension_registry {
     },
 }}
 
-macro_rules! tool_rpc_impl {
-    ($($m:ident ($c:ident, $scope:ident, $r:ident: $in:ty) -> $out:ty => $body:expr),* $(,)?) => {
-        impl tool_host::Handler<Incoming, Attachment> for Services {
-            $(async fn $m(&self, $c: &Incoming, mut $r: Request<$in>) -> Response<$out> {
-                let _ = &mut $r;
-                let $scope = $c.tool_scope()?;
-                let _active = $scope.active()?;
-                #[allow(dead_code)]
-                fn ok_with(f: impl FnOnce(&mut Request<$out>) -> Result<()>) -> Response<$out> {
-                    let mut out = Packet::<$out, _>::default();
-                    f(&mut out)?;
-                    Ok(out)
-                }
-                $body
-            })*
-        }
-    };
-}
-
-tool_rpc_impl! {
+rpc_impl! { tool {
     apply_effects(c, scope, r: h::ApplyEffectsRequest) -> h::ApplyEffectsResponse => {
         let mut reply = Request::<h::ApplyEffectsResponse>::default();
         for eff in std::mem::take(&mut r.message.effects) {
@@ -1646,7 +1653,7 @@ tool_rpc_impl! {
     },
     read_skill(c, scope, r: h::ReadSkillRequest) -> h::ReadSkillResponse => {
         let name = r.message.name;
-        scope.interruptible(c, scope.ctx.permission.assert(Action::Skill, Resource::Skill(name.clone()))).await?.map_err(perm_err)?;
+        scope.perm(c, Action::Skill, Resource::Skill(name.clone())).await?;
         let sk = scope.ctx.skills.require(&scope.ctx.workdir, &name).map_err(|e| error(STATUS_NOT_FOUND, e.to_string()))?;
         ok_with(|out| {
             let markdown = Some(text_att(out, sk.content)?);
@@ -1664,4 +1671,4 @@ tool_rpc_impl! {
         let meta = tokio::task::spawn_blocking(move || store.store(&name, &mt, &data)).await.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?.map_err(|e| error(STATUS_INTERNAL, e.to_string()))?;
         ok(h::StoreArtifactResponse { uri: meta.handle() })
     },
-}
+}}

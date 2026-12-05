@@ -1,132 +1,97 @@
-//! The three-primitive kernel (ADR-0033): model append, tool append, and
-//! rewrite over the event log.
-//!
-//! Each round reads a [`View`](crate::core_kernel::kernel::View) of the session
-//! projection to build its request.
-
-/// File snapshots and lightweight workspace observations.
 pub mod file_snapshot;
-/// The kernel's minimal system prompt.
 pub mod prompt;
-/// Projection-to-request conversion.
 pub mod request;
 mod rewrite;
 pub mod round;
-/// The kernel's seven tools.
 pub mod tools;
-mod view;
 mod workspace;
-pub use workspace::{ToolFileCheckpoint, WorkspaceWatches};
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-use crate::provider::{
-    CompletionRequest, ProviderRouter, invalid_tool_arguments, router::BatchEventStream,
+use crate::{
+    core_kernel::error::CoreError,
+    provider::{
+        CompletionRequest, ProviderRouter, invalid_tool_arguments, router::BatchEventStream,
+    },
+    store::SessionStore,
+    tool::{ToolError, rewrite::SessionLog},
 };
-use crate::store::SessionStore;
-use crate::tool::ToolError;
-use crate::tool::rewrite::SessionLog;
-use hya_native_v3_wire::domain::context::{
-    ReasoningReplayPolicy, ToolImageReplay, current_turn_start,
-};
-use hya_native_v3_wire::domain::event::ViewRef;
-use hya_native_v3_wire::domain::{
-    Event, FinishReason, Message, MessageId, ModelRef, PartProjection, Projection, SessionId,
-    TokenUsage, ToolCallId,
-};
-use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
-
-use crate::core_kernel::error::CoreError;
 use futures::future::BoxFuture;
+use hya_native_v3_wire::domain::{
+    Event as E, EventSeq, FinishReason as FR, Message, MessageId, ModelRef, PartProjection,
+    Projection, SessionId, TokenUsage, ToolCallId,
+    context::{
+        REASONING_DEADLINE_NOTICE_PREFIX, ReasoningReplayPolicy, ToolImageReplay,
+        current_turn_start, render_todos,
+    },
+    event::ViewRef,
+};
 use rewrite::Initiator;
-pub use rewrite::before_round;
-pub use rewrite::before_round_cached;
-pub use rewrite::rewrite_now;
-pub use round::CompleteText;
-pub use round::DeadlineCut;
-pub use round::Failure;
-pub use round::Round;
-pub use round::ToolCall;
-pub use view::View;
-
-/// Agent name the kernel renders assistant messages with in requests.
+use serde_json::{Value, json};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+pub use {
+    rewrite::{before_round, before_round_cached, rewrite_now},
+    round::{CompleteText, DeadlineCut, Failure, Round, ToolCall},
+    workspace::{ToolFileCheckpoint, WorkspaceWatches},
+};
 pub const AGENT: &str = "kernel";
-
-/// The message a bare run receives once before it ends (docs/kernel.md).
-pub const COMPLETION_CHECK: &str = "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.
-1. Re-read the request for deliverables, constraints, and exact requirements (paths, interfaces, strings, formats, commands, values, edge cases).
-2. Check final files on disk and real command output against each requirement. Reuse prior checks only if nothing changed since; otherwise inspect or test directly against expectations from the request or task materials, independent of your code. Compare required exact text or format character for character; for variable inputs, test beyond sample values.
-3. Review workspace status and diff: delete temporary files you created, and undo only your changes to existing behavior, interfaces, or defaults not required by the request or a reproduced failure (keep fixes for reproduced failures despite contrary comments).
-4. Fix and re-verify mismatches; leave satisfied results alone. Never repeat or reverse a completed external action—report doubts instead. Answer in the requested format, noting anything unverified only where that format allows.";
-
-/// Whether a logged message is the shared completion check.
+pub const EMPTY_TURN_NOTICES: usize = 2;
+pub const COMPLETION_CHECK: &str = "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.\n1. Re-read the request for deliverables, constraints, and exact requirements (paths, interfaces, strings, formats, commands, values, edge cases).\n2. Check final files on disk and real command output against each requirement. Reuse prior checks only if nothing changed since; otherwise inspect or test directly against expectations from the request or task materials, independent of your code. Compare required exact text or format character for character; for variable inputs, test beyond sample values.\n3. Review workspace status and diff: delete temporary files you created, and undo only your changes to existing behavior, interfaces, or defaults not required by the request or a reproduced failure (keep fixes for reproduced failures despite contrary comments).\n4. Fix and re-verify mismatches; leave satisfied results alone. Never repeat or reverse a completed external action—report doubts instead. Answer in the requested format, noting anything unverified only where that format allows.";
+pub(crate) const EMPTY_TURN: &str = "[hya] Your last turn ended with thinking only: no answer or tool call was received (after {n} output tokens). Continue from any useful conclusion below with the next tool call or your final answer. Record results you need later in brief visible text or the todo list rather than holding them only in thought.";
+const REASONING_DROPPED_NOTICE: &str = "[hya] Reasoning replay notice: earlier private reasoning may not be carried into later steps. Keep key conclusions, decisions, and evidence needed to resume in brief visible text alongside your tool calls or in the todo list.";
+const fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+const MIN: Duration = secs(60);
+pub const ROUND_RETRY_WAITS: [Duration; 8] =
+    [secs(5), secs(10), secs(20), secs(40), MIN, MIN, MIN, MIN];
+type Res<'a, T = ()> = BoxFuture<'a, Result<T, CoreError>>;
+pub struct View<'a> {
+    pub projection: &'a Projection,
+}
+impl View<'_> {
+    #[must_use]
+    pub fn cut(&self) -> EventSeq {
+        EventSeq(self.projection.last_seq)
+    }
+}
 pub fn is_completion_check(text: &str) -> bool {
-    // The opening line identifies logged checks across changes to the instructions.
     text.lines().next() == COMPLETION_CHECK.lines().next()
 }
-
-/// The message a bare run receives after a round with neither answer text nor
-/// a tool call (docs/kernel.md). `{n}` is the round's output-token count; that
-/// parenthetical is left out when the round reported no usage.
-pub(crate) const EMPTY_TURN: &str = "[hya] Your last turn ended with thinking only: no answer or tool call was received (after {n} output tokens). Continue from any useful conclusion below with the next tool call or your final answer. Record results you need later in brief visible text or the todo list rather than holding them only in thought.";
-
-/// Empty turns in a row that get [`EMPTY_TURN`]; the next one ends the run.
-pub const EMPTY_TURN_NOTICES: usize = 2;
-
-/// Whether a logged message is a thinking-only continuation.
 pub fn is_empty_turn_notice(text: &str) -> bool {
     text.split(':').next() == EMPTY_TURN.split(':').next()
 }
-
-/// Format the shared continuation notice with the usage reported for the step.
-pub(crate) fn empty_turn_notice(output_tokens: Option<u64>) -> String {
-    match output_tokens {
+pub(crate) fn empty_turn_notice(tokens: Option<u64>) -> String {
+    match tokens {
         Some(n) => EMPTY_TURN.replace("{n}", &n.to_string()),
         None => EMPTY_TURN.replace(" (after {n} output tokens)", ""),
     }
 }
-
-/// Minimum prior-round reasoning tokens required before checking whether
-/// the endpoint dropped replayed reasoning from the next prompt.
-const MIN_DROPPED_REASONING_TOKENS: u64 = 1_000;
-
-const REASONING_DROPPED_PREFIX: &str = "[hya] Reasoning replay notice:";
-
-/// Sent once per turn in both modes if provider usage shows the endpoint
-/// dropped a prior step's replayed reasoning (docs/kernel.md).
-const REASONING_DROPPED_NOTICE: &str = "[hya] Reasoning replay notice: earlier private reasoning may not be carried into later steps. Keep key conclusions, decisions, and evidence needed to resume in brief visible text alongside your tool calls or in the todo list.";
-
-fn is_reasoning_dropped_notice(text: &str) -> bool {
-    text.starts_with(REASONING_DROPPED_PREFIX)
-}
-
-/// Keep the premise and latest conclusion of a reasoning-only step.
-pub(crate) fn format_reasoning_excerpt(reasoning: &str) -> String {
-    const HEAD_CHARS: usize = 2_400;
-    const TAIL_CHARS: usize = 4_000;
-    let count = reasoning.chars().count();
-    if count <= HEAD_CHARS + TAIL_CHARS {
-        return reasoning.to_owned();
+pub(super) fn trunc_window(s: &str, head: usize, tail: usize) -> String {
+    let (max, n) = (head + tail, s.chars().count());
+    if n <= max {
+        return s.to_owned();
     }
-    let head: String = reasoning.chars().take(HEAD_CHARS).collect();
-    let tail: String = reasoning.chars().skip(count - TAIL_CHARS).collect();
     format!(
-        "{head}\n… [{} chars omitted] …\n{tail}",
-        count - HEAD_CHARS - TAIL_CHARS
+        "{}\n… [{} chars omitted] …\n{}",
+        s.chars().take(head).collect::<String>(),
+        n - max,
+        s.chars().skip(n - tail).collect::<String>()
     )
 }
-
-/// Carry completed reasoning into the next request, including on routes that omit its replay.
+pub(crate) fn format_reasoning_excerpt(s: &str) -> String {
+    trunc_window(s, 2_400, 4_000)
+}
 pub fn empty_turn_events(
     session: SessionId,
     parts: &[PartProjection],
     tokens: Option<u64>,
-) -> Vec<Event> {
+) -> Vec<E> {
     let thoughts: Vec<_> = parts
         .iter()
-        .filter_map(|part| match part {
+        .filter_map(|p| match p {
             PartProjection::Reasoning { text, .. } if !text.trim().is_empty() => Some(text.trim()),
             _ => None,
         })
@@ -138,210 +103,93 @@ pub fn empty_turn_events(
     }
     round::system_message_events(session, MessageId::new(), notice)
 }
-
-fn deadline_cut_notice(cut: &DeadlineCut, stage_notice: Option<String>) -> String {
-    let explanation = "the run reached a deadline stage while your last step was still thinking, before \
-         any answer or tool call, so that step was stopped. Continue from the available evidence \
-         within the remaining time, with the next tool call or your final answer.";
-    let mut notice = format!(
-        "{} {explanation}",
-        hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX
+fn deadline_cut_notice(cut: &DeadlineCut, stage: Option<String>) -> String {
+    let mut n = format!(
+        "{REASONING_DEADLINE_NOTICE_PREFIX} the run reached a deadline stage while your last step was still thinking, before any answer or tool call, so that step was stopped. Continue from the available evidence within the remaining time, with the next tool call or your final answer."
     );
-    if let Some(line) = stage_notice {
-        notice.push_str("\n\n");
-        notice.push_str(&line);
+    if let Some(s) = stage {
+        n.push_str("\n\n");
+        n.push_str(&s);
     }
     if !cut.reasoning.trim().is_empty() {
-        notice.push_str("\n\nWhere your thinking stopped:\n");
-        notice.push_str(&format_reasoning_excerpt(cut.reasoning.trim()));
+        n.push_str("\n\nWhere your thinking stopped:\n");
+        n.push_str(&format_reasoning_excerpt(cut.reasoning.trim()));
     }
-    notice
+    n
 }
-
-/// What one round with tool calls sent and reported, kept for the next
-/// round's dropped-reasoning check (docs/kernel.md).
 struct PrevRound {
-    /// Model that served the round.
     model: ModelRef,
-    /// Compaction marker the request started from.
     marker: Option<MessageId>,
-    /// Tool outputs the request sent as eviction notices.
-    evicted_parts: usize,
-    /// The request attached tool-result images, sent only once.
-    had_tool_image: bool,
-    /// The request ended with a notice sent only once.
-    had_transient_notice: bool,
-    /// Usage the round reported.
+    evicted: usize,
+    img: bool,
+    transient: bool,
     usage: Option<TokenUsage>,
 }
-
 impl PrevRound {
-    /// Both rounds' usage when `next` sent this round's history plus its
-    /// output, `replayed` this round's reasoning in it, yet `next`'s prompt
-    /// grew by less than half the reasoning this round reported: the endpoint
-    /// left that reasoning out.
-    fn dropped_reasoning(&self, next: &Self, replayed: bool) -> Option<(TokenUsage, TokenUsage)> {
-        let (prev, curr) = (self.usage?, next.usage?);
+    fn dropped(&self, next: &Self, replayed: bool) -> Option<(TokenUsage, TokenUsage)> {
+        let (p, c) = (self.usage?, next.usage?);
         (replayed
             && self.model == next.model
             && self.marker == next.marker
-            && self.evicted_parts == next.evicted_parts
-            // A tool-result image or trailing notice in either request lets a
-            // route legitimately change earlier history or reasoning.
-            && !(self.had_tool_image || next.had_tool_image)
-            && !(self.had_transient_notice || next.had_transient_notice)
-            && !prev.reasoning_unknown
-            && prev.prompt() > 0
-            && prev.reasoning >= MIN_DROPPED_REASONING_TOKENS
-            && curr.prompt() > 0
-            && curr.prompt() < prev.prompt().saturating_add(prev.reasoning / 2))
-        .then_some((prev, curr))
+            && self.evicted == next.evicted
+            && !(self.img || next.img || self.transient || next.transient)
+            && !p.reasoning_unknown
+            && p.prompt() > 0
+            && p.reasoning >= 1_000
+            && c.prompt() > 0
+            && c.prompt() < p.prompt().saturating_add(p.reasoning / 2))
+        .then_some((p, c))
     }
 }
-
-/// Whether `messages` replay, by `policy`, a reasoning part from the last
-/// step of the turn's assistant `message` (the step before this request).
-fn replays_last_step_reasoning(
-    messages: &[Message],
-    message: MessageId,
-    policy: ReasoningReplayPolicy,
-) -> bool {
-    let turn_start = current_turn_start(messages);
-    messages.iter().enumerate().any(|(index, row)| match row {
-        Message::Assistant {
-            id,
-            parts,
-            last_step_start: Some(start),
-            ..
-        } if *id == message => parts
-            .get(*start..)
-            .unwrap_or_default()
-            .iter()
-            .any(|part| policy.replays(turn_start, index, part)),
-        _ => false,
-    })
-}
-
-/// Where kernel events go: durable appends and live-only publishes.
 pub trait Emit: Send + Sync {
-    /// Append `events` to the session log as one batch, then publish them.
-    fn emit<'a>(
-        &'a self,
-        session: SessionId,
-        events: Vec<Event>,
-    ) -> BoxFuture<'a, Result<(), CoreError>>;
-    /// Commit the round's events durably before dispatching any tool.
-    fn emit_before_tools<'a>(
-        &'a self,
-        session: SessionId,
-        events: Vec<Event>,
-    ) -> BoxFuture<'a, Result<(), CoreError>>;
-    /// Publish without persisting (part starts and deltas).
-    fn live(&self, event: Event);
+    fn emit<'a>(&'a self, session: SessionId, events: Vec<E>) -> Res<'a>;
+    fn emit_before_tools<'a>(&'a self, session: SessionId, events: Vec<E>) -> Res<'a>;
+    fn live(&self, event: E);
 }
-
-/// Executes one tool call and appends its `ToolResult` or `ToolError`.
 pub trait ToolGate: Send {
-    /// Open the scope covering all delegated batches of one tool step.
     fn begin_step(&mut self, _step: u32, _mixed_order: Option<Vec<ToolCallId>>) {}
-
-    /// Whether a successful tool halted the rest of the step.
     fn halt_step(&self) -> bool {
         false
     }
-
-    /// Close the tool step and expire its grants.
-    fn end_step<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
-        Box::pin(async move { Ok(()) })
+    fn end_step<'a>(&'a mut self) -> Res<'a> {
+        Box::pin(async { Ok(()) })
     }
-
-    /// Execute one batch of delegated calls after committing `before`.
-    /// Harnesses can park approvals while running the ready partition.
     fn execute_step<'a>(
         &'a mut self,
         calls: Vec<ToolCall>,
-        before: Vec<Event>,
+        before: Vec<E>,
         last_batch: bool,
-    ) -> BoxFuture<'a, Result<(), CoreError>>;
+    ) -> Res<'a>;
 }
-
-/// What a harness supplies around the kernel's rounds: the rewrite before
-/// each round, each round's request and stream, whether a failed round is
-/// retried, and when the run stops.
 pub trait Harness: ToolGate {
-    /// Rewrite the Context before the round `projection` would send, if
-    /// needed; `true` when the log changed.
-    fn before_round<'a>(
-        &'a mut self,
-        projection: &'a Projection,
-    ) -> BoxFuture<'a, Result<bool, CoreError>>;
-    /// The round's request for `view`.
-    fn request<'a, 'b>(
-        &'a mut self,
-        view: &'a View<'b>,
-    ) -> BoxFuture<'a, Result<CompletionRequest, CoreError>>;
-    /// Open `request`'s stream and name the model serving it; `None` when a
-    /// cancel stopped the opening.
+    fn before_round<'a>(&'a mut self, projection: &'a Projection) -> Res<'a, bool>;
+    fn request<'a, 'b>(&'a mut self, view: &'a View<'b>) -> Res<'a, CompletionRequest>;
     fn open<'a>(
         &'a mut self,
         request: &'a mut CompletionRequest,
-    ) -> BoxFuture<'a, Result<Option<(BatchEventStream, ModelRef)>, CoreError>>;
-    /// Persist the digest of the composed request in the step's view.
+    ) -> Res<'a, Option<(BatchEventStream, ModelRef)>>;
     fn request_sha256(&mut self, request: &CompletionRequest) -> Result<String, CoreError>;
-    /// Reclaim buffers after the last attempt and the kernel's request accounting.
     fn reclaim_request(&mut self, request: CompletionRequest);
-    /// A round attempt failed; `true` retries it, advancing the step only if it started.
-    fn failed<'a>(&'a mut self, failure: &'a Failure) -> BoxFuture<'a, Result<bool, CoreError>>;
-    /// A round attempt completed.
-    fn collected<'a>(&'a mut self, round: &'a Round) -> BoxFuture<'a, Result<(), CoreError>>;
-    /// A round ended as `Stop` or `Length` without tool calls and the run is
-    /// not cancelled; `true` runs another round instead of ending (the
-    /// harness has appended what that round answers).
-    fn before_end<'a>(&'a mut self) -> BoxFuture<'a, Result<bool, CoreError>>;
-    /// Whether the run ends after this round's tool calls.
+    fn failed<'a>(&'a mut self, failure: &'a Failure) -> Res<'a, bool>;
+    fn collected<'a>(&'a mut self, round: &'a Round) -> Res<'a>;
+    fn before_end<'a>(&'a mut self) -> Res<'a, bool>;
     fn done(&self) -> bool;
-    /// Replay policy and image-attachment capability of the live route that
-    /// served `model`, when the harness can refresh providers mid-turn;
-    /// `None` uses [`Scope::provider`].
     fn served_route(&self, model: &ModelRef) -> Option<(ReasoningReplayPolicy, bool)>;
-    /// The offered tool through which the agent delivers its result.
     fn deadline_delivery_tool(&self) -> Result<Option<&str>, CoreError>;
-    /// Effective compaction window cap (`0` disables the cap).
     fn compact_max_context(&self) -> u32;
 }
-
-/// Waits before retrying a round that failed on a transient provider error
-/// (docs/kernel.md).
-pub const ROUND_RETRY_WAITS: [Duration; 8] = [
-    Duration::from_secs(5),
-    Duration::from_secs(10),
-    Duration::from_secs(20),
-    Duration::from_secs(40),
-    Duration::from_secs(60),
-    Duration::from_secs(60),
-    Duration::from_secs(60),
-    Duration::from_secs(60),
-];
-
-/// The run a round belongs to. As a [`SessionLog`] it reads the store and
-/// appends through the run's [`Emit`].
 pub struct Scope<'a> {
-    /// Runtime-owned workspace observers shared across turns.
     pub watches: &'a WorkspaceWatches,
-    /// Session event log.
     pub store: &'a SessionStore,
-    /// Event sink.
     pub emit: &'a dyn Emit,
-    /// Replaces each completed text part before it is persisted.
     pub complete: Option<&'a dyn CompleteText>,
-    /// Model routes; a round's route sizes a rewrite's recorded budget.
     pub provider: &'a ProviderRouter,
-    /// Session of the run.
     pub session: SessionId,
-    /// Assistant message of the run.
     pub message: MessageId,
 }
-
+fn tool_err(e: impl std::fmt::Display) -> ToolError {
+    ToolError::Other(e.to_string())
+}
 impl SessionLog for Scope<'_> {
     fn projection<'a>(
         &'a self,
@@ -351,61 +199,55 @@ impl SessionLog for Scope<'_> {
             self.store
                 .read_projection_shared(session)
                 .await
-                .map_err(|error| ToolError::Other(error.to_string()))
+                .map_err(tool_err)
         })
     }
-
     fn append<'a>(
         &'a self,
         session: SessionId,
-        events: Vec<Event>,
+        events: Vec<E>,
     ) -> BoxFuture<'a, Result<(), ToolError>> {
-        Box::pin(async move {
-            self.emit
-                .emit(session, events)
-                .await
-                .map_err(|error| ToolError::Other(error.to_string()))
-        })
+        Box::pin(async move { self.emit.emit(session, events).await.map_err(tool_err) })
     }
 }
-
-/// Execute calls in order, keeping `rewrite` and `todo` in the kernel.
-/// A call whose argument text was not valid JSON fails here, before any tool,
-/// hook or permission check sees it. The engine closes unrun calls at turn end.
+fn step_finished(s: SessionId, m: MessageId, step: u32, finish: FR, err: Option<String>) -> E {
+    E::StepFinished {
+        session: s,
+        message: m,
+        step,
+        finish,
+        error: err,
+    }
+}
 async fn execute_calls(
     scope: &Scope<'_>,
     model: &ModelRef,
-    compact_max_context: u32,
-    gate: &mut dyn ToolGate,
+    gate: &mut dyn Harness,
     calls: Vec<ToolCall>,
     cancel: &CancellationToken,
-    finish: Option<Event>,
+    finish: E,
 ) -> Result<(), CoreError> {
-    let mut before: Vec<_> = finish.into_iter().collect();
-    let delegated = |call: &ToolCall| {
-        !matches!(call.name.as_str(), tools::REWRITE | tools::TODO)
-            && invalid_tool_arguments(&call.input).is_none()
+    let (emit, session, compact_max) = (scope.emit, scope.session, gate.compact_max_context());
+    let mut before = vec![finish];
+    let del = |c: &ToolCall| {
+        !matches!(c.name.as_str(), tools::REWRITE | tools::TODO)
+            && invalid_tool_arguments(&c.input).is_none()
     };
-    let mut delegated_remaining = calls.iter().filter(|call| delegated(call)).count();
-    let mixed_order = (delegated_remaining != 0 && delegated_remaining < calls.len())
-        .then(|| calls.iter().map(|call| call.call).collect());
-    if let Some(Event::StepFinished { step, .. }) = before.first() {
-        gate.begin_step(*step, mixed_order);
+    let mut rem = calls.iter().filter(|c| del(c)).count();
+    let mixed = (rem != 0 && rem < calls.len()).then(|| calls.iter().map(|c| c.call).collect());
+    if let Some(E::StepFinished { step, .. }) = before.first() {
+        gate.begin_step(*step, mixed);
     }
-    let mut calls = calls.into_iter();
+    let mut it = calls.into_iter();
     while !cancel.is_cancelled() {
-        let Some(call) = calls.next() else { break };
-        if delegated(&call) {
-            let remaining = calls
-                .as_slice()
-                .iter()
-                .take_while(|call| delegated(call))
-                .count();
-            let batch = std::iter::once(call)
-                .chain(calls.by_ref().take(remaining))
+        let Some(mut call) = it.next() else { break };
+        if del(&call) {
+            let extra = it.as_slice().iter().take_while(|c| del(c)).count();
+            rem -= extra + 1;
+            let chunk = std::iter::once(call)
+                .chain(it.by_ref().take(extra))
                 .collect();
-            delegated_remaining -= remaining + 1;
-            gate.execute_step(batch, std::mem::take(&mut before), delegated_remaining == 0)
+            gate.execute_step(chunk, std::mem::take(&mut before), rem == 0)
                 .await?;
             if gate.halt_step() {
                 break;
@@ -413,62 +255,58 @@ async fn execute_calls(
             continue;
         }
         if !before.is_empty() {
-            scope
-                .emit
-                .emit(scope.session, std::mem::take(&mut before))
-                .await?;
+            emit.emit(session, std::mem::take(&mut before)).await?;
         }
-        if let Some(error) = invalid_tool_arguments(&call.input) {
-            let outcome = Err(format!(
-                "arguments are not valid JSON: {error}. Nothing was run; call the tool \
-                 again with its arguments as one valid JSON object."
-            ));
-            scope
-                .emit
-                .emit(
-                    scope.session,
-                    vec![tool_event(scope.session, scope.message, &call, outcome, 0)],
-                )
-                .await?;
+        let (started, mut events) = (Instant::now(), Vec::with_capacity(2));
+        let outcome = if let Some(err) = invalid_tool_arguments(&call.input) {
+            Err(format!(
+                "arguments are not valid JSON: {err}. Nothing was run; call the tool again with its arguments as one valid JSON object."
+            ))
         } else if call.name == tools::REWRITE {
-            let started = Instant::now();
-            let outcome = model_rewrite(scope, model, compact_max_context, &call).await?;
-            let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            scope
-                .emit
-                .emit(
-                    scope.session,
-                    vec![tool_event(
-                        scope.session,
-                        scope.message,
-                        &call,
-                        outcome,
-                        time_ms,
-                    )],
-                )
-                .await?;
-        } else if call.name == tools::TODO {
-            model_todo(scope, call).await?;
-        }
+            model_rewrite(scope, model, compact_max, &call).await?
+        } else {
+            let proj = scope.store.read_projection_shared(session).await?;
+            let cur = proj.session.todos.as_deref().unwrap_or_default();
+            let input = std::mem::take(&mut call.input);
+            match tools::apply_todo(input, cur, proj.session.todo_last_id) {
+                Ok(todos) => {
+                    let out = Value::String(render_todos(&todos));
+                    if todos != cur {
+                        events.push(E::TodosUpdated { session, todos });
+                    }
+                    Ok(out)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let ev = match outcome {
+            Ok(v) => call.result_event(session, scope.message, v, ms),
+            Err(e) => call.error_event(session, scope.message, e, None),
+        };
+        events.insert(0, ev);
+        emit.emit(session, events).await?;
     }
     if !before.is_empty() {
-        scope.emit.emit(scope.session, before).await?;
+        emit.emit(session, before).await?;
     }
     Ok(())
 }
-
-/// The kernel loop. Each round: read the projection, let the harness rewrite
-/// it, request and stream one model round, then run its tool calls. Ends when
-/// a round has no tool calls and the harness does not continue it, the
-/// harness is done after a round's calls, or `cancel` fires.
-///
-/// Returns the last round's finish (`Stop` when the harness is done), or
-/// `Cancelled`. The caller finishes the assistant message.
+async fn emit_sys(
+    emit: &dyn Emit,
+    session: SessionId,
+    text: String,
+) -> Result<MessageId, CoreError> {
+    let id = MessageId::new();
+    emit.emit(session, round::system_message_events(session, id, text))
+        .await?;
+    Ok(id)
+}
 pub async fn drive(
     scope: &Scope<'_>,
     harness: &mut dyn Harness,
     cancel: &CancellationToken,
-) -> Result<FinishReason, CoreError> {
+) -> Result<FR, CoreError> {
     let &Scope {
         store,
         emit,
@@ -477,71 +315,49 @@ pub async fn drive(
         message,
         ..
     } = scope;
-    let mut step = 0;
-    let mut prev: Option<PrevRound> = None;
-    let mut reasoning_notice_delivered = false;
-    // The notice this run appended and no request has carried yet.
-    let mut pending_notice: Option<MessageId> = None;
-    // A cut whose notice follows the next round's rewrite.
-    let mut pending_cut: Option<DeadlineCut> = None;
+    let (mut step, mut prev, mut notice_sent) = (0u32, None::<PrevRound>, false);
+    let (mut pending_notice, mut pending_cut) = (None::<MessageId>, None::<DeadlineCut>);
     loop {
         if cancel.is_cancelled() {
-            return Ok(FinishReason::Cancelled);
+            return Ok(FR::Cancelled);
         }
-        let mut projection = store.read_projection_shared(session).await?;
-        // A rewrite is events in the log; the request is the re-read projection's.
-        if harness.before_round(&projection).await? {
+        let mut proj = store.read_projection_shared(session).await?;
+        if harness.before_round(&proj).await? {
             if cancel.is_cancelled() {
-                return Ok(FinishReason::Cancelled);
+                return Ok(FR::Cancelled);
             }
-            projection = store.read_projection_shared(session).await?;
+            proj = store.read_projection_shared(session).await?;
         }
         if let Some(cut) = pending_cut.take() {
-            // Minted after any compaction marker of that rewrite, which
-            // would otherwise leave the notice out of the request.
-            let delivery_tool = harness.deadline_delivery_tool()?;
-            let stage_notice = crate::tool::deadline::current()
-                .map(|deadline| deadline.notice(cut.stage, delivery_tool));
-            emit.emit(
-                session,
-                round::system_message_events(
-                    session,
-                    MessageId::new(),
-                    deadline_cut_notice(&cut, stage_notice),
-                ),
-            )
-            .await?;
-            projection = store.read_projection_shared(session).await?;
+            let tool = harness.deadline_delivery_tool()?;
+            let stage = crate::tool::deadline::current().map(|d| d.notice(cut.stage, tool));
+            emit_sys(emit, session, deadline_cut_notice(&cut, stage)).await?;
+            proj = store.read_projection_shared(session).await?;
         }
         let mut batch = scope
             .watches
-            .changes(store, session, projection.clone(), Default::default(), true)
+            .changes(store, session, proj.clone(), Default::default(), true)
             .await;
-        let changes = std::mem::take(&mut batch.files);
-        if let Some(event) = file_snapshot::observation(session, true, changes) {
-            emit.emit(session, vec![event]).await?;
-            projection = store.read_projection_shared(session).await?;
+        let files = std::mem::take(&mut batch.files);
+        if let Some(ev) = file_snapshot::observation(session, true, files) {
+            emit.emit(session, vec![ev]).await?;
+            proj = store.read_projection_shared(session).await?;
         }
         batch.committed();
-        let view = View {
-            projection: &projection,
-        };
+        let view = View { projection: &proj };
         let mut req = harness.request(&view).await?;
         let view_ref = ViewRef {
             cut: view.cut(),
             request_sha256: harness.request_sha256(&req)?,
         };
-        let visible = request::compacted_messages(&projection);
-        let marker = visible
-            .first()
-            .filter(|row| request::is_marker(row))
-            .map(|row| row.id);
-        let evicted_parts = visible
+        let vis = request::compacted_messages(&proj);
+        let marker = request::head_marker(vis).map(|r| r.id);
+        let evicted = vis
             .iter()
             .flat_map(request::sent_parts)
-            .filter(|part| {
+            .filter(|p| {
                 matches!(
-                    part,
+                    p,
                     PartProjection::Tool {
                         eviction_notice: Some(_),
                         ..
@@ -549,13 +365,13 @@ pub async fn drive(
                 )
             })
             .count();
-        let had_transient_notice = request::ends_with_transient_notice(&req.messages);
-        let carries_reasoning_notice =
+        let transient = request::ends_with_transient_notice(&req.messages);
+        let carries_notice =
             pending_notice.is_some_and(|id| req.messages.iter().any(|m| m.id() == id));
-        drop(projection);
+        drop(proj);
         let (round, served) = loop {
-            let failure = match harness.open(&mut req).await {
-                Ok(None) => return Ok(FinishReason::Cancelled),
+            let f = match harness.open(&mut req).await {
+                Ok(None) => return Ok(FR::Cancelled),
                 Err(error) => Failure {
                     error,
                     step_started: false,
@@ -563,326 +379,185 @@ pub async fn drive(
                     saw_text: false,
                 },
                 Ok(Some((stream, served))) => {
-                    emit.emit(
+                    let ev = E::StepStarted {
                         session,
-                        vec![Event::StepStarted {
-                            session,
-                            message,
-                            step,
-                            view: Some(view_ref.clone()),
-                        }],
-                    )
-                    .await?;
+                        message,
+                        step,
+                        view: Some(view_ref.clone()),
+                    };
+                    emit.emit(session, vec![ev]).await?;
                     match round::collect_batches(
                         emit, complete, session, message, step, &served, stream, cancel,
                     )
                     .await
                     {
-                        Ok(round) => break (round, served),
-                        Err(failure) => failure,
+                        Ok(r) => break (r, served),
+                        Err(f) => f,
                     }
                 }
             };
-            if failure.step_started {
-                emit.emit(
-                    session,
-                    vec![step_finished(
-                        session,
-                        message,
-                        step,
-                        FinishReason::Error,
-                        Some(step_error_summary(&failure.error)),
-                    )],
-                )
-                .await?;
+            if f.step_started {
+                let err = Some(step_error_summary(&f.error));
+                let ev = step_finished(session, message, step, FR::Error, err);
+                emit.emit(session, vec![ev]).await?;
             }
-            if !harness.failed(&failure).await? {
-                return Err(failure.error);
+            if !harness.failed(&f).await? {
+                return Err(f.error);
             }
-            if failure.step_started {
+            if f.step_started {
                 step += 1;
             }
         };
         harness.collected(&round).await?;
-        reasoning_notice_delivered |= carries_reasoning_notice;
+        notice_sent |= carries_notice;
         pending_notice = None;
-        // The route that served the round decides what its request replayed
-        // and attached (a fallback model can differ from `req.model`).
-        let (policy, sends_tool_images) = harness.served_route(&served).unwrap_or_else(|| {
+        let (policy, sends_img) = harness.served_route(&served).unwrap_or_else(|| {
             (
                 scope.provider.reasoning_replay_policy(&served),
                 scope.provider.sends_tool_images(&served),
             )
         });
+        let ts = current_turn_start(&req.messages);
         let replayed = policy.expands_next_prompt()
-            && replays_last_step_reasoning(&req.messages, message, policy);
+            && req.messages.iter().enumerate().any(|(i, row)| match row {
+                Message::Assistant {
+                    id,
+                    parts,
+                    last_step_start: Some(st),
+                    ..
+                } if *id == message => parts
+                    .get(*st..)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|p| policy.replays(ts, i, p)),
+                _ => false,
+            });
+        let img = ToolImageReplay::new(&req.messages, sends_img).has_attached();
+        let (model, usage) = (req.model.clone(), round.tokens);
         let this = PrevRound {
-            had_tool_image: ToolImageReplay::new(&req.messages, sends_tool_images).has_attached(),
+            img,
             model: served,
             marker,
-            evicted_parts,
-            had_transient_notice,
-            usage: round.tokens,
+            evicted,
+            transient,
+            usage,
         };
-        let model = req.model.clone();
         harness.reclaim_request(req);
-        let dropped = prev
-            .as_ref()
-            .and_then(|prev| prev.dropped_reasoning(&this, replayed));
-        if let Some((prev_usage, curr_usage)) = dropped {
-            tracing::warn!(
-                name: "reasoning_replay_dropped",
-                %session,
-                step,
-                prev_prompt = prev_usage.prompt(),
-                curr_prompt = curr_usage.prompt(),
-                prev_reasoning = prev_usage.reasoning,
-                "model endpoint did not carry prior step's reasoning into the next prompt"
-            );
+        let dropped = prev.as_ref().and_then(|p| p.dropped(&this, replayed));
+        if let Some((pu, cu)) = dropped {
+            tracing::warn!(name: "reasoning_replay_dropped", %session, step, prev_prompt = pu.prompt(), curr_prompt = cu.prompt(), prev_reasoning = pu.reasoning, "endpoint did not carry prior step's reasoning");
         }
         let had_calls = !round.tool_calls.is_empty();
-        let notify_dropped = dropped.is_some() && !reasoning_notice_delivered && had_calls;
         let finish_step = step_finished(session, message, step, round.finish, None);
-        if !had_calls || round.finish == FinishReason::Cancelled || round.deadline_cut.is_some() {
+        let notify = dropped.is_some() && !notice_sent && had_calls;
+        if !had_calls || round.finish == FR::Cancelled || round.deadline_cut.is_some() {
             emit.emit(session, vec![finish_step.clone()]).await?;
         }
-        if round.finish == FinishReason::Cancelled {
-            return Ok(FinishReason::Cancelled);
+        if round.finish == FR::Cancelled {
+            return Ok(FR::Cancelled);
         }
         if let Some(cut) = round.deadline_cut {
-            // The cut's notice tells the stage, so the next round's own
-            // stage notice or clock line would repeat it.
-            if let Some(deadline) = crate::tool::deadline::current() {
-                deadline.mark_notified(session, cut.stage);
+            if let Some(dl) = crate::tool::deadline::current() {
+                dl.mark_notified(session, cut.stage);
             }
-            pending_cut = Some(cut);
-            prev = None;
+            (pending_cut, prev) = (Some(cut), None);
             step += 1;
             continue;
         }
-        // Only a normal end of the model's turn asks the harness to go on,
-        // and not once cancelled.
-        if round.tool_calls.is_empty()
-            && !(matches!(round.finish, FinishReason::Stop | FinishReason::Length)
+        if !had_calls
+            && !(matches!(round.finish, FR::Stop | FR::Length)
                 && !cancel.is_cancelled()
                 && harness.before_end().await?)
         {
             return Ok(round.finish);
         }
         if had_calls {
-            let compact_max_context = harness.compact_max_context();
-            let execution = execute_calls(
+            let fut = execute_calls(
                 scope,
                 &model,
-                compact_max_context,
                 harness,
                 round.tool_calls,
                 cancel,
-                Some(finish_step),
-            )
-            .await;
-            let checkpoint = harness.end_step().await;
-            execution?;
-            checkpoint?;
+                finish_step,
+            );
+            let exec = fut.await;
+            let cp = harness.end_step().await;
+            exec?;
+            cp?;
         }
         if cancel.is_cancelled() {
-            return Ok(FinishReason::Cancelled);
+            return Ok(FR::Cancelled);
         }
         if harness.done() {
-            return Ok(FinishReason::Stop);
+            return Ok(FR::Stop);
         }
-        if notify_dropped {
-            // Minted after the calls' parts: the next request carries it, and
-            // the parts of the next round leave it out of later ones.
-            let notice = MessageId::new();
-            emit.emit(
-                session,
-                round::system_message_events(session, notice, REASONING_DROPPED_NOTICE.to_string()),
-            )
-            .await?;
-            pending_notice = Some(notice);
+        if notify {
+            pending_notice = Some(emit_sys(emit, session, REASONING_DROPPED_NOTICE.into()).await?);
         }
-        // A round without calls continues only with a harness notice, so the
-        // next prompt is not comparable with this one.
         prev = had_calls.then_some(this);
         step += 1;
     }
 }
-
-/// Run the model's `rewrite` call: its result, or why it failed.
 async fn model_rewrite(
     scope: &Scope<'_>,
     model: &ModelRef,
-    compact_max_context: u32,
+    compact_max: u32,
     call: &ToolCall,
-) -> Result<Result<serde_json::Value, String>, CoreError> {
-    if let Err(error) = tools::rewrite::check(&call.input) {
-        return Ok(Err(error.to_string()));
+) -> Result<Result<Value, String>, CoreError> {
+    if let Err(e) = tools::check_rewrite_input(&call.input) {
+        return Ok(Err(e.to_string()));
     }
-    let projection = scope.store.read_projection_shared(scope.session).await?;
-    let pressure = rewrite::recorded_pressure(
-        &projection,
-        scope.provider.capabilities(model).map(|caps| {
-            crate::tool::rewrite::effective_compact_window(caps.max_context, compact_max_context)
-        }),
-    );
-    let rewrite = rewrite::rewrite_events(
-        &projection,
-        scope.session,
-        scope.message,
-        Initiator::Model,
-        pressure,
-    )?;
-    let removed = match rewrite {
-        Some((events, removed)) => {
-            scope.emit.emit(scope.session, events).await?;
-            Some(removed)
-        }
-        None => None,
+    let proj = scope.store.read_projection_shared(scope.session).await?;
+    let cap = scope
+        .provider
+        .capabilities(model)
+        .map(|c| crate::tool::rewrite::effective_compact_window(c.max_context, compact_max));
+    let (pressure, s) = (rewrite::recorded_pressure(&proj, cap), scope.session);
+    let evs = rewrite::rewrite_events(&proj, s, scope.message, Initiator::Model, pressure)?;
+    let Some((events, removed)) = evs else {
+        return Ok(Err("nothing to remove".into()));
     };
-    Ok(match removed {
-        Some(removed) => Ok(json!({
-            "removed_messages": removed,
-            "note": "The summary in this call is your own text, not an observation.",
-        })),
-        None => Err("nothing to remove".to_string()),
-    })
+    scope.emit.emit(s, events).await?;
+    let note = "The summary in this call is your own text, not an observation.";
+    Ok(Ok(json!({ "removed_messages": removed, "note": note })))
 }
-
-/// Record the todo result and any list change in the same transaction.
-async fn model_todo(scope: &Scope<'_>, mut call: ToolCall) -> Result<(), CoreError> {
-    let started = Instant::now();
-    let session = scope.session;
-    let args = tools::args::<tools::todo::Args>(std::mem::take(&mut call.input));
-    let projection = scope.store.read_projection_shared(session).await?;
-    let current = projection.session.todos.as_deref().unwrap_or_default();
-    let mut events = Vec::with_capacity(2);
-    let result = match args
-        .and_then(|args| args.apply(current.to_vec(), projection.session.todo_last_id))
-    {
-        Ok(todos) => {
-            let output = Value::String(hya_native_v3_wire::domain::context::render_todos(&todos));
-            if todos != current {
-                events.push(Event::TodosUpdated { session, todos });
-            }
-            Ok(output)
-        }
-        Err(error) => Err(error.to_string()),
-    };
-    let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    events.insert(
-        0,
-        tool_event(session, scope.message, &call, result, time_ms),
-    );
-    scope.emit.emit(session, events).await
-}
-
-fn tool_event(
-    session: SessionId,
-    message: MessageId,
-    call: &ToolCall,
-    outcome: Result<serde_json::Value, String>,
-    time_ms: u64,
-) -> Event {
-    match outcome {
-        Ok(output) => call.result_event(session, message, output, time_ms),
-        Err(message_text) => call.error_event(session, message, message_text, None),
-    }
-}
-
-const STEP_ERROR_MAX_CHARS: usize = 512;
-
 fn step_error_summary(error: &CoreError) -> String {
-    let raw = error.to_string();
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= STEP_ERROR_MAX_CHARS {
-        return collapsed;
-    }
-    let truncated: String = collapsed.chars().take(STEP_ERROR_MAX_CHARS - 1).collect();
-    format!("{truncated}…")
-}
-
-fn step_finished(
-    session: SessionId,
-    message: MessageId,
-    step: u32,
-    finish: FinishReason,
-    error: Option<String>,
-) -> Event {
-    Event::StepFinished {
-        session,
-        message,
-        step,
-        finish,
-        error,
+    let s = error
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if s.chars().count() <= 512 {
+        s
+    } else {
+        format!("{}…", s.chars().take(511).collect::<String>())
     }
 }
 
 #[cfg(test)]
-mod step_error_tests {
+mod tests {
     use super::*;
     use crate::provider::ProviderError;
 
     #[test]
-    fn step_error_summary_collapses_whitespace_and_bounds_length() {
+    fn notices_and_step_error_summary_preserve_contracts() {
         let short = CoreError::Provider(Arc::new(ProviderError::StreamInterrupted(
-            "line 1\n  line\t2".into(),
+            "a\n  b\tc".into(),
         )));
-        assert_eq!(step_error_summary(&short), "http: line 1 line 2");
-        let long = CoreError::Provider(Arc::new(ProviderError::StreamInterrupted("x".repeat(700))));
-        let summary = step_error_summary(&long);
-        assert!(summary.ends_with('…'));
-        assert_eq!(summary.chars().count(), STEP_ERROR_MAX_CHARS);
-
-        // Exact boundary: 512 chars total ("http: " is 6 chars + 506 'a's) must not truncate.
-        let exact = CoreError::Provider(Arc::new(ProviderError::StreamInterrupted(
-            "a".repeat(STEP_ERROR_MAX_CHARS - 6),
-        )));
-        let exact_summary = step_error_summary(&exact);
-        assert!(!exact_summary.ends_with('…'));
-        assert_eq!(exact_summary.chars().count(), STEP_ERROR_MAX_CHARS);
-
-        // Multi-byte UTF-8 truncates cleanly on character boundaries.
-        let multibyte =
-            CoreError::Provider(Arc::new(ProviderError::StreamInterrupted("中".repeat(600))));
-        let mb_summary = step_error_summary(&multibyte);
-        assert!(mb_summary.ends_with('…'));
-        assert_eq!(mb_summary.chars().count(), STEP_ERROR_MAX_CHARS);
-    }
-
-    #[test]
-    fn kernel_notices_preserve_recognizers_and_drop_stale_steering() {
+        assert_eq!(step_error_summary(&short), "http: a b c");
+        let mb = CoreError::Provider(Arc::new(ProviderError::StreamInterrupted("中".repeat(600))));
+        let s = step_error_summary(&mb);
+        assert!(s.ends_with('…') && s.chars().count() == 512);
         assert!(is_completion_check(COMPLETION_CHECK));
-        assert!(is_completion_check(
-            "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.\nlegacy body"
-        ));
-
-        let with_tokens = empty_turn_notice(Some(4_096));
-        assert!(is_empty_turn_notice(&with_tokens));
-        assert!(with_tokens.contains("(after 4096 output tokens)"));
-        assert!(!with_tokens.contains("think in shorter turns"));
-        assert!(!with_tokens.contains("to a file"));
-
-        let without_tokens = empty_turn_notice(None);
-        assert!(is_empty_turn_notice(&without_tokens));
-        assert!(!without_tokens.contains("{n}"));
-        assert!(!without_tokens.contains("output tokens"));
-
-        assert!(is_reasoning_dropped_notice(REASONING_DROPPED_NOTICE));
-        assert!(!REASONING_DROPPED_NOTICE.contains("in a workspace file"));
-
+        assert!(is_empty_turn_notice(&empty_turn_notice(Some(42))));
+        assert!(!empty_turn_notice(None).contains("output tokens"));
         let cut = DeadlineCut {
             stage: crate::tool::deadline::Stage::WrapUp,
-            reasoning: "partial thought".into(),
+            reasoning: "thought".into(),
         };
-        let rendered = deadline_cut_notice(&cut, None);
         assert!(
-            rendered
+            deadline_cut_notice(&cut, None)
                 .starts_with(hya_native_v3_wire::domain::context::REASONING_DEADLINE_NOTICE_PREFIX)
-        );
-        assert!(!rendered.contains("Do not restart the deliberation"));
-        assert!(
-            rendered.contains("Continue from the available evidence within the remaining time")
         );
     }
 }

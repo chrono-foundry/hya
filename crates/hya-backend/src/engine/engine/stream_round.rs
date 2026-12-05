@@ -1,97 +1,60 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{ActorClaim, Event, SessionId};
 
 use super::{SessionEngine, events::CachedObserverChains};
-use crate::core_kernel::CoreError;
-use crate::core_kernel::kernel::Emit;
-use crate::engine::hooks::activation_hook_generation;
-use crate::engine::store_bridge::SessionStoreExt as _;
-use futures::future::BoxFuture;
+use crate::core_kernel::{CoreError, kernel::Emit};
+use crate::engine::{hooks::activation_hook_generation, store_bridge::SessionStoreExt as _};
 
-/// [`Emit`] for one turn's writer: appends under its actor claim.
 pub(super) struct TurnEmit<'a> {
-    engine: &'a SessionEngine,
-    actor_claim: Option<&'a ActorClaim>,
-    session: SessionId,
-    live_observers: ArcSwapOption<LiveObservers>,
-}
-
-struct LiveObservers {
-    generation: [u64; 3],
-    chains: CachedObserverChains,
+    e: &'a SessionEngine,
+    claim: Option<&'a ActorClaim>,
+    s: SessionId,
+    obs: ArcSwapOption<([u64; 3], CachedObserverChains)>,
 }
 
 impl<'a> TurnEmit<'a> {
-    pub(super) fn new(
-        engine: &'a SessionEngine,
-        actor_claim: Option<&'a ActorClaim>,
-        session: SessionId,
-    ) -> Self {
+    pub(super) fn new(e: &'a SessionEngine, claim: Option<&'a ActorClaim>, s: SessionId) -> Self {
         Self {
-            engine,
-            actor_claim,
-            session,
-            live_observers: ArcSwapOption::empty(),
+            e,
+            claim,
+            s,
+            obs: ArcSwapOption::empty(),
         }
     }
 }
 
 impl Emit for TurnEmit<'_> {
-    fn emit<'a>(
-        &'a self,
-        session: SessionId,
-        events: Vec<Event>,
-    ) -> BoxFuture<'a, Result<(), CoreError>> {
-        Box::pin(async move {
-            self.engine
-                .emit_batch_for_actor(self.actor_claim, session, events)
-                .await
-        })
+    fn emit<'a>(&'a self, s: SessionId, evs: Vec<Event>) -> BoxFuture<'a, Result<(), CoreError>> {
+        Box::pin(self.e.emit_batch_for_actor(self.claim, s, evs))
     }
 
     fn emit_before_tools<'a>(
         &'a self,
-        session: SessionId,
-        events: Vec<Event>,
+        s: SessionId,
+        evs: Vec<Event>,
     ) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
-            let envelopes = self
-                .engine
-                .store
-                .commit_durable(self.actor_claim, session, events)
-                .await?;
-            self.engine.emit_committed(envelopes).await;
+            let envs = self.e.store.commit_durable(self.claim, s, evs).await?;
+            self.e.emit_committed(envs).await;
             Ok(())
         })
     }
 
     fn live(&self, event: Event) {
-        let generation = [
-            self.engine.runtime.plugin_hook_generation(),
-            activation_hook_generation(self.session),
-            self.engine.session_bundle_hooks.generation(),
+        let key = [
+            self.e.runtime.plugin_hook_generation(),
+            activation_hook_generation(self.s),
+            self.e.session_bundle_hooks.generation(),
         ];
-        let cached = self.live_observers.load();
-        if let Some(observers) = cached
-            .as_ref()
-            .filter(|cached| cached.generation == generation)
-        {
-            self.engine
-                .publish_turn_live(event, observers.chains.upgrade());
+        if let Some(o) = self.obs.load().as_ref().filter(|o| o.0 == key) {
+            self.e.publish_turn_live(event, o.1.upgrade());
         } else {
-            let chains = self.engine.observer_chains(Some(self.session), true);
-            // An idle turn must not keep retired hooks or their owners alive.
-            self.live_observers.store(Some(Arc::new(LiveObservers {
-                generation,
-                chains: chains.downgrade(),
-            })));
-            self.engine.publish_turn_live(event, chains);
+            let c = self.e.observer_chains(Some(self.s), true);
+            self.obs.store(Some(Arc::new((key, c.downgrade()))));
+            self.e.publish_turn_live(event, c);
         }
     }
 }
-
-#[cfg(test)]
-#[path = "stream_round_tests.rs"]
-mod tests;

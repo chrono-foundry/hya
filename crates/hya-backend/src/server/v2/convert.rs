@@ -1,435 +1,339 @@
-//! Conversions between the event-sourced domain types (`hya_domain`) and
-//! the generated `hya.v2` wire types, plus the curated envelope →
-//! `StreamEvent` projection used by replay and both live streams.
+//! Conversions between `hya_domain` and `hya.v2` wire types, plus event replay and SSE/gRPC streaming.
 
-use hya_api::v2 as pb;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures::{Stream, StreamExt};
+use hya_api::protobuf::{
+    ListValue, Struct as PbStruct, Timestamp, Value as PbValue, value::Kind as PbKind,
+};
+use hya_api::v2::{self as pb, stream_event::Payload as P, stream_frame::Frame as SF};
 use hya_native_v3_wire::domain::projection::{MessageProjection, PartProjection, Projection};
-use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, FinishReason, Role, ToolPartState};
+use hya_native_v3_wire::domain::{
+    Envelope, Event, FileRestore, FileState, FinishCause, FinishReason, MessageId, PartId, Role,
+    SessionId, SessionKind, TokenUsage, ToolPartState,
+};
+use serde_json::Value as J;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
 
-/// Map a domain finish reason to the wire enum.
-pub(crate) fn finish_reason(finish: FinishReason) -> i32 {
-    match finish {
-        FinishReason::Stop => pb::FinishReason::Stop as i32,
-        FinishReason::ToolCalls => pb::FinishReason::ToolCalls as i32,
-        FinishReason::Length => pb::FinishReason::Length as i32,
-        FinishReason::Cancelled => pb::FinishReason::Cancelled as i32,
-        FinishReason::Error => pb::FinishReason::Error as i32,
-    }
+use super::{QMap, V2Error, enum_i32, ep, parse_session, query_request};
+use crate::engine::{SessionGrantChange, SessionGrantChangeKind as GK, attachments};
+use crate::server::pending::PendingEvent;
+use crate::server::runtime::{SessionListNotice, WatchGuard, is_temp_chat};
+use crate::server::{ServerState, rlock, wlock};
+
+pub(crate) fn finish_reason(f: FinishReason) -> i32 {
+    use pb::FinishReason as R;
+    enum_i32!(f; FinishReason::Stop => R::Stop, FinishReason::ToolCalls => R::ToolCalls, FinishReason::Length => R::Length, FinishReason::Cancelled => R::Cancelled, FinishReason::Error => R::Error)
+}
+pub(crate) fn finish_cause(c: Option<FinishCause>) -> i32 {
+    use {FinishCause as F, pb::FinishCause as C};
+    enum_i32!(c; None => C::Unspecified, Some(F::UserCancel) => C::UserCancel, Some(F::Shutdown) => C::Shutdown, Some(F::LeaderFailed) => C::LeaderFailed, Some(F::Interrupted) => C::Interrupted, Some(F::ProviderError) => C::ProviderError, Some(F::Archived) => C::Archived, Some(F::Other) => C::Other)
+}
+pub(crate) fn wire_role(r: Role) -> i32 {
+    use pb::Role as R;
+    enum_i32!(r; Role::User => R::User, Role::Assistant => R::Assistant, Role::System => R::System)
 }
 
-/// Map a domain finish cause to the wire enum (`0` when absent).
-pub(crate) fn finish_cause(cause: Option<FinishCause>) -> i32 {
-    match cause {
-        None => pb::FinishCause::Unspecified as i32,
-        Some(FinishCause::UserCancel) => pb::FinishCause::UserCancel as i32,
-        Some(FinishCause::Shutdown) => pb::FinishCause::Shutdown as i32,
-        Some(FinishCause::LeaderFailed) => pb::FinishCause::LeaderFailed as i32,
-        Some(FinishCause::Interrupted) => pb::FinishCause::Interrupted as i32,
-        Some(FinishCause::ProviderError) => pb::FinishCause::ProviderError as i32,
-        Some(FinishCause::Archived) => pb::FinishCause::Archived as i32,
-        Some(FinishCause::Other) => pb::FinishCause::Other as i32,
-    }
+fn opt_str<T: ToString>(v: Option<&T>) -> String {
+    v.map(ToString::to_string).unwrap_or_default()
 }
-
-/// Map a domain role to the wire enum.
-pub(crate) fn wire_role(role: Role) -> i32 {
-    match role {
-        Role::User => pb::Role::User as i32,
-        Role::Assistant => pb::Role::Assistant as i32,
-        Role::System => pb::Role::System as i32,
-    }
-}
-
-/// Map a domain tool-part state to the wire enum.
-pub(crate) fn tool_state(state: &ToolPartState) -> i32 {
-    match state {
-        ToolPartState::Pending { .. } => pb::ToolExecutionState::Pending as i32,
-        ToolPartState::Running { .. } => pb::ToolExecutionState::Running as i32,
-        ToolPartState::Completed { .. } => pb::ToolExecutionState::Ok as i32,
-        ToolPartState::Error { .. } => pb::ToolExecutionState::Error as i32,
-    }
-}
-
-/// JSON text of a tool payload; empty for `null` (arguments not known yet).
-fn json_text(value: &serde_json::Value) -> String {
-    if value.is_null() {
+fn json_text(v: &J) -> String {
+    if v.is_null() {
         String::new()
     } else {
-        value.to_string()
+        v.to_string()
     }
 }
-
-/// Stable error code of a tool error: the structured `error.type`, else
-/// `fallback`.
-fn tool_error_code(value: Option<&serde_json::Value>, fallback: &str) -> String {
-    value
-        .and_then(|value| value.pointer("/error/type"))
-        .and_then(|code| code.as_str())
-        .unwrap_or(fallback)
+fn tool_err_code(v: Option<&J>) -> String {
+    v.and_then(|v| v.pointer("/error/type"))
+        .and_then(J::as_str)
+        .unwrap_or("unknown")
         .to_owned()
 }
 
-/// Wire tool part for one domain tool state: arguments in every state, the
-/// stored (already capped) output and duration once OK, the error text once
-/// failed. The caller fills `call_id` and `tool`.
-fn tool_call_part(state: &ToolPartState) -> pb::ToolCallPart {
-    let mut part = pb::ToolCallPart {
-        state: tool_state(state),
+fn tool_call_part(st: &ToolPartState) -> pb::ToolCallPart {
+    use {ToolPartState as S, pb::ToolExecutionState as E};
+    let state = enum_i32!(st; S::Pending {..} => E::Pending, S::Running {..} => E::Running, S::Completed {..} => E::Ok, S::Error {..} => E::Error);
+    let mut p = pb::ToolCallPart {
+        state,
         ..Default::default()
     };
-    match state {
-        ToolPartState::Pending { input } | ToolPartState::Running { input } => {
-            part.input_json = json_text(input);
-        }
-        ToolPartState::Completed {
+    match st {
+        S::Pending { input } | S::Running { input } => p.input_json = json_text(input),
+        S::Completed {
             input,
             output,
             time_ms,
         } => {
-            part.input_json = json_text(input);
-            part.output_json = output.to_string();
-            part.duration_ms = *time_ms;
+            (p.input_json, p.output_json, p.duration_ms) =
+                (json_text(input), output.to_string(), *time_ms);
         }
-        ToolPartState::Error {
+        S::Error {
             input,
             message,
             value,
         } => {
-            part.input_json = json_text(input);
-            part.error_code = tool_error_code(value.as_ref(), "unknown");
-            part.error_message = message.clone();
+            (p.input_json, p.error_code, p.error_message) = (
+                json_text(input),
+                tool_err_code(value.as_ref()),
+                message.clone(),
+            );
         }
     }
-    part
+    p
 }
 
-/// Map a projected session to the wire session summary.
-///
-/// `started_millis` and `updated_millis` supply wall-clock timestamps from the
-/// store's session listing.
-pub(crate) fn session_info(
-    projection: &Projection,
-    started_millis: i64,
-    updated_millis: i64,
-) -> pb::SessionInfo {
-    let session = &projection.session;
-    let extensions = (!projection.extensions.is_empty()).then(|| {
-        to_struct(serde_json::Value::Object(
-            projection
-                .extensions
+pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) -> pb::SessionInfo {
+    let s = &proj.session;
+    let exts = (!proj.extensions.is_empty()).then(|| {
+        to_struct(J::Object(
+            proj.extensions
                 .iter()
-                .map(|(bundle, value)| (bundle.clone(), value.clone()))
+                .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         ))
     });
+    let usage = (!s.usage.is_empty()).then(|| {
+        let t = s.usage.total();
+        pb::TokenUsage {
+            input: t.input,
+            output: t.output,
+            reasoning: t.reasoning,
+            cache_read: t.cache_read,
+            cache_write: t.cache_write,
+            reasoning_unknown: t.reasoning_unknown_output > 0,
+        }
+    });
+    let forked_from = s.forked_from.map(|src| pb::ForkSource {
+        session: src.to_string(),
+        message_id: opt_str(s.forked_before.as_ref()),
+    });
+    let revert = s.revert.as_ref().map(|r| pb::SessionRevert {
+        message_id: r.message.to_string(),
+        text: r
+            .hidden
+            .first()
+            .map(|m| message_text(&m.parts))
+            .unwrap_or_default(),
+        hidden_messages: u32::try_from(r.hidden.len()).unwrap_or(u32::MAX),
+        files: r.files.iter().map(reverted_file).collect(),
+    });
     pb::SessionInfo {
-        id: session
-            .id
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        parent: session
-            .parent
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        title: session.title.clone().unwrap_or_default(),
-        agent: session
-            .agent
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        model: session
+        id: opt_str(s.id.as_ref()),
+        parent: opt_str(s.parent.as_ref()),
+        title: s.title.clone().unwrap_or_default(),
+        agent: opt_str(s.agent.as_ref()),
+        model: s
             .model
             .as_ref()
-            .map(|model| model.to_string())
-            .and_then(|reference| super::catalog::model_ref(&reference)),
-        workdir: session.workdir.clone().unwrap_or_default(),
-        background: false,
-        busy: false,
-        bundles_outdated: false,
-        time_created: timestamp(started_millis),
-        time_updated: timestamp(updated_millis),
-        last_seq: projection.last_seq,
-        // Effective (root-inherited) mode; filled in by the caller, which
-        // can walk the lineage.
-        permission_mode: String::new(),
-        extensions,
-        usage: (!session.usage.is_empty()).then(|| usage_totals(&session.usage.total())),
-        forked_from: session.forked_from.map(|source| pb::ForkSource {
-            session: source.to_string(),
-            message_id: session
-                .forked_before
-                .map(|message| message.to_string())
-                .unwrap_or_default(),
-        }),
-        revert: session.revert.as_ref().map(|revert| pb::SessionRevert {
-            message_id: revert.message.to_string(),
-            text: revert
-                .hidden
-                .first()
-                .map(|message| message_text(&message.parts))
-                .unwrap_or_default(),
-            hidden_messages: u32::try_from(revert.hidden.len()).unwrap_or(u32::MAX),
-            files: revert.files.iter().map(reverted_file).collect(),
-        }),
-        archived: session.is_archived(),
-        archived_at: session.archived_at_millis().and_then(timestamp),
-        ephemeral: session.ephemeral,
-        temp_chat: crate::server::ephemeral::is_temp_chat(session.metadata.as_ref()),
-        project_id: session
-            .project
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        kind: session_kind(session.kind) as i32,
-        effective_effort: String::new(),
+            .and_then(|m| super::catalog::model_ref(&m.to_string())),
+        workdir: s.workdir.clone().unwrap_or_default(),
+        time_created: timestamp(started_ms),
+        time_updated: timestamp(updated_ms),
+        last_seq: proj.last_seq,
+        extensions: exts,
+        usage,
+        forked_from,
+        revert,
+        archived: s.is_archived(),
+        archived_at: s.archived_at_millis().and_then(timestamp),
+        ephemeral: s.ephemeral,
+        temp_chat: is_temp_chat(s.metadata.as_ref()),
+        project_id: opt_str(s.project.as_ref()),
+        kind: enum_i32!(s.kind; SessionKind::Project => pb::SessionKind::Project, SessionKind::Temporary => pb::SessionKind::Temporary),
         effort_source: pb::EffortSource::None as i32,
+        ..Default::default()
     }
 }
 
-/// The wire form of a session kind.
-pub(crate) fn session_kind(kind: hya_native_v3_wire::domain::SessionKind) -> pb::SessionKind {
-    match kind {
-        hya_native_v3_wire::domain::SessionKind::Project => pb::SessionKind::Project,
-        hya_native_v3_wire::domain::SessionKind::Temporary => pb::SessionKind::Temporary,
-    }
-}
-
-/// Concatenated text parts of a message (a user prompt's text).
-pub(crate) fn message_text(parts: &[hya_native_v3_wire::domain::PartProjection]) -> String {
+pub(crate) fn message_text(parts: &[PartProjection]) -> String {
     parts
         .iter()
-        .filter_map(|part| match part {
-            hya_native_v3_wire::domain::PartProjection::Text { text, .. } => Some(text.as_str()),
+        .filter_map(|p| match p {
+            PartProjection::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect()
 }
-
-/// One file a revert or unrevert wrote, as the wire reports it.
-pub(crate) fn reverted_file(file: &hya_native_v3_wire::domain::FileRestore) -> pb::RevertedFile {
-    let (action, reason) = match (&file.error, &file.restored) {
-        (Some(error), _) => ("failed", error.clone()),
-        (None, hya_native_v3_wire::domain::FileState::Omitted { reason, .. }) => {
-            ("skipped", reason.clone())
-        }
-        (None, restored) if *restored == file.saved => ("unchanged", String::new()),
-        (None, hya_native_v3_wire::domain::FileState::Absent) => ("deleted", String::new()),
-        (None, hya_native_v3_wire::domain::FileState::Stored { .. }) => ("restored", String::new()),
+pub(crate) fn reverted_file(f: &FileRestore) -> pb::RevertedFile {
+    let (action, reason) = match (&f.error, &f.restored) {
+        (Some(e), _) => ("failed", e.clone()),
+        (None, FileState::Omitted { reason, .. }) => ("skipped", reason.clone()),
+        (None, r) if *r == f.saved => ("unchanged", String::new()),
+        (None, FileState::Absent) => ("deleted", String::new()),
+        (None, FileState::Stored { .. }) => ("restored", String::new()),
     };
     pb::RevertedFile {
-        path: file.path.clone(),
-        action: action.to_owned(),
+        path: f.path.clone(),
+        action: action.into(),
         reason,
     }
 }
-
-/// Unix milliseconds → wire timestamp.
-pub(crate) fn timestamp(millis: i64) -> Option<hya_api::protobuf::Timestamp> {
-    Some(hya_api::protobuf::Timestamp {
-        seconds: millis.div_euclid(1000),
-        nanos: (millis.rem_euclid(1000) * 1_000_000) as i32,
+pub(crate) fn timestamp(ms: i64) -> Option<Timestamp> {
+    Some(Timestamp {
+        seconds: ms.div_euclid(1000),
+        nanos: (ms.rem_euclid(1000) * 1_000_000) as i32,
     })
 }
-
-/// Convert a JSON object into the wire `Struct` form.
-pub(crate) fn to_struct(value: serde_json::Value) -> hya_api::protobuf::Struct {
-    let map = match value {
-        serde_json::Value::Object(map) => map,
-        _ => serde_json::Map::new(),
+pub(crate) fn to_struct(v: J) -> PbStruct {
+    let map = match v {
+        J::Object(m) => m,
+        _ => Default::default(),
     };
-    hya_api::protobuf::Struct {
-        fields: map
-            .into_iter()
-            .map(|(key, value)| (key, to_pb_value(value)))
-            .collect(),
+    PbStruct {
+        fields: map.into_iter().map(|(k, v)| (k, to_pb_value(v))).collect(),
     }
 }
-
-pub(crate) fn to_pb_value(value: serde_json::Value) -> hya_api::protobuf::Value {
-    use hya_api::protobuf::value::Kind;
-    use serde_json::Value as Json;
-    let kind = match value {
-        Json::Null => Kind::NullValue(0),
-        Json::Bool(flag) => Kind::BoolValue(flag),
-        Json::Number(number) => Kind::NumberValue(number.as_f64().unwrap_or(0.0)),
-        Json::String(text) => Kind::StringValue(text),
-        Json::Array(items) => Kind::ListValue(hya_api::protobuf::ListValue {
-            values: items.into_iter().map(to_pb_value).collect(),
+pub(crate) fn to_pb_value(v: J) -> PbValue {
+    let kind = match v {
+        J::Null => PbKind::NullValue(0),
+        J::Bool(b) => PbKind::BoolValue(b),
+        J::Number(n) => PbKind::NumberValue(n.as_f64().unwrap_or(0.0)),
+        J::String(s) => PbKind::StringValue(s),
+        J::Array(a) => PbKind::ListValue(ListValue {
+            values: a.into_iter().map(to_pb_value).collect(),
         }),
-        Json::Object(map) => Kind::StructValue(to_struct(Json::Object(map))),
+        J::Object(m) => PbKind::StructValue(to_struct(J::Object(m))),
     };
-    hya_api::protobuf::Value { kind: Some(kind) }
+    PbValue { kind: Some(kind) }
 }
-
-/// Convert a wire `Struct` back into a JSON object.
-pub(crate) fn from_struct(value: &hya_api::protobuf::Struct) -> serde_json::Value {
-    serde_json::Value::Object(
-        value
-            .fields
-            .iter()
-            .map(|(key, value)| (key.clone(), from_pb_value(value)))
-            .collect(),
-    )
+pub(crate) fn from_struct(v: &PbStruct) -> J {
+    serde_json::to_value(v).unwrap_or_else(|_| J::Object(Default::default()))
 }
-
-fn from_pb_value(value: &hya_api::protobuf::Value) -> serde_json::Value {
-    use hya_api::protobuf::value::Kind;
-    use serde_json::Value as Json;
-    match value.kind.as_ref() {
-        Some(Kind::NullValue(_)) | None => Json::Null,
-        Some(Kind::BoolValue(flag)) => Json::Bool(*flag),
-        Some(Kind::NumberValue(number)) => serde_json::Number::from_f64(*number)
-            .map(Json::Number)
-            .unwrap_or(Json::Null),
-        Some(Kind::StringValue(text)) => Json::String(text.clone()),
-        Some(Kind::ListValue(list)) => Json::Array(list.values.iter().map(from_pb_value).collect()),
-        Some(Kind::StructValue(map)) => from_struct(map),
-    }
-}
-
-/// Map a projected message to the wire message view.
-pub(crate) fn message(message: &MessageProjection) -> pb::MessageInfo {
-    pb::MessageInfo {
-        id: message.id.to_string(),
-        session: String::new(),
-        role: wire_role(message.role),
-        agent: message
-            .agent
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        model: message
-            .served_model()
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        finish: message.finish.map(finish_reason).unwrap_or(0),
-        parts: message
-            .parts
-            .iter()
-            .filter_map(part)
-            .chain(attachment_parts(&message.files))
-            .collect(),
-        time_created: message.time_created.and_then(timestamp),
-        time_updated: message.time_updated.and_then(timestamp),
-        finish_cause: finish_cause(message.cause),
-        error: message.error.as_ref().map(|error| pb::MessageError {
-            code: error.code.clone(),
-            message: error.message.clone(),
-        }),
-        // Attributed rounds when recorded; the legacy finish total otherwise.
-        usage: message
-            .usage
-            .as_ref()
-            .map(|usage| usage.tokens)
-            .or(message.tokens)
-            .as_ref()
-            .map(token_usage),
-        round_usage: message
-            .usage
-            .as_ref()
-            .map(|usage| token_usage(&usage.last_round)),
-    }
-}
-
-/// Map one domain usage (a call, or a sum of calls) to the wire.
-pub(crate) fn token_usage(tokens: &hya_native_v3_wire::domain::TokenUsage) -> pb::TokenUsage {
+pub(crate) fn token_usage(t: &TokenUsage) -> pb::TokenUsage {
     pb::TokenUsage {
-        input: tokens.input,
-        output: tokens.output,
-        reasoning: tokens.reasoning,
-        cache_read: tokens.cache_read,
-        cache_write: tokens.cache_write,
-        reasoning_unknown: tokens.reasoning_unknown,
+        input: t.input,
+        output: t.output,
+        reasoning: t.reasoning,
+        cache_read: t.cache_read,
+        cache_write: t.cache_write,
+        reasoning_unknown: t.reasoning_unknown,
     }
 }
-
-/// Map folded session totals to the wire usage shape.
-fn usage_totals(totals: &hya_native_v3_wire::domain::UsageTotals) -> pb::TokenUsage {
-    pb::TokenUsage {
-        input: totals.input,
-        output: totals.output,
-        reasoning: totals.reasoning,
-        cache_read: totals.cache_read,
-        cache_write: totals.cache_write,
-        reasoning_unknown: totals.reasoning_unknown_output > 0,
-    }
-}
-
-/// The prompt images recorded on a message as wire parts. Transcript reads
-/// never carry the bytes (`data` stays empty); they live in the session blob
-/// table and only go to the model.
-fn attachment_parts(files: &[serde_json::Value]) -> Vec<pb::PartInfo> {
-    crate::engine::attachments::recorded_attachments(files)
+fn attachment_parts(files: &[J]) -> Vec<pb::PartInfo> {
+    attachments::recorded_attachments(files)
         .into_iter()
-        .map(|attachment| pb::PartInfo {
-            id: attachment.part,
-            kind: Some(hya_api::v2::part_info::Kind::Attachment(
-                pb::AttachmentPart {
-                    name: attachment.name,
-                    mime: attachment.mime,
-                    data: Vec::new(),
-                    path: attachment.path.unwrap_or_default(),
-                    size: attachment.size,
-                },
-            )),
+        .map(|a| {
+            let att = pb::AttachmentPart {
+                name: a.name,
+                mime: a.mime,
+                data: Vec::new(),
+                path: a.path.unwrap_or_default(),
+                size: a.size,
+            };
+            pb::PartInfo {
+                id: a.part,
+                kind: Some(pb::part_info::Kind::Attachment(att)),
+            }
         })
         .collect()
 }
-
-/// Map a projected part; media-free projections always map.
-fn part(part: &PartProjection) -> Option<pb::PartInfo> {
-    use hya_api::v2::part_info::Kind as K;
-    let (id, kind) = match part {
-        PartProjection::Text { id, text } => {
-            (id.to_string(), K::Text(pb::TextPart { text: text.clone() }))
-        }
-        PartProjection::Reasoning {
-            id, text, reason, ..
-        } => (
-            id.to_string(),
-            K::Reasoning(pb::ReasoningPart {
-                text: text.clone(),
-                variant: reason.clone().unwrap_or_default(),
-            }),
-        ),
-        // Clients see the full output; an eviction notice only changes
-        // what model requests send.
-        PartProjection::Tool {
+pub(crate) fn message(m: &MessageProjection) -> pb::MessageInfo {
+    use pb::part_info::Kind as K;
+    let map_part = |p: &PartProjection| {
+        let (id, kind) = match p {
+            PartProjection::Text { id, text } => {
+                (id.to_string(), K::Text(pb::TextPart { text: text.clone() }))
+            }
+            PartProjection::Reasoning {
+                id, text, reason, ..
+            } => (
+                id.to_string(),
+                K::Reasoning(pb::ReasoningPart {
+                    text: text.clone(),
+                    variant: reason.clone().unwrap_or_default(),
+                }),
+            ),
+            PartProjection::Tool {
+                id,
+                call,
+                name,
+                state,
+                ..
+            } => {
+                let mut t = tool_call_part(state);
+                (t.call_id, t.tool) = (call.to_string(), name.to_string());
+                (id.to_string(), K::ToolCall(t))
+            }
+        };
+        pb::PartInfo {
             id,
-            call,
-            name,
-            state,
-            ..
-        } => {
-            let mut tool = tool_call_part(state);
-            tool.call_id = call.to_string();
-            tool.tool = name.to_string();
-            (id.to_string(), K::ToolCall(tool))
+            kind: Some(kind),
         }
     };
-    Some(pb::PartInfo {
-        id,
-        kind: Some(kind),
-    })
+    let parts = m
+        .parts
+        .iter()
+        .map(map_part)
+        .chain(attachment_parts(&m.files))
+        .collect();
+    let error = m.error.as_ref().map(|e| pb::MessageError {
+        code: e.code.clone(),
+        message: e.message.clone(),
+    });
+    pb::MessageInfo {
+        id: m.id.to_string(),
+        session: String::new(),
+        role: wire_role(m.role),
+        agent: opt_str(m.agent.as_ref()),
+        model: opt_str(m.served_model()),
+        finish: m.finish.map(finish_reason).unwrap_or(0),
+        parts,
+        time_created: m.time_created.and_then(timestamp),
+        time_updated: m.time_updated.and_then(timestamp),
+        finish_cause: finish_cause(m.cause),
+        error,
+        usage: m
+            .usage
+            .as_ref()
+            .map(|u| u.tokens)
+            .or(m.tokens)
+            .as_ref()
+            .map(token_usage),
+        round_usage: m.usage.as_ref().map(|u| token_usage(&u.last_round)),
+    }
 }
 
-/// Project one envelope onto the curated wire event stream.
-///
-/// Returns `None` for internal-only events that the v2 surface does not
-/// expose. Both transports serialize the result identically. Live-only
-/// envelopes (`seq == 0`, the assistant text of an in-flight round) map the
-/// same way and keep `seq: 0`; their ids match the durable events the round
-/// later records.
-pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
-    use hya_api::v2::stream_event::Payload as P;
-    let session = envelope
-        .event
-        .session()
-        .map(|id| id.to_string())
-        .unwrap_or_default();
-    let payload = match &envelope.event {
+fn tool_state_ev(
+    m: &MessageId,
+    p: &PartId,
+    call: String,
+    state: pb::ToolExecutionState,
+) -> pb::ToolStateChanged {
+    pb::ToolStateChanged {
+        message: m.to_string(),
+        part: p.to_string(),
+        call_id: call,
+        state: state as i32,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
+    use pb::ToolExecutionState as E;
+    macro_rules! supd {
+        ($f:ident: $v:expr) => {
+            P::SessionUpdated(pb::SessionUpdated {
+                $f: Some($v),
+                ..Default::default()
+            })
+        };
+    }
+    let ps = |m: &MessageId, p: &PartId, k: &str| pb::PartStarted {
+        message: m.to_string(),
+        part: p.to_string(),
+        kind: k.into(),
+        ..Default::default()
+    };
+    let payload = match &env.event {
         Event::SessionCreated {
             agent,
             model,
@@ -440,29 +344,14 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             agent: agent.to_string(),
             model: model.to_string(),
             workdir: workdir.clone(),
-            parent: parent.as_ref().map(ToString::to_string).unwrap_or_default(),
+            parent: opt_str(parent.as_ref()),
         }),
-        Event::SessionTitled { title, .. } => P::SessionUpdated(pb::SessionUpdated {
-            title: Some(title.clone()),
-            ..Default::default()
-        }),
-        Event::AgentSwitched { agent, .. } => P::SessionUpdated(pb::SessionUpdated {
-            agent: Some(agent.to_string()),
-            ..Default::default()
-        }),
-        Event::ModelSwitched { model, .. } => P::SessionUpdated(pb::SessionUpdated {
-            model: Some(model.to_string()),
-            ..Default::default()
-        }),
-        Event::SessionPermissionModeSet { mode, .. } => P::SessionUpdated(pb::SessionUpdated {
-            permission_mode: Some(mode.clone()),
-            ..Default::default()
-        }),
+        Event::SessionTitled { title, .. } => supd!(title: title.clone()),
+        Event::AgentSwitched { agent, .. } => supd!(agent: agent.to_string()),
+        Event::ModelSwitched { model, .. } => supd!(model: model.to_string()),
+        Event::SessionPermissionModeSet { mode, .. } => supd!(permission_mode: mode.clone()),
         Event::SessionArchived { .. } | Event::SessionUnarchived { .. } => {
-            P::SessionUpdated(pb::SessionUpdated {
-                archived: Some(matches!(envelope.event, Event::SessionArchived { .. })),
-                ..Default::default()
-            })
+            supd!(archived: matches!(env.event, Event::SessionArchived { .. }))
         }
         Event::MessageStarted {
             message,
@@ -473,8 +362,8 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
         } => P::MessageStarted(pb::MessageStarted {
             message: message.to_string(),
             role: wire_role(*role),
-            agent: agent.as_ref().map(ToString::to_string).unwrap_or_default(),
-            model: model.as_ref().map(ToString::to_string).unwrap_or_default(),
+            agent: opt_str(agent.as_ref()),
+            model: opt_str(model.as_ref()),
         }),
         Event::MessageFinished {
             message,
@@ -487,9 +376,21 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             usage: None,
             cause: finish_cause(*cause),
         }),
-        Event::TextStart { message, part, .. } => {
-            P::PartStarted(part_started(message, part, "text"))
+        Event::TextStart { message, part, .. } => P::PartStarted(ps(message, part, "text")),
+        Event::ReasoningStart { message, part, .. } => {
+            P::PartStarted(ps(message, part, "reasoning"))
         }
+        Event::ToolInputStart {
+            message,
+            part,
+            call,
+            name,
+            ..
+        } => P::PartStarted(pb::PartStarted {
+            tool: name.to_string(),
+            call_id: call.to_string(),
+            ..ps(message, part, "tool_call")
+        }),
         Event::TextDelta {
             message,
             part,
@@ -534,20 +435,6 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
                 part: part.to_string(),
             })
         }
-        Event::ReasoningStart { message, part, .. } => {
-            P::PartStarted(part_started(message, part, "reasoning"))
-        }
-        Event::ToolInputStart {
-            message,
-            part,
-            call,
-            name,
-            ..
-        } => P::PartStarted(pb::PartStarted {
-            tool: name.to_string(),
-            call_id: call.to_string(),
-            ..part_started(message, part, "tool_call")
-        }),
         Event::ToolCallRequested {
             message,
             part,
@@ -555,31 +442,27 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             name,
             input,
             ..
-        } => P::ToolStateChanged(pb::ToolStateChanged {
-            message: message.to_string(),
-            part: part.to_string(),
-            call_id: call.to_string(),
-            state: pb::ToolExecutionState::Running as i32,
-            input_json: input.to_string(),
-            tool: name.to_string(),
-            ..Default::default()
-        }),
+        } => {
+            let mut t = tool_state_ev(message, part, call.to_string(), E::Running);
+            (t.input_json, t.tool) = (input.to_string(), name.to_string());
+            P::ToolStateChanged(t)
+        }
         Event::ToolPartUpdated {
             message,
             part,
             state,
             ..
         } => {
-            let full = tool_call_part(state);
+            let f = tool_call_part(state);
             P::ToolStateChanged(pb::ToolStateChanged {
                 message: message.to_string(),
                 part: part.to_string(),
-                state: full.state,
-                error_code: full.error_code,
-                error_message: full.error_message,
-                input_json: full.input_json,
-                output_json: full.output_json,
-                duration_ms: full.duration_ms,
+                state: f.state,
+                error_code: f.error_code,
+                error_message: f.error_message,
+                input_json: f.input_json,
+                output_json: f.output_json,
+                duration_ms: f.duration_ms,
                 ..Default::default()
             })
         }
@@ -590,15 +473,11 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             output,
             time_ms,
             ..
-        } => P::ToolStateChanged(pb::ToolStateChanged {
-            message: message.to_string(),
-            part: part.to_string(),
-            call_id: call.to_string(),
-            state: pb::ToolExecutionState::Ok as i32,
-            output_json: output.to_string(),
-            duration_ms: *time_ms,
-            ..Default::default()
-        }),
+        } => {
+            let mut t = tool_state_ev(message, part, call.to_string(), E::Ok);
+            (t.output_json, t.duration_ms) = (output.to_string(), *time_ms);
+            P::ToolStateChanged(t)
+        }
         Event::ToolError {
             message,
             part,
@@ -606,25 +485,18 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             message_text,
             value,
             ..
-        } => P::ToolStateChanged(pb::ToolStateChanged {
-            message: message.to_string(),
-            part: part.to_string(),
-            call_id: call.to_string(),
-            state: pb::ToolExecutionState::Error as i32,
-            error_code: tool_error_code(value.as_ref(), "unknown"),
-            error_message: message_text.clone(),
-            ..Default::default()
-        }),
+        } => {
+            let mut t = tool_state_ev(message, part, call.to_string(), E::Error);
+            (t.error_code, t.error_message) = (tool_err_code(value.as_ref()), message_text.clone());
+            P::ToolStateChanged(t)
+        }
         Event::Error {
             code,
             message: text,
             failed_message,
             ..
         } => P::ErrorReported(pb::ErrorReported {
-            message: failed_message
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
+            message: opt_str(failed_message.as_ref()),
             code: code.clone(),
             error_message: text.clone(),
         }),
@@ -635,12 +507,10 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             threshold,
             ..
         } => P::CompactionApplied(pb::CompactionApplied {
-            until_seq: envelope.seq.0,
-            strategy: strategy.as_str().to_owned(),
+            until_seq: env.seq.0,
+            strategy: strategy.as_str().into(),
             message: message.to_string(),
             folded_count: *folded_count,
-            // Automatic strategies record the threshold that tripped; a
-            // manual `CompactSession` records none.
             manual: *threshold == 0,
         }),
         Event::UsageRecorded {
@@ -649,15 +519,12 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             tokens,
             ..
         } => P::TokensRecorded(pb::TokensRecorded {
-            message: message
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
+            message: opt_str(message.as_ref()),
             usage: Some(token_usage(tokens)),
             model: model.to_string(),
         }),
         Event::TodosUpdated { todos, .. } => P::TodoUpdated(pb::TodoUpdated {
-            items: super::message::todo_list(todos).items,
+            items: super::extra::todo_list(todos).items,
         }),
         Event::SessionReverted { message, files, .. } => P::SessionReverted(pb::SessionReverted {
             message_id: message.to_string(),
@@ -684,12 +551,12 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
             })
         }
         Event::Extension {
-            session: ext_session,
+            session,
             bundle,
             kind,
             payload,
         } => P::ExtensionEvent(pb::ExtensionEvent {
-            session_id: ext_session.to_string(),
+            session_id: session.to_string(),
             bundle: bundle.clone(),
             kind: kind.clone(),
             payload: Some(to_pb_value(payload.clone())),
@@ -697,128 +564,364 @@ pub(crate) fn stream_event(envelope: &Envelope) -> Option<pb::StreamEvent> {
         _ => return None,
     };
     Some(pb::StreamEvent {
-        seq: envelope.seq.0,
-        session,
-        time_recorded: timestamp(envelope.ts_millis),
+        seq: env.seq.0,
+        session: opt_str(env.event.session().as_ref()),
+        time_recorded: timestamp(env.ts_millis),
         payload: Some(payload),
     })
 }
 
-fn part_started(
-    message: &hya_native_v3_wire::domain::MessageId,
-    part: &hya_native_v3_wire::domain::PartId,
-    kind: &str,
-) -> pb::PartStarted {
-    pb::PartStarted {
-        message: message.to_string(),
-        part: part.to_string(),
-        kind: kind.to_owned(),
-        ..Default::default()
+// --- Event Hub, Replay, SSE & gRPC Stream ---
+
+#[derive(Clone, Default)]
+pub(crate) struct FrameHub {
+    parents: Arc<RwLock<HashMap<SessionId, Option<SessionId>>>>,
+}
+impl FrameHub {
+    pub(crate) fn record_parent(&self, s: SessionId, p: Option<SessionId>) {
+        wlock(&self.parents).insert(s, p);
+    }
+    pub(crate) fn forget_sessions(&self, sessions: &[SessionId]) {
+        let mut p = wlock(&self.parents);
+        for s in sessions {
+            p.remove(s);
+        }
+    }
+    async fn resolve_parent(
+        &self,
+        st: &ServerState,
+        session: SessionId,
+    ) -> Option<Option<SessionId>> {
+        if let Some(&p) = rlock(&self.parents).get(&session) {
+            return Some(p);
+        }
+        let p = match st.store().cached_parent(session) {
+            Some(p) => p,
+            None => {
+                let proj = st.engine.read_projection_shared(session).await.ok()?;
+                proj.session.id?;
+                proj.session.parent
+            }
+        };
+        wlock(&self.parents).entry(session).or_insert(p);
+        Some(p)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StreamScope {
+    Global {
+        interactions_only: bool,
+    },
+    Session {
+        session: SessionId,
+        descendants: bool,
+    },
+}
 
-    use super::*;
-    use hya_native_v3_wire::domain::{EventSeq, MessageId, SessionId};
+ep!(path_q list_events(st, id, "session" => req: pb::ListEventsRequest) -> pb::ListEventsResponse {
+    let session = parse_session(&req.session)?;
+    st.require_session(session).await?;
+    let envs = st.store().replay_page(session, req.since_seq, req.limit).await?;
+    let (mut events, mut raw_envelopes, mut next_seq) = (Vec::new(), Vec::new(), req.since_seq);
+    for env in envs {
+        next_seq = next_seq.max(env.seq.0);
+        if let Some(ev) = stream_event(&env) { events.push(ev); }
+        if req.include_raw && let Ok(line) = serde_json::to_string(&env) { raw_envelopes.push(line); }
+    }
+    pb::ListEventsResponse { session: session.to_string(), events, next_seq, raw_envelopes }
+});
 
-    fn finished(cause: Option<FinishCause>) -> Envelope {
-        Envelope {
-            seq: EventSeq(1),
-            ts_millis: 1,
-            event: Event::MessageFinished {
-                session: SessionId::new(),
-                message: MessageId::new(),
-                role: Role::Assistant,
-                finish: FinishReason::Cancelled,
-                tokens: None,
-                cause,
-            },
+pub(super) async fn stream_session(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<QMap>,
+) -> Result<Response, V2Error> {
+    let req: pb::StreamSessionEventsRequest = query_request(&[("session", &id)], &q)?;
+    let session = parse_session(&req.session)?;
+    let w = st
+        .watchers
+        .try_watch(session)
+        .ok_or_else(|| V2Error::session_not_found(&req.session))?;
+    st.require_session(session).await?;
+    Ok(sse(
+        st,
+        StreamScope::Session {
+            session,
+            descendants: req.include_descendants,
+        },
+        req.since_seq,
+        Some(w),
+    )
+    .into_response())
+}
+
+pub(super) async fn stream_global(
+    State(st): State<ServerState>,
+    Query(q): Query<QMap>,
+) -> Result<Response, V2Error> {
+    let req: pb::StreamGlobalEventsRequest = query_request(&[], &q)?;
+    Ok(sse(
+        st,
+        StreamScope::Global {
+            interactions_only: req.interactions_only,
+        },
+        req.since_seq,
+        None,
+    )
+    .into_response())
+}
+
+fn sse(
+    st: ServerState,
+    scope: StreamScope,
+    since_seq: u64,
+    watching: Option<WatchGuard>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let stream = frame_stream(st, scope, since_seq, watching).map(|f| {
+        Ok(SseEvent::default()
+            .json_data(&f)
+            .unwrap_or_else(|e| SseEvent::default().event("error").data(e.to_string())))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+struct SubState {
+    st: ServerState,
+    scope: StreamScope,
+    since_seq: u64,
+    _watching: Option<WatchGuard>,
+    closed: Pin<Box<dyn Future<Output = ()> + Send>>,
+    bus: Receiver<Envelope>,
+    perms: Receiver<PendingEvent>,
+    quests: Receiver<PendingEvent>,
+    grants: Receiver<SessionGrantChange>,
+    catalogs: Receiver<J>,
+    projects: Receiver<()>,
+    sessions: Receiver<SessionListNotice>,
+    open: [bool; 7],
+    done: bool,
+}
+
+async fn handle_pending(
+    st: &ServerState,
+    scope: StreamScope,
+    since: u64,
+    open: &mut bool,
+    res: Result<PendingEvent, RecvError>,
+) -> Option<pb::StreamFrame> {
+    match res {
+        Ok(ev) => matches_interaction(st, scope, &ev)
+            .await
+            .then(|| interaction_frame(ev)),
+        Err(RecvError::Lagged(_)) => Some(resync_frame(since)),
+        Err(RecvError::Closed) => {
+            *open = false;
+            None
         }
     }
+}
 
-    #[test]
-    fn part_deleted_reaches_the_wire() {
-        let (message, part) = (MessageId::new(), hya_native_v3_wire::domain::PartId::new());
-        let event = stream_event(&Envelope {
-            seq: EventSeq(7),
-            ts_millis: 1,
-            event: Event::PartDeleted {
-                session: SessionId::new(),
-                message,
-                part,
-            },
-        })
-        .unwrap();
-        assert_eq!(event.seq, 7);
-        assert_eq!(
-            event.payload,
-            Some(pb::stream_event::Payload::PartDeleted(pb::PartDeleted {
-                message: message.to_string(),
-                part: part.to_string(),
-            }))
-        );
-    }
-
-    #[test]
-    fn message_finished_carries_its_cause_on_the_wire() {
-        let event = stream_event(&finished(Some(FinishCause::Shutdown))).unwrap();
-        match event.payload {
-            Some(pb::stream_event::Payload::MessageFinished(finished)) => {
-                assert_eq!(finished.finish, pb::FinishReason::Cancelled as i32);
-                assert_eq!(finished.cause, pb::FinishCause::Shutdown as i32);
+pub(crate) fn frame_stream(
+    st: ServerState,
+    scope: StreamScope,
+    since_seq: u64,
+    watching: Option<WatchGuard>,
+) -> impl Stream<Item = pb::StreamFrame> {
+    let g = matches!(scope, StreamScope::Global { .. });
+    let sub = SubState {
+        closed: Box::pin(st.streams.closed()),
+        bus: st.engine.bus().subscribe_stream(),
+        perms: st.permission_requests.subscribe(),
+        quests: st.question_requests.subscribe(),
+        grants: st.engine.subscribe_session_grants(),
+        catalogs: st.catalog_updates.subscribe(),
+        projects: st.projects_updates.subscribe(),
+        sessions: st.session_list.subscribe(),
+        open: [true, true, true, true, true, g, g],
+        done: false,
+        st,
+        scope,
+        since_seq,
+        _watching: watching,
+    };
+    futures::stream::unfold(sub, |mut s| async move {
+        if s.done {
+            return None;
+        }
+        loop {
+            let out: Option<pb::StreamFrame> = tokio::select! {
+                biased;
+                () = &mut s.closed => {
+                    s.done = true;
+                    return s.st.streams.reason().map(|r| (notice_frame("", P::ServerStopping(pb::ServerStopping { reason: r.as_str().into() })), s));
+                }
+                res = s.catalogs.recv(), if s.open[4] => match res {
+                    Ok(v) => Some(catalog_frame(&v)),
+                    Err(RecvError::Lagged(_)) => Some(catalog_frame(&J::Null)),
+                    Err(RecvError::Closed) => { s.open[4] = false; None }
+                },
+                res = s.projects.recv(), if s.open[5] => match res {
+                    Ok(()) | Err(RecvError::Lagged(_)) => Some(notice_frame("", P::ProjectsUpdated(pb::ProjectsUpdated {}))),
+                    Err(RecvError::Closed) => { s.open[5] = false; None }
+                },
+                res = s.sessions.recv(), if s.open[6] => match res {
+                    Ok(n) => Some(session_list_frame(n)),
+                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                    Err(RecvError::Closed) => { s.open[6] = false; None }
+                },
+                res = s.perms.recv(), if s.open[1] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[1], res).await,
+                res = s.quests.recv(), if s.open[2] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[2], res).await,
+                res = s.grants.recv(), if s.open[3] => handle_pending(&s.st, s.scope, s.since_seq, &mut s.open[3], res.map(PendingEvent::SessionGrantChanged)).await,
+                res = s.bus.recv(), if s.open[0] => match res {
+                    Ok(env) => {
+                        if let Event::SessionCreated { session, parent, .. } = &env.event {
+                            s.st.frames.record_parent(*session, *parent);
+                        }
+                        let ok = !(env.seq.0 > 0 && env.seq.0 <= s.since_seq) && match s.scope {
+                            StreamScope::Session { session, .. } => env.event.session() == Some(session),
+                            StreamScope::Global { interactions_only: false } => true,
+                            StreamScope::Global { interactions_only: true } => env.seq.0 > 0 && is_root_list_event(&s.st, &env.event).await,
+                        };
+                        if ok { stream_event(&env).map(|ev| pb::StreamFrame { frame: Some(SF::Event(ev)) }) } else { None }
+                    }
+                    Err(RecvError::Lagged(_)) => Some(resync_frame(s.since_seq)),
+                    Err(RecvError::Closed) => { s.open[0] = false; None }
+                },
+                else => return None,
+            };
+            if let Some(frame) = out {
+                return Some((frame, s));
             }
-            other => panic!("expected MessageFinished, got {other:?}"),
         }
-        // Old logs and model-ended messages: unspecified (0).
-        let event = stream_event(&finished(None)).unwrap();
-        match event.payload {
-            Some(pb::stream_event::Payload::MessageFinished(finished)) => {
-                assert_eq!(finished.cause, pb::FinishCause::Unspecified as i32);
-            }
-            other => panic!("expected MessageFinished, got {other:?}"),
-        }
-    }
+    })
+}
 
-    #[test]
-    fn extension_event_and_projection_extensions_map_to_v2_wire() {
-        let session = SessionId::new();
-        let envelope = Envelope {
-            seq: EventSeq(9),
-            ts_millis: 42,
-            event: Event::Extension {
-                session,
-                bundle: "hya/multi-agent".into(),
-                kind: "member_spawned".into(),
-                payload: serde_json::json!({"member": "m1", "depth": 1}),
-            },
+async fn is_root_list_event(st: &ServerState, ev: &Event) -> bool {
+    match ev {
+        Event::SessionCreated { parent, .. } => parent.is_none(),
+        Event::Extension { session, .. }
+        | Event::SessionTitled { session, .. }
+        | Event::AgentSwitched { session, .. }
+        | Event::ModelSwitched { session, .. }
+        | Event::SessionPermissionModeSet { session, .. }
+        | Event::SessionArchived { session, .. }
+        | Event::SessionUnarchived { session, .. } => {
+            st.frames.resolve_parent(st, *session).await == Some(None)
+        }
+        _ => false,
+    }
+}
+async fn matches_interaction(st: &ServerState, scope: StreamScope, ev: &PendingEvent) -> bool {
+    let StreamScope::Session {
+        session: target,
+        descendants,
+    } = scope
+    else {
+        return true;
+    };
+    let ev_s = match ev {
+        PendingEvent::PermissionRequested(v) => v.session,
+        PendingEvent::QuestionRequested(v) => Some(v.session),
+        PendingEvent::Resolved { session, .. } => *session,
+        PendingEvent::SessionGrantChanged(c) => Some(c.session),
+    };
+    let Some(mut cur) = ev_s else { return true };
+    if cur == target {
+        return true;
+    }
+    if !descendants {
+        return false;
+    }
+    for _ in 0..32 {
+        let Some(Some(parent)) = st.frames.resolve_parent(st, cur).await else {
+            return false;
         };
-        let wire = stream_event(&envelope).unwrap();
-        assert_eq!(wire.seq, 9);
-        assert_eq!(wire.session, session.to_string());
-        match wire.payload {
-            Some(pb::stream_event::Payload::ExtensionEvent(ext)) => {
-                assert_eq!(ext.session_id, session.to_string());
-                assert_eq!(ext.bundle, "hya/multi-agent");
-                assert_eq!(ext.kind, "member_spawned");
-                let payload = from_pb_value(ext.payload.as_ref().unwrap());
-                assert_eq!(payload["member"], serde_json::json!("m1"));
-            }
-            other => panic!("expected ExtensionEvent, got {other:?}"),
+        if parent == target {
+            return true;
         }
-
-        let mut projection = Projection::default();
-        projection.extensions.insert(
-            "hya/workflow".into(),
-            serde_json::json!({"selection": {"name": "plan"}}),
-        );
-        let info = session_info(&projection, 100, 200);
-        let extensions = from_struct(info.extensions.as_ref().unwrap());
-        assert_eq!(
-            extensions["hya/workflow"]["selection"]["name"],
-            serde_json::json!("plan")
-        );
+        cur = parent;
     }
+    false
+}
+fn notice_frame(session: &str, payload: P) -> pb::StreamFrame {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    let ev = pb::StreamEvent {
+        seq: 0,
+        session: session.to_owned(),
+        time_recorded: timestamp(ms),
+        payload: Some(payload),
+    };
+    pb::StreamFrame {
+        frame: Some(SF::Event(ev)),
+    }
+}
+fn resync_frame(last_seq: u64) -> pb::StreamFrame {
+    pb::StreamFrame {
+        frame: Some(SF::Resync(pb::ResyncFrame { last_seq })),
+    }
+}
+fn catalog_frame(v: &J) -> pb::StreamFrame {
+    let project_id = v["properties"]["projectId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    notice_frame("", P::CatalogUpdated(pb::CatalogUpdated { project_id }))
+}
+fn session_list_frame(n: SessionListNotice) -> pb::StreamFrame {
+    match n {
+        SessionListNotice::Busy { session, busy } => notice_frame(
+            &session.to_string(),
+            P::SessionUpdated(pb::SessionUpdated {
+                busy: Some(busy),
+                ..Default::default()
+            }),
+        ),
+        SessionListNotice::Deleted { session } => notice_frame(
+            &session.to_string(),
+            P::SessionDeleted(pb::SessionDeleted {}),
+        ),
+    }
+}
+fn interaction_frame(ev: PendingEvent) -> pb::StreamFrame {
+    let (session, payload) = match ev {
+        PendingEvent::PermissionRequested(v) => {
+            let i = pb::Interaction::from(v);
+            (
+                i.session.clone(),
+                P::PermissionRequested(pb::PermissionRequested {
+                    request: i.id.clone(),
+                    interaction: Some(i),
+                }),
+            )
+        }
+        PendingEvent::QuestionRequested(v) => {
+            let i = pb::Interaction::from(v);
+            (
+                i.session.clone(),
+                P::QuestionRequested(pb::QuestionRequested {
+                    request: i.id.clone(),
+                    interaction: Some(i),
+                }),
+            )
+        }
+        PendingEvent::SessionGrantChanged(e) => {
+            use pb::SessionGrantChange as G;
+            let change = enum_i32!(e.kind; GK::Created => G::Created, GK::Revoked => G::Revoked, GK::Exhausted => G::Exhausted, GK::Updated => G::Updated);
+            let grant = Some(super::extra::session_grant(e.session, e.id, e.grant));
+            (
+                e.session.to_string(),
+                P::SessionGrantChanged(pb::SessionGrantChanged { grant, change }),
+            )
+        }
+        PendingEvent::Resolved { session, id } => (
+            opt_str(session.as_ref()),
+            P::InteractionResolved(pb::InteractionResolved { request: id }),
+        ),
+    };
+    notice_frame(&session, payload)
 }

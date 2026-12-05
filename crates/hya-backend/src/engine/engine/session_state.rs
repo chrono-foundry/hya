@@ -1,92 +1,55 @@
 use std::path::PathBuf;
 
+use super::{AgentSpec, SessionEngine};
+use crate::core_kernel::CoreError;
 use hya_native_v3_wire::domain::{
     AgentName, Event, MessageId, ModelRef, PartId, ProjectId, Projection, SessionId, SessionKind,
 };
 
-use super::{AgentSpec, SessionEngine};
-use crate::core_kernel::CoreError;
+pub struct CreateSession {
+    pub parent: Option<SessionId>,
+    pub agent: AgentName,
+    pub model: ModelRef,
+    pub workdir: String,
+    pub project: Option<ProjectId>,
+    pub kind: SessionKind,
+}
+
+macro_rules! emit_events {
+    ($(pub async fn $fn:ident(&$self:ident, $s:ident: SessionId $(, $a:ident: $t:ty)*) $([$check:ident])? => $ev:expr;)*) => {
+        $(pub async fn $fn(&$self, $s: SessionId $(, $a: $t)*) -> Result<(), CoreError> {
+            $($self.$check($s).await?;)?
+            $self.emit($s, $ev).await
+        })*
+    };
+}
 
 impl SessionEngine {
-    /// Record an agent switch event for the session.
-    pub async fn switch_agent(
-        &self,
-        session: SessionId,
-        agent: AgentName,
-    ) -> Result<(), CoreError> {
-        self.ensure_external_turn_allowed(session).await?;
-        self.emit(session, Event::AgentSwitched { session, agent })
-            .await
+    emit_events! {
+        pub async fn switch_agent(&self, session: SessionId, agent: AgentName) [ensure_external_turn_allowed] => Event::AgentSwitched { session, agent };
+        pub async fn switch_model(&self, session: SessionId, model: ModelRef) [ensure_external_turn_allowed] => Event::ModelSwitched { session, model };
+        pub async fn set_title(&self, session: SessionId, title: String) => Event::SessionTitled { session, title };
+        pub async fn set_metadata(&self, session: SessionId, metadata: serde_json::Value) => Event::SessionMetadataSet { session, metadata };
+        pub async fn delete_part(&self, session: SessionId, message: MessageId, part: PartId) => Event::PartDeleted { session, message, part };
     }
-
-    /// Record a model switch event for the session.
-    pub async fn switch_model(&self, session: SessionId, model: ModelRef) -> Result<(), CoreError> {
-        self.ensure_external_turn_allowed(session).await?;
-        self.emit(session, Event::ModelSwitched { session, model })
-            .await
+    pub async fn sweep_idle_workspace_readers(&self) {
+        self.workspace_watches.sweep_idle_readers().await;
     }
-
-    /// Set the session title.
-    pub async fn set_title(&self, session: SessionId, title: String) -> Result<(), CoreError> {
-        self.emit(session, Event::SessionTitled { session, title })
-            .await
-    }
-
-    /// Discard `session`'s recorded initial context (`/reload-context`):
-    /// appends `InitialContextInvalidated`, so its next full-mode turn renders
-    /// the environment, `AGENTS.md` files, and directory skill index from
-    /// the files as they are then. Every round of a turn reads the recorded
-    /// text, so this is refused while one runs. Returns `false` without
-    /// appending when nothing is recorded yet (the first turn reads the
-    /// files anyway).
-    ///
-    /// # Errors
-    /// `CoreError::Invalid("session not found")` for an unknown session,
-    /// `CoreError::Invalid("session busy")` while a turn of it runs, plus
-    /// store failures.
     pub async fn refresh_initial_context(&self, session: SessionId) -> Result<bool, CoreError> {
-        let projection = self.read_projection_shared(session).await?;
-        if projection.session.id.is_none() {
+        let proj = self.read_projection_shared(session).await?;
+        if proj.session.id.is_none() {
             return Err(CoreError::Invalid("session not found".to_owned()));
         }
         if self.turn_active(session) {
             return Err(CoreError::Invalid("session busy".to_owned()));
         }
-        if projection.session.initial_context.is_none() {
+        if proj.session.initial_context.is_none() {
             return Ok(false);
         }
         self.emit(session, Event::InitialContextInvalidated { session })
             .await?;
         Ok(true)
     }
-
-    /// Set arbitrary session metadata key/value.
-    pub async fn set_metadata(
-        &self,
-        session: SessionId,
-        metadata: serde_json::Value,
-    ) -> Result<(), CoreError> {
-        self.emit(session, Event::SessionMetadataSet { session, metadata })
-            .await
-    }
-
-    /// Release idle workspace reader state during daemon maintenance.
-    pub async fn sweep_idle_workspace_readers(&self) {
-        self.workspace_watches.sweep_idle_readers().await;
-    }
-
-    /// Archive a root session: hide it from default session lists.
-    ///
-    /// Appends `SessionArchived` stamped with the current time and returns
-    /// `true`, or returns `false` without appending when the session is
-    /// already archived (the first stamp is kept). A running turn is not
-    /// cancelled; it finishes on the archived session. Archiving is the
-    /// session-close signal, so it notifies the `session.end` hook
-    /// best-effort.
-    ///
-    /// # Errors
-    /// `CoreError::Invalid` for an unknown session (`"session not found"`) or
-    /// a subagent child session, plus store failures.
     pub async fn archive_session(&self, session: SessionId) -> Result<bool, CoreError> {
         if !self.set_session_archived(session, true).await? {
             return Ok(false);
@@ -95,23 +58,12 @@ impl SessionEngine {
         self.session_permissions.grants.remove(&[session]);
         self.fenced_sidecars.close_session(session).await;
         if self.turn_active(session) {
-            // The running turn still reads the session's captured bundle
-            // hooks and channel policy: fire `session.end` without the
-            // teardown that drops them.
             self.notify_session_end_keeping_state(session).await;
         } else {
             self.notify_session_lifecycle(session, false).await;
         }
         Ok(true)
     }
-
-    /// Unarchive a session; returns whether `SessionUnarchived` was
-    /// appended (`false` when it was not archived, including every subagent
-    /// child). Notifies the `session.start` hook best-effort when it was.
-    ///
-    /// # Errors
-    /// `CoreError::Invalid("session not found")` for an unknown session, plus
-    /// store failures.
     pub async fn unarchive_session(&self, session: SessionId) -> Result<bool, CoreError> {
         let changed = self.set_session_archived(session, false).await?;
         if changed {
@@ -119,132 +71,62 @@ impl SessionEngine {
         }
         Ok(changed)
     }
-
-    /// Mark a root session ephemeral (`true`: the server deletes it once
-    /// it is still unused and no client watches it) or keep it (`false`).
-    /// Appends `SessionEphemeralSet` only when the mark changes; returns
-    /// whether it did. Marking a subagent child, or a session that is already
-    /// used (a message, a title, archived), ephemeral is a no-op: only unused
-    /// root sessions are ephemeral.
-    ///
-    /// # Errors
-    /// `CoreError::Invalid("session not found")` for an unknown session, plus
-    /// store failures.
     pub async fn set_session_ephemeral(
         &self,
         session: SessionId,
         ephemeral: bool,
     ) -> Result<bool, CoreError> {
-        let projection = self.read_projection_shared(session).await?;
-        if projection.session.id.is_none() {
+        let proj = self.read_projection_shared(session).await?;
+        if proj.session.id.is_none() {
             return Err(CoreError::Invalid("session not found".to_owned()));
         }
-        let used = !projection.session.messages.is_empty()
-            || projection.session.revert.is_some()
-            || projection.session.title.is_some()
-            || projection.session.archived.is_some();
-        if projection.session.ephemeral == ephemeral
-            || (ephemeral && (used || projection.session.parent.is_some()))
-        {
+        let s = &proj.session;
+        let used = !s.messages.is_empty()
+            || s.revert.is_some()
+            || s.title.is_some()
+            || s.archived.is_some();
+        if s.ephemeral == ephemeral || (ephemeral && (used || s.parent.is_some())) {
             return Ok(false);
         }
         self.emit(session, Event::SessionEphemeralSet { session, ephemeral })
             .await?;
         Ok(true)
     }
-
     async fn set_session_archived(
         &self,
         session: SessionId,
         archived: bool,
     ) -> Result<bool, CoreError> {
-        let projection = self.read_projection_shared(session).await?;
+        let proj = self.read_projection_shared(session).await?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-            });
-        let event = hya_native_v3_wire::domain::session_archive_event(&projection, archived, now)
-            .map_err(|error| CoreError::Invalid(error.to_string()))?;
-        match event {
-            Some(event) => {
-                self.emit(session, event).await?;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let Some(ev) = hya_native_v3_wire::domain::session_archive_event(&proj, archived, now)
+            .map_err(|e| CoreError::Invalid(e.to_string()))?
+        else {
+            return Ok(false);
+        };
+        self.emit(session, ev).await?;
+        Ok(true)
     }
-
-    /// Delete a part within a message.
-    pub async fn delete_part(
-        &self,
-        session: SessionId,
-        message: MessageId,
-        part: PartId,
-    ) -> Result<(), CoreError> {
-        self.emit(
-            session,
-            Event::PartDeleted {
-                session,
-                message,
-                part,
-            },
-        )
-        .await
-    }
-}
-
-/// Parameters for creating a new session event log.
-pub struct CreateSession {
-    /// Parent session for subagents; `None` for a root/interactive session.
-    pub parent: Option<SessionId>,
-    /// Agent name recorded on `SessionCreated`.
-    pub agent: AgentName,
-    /// Initial model for the session.
-    pub model: ModelRef,
-    /// Working directory string stored on the session.
-    pub workdir: String,
-    /// Project the root session belongs to (ADR-0024). Ignored for a
-    /// subagent session, which always carries its parent's Project.
-    pub project: Option<ProjectId>,
-    /// Kind of the root session (ADR-0024). Ignored for a subagent session,
-    /// which always carries its parent's kind. A temporary session never
-    /// belongs to a Project.
-    pub kind: SessionKind,
-}
-
-impl SessionEngine {
-    /// Walk the `SessionCreated{parent}` chain to the top ancestor, returning the
-    /// root session and this session's depth (0 = no parent / interactive lead,
-    /// 1 = a direct subagent, and so on). Depth is derived from the replayed
-    /// projection so there is no separate stored value that can drift. Bounded by a
-    /// generous iteration cap as a cycle/runaway guard.
     pub(crate) async fn session_lineage(
         &self,
         session: SessionId,
     ) -> Result<(SessionId, u32), CoreError> {
-        let mut current = session;
-        let mut depth = 0u32;
+        let (mut cur, mut depth) = (session, 0u32);
         for _ in 0..1024 {
-            let parent = self
+            let Some(p) = self
                 .store
-                .with_projection(current, |projection| projection.session.parent)
-                .await?;
-            match parent {
-                Some(parent) => {
-                    current = parent;
-                    depth = depth.saturating_add(1);
-                }
-                None => break,
-            }
+                .with_projection(cur, |p| p.session.parent)
+                .await?
+            else {
+                break;
+            };
+            cur = p;
+            depth = depth.saturating_add(1);
         }
-        Ok((current, depth))
+        Ok((cur, depth))
     }
-
-    /// Project and kind recorded on a new session's `SessionCreated`
-    /// (ADR-0024): a subagent session carries its parent's, whatever the
-    /// spec says; a root session records the spec's own. A temporary root
-    /// session naming a Project is refused.
     async fn session_project(
         &self,
         spec: &CreateSession,
@@ -259,36 +141,12 @@ impl SessionEngine {
         };
         Ok(self
             .store
-            .with_projection(parent, |projection| {
-                (projection.session.project, projection.session.kind)
-            })
+            .with_projection(parent, |p| (p.session.project, p.session.kind))
             .await?)
     }
-
-    /// Create a new session id and append `SessionCreated`.
-    ///
-    /// # Errors
-    /// Returns store/append failures.
     pub async fn create(&self, spec: CreateSession) -> Result<SessionId, CoreError> {
-        self.create_with_id(None, spec).await
+        self.create_with_options(None, spec, None, false).await
     }
-
-    /// Create or re-open a session with an optional fixed id (idempotent if log non-empty).
-    ///
-    /// # Errors
-    /// Returns store/append failures.
-    pub(crate) async fn create_with_id(
-        &self,
-        id: Option<SessionId>,
-        spec: CreateSession,
-    ) -> Result<SessionId, CoreError> {
-        self.create_with_options(id, spec, None, false).await
-    }
-
-    /// Create a session, recording optional root-session state in the creation batch.
-    ///
-    /// # Errors
-    /// Returns store, scope validation, or append failures.
     pub async fn create_with_options(
         &self,
         id: Option<SessionId>,
@@ -307,26 +165,20 @@ impl SessionEngine {
         if self
             .catalog_refresh
             .as_ref()
-            .is_some_and(|refresh| refresh.enforces_project_trust())
+            .is_some_and(|r| r.enforces_project_trust())
         {
             let roots = match project {
-                Some(project) => self
+                Some(p) => self
                     .store
-                    .get_project(project)
+                    .get_project(p)
                     .await?
-                    .map(|project| {
-                        project
-                            .roots
-                            .into_iter()
-                            .map(PathBuf::from)
-                            .collect::<Vec<_>>()
-                    })
+                    .map(|p| p.roots.into_iter().map(PathBuf::from).collect())
                     .unwrap_or_default(),
                 None => Vec::new(),
             };
             self.validate_scope_trust(&workdir, &roots)?;
         }
-        let mut initial_events = vec![Event::SessionCreated {
+        let mut events = vec![Event::SessionCreated {
             session: id,
             parent: spec.parent,
             agent: spec.agent,
@@ -337,21 +189,21 @@ impl SessionEngine {
         }];
         if is_root {
             if let Some(metadata) = initial_metadata {
-                initial_events.push(Event::SessionMetadataSet {
+                events.push(Event::SessionMetadataSet {
                     session: id,
                     metadata,
                 });
             }
             if ephemeral {
-                initial_events.push(Event::SessionEphemeralSet {
+                events.push(Event::SessionEphemeralSet {
                     session: id,
                     ephemeral: true,
                 });
             }
         }
-        self.emit_batch_for_actor(None, id, initial_events).await?;
+        self.emit_batch_for_actor(None, id, events).await?;
         let root = match spec.parent {
-            Some(parent) => self.bundle_root(parent).await?,
+            Some(p) => self.bundle_root(p).await?,
             None => id,
         };
         self.turn_gate.bundle_sessions.register(id, root);
@@ -368,64 +220,42 @@ impl SessionEngine {
                         .await;
                 }
                 Err(error) => {
-                    tracing::warn!(session = %id, %error, "session.start bundle hook binding failed");
+                    tracing::warn!(session = %id, %error, "session.start bundle hook binding failed")
                 }
             }
         }
         self.idle_hooks(id).session_start(id).await;
         Ok(id)
     }
-
-    /// Let the `session.close.before` hooks refuse deleting a child session
-    /// before any of its work is cancelled; [`Self::delete_session`] runs
-    /// them for every session it deletes.
-    ///
-    /// # Errors
-    /// [`CoreError::Invalid`] with the refusing hook's reason; store failures.
     pub async fn ensure_session_delete_allowed(&self, session: SessionId) -> Result<(), CoreError> {
-        let (_, depth) = self.session_lineage(session).await?;
-        if depth == 0 {
+        if self.session_lineage(session).await?.1 == 0 {
             return Ok(());
         }
         self.before_session_close(session).await
     }
-
-    /// Run the `session.close.before` hooks for deleting `session`'s tree.
-    ///
-    /// # Errors
-    /// [`CoreError::Invalid`] with the refusing hook's reason.
     async fn before_session_close(&self, session: SessionId) -> Result<(), CoreError> {
-        let Some(hooks) = self.session_hook_dispatcher(session) else {
+        let Some(h) = self.session_hook_dispatcher(session) else {
             return Ok(());
         };
-        hooks
-            .session_close(crate::engine::hooks::NativeSessionCloseInput { session })
+        h.session_close(crate::engine::hooks::NativeSessionCloseInput { session })
             .await
-            .map_err(|error| CoreError::Invalid(error.to_string()))
+            .map_err(|e| CoreError::Invalid(e.to_string()))
     }
-
-    /// Delete a session log from the store and sweep transient/staged state for
-    /// the deleted session tree.
-    ///
-    /// # Errors
-    /// Returns store failures.
     pub async fn delete_session(&self, session: SessionId) -> Result<bool, CoreError> {
         self.before_session_close(session).await?;
-        let (deleted, removed_sessions) = self.store.delete_session_tree(session).await?;
-        for &removed in &removed_sessions {
-            self.fenced_sidecars.close_session(removed).await;
+        let (deleted, removed) = self.store.delete_session_tree(session).await?;
+        for &r in &removed {
+            self.fenced_sidecars.close_session(r).await;
         }
-        self.forget_deleted_session_scopes(&removed_sessions);
-        self.workspace_watches
-            .remove_sessions(&removed_sessions)
-            .await;
-        self.session_permissions.remove(&removed_sessions);
-        super::host_runtime::sweep_transient(&self.transient_state, &removed_sessions);
-        super::host_runtime::sweep_staged(&self.staged_events, &removed_sessions);
+        self.forget_deleted_session_scopes(&removed);
+        self.workspace_watches.remove_sessions(&removed).await;
+        self.session_permissions.remove(&removed);
+        super::host_runtime::sweep_transient(&self.transient_state, &removed);
+        super::host_runtime::sweep_staged(&self.staged_events, &removed);
         self.tool_completion
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|session, _| !removed_sessions.contains(session));
+            .retain(|s, _| !removed.contains(s));
         if deleted {
             self.notify_session_lifecycle(session, false).await;
         }
@@ -433,21 +263,9 @@ impl SessionEngine {
     }
 }
 
-pub(crate) fn projection_workdir(projection: &Projection) -> Option<PathBuf> {
-    projection.session.workdir.as_ref().map(PathBuf::from)
+pub(crate) fn projection_workdir(p: &Projection) -> Option<PathBuf> {
+    p.session.workdir.as_ref().map(PathBuf::from)
 }
-
-/// The session's recorded workdir.
-///
-/// Every `SessionCreated` carries a workdir, so a projection of an existing
-/// session always has one. `agent.workdir` is reached only for a projection
-/// with no session at all (callers reject those first); it is the turn's
-/// AgentSpec, never a process working directory (ADR-0024).
-pub(crate) fn session_workdir(agent: &AgentSpec, projection: &Projection) -> PathBuf {
-    projection
-        .session
-        .workdir
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| agent.workdir.clone())
+pub(crate) fn session_workdir(agent: &AgentSpec, p: &Projection) -> PathBuf {
+    projection_workdir(p).unwrap_or_else(|| agent.workdir.clone())
 }

@@ -366,7 +366,7 @@ async fn router_and_fake_provider_routing_capabilities_preflight_and_no_failover
 
 #[test]
 fn openai_chat_meets_the_canonical_decoding_contract() {
-    hya_e2e::provider_test_support::assert_canonical_text_tool_usage(
+    crate::provider::helpers::assert_canonical_text_tool_usage(
         &OpenAiChatProtocol,
         &[
             r#"{"choices":[{"delta":{"content":"Hello "},"finish_reason":null}]}"#,
@@ -392,10 +392,7 @@ fn openai_chat_meets_the_canonical_decoding_contract() {
             reasoning_unknown: false,
         },
     );
-}
 
-#[test]
-fn chat_and_fake_agree_on_canonical_text_tool_and_usage_decoding() {
     // Canonical text shape agreement between OpenAI Chat and Fake.
     let openai_text = decode_with(
         &OpenAiChatProtocol,
@@ -630,10 +627,7 @@ fn openai_chat_reasoning_content_decoding_replay_and_deepseek_empty_padding() {
             .get("reasoning_content")
             .is_none()
     );
-}
 
-#[test]
-fn openai_chat_upstream_call_id_and_foreign_state_stripping() {
     // OpenAI Chat captures upstream `id` and `extra_content.google.thought_signature`.
     let chat_events = decode_with(
         &OpenAiChatProtocol,
@@ -694,10 +688,7 @@ fn openai_chat_upstream_call_id_and_foreign_state_stripping() {
             .get("extra_content")
             .is_none()
     );
-}
 
-#[test]
-fn chat_completions_encodes_kimi_k3_max_effort() {
     for (model, effort, expected) in [
         ("moonshotai/Kimi-K3", ReasoningEffort::Max, "max"),
         ("kimi-k3", ReasoningEffort::XHigh, "max"),
@@ -964,10 +955,7 @@ fn chat_compat_uses_declarative_wire_fields() {
     assert_eq!(body["max_completion_tokens"], 256);
     assert!(body.get("max_tokens").is_none());
     assert!(body.get("stream_options").is_none());
-}
 
-#[test]
-fn chat_decodes_escaped_deltas_and_keeps_first_choice_and_usage() {
     let events = decode_with(
         &OpenAiChatProtocol,
         &[
@@ -1043,11 +1031,6 @@ fn chat_retains_permissive_shapes_and_reports_malformed_json() {
         .push(r#"{"choices":[{"delta":{"content":"first","content":"last"}}]}"#)
         .unwrap();
     assert_eq!(summarize(&events), ["text_start", "text_delta:last"]);
-}
-
-#[test]
-fn chat_preserves_serde_raw_value_wrapper_semantics() {
-    use hya_backend::provider::{Decoder as _, OpenAiChatDecoder, ProviderError};
 
     let mut decoder = OpenAiChatDecoder::new(SessionId::new(), MessageId::new());
     let invalid =

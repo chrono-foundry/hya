@@ -20,7 +20,6 @@ where
     serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap()
 }
 
-#[test]
 fn request_response_notification_roundtrip() {
     let req = JsonRpcRequest::new(
         7,
@@ -44,7 +43,6 @@ fn request_response_notification_roundtrip() {
     assert_eq!(note, reparse(&note));
 }
 
-#[test]
 fn frame_parse_classifies_by_shape() {
     assert!(matches!(
         Frame::parse(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap(),
@@ -62,7 +60,6 @@ fn frame_parse_classifies_by_shape() {
     assert!(Frame::parse(r#"{"jsonrpc":"2.0"}"#).is_err());
 }
 
-#[test]
 fn parse_rejects_non_jsonrpc_2_frames() {
     let frames = [
         r#"{"jsonrpc":"1.0","id":1,"method":"initialize","params":{}}"#,
@@ -75,7 +72,6 @@ fn parse_rejects_non_jsonrpc_2_frames() {
     }
 }
 
-#[test]
 fn parse_rejects_response_with_result_and_error() {
     assert!(Frame::parse(
         r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true},"error":{"code":-32600,"message":"invalid request"}}"#
@@ -83,7 +79,6 @@ fn parse_rejects_response_with_result_and_error() {
     .is_err());
 }
 
-#[test]
 fn hook_name_uses_dotted_wire_form() {
     assert_eq!(
         serde_json::to_string(&HookName::ToolExecuteBefore).unwrap(),
@@ -100,7 +95,6 @@ fn hook_name_uses_dotted_wire_form() {
     );
 }
 
-#[test]
 fn tool_info_wire_key_is_camel_case() {
     let info = ToolInfo {
         effects: Some(hya_backend::tool::effects::EffectSelector {
@@ -122,7 +116,6 @@ fn tool_info_wire_key_is_camel_case() {
     assert_eq!(info, reparse(&info));
 }
 
-#[test]
 fn initialize_result_roundtrip() {
     let init = InitializeResult {
         protocol_version: 1,
@@ -162,7 +155,6 @@ fn initialize_result_roundtrip() {
     );
 }
 
-#[test]
 fn initialize_result_roundtrips_skill_contribution() {
     let init = InitializeResult {
         protocol_version: 1,
@@ -202,7 +194,6 @@ fn initialize_result_roundtrips_skill_contribution() {
     assert!(decoded.contributions.skills.is_empty());
 }
 
-#[test]
 fn contribution_validation_rejects_malformed_and_duplicate_declarations() {
     let duplicate = PluginContributionSet {
         skills: vec![
@@ -265,7 +256,6 @@ fn contribution_validation_rejects_malformed_and_duplicate_declarations() {
     assert!(serde_json::from_value::<InitializeResult>(unknown).is_err());
 }
 
-#[test]
 fn tool_call_roundtrip() {
     let params = ToolCallParams {
         tool: "remember".into(),
@@ -284,7 +274,6 @@ fn tool_call_roundtrip() {
     assert_eq!(reply, reparse(&reply));
 }
 
-#[test]
 fn event_notification_roundtrip() {
     let params = EventNotificationParams {
         envelope: Envelope {
@@ -302,7 +291,6 @@ fn event_notification_roundtrip() {
     assert_eq!(params, reparse(&params));
 }
 
-#[test]
 fn hook_registration_contains_only_a_name() {
     let hook = HookRegistration {
         scope: Default::default(),
@@ -325,4 +313,24 @@ fn hook_registration_contains_only_a_name() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn protocol_frames_and_messages_roundtrip() {
+    request_response_notification_roundtrip();
+    frame_parse_classifies_by_shape();
+    parse_rejects_non_jsonrpc_2_frames();
+    parse_rejects_response_with_result_and_error();
+    hook_name_uses_dotted_wire_form();
+    tool_info_wire_key_is_camel_case();
+    tool_call_roundtrip();
+    event_notification_roundtrip();
+    hook_registration_contains_only_a_name();
+}
+
+#[test]
+fn initialize_and_contribution_validation() {
+    initialize_result_roundtrip();
+    initialize_result_roundtrips_skill_contribution();
+    contribution_validation_rejects_malformed_and_duplicate_declarations();
 }

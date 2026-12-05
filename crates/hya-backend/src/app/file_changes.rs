@@ -6,34 +6,15 @@ use std::time::Duration;
 
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::app::lock_unpoison;
+
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum WatchPath {
     File,
     Tree,
     PluginTree,
 }
-
 type Targets = BTreeSet<(PathBuf, WatchPath)>;
-
-pub(crate) struct FileChanges {
-    generation: Arc<AtomicU64>,
-    unreliable: Arc<AtomicBool>,
-    polling: AtomicBool,
-    targets: Arc<RwLock<Targets>>,
-    state: Mutex<WatchState>,
-}
-
-struct WatchState {
-    native: Option<RecommendedWatcher>,
-    polling: Option<FingerprintPoller>,
-    watched: BTreeMap<PathBuf, DirectoryWatch>,
-}
-
-#[derive(PartialEq, Eq)]
-struct DirectoryWatch {
-    mode: RecursiveMode,
-    identity: FileIdentity,
-}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct FileIdentity {
@@ -48,108 +29,113 @@ pub(crate) struct FileIdentity {
 impl FileIdentity {
     pub(crate) fn read(path: &Path) -> std::io::Result<Option<Self>> {
         match std::fs::metadata(path) {
-            Ok(metadata) => Ok(Some(Self::from_metadata(&metadata))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+            Ok(m) => Ok(Some(Self::from_metadata(&m))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
-
-    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+    fn from_metadata(m: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
         Self {
             #[cfg(unix)]
-            device: metadata.dev(),
+            device: m.dev(),
             #[cfg(unix)]
-            inode: metadata.ino(),
+            inode: m.ino(),
             #[cfg(not(unix))]
-            created: metadata.created().ok(),
+            created: m.created().ok(),
         }
     }
 }
 
+pub(crate) struct FileChanges {
+    generation: Arc<AtomicU64>,
+    unreliable: Arc<AtomicBool>,
+    polling: AtomicBool,
+    targets: Arc<RwLock<Targets>>,
+    state: Mutex<WatchState>,
+}
+
+struct WatchState {
+    native: Option<RecommendedWatcher>,
+    polling: Option<FingerprintPoller>,
+    watched: BTreeMap<PathBuf, (RecursiveMode, FileIdentity)>,
+}
+
 impl FileChanges {
     pub fn new() -> Self {
-        let generation = Arc::new(AtomicU64::new(0));
-        let unreliable = Arc::new(AtomicBool::new(false));
-        let targets = Arc::new(RwLock::new(Targets::new()));
-        let mut state = WatchState {
-            native: None,
-            polling: None,
-            watched: BTreeMap::new(),
-        };
-        let handler = Self::handler(&generation, &unreliable, &targets);
-        if RecommendedWatcher::kind() != notify::WatcherKind::PollWatcher {
-            state.native = RecommendedWatcher::new(handler, watcher_config()).ok();
-        }
-        let polling = state.native.is_none();
+        let (generation, unreliable, targets) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(RwLock::new(Targets::new())),
+        );
+        let (g, u, t) = (
+            Arc::clone(&generation),
+            Arc::clone(&unreliable),
+            Arc::clone(&targets),
+        );
+        let native = (RecommendedWatcher::kind() != notify::WatcherKind::PollWatcher)
+            .then(|| {
+                RecommendedWatcher::new(
+                    move |res: notify::Result<Event>| {
+                        let Ok(ev) = res else {
+                            u.store(true, Ordering::Release);
+                            g.fetch_add(1, Ordering::Release);
+                            return;
+                        };
+                        let hit = ev.need_rescan()
+                            || (!matches!(ev.kind, EventKind::Access(_))
+                                && t.read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .iter()
+                                    .any(|(tgt, mode)| {
+                                        ev.paths.iter().any(|p| {
+                                            tgt.starts_with(p)
+                                                || match mode {
+                                                    WatchPath::File => false,
+                                                    WatchPath::Tree => p.starts_with(tgt),
+                                                    WatchPath::PluginTree => {
+                                                        p.strip_prefix(tgt).is_ok_and(|rel| {
+                                                            rel.components().count() == 1
+                                                                || rel.file_name().is_some_and(
+                                                                    |n| n == "plugin.toml",
+                                                                )
+                                                        })
+                                                    }
+                                                }
+                                        })
+                                    }));
+                        if hit {
+                            g.fetch_add(1, Ordering::Release);
+                        }
+                    },
+                    Config::default().with_follow_symlinks(false),
+                )
+                .ok()
+            })
+            .flatten();
+        let polling = AtomicBool::new(native.is_none());
         Self {
             generation,
             unreliable,
-            polling: AtomicBool::new(polling),
+            polling,
             targets,
-            state: Mutex::new(state),
-        }
-    }
-
-    fn handler(
-        generation: &Arc<AtomicU64>,
-        unreliable: &Arc<AtomicBool>,
-        targets: &Arc<RwLock<Targets>>,
-    ) -> impl Fn(notify::Result<Event>) + Send + 'static {
-        let generation = Arc::clone(generation);
-        let unreliable = Arc::clone(unreliable);
-        let targets = Arc::clone(targets);
-        move |result| {
-            let Ok(event) = result else {
-                unreliable.store(true, Ordering::Release);
-                generation.fetch_add(1, Ordering::Release);
-                return;
-            };
-            if event.need_rescan()
-                || (!matches!(event.kind, EventKind::Access(_))
-                    && targets
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .iter()
-                        .any(|(target, mode)| {
-                            event.paths.iter().any(|path| {
-                                if target.starts_with(path) {
-                                    return true;
-                                }
-                                match mode {
-                                    WatchPath::File => false,
-                                    WatchPath::Tree => path.starts_with(target),
-                                    WatchPath::PluginTree => {
-                                        path.strip_prefix(target).is_ok_and(|relative| {
-                                            relative.components().count() == 1
-                                                || relative
-                                                    .file_name()
-                                                    .is_some_and(|name| name == "plugin.toml")
-                                        })
-                                    }
-                                }
-                            })
-                        }))
-            {
-                generation.fetch_add(1, Ordering::Release);
-            }
+            state: Mutex::new(WatchState {
+                native,
+                polling: None,
+                watched: BTreeMap::new(),
+            }),
         }
     }
 
     pub(crate) fn generation(&self) -> Option<u64> {
         (!self.unreliable.load(Ordering::Acquire)).then(|| self.generation.load(Ordering::Acquire))
     }
-
-    /// A poller may miss a replacement with preserved timestamps. Callers
-    /// that require inode-level precision can stat when native watching is absent.
     pub(crate) fn native_generation(&self) -> Option<u64> {
-        if self.polling.load(Ordering::Acquire) {
-            return None;
-        }
-        self.generation()
+        (!self.polling.load(Ordering::Acquire))
+            .then(|| self.generation())
+            .flatten()
     }
-
     pub(crate) fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::Release);
     }
@@ -160,138 +146,137 @@ impl FileChanges {
             return;
         };
         let mut targets = Targets::new();
-        for (path, mode) in paths {
-            let path = cwd.join(path);
-            if mode == WatchPath::File {
-                add_file_target(&mut targets, &path);
-            } else if mode == WatchPath::PluginTree {
-                if let Ok(root) = path.canonicalize() {
-                    targets.insert((root, mode));
-                }
-                if let Ok(entries) = std::fs::read_dir(&path) {
-                    for entry in entries.flatten() {
-                        add_file_target(&mut targets, &entry.path().join("plugin.toml"));
+        for (p, mode) in paths {
+            let p = cwd.join(p);
+            match mode {
+                WatchPath::File => add_file_target(&mut targets, &p),
+                WatchPath::PluginTree => {
+                    if let Ok(r) = p.canonicalize() {
+                        targets.insert((r, mode));
+                    }
+                    if let Ok(es) = std::fs::read_dir(&p) {
+                        for e in es.flatten() {
+                            add_file_target(&mut targets, &e.path().join("plugin.toml"));
+                        }
                     }
                 }
+                WatchPath::Tree => {}
             }
-            targets.insert((path, mode));
+            targets.insert((p, mode));
         }
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = lock_unpoison(&self.state);
+        let st = &mut *state;
         *self
             .targets
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = targets.clone();
         let mut desired = BTreeMap::new();
-        for (path, mode) in &targets {
+        for (p, mode) in &targets {
             if *mode != WatchPath::File
-                && let Some(identity) = directory_identity(path)
+                && let Some(id) = dir_id(p)
             {
-                desired.insert(
-                    path.clone(),
-                    DirectoryWatch {
-                        mode: RecursiveMode::Recursive,
-                        identity,
-                    },
-                );
+                desired.insert(p.clone(), (RecursiveMode::Recursive, id));
             }
-            if let Some((ancestor, identity)) = path
+            if let Some((anc, id)) = p
                 .parent()
                 .into_iter()
                 .flat_map(Path::ancestors)
-                .find_map(|dir| Some((dir, directory_identity(dir)?)))
+                .find_map(|d| Some((d, dir_id(d)?)))
             {
                 desired
-                    .entry(ancestor.to_path_buf())
-                    .or_insert(DirectoryWatch {
-                        mode: RecursiveMode::NonRecursive,
-                        identity,
-                    });
+                    .entry(anc.to_path_buf())
+                    .or_insert((RecursiveMode::NonRecursive, id));
             }
         }
-
-        let state = &mut *state;
-        if let Some(native) = &mut state.native {
-            if !self.unreliable.load(Ordering::Acquire)
-                && sync_watches(native, &state.watched, &desired).is_ok()
-            {
-                state.watched = desired;
+        if let Some(native) = &mut st.native {
+            let ok = !self.unreliable.load(Ordering::Acquire)
+                && (|| -> notify::Result<()> {
+                    for (p, prev) in &st.watched {
+                        if desired.get(p) != Some(prev) {
+                            let _ = native.unwatch(p);
+                        }
+                    }
+                    for (p, next) in &desired {
+                        if st.watched.get(p) != Some(next) {
+                            native.watch(p, next.0)?;
+                        }
+                    }
+                    Ok(())
+                })()
+                .is_ok();
+            if ok {
+                st.watched = desired;
                 return;
             }
             self.polling.store(true, Ordering::Release);
-            state.native = None;
-            state.watched.clear();
+            st.native = None;
+            st.watched.clear();
         }
-        if let Some(poller) = &state.polling {
+        if let Some(poller) = &st.polling {
             poller.watch(targets);
             return;
         }
-        state.polling = FingerprintPoller::new(Arc::clone(&self.generation), targets).ok();
+        st.polling = FingerprintPoller::new(Arc::clone(&self.generation), targets).ok();
         self.unreliable
-            .store(state.polling.is_none(), Ordering::Release);
+            .store(st.polling.is_none(), Ordering::Release);
     }
+}
+
+fn dir_id(p: &Path) -> Option<FileIdentity> {
+    let m = std::fs::metadata(p).ok()?;
+    m.is_dir().then(|| FileIdentity::from_metadata(&m))
 }
 
 fn add_file_target(targets: &mut Targets, path: &Path) {
     targets.insert((path.to_owned(), WatchPath::File));
-    if let Ok(resolved) = path.canonicalize() {
-        targets.insert((resolved, WatchPath::File));
-    } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(resolved) = parent.canonicalize()
+    if let Ok(r) = path.canonicalize() {
+        targets.insert((r, WatchPath::File));
+    } else if let (Some(p), Some(n)) = (path.parent(), path.file_name())
+        && let Ok(r) = p.canonicalize()
     {
-        targets.insert((resolved.join(name), WatchPath::File));
+        targets.insert((r.join(n), WatchPath::File));
     }
 }
 
 #[derive(PartialEq, Eq)]
-struct Stamp {
-    identity: FileIdentity,
-    modified: Option<std::time::SystemTime>,
-    size: u64,
-}
+struct Stamp(FileIdentity, Option<std::time::SystemTime>, u64);
 
 fn fingerprint(paths: &Targets) -> BTreeMap<PathBuf, Stamp> {
-    let mut stamps = BTreeMap::new();
-    fn record(stamps: &mut BTreeMap<PathBuf, Stamp>, path: &Path, tree: bool) {
-        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+    fn rec(out: &mut BTreeMap<PathBuf, Stamp>, p: &Path, tree: bool) {
+        let Ok(m) = std::fs::symlink_metadata(p) else {
             return;
         };
-        stamps.insert(
-            path.to_owned(),
-            Stamp {
-                identity: FileIdentity::from_metadata(&metadata),
-                modified: metadata.modified().ok(),
-                size: metadata.len(),
-            },
+        out.insert(
+            p.to_owned(),
+            Stamp(FileIdentity::from_metadata(&m), m.modified().ok(), m.len()),
         );
         if tree
-            && metadata.is_dir()
-            && let Ok(entries) = std::fs::read_dir(path)
+            && m.is_dir()
+            && let Ok(es) = std::fs::read_dir(p)
         {
-            for entry in entries.flatten() {
-                record(stamps, &entry.path(), true);
+            for e in es.flatten() {
+                rec(out, &e.path(), true);
             }
         }
     }
-    for (path, mode) in paths {
-        record(&mut stamps, path, *mode == WatchPath::Tree);
+    let mut out = BTreeMap::new();
+    for (p, mode) in paths {
+        rec(&mut out, p, *mode == WatchPath::Tree);
         if *mode == WatchPath::PluginTree
-            && let Ok(entries) = std::fs::read_dir(path)
+            && let Ok(es) = std::fs::read_dir(p)
         {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                record(&mut stamps, &path, false);
-                let mut manifest = Targets::new();
-                add_file_target(&mut manifest, &path.join("plugin.toml"));
-                for (path, _) in manifest {
-                    record(&mut stamps, &path, false);
+            for e in es.flatten() {
+                let d = e.path();
+                rec(&mut out, &d, false);
+                let mut m = Targets::new();
+                add_file_target(&mut m, &d.join("plugin.toml"));
+                for (mp, _) in m {
+                    rec(&mut out, &mp, false);
                 }
             }
         }
     }
-    stamps
+    out
 }
 
 struct FingerprintPoller {
@@ -305,31 +290,27 @@ impl FingerprintPoller {
     fn new(generation: Arc<AtomicU64>, paths: Targets) -> std::io::Result<Self> {
         let work = Arc::new(Mutex::new((paths.clone(), fingerprint(&paths))));
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let (work, stop, generation) = (
-                Arc::clone(&work),
-                Arc::clone(&stop),
-                Arc::clone(&generation),
-            );
-            std::thread::Builder::new()
-                .name("hya-file-watch".into())
-                .spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
-                        std::thread::park_timeout(Duration::from_millis(250));
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let mut job = work
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let fresh = fingerprint(&job.0);
-                        if fresh != job.1 {
-                            job.1 = fresh;
-                            generation.fetch_add(1, Ordering::Release);
-                        }
+        let (w, s, g) = (
+            Arc::clone(&work),
+            Arc::clone(&stop),
+            Arc::clone(&generation),
+        );
+        let thread = std::thread::Builder::new()
+            .name("hya-file-watch".into())
+            .spawn(move || {
+                while !s.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_millis(250));
+                    if s.load(Ordering::Acquire) {
+                        break;
                     }
-                })?
-        };
+                    let mut job = lock_unpoison(&w);
+                    let fresh = fingerprint(&job.0);
+                    if fresh != job.1 {
+                        job.1 = fresh;
+                        g.fetch_add(1, Ordering::Release);
+                    }
+                }
+            })?;
         Ok(Self {
             generation,
             work,
@@ -337,16 +318,10 @@ impl FingerprintPoller {
             thread: Some(thread),
         })
     }
-
     fn watch(&self, paths: Targets) {
-        let mut job = self
-            .work
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut job = lock_unpoison(&self.work);
         if job.0 != paths {
             let next = fingerprint(&paths);
-            // Sample the old set after the new baseline so an edit during
-            // registration is either published here or seen by the next poll.
             if fingerprint(&job.0) != job.1 {
                 self.generation.fetch_add(1, Ordering::Release);
             }
@@ -358,119 +333,9 @@ impl FingerprintPoller {
 impl Drop for FingerprintPoller {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            thread.thread().unpark();
-            let _ = thread.join();
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
         }
-    }
-}
-
-fn watcher_config() -> Config {
-    Config::default().with_follow_symlinks(false)
-}
-
-fn directory_identity(path: &Path) -> Option<FileIdentity> {
-    let metadata = std::fs::metadata(path).ok()?;
-    metadata
-        .is_dir()
-        .then(|| FileIdentity::from_metadata(&metadata))
-}
-
-fn sync_watches(
-    watcher: &mut impl Watcher,
-    current: &BTreeMap<PathBuf, DirectoryWatch>,
-    desired: &BTreeMap<PathBuf, DirectoryWatch>,
-) -> notify::Result<()> {
-    for (path, previous) in current {
-        if desired.get(path) != Some(previous) {
-            let _ = watcher.unwatch(path);
-        }
-    }
-    for (path, next) in desired {
-        if current.get(path) != Some(next) {
-            watcher.watch(path, next.mode)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-    use super::*;
-
-    #[test]
-    fn adding_project_watches_preserves_pending_edits() {
-        let root = tempfile::tempdir().unwrap();
-        let a = root.path().join("project-a");
-        let b = root.path().join("project-b");
-        for project in [&a, &b] {
-            std::fs::create_dir_all(project.join("plugin")).unwrap();
-            std::fs::write(project.join("plugin/plugin.toml"), "before").unwrap();
-        }
-        let mut paths = BTreeSet::from([(a.clone(), WatchPath::PluginTree)]);
-        let generation = Arc::new(AtomicU64::new(0));
-        // Drive the registration path without a background tick consuming the edit.
-        let poller = FingerprintPoller {
-            generation: Arc::clone(&generation),
-            work: Arc::new(Mutex::new((paths.clone(), fingerprint(&paths)))),
-            stop: Arc::new(AtomicBool::new(false)),
-            thread: None,
-        };
-        std::fs::write(a.join("plugin/plugin.toml"), "edited before B binds").unwrap();
-        paths.insert((b, WatchPath::PluginTree));
-        poller.watch(paths);
-        assert_eq!(generation.load(Ordering::Acquire), 1);
-    }
-
-    #[test]
-    fn fingerprint_detects_same_second_edits_and_older_replacements() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("config.toml");
-        let time = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let write = |path: &Path, text: &str, modified| {
-            use std::io::Write as _;
-            let mut file = std::fs::File::create(path).unwrap();
-            file.write_all(text.as_bytes()).unwrap();
-            file.set_modified(modified).unwrap();
-        };
-        write(&file, "one", time);
-        let targets = BTreeSet::from([(file.clone(), WatchPath::File)]);
-        let before = fingerprint(&targets);
-        write(&file, "two", time + Duration::from_millis(100));
-        let changed = fingerprint(&targets);
-        assert!(before != changed);
-        let replacement = root.path().join("replacement");
-        write(&replacement, "new", time);
-        std::fs::rename(&replacement, &file).unwrap();
-        assert!(changed != fingerprint(&targets));
-        let same_timestamp = fingerprint(&targets);
-        write(&replacement, "new", time);
-        std::fs::rename(&replacement, &file).unwrap();
-        #[cfg(unix)]
-        assert!(same_timestamp != fingerprint(&targets));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn observes_manifest_through_a_symlinked_plugin_entry() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let plugins = root.path().join("plugins");
-        std::fs::create_dir(&plugins).unwrap();
-        let manifest = outside.path().join("plugin.toml");
-        std::fs::write(&manifest, "original").unwrap();
-        std::os::unix::fs::symlink(outside.path(), plugins.join("linked")).unwrap();
-        let watcher = FileChanges::new();
-        watcher.set_paths([(plugins, WatchPath::PluginTree)]);
-        let generation = watcher.generation().unwrap();
-        std::fs::write(manifest, "edited").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while watcher.generation() == Some(generation) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
     }
 }

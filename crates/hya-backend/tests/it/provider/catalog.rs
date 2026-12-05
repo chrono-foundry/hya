@@ -41,7 +41,7 @@ fn state(
 }
 
 #[test]
-fn provider_ids_and_offline_provider_canonical_contract() {
+fn catalog_snapshot_provider_and_core_unit_contracts() {
     for id in ["a", "Team_openai-2", "hya", &"a".repeat(64)] {
         assert!(valid_provider_id(id), "valid ID {id:?}");
     }
@@ -63,10 +63,78 @@ fn provider_ids_and_offline_provider_canonical_contract() {
         hya_backend::provider::Provider::capabilities(&provider, &ModelRef::new("hya/anything"))
             .is_none()
     );
-}
 
-#[test]
-fn catalog_snapshot_sorting_dedup_defaults_provenance_and_offline_isolation() {
+    // Retry classification, reasoning effort parsing, OAuth redaction, registry, stream_error, media, compact.
+    assert_eq!(
+        hya_backend::provider::ProviderError::Transport("x".into()).retry_class(),
+        hya_backend::provider::ProviderRetryClass::Transient
+    );
+    assert_eq!(
+        hya_backend::provider::ProviderError::StreamInterrupted("x".into()).retry_class(),
+        hya_backend::provider::ProviderRetryClass::InterruptedBody
+    );
+    assert_eq!(
+        hya_backend::provider::ProviderError::Decode("unexpected EOF".into()).retry_class(),
+        hya_backend::provider::ProviderRetryClass::TruncatedBody
+    );
+    assert_eq!(
+        hya_backend::provider::ProviderError::Decode("bad".into()).retry_class(),
+        hya_backend::provider::ProviderRetryClass::Terminal
+    );
+    assert_eq!(
+        hya_backend::provider::ReasoningEffort::parse("Med"),
+        Some(hya_backend::provider::ReasoningEffort::Medium)
+    );
+    assert_eq!(
+        hya_backend::provider::ReasoningEffort::Off.openai_label("gpt-5"),
+        None
+    );
+    assert_eq!(
+        hya_backend::provider::ReasoningEffort::Max.openai_label("gpt-5"),
+        Some("xhigh")
+    );
+    let cred = hya_backend::provider::OAuthCredential {
+        oauth_type: "t".into(),
+        client_id: None,
+        access_token: "secret-access".into(),
+        refresh_token: "secret-refresh".into(),
+        expires_at: "2099-01-01".into(),
+        account_id: None,
+        id_token: Some("secret-id".into()),
+    };
+    let dbg = format!("{cred:?}");
+    assert!(!dbg.contains("secret-") && dbg.contains("[REDACTED]"));
+    let reg = hya_backend::provider::registry::parse_models_dev_json(
+        r#"{"openai":{"models":{"gpt-5":{"name":" GPT\u0007 5 ","compat":{"headers":{"x-bad":"1"}},"cost":{"input":1.0,"output":2.0}},"bad":"skip"}}}"#,
+    )
+    .unwrap();
+    let gm = reg.get("openai-compatible", "gpt-5").unwrap();
+    assert_eq!(gm.name.as_deref(), Some("GPT 5"));
+    assert!(gm.compat.headers.is_empty());
+    let se = hya_backend::provider::stream_error::classify_error_frame(
+        &json!({"type": "rate_limit_error", "message": "slow", "retry_after": 99}),
+        &json!({}),
+        "fb",
+    );
+    assert!(matches!(
+        se,
+        hya_backend::provider::ProviderError::HttpStatus { status: 429, retry_after: Some(d), .. } if d.as_secs() == 30
+    ));
+    assert_eq!(
+        hya_backend::provider::media::base64_decoded_size("aGVsbG8="),
+        Some(5)
+    );
+    assert_eq!(
+        hya_backend::provider::media::base64_decoded_size("not!base64"),
+        None
+    );
+    let compact =
+        hya_backend::provider::format_responses_compact_system(&[json!({"type": "message"})]);
+    assert_eq!(
+        hya_backend::provider::parse_responses_compact_items(&compact).unwrap(),
+        Some(vec![json!({"type": "message"})])
+    );
+
     // 1. Sorts, deduplicates, preserves provenance & zero-row provider state.
     let live = ProviderCatalogSnapshot::build(
         vec![
@@ -254,10 +322,7 @@ fn catalog_discovery_parses_provider_payloads_and_metadata() {
     assert_eq!(gateway[0].display_name.as_deref(), Some("Vendor Model"));
     assert_eq!(gateway[0].context_limit, Some(131_072));
     assert_eq!(gateway[0].output_limit, Some(8_192));
-}
 
-#[test]
-fn catalog_discovery_rejects_guessed_slug_and_malformed_shapes() {
     for payload in [
         json!({ "data": [{ "slug": "guessed" }] }),
         json!({ "models": [] }),

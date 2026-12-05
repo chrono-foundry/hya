@@ -1,0 +1,2120 @@
+//! `/v2` core endpoints: process/bootstrap/hydrate, project/trust/VCS, sessions, and turns.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path as AxumPath, Query, State};
+use futures::stream::StreamExt as _;
+use hya_api::error::Code;
+use hya_api::v2::{self as pb, create_turn_request::Kind};
+use hya_native_v3_wire::domain::{
+    AgentName, Event, FinishReason, MessageId, ModelRef, ProjectId, Projection, Role,
+    SessionArchiveError, SessionId, SessionKind, title::is_default_or_fallback_title,
+};
+use serde_json::Value;
+
+use crate::core_kernel::CoreError;
+use crate::engine::attachments::{PromptAttachment, validate_prompt_attachments};
+use crate::engine::catalog_scope::{canonical_project_path, resolve_project as resolve_proj};
+use crate::engine::{
+    AgentSpec, CatalogScope, CreateSession, EffortSource, ForkAt, ForkError, RevertError,
+    RevertTarget, SessionPermissionMode, TurnBinding, TurnOutcomeWatch, context_file_entries,
+    fork_cut,
+};
+use crate::provider::ReasoningEffort;
+use crate::server::runtime::{
+    CompletionResult, RunGuard, TEMP_CHAT, TurnCompletion, Wait, project_busy,
+};
+use crate::server::support::{CatalogPlace, expand_session_prompt};
+use crate::server::{AppState, ServerState};
+use crate::store::{Project, SessionInfo, normalize_project_path};
+use crate::tool::ProjectTrust;
+use crate::tool::host_runtime::TurnStart;
+
+use super::{
+    Json, QMap, V2Error, V2Res, catalog, catalog_scope, convert, enum_i32, ep, extra, paginate,
+    parse_msg, parse_project, parse_session, query_request, query_request_pairs, request_scope,
+    scope_directory,
+};
+
+// --- Process: Health, Location, Config, Bootstrap, HydrateTui, Logs ---
+
+ep!(get health(st) -> pb::GetHealthResponse {
+    if st.streams.is_closing() { return Err(V2Error::unavailable("the server is shutting down")); }
+    pb::GetHealthResponse { ok: true, version: crate::version::BACKEND_VERSION.into() }
+});
+fn location_info(scope: Option<&Path>) -> pb::LocationInfo {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most buf.len() bytes into buf.
+    let hostname = if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    } else {
+        "unknown".into()
+    };
+    pb::LocationInfo {
+        directory: scope
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        hostname,
+        pid: std::process::id(),
+        version: crate::version::BACKEND_VERSION.into(),
+    }
+}
+pub(super) async fn location(Query(q): Query<QMap>) -> V2Res<pb::LocationInfo> {
+    let req: pb::GetLocationRequest = query_request(&[], &q)?;
+    Ok(Json(location_info(
+        request_scope(&req.directory)?.as_deref(),
+    )))
+}
+ep!(get_q get_config(st, _req: pb::GetConfigRequest) -> pb::GetConfigResponse {
+    pb::GetConfigResponse { values: Some(convert::to_struct(st.config.read().await.clone())) }
+});
+fn merge_obj(base: Value, patch: Value) -> Value {
+    match (base, patch) {
+        (Value::Object(mut b), Value::Object(p)) => {
+            for (k, v) in p {
+                let m = match b.remove(&k) {
+                    Some(ex) => merge_obj(ex, v),
+                    None => v,
+                };
+                b.insert(k, m);
+            }
+            Value::Object(b)
+        }
+        (_, p) => p,
+    }
+}
+ep!(json update_config(st, req: pb::UpdateConfigRequest) -> pb::GetConfigResponse {
+    let patch = req.patch.as_ref().map(convert::from_struct).unwrap_or_else(|| Value::Object(Default::default()));
+    if !patch.is_object() { return Err(V2Error::invalid_argument("config patch must be an object")); }
+    let mut g = st.config.write().await;
+    *g = merge_obj(g.clone(), patch);
+    pb::GetConfigResponse { values: Some(convert::to_struct(g.clone())) }
+});
+fn context_files(st: &ServerState, workdir: Option<&Path>) -> Vec<pb::ContextFile> {
+    match workdir {
+        Some(w) if !st.pure_guidance => context_file_entries(w)
+            .into_iter()
+            .map(|e| pb::ContextFile {
+                path: e.path.to_string_lossy().into_owned(),
+                scope: e.scope.into(),
+                bytes: e.bytes,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+async fn build_bootstrap(
+    st: &ServerState,
+    place: &CatalogPlace,
+    agents: Vec<pb::AgentSummary>,
+    commands: Vec<pb::CommandSummary>,
+    skills: Vec<pb::SkillSummary>,
+    interactions: Vec<pb::Interaction>,
+    saved_rules: Vec<pb::SavedRule>,
+) -> pb::Bootstrap {
+    let snap = st.engine.provider_catalog_snapshot();
+    pb::Bootstrap {
+        location: Some(location_info(place.workdir())),
+        config: Some(convert::to_struct(st.config.read().await.clone())),
+        agents,
+        models: catalog::model_rows(&snap),
+        providers: catalog::provider_rows(st, &snap),
+        commands,
+        skills,
+        tools: catalog::tool_rows(st),
+        interactions,
+        saved_rules,
+        sessions_cursor: String::new(),
+        context_files: context_files(st, place.workdir()),
+    }
+}
+ep!(get_q bootstrap(st, req: pb::GetBootstrapRequest) -> pb::Bootstrap {
+    let place = catalog_scope(&st, &req.directory).await?.with_trust(&st).await?;
+    let (agents, cmds, rules) = tokio::try_join!(
+        catalog::agent_rows(&st, &place),
+        catalog::command_listing(&st, &place, None),
+        catalog::saved_rule_rows(&st)
+    )?;
+    build_bootstrap(&st, &place, agents, cmds.0, catalog::skill_listing(&st, &place).0, Vec::new(), rules).await
+});
+
+type ScannedRow = (SessionInfo, Arc<Projection>);
+fn pick_newest<'a>(it: impl IntoIterator<Item = &'a ScannedRow>) -> Option<&'a ScannedRow> {
+    it.into_iter().fold(None, |b, e| match b {
+        Some(c) if c.0.updated_millis >= e.0.updated_millis => Some(c),
+        _ => Some(e),
+    })
+}
+fn prepend_session(sessions: &mut Vec<pb::SessionInfo>, info: &pb::SessionInfo) {
+    if !info.archived && !sessions.iter().any(|s| s.id == info.id) {
+        sessions.insert(0, info.clone());
+    }
+}
+async fn build_session_infos(
+    st: &ServerState,
+    rows: &[&ScannedRow],
+    ctx: &mut SessionInfoContext,
+) -> Result<Vec<pb::SessionInfo>, V2Error> {
+    ctx.prewarm_bindings(st, rows.iter().map(|(r, p)| (r.session, p.as_ref())))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (r, p) in rows {
+        out.push(
+            proj_info(
+                st,
+                r.session,
+                p,
+                (r.started_millis, r.updated_millis),
+                Some(ctx),
+            )
+            .await?,
+        );
+    }
+    Ok(out)
+}
+fn collect_trust(
+    st: &ServerState,
+    dir: &str,
+    proj: Option<&Project>,
+) -> Result<(Vec<pb::GetProjectTrustResponse>, bool), V2Error> {
+    let (mut entries, mut trusted, mut seen_p, mut seen_c) =
+        (Vec::new(), true, HashSet::new(), HashSet::new());
+    for cand in std::iter::once(dir.to_owned())
+        .chain(proj.into_iter().flat_map(|p| p.roots.iter().cloned()))
+    {
+        if seen_p.insert(cand.clone())
+            && let Some(v) = project_trust_view(st, &cand)?
+            && seen_c.insert(v.canonical_path.clone())
+        {
+            if v.trust != "all" && v.trust != "limited" {
+                trusted = false;
+            }
+            entries.push(v);
+        }
+    }
+    Ok((entries, trusted))
+}
+fn pick_project_default<'a>(
+    scanned: &'a [ScannedRow],
+    proj_id: ProjectId,
+    interactions: &[pb::Interaction],
+) -> Option<&'a ScannedRow> {
+    let asks: HashSet<_> = interactions
+        .iter()
+        .filter(|a| !a.session.is_empty())
+        .map(|a| a.session.as_str())
+        .collect();
+    let proj_rows: Vec<_> = scanned
+        .iter()
+        .filter(|(_, p)| p.session.project == Some(proj_id))
+        .collect();
+    let durable: Vec<_> = proj_rows
+        .iter()
+        .copied()
+        .filter(|(_, p)| p.session.parent.is_none() && !p.session.ephemeral)
+        .collect();
+    let waiting = (!asks.is_empty()).then(|| {
+        durable.iter().copied().filter(|(root, _)| {
+            let (mut tree, mut chg) = (HashSet::from([root.session]), true);
+            while chg {
+                chg = false;
+                for (r, p) in &proj_rows {
+                    if let Some(par) = p.session.parent
+                        && tree.contains(&par)
+                        && tree.insert(r.session)
+                    {
+                        chg = true;
+                    }
+                }
+            }
+            tree.iter().any(|id| asks.contains(id.to_string().as_str()))
+        })
+    });
+    waiting
+        .and_then(pick_newest)
+        .or_else(|| pick_newest(durable))
+}
+
+pub(super) async fn hydrate_tui(
+    State(st): State<ServerState>,
+    Json(req): Json<pb::HydrateTuiRequest>,
+) -> V2Res<pb::HydrateTuiResponse> {
+    let known = catalog::validate_known_digests(&req.known_extensions)?;
+    let requested = request_scope(&req.directory)?;
+    let canonical_dir = if !req.remote
+        && let Some(d) = requested.as_deref()
+    {
+        Some(canonical_workdir(d.to_string_lossy().as_ref())?)
+    } else {
+        None
+    };
+    let resolved_proj = match canonical_dir.as_deref() {
+        Some(d) => resolve_proj(st.store(), Path::new(d)).await?,
+        None => None,
+    };
+    let (trust, trusted) = match canonical_dir.as_deref().filter(|_| !req.remote) {
+        Some(dir) => collect_trust(&st, dir, resolved_proj.as_ref())?,
+        None => (Vec::new(), true),
+    };
+    if !trusted {
+        let active_project = match &resolved_proj {
+            Some(p) => Some(project_info(&st, p, None).await?),
+            None => None,
+        };
+        return Ok(Json(pb::HydrateTuiResponse {
+            location: Some(location_info(canonical_dir.as_deref().map(Path::new))),
+            trusted: false,
+            active_project,
+            trust,
+            ..Default::default()
+        }));
+    }
+    let (active_model, project_created) = if !req.remote
+        && req.ensure_project
+        && let Some(d) = canonical_dir.as_deref()
+    {
+        let (p, c) = ensure_project_for_path(&st, d).await?;
+        (Some(p), c)
+    } else {
+        (resolved_proj, false)
+    };
+    let dir_str = if req.remote {
+        ""
+    } else {
+        canonical_dir.as_deref().unwrap_or("")
+    };
+    let place = catalog_scope(&st, dir_str).await?.with_trust(&st).await?;
+    let ((skills, skill_diagnostics), loc) = (
+        catalog::skill_listing(&st, &place),
+        location_info(place.workdir()),
+    );
+    let (agents, cmds, interactions, saved_rules, scanned, tui_ext, bundles, info_ctx) = tokio::join!(
+        catalog::agent_rows(&st, &place),
+        catalog::command_listing(&st, &place, None),
+        extra::all_interactions(&st),
+        catalog::saved_rule_rows(&st),
+        scan_projections(&st, None),
+        catalog::tui_extension_rows(&st, &place, &known),
+        catalog::bundle_summaries(&st, place.workdir()),
+        SessionInfoContext::load(&st),
+    );
+    let (
+        agents,
+        (commands, command_diagnostics),
+        saved_rules,
+        scanned,
+        tui_extensions,
+        mut info_ctx,
+    ) = (agents?, cmds?, saved_rules?, scanned?, tui_ext?, info_ctx?);
+    if let (Some(p), Some(w)) = (active_model.as_ref(), canonical_dir.as_deref())
+        && let Ok(b) = place.bind(&st).await
+    {
+        info_ctx.insert_binding(Some(p.id), w.to_owned(), b);
+    }
+    let bootstrap_snap = build_bootstrap(
+        &st,
+        &place,
+        agents,
+        commands,
+        skills,
+        interactions.clone(),
+        saved_rules,
+    )
+    .await;
+    let active_rows: Vec<_> = scanned
+        .iter()
+        .filter(|(_, p)| !p.session.is_archived())
+        .take(500)
+        .collect();
+    let mut sessions = build_session_infos(&st, &active_rows, &mut info_ctx).await?;
+    let (
+        mut init_id,
+        mut init_info,
+        mut init_proj,
+        mut init_created,
+        mut init_resumed,
+        mut init_missing,
+    ) = (None, None, None, false, false, String::new());
+    let explicit = if !req.resume_session.is_empty() {
+        Some((req.resume_session.as_str(), true))
+    } else if !req.resume_picker && !req.session.is_empty() {
+        Some((req.session.as_str(), false))
+    } else {
+        None
+    };
+    if let Some((raw, resume)) = explicit {
+        match parse_session(raw.trim()) {
+            Ok(id) if st.engine.session_exists(id).await? => {
+                if resume && req.unarchive_initial && st.proj(id).await?.session.is_archived() {
+                    st.engine.unarchive_session(id).await?;
+                }
+                let info = projection_info(&st, id).await?;
+                if resume {
+                    prepend_session(&mut sessions, &info);
+                }
+                (init_id, init_info, init_resumed) = (Some(id), Some(info), resume);
+            }
+            _ => init_missing = format!(" · session {raw} not found"),
+        }
+    } else if !req.resume_picker && req.continue_session {
+        if let Some(pid) = active_model.as_ref().map(|p| p.id) {
+            let matching = scanned.iter().filter(|(_, p)| {
+                p.session.parent.is_none()
+                    && !p.session.is_archived()
+                    && p.session.project == Some(pid)
+            });
+            if let Some((r, p)) = pick_newest(matching) {
+                let info = proj_info(
+                    &st,
+                    r.session,
+                    p,
+                    (r.started_millis, r.updated_millis),
+                    Some(&mut info_ctx),
+                )
+                .await?;
+                (init_id, init_info, init_proj) = (Some(r.session), Some(info), Some(p.clone()));
+            } else {
+                init_missing = " · no earlier session in this project".into();
+            }
+        } else {
+            init_missing = if req.remote {
+                " · --continue needs a project"
+            } else {
+                " · no earlier session in this project"
+            }
+            .into();
+        }
+    } else if !req.resume_picker
+        && !req.remote
+        && let Some(proj) = active_model.as_ref()
+    {
+        if let Some((r, p)) = pick_project_default(&scanned, proj.id, &interactions) {
+            let (info, proj_arc) = if p.session.is_archived() && req.unarchive_initial {
+                st.engine.unarchive_session(r.session).await?;
+                let fresh = st.proj(r.session).await?;
+                let info = proj_info(
+                    &st,
+                    r.session,
+                    &fresh,
+                    (r.started_millis, r.updated_millis),
+                    Some(&mut info_ctx),
+                )
+                .await?;
+                (info, fresh)
+            } else {
+                let i = match sessions
+                    .iter()
+                    .find(|s| s.id == r.session.to_string())
+                    .cloned()
+                {
+                    Some(i) => i,
+                    None => {
+                        proj_info(
+                            &st,
+                            r.session,
+                            p,
+                            (r.started_millis, r.updated_millis),
+                            Some(&mut info_ctx),
+                        )
+                        .await?
+                    }
+                };
+                (i, p.clone())
+            };
+            prepend_session(&mut sessions, &info);
+            (init_id, init_info, init_proj, init_resumed) =
+                (Some(r.session), Some(info), Some(proj_arc), true);
+        } else if req.create_ephemeral_if_none {
+            let creq = pb::CreateSessionRequest {
+                project_id: proj.id.to_string(),
+                workdir: canonical_dir.clone(),
+                ephemeral: true,
+                ..Default::default()
+            };
+            if let Ok(Json(c)) = create_session(State(st.clone()), Json(creq)).await
+                && let Some(info) = c.session
+                && let Ok(id) = parse_session(&info.id)
+            {
+                sessions.insert(0, info.clone());
+                (init_id, init_info, init_created) = (Some(id), Some(info), true);
+            }
+        }
+    }
+    let (initial_messages, has_older_messages, older_messages_cursor, initial_todos) =
+        if let Some(sid) = init_id {
+            let p = match init_proj {
+                Some(p) => p,
+                None => st.proj(sid).await?,
+            };
+            let (msgs, more, cur) =
+                extra::tail_messages(sid, &p.session.messages, req.tail_messages);
+            (
+                msgs,
+                more,
+                cur,
+                Some(extra::todo_list(
+                    p.session.todos.as_deref().unwrap_or_default(),
+                )),
+            )
+        } else {
+            (Vec::new(), false, String::new(), None)
+        };
+    let (projects, permission_modes) = tokio::try_join!(
+        all_project_infos(&st),
+        catalog::permission_mode_rows(&st, &place, init_id)
+    )?;
+    let active_project = match active_model.as_ref() {
+        Some(p) => match projects.iter().find(|i| i.id == p.id.to_string()).cloned() {
+            Some(i) => Some(i),
+            None => Some(project_info(&st, p, None).await?),
+        },
+        None => None,
+    };
+    Ok(Json(pb::HydrateTuiResponse {
+        location: Some(loc),
+        trusted: true,
+        active_project,
+        project_created,
+        trust,
+        bootstrap: Some(bootstrap_snap),
+        projects,
+        protocols: catalog::provider_protocols(&st),
+        permission_modes,
+        command_diagnostics,
+        skill_diagnostics,
+        sessions,
+        initial_session: init_info,
+        initial_session_created: init_created,
+        initial_session_resumed: init_resumed,
+        initial_session_missing: init_missing,
+        initial_messages,
+        has_older_messages,
+        older_messages_cursor,
+        initial_todos,
+        tui_extensions,
+        bundles: bundles.unwrap_or_default(),
+    }))
+}
+
+pub(super) async fn ingest_log(
+    Json(req): Json<pb::IngestLogRequest>,
+) -> Json<pb::IngestLogResponse> {
+    let extra = req
+        .extra
+        .map(|e| convert::from_struct(&e))
+        .unwrap_or_else(|| Value::Object(Default::default()));
+    let (msg, svc) = (&req.message, &req.service);
+    match pb::LogLevel::try_from(req.level).unwrap_or(pb::LogLevel::Unspecified) {
+        pb::LogLevel::Debug => tracing::debug!(service = %svc, extra = ?extra, "{msg}"),
+        pb::LogLevel::Warn => tracing::warn!(service = %svc, extra = ?extra, "{msg}"),
+        pb::LogLevel::Error => tracing::error!(service = %svc, extra = ?extra, "{msg}"),
+        _ => tracing::info!(service = %svc, extra = ?extra, "{msg}"),
+    }
+    Json(pb::IngestLogResponse {})
+}
+
+// --- Projects, Trust & Git VCS ---
+
+async fn load_project(st: &ServerState, id: ProjectId) -> Result<Project, V2Error> {
+    st.store()
+        .get_project(id)
+        .await?
+        .ok_or_else(|| V2Error::not_found(format!("project not found: {id}")))
+}
+async fn project_info(
+    st: &ServerState,
+    p: &Project,
+    count: Option<u64>,
+) -> Result<pb::ProjectInfo, V2Error> {
+    let n = match count {
+        Some(n) => n,
+        None => st.store().project_session_count(p.id).await?,
+    };
+    Ok(pb::ProjectInfo {
+        id: p.id.to_string(),
+        name: p.name.clone(),
+        roots: p.roots.clone(),
+        created_at: convert::timestamp(p.created_at_ms),
+        updated_at: convert::timestamp(p.updated_at_ms),
+        session_count: u32::try_from(n).unwrap_or(u32::MAX),
+        busy: project_busy(st, p.id).await?,
+    })
+}
+async fn all_project_infos(st: &ServerState) -> Result<Vec<pb::ProjectInfo>, V2Error> {
+    let mut infos = Vec::new();
+    for s in st.store().list_projects().await? {
+        infos.push(project_info(st, &s.project, Some(s.session_count)).await?);
+    }
+    Ok(infos)
+}
+async fn ensure_project_for_path(st: &ServerState, path: &str) -> Result<(Project, bool), V2Error> {
+    let path = canonical_workdir(path)?;
+    check_trust(st, &path)?;
+    if let Some(p) = resolve_proj(st.store(), Path::new(&path)).await? {
+        check_placement(st, &path, &p.roots)?;
+        return Ok((p, false));
+    }
+    let (p, created) = st.store().ensure_project_for_path(&path).await?;
+    check_placement(st, &path, &p.roots)?;
+    if created {
+        st.notify_projects_updated();
+    }
+    Ok((p, created))
+}
+
+ep!(get_q list_projects(st, req: pb::ListProjectsRequest) -> pb::ListProjectsResponse {
+    let (projects, page) = paginate(all_project_infos(&st).await?, &req.page)?;
+    pb::ListProjectsResponse { projects, page: Some(page) }
+});
+ep!(get_q current_project(st, req: pb::GetCurrentProjectRequest) -> pb::ProjectInfo {
+    let dir = scope_directory(&req.directory)?;
+    let p = resolve_proj(st.store(), &dir).await?.ok_or_else(|| V2Error::not_found(format!("no project contains {}", dir.display())))?;
+    project_info(&st, &p, None).await?
+});
+ep!(get_q resolve_project(st, req: pb::ResolveProjectRequest) -> pb::ResolveProjectResponse {
+    let path = canonical_workdir(req.path.trim())?;
+    let project = match resolve_proj(st.store(), Path::new(&path)).await? { Some(p) => Some(project_info(&st, &p, None).await?), None => None };
+    pb::ResolveProjectResponse { project }
+});
+ep!(json ensure_project(st, req: pb::EnsureProjectForPathRequest) -> pb::EnsureProjectForPathResponse {
+    let (p, created) = ensure_project_for_path(&st, &req.path).await?;
+    pb::EnsureProjectForPathResponse { project: Some(project_info(&st, &p, None).await?), created }
+});
+ep!(json create_project(st, req: pb::CreateProjectRequest) -> pb::ProjectInfo {
+    let p = st.store().create_project(&req.name, &req.roots).await?;
+    st.notify_projects_updated();
+    project_info(&st, &p, Some(0)).await?
+});
+ep!(path get_project(st, id) -> pb::ProjectInfo {
+    project_info(&st, &load_project(&st, parse_project(&id)?).await?, None).await?
+});
+ep!(path_json update_project(st, id, req: pb::UpdateProjectRequest) -> pb::ProjectInfo {
+    let id = parse_project(&id)?;
+    let roots = (!req.roots.is_empty()).then_some(req.roots.as_slice());
+    let prev = match roots { Some(_) => Some(load_project(&st, id).await?.roots), None => None };
+    let p = st.store().update_project(id, req.name.as_deref(), roots).await?;
+    if req.name.is_some() || roots.is_some() { st.notify_projects_updated(); }
+    if prev.is_some_and(|old| old != p.roots) { st.engine.invalidate_catalog_scope(id); }
+    project_info(&st, &p, None).await?
+});
+ep!(path delete_project(st, id) -> pb::DeleteProjectResponse {
+    let id = parse_project(&id)?;
+    if !st.store().delete_project(id).await? { return Err(V2Error::not_found(format!("project not found: {id}"))); }
+    st.notify_projects_updated();
+    st.engine.invalidate_catalog_scope(id);
+    pb::DeleteProjectResponse {}
+});
+ep!(path list_project_directories(st, id) -> pb::ListProjectDirectoriesResponse {
+    pb::ListProjectDirectoriesResponse { directories: load_project(&st, parse_project(&id)?).await?.roots }
+});
+ep!(path init_project_git(st, id) -> pb::InitProjectGitResponse {
+    let p = load_project(&st, parse_project(&id)?).await?;
+    let w = p.roots.first().map(PathBuf::from).ok_or_else(|| V2Error::internal("project has no roots"))?;
+    if git_is_repo(&w) { return Ok(Json(pb::InitProjectGitResponse { initialized: false })); }
+    tokio::task::spawn_blocking(move || git_run(&w, &["init"])).await.map_err(|e| V2Error::internal(e.to_string()))??;
+    pb::InitProjectGitResponse { initialized: true }
+});
+
+fn git_run(w: &Path, args: &[&str]) -> Result<String, V2Error> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(w)
+        .args(args)
+        .output()
+        .map_err(|e| V2Error::internal(format!("git spawn failed: {e}")))?;
+    if !out.status.success() {
+        let d = String::from_utf8_lossy(&out.stderr);
+        let d = d.trim();
+        return Err(V2Error::internal(if d.is_empty() {
+            format!("git {args:?} failed")
+        } else {
+            format!("git {args:?} failed: {d}")
+        }));
+    }
+    String::from_utf8(out.stdout)
+        .map_err(|e| V2Error::internal(format!("git output not UTF-8: {e}")))
+}
+fn git_is_repo(w: &Path) -> bool {
+    w.exists()
+        && git_run(w, &["rev-parse", "--is-inside-work-tree"])
+            .ok()
+            .is_some_and(|s| s.trim() == "true")
+}
+fn git_status_items(w: &Path, paths: &[String]) -> Result<Vec<(String, String)>, V2Error> {
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "-uall",
+        "--no-renames",
+        "-z",
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    let mut items: Vec<_> = git_run(w, &args)?
+        .split('\0')
+        .filter(|l| l.len() >= 4)
+        .map(|l| (l[3..].to_owned(), l[..2].to_owned()))
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(items)
+}
+
+pub(super) async fn get_vcs_status(Query(q): Query<QMap>) -> V2Res<pb::VcsStatus> {
+    let req: pb::GetVcsStatusRequest = query_request(&[], &q)?;
+    let w = scope_directory(&req.directory)?;
+    let snap = tokio::task::spawn_blocking(move || -> Result<pb::VcsStatus, V2Error> {
+        let branch = git_run(&w, &["branch", "--show-current"])
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let head = git_run(&w, &["rev-parse", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let items = if git_is_repo(&w) {
+            git_status_items(&w, &[".".into()])?
+        } else {
+            Vec::new()
+        };
+        let files: Vec<_> = items
+            .into_iter()
+            .map(|(path, code)| {
+                let status = (if code.contains('D') {
+                    pb::VcsFileStatus::Deleted
+                } else if code.contains('A') || code == "??" {
+                    pb::VcsFileStatus::Added
+                } else {
+                    pb::VcsFileStatus::Modified
+                }) as i32;
+                pb::VcsFileChange { path, status }
+            })
+            .collect();
+        Ok(pb::VcsStatus {
+            branch,
+            head,
+            dirty: files.len() as u32,
+            files,
+            ..Default::default()
+        })
+    })
+    .await
+    .map_err(|e| V2Error::internal(format!("read VCS status: {e}")))??;
+    Ok(Json(snap))
+}
+
+pub(super) async fn get_vcs_diff(
+    Query(q): Query<Vec<(String, String)>>,
+) -> V2Res<pb::GetVcsDiffResponse> {
+    let req: pb::GetVcsDiffRequest =
+        query_request_pairs(&[], q.iter().map(|(k, v)| (k, v)), &["paths"])?;
+    let w = scope_directory(&req.directory)?;
+    let mut paths = Vec::new();
+    for p in req.paths.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if Path::new(p).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(V2Error::invalid_argument(format!(
+                "diff path must be relative to the repository: {p}"
+            )));
+        }
+        paths.push(p.to_owned());
+    }
+    let diff = if !git_is_repo(&w) {
+        String::new()
+    } else {
+        let dot = [".".to_owned()];
+        let specs = if paths.is_empty() { &dot[..] } else { &paths };
+        let mut chunks = Vec::new();
+        if git_run(&w, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+            let mut args = vec!["diff", "HEAD", "--"];
+            args.extend(specs.iter().map(String::as_str));
+            let t = git_run(&w, &args)?;
+            if !t.is_empty() {
+                chunks.push(t);
+            }
+        }
+        for (file, code) in git_status_items(&w, specs)? {
+            if code != "??" {
+                continue;
+            }
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&w)
+                .args(["diff", "--no-index", "--", "/dev/null"])
+                .arg(w.join(&file))
+                .output()
+                .map_err(|e| V2Error::internal(e.to_string()))?;
+            if !matches!(out.status.code(), Some(0 | 1)) {
+                return Err(V2Error::internal("git diff --no-index failed"));
+            }
+            chunks
+                .push(String::from_utf8(out.stdout).map_err(|e| V2Error::internal(e.to_string()))?);
+        }
+        chunks.join("\n")
+    };
+    Ok(Json(pb::GetVcsDiffResponse { diff }))
+}
+
+pub(super) async fn apply_patch(
+    Json(req): Json<pb::ApplyPatchRequest>,
+) -> V2Res<pb::ApplyPatchResponse> {
+    let w = scope_directory(&req.directory)?;
+    if !git_is_repo(&w) {
+        return Err(V2Error::invalid_argument(
+            "patch cannot be applied: the directory is not a git repository",
+        ));
+    }
+    let ok = (|| -> std::io::Result<bool> {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&w)
+            .args(["apply", "--whitespace=nowarn"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(req.patch.as_bytes())?;
+        }
+        Ok(child.wait_with_output()?.status.success())
+    })()
+    .unwrap_or(false);
+    if ok {
+        Ok(Json(pb::ApplyPatchResponse {
+            applied: true,
+            summary: String::new(),
+        }))
+    } else {
+        Err(V2Error::new(
+            Code::Conflict,
+            "patch cannot be applied to the current working tree",
+        ))
+    }
+}
+
+fn canonical_workdir(path: &str) -> Result<String, V2Error> {
+    let p = normalize_project_path(path)?;
+    canonical_project_path(Path::new(&p))
+        .map_err(|e| V2Error::invalid_argument(format!("resolve {p}: {e}")))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| V2Error::invalid_argument("workdir must be UTF-8"))
+}
+fn check_placement(st: &ServerState, workdir: &str, roots: &[String]) -> Result<(), V2Error> {
+    check_trust(st, workdir)?;
+    for r in roots.iter().filter(|r| r.as_str() != workdir) {
+        check_trust(st, r)?;
+    }
+    Ok(())
+}
+fn check_trust(st: &ServerState, path: &str) -> Result<(), V2Error> {
+    if let Some(c) = &st.permissions_control
+        && c.get_project_trust(Path::new(path))
+            .map_err(V2Error::internal)?
+            .trust
+            == Some(ProjectTrust::None)
+    {
+        return Err(V2Error::new(
+            Code::ProjectUntrusted,
+            "project trust is set to none; run `hya trust <path> limited|all` to allow opening",
+        ));
+    }
+    Ok(())
+}
+fn project_trust_view(
+    st: &ServerState,
+    path: &str,
+) -> Result<Option<pb::GetProjectTrustResponse>, V2Error> {
+    let Some(c) = &st.permissions_control else {
+        return Ok(None);
+    };
+    let v = c
+        .get_project_trust(Path::new(&normalize_project_path(path)?))
+        .map_err(V2Error::internal)?;
+    Ok(Some(pb::GetProjectTrustResponse {
+        canonical_path: v.canonical_path.to_string_lossy().into_owned(),
+        trust: v.trust.map_or("", |t| t.as_str()).into(),
+        detected_artifacts: v.detected_artifacts,
+    }))
+}
+ep!(get_q get_project_trust(st, req: pb::GetProjectTrustRequest) -> pb::GetProjectTrustResponse {
+    project_trust_view(&st, &req.path)?.ok_or_else(|| V2Error::unavailable("permissions control is unavailable"))?
+});
+ep!(json set_project_trust(st, req: pb::SetProjectTrustRequest) -> pb::SetProjectTrustResponse {
+    let p = normalize_project_path(&req.path)?;
+    let trust = ProjectTrust::parse(&req.trust).ok_or_else(|| V2Error::invalid_argument("trust must be none, limited, or all"))?;
+    let ctrl = st.permissions_control.as_deref().ok_or_else(|| V2Error::unavailable("permissions control is unavailable"))?;
+    let canon = ctrl.set_project_trust(Path::new(&p), trust).await.map_err(V2Error::internal)?;
+    st.notify_catalog_updated();
+    pb::SetProjectTrustResponse { canonical_path: canon.to_string_lossy().into_owned(), trust: trust.as_str().into() }
+});
+
+// --- Sessions ---
+
+pub(super) async fn create_session(
+    State(st): State<ServerState>,
+    Json(req): Json<pb::CreateSessionRequest>,
+) -> V2Res<pb::CreateSessionResponse> {
+    let (session_id, parent, workdir, scope, kind) = placement(&st, &req).await?;
+    let requested = Some(req.agent.trim()).filter(|a| !a.is_empty());
+    let explicit = Some(req.model.trim())
+        .filter(|m| !m.is_empty())
+        .map(ModelRef::new);
+    let (agent, model) = catalog::resolve_new_session_agent_model(
+        &st,
+        &scope,
+        Path::new(&workdir),
+        requested,
+        explicit,
+    )
+    .await?;
+    let (temp_chat, ephemeral) = (
+        req.temp_chat && parent.is_none(),
+        req.title.is_empty() && req.ephemeral && parent.is_none(),
+    );
+    let session = st
+        .engine
+        .create_with_options(
+            Some(session_id),
+            CreateSession {
+                parent,
+                agent,
+                model,
+                workdir,
+                project: scope.project_id(),
+                kind,
+            },
+            temp_chat.then(|| serde_json::json!({ TEMP_CHAT: true })),
+            ephemeral,
+        )
+        .await?;
+    if temp_chat || ephemeral {
+        st.watchers.schedule(session, Wait::Unclaimed);
+    }
+    if !req.title.is_empty() {
+        st.engine.set_title(session, req.title).await?;
+    }
+    if parent.is_none() && scope.project_id().is_some() {
+        st.notify_projects_updated();
+    }
+    Ok(Json(pb::CreateSessionResponse {
+        session: Some(projection_info(&st, session).await?),
+    }))
+}
+
+async fn placement(
+    st: &ServerState,
+    req: &pb::CreateSessionRequest,
+) -> Result<
+    (
+        SessionId,
+        Option<SessionId>,
+        String,
+        CatalogScope,
+        SessionKind,
+    ),
+    V2Error,
+> {
+    let session = SessionId::new();
+    let kind = pb::SessionKind::try_from(req.kind)
+        .map_err(|_| V2Error::invalid_argument(format!("unknown session kind: {}", req.kind)))?;
+    let workdir = req
+        .workdir
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty());
+    let project_id = req.project_id.trim();
+    if !req.parent.trim().is_empty() {
+        let parent = parse_session(req.parent.trim())?;
+        if !project_id.is_empty() || kind != pb::SessionKind::Unspecified {
+            return Err(V2Error::invalid_argument(
+                "a child session joins its parent's project: leave projectId and kind unset",
+            ));
+        }
+        let p = st.proj(parent).await?;
+        let raw = workdir
+            .or(p.session.workdir.as_deref())
+            .ok_or_else(|| V2Error::session_not_found(&parent.to_string()))?;
+        let w = canonical_workdir(raw)?;
+        let proj = match p.session.project {
+            Some(id) => st.store().get_project(id).await?,
+            None => None,
+        };
+        return Ok((
+            session,
+            Some(parent),
+            w.clone(),
+            checked_scope(st, &w, proj)?,
+            p.session.kind,
+        ));
+    }
+    if kind == pb::SessionKind::Temporary {
+        if !project_id.is_empty() || workdir.is_some() {
+            return Err(V2Error::invalid_argument(
+                "a temporary session has no project and no workdir: the server creates its scratch directory",
+            ));
+        }
+        let w = create_scratch_dir(st, session)?;
+        return Ok((
+            session,
+            None,
+            w.clone(),
+            CatalogScope::Directory(w.into()),
+            SessionKind::Temporary,
+        ));
+    }
+    if !project_id.is_empty() {
+        let proj = load_project(st, parse_project(project_id)?).await?;
+        let raw = workdir
+            .or_else(|| proj.roots.first().map(String::as_str))
+            .ok_or_else(|| V2Error::internal("project has no roots"))?;
+        let w = canonical_workdir(raw)?;
+        if !proj.roots.iter().any(|r| {
+            canonical_project_path(Path::new(r)).is_ok_and(|c| Path::new(&w).starts_with(c))
+        }) {
+            return Err(V2Error::invalid_argument(format!(
+                "workdir {w} is outside the roots of project {}",
+                proj.id
+            )));
+        }
+        return Ok((
+            session,
+            None,
+            w.clone(),
+            checked_scope(st, &w, Some(proj))?,
+            SessionKind::Project,
+        ));
+    }
+    let Some(workdir) = workdir else {
+        return Err(V2Error::invalid_argument(
+            "a session needs a projectId, a workdir, or kind SESSION_KIND_TEMPORARY",
+        ));
+    };
+    let w = canonical_workdir(workdir)?;
+    if req.temp_chat {
+        check_trust(st, &w)?;
+        let proj = resolve_proj(st.store(), Path::new(&w)).await?;
+        let kind = if proj.is_some() {
+            SessionKind::Project
+        } else {
+            SessionKind::Temporary
+        };
+        return Ok((session, None, w.clone(), checked_scope(st, &w, proj)?, kind));
+    }
+    let (proj, _) = ensure_project_for_path(st, &w).await?;
+    let scope = CatalogScope::Project {
+        id: proj.id,
+        roots: proj.roots.into_iter().map(Into::into).collect(),
+    };
+    Ok((session, None, w, scope, SessionKind::Project))
+}
+
+fn checked_scope(
+    st: &ServerState,
+    workdir: &str,
+    project: Option<Project>,
+) -> Result<CatalogScope, V2Error> {
+    check_placement(st, workdir, project.as_ref().map_or(&[], |p| &p.roots))?;
+    Ok(match project {
+        Some(p) => CatalogScope::Project {
+            id: p.id,
+            roots: p.roots.into_iter().map(Into::into).collect(),
+        },
+        None => CatalogScope::Directory(workdir.into()),
+    })
+}
+fn create_scratch_dir(st: &ServerState, session: SessionId) -> Result<String, V2Error> {
+    let root = st.scratch_root.as_ref().ok_or_else(|| {
+        V2Error::unavailable(
+            "temporary sessions need XDG_CACHE_HOME or HOME for their scratch directory",
+        )
+    })?;
+    let dir = root.join(session.to_string());
+    let s = dir.to_str().ok_or_else(|| {
+        V2Error::internal(format!(
+            "scratch directory {} is not valid UTF-8",
+            dir.display()
+        ))
+    })?;
+    let workdir = canonical_workdir(s)?;
+    check_trust(st, &workdir)?;
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        b.mode(0o700);
+    }
+    b.create(&dir).map_err(|e| {
+        V2Error::internal(format!("create scratch directory {}: {e}", dir.display()))
+    })?;
+    Ok(workdir)
+}
+
+#[derive(Default)]
+struct SessionInfoContext {
+    bindings: HashMap<(Option<ProjectId>, String), TurnBinding>,
+    agent_efforts: BTreeMap<String, ReasoningEffort>,
+    model_efforts: BTreeMap<(String, String), ReasoningEffort>,
+    has_prefs: bool,
+}
+impl SessionInfoContext {
+    async fn load(st: &ServerState) -> Result<Self, V2Error> {
+        let (a, m) = tokio::join!(
+            st.store().list_agent_effort_preferences(),
+            st.store().list_model_effort_preferences()
+        );
+        Ok(Self {
+            bindings: HashMap::new(),
+            has_prefs: true,
+            agent_efforts: a?
+                .into_iter()
+                .filter_map(|r| Some((r.agent_id, ReasoningEffort::parse(&r.effort)?)))
+                .collect(),
+            model_efforts: m?
+                .into_iter()
+                .filter_map(|r| {
+                    Some((
+                        (r.provider_id, r.model_id),
+                        ReasoningEffort::parse(&r.effort)?,
+                    ))
+                })
+                .collect(),
+        })
+    }
+    fn insert_binding(&mut self, p: Option<ProjectId>, w: String, b: TurnBinding) {
+        self.bindings.insert((p, w), b);
+    }
+    async fn prewarm_bindings<'a>(
+        &mut self,
+        st: &ServerState,
+        sessions: impl IntoIterator<Item = (SessionId, &'a Projection)>,
+    ) -> Result<(), V2Error> {
+        let (mut pending, mut seen) = (
+            Vec::new(),
+            self.bindings.keys().cloned().collect::<HashSet<_>>(),
+        );
+        for (s, p) in sessions {
+            if p.session.model.is_none() || st.is_busy(s) {
+                continue;
+            }
+            let k = (
+                p.session.project,
+                p.session.workdir.as_deref().unwrap_or(".").to_owned(),
+            );
+            if seen.insert(k.clone()) {
+                pending.push((k, s, p));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        for r in futures::future::join_all(pending.into_iter().map(|(k, s, p)| async move {
+            if st.engine.session_bundles_outdated(s, p).await? {
+                return Ok::<_, V2Error>(None);
+            }
+            Ok(Some((
+                k.clone(),
+                st.engine
+                    .bind_session_metadata(s, p, Path::new(&k.1))
+                    .await?,
+            )))
+        }))
+        .await
+        {
+            if let Some((k, b)) = r? {
+                self.bindings.insert(k, b);
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn projection_info(st: &ServerState, session: SessionId) -> Result<pb::SessionInfo, V2Error> {
+    let times = st
+        .store()
+        .session_info(session)
+        .await?
+        .map_or((0, 0), |r| (r.started_millis, r.updated_millis));
+    proj_info(st, session, &*st.proj(session).await?, times, None).await
+}
+async fn proj_info(
+    st: &ServerState,
+    session: SessionId,
+    proj: &Projection,
+    (started, updated): (i64, i64),
+    mut ctx: Option<&mut SessionInfoContext>,
+) -> Result<pb::SessionInfo, V2Error> {
+    let (mut info, busy, outdated) = (
+        convert::session_info(proj, started, updated),
+        st.is_busy(session),
+        st.engine.session_bundles_outdated(session, proj).await?,
+    );
+    let mut perm_binding = None;
+    if let Some(model) = proj.session.model.as_ref() {
+        let (agent, w) = (
+            proj.session.agent.as_ref().map(|a| a.as_str()),
+            proj.session.workdir.as_deref().unwrap_or("."),
+        );
+        let key = (!outdated && !busy).then(|| (proj.session.project, w.to_owned()));
+        let binding = if let (Some(k), Some(c)) = (key.as_ref(), ctx.as_deref())
+            && let Some(b) = c.bindings.get(k)
+        {
+            b.clone()
+        } else {
+            let b = st
+                .engine
+                .bind_session_metadata(session, proj, Path::new(w))
+                .await?;
+            if let (Some(k), Some(c)) = (key, ctx.as_deref_mut()) {
+                c.bindings.insert(k, b.clone());
+            }
+            b
+        };
+        let res = match ctx.as_deref().filter(|c| c.has_prefs) {
+            Some(c) => st.engine.effective_effort_with_preferences(
+                model,
+                agent,
+                None,
+                Some(&binding),
+                &c.agent_efforts,
+                &c.model_efforts,
+            ),
+            None => {
+                st.engine
+                    .effective_effort(model, agent, None, Some(&binding))
+                    .await?
+            }
+        };
+        perm_binding = Some(binding);
+        info.effective_effort = res
+            .effort
+            .map(|e| e.as_str().to_owned())
+            .unwrap_or_default();
+        use {EffortSource as E, pb::EffortSource as P};
+        info.effort_source = enum_i32!(res.source; E::Suffix => P::Suffix, E::Agent => P::Agent, E::Preference => P::Preference, E::ModelDefault => P::ModelDefault, E::GlobalDefault => P::GlobalDefault, E::None => P::None);
+    }
+    (info.busy, info.bundles_outdated) = (busy, outdated);
+    info.permission_mode = if proj.session.parent.is_none()
+        && let Some(m) = proj.session.permission_mode.clone()
+    {
+        m
+    } else {
+        st.engine
+            .permission_mode_for_binding(session, perm_binding.as_ref())
+            .await?
+    };
+    Ok(info)
+}
+
+async fn scan_projections(
+    st: &ServerState,
+    project: Option<ProjectId>,
+) -> Result<Vec<ScannedRow>, V2Error> {
+    let mut rows = st.store().list_sessions_in(project).await?;
+    rows.reverse();
+    let engine = st.engine.clone();
+    futures::stream::iter(rows.into_iter().map(|r| {
+        let (eng, s) = (engine.clone(), r.session);
+        async move { Ok::<_, V2Error>((r, eng.read_projection_shared(s).await?)) }
+    }))
+    .buffered(12)
+    .collect::<Vec<_>>()
+    .await
+    .into_iter()
+    .collect()
+}
+
+ep!(path get_session(st, id) -> pb::SessionInfo {
+    let s = parse_session(&id)?;
+    st.require_session(s).await?;
+    projection_info(&st, s).await?
+});
+pub(super) async fn list_sessions(
+    State(st): State<ServerState>,
+    Query(q): Query<QMap>,
+) -> V2Res<pb::ListSessionsResponse> {
+    let req: pb::ListSessionsRequest = query_request(&[], &q)?;
+    let proj = (!req.project_id.trim().is_empty())
+        .then(|| parse_project(req.project_id.trim()))
+        .transpose()?;
+    let parent_filter = (!req.parent.is_empty())
+        .then(|| parse_session(&req.parent).ok())
+        .flatten();
+    let listed: Vec<_> = scan_projections(&st, proj)
+        .await?
+        .into_iter()
+        .filter(|(_, p)| {
+            if let Some(pf) = parent_filter
+                && p.session.parent != Some(pf)
+            {
+                return false;
+            }
+            let arch = p.session.is_archived();
+            if req.archived_only {
+                arch
+            } else {
+                req.include_archived || !arch
+            }
+        })
+        .collect();
+    let (rows, page) = paginate(listed, &req.page)?;
+    let mut ctx = SessionInfoContext::load(&st).await?;
+    let refs: Vec<_> = rows.iter().collect();
+    Ok(Json(pb::ListSessionsResponse {
+        sessions: build_session_infos(&st, &refs, &mut ctx).await?,
+        page: Some(page),
+    }))
+}
+pub(super) async fn update_session(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<pb::UpdateSessionRequest>,
+) -> V2Res<pb::SessionInfo> {
+    let only_perm = req.permission_mode.is_some()
+        && req.model.is_none()
+        && req.agent.is_none()
+        && req.title.is_none()
+        && req.background.is_none()
+        && req.archived.is_none();
+    let op = async {
+        let s = parse_session(&id)?;
+        st.require_session(s).await?;
+        if req.model.as_deref().is_some_and(|m| !m.is_empty())
+            || req.agent.as_deref().is_some_and(|a| !a.is_empty())
+        {
+            st.engine.ensure_external_turn_allowed(s).await?;
+        }
+        if let Some(m) = req.permission_mode.as_deref()
+            && SessionPermissionMode::parse(m).is_none()
+        {
+            return Err(V2Error::invalid_argument(format!(
+                "unknown permission mode: {m:?}"
+            )));
+        }
+        if req.archived == Some(true) && st.proj(s).await?.session.parent.is_some() {
+            return Err(V2Error::invalid_argument(
+                SessionArchiveError::NotRoot.to_string(),
+            ));
+        }
+        if let Some(t) = req.title.filter(|t| !t.is_empty()) {
+            st.engine.set_title(s, t).await?;
+        }
+        let model = req.model.filter(|m| !m.is_empty()).map(ModelRef::new);
+        if let Some(m) = &model {
+            st.engine.switch_model(s, m.clone()).await?;
+        }
+        if let Some(a) = req.agent.filter(|a| !a.is_empty()) {
+            st.engine.switch_agent(s, AgentName::new(a)).await?;
+        }
+        if let Some(m) = model
+            && let Some(a) = st.proj(s).await?.session.agent.clone()
+        {
+            st.engine.set_agent_model_override(s, a, Some(m)).await?;
+        }
+        if let Some(mode) = req.permission_mode {
+            let root = st.engine.set_permission_mode(s, &mode).await?;
+            st.permission_requests
+                .reevaluate_tree(&st.engine, root)
+                .await;
+        }
+        match req.archived {
+            Some(true) => {
+                st.engine.archive_session(s).await?;
+            }
+            Some(false) => {
+                st.engine.unarchive_session(s).await?;
+            }
+            None => {}
+        }
+        Ok(Json(projection_info(&st, s).await?))
+    };
+    if only_perm {
+        st.interactive(op).await
+    } else {
+        op.await
+    }
+}
+ep!(path delete_session(st, id) -> pb::DeleteSessionResponse {
+    if !st.delete_session(parse_session(&id)?).await? { return Err(V2Error::session_not_found(&id)); }
+    pb::DeleteSessionResponse {}
+});
+pub(super) async fn fork_session(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<pb::ForkSessionRequest>,
+) -> V2Res<pb::ForkSessionResponse> {
+    let src = parse_session(&id)?;
+    let envs = st.engine.replay(src).await?;
+    if envs.is_empty() {
+        return Err(V2Error::session_not_found(&id));
+    }
+    let proj = Projection::from_events(&envs);
+    let workdir = canonical_workdir(
+        proj.session
+            .workdir
+            .as_deref()
+            .ok_or_else(|| V2Error::session_not_found(&id))?,
+    )?;
+    let project = match proj.session.project {
+        Some(pid) => st.store().get_project(pid).await?,
+        None => None,
+    };
+    checked_scope(&st, &workdir, project)?;
+    let at = if !req.message_id.is_empty() {
+        ForkAt::Message(parse_msg(&req.message_id)?)
+    } else if req.until_seq > 0 {
+        ForkAt::UntilSeq(req.until_seq)
+    } else {
+        ForkAt::Head
+    };
+    let before = fork_cut(&envs, &proj, at).map_err(|e| match e {
+        ForkError::MessageNotFound(_) => V2Error::not_found(e.to_string()),
+        ForkError::NotUserMessage(_) => V2Error::invalid_argument(e.to_string()),
+    })?;
+    let prompt_text = match at {
+        ForkAt::Message(cut) => proj
+            .session
+            .messages
+            .iter()
+            .find(|m| m.id == cut)
+            .map(|m| convert::message_text(&m.parts))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    st.engine.set_session_ephemeral(src, false).await?;
+    let target = st
+        .engine
+        .create(CreateSession {
+            parent: None,
+            agent: proj
+                .session
+                .agent
+                .clone()
+                .unwrap_or_else(|| st.agent.name.clone()),
+            model: proj
+                .session
+                .model
+                .clone()
+                .unwrap_or_else(|| st.agent.model.clone()),
+            workdir,
+            project: proj.session.project,
+            kind: proj.session.kind,
+        })
+        .await?;
+    st.engine.record_session_forked(target, src, before).await?;
+    let base = proj
+        .session
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !is_default_or_fallback_title(t));
+    let title = match base {
+        Some(t) if t.ends_with(" (fork)") => t.to_owned(),
+        Some(t) => format!("{t} (fork)"),
+        None => format!("{src} (fork)"),
+    };
+    st.engine.set_title(target, title).await?;
+    if let Some(mut meta) = proj.session.metadata.clone() {
+        if let Some(obj) = meta.as_object_mut() {
+            obj.remove(TEMP_CHAT);
+        }
+        if meta.as_object().is_none_or(|o| !o.is_empty()) {
+            st.engine.set_metadata(target, meta).await?;
+        }
+    }
+    st.engine
+        .copy_messages_to_session(target, &proj, before)
+        .await?;
+    Ok(Json(pb::ForkSessionResponse {
+        session: Some(projection_info(&st, target).await?),
+        prompt_text,
+    }))
+}
+
+fn map_session_err(id: &str, err: CoreError) -> V2Error {
+    match err {
+        CoreError::Invalid(m) if m == "session not found" => V2Error::session_not_found(id),
+        CoreError::Invalid(m) if m == "session busy" => V2Error::session_busy(),
+        other => V2Error::from(other),
+    }
+}
+ep!(path_json compact_session(st, id, _r: pb::CompactSessionRequest) -> pb::CompactSessionResponse {
+    let s = parse_session(&id)?;
+    let marker = st.engine.summarize_session(s).await.map_err(|e| map_session_err(&id, e))?;
+    let strategy = st
+        .engine
+        .replay(s)
+        .await?
+        .iter()
+        .rev()
+        .find_map(|e| match &e.event {
+            Event::ContextCompacted { message, strategy, .. } if *message == marker => Some(*strategy),
+            _ => None,
+        })
+        .ok_or_else(|| V2Error::invalid_argument("compaction record missing"))?;
+    pb::CompactSessionResponse { compacted_until_seq: st.proj(s).await?.last_seq, strategy: strategy.as_str().into() }
+});
+ep!(path summarize_session(st, id) -> pb::SummarizeSessionResponse {
+    let summary = st.engine.summarize_session(parse_session(&id)?).await.map_err(|e| map_session_err(&id, e))?;
+    pb::SummarizeSessionResponse { summary_message: summary.to_string() }
+});
+ep!(path_json refresh_session_context(st, id, _r: pb::RefreshSessionContextRequest) -> pb::RefreshSessionContextResponse {
+    let s = parse_session(&id)?;
+    st.require_session(s).await?;
+    if st.is_busy(s) { return Err(V2Error::session_busy()); }
+    let _run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+    pb::RefreshSessionContextResponse { pending: st.engine.refresh_initial_context(s).await.map_err(|e| map_session_err(&id, e))? }
+});
+pub(super) async fn revert_session(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<pb::RevertSessionRequest>,
+) -> V2Res<pb::RevertSessionResponse> {
+    let s = parse_session(&id)?;
+    st.require_session(s).await?;
+    st.engine.ensure_external_turn_allowed(s).await?;
+    if !req.undo && req.until_seq != 0 {
+        return Err(V2Error::invalid_argument(
+            "untilSeq is not supported by RevertSession; pass messageId",
+        ));
+    }
+    let target = if req.message_id.is_empty() {
+        RevertTarget::LastUserMessage
+    } else {
+        RevertTarget::Message(parse_msg(&req.message_id)?)
+    };
+    if st.is_busy(s) {
+        return Err(V2Error::session_busy());
+    }
+    let run = st.start_run(s).ok_or_else(V2Error::session_busy)?;
+    let res = if req.undo {
+        st.engine.unrevert_session(s).await
+    } else {
+        st.engine.revert_session(s, target).await.map(|o| o.files)
+    };
+    let files = res.map_err(|e| match e {
+        RevertError::SessionNotFound => V2Error::new(Code::SessionNotFound, e.to_string()),
+        RevertError::Busy => V2Error::session_busy(),
+        RevertError::MessageNotFound(_) => V2Error::not_found(e.to_string()),
+        RevertError::Core(c) => V2Error::from(c),
+        _ => V2Error::invalid_argument(e.to_string()),
+    })?;
+    drop(run);
+    Ok(Json(pb::RevertSessionResponse {
+        session: Some(projection_info(&st, s).await?),
+        files: files.iter().map(convert::reverted_file).collect(),
+    }))
+}
+
+// --- Turns ---
+
+pub(crate) async fn session_workdir(
+    st: &ServerState,
+    session: SessionId,
+) -> Result<PathBuf, CoreError> {
+    st.store()
+        .read_projection_shared(session)
+        .await?
+        .session
+        .workdir
+        .as_ref()
+        .map(PathBuf::from)
+        .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))
+}
+async fn session_agent(
+    st: &ServerState,
+    session: SessionId,
+    model: Option<&ModelRef>,
+) -> Result<AgentSpec, CoreError> {
+    let p = st.store().read_projection_shared(session).await?;
+    let workdir = p
+        .session
+        .workdir
+        .as_deref()
+        .map(PathBuf::from)
+        .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))?;
+    let mut agent = (*st.agent).clone();
+    (agent.workdir, agent.name) = (
+        workdir,
+        p.session
+            .agent
+            .clone()
+            .unwrap_or_else(|| agent.name.clone()),
+    );
+    let active_model = model
+        .or(p.session.model.as_ref())
+        .cloned()
+        .unwrap_or_else(|| agent.model.clone());
+    if active_model != agent.model {
+        agent.reasoning = None;
+    }
+    agent.model = active_model;
+    Ok(agent)
+}
+
+enum Admission {
+    Prompt {
+        message: MessageId,
+        text: String,
+        attachments: Vec<PromptAttachment>,
+    },
+    Command {
+        message: MessageId,
+        command: String,
+        arguments: String,
+        text: String,
+    },
+    Restore,
+}
+fn check_not_stopping(st: &ServerState) -> Result<(), V2Error> {
+    if st.runs.draining() {
+        Err(V2Error::unavailable("the server is stopping"))
+    } else {
+        Ok(())
+    }
+}
+
+async fn admit(
+    st: &ServerState,
+    session: SessionId,
+    admission: Admission,
+    agent: &AgentSpec,
+    explicit_model: Option<&ModelRef>,
+) -> Result<Option<MessageId>, V2Error> {
+    check_not_stopping(st)?;
+    st.require_session(session).await?;
+    let msg = match admission {
+        Admission::Restore => return Ok(st.engine.inject_restart_prompt(session).await?),
+        Admission::Prompt {
+            message,
+            text,
+            attachments,
+        } => {
+            if !attachments.is_empty() {
+                let (model, caps) = st
+                    .engine
+                    .root_turn_model_with_capabilities(session, agent)
+                    .await?;
+                if caps.and_then(|c| c.image_input) == Some(false) {
+                    return Err(V2Error::invalid_argument(format!(
+                        "model `{model}` does not accept image input; switch to a model that does or send the prompt without attachments"
+                    )));
+                }
+            }
+            st.engine.unarchive_session(session).await?;
+            st.engine
+                .admit_user_prompt_with_attachments(session, message, text, attachments)
+                .await?
+        }
+        Admission::Command {
+            message,
+            command,
+            arguments,
+            text,
+        } => {
+            let text = if text.is_empty() {
+                let b = st
+                    .engine
+                    .active_turn_binding(session)
+                    .ok_or_else(|| V2Error::internal("command turn has no admitted binding"))?;
+                expand_session_prompt(
+                    st,
+                    session,
+                    &CatalogPlace::from_binding(st, b),
+                    &command,
+                    &arguments,
+                )
+                .await?
+                .unwrap_or_else(|| {
+                    if arguments.trim().is_empty() {
+                        format!("/{command}")
+                    } else {
+                        format!("/{command} {arguments}")
+                    }
+                })
+            } else {
+                text
+            };
+            st.engine.unarchive_session(session).await?;
+            if let Some(m) = explicit_model {
+                st.engine.switch_model(session, m.clone()).await?;
+            }
+            st.engine
+                .admit_command_prompt_with_id(session, message, command, arguments, text)
+                .await?
+        }
+    };
+    Ok(Some(msg))
+}
+
+async fn spawn_turn_run(
+    st: &ServerState,
+    session: SessionId,
+    run: RunGuard,
+    agent: AgentSpec,
+    explicit_model: Option<ModelRef>,
+    admission: Admission,
+) -> Result<bool, V2Error> {
+    let ((tx, rx), st) = (tokio::sync::oneshot::channel(), st.clone());
+    tokio::spawn(async move {
+        if run.admission_closed() {
+            drop(run);
+            let _ = tx.send(Err(V2Error::unavailable(
+                "the session run was cancelled before admission",
+            )));
+            return;
+        }
+        let step = match &admission {
+            Admission::Restore => None,
+            _ => match st.engine.reserve_turn_step(session).await {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    drop(run);
+                    let _ = tx.send(Err(e.into()));
+                    return;
+                }
+            },
+        };
+        let claimed = st
+            .engine
+            .admit_turn(
+                session,
+                TurnStart::IfIdle,
+                &run.token(),
+                admit(&st, session, admission, &agent, explicit_model.as_ref()),
+            )
+            .await;
+        let admitted_turn = match (claimed, step) {
+            (Ok(Some(t)), Some(s)) => t.with_step(s),
+            (Ok(Some(t)), None) => t,
+            (res, _) => {
+                drop(run);
+                let _ = tx.send(res.map(|_| false));
+                return;
+            }
+        };
+        let (prompt, completion, outcomes) = (
+            admitted_turn.prompt(),
+            run.admitted(admitted_turn.prompt()),
+            st.engine.watch_turn_outcomes(session),
+        );
+        let _ = tx.send(Ok(true));
+        let res = st
+            .engine
+            .run_admitted_turn(
+                admitted_turn,
+                &agent,
+                run.token(),
+                &[],
+                None,
+                explicit_model,
+            )
+            .await;
+        if let Err(error) = &res {
+            tracing::error!(%session, %error, "server turn failed");
+        }
+        complete_prompt_turn(&st, session, prompt, run, completion, outcomes, res).await;
+    });
+    rx.await
+        .map_err(|_| V2Error::internal("the turn task ended before admitting its prompt"))?
+}
+
+async fn complete_prompt_turn(
+    st: &ServerState,
+    session: SessionId,
+    prompt: MessageId,
+    run: RunGuard,
+    completion: TurnCompletion,
+    outcomes: TurnOutcomeWatch,
+    result: Result<FinishReason, CoreError>,
+) {
+    drop(run);
+    let settle = async {
+        loop {
+            if st.engine.has_active_service_work(session) {
+                st.engine.wait_service_work_idle(session).await?;
+                tokio::task::consume_budget().await;
+            }
+            let (epoch, outcome) = outcomes.wait_settled(&result).await;
+            if !st.engine.has_active_service_work(session) && outcomes.still_settled(epoch) {
+                return Ok::<_, CoreError>(outcome);
+            }
+        }
+    };
+    let outcome = tokio::select! { biased; () = completion.deleted() => return, r = settle => r };
+    let turn = prompt.to_string();
+    let info = match outcome {
+        Ok(o) => finished_turn(session, &turn, o.finish, o.error_code, o.error_message),
+        Err(e) => {
+            let e = V2Error::from(e);
+            finished_turn(
+                session,
+                &turn,
+                FinishReason::Error,
+                e.code.as_str().into(),
+                e.message,
+            )
+        }
+    };
+    completion.publish(info);
+}
+
+impl AppState {
+    /// Restore interrupted root turns through the server run registry.
+    pub async fn resume_interrupted_turns(&self) -> Vec<SessionId> {
+        let st = self.server_state();
+        let Ok(rows) = st.store().list_pending_resumes().await else {
+            return Vec::new();
+        };
+        let mut resumed = Vec::new();
+        for row in rows {
+            let s = row.session;
+            if st.is_busy(s) {
+                continue;
+            }
+            let Ok(agent) = session_agent(&st, s, None).await else {
+                continue;
+            };
+            let Some(run) = st.start_run(s) else { continue };
+            if matches!(
+                spawn_turn_run(&st, s, run, agent, None, Admission::Restore).await,
+                Ok(true)
+            ) {
+                resumed.push(s);
+            }
+        }
+        resumed
+    }
+}
+
+fn projected_turn_info(
+    st: &ServerState,
+    session: SessionId,
+    turn: &str,
+    proj: &Projection,
+    busy: bool,
+) -> pb::TurnInfo {
+    let (tid, msgs) = (turn.parse::<MessageId>().ok(), &proj.session.messages);
+    let (assistant, admitted, has_later) = match tid
+        .and_then(|id| msgs.iter().position(|m| m.id == id))
+    {
+        Some(i) if msgs[i].role == Role::User => {
+            let rest = &msgs[i + 1..];
+            let end = rest.iter().position(|m| m.role == Role::User);
+            let mut assts = rest[..end.unwrap_or(rest.len())]
+                .iter()
+                .rev()
+                .filter(|m| m.role == Role::Assistant);
+            (
+                assts
+                    .clone()
+                    .find(|m| m.finish.is_some())
+                    .or_else(|| assts.next()),
+                msgs[i].finish,
+                end.is_some(),
+            )
+        }
+        Some(i) if msgs[i].role == Role::Assistant => (Some(&msgs[i]), None, i + 1 < msgs.len()),
+        _ => (None, None, false),
+    };
+    if busy && (st.runs.admitted_turn(session) == tid || !has_later) {
+        return running_info(session, turn);
+    }
+    let (code, msg) = assistant
+        .filter(|m| m.finish == Some(FinishReason::Error))
+        .and_then(|m| m.error.as_ref())
+        .map(|e| (e.code.clone(), e.message.clone()))
+        .unwrap_or_default();
+    match assistant.map_or(admitted, |m| m.finish) {
+        Some(reason) => finished_turn(session, turn, reason, code, msg),
+        None => pb::TurnInfo {
+            state: pb::TurnState::Admitted as i32,
+            ..running_info(session, turn)
+        },
+    }
+}
+fn finished_turn(
+    session: SessionId,
+    turn: &str,
+    reason: FinishReason,
+    error_code: String,
+    error_message: String,
+) -> pb::TurnInfo {
+    let state = match reason {
+        FinishReason::Error => pb::TurnState::Failed,
+        FinishReason::Cancelled => pb::TurnState::Cancelled,
+        _ => pb::TurnState::Finished,
+    };
+    pb::TurnInfo {
+        id: turn.into(),
+        session: session.to_string(),
+        state: state as i32,
+        finish: convert::finish_reason(reason),
+        error_code,
+        error_message,
+    }
+}
+fn running_info(session: SessionId, turn: &str) -> pb::TurnInfo {
+    pb::TurnInfo {
+        id: turn.into(),
+        session: session.to_string(),
+        state: pb::TurnState::Running as i32,
+        ..Default::default()
+    }
+}
+
+async fn run_shell_turn(
+    st: &ServerState,
+    session: SessionId,
+    message: MessageId,
+    shell: pb::ShellTurn,
+) -> Result<pb::TurnInfo, V2Error> {
+    let mut agent = session_agent(st, session, None).await?;
+    let agent_override = (!shell.agent.trim().is_empty()).then(|| {
+        let n = AgentName::new(shell.agent.trim());
+        agent.name = n.clone();
+        n
+    });
+    let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
+    let (completion, task) = (run.admitted(message), st.clone());
+    tokio::spawn(async move {
+        let outcome = async {
+            check_not_stopping(&task)?;
+            let lease = task.engine.try_begin_session_turn(session).await?;
+            task.engine.prepare_turn_runtime(&lease).await?;
+            let claimed = task
+                .engine
+                .claim_shell_command(session, shell.command.clone())
+                .await?;
+            if let Some(m) = &shell.model {
+                let (p, mid) = (m.provider_id.trim(), m.model_id.trim());
+                if !p.is_empty() && !mid.is_empty() {
+                    task.engine
+                        .switch_model(session, ModelRef::new(format!("{p}/{mid}")))
+                        .await?;
+                }
+            }
+            task.engine.unarchive_session(session).await?;
+            Ok::<_, V2Error>(
+                task.engine
+                    .run_claimed_shell(
+                        session,
+                        message,
+                        &agent,
+                        agent_override,
+                        claimed,
+                        run.token(),
+                        Some(lease),
+                    )
+                    .await?,
+            )
+        }
+        .await;
+        drop(run);
+        let out = match outcome {
+            Ok(o) => o,
+            Err(e) => {
+                completion.publish(finished_turn(
+                    session,
+                    &message.to_string(),
+                    FinishReason::Error,
+                    e.code.as_str().into(),
+                    e.message.clone(),
+                ));
+                return Err(e);
+            }
+        };
+        let (ec, em) = match out.error {
+            Some(m) if out.finish == FinishReason::Error => ("shell_error".into(), m),
+            _ => (String::new(), String::new()),
+        };
+        let info = finished_turn(session, &out.message.to_string(), out.finish, ec, em);
+        completion.publish(info.clone());
+        Ok(info)
+    })
+    .await
+    .map_err(|e| V2Error::internal(format!("shell turn task failed: {e}")))?
+}
+
+pub(super) async fn create_turn(
+    State(st): State<ServerState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<pb::CreateTurnRequest>,
+) -> V2Res<pb::CreateTurnResponse> {
+    let session = parse_session(&id)?;
+    st.require_session(session).await?;
+    st.engine.ensure_external_turn_allowed(session).await?;
+    let message = MessageId::new();
+    let (explicit, admission) = match req.kind {
+        Some(Kind::Prompt(p)) => {
+            let mut atts: Vec<_> = p
+                .attachments
+                .into_iter()
+                .map(|a| PromptAttachment {
+                    name: a.name,
+                    mime: a.mime,
+                    data: a.data,
+                    path: Some(a.path),
+                })
+                .collect();
+            validate_prompt_attachments(&mut atts)
+                .map_err(|e| V2Error::invalid_argument(e.to_string()))?;
+            (
+                None,
+                Admission::Prompt {
+                    message,
+                    text: p.text,
+                    attachments: atts,
+                },
+            )
+        }
+        Some(Kind::Command(c)) => (
+            (!c.model.trim().is_empty()).then(|| ModelRef::new(c.model.trim())),
+            Admission::Command {
+                message,
+                command: c.command,
+                arguments: c.arguments,
+                text: c.text,
+            },
+        ),
+        Some(Kind::Shell(shell)) => {
+            return Ok(Json(pb::CreateTurnResponse {
+                turn: Some(run_shell_turn(&st, session, message, shell).await?),
+            }));
+        }
+        None => return Err(V2Error::invalid_argument("missing turn kind")),
+    };
+    let agent = session_agent(&st, session, explicit.as_ref()).await?;
+    let run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
+    spawn_turn_run(&st, session, run, agent, explicit, admission).await?;
+    Ok(Json(pb::CreateTurnResponse {
+        turn: Some(running_info(session, &message.to_string())),
+    }))
+}
+
+pub(super) async fn get_turn(
+    State(st): State<ServerState>,
+    AxumPath((id, turn)): AxumPath<(String, String)>,
+) -> V2Res<pb::TurnInfo> {
+    let s = parse_session(&id)?;
+    st.require_session(s).await?;
+    Ok(Json(projected_turn_info(
+        &st,
+        s,
+        &turn,
+        &*st.proj(s).await?,
+        st.is_busy(s),
+    )))
+}
+pub(super) async fn wait_turn(
+    State(st): State<ServerState>,
+    AxumPath((id, turn)): AxumPath<(String, String)>,
+    Query(q): Query<QMap>,
+) -> V2Res<pb::TurnInfo> {
+    let req: pb::WaitTurnRequest =
+        query_request(&[("session", id.as_str()), ("turn", turn.as_str())], &q)?;
+    Ok(Json(wait_turn_info(&st, req).await?))
+}
+pub(super) async fn wait_turn_info(
+    st: &ServerState,
+    req: pb::WaitTurnRequest,
+) -> Result<pb::TurnInfo, V2Error> {
+    let s = parse_session(&req.session)?;
+    let Some(mut rx) = req
+        .turn
+        .parse()
+        .ok()
+        .and_then(|t| st.runs.subscribe_completion(s, t))
+    else {
+        st.require_session(s).await?;
+        return Ok(projected_turn_info(
+            st,
+            s,
+            &req.turn,
+            &*st.proj(s).await?,
+            false,
+        ));
+    };
+    let done = async { rx.wait_for(Option::is_some).await.map(|v| v.clone()) };
+    let res = if req.timeout_ms == 0 {
+        done.await
+    } else {
+        match tokio::time::timeout(Duration::from_millis(req.timeout_ms.min(600_000)), done).await {
+            Ok(r) => r,
+            Err(_) => Ok(rx.borrow().clone()),
+        }
+    };
+    match res {
+        Ok(Some(CompletionResult::Finished(info))) => Ok(info),
+        Ok(Some(CompletionResult::Deleted)) => Err(V2Error::session_not_found(&req.session)),
+        Ok(None) => Ok(running_info(s, &req.turn)),
+        Err(_) => Err(V2Error::internal(
+            "the turn task ended without publishing its result",
+        )),
+    }
+}
+pub(super) async fn cancel_turn(
+    State(st): State<ServerState>,
+    AxumPath((id, turn)): AxumPath<(String, String)>,
+    body: axum::body::Bytes,
+) -> V2Res<pb::TurnInfo> {
+    let s = parse_session(&id)?;
+    let only_cur = !body.is_empty()
+        && serde_json::from_slice::<pb::CancelTurnRequest>(&body)
+            .map_err(|e| V2Error::invalid_argument(e.to_string()))?
+            .only_if_current;
+    st.interactive(async {
+        let finish = st.engine.finish_user_stop(s);
+        let signalled = if only_cur {
+            if st.runs.admitted_turn(s).is_some() {
+                st.runs.cancel_matching(s, &turn, || {
+                    st.engine.cancel_user_turn(s);
+                })
+            } else {
+                turn.parse()
+                    .is_ok_and(|m| st.engine.cancel_user_turn_matching(s, m))
+            }
+        } else {
+            st.engine.cancel_user_turn(s) | st.runs.cancel(s)
+        };
+        if signalled {
+            let eng = st.engine.clone();
+            st.spawn_background(async move {
+                finish.await;
+                if !only_cur {
+                    let _ = eng.cancel_service_work(s).await;
+                }
+            });
+            return Ok(Json(pb::TurnInfo {
+                id: turn,
+                session: s.to_string(),
+                state: pb::TurnState::Cancelled as i32,
+                finish: pb::FinishReason::Cancelled as i32,
+                ..Default::default()
+            }));
+        }
+        if !(st.runs.is_busy(s) || st.engine.turn_active(s)) {
+            st.require_session(s).await?;
+        }
+        let cancelled = !only_cur && st.cancel_run(s).await;
+        let mut info = projected_turn_info(&st, s, &turn, &*st.proj(s).await?, st.is_busy(s));
+        if cancelled {
+            (info.state, info.finish) = (
+                pb::TurnState::Cancelled as i32,
+                pb::FinishReason::Cancelled as i32,
+            );
+        }
+        Ok(Json(info))
+    })
+    .await
+}

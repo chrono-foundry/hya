@@ -224,14 +224,12 @@ impl Host {
     fn allocate(profile: HostProfile) -> *mut Self {
         let (anchor, inbound, _) = Anchor::open("test/conformance-host", ignore_log).unwrap();
         anchor.get().allocating.store(true, Ordering::Release);
-        let scope = Scope {
-            session: None,
-            run: None,
-            deadline_mono_ns: 0,
-            stage: None,
-            tool: None,
-        };
-        inbound.controls.scopes.lock().unwrap().insert(TOKEN, scope);
+        inbound
+            .controls
+            .scopes
+            .lock()
+            .unwrap()
+            .insert(TOKEN, Scope::default());
         let host = Box::into_raw(Box::new(Self {
             table: HostTable {
                 abi_major: ABI_MAJOR,

@@ -4,8 +4,11 @@
 
 use std::time::Duration;
 
+use crate::common::{
+    BackendExt as _, E2eEnvBuilder, EnvExt as _, FakeExt as _, default_backend_bin, text_step,
+    tool_step, unique_temp_dir,
+};
 use hya_api::v2 as pb;
-use hya_e2e::{E2eEnvBuilder, default_backend_bin, text_step, tool_step, unique_temp_dir};
 use serde_json::{Value, json};
 
 struct TempCleanup(std::path::PathBuf);
@@ -79,7 +82,7 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         .await
         .expect("headless bare env");
 
-    let bare_db = headless.root.join("pure-bare-exec.db");
+    let bare_db = headless.backend.root.join("pure-bare-exec.db");
     let mut exec_cmd = headless.command();
     exec_cmd
         .args(["--bare", "--model", "fake/model", "--yolo", "--db"])
@@ -99,7 +102,8 @@ async fn pure_hya_bare_exec_and_serve_without_builtin_bundles() {
         exec_stdout.contains("PURE_BARE_EXEC_OK"),
         "missing final text in bare exec JSONL: {exec_stdout}"
     );
-    let edited_disk = std::fs::read_to_string(headless.project.join("bare_notes.txt")).unwrap();
+    let edited_disk =
+        std::fs::read_to_string(headless.backend.project().join("bare_notes.txt")).unwrap();
     assert_eq!(edited_disk, "alpha\nBARE_EDITED\ngamma\n");
 
     let exec_reqs = headless.fake.requests().unwrap();

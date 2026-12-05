@@ -397,7 +397,7 @@ snapshot and joins the session's group table on `NeedsApproval`:
   the official bundle repository and checks it through
   `PermissionPlane::assert`. Its key is `WebFetch(<scheme>://<host>[:port]/*)`.
 - **Dynamic URI handlers.** A `DynamicUriHandler`
-  (`crates/hya-backend/src/tool/handle/mod.rs`) that reaches a resource outside
+  (`crates/hya-backend/src/tool/handle.rs:51`) that reaches a resource outside
   the call's approval asserts it the same way.
 - **Nested `code-mode__run` calls.** Each nested call is resolved, decided and
   grouped like a top-level call. Its member id is `(parent ToolCallId,
@@ -540,7 +540,7 @@ any other token does. So, until HT-7.3:
   (`permission/policy/<name>.rs`); per-session snapshot cells and the path
   cache in `crates/hya-backend/src/engine/engine/permissions.rs`; the batch step
   boundary in `crates/hya-backend/src/core_kernel/kernel/mod.rs` (keeping `rewrite` and
-  `todo` inline) and `crates/hya-backend/src/engine/engine/turn/tool_gate.rs`; group
+  `todo` inline) and `crates/hya-backend/src/engine/engine/turn/exec.rs`; group
   parking and id rotation in `crates/hya-backend/src/server/pending.rs`.
   None of these is hashed. Adding a `mod` line to `permission.rs` is a token
   change and breaks `check-abi`.

@@ -7,10 +7,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hya_api::v2 as pb;
-use hya_e2e::{
-    E2eEnv, E2eEnvBuilder, E2eError, fake_requests_from, text_step, tool_step, unique_temp_dir,
+use crate::common::{
+    E2eEnv, E2eEnvBuilder, E2eError, EnvExt as _, FakeExt as _, fake_requests_from, text_step,
+    tool_step, unique_temp_dir,
 };
+use hya_api::v2 as pb;
 use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
 
@@ -50,8 +51,8 @@ async fn create_session_in_project(env: &E2eEnv, project: &str) -> SessionId {
     let resp = env
         .client
         .create_session(&pb::CreateSessionRequest {
-            agent: env.agent.clone(),
-            model: env.model.clone(),
+            agent: "hya-bare".into(),
+            model: "fake/model".into(),
             workdir: None,
             project_id: project.to_string(),
             ..Default::default()
@@ -91,8 +92,13 @@ fn assert_no_pending(env: &E2eEnv, pending: &Value, context: &str) {
     );
 }
 
-/// T1.7, T2.32, T2.34 on one manual-mode (`yolo(false)`) backend.
+/// T1.7, T2.32–T2.34 — manual permissions, multi-root Project scope, bash cwd exemption, and yolo bypass.
 #[tokio::test]
+async fn permissions_project_scope_and_yolo() {
+    manual_permissions_project_scope_and_yolo_switch().await;
+    yolo_allows_external_directory().await;
+}
+
 async fn manual_permissions_project_scope_and_yolo_switch() {
     let root_a = TempDir::new("scope-root-a");
     let root_b = TempDir::new("scope-root-b");
@@ -102,8 +108,8 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
     let bash_outside = TempDir::new("scope-bash-outside");
 
     let in_b = root_b.write_file("in-b.txt", "READ_B_MARKER");
-    let foo = outside.write_file("foo.txt", "READ_C_FOO_MARKER");
-    let bar = outside.write_file("bar.txt", "READ_C_BAR_MARKER");
+    let outside_a = outside.write_file("foo.txt", "READ_C_FOO_MARKER");
+    let outside_b = outside.write_file("bar.txt", "READ_C_BAR_MARKER");
 
     let env = E2eEnvBuilder::new()
         .yolo(false)
@@ -174,7 +180,7 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
     let before = env.fake_requests().unwrap().len();
     env.fake
         .push_scripts([
-            tool_step("read", json!({ "path": foo.display().to_string() })),
+            tool_step("read", json!({ "path": outside_a.display().to_string() })),
             text_step("READ_C_FOO_DONE"),
         ])
         .unwrap();
@@ -198,7 +204,7 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
     let before = env.fake_requests().unwrap().len();
     env.fake
         .push_scripts([
-            tool_step("read", json!({ "path": bar.display().to_string() })),
+            tool_step("read", json!({ "path": outside_b.display().to_string() })),
             text_step("READ_C_BAR_DONE"),
         ])
         .unwrap();
@@ -216,7 +222,7 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
     let session3 = create_session_in_project(&env, &project2.id).await;
     env.fake
         .push_scripts([
-            tool_step("read", json!({ "path": foo.display().to_string() })),
+            tool_step("read", json!({ "path": outside_a.display().to_string() })),
             text_step("READ_C_FOO_AGAIN_DONE"),
         ])
         .unwrap();
@@ -333,9 +339,6 @@ async fn manual_permissions_project_scope_and_yolo_switch() {
     );
 }
 
-/// T1.8 (`ask_user` + legacy `question` alias) and T2.33 (`--yolo` bypasses
-/// `ExternalDirectory` on reads outside every Project root).
-#[tokio::test]
 async fn yolo_allows_external_directory() {
     let root = TempDir::new("yolo-root");
     let outside = TempDir::new("yolo-outside");

@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 static ENV_LOCK: RwLock<()> = RwLock::new(());
@@ -37,20 +37,6 @@ impl EnvGuard {
             saved: Vec::new(),
             current_dir: None,
         }
-    }
-
-    pub(crate) fn with_home(home: &Path, cwd: &Path) -> Self {
-        let mut guard = Self::new();
-        guard.current_dir = Some(std::env::current_dir().unwrap());
-        std::fs::create_dir_all(home).unwrap();
-        std::fs::create_dir_all(cwd).unwrap();
-        guard.remove("HYA_HOME");
-        guard.remove("HYA_CONFIG");
-        guard.set("HOME", home);
-        guard.set("XDG_CONFIG_HOME", home);
-        guard.set("XDG_DATA_HOME", home);
-        std::env::set_current_dir(cwd).unwrap();
-        guard
     }
 
     fn save(&mut self, name: &str) {

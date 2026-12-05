@@ -462,7 +462,6 @@ impl RuntimeCatalogRefresh for FnRefresh {
 // Section 1: Builtin Agents, Agent Catalog & Role/Roster
 // ===========================================================================
 
-#[test]
 fn core_agents_bundle_and_roster_invariants() {
     let multi_agent = support::first_party_bundle("hya/multi-agent");
     let multi_agent_ids: Vec<_> = multi_agent.bundles()[0]
@@ -553,7 +552,6 @@ fn core_agents_bundle_and_roster_invariants() {
     );
 }
 
-#[test]
 fn two_default_agent_bundles_are_rejected() {
     let mut other = core_agents_bundle();
     other.identity.id = "acme/agents".into();
@@ -568,7 +566,6 @@ fn two_default_agent_bundles_are_rejected() {
     );
 }
 
-#[tokio::test]
 async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
     let mut shadow = prep_agent("hya-bare");
     shadow.role = AgentRole::Child;
@@ -763,7 +760,6 @@ async fn agent_catalog_bundle_resolution_shadowing_and_spawn_authorization() {
     );
 }
 
-#[test]
 fn agent_catalog_private_and_first_party_agent_runs() {
     let mk = |bid, aid, priv_, spawn: &[&str]| {
         let mut a = prep_agent(aid);
@@ -858,7 +854,6 @@ fn agent_catalog_private_and_first_party_agent_runs() {
 // Section 2: Fixed System Agents & Historical Agent Identity
 // ===========================================================================
 
-#[tokio::test]
 async fn title_agent_call_options_resolve_prompt_and_remembered_model() {
     let title_prompt = support::core_agents().bundles()[0]
         .agents()
@@ -931,7 +926,6 @@ async fn title_agent_call_options_resolve_prompt_and_remembered_model() {
     assert!(provider.requests().is_empty());
 }
 
-#[tokio::test]
 async fn manual_compaction_waits_for_the_turn_lease() {
     let dir = TestDir::new("manual-compact-lease");
     let provider = RecordingProvider::new();
@@ -959,7 +953,6 @@ async fn manual_compaction_waits_for_the_turn_lease() {
     );
 }
 
-#[tokio::test]
 async fn historical_agent_identity_replay_fork_and_task_fallback() {
     const HISTORICAL: &str = "legacy-custom-agent-v1";
     let dir = TestDir::new("historical-identity");
@@ -1054,7 +1047,6 @@ async fn historical_agent_identity_replay_fork_and_task_fallback() {
 // Section 3: Agent Resource View
 // ===========================================================================
 
-#[tokio::test]
 async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     let dir = TestDir::new("resource-view-plane");
     dir.write_skill("workdir-skill");
@@ -1157,7 +1149,6 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     }
 }
 
-#[tokio::test]
 async fn agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch() {
     let dir = TestDir::new("resource-view-alias-mcp");
 
@@ -1302,7 +1293,6 @@ fn effort_engine(
     .with_round_retry_waits(&ZERO_RETRY_WAITS)
 }
 
-#[tokio::test]
 async fn agent_effort_precedence_between_round_updates_and_corrupt_propagation() {
     let dir = TestDir::new("effort-precedence");
 
@@ -1514,7 +1504,6 @@ impl Drop for ShmWriteHold {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
 async fn agent_effort_storage_fault_round_one_fail_vs_round_two_reuse() {
     // Part A: read fault after round 1 reuses round 1 effort.
     let dir_a = TestDir::new("effort-shm-reuse");
@@ -1626,7 +1615,6 @@ async fn agent_effort_storage_fault_round_one_fail_vs_round_two_reuse() {
     ));
 }
 
-#[tokio::test]
 async fn agent_model_configuration_session_override_and_model_selection() {
     let dir = TestDir::new("agent-model-config");
     let m = |v: &str| ModelRef::new(format!("fake/{v}"));
@@ -1828,7 +1816,6 @@ async fn agent_model_configuration_session_override_and_model_selection() {
     );
 }
 
-#[test]
 fn agent_model_preferences_snapshot_and_resolution_precedence() {
     let dir = TestDir::new("agent-model-prefs");
     let reg = local_runtime(support::stand_in_registry(), builtin_only_catalog());
@@ -1942,7 +1929,6 @@ fn agent_model_preferences_snapshot_and_resolution_precedence() {
     );
 }
 
-#[tokio::test]
 async fn category_routing_resolution_failover_and_child_execution() {
     let cats = [
         ("quick", "gw/quick-model"),
@@ -2071,7 +2057,6 @@ fn probe_hooks() -> Arc<dyn NativeHook> {
     Arc::new(HookProbe::healthy())
 }
 
-#[test]
 fn catalog_scope_isolation_lazy_rebuild_and_generations() {
     let (root_a, root_b) = (TestDir::new("scope-iso-a"), TestDir::new("scope-iso-b"));
     let registry = RuntimeRegistry::new(support::stand_in_registry(), builtin_only_catalog());
@@ -2148,7 +2133,6 @@ fn catalog_scope_isolation_lazy_rebuild_and_generations() {
     );
 }
 
-#[test]
 fn catalog_scope_failures_drop_hooks_and_model_shadowing() {
     struct Owner;
     impl RuntimeSourceOwner for Owner {}
@@ -2461,7 +2445,6 @@ async fn mk_sess(
         .unwrap()
 }
 
-#[tokio::test]
 async fn session_catalog_scope_project_directory_child_and_skills() {
     let dir = TestDir::new("session-scope-resolve");
     let (a, b, c, b_src, out, elsewhere) = (
@@ -2625,7 +2608,6 @@ async fn session_catalog_scope_project_directory_child_and_skills() {
     );
 }
 
-#[tokio::test]
 async fn session_catalog_scope_apis_modes_invalidation_lru_and_ttl() {
     let dir = TestDir::new("session-scope-lifecycle");
     let (a, x, y, z) = (
@@ -2743,7 +2725,6 @@ async fn session_catalog_scope_apis_modes_invalidation_lru_and_ttl() {
 // Section 6: Runtime Registry, Naming/Schemes, Generations, Refresh & Rebind
 // ===========================================================================
 
-#[test]
 fn runtime_registry_atomic_refresh_noop_and_concurrency() {
     let dir = TestDir::new("rt-atomic");
     dir.write_skill("stable_skill");
@@ -2837,7 +2818,6 @@ fn runtime_registry_atomic_refresh_noop_and_concurrency() {
     }
 }
 
-#[test]
 fn runtime_registry_source_naming_masks_and_alias_rejection() {
     let dir = TestDir::new("rt-naming");
     let src = |id, digest, decl, canon, aliases| {
@@ -2965,7 +2945,6 @@ fn runtime_registry_source_naming_masks_and_alias_rejection() {
     }
 }
 
-#[test]
 fn runtime_registry_plugin_hook_order_and_schema_claims() {
     let dir = TestDir::new("rt-hooks-schemes");
 
@@ -3186,7 +3165,6 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
     );
 }
 
-#[test]
 fn runtime_generation_pinning_and_cross_generation_isolation() {
     let dir = TestDir::new("rt-gen-pin");
     dir.write_skill("skill_n");
@@ -3287,7 +3265,6 @@ fn runtime_generation_pinning_and_cross_generation_isolation() {
     assert!(std::ptr::eq(gen_n2.agent_catalog(), next_cat.as_ref()));
 }
 
-#[tokio::test]
 async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
     let dir = TestDir::new("rt-refresh-entries");
     let pub_cat = |calls: Arc<AtomicUsize>, cat: Arc<AgentCatalog>| {
@@ -3454,7 +3431,6 @@ async fn runtime_catalog_refresh_entry_points_and_loop_reuse() {
     assert_eq!(c_loop.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn round_rebind_tools_failure_and_prompt_updates() {
     let dir = TestDir::new("round-rebind-main");
     let mk_rt = |cat| {
@@ -3589,7 +3565,6 @@ async fn round_rebind_tools_failure_and_prompt_updates() {
     assert!(s2.contains("round-rebind prompt v2") && !s2.contains("round-rebind prompt v1"));
 }
 
-#[tokio::test]
 async fn round_rebind_initial_context_member_isolation_and_hooks() {
     struct GatedTurnProvider {
         call: AtomicUsize,
@@ -4072,7 +4047,6 @@ async fn sidecar_engine(provider: Arc<dyn Provider>, spy: Arc<SidecarSpy>) -> Ar
     )
 }
 
-#[tokio::test]
 async fn root_turn_bundle_prompt_missing_agent_and_workdir_precedence() {
     let dir = TestDir::new("root-prec-prompt");
     dir.write_skill("session-skill");
@@ -4203,7 +4177,6 @@ async fn root_turn_bundle_prompt_missing_agent_and_workdir_precedence() {
     );
 }
 
-#[tokio::test]
 async fn root_turn_bundle_model_and_reasoning_precedence() {
     let dir = TestDir::new("root-prec-model-reason");
     let mut hm = prep_agent("hya-main");
@@ -4244,7 +4217,6 @@ async fn root_turn_bundle_model_and_reasoning_precedence() {
     );
 }
 
-#[tokio::test]
 async fn root_sidecar_ack_gate_generation_length_and_shutdown_error() {
     let dir = TestDir::new("root-sidecar-ack");
     let spec = agent_spec("hya-main", "session-model", dir.path());
@@ -4372,7 +4344,6 @@ async fn root_sidecar_ack_gate_generation_length_and_shutdown_error() {
     );
 }
 
-#[tokio::test]
 async fn root_sidecar_transport_loss_after_ack_in_flight_and_pending_start() {
     let dir = TestDir::new("root-sidecar-loss");
     let spec = agent_spec("hya-main", "session-model", dir.path());
@@ -4548,7 +4519,6 @@ async fn root_sidecar_transport_loss_after_ack_in_flight_and_pending_start() {
     );
 }
 
-#[tokio::test]
 async fn root_sidecar_activation_hooks_observe_events_and_fence_transport_loss() {
     let dir = TestDir::new("root-sidecar-hooks");
     let spec = agent_spec("hya-main", "session-model", dir.path());
@@ -4770,7 +4740,6 @@ fn api_reply(status: u16, body: Value) -> Option<BundleApiReply> {
     Some(BundleApiReply { status, body })
 }
 
-#[tokio::test]
 async fn bundle_api_routing_params_scopes_and_method_matching() {
     let (src, rec) = bundle_api_source(api_reply(201, json!({"stored": true})));
     let apis: &SourceApis = src.apis().unwrap();
@@ -4849,7 +4818,6 @@ async fn bundle_api_routing_params_scopes_and_method_matching() {
     }
 }
 
-#[tokio::test]
 async fn bundle_api_routing_validation_and_reply_failures() {
     let (src, rec) = bundle_api_source(api_reply(200, Value::Null));
     let apis = src.apis().unwrap();
@@ -4890,4 +4858,65 @@ async fn bundle_api_routing_validation_and_reply_failures() {
         .await
         .unwrap();
     assert_eq!((out.status, out.body), (204, Value::Null));
+}
+
+// Consolidated scenario suites.
+#[test]
+fn catalog_and_agents_suite_1() {
+    core_agents_bundle_and_roster_invariants();
+    two_default_agent_bundles_are_rejected();
+    agent_catalog_private_and_first_party_agent_runs();
+    agent_model_preferences_snapshot_and_resolution_precedence();
+    catalog_scope_isolation_lazy_rebuild_and_generations();
+}
+
+#[test]
+fn catalog_and_agents_suite_2() {
+    catalog_scope_failures_drop_hooks_and_model_shadowing();
+    runtime_registry_atomic_refresh_noop_and_concurrency();
+    runtime_registry_source_naming_masks_and_alias_rejection();
+    runtime_registry_plugin_hook_order_and_schema_claims();
+    runtime_generation_pinning_and_cross_generation_isolation();
+}
+
+#[tokio::test]
+async fn catalog_and_agents_suite_3() {
+    agent_catalog_bundle_resolution_shadowing_and_spawn_authorization().await;
+    title_agent_call_options_resolve_prompt_and_remembered_model().await;
+    manual_compaction_waits_for_the_turn_lease().await;
+    historical_agent_identity_replay_fork_and_task_fallback().await;
+    agent_resource_view_origin_plane_and_out_of_plane_refusal().await;
+}
+
+#[tokio::test]
+async fn catalog_and_agents_suite_4() {
+    agent_resource_view_canonical_allow_deny_alias_and_mcp_dispatch().await;
+    agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
+    agent_effort_storage_fault_round_one_fail_vs_round_two_reuse().await;
+    agent_model_configuration_session_override_and_model_selection().await;
+    category_routing_resolution_failover_and_child_execution().await;
+}
+
+#[tokio::test]
+async fn catalog_and_agents_suite_5() {
+    session_catalog_scope_project_directory_child_and_skills().await;
+    session_catalog_scope_apis_modes_invalidation_lru_and_ttl().await;
+    runtime_catalog_refresh_entry_points_and_loop_reuse().await;
+    round_rebind_tools_failure_and_prompt_updates().await;
+    round_rebind_initial_context_member_isolation_and_hooks().await;
+}
+
+#[tokio::test]
+async fn catalog_and_agents_suite_6() {
+    root_turn_bundle_prompt_missing_agent_and_workdir_precedence().await;
+    root_turn_bundle_model_and_reasoning_precedence().await;
+    root_sidecar_ack_gate_generation_length_and_shutdown_error().await;
+    root_sidecar_transport_loss_after_ack_in_flight_and_pending_start().await;
+    root_sidecar_activation_hooks_observe_events_and_fence_transport_loss().await;
+}
+
+#[tokio::test]
+async fn catalog_and_agents_suite_7() {
+    bundle_api_routing_params_scopes_and_method_matching().await;
+    bundle_api_routing_validation_and_reply_failures().await;
 }

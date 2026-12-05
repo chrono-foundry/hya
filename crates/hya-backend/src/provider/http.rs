@@ -1,228 +1,76 @@
-//! `HttpProvider` — drives a `Protocol` over reqwest + SSE into the canonical
-//! `Event` stream. One provider per upstream route, selected by the model id
-//! it serves.
-
-use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::{Future, poll_fn},
+    io,
+    pin::{Pin, pin},
+    sync::{Arc, Mutex, OnceLock},
+    task::Poll,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use hya_native_v3_wire::domain::{Message, MessageId, ModelRef, SessionId};
+use futures::{Stream, StreamExt as _};
+use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, SessionId};
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
 };
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
-use tokio::time::{sleep, timeout};
-
-pub mod host_codec;
-#[cfg(test)]
-mod output_limit_tests;
-#[cfg(test)]
-mod shard_tests;
-mod stream;
-use host_codec::{Authority, EncodeInput, Encoded, HostEncoder, HostProtocol, Purpose};
-
-use crate::provider::{
-    Capabilities, CompactedWindow, CompletionRequest, EventStream, ModelCatalogSource,
-    OpenAiChatDecoder, OpenAiChatProtocol, Protocol, Provider, ProviderError, ProviderModel,
-    ReasoningEffort, RequestHeader, RequestPurpose, RouteCredential,
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, mpsc},
+    time::{Instant as TokioInstant, sleep, timeout},
 };
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 pub use crate::provider::router::BatchEventStream;
-use crate::provider::router::CompletionRequestView;
+use crate::provider::{
+    router::CompletionRequestView, stream_error::classify_error_frame, wire::push_coalesced, *,
+};
+use host_codec::{Authority, EncodeInput, Encoded, HostDecoder, HostProtocol, Purpose, SseRead};
 
-const MAX_REQUEST_ATTEMPTS: usize = 3;
-const BASE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
-const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Bounded request budget before successful response headers establish a stream.
-/// Transport, HTTP 429/5xx and one forced auth refresh share this budget.
-/// Established streams are never replayed here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RetryConfig {
-    /// Total request attempts per streamed completion, including the first.
-    /// Clamped to at least 1.
-    pub max_attempts: usize,
-    /// Exponential backoff seed for the first retry (`2^attempt` growth).
-    pub backoff_base: Duration,
-    /// Ceiling for the exponential backoff and `Retry-After` waits.
-    pub backoff_max: Duration,
-}
-
-impl Default for RetryConfig {
-    fn default() -> Self {
-        Self {
-            max_attempts: MAX_REQUEST_ATTEMPTS,
-            backoff_base: BASE_RETRY_DELAY,
-            backoff_max: MAX_RETRY_AFTER,
-        }
-    }
-}
-
-impl RetryConfig {
-    /// Clamp caller-supplied values onto a usable budget.
-    #[must_use]
-    pub fn normalized(self) -> Self {
-        Self {
-            max_attempts: self.max_attempts.max(1),
-            backoff_base: self.backoff_base,
-            backoff_max: self.backoff_max.max(self.backoff_base),
-        }
-    }
-}
-
-/// HTTP transport, credentials and pre-stream request policy.
-struct RouteCore {
-    protocol: Arc<dyn Protocol>,
-    credential: Option<RouteCredential>,
-    session_headers: bool,
-    bearer_resolver: Option<BearerResolver>,
-    credential_resolver: Option<CredentialResolver>,
-    auth_refresher: Option<AuthRefresher>,
-    response_header_timeout: Duration,
-    retry: RetryConfig,
-    clients: [ClientShard; CLIENT_SHARDS],
-    route_slots: Arc<Semaphore>,
-    assign_shard: Mutex<()>,
-}
-
 const CLIENT_SHARDS: usize = 16;
 const STREAMS_PER_SHARD: usize = 80;
 const ROUTE_REQUESTS: usize = CLIENT_SHARDS * STREAMS_PER_SHARD;
+const MAX_STREAM_BYTES: u32 = 1024 * 1024;
 static UPSTREAM_REQUESTS: Semaphore = Semaphore::const_new(2048);
 
+type BoxRes<T> = Pin<Box<dyn Future<Output = Result<T, ProviderError>> + Send>>;
+pub type BearerResolver = Arc<dyn Fn() -> BoxRes<SecretString> + Send + Sync>;
+pub type CredentialResolver =
+    Arc<dyn Fn() -> BoxRes<(Option<RouteCredential>, bool)> + Send + Sync>;
+pub type AuthRefresher = Arc<dyn Fn(SecretString) -> BoxRes<()> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryConfig {
+    pub max_attempts: usize,
+    pub backoff_base: Duration,
+    pub backoff_max: Duration,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelMetadata {
+    pub cost: Option<ModelCost>,
+    pub modalities_input: Option<Vec<String>>,
+    pub modalities_output: Option<Vec<String>>,
+    pub tools: Option<bool>,
+    pub prompt_cache: Option<bool>,
+    pub compat: ModelCompat,
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ModelLimitOverride {
+    pub context: u32,
+    pub output: u32,
+}
 struct ClientShard {
     client: OnceLock<Result<reqwest::Client, String>>,
     slots: Arc<Semaphore>,
 }
-
-impl ClientShard {
-    fn builder() -> reqwest::ClientBuilder {
-        // Reqwest keys connections by origin and applies the client's proxy
-        // policy. Redirects could forward custom authentication headers.
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            // Until ALPN completes, the pool cannot tell that requests can
-            // share a connection. Avoid racing a shard's cold TLS dials.
-            .connector_layer(tower::limit::ConcurrencyLimitLayer::new(1))
-            .pool_max_idle_per_host(1)
-            .http2_adaptive_window(true)
-    }
-}
-
-/// TLS configuration shared by every shard's client.
-///
-/// A client otherwise loads and parses the system root store itself, so each
-/// shard put in use by concurrent streams would hold its own copy.
-pub(crate) fn shared_tls() -> Result<&'static rustls::ClientConfig, String> {
-    static TLS: OnceLock<Result<rustls::ClientConfig, String>> = OnceLock::new();
-    TLS.get_or_init(|| {
-        // Mirrors reqwest's own rustls setup for `rustls-tls-native-roots`.
-        let native = rustls_native_certs::load_native_certs();
-        let mut roots = rustls::RootCertStore::empty();
-        let (valid, invalid) = roots.add_parsable_certificates(native.certs);
-        if valid == 0 && invalid > 0 {
-            return Err(format!(
-                "zero valid certificates found in native root store: {:?}",
-                native.errors
-            ));
-        }
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(rustls::ALL_VERSIONS)
-            .map_err(|error| error.to_string())?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Ok(tls)
-    })
-    .as_ref()
-    .map_err(Clone::clone)
-}
-
-impl Default for ClientShard {
-    fn default() -> Self {
-        Self {
-            client: OnceLock::new(),
-            slots: Arc::new(Semaphore::new(STREAMS_PER_SHARD)),
-        }
-    }
-}
-
 struct RequestSlot {
-    // Release the shard before letting the next route waiter choose a shard.
     _shard: OwnedSemaphorePermit,
     _route: OwnedSemaphorePermit,
     _process: SemaphorePermit<'static>,
 }
-
-/// Bounded response-header wait for streaming completions and native compaction.
-///
-/// Reasoning endpoints behind large prompt contexts can legitimately take tens
-/// of seconds to produce status line + headers, so 60s sits well above real
-/// pre-header latency while keeping a hung route bounded and operator-visible.
-/// A deadline miss becomes [`ProviderError::Transport`]. Configurable per route
-/// via [`HttpProvider::with_response_header_timeout`].
-const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Bounded silence between SSE frames on an established stream.
-///
-/// The window opens as soon as headers arrive (covering the wait for the first
-/// event) and resets on every delivered frame, so continuously streaming
-/// responses have unlimited lifetime. Five minutes is deliberately generous:
-/// live providers emit deltas, summaries, or keep-alive traffic far more often
-/// even during long reasoning pauses, so normal think time cannot trip it,
-/// while a wedged connection dies in bounded time. A miss is a post-stream
-/// failure under the no-replay boundary: it surfaces exactly once and is never
-/// retried or failed over. Configurable per route via
-/// [`HttpProvider::with_idle_timeout`].
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Optional async live bearer source for re-resolving tokens on each stream.
-///
-/// Running asynchronously on the request's Tokio task makes OAuth token refresh
-/// immediately abortable when the caller cancels or drops the stream future.
-pub type BearerResolver = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Result<SecretString, ProviderError>> + Send>>
-        + Send
-        + Sync,
->;
-
-/// Live credential and whether the request may use protocol-specific session headers.
-pub type CredentialResolver = Arc<
-    dyn Fn() -> Pin<
-            Box<dyn Future<Output = Result<(Option<RouteCredential>, bool), ProviderError>> + Send>,
-        > + Send
-        + Sync,
->;
-
-/// Optional async forced-refresh hook for the pre-stream auth-recovery level.
-///
-/// Invoked at most once per streamed request when a pre-stream HTTP 401/403
-/// response suggests the resolved credential expired server-side even though
-/// earlier resolutions succeeded. The hook receives the credential material
-/// used by the failed request; on success [`HttpProvider`] re-resolves auth
-/// headers exactly once and retries inside the existing
-/// [`MAX_REQUEST_ATTEMPTS`] budget. If the hook fails with
-/// [`ProviderError::AuthExpired`] (for example on an OAuth type mismatch
-/// requiring route reload), that error surfaces directly; otherwise if the hook
-/// is absent, fails, or leaves the credential unchanged, the original status
-/// error surfaces unchanged.
-pub type AuthRefresher = Arc<
-    dyn Fn(SecretString) -> Pin<Box<dyn Future<Output = Result<(), ProviderError>> + Send>>
-        + Send
-        + Sync,
->;
-
 #[derive(Default)]
 struct RouteModel {
     served: bool,
@@ -235,94 +83,12 @@ struct RouteModel {
     display_name: Option<String>,
     source: Option<ModelCatalogSource>,
 }
-
-/// Effective per-model pricing, capability, and request metadata.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ModelMetadata {
-    /// Published pricing.
-    pub cost: Option<crate::provider::ModelCost>,
-    /// Published input modalities.
-    pub modalities_input: Option<Vec<String>>,
-    /// Published output modalities.
-    pub modalities_output: Option<Vec<String>>,
-    /// Whether tools are supported.
-    pub tools: Option<bool>,
-    /// Whether the model supports prompt caching.
-    pub prompt_cache: Option<bool>,
-    /// Completion wire overrides.
-    pub compat: crate::provider::ModelCompat,
-}
-
-/// One configured HTTP route: reqwest client + [`Protocol`] + SSE → [`EventStream`].
-///
-/// Owns SSE framing; the protocol decoder only sees data payloads. Redirects are
-/// disabled so auth headers are never followed cross-origin.
-pub struct HttpProvider {
-    openai_chat: bool,
-    host_codec: Option<Arc<dyn HostProtocol>>,
-    identity: Arc<()>,
-    /// Whether prompt-cache breakpoints are enabled on this route.
-    prompt_caching: bool,
-    id: String,
-    protocol: Arc<dyn Protocol>,
-    core: RouteCore,
-    base_url: String,
-    models: HashMap<String, RouteModel>,
-    has_reasoning_variants: bool,
-    caps: Capabilities,
-    catalog_source: ModelCatalogSource,
-    stream_idle_timeout: Duration,
-}
-
-/// Turn-local wire cache. Start a new revision whenever the logical request
-/// changes. All opens for that revision can reuse the prepared body per route.
-#[derive(Default)]
-pub struct RequestBodyCache {
-    prepared: Vec<PreparedBody>,
-    chat: crate::provider::openai::ChatWireCache,
-    tool_revision: Option<u64>,
-    host_encoders: Vec<HostEncoderCache>,
-}
-
-impl RequestBodyCache {
-    /// Discard cached encodings after the first changed rendered message.
-    pub fn invalidate_from(&mut self, unchanged_messages: usize) {
-        self.chat.invalidate_from(unchanged_messages);
-        for entry in &mut self.host_encoders {
-            entry.unchanged = entry.unchanged.min(unchanged_messages);
-            entry.prepared = None;
-        }
-    }
-
-    /// Start a request revision. Only the leading `unchanged_messages` from
-    /// the previous revision and tools with the same revision may be reused.
-    /// Use zero and `None` for history and tools replaced by a hook.
-    pub fn begin_request(&mut self, unchanged_messages: usize, tool_revision: Option<u64>) {
-        self.prepared.clear();
-        self.invalidate_from(unchanged_messages);
-        if tool_revision.is_none() || self.tool_revision != tool_revision {
-            self.chat.invalidate_tools();
-        }
-        self.tool_revision = tool_revision;
-    }
-}
-
 struct HostEncoderCache {
     route: Arc<()>,
-    encoder: Box<dyn HostEncoder>,
+    encoder: Box<dyn host_codec::HostEncoder>,
     unchanged: usize,
     prepared: Option<HostPrepared>,
 }
-
-struct HostPrepared {
-    model: ModelRef,
-    reasoning: Option<ReasoningEffort>,
-    has_bearer: bool,
-    account_id: Option<String>,
-    gateway_partition: bool,
-    encoded: Arc<Encoded>,
-}
-
 #[derive(Clone)]
 struct PreparedRequest {
     model: ModelRef,
@@ -330,6 +96,62 @@ struct PreparedRequest {
     headers: BTreeMap<String, String>,
     body: Bytes,
 }
+#[derive(Default)]
+pub struct RequestBodyCache {
+    prepared: Vec<(Arc<()>, BTreeMap<String, String>, PreparedRequest)>,
+    tool_revision: Option<u64>,
+    host_encoders: Vec<HostEncoderCache>,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            backoff_base: Duration::from_secs(1),
+            backoff_max: MAX_RETRY_AFTER,
+        }
+    }
+}
+
+impl RetryConfig {
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        Self {
+            max_attempts: self.max_attempts.max(1),
+            backoff_base: self.backoff_base,
+            backoff_max: self.backoff_max.max(self.backoff_base),
+        }
+    }
+}
+
+impl Default for ClientShard {
+    fn default() -> Self {
+        Self {
+            client: OnceLock::new(),
+            slots: Arc::new(Semaphore::new(STREAMS_PER_SHARD)),
+        }
+    }
+}
+
+impl ClientShard {
+    fn builder() -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .connector_layer(tower::limit::ConcurrencyLimitLayer::new(1))
+            .pool_max_idle_per_host(1)
+            .http2_adaptive_window(true)
+    }
+}
+
+type HostPrepared = (
+    ModelRef,
+    Option<ReasoningEffort>,
+    bool,
+    Option<String>,
+    bool,
+    Arc<Encoded>,
+);
 
 #[derive(Clone, Copy)]
 enum HttpBody<'a> {
@@ -342,260 +164,63 @@ enum HttpBody<'a> {
     },
 }
 
-struct PreparedBody {
-    route: Arc<()>,
-    extra_headers: BTreeMap<String, String>,
-    request: PreparedRequest,
+impl RequestBodyCache {
+    pub fn invalidate_from(&mut self, n: usize) {
+        for e in &mut self.host_encoders {
+            e.unchanged = e.unchanged.min(n);
+            e.prepared = None;
+        }
+    }
+
+    pub fn begin_request(&mut self, n: usize, rev: Option<u64>) {
+        self.prepared.clear();
+        self.invalidate_from(n);
+        self.tool_revision = rev;
+    }
 }
 
-/// Per-model token limits attached to an HTTP route.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ModelLimitOverride {
-    /// Context window in tokens (`0` keeps the route default).
-    pub context: u32,
-    /// Max output tokens (`0` means unspecified). When set, it is the default
-    /// and ceiling for the request's `max_output_tokens` on this model.
-    pub output: u32,
+pub struct HttpProvider {
+    host_codec: Option<Arc<dyn HostProtocol>>,
+    identity: Arc<()>,
+    prompt_caching: bool,
+    id: String,
+    protocol: Arc<dyn Protocol>,
+    credential: Option<RouteCredential>,
+    session_headers: bool,
+    bearer_resolver: Option<BearerResolver>,
+    credential_resolver: Option<CredentialResolver>,
+    auth_refresher: Option<AuthRefresher>,
+    response_header_timeout: Duration,
+    retry: RetryConfig,
+    clients: [ClientShard; CLIENT_SHARDS],
+    route_slots: Arc<Semaphore>,
+    assign_shard: Mutex<()>,
+    base_url: String,
+    models: HashMap<String, RouteModel>,
+    has_reasoning_variants: bool,
+    caps: Capabilities,
+    catalog_source: ModelCatalogSource,
+    stream_idle_timeout: Duration,
+}
+
+macro_rules! http_setters {
+    (opt { $($fn:ident -> $field:ident : $ty:ty;)* } val { $($vfn:ident -> $vfield:ident : $vty:ty;)* } map { $($mfn:ident -> $mfield:ident : $mty:ty;)* }) => {
+        $(#[must_use] pub fn $fn(mut self, v: $ty) -> Self { self.$field = Some(v); self })*
+        $(#[must_use] pub fn $vfn(mut self, v: $vty) -> Self { self.$vfield = v; self })*
+        $(#[must_use] pub fn $mfn(self, i: impl IntoIterator<Item = (String, $mty)>) -> Self { self.set_m(i, |r, v| r.$mfield = v) })*
+    };
 }
 
 impl HttpProvider {
-    /// Open an SSE response and yield its decoded events in per-read batches.
-    pub async fn stream_batches(
-        &self,
-        mut req: CompletionRequest,
-        session: SessionId,
-        message: MessageId,
-    ) -> Result<BatchEventStream, ProviderError> {
-        if self.host_codec.is_some() {
-            let model = req.model.clone();
-            let reasoning = req.reasoning;
-            return self
-                .stream_view(
-                    CompletionRequestView::new(&mut req, &model, reasoning),
-                    session,
-                    message,
-                )
-                .await;
-        }
-        let prepared = self.prepare_bytes(&mut req, None)?;
-        self.open_encoded(prepared, session, message).await
-    }
-
-    /// Encode using the round's buffers, then open the stream with the encoded body.
-    pub async fn stream_view(
-        &self,
-        view: CompletionRequestView<'_>,
-        session: SessionId,
-        message: MessageId,
-    ) -> Result<BatchEventStream, ProviderError> {
-        if let Some(codec) = &self.host_codec {
-            let (request, model, reasoning, cache) = view.into_host_parts();
-            return self
-                .open_host_encoded(
-                    codec.as_ref(),
-                    request,
-                    model,
-                    reasoning,
-                    cache,
-                    session,
-                    message,
-                )
-                .await;
-        }
-        let prepared = view.encode(|request, cache| self.prepare_bytes(request, cache))?;
-        self.open_encoded(prepared, session, message).await
-    }
-
-    async fn open_encoded(
-        &self,
-        prepared: PreparedRequest,
-        session: SessionId,
-        message: MessageId,
-    ) -> Result<BatchEventStream, ProviderError> {
-        let PreparedRequest {
-            model,
-            reasoning,
-            headers,
-            body,
-        } = prepared;
-        let url = self.protocol.endpoint_url(&self.base_url, model.as_str());
-        let (resp, slot) = self
-            .core
-            .send_request(
-                &url,
-                HttpBody::Bytes(&body),
-                &headers,
-                Some(model.as_str()),
-                self.core.retry.max_attempts,
-            )
-            .await?;
-        let decoder: Box<dyn crate::provider::wire::ChunkDecoder> = if self.openai_chat {
-            Box::new(OpenAiChatDecoder::new(session, message))
-        } else {
-            Box::new(self.protocol.decoder(session, message, reasoning))
-        };
-        Ok(stream::start(resp, slot, decoder, self.stream_idle_timeout))
-    }
-
-    /// Mount an async host codec over the route metadata and HTTP transport.
-    #[must_use]
-    pub fn with_host_codec(mut self, codec: Arc<dyn HostProtocol>) -> Self {
-        self.host_codec = Some(codec);
-        self
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn open_host_encoded(
-        &self,
-        codec: &dyn HostProtocol,
-        request: &CompletionRequest,
-        model: &ModelRef,
-        reasoning: Option<ReasoningEffort>,
-        cache: Option<&mut RequestBodyCache>,
-        session: SessionId,
-        message: MessageId,
-    ) -> Result<BatchEventStream, ProviderError> {
-        let mut meta = CompletionRequest {
-            model: model.clone(),
-            system: None,
-            messages: Vec::new(),
-            tools: Vec::new(),
-            temperature: request.temperature,
-            max_output_tokens: request.max_output_tokens,
-            reasoning,
-            headers: request.headers.clone(),
-        };
-        let (row, output_limit, images) = self.prepare_model(&mut meta);
-        let mut compat = self
-            .apply_compat_headers(&mut meta, row)
-            .unwrap_or_default();
-        compat.headers.clear();
-        let (credential, session_headers) = self.core.active_credential().await?;
-        let authority = Authority::new(Purpose::Completion, credential.as_ref(), session_headers);
-        let (entry, tool_revision);
-        let mut temporary;
-        if let Some(cache) = cache {
-            tool_revision = cache.tool_revision;
-            let index = cache
-                .host_encoders
-                .iter()
-                .position(|entry| Arc::ptr_eq(&entry.route, &self.identity));
-            entry = match index {
-                Some(index) => &mut cache.host_encoders[index],
-                None => {
-                    cache.host_encoders.push(HostEncoderCache {
-                        route: self.identity.clone(),
-                        encoder: codec.encoder(),
-                        unchanged: 0,
-                        prepared: None,
-                    });
-                    let index = cache.host_encoders.len() - 1;
-                    &mut cache.host_encoders[index]
-                }
-            };
-        } else {
-            tool_revision = None;
-            temporary = HostEncoderCache {
-                route: self.identity.clone(),
-                encoder: codec.encoder(),
-                unchanged: 0,
-                prepared: None,
-            };
-            entry = &mut temporary;
-        }
-        let encoded = if let Some(hit) = &entry.prepared
-            && hit.model == meta.model
-            && hit.reasoning == meta.reasoning
-            && hit.has_bearer == authority.has_bearer
-            && hit.account_id.as_deref() == authority.account_id
-            && hit.gateway_partition == authority.gateway_partition
-        {
-            hit.encoded.clone()
-        } else {
-            let encoded = Arc::new(
-                entry
-                    .encoder
-                    .encode(EncodeInput {
-                        base_url: &self.base_url,
-                        model: &meta.model,
-                        session: Some(session),
-                        authority,
-                        messages: &request.messages,
-                        system: request.system.as_deref(),
-                        tools: &request.tools,
-                        output_limit,
-                        max_output_tokens: meta.max_output_tokens,
-                        temperature: meta.temperature,
-                        reasoning: meta.reasoning,
-                        images,
-                        prompt_cache: row
-                            .and_then(|row| row.metadata.prompt_cache)
-                            .unwrap_or(self.prompt_caching),
-                        compat: &compat,
-                        unchanged_messages: entry.unchanged,
-                        tool_revision,
-                    })
-                    .await?,
-            );
-            entry.unchanged = request.messages.len();
-            entry.prepared = Some(HostPrepared {
-                model: meta.model.clone(),
-                reasoning: meta.reasoning,
-                has_bearer: authority.has_bearer,
-                account_id: authority.account_id.map(str::to_owned),
-                gateway_partition: authority.gateway_partition,
-                encoded: encoded.clone(),
-            });
-            encoded
-        };
-        let (resp, slot) = self
-            .core
-            .send_request(
-                &encoded.url,
-                HttpBody::Host {
-                    encoded: &encoded,
-                    base_url: &self.base_url,
-                    initial_credential: credential.as_ref(),
-                    authority,
-                },
-                &meta.headers,
-                Some(meta.model.as_str()),
-                self.core.retry.max_attempts,
-            )
-            .await?;
-        let decoder = codec.decoder(session, message, meta.reasoning).await?;
-        Ok(stream::start_host(
-            resp,
-            slot,
-            decoder,
-            self.stream_idle_timeout,
-        ))
-    }
-
-    /// Build a route using the built-in OpenAI Chat encoder and batched decoder.
-    ///
-    /// # Errors
-    /// Returns the same configuration errors as [Self::new].
     pub fn new_openai_chat(
         id: impl Into<String>,
         base_url: &str,
-        credential: Option<RouteCredential>,
+        cred: Option<RouteCredential>,
         models: impl IntoIterator<Item = String>,
     ) -> Result<Self, ProviderError> {
-        let mut route = Self::new(
-            id,
-            Arc::new(OpenAiChatProtocol),
-            base_url,
-            credential,
-            models,
-        )?;
-        route.openai_chat = true;
-        Ok(route)
+        Self::new(id, Arc::new(OpenAiChatProtocol), base_url, cred, models)
     }
 
-    /// Build a route speaking `protocol` at `base_url` with an optional Hya
-    /// credential (an empty token counts as none) and the models claimed by
-    /// this route.
     pub fn new(
         id: impl Into<String>,
         protocol: Arc<dyn Protocol>,
@@ -603,33 +228,28 @@ impl HttpProvider {
         credential: Option<RouteCredential>,
         models: impl IntoIterator<Item = String>,
     ) -> Result<Self, ProviderError> {
-        let base = base_url.trim_end_matches('/');
         let prompt_caching = protocol.supports_prompt_cache();
         Ok(Self {
-            openai_chat: false,
             host_codec: None,
             identity: Arc::new(()),
             id: id.into(),
-            protocol: Arc::clone(&protocol),
-            core: RouteCore {
-                protocol,
-                credential: credential.filter(|credential| !credential.token().is_empty()),
-                session_headers: true,
-                bearer_resolver: None,
-                credential_resolver: None,
-                auth_refresher: None,
-                response_header_timeout: RESPONSE_HEADER_TIMEOUT,
-                retry: RetryConfig::default(),
-                clients: std::array::from_fn(|_| ClientShard::default()),
-                route_slots: Arc::new(Semaphore::new(ROUTE_REQUESTS)),
-                assign_shard: Mutex::new(()),
-            },
-            base_url: base.to_owned(),
+            protocol,
+            credential: credential.filter(|c| !c.token().is_empty()),
+            session_headers: true,
+            bearer_resolver: None,
+            credential_resolver: None,
+            auth_refresher: None,
+            response_header_timeout: Duration::from_secs(60),
+            retry: RetryConfig::default(),
+            clients: std::array::from_fn(|_| ClientShard::default()),
+            route_slots: Arc::new(Semaphore::new(ROUTE_REQUESTS)),
+            assign_shard: Mutex::new(()),
+            base_url: base_url.trim_end_matches('/').to_owned(),
             models: models
                 .into_iter()
-                .map(|id| {
+                .map(|m| {
                     (
-                        id,
+                        m,
                         RouteModel {
                             served: true,
                             ..RouteModel::default()
@@ -640,6 +260,7 @@ impl HttpProvider {
             catalog_source: ModelCatalogSource::Configured,
             has_reasoning_variants: false,
             prompt_caching,
+            stream_idle_timeout: Duration::from_secs(300),
             caps: Capabilities {
                 streaming_tool_calls: true,
                 usage_reporting: true,
@@ -649,228 +270,435 @@ impl HttpProvider {
                 max_output: 0,
                 ..Capabilities::default()
             },
-            stream_idle_timeout: STREAM_IDLE_TIMEOUT,
         })
     }
 
-    /// Enable or disable prompt-cache breakpoints for this route (only
-    /// effective when the protocol supports them).
+    http_setters! {
+        opt {
+            with_host_codec -> host_codec: Arc<dyn HostProtocol>;
+            with_bearer_resolver -> bearer_resolver: BearerResolver;
+            with_credential_resolver -> credential_resolver: CredentialResolver;
+            with_auth_refresher -> auth_refresher: AuthRefresher;
+        }
+        val {
+            with_session_headers -> session_headers: bool;
+            with_catalog_source -> catalog_source: ModelCatalogSource;
+            with_response_header_timeout -> response_header_timeout: Duration;
+            with_idle_timeout -> stream_idle_timeout: Duration;
+        }
+        map {
+            with_model_reasoning_declared -> reasoning_declared: bool;
+            with_model_limits -> limit: ModelLimitOverride;
+            with_model_image_input -> image_input: bool;
+            with_model_sources -> source: ModelCatalogSource;
+        }
+    }
+
     #[must_use]
-    pub fn with_prompt_cache(mut self, enabled: bool) -> Self {
-        self.prompt_caching = enabled && self.protocol.supports_prompt_cache();
+    pub fn with_retry(mut self, v: RetryConfig) -> Self {
+        self.retry = v.normalized();
+        self
+    }
+
+    #[must_use]
+    pub fn with_prompt_cache(mut self, e: bool) -> Self {
+        self.prompt_caching = e && self.protocol.supports_prompt_cache();
         self.caps.prompt_caching = self.prompt_caching;
         self
     }
 
-    /// Apply effective metadata to the models served by this route.
     #[must_use]
     pub fn with_model_metadata(
         mut self,
         entries: impl IntoIterator<Item = (String, ModelMetadata)>,
     ) -> Self {
-        for (id, metadata) in entries {
-            self.models.entry(id).or_default().metadata = metadata;
+        for (id, m) in entries {
+            self.models.entry(id).or_default().metadata = m;
         }
         self
     }
 
-    /// Control whether protocol-specific CLI/session headers are emitted on
-    /// this route (`true` by default; `false` on foreign mixed-gateway model
-    /// partitions).
-    #[must_use]
-    pub fn with_session_headers(mut self, enabled: bool) -> Self {
-        self.core.session_headers = enabled;
-        self
-    }
-
-    /// Re-resolve the bearer token on each stream (hot-reload for OAuth).
-    #[must_use]
-    pub fn with_bearer_resolver(mut self, resolver: BearerResolver) -> Self {
-        self.core.bearer_resolver = Some(resolver);
-        self
-    }
-
-    /// Resolve a complete credential and its session-header policy per attempt.
-    #[must_use]
-    pub fn with_credential_resolver(mut self, resolver: CredentialResolver) -> Self {
-        self.core.credential_resolver = Some(resolver);
-        self
-    }
-
-    /// Attach the single-shot forced-refresh hook (auth-recovery level).
-    ///
-    /// See [`AuthRefresher`] for the contract. Strictly pre-stream: once an
-    /// event stream is established nothing is refreshed or replayed.
-    #[must_use]
-    pub fn with_auth_refresher(mut self, refresher: AuthRefresher) -> Self {
-        self.core.auth_refresher = Some(refresher);
-        self
-    }
-
-    /// Attach per-model reasoning variant lists (replaces kind defaults for those ids).
     #[must_use]
     pub fn with_model_reasoning_variants(
-        mut self,
-        variants: impl IntoIterator<Item = (String, Vec<String>)>,
+        self,
+        i: impl IntoIterator<Item = (String, Vec<String>)>,
     ) -> Self {
-        for row in self.models.values_mut() {
-            row.reasoning_variants = None;
-        }
-        self.has_reasoning_variants = false;
-        for (id, value) in variants {
-            self.has_reasoning_variants = true;
-            self.models.entry(id).or_default().reasoning_variants = Some(value);
-        }
-        self
+        let mut any = false;
+        let mut me = self.set_m(i, |r, v| {
+            any |= v.is_some();
+            r.reasoning_variants = v;
+        });
+        me.has_reasoning_variants = any;
+        me
     }
-    /// Attach configured per-model reasoning defaults.
-    ///
-    /// Keys are the bare upstream model ids used by this provider. A missing
-    /// value means this route has no default metadata for that model; an
-    /// explicit [`ReasoningEffort::Off`] is retained as a real `none` value.
+
     #[must_use]
     pub fn with_model_reasoning_defaults(
-        mut self,
-        defaults: impl IntoIterator<Item = (String, Option<ReasoningEffort>)>,
+        self,
+        i: impl IntoIterator<Item = (String, Option<ReasoningEffort>)>,
     ) -> Self {
-        for row in self.models.values_mut() {
-            row.reasoning_default = None;
+        self.set_m(
+            i.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))),
+            |r, v| r.reasoning_default = v,
+        )
+    }
+
+    #[must_use]
+    pub fn with_model_display_names(self, i: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.set_m(
+            i.into_iter().filter(|(_, v)| !v.trim().is_empty()),
+            |r, v| r.display_name = v,
+        )
+    }
+
+    fn set_m<T>(
+        mut self,
+        items: impl IntoIterator<Item = (String, T)>,
+        mut f: impl FnMut(&mut RouteModel, Option<T>),
+    ) -> Self {
+        for r in self.models.values_mut() {
+            f(r, None);
         }
-        for (id, value) in defaults
-            .into_iter()
-            .filter_map(|(id, value)| value.map(|value| (id, value)))
+        for (id, v) in items {
+            f(self.models.entry(id).or_default(), Some(v));
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        self.protocol.kind()
+    }
+
+    pub fn encoded_body_bytes(
+        &self,
+        view: CompletionRequestView<'_>,
+    ) -> Result<Bytes, ProviderError> {
+        view.encode(|r, c| self.prepare_bytes(r, c)).map(|p| p.body)
+    }
+
+    pub fn encoded_body(&self, mut req: CompletionRequest) -> Result<Value, ProviderError> {
+        self.encode_req(&mut req)
+    }
+
+    fn encode_req(&self, req: &mut CompletionRequest) -> Result<Value, ProviderError> {
+        let (row, model, limit, max_out, images) =
+            self.resolve_model(&req.model, req.max_output_tokens);
+        (req.model, req.max_output_tokens) = (model, max_out);
+        let mut body = match self
+            .apply_compat(&req.model, &mut req.headers, row)
+            .as_ref()
         {
-            self.models.entry(id).or_default().reasoning_default = Some(value);
-        }
-        self
+            Some(c) => self.protocol.encode_with_compat(req, limit, images, c)?,
+            None => self.protocol.encode_for_model(req, limit, images)?,
+        };
+        self.protocol.post_encode(
+            &mut body,
+            &mut req.headers,
+            row.and_then(|r| r.metadata.prompt_cache)
+                .unwrap_or(self.prompt_caching),
+        );
+        Ok(body)
     }
 
-    /// Attach per-model reasoning support declared by model metadata (remote
-    /// model list or config `reasoning`). Models absent here publish
-    /// [`ProviderModel::reasoning`] as unknown; this never changes which
-    /// efforts a request may use.
-    #[must_use]
-    pub fn with_model_reasoning_declared(
-        mut self,
-        declared: impl IntoIterator<Item = (String, bool)>,
-    ) -> Self {
-        for row in self.models.values_mut() {
-            row.reasoning_declared = None;
+    fn prepare_bytes(
+        &self,
+        req: &mut CompletionRequest,
+        cache: Option<&mut RequestBodyCache>,
+    ) -> Result<PreparedRequest, ProviderError> {
+        let served = self
+            .served_model_name(&req.model)
+            .map_or_else(|| req.model.clone(), ModelRef::new);
+        if let Some((_, _, hit)) = cache.as_ref().and_then(|c| {
+            c.prepared.iter().find(|(r, h, p)| {
+                Arc::ptr_eq(r, &self.identity)
+                    && p.model == served
+                    && p.reasoning == req.reasoning
+                    && *h == req.headers
+            })
+        }) {
+            return Ok(hit.clone());
         }
-        for (id, value) in declared {
-            self.models.entry(id).or_default().reasoning_declared = Some(value);
+        let extra = cache.as_ref().map(|_| req.headers.clone());
+        let body = Bytes::from(
+            serde_json::to_vec(&self.encode_req(req)?)
+                .map_err(|e| ProviderError::Http(e.to_string()))?,
+        );
+        let prepared = PreparedRequest {
+            model: req.model.clone(),
+            reasoning: req.reasoning,
+            headers: std::mem::take(&mut req.headers),
+            body,
+        };
+        if let (Some(c), Some(h)) = (cache, extra) {
+            c.prepared
+                .push((Arc::clone(&self.identity), h, prepared.clone()));
         }
-        self
+        Ok(prepared)
     }
 
-    /// Attach per-model context / max-output limits (configured `limit` blocks
-    /// or the durable models cache). A non-zero `output` becomes the default
-    /// and ceiling for that model's request `max_output_tokens`.
-    #[must_use]
-    pub fn with_model_limits(
-        mut self,
-        limits: impl IntoIterator<Item = (String, ModelLimitOverride)>,
-    ) -> Self {
-        for row in self.models.values_mut() {
-            row.limit = None;
-        }
-        for (id, value) in limits {
-            self.models.entry(id).or_default().limit = Some(value);
-        }
-        self
+    fn resolve_model(
+        &self,
+        model: &ModelRef,
+        max_out: Option<u32>,
+    ) -> (
+        Option<&RouteModel>,
+        ModelRef,
+        Option<u32>,
+        Option<u32>,
+        bool,
+    ) {
+        let served = self.served_model_name(model);
+        let row = served.and_then(|id| self.models.get(id));
+        let caps = row.map(|r| self.caps_for_model(Some(r)));
+        let limit = caps.as_ref().map(|c| c.max_output).filter(|n| *n > 0);
+        let capped = limit.map_or(max_out, |l| Some(max_out.map_or(l, |m| m.min(l))));
+        let images = caps.is_some_and(|c| self.sends_tool_images(&c));
+        (
+            row,
+            served.map_or_else(|| model.clone(), ModelRef::new),
+            limit,
+            capped,
+            images,
+        )
     }
 
-    /// Attach per-model image-input support (config `modalities.input`
-    /// contains `image`). Models without an entry report unknown.
-    #[must_use]
-    pub fn with_model_image_input(
-        mut self,
-        support: impl IntoIterator<Item = (String, bool)>,
-    ) -> Self {
-        for row in self.models.values_mut() {
-            row.image_input = None;
-        }
-        for (id, value) in support {
-            self.models.entry(id).or_default().image_input = Some(value);
-        }
-        self
+    fn apply_compat(
+        &self,
+        model: &ModelRef,
+        headers: &mut BTreeMap<String, String>,
+        row: Option<&RouteModel>,
+    ) -> Option<ModelCompat> {
+        let row = row?;
+        let reg = crate::provider::registry::embedded_registry();
+        let mut compat = reg
+            .get(self.protocol.kind(), model.as_str())
+            .or_else(|| reg.get("deepseek", model.as_str()))
+            .map_or_else(ModelCompat::default, |m| m.compat.clone());
+        compat.overlay(&row.metadata.compat);
+        let orig = std::mem::take(headers);
+        *headers = compat.headers.clone();
+        headers.extend(orig);
+        Some(compat)
     }
 
-    /// Set the provenance emitted by this route's catalog rows.
-    #[must_use]
-    pub fn with_catalog_source(mut self, source: ModelCatalogSource) -> Self {
-        self.catalog_source = source;
-        self
+    fn caps_for_model(&self, row: Option<&RouteModel>) -> Capabilities {
+        let mut c = self.caps.clone();
+        if let Some(r) = row {
+            if let Some(l) = &r.limit {
+                if l.context > 0 {
+                    c.max_context = l.context;
+                }
+                c.max_output = l.output;
+            }
+            c.cost = r.metadata.cost;
+            c.modalities_input.clone_from(&r.metadata.modalities_input);
+            c.modalities_output
+                .clone_from(&r.metadata.modalities_output);
+            if let Some(t) = r.metadata.tools {
+                c.streaming_tool_calls = t;
+            }
+            if let Some(pc) = r.metadata.prompt_cache {
+                c.prompt_caching = pc;
+            }
+            if let Some(img) = r.image_input {
+                c.image_input = Some(img);
+            }
+        }
+        if self.has_reasoning_variants || row.is_some_and(|r| r.reasoning_default.is_some()) {
+            c.reasoning_request = true;
+        }
+        c
     }
 
-    /// Attach per-model display names (presentation only).
-    #[must_use]
-    pub fn with_model_display_names(
-        mut self,
-        names: impl IntoIterator<Item = (String, String)>,
-    ) -> Self {
-        for row in self.models.values_mut() {
-            row.display_name = None;
+    fn served_model_name<'a>(&'a self, model: &'a ModelRef) -> Option<&'a str> {
+        let base = match model.as_str().rsplit_once('#') {
+            Some((h, v)) if !v.is_empty() => h,
+            _ => model.as_str(),
+        };
+        if self.models.get(base).is_some_and(|r| r.served) {
+            return Some(base);
         }
-        for (id, value) in names
-            .into_iter()
-            .filter(|(_, value)| !value.trim().is_empty())
+        base.split_once('/').and_then(|(p, m)| {
+            (p == self.id && self.models.get(m).is_some_and(|r| r.served)).then_some(m)
+        })
+    }
+
+    pub async fn stream_batches(
+        &self,
+        mut req: CompletionRequest,
+        s: SessionId,
+        m: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        if self.host_codec.is_some() {
+            let (model, r) = (req.model.clone(), req.reasoning);
+            return self
+                .stream_view(CompletionRequestView::new(&mut req, &model, r), s, m)
+                .await;
+        }
+        let p = self.prepare_bytes(&mut req, None)?;
+        self.open_encoded(p, s, m).await
+    }
+
+    pub async fn stream_view(
+        &self,
+        view: CompletionRequestView<'_>,
+        s: SessionId,
+        m: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        if let Some(codec) = &self.host_codec {
+            let (req, model, r, cache) = view.into_host_parts();
+            return self
+                .open_host_encoded(codec.as_ref(), req, model, r, cache, s, m)
+                .await;
+        }
+        let p = view.encode(|r, c| self.prepare_bytes(r, c))?;
+        self.open_encoded(p, s, m).await
+    }
+
+    async fn open_encoded(
+        &self,
+        p: PreparedRequest,
+        s: SessionId,
+        m: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let (resp, slot) = self
+            .send_request(
+                &self.protocol.endpoint_url(&self.base_url, p.model.as_str()),
+                HttpBody::Bytes(&p.body),
+                &p.headers,
+                Some(p.model.as_str()),
+                self.retry.max_attempts,
+            )
+            .await?;
+        Ok(start_decoder(
+            resp,
+            slot,
+            ReadDecoder::Legacy(self.protocol.decoder(s, m, p.reasoning)),
+            self.stream_idle_timeout,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_host_encoded(
+        &self,
+        codec: &dyn HostProtocol,
+        req: &CompletionRequest,
+        model: &ModelRef,
+        reasoning: Option<ReasoningEffort>,
+        cache: Option<&mut RequestBodyCache>,
+        s: SessionId,
+        m: MessageId,
+    ) -> Result<BatchEventStream, ProviderError> {
+        let (row, served_model, output_limit, max_output_tokens, images) =
+            self.resolve_model(model, req.max_output_tokens);
+        let mut headers = req.headers.clone();
+        let mut compat = self
+            .apply_compat(&served_model, &mut headers, row)
+            .unwrap_or_default();
+        compat.headers.clear();
+        let (cred, sh) = self.active_credential().await?;
+        let authority = Authority::new(Purpose::Completion, cred.as_ref(), sh);
+        let (mut temp, tool_rev);
+        let entry = if let Some(c) = cache {
+            tool_rev = c.tool_revision;
+            let idx = c
+                .host_encoders
+                .iter()
+                .position(|e| Arc::ptr_eq(&e.route, &self.identity))
+                .unwrap_or_else(|| {
+                    c.host_encoders.push(HostEncoderCache {
+                        route: self.identity.clone(),
+                        encoder: codec.encoder(),
+                        unchanged: 0,
+                        prepared: None,
+                    });
+                    c.host_encoders.len() - 1
+                });
+            &mut c.host_encoders[idx]
+        } else {
+            tool_rev = None;
+            temp = HostEncoderCache {
+                route: self.identity.clone(),
+                encoder: codec.encoder(),
+                unchanged: 0,
+                prepared: None,
+            };
+            &mut temp
+        };
+        let encoded = if let Some((cm, cr, hb, acc, gp, enc)) = &entry.prepared
+            && *cm == served_model
+            && *cr == reasoning
+            && *hb == authority.has_bearer
+            && acc.as_deref() == authority.account_id
+            && *gp == authority.gateway_partition
         {
-            self.models.entry(id).or_default().display_name = Some(value);
-        }
-        self
+            enc.clone()
+        } else {
+            let enc = Arc::new(
+                entry
+                    .encoder
+                    .encode(EncodeInput {
+                        base_url: &self.base_url,
+                        model: &served_model,
+                        session: Some(s),
+                        authority,
+                        messages: &req.messages,
+                        system: req.system.as_deref(),
+                        tools: &req.tools,
+                        output_limit,
+                        max_output_tokens,
+                        temperature: req.temperature,
+                        reasoning,
+                        images,
+                        prompt_cache: row
+                            .and_then(|r| r.metadata.prompt_cache)
+                            .unwrap_or(self.prompt_caching),
+                        compat: &compat,
+                        unchanged_messages: entry.unchanged,
+                        tool_revision: tool_rev,
+                    })
+                    .await?,
+            );
+            entry.unchanged = req.messages.len();
+            entry.prepared = Some((
+                served_model.clone(),
+                reasoning,
+                authority.has_bearer,
+                authority.account_id.map(str::to_owned),
+                authority.gateway_partition,
+                enc.clone(),
+            ));
+            enc
+        };
+        let (resp, slot) = self
+            .send_request(
+                &encoded.url,
+                HttpBody::Host {
+                    encoded: &encoded,
+                    base_url: &self.base_url,
+                    initial_credential: cred.as_ref(),
+                    authority,
+                },
+                &headers,
+                Some(served_model.as_str()),
+                self.retry.max_attempts,
+            )
+            .await?;
+        Ok(start_decoder(
+            resp,
+            slot,
+            ReadDecoder::Host(codec.decoder(s, m, reasoning).await?),
+            self.stream_idle_timeout,
+        ))
     }
 
-    /// Attach per-model catalog provenance (`remote`, `config`, or
-    /// `override`); models without an entry use the route-wide source from
-    /// [`Self::with_catalog_source`].
-    #[must_use]
-    pub fn with_model_sources(
-        mut self,
-        sources: impl IntoIterator<Item = (String, ModelCatalogSource)>,
-    ) -> Self {
-        for row in self.models.values_mut() {
-            row.source = None;
-        }
-        for (id, value) in sources {
-            self.models.entry(id).or_default().source = Some(value);
-        }
-        self
-    }
-
-    /// Override the bounded response-header wait ([`RESPONSE_HEADER_TIMEOUT`])
-    /// for this route — for gateways slower than the default anticipates, and
-    /// for tests exercising the deadline.
-    #[must_use]
-    pub fn with_response_header_timeout(mut self, duration: Duration) -> Self {
-        self.core.response_header_timeout = duration;
-        self
-    }
-
-    /// Override the bounded SSE idle wait ([`STREAM_IDLE_TIMEOUT`]) for this
-    /// route — for links with longer silences than the default assumes, and for
-    /// tests exercising the deadline.
-    #[must_use]
-    pub fn with_idle_timeout(mut self, duration: Duration) -> Self {
-        self.stream_idle_timeout = duration;
-        self
-    }
-
-    /// Override the pre-stream attempt budget and backoff; see [`RetryConfig`].
-    #[must_use]
-    pub fn with_retry(mut self, retry: RetryConfig) -> Self {
-        self.core.retry = retry.normalized();
-        self
-    }
-}
-
-impl RouteCore {
     async fn active_credential(&self) -> Result<(Option<RouteCredential>, bool), ProviderError> {
-        if let Some(resolver) = &self.credential_resolver {
-            return resolver().await;
+        if let Some(r) = &self.credential_resolver {
+            return r().await;
         }
-        let credential = if let Some(resolver) = &self.bearer_resolver {
-            let token = resolver().await?;
+        let cred = if let Some(r) = &self.bearer_resolver {
+            let token = r().await?;
             (!token.expose_secret().is_empty()).then(|| RouteCredential {
                 token,
                 account_id: self.credential.as_ref().and_then(|c| c.account_id.clone()),
@@ -878,28 +706,7 @@ impl RouteCore {
         } else {
             self.credential.clone()
         };
-        Ok((credential, self.session_headers))
-    }
-
-    /// The protocol's auth headers for one request, and the token they used.
-    async fn auth_headers(
-        &self,
-        model: Option<&str>,
-    ) -> Result<(HeaderMap, Option<SecretString>), ProviderError> {
-        let (credential, session_headers) = self.active_credential().await?;
-        let protocol_headers = if session_headers {
-            self.protocol
-                .auth_headers(credential.as_ref(), RequestPurpose::Completion, model)
-        } else {
-            self.protocol.gateway_auth_headers(
-                credential.as_ref(),
-                RequestPurpose::Completion,
-                model,
-            )
-        };
-        let mut headers = HeaderMap::new();
-        insert_headers(&mut headers, protocol_headers)?;
-        Ok((headers, credential.map(|credential| credential.token)))
+        Ok((cred, self.session_headers))
     }
 
     async fn request_headers(
@@ -907,36 +714,41 @@ impl RouteCore {
         extra: &BTreeMap<String, String>,
         model: Option<&str>,
     ) -> Result<(HeaderMap, Option<SecretString>), ProviderError> {
-        let (mut headers, mut refresh_credential) = self.auth_headers(model).await?;
-        for (name, value) in extra {
-            let header_name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| ProviderError::Http("invalid request header name".to_string()))?;
-            if header_name == AUTHORIZATION {
-                // A call-scoped Authorization override did not use the route's
-                // bearer, so the route must not refresh its stored credential.
-                refresh_credential = None;
+        let (cred, sh) = self.active_credential().await?;
+        let mut headers = HeaderMap::new();
+        let proto = if sh {
+            self.protocol
+                .auth_headers(cred.as_ref(), RequestPurpose::Completion, model)
+        } else {
+            self.protocol
+                .gateway_auth_headers(cred.as_ref(), RequestPurpose::Completion, model)
+        };
+        insert_headers(&mut headers, proto)?;
+        let mut refresh = cred.map(|c| c.token);
+        for (k, v) in extra {
+            let name = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|_| ProviderError::Http("invalid request header name".into()))?;
+            if name == AUTHORIZATION {
+                refresh = None;
             }
-            headers.insert(
-                header_name,
-                header_value(value, true, "invalid request header value")?,
-            );
+            headers.insert(name, header_value(v, true, "invalid request header value")?);
         }
-        Ok((headers, refresh_credential))
+        Ok((headers, refresh))
     }
 
     async fn request_slot(&self) -> Result<(&ClientShard, RequestSlot), ProviderError> {
         let (route, process) = timeout(self.response_header_timeout, async {
-            let route = self
-                .route_slots
-                .clone()
-                .acquire_owned()
-                .await
-                .unwrap_or_else(|_| unreachable!("route request budget is never closed"));
-            let process = UPSTREAM_REQUESTS
-                .acquire()
-                .await
-                .unwrap_or_else(|_| unreachable!("process request budget is never closed"));
-            (route, process)
+            (
+                self.route_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .unwrap_or_else(|_| unreachable!()),
+                UPSTREAM_REQUESTS
+                    .acquire()
+                    .await
+                    .unwrap_or_else(|_| unreachable!()),
+            )
         })
         .await
         .map_err(|_| {
@@ -945,41 +757,32 @@ impl RouteCore {
                 self.response_header_timeout
             ))
         })?;
-
-        // Prefer the least busy shard so concurrent HTTP/1.1 requests can
-        // dial in parallel. Ties favor the first shard for sequential reuse.
-        let _assignment = self
-            .assign_shard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.assign_shard.lock().unwrap_or_else(|e| e.into_inner());
         let shard = self
             .clients
             .iter()
             .rev()
-            .max_by_key(|shard| shard.slots.available_permits())
-            .unwrap_or_else(|| unreachable!("nonempty HTTP client pool"));
-        let permit = shard
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .unwrap_or_else(|_| unreachable!("route permit reserves a shard slot"));
+            .max_by_key(|s| s.slots.available_permits())
+            .unwrap_or_else(|| unreachable!());
         Ok((
             shard,
             RequestSlot {
-                _shard: permit,
+                _shard: shard
+                    .slots
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap_or_else(|_| unreachable!()),
                 _route: route,
                 _process: process,
             },
         ))
     }
 
-    /// Send a JSON POST with a bounded response-header wait on each attempt.
-    /// `max_attempts` includes the initial request and any retries.
     async fn send_request(
         &self,
         url: &str,
         body: HttpBody<'_>,
-        extra_headers: &BTreeMap<String, String>,
+        extra: &BTreeMap<String, String>,
         model: Option<&str>,
         max_attempts: usize,
     ) -> Result<(reqwest::Response, RequestSlot), ProviderError> {
@@ -987,28 +790,18 @@ impl RouteCore {
         let client = shard
             .client
             .get_or_init(|| {
-                let tls = shared_tls()?.clone();
                 ClientShard::builder()
-                    .use_preconfigured_tls(tls)
+                    .use_preconfigured_tls(shared_tls()?.clone())
                     .build()
-                    .map_err(|error| error.to_string())
+                    .map_err(|e| e.to_string())
             })
             .as_ref()
-            .map_err(|error| ProviderError::Http(error.clone()))?;
-        let max_attempts = max_attempts.max(1);
-        let started = Instant::now();
-        // Auth-recovery level: the forced-refresh retry fires at most once per
-        // request and always occupies one of the attempt slots below — it never
-        // extends the budget, so broken credentials cannot degrade into a
-        // refresh/retry loop. Once a response succeeds, no refresh or retry
-        // exists anymore (no-replay boundary above us).
-        let mut auth_recovered = false;
+            .map_err(|e| ProviderError::Http(e.clone()))?;
+        let (max_attempts, started, mut auth_recovered) =
+            (max_attempts.max(1), Instant::now(), false);
         for attempt in 0..max_attempts {
-            // Resolve auth exactly once per attempt. The captured value is the
-            // credential this request sent, even if another concurrent request
-            // rotates storage before this response is handled.
-            let (mut headers, attempted_credential) = match body {
-                HttpBody::Bytes(_) => self.request_headers(extra_headers, model).await?,
+            let (mut headers, attempted) = match body {
+                HttpBody::Bytes(_) => self.request_headers(extra, model).await?,
                 HttpBody::Host {
                     encoded,
                     base_url,
@@ -1016,110 +809,86 @@ impl RouteCore {
                     authority,
                 } => {
                     let refreshed;
-                    let credential = if attempt == 0 {
+                    let cred = if attempt == 0 {
                         initial_credential
                     } else {
-                        let (credential, session_headers) = self.active_credential().await?;
-                        if Authority::new(authority.purpose, credential.as_ref(), session_headers)
-                            != authority
-                        {
+                        let (c, sh) = self.active_credential().await?;
+                        if Authority::new(authority.purpose, c.as_ref(), sh) != authority {
                             return Err(ProviderError::Http(
                                 "route credential scope changed during retry".into(),
                             ));
                         }
-                        refreshed = credential;
+                        refreshed = c;
                         refreshed.as_ref()
                     };
-                    let headers = encoded.header_map(
-                        base_url,
-                        credential,
-                        !authority.gateway_partition,
-                        extra_headers,
-                    )?;
-                    let attempted = (!encoded.bindings.is_empty()
-                        && !extra_headers
+                    let att = (!encoded.bindings.is_empty()
+                        && !extra
                             .keys()
-                            .any(|name| name.eq_ignore_ascii_case("authorization")))
-                    .then(|| credential.map(|credential| credential.token.clone()))
+                            .any(|k| k.eq_ignore_ascii_case("authorization")))
+                    .then(|| cred.map(|c| c.token.clone()))
                     .flatten();
-                    (headers, attempted)
+                    (
+                        encoded.header_map(base_url, cred, !authority.gateway_partition, extra)?,
+                        att,
+                    )
                 }
             };
-            let body = match body {
-                HttpBody::Bytes(bytes) => reqwest::Body::from(bytes.clone()),
+            let req_body = match body {
+                HttpBody::Bytes(b) => reqwest::Body::from(b.clone()),
                 HttpBody::Host { encoded, .. } => {
-                    headers.insert(
-                        reqwest::header::CONTENT_LENGTH,
-                        HeaderValue::from(encoded.content_length()),
-                    );
+                    headers.insert(CONTENT_LENGTH, HeaderValue::from(encoded.content_length()));
                     encoded.body()
                 }
             };
-            let result = timeout(
+            let error = match timeout(
                 self.response_header_timeout,
                 client
                     .post(url)
                     .header(CONTENT_TYPE, "application/json")
                     .headers(headers)
-                    .body(body)
+                    .body(req_body)
                     .send(),
             )
-            .await;
-            let error = match result {
-                Ok(Ok(response)) if response.status().is_success() => {
-                    return Ok((response, slot));
-                }
-                Ok(Ok(response)) => {
-                    let status = response.status().as_u16();
-                    let try_refresh = !auth_recovered
-                        && self.auth_refresher.is_some()
-                        && (status == 401 || status == 403)
-                        // Budget integrity: only fire while the retried
-                        // request still fits inside the attempt cap.
-                        && attempt + 1 < max_attempts;
-                    if try_refresh && let Some(refresher) = &self.auth_refresher {
-                        let original = response_error(response).await;
-                        if let Some(stale) = attempted_credential {
+            .await
+            {
+                Ok(Ok(r)) if r.status().is_success() => return Ok((r, slot)),
+                Ok(Ok(r)) => {
+                    if !auth_recovered
+                        && matches!(r.status().as_u16(), 401 | 403)
+                        && attempt + 1 < max_attempts
+                        && let Some(refresher) = &self.auth_refresher
+                    {
+                        let original = response_error(r).await;
+                        if let Some(stale) = attempted {
                             match refresher(stale.clone()).await {
-                                Ok(()) => {
-                                    let rotated =
-                                        self.active_credential().await.is_ok_and(|(current, _)| {
-                                            current.as_ref().map(RouteCredential::token)
-                                                != Some(stale.expose_secret().as_str())
-                                        });
-                                    if rotated {
-                                        auth_recovered = true;
-                                        continue;
-                                    }
+                                Ok(())
+                                    if self.active_credential().await.is_ok_and(|(cur, _)| {
+                                        cur.as_ref().map(RouteCredential::token)
+                                            != Some(stale.expose_secret().as_str())
+                                    }) =>
+                                {
+                                    auth_recovered = true;
+                                    continue;
                                 }
-                                Err(auth_err @ ProviderError::AuthExpired { .. }) => {
-                                    // Surface credential-type mismatch / re-login errors directly
-                                    // instead of masking them behind the stale 401/403.
-                                    return Err(auth_err);
-                                }
-                                Err(_) => {}
+                                Err(e @ ProviderError::AuthExpired { .. }) => return Err(e),
+                                _ => {}
                             }
                         }
-                        // Hook absent, failing, or yielding the same
-                        // credential: surface the original status unchanged.
                         return Err(original);
                     }
-                    response_error(response).await
+                    response_error(r).await
                 }
-                Ok(Err(error)) => ProviderError::Transport(error.to_string()),
-                // Headers never arrived within the deadline: classify exactly
-                // like other pre-stream transport failures so the remaining
-                // attempts still run.
-                Err(_elapsed) => ProviderError::Transport(format!(
+                Ok(Err(e)) => ProviderError::Transport(e.to_string()),
+                Err(_) => ProviderError::Transport(format!(
                     "no response headers within {:#?}",
                     self.response_header_timeout
                 )),
             };
             if attempt + 1 == max_attempts || !error.is_retryable_before_stream() {
-                let attempts = attempt + 1;
-                if attempts > 1 && error.is_retryable_before_stream() {
-                    let detail = format!(
-                        "after {attempts} attempts over {:.1}s",
+                if attempt > 0 && error.is_retryable_before_stream() {
+                    let d = format!(
+                        "after {} attempts over {:.1}s",
+                        attempt + 1,
                         started.elapsed().as_secs_f64()
                     );
                     return Err(match error {
@@ -1129,11 +898,11 @@ impl RouteCore {
                             retry_after,
                         } => ProviderError::HttpStatus {
                             status,
-                            message: format!("{detail}: {message}"),
+                            message: format!("{d}: {message}"),
                             retry_after,
                         },
-                        ProviderError::Transport(message) => {
-                            ProviderError::Transport(format!("{detail}: {message}"))
+                        ProviderError::Transport(m) => {
+                            ProviderError::Transport(format!("{d}: {m}"))
                         }
                         other => other,
                     });
@@ -1143,293 +912,104 @@ impl RouteCore {
             sleep(retry_delay(&error, attempt, &self.retry)).await;
         }
         Err(ProviderError::Transport(
-            "provider request exhausted without a response".to_string(),
+            "provider request exhausted without a response".into(),
         ))
     }
 }
 
-impl HttpProvider {
-    /// Config `kind` label of the protocol this route speaks.
-    ///
-    /// A provider whose model entries override `kind` is partitioned into one
-    /// route per effective protocol, all sharing the provider id; this getter
-    /// tells the protocols apart for diagnostics and tests.
-    #[must_use]
-    pub fn kind(&self) -> &str {
-        self.protocol.kind()
-    }
-
-    /// Merge route defaults with any per-model limit overrides.
-    fn caps_for_model(&self, row: Option<&RouteModel>) -> Capabilities {
-        let mut caps = self.caps.clone();
-        if let Some(limit) = row.and_then(|row| row.limit.as_ref()) {
-            if limit.context > 0 {
-                caps.max_context = limit.context;
-            }
-            caps.max_output = limit.output;
-        }
-        if let Some(row) = row {
-            caps.cost = row.metadata.cost;
-            caps.modalities_input
-                .clone_from(&row.metadata.modalities_input);
-            caps.modalities_output
-                .clone_from(&row.metadata.modalities_output);
-            if let Some(tools) = row.metadata.tools {
-                caps.streaming_tool_calls = tools;
-            }
-            if let Some(prompt_cache) = row.metadata.prompt_cache {
-                caps.prompt_caching = prompt_cache;
-            }
-        }
-        if let Some(image_input) = row.and_then(|row| row.image_input) {
-            caps.image_input = Some(image_input);
-        }
-        if self.has_reasoning_variants || row.is_some_and(|row| row.reasoning_default.is_some()) {
-            caps.reasoning_request = true;
-        }
-        caps
-    }
-
-    /// Capabilities published on a catalog row: [`Self::caps_for_model`],
-    /// except that the context window is the model's known limit or 0 when
-    /// unknown (the route-wide default is a runtime fallback, not metadata).
-    fn catalog_caps_for_model(&self, row: &RouteModel) -> Capabilities {
-        let mut caps = self.caps_for_model(Some(row));
-        caps.max_context = row.limit.as_ref().map_or(0, |limit| limit.context);
-        caps
-    }
-
-    /// Prepare a candidate's wire body without opening a connection.
-    pub fn encoded_body_bytes(
-        &self,
-        view: CompletionRequestView<'_>,
-    ) -> Result<Bytes, ProviderError> {
-        view.encode(|request, cache| self.prepare_bytes(request, cache))
-            .map(|prepared| prepared.body)
-    }
-
-    /// The JSON body this route sends for `req`.
-    ///
-    /// # Errors
-    /// Same as a completion request: unknown model or encoding failure.
-    pub fn encoded_body(&self, mut req: CompletionRequest) -> Result<Value, ProviderError> {
-        let (row, output_limit, images) = self.prepare_model(&mut req);
-        let compat = self.apply_compat_headers(&mut req, row);
-        self.encode_value(&mut req, row, output_limit, images, compat.as_ref())
-    }
-
-    fn prepare_bytes(
-        &self,
-        req: &mut CompletionRequest,
-        mut cache: Option<&mut RequestBodyCache>,
-    ) -> Result<PreparedRequest, ProviderError> {
-        let (row, output_limit, images) = self.prepare_model(req);
-        if let Some(hit) = cache.as_ref().and_then(|cache| {
-            cache.prepared.iter().find(|entry| {
-                Arc::ptr_eq(&entry.route, &self.identity)
-                    && entry.request.model == req.model
-                    && entry.request.reasoning == req.reasoning
-                    && entry.extra_headers == req.headers
-            })
-        }) {
-            return Ok(hit.request.clone());
-        }
-
-        let extra_headers = cache.as_ref().map(|_| req.headers.clone());
-        let compat = self.apply_compat_headers(req, row);
-        // The built-in Chat protocol has no post-encode hook. The ABI
-        // protocol path still gives hooks the mutable JSON value and headers.
-        let body = if self.openai_chat {
-            let compat =
-                compat.unwrap_or_else(|| crate::provider::openai::model_compat(req).clone());
-            let mut uncached = crate::provider::openai::ChatWireCache::default();
-            let chat = cache
-                .as_mut()
-                .map_or(&mut uncached, |cache| &mut cache.chat);
-            chat.encode(req, images, &compat)?
-        } else {
-            let value = self.encode_value(req, row, output_limit, images, compat.as_ref())?;
-            Bytes::from(serde_json::to_vec(&value).map_err(json_error)?)
-        };
-        let prepared = PreparedRequest {
-            model: req.model.clone(),
-            reasoning: req.reasoning,
-            headers: std::mem::take(&mut req.headers),
-            body,
-        };
-        if let (Some(cache), Some(extra_headers)) = (cache, extra_headers) {
-            cache.prepared.push(PreparedBody {
-                route: Arc::clone(&self.identity),
-                extra_headers,
-                request: prepared.clone(),
-            });
-        }
-        Ok(prepared)
-    }
-
-    /// Apply the upstream model id and its default and maximum output budget.
-    fn prepare_model(
-        &self,
-        req: &mut CompletionRequest,
-    ) -> (Option<&RouteModel>, Option<u32>, bool) {
-        let row = self
-            .served_model_name(&req.model)
-            .and_then(|id| self.models.get(id));
-        let caps = row.map(|row| self.caps_for_model(Some(row)));
-        let output_limit = caps
-            .as_ref()
-            .map(|caps| caps.max_output)
-            .filter(|limit| *limit > 0);
-        let images = caps.is_some_and(|caps| self.sends_tool_images(&caps));
-        if let Some(model_id) = self.served_model_id(&req.model) {
-            req.model = ModelRef::new(model_id);
-        }
-        if let Some(limit) = output_limit {
-            req.max_output_tokens = Some(req.max_output_tokens.map_or(limit, |max| max.min(limit)));
-        }
-        (row, output_limit, images)
-    }
-
-    fn apply_compat_headers(
-        &self,
-        req: &mut CompletionRequest,
-        row: Option<&RouteModel>,
-    ) -> Option<crate::provider::ModelCompat> {
-        let row = row?;
-        let registry = crate::provider::registry::embedded_registry();
-        let mut compat = registry
-            .get(self.protocol.kind(), req.model.as_str())
-            .or_else(|| registry.get("deepseek", req.model.as_str()))
-            .map_or_else(crate::provider::ModelCompat::default, |model| {
-                model.compat.clone()
-            });
-        compat.overlay(&row.metadata.compat);
-        let headers = std::mem::take(&mut req.headers);
-        req.headers = compat.headers.clone();
-        req.headers.extend(headers);
-        Some(compat)
-    }
-
-    fn encode_value(
-        &self,
-        req: &mut CompletionRequest,
-        row: Option<&RouteModel>,
-        output_limit: Option<u32>,
-        images: bool,
-        compat: Option<&crate::provider::ModelCompat>,
-    ) -> Result<Value, ProviderError> {
-        let mut body = if let Some(compat) = compat {
-            self.protocol
-                .encode_with_compat(req, output_limit, images, compat)?
-        } else {
-            self.protocol.encode_for_model(req, output_limit, images)?
-        };
-        self.protocol.post_encode(
-            &mut body,
-            &mut req.headers,
-            row.and_then(|row| row.metadata.prompt_cache)
-                .unwrap_or(self.prompt_caching),
+pub(crate) fn shared_tls() -> Result<&'static rustls::ClientConfig, String> {
+    static TLS: OnceLock<Result<rustls::ClientConfig, String>> = OnceLock::new();
+    TLS.get_or_init(|| {
+        let (native, mut roots) = (
+            rustls_native_certs::load_native_certs(),
+            rustls::RootCertStore::empty(),
         );
-        Ok(body)
-    }
-
-    /// Return the claimed bare model id without allocating.
-    fn served_model_name<'a>(&'a self, model: &'a ModelRef) -> Option<&'a str> {
-        let base = match model.as_str().rsplit_once('#') {
-            Some((head, variant)) if !variant.is_empty() => head,
-            _ => model.as_str(),
-        };
-        if self.models.get(base).is_some_and(|row| row.served) {
-            return Some(base);
+        let (valid, invalid) = roots.add_parsable_certificates(native.certs);
+        if valid == 0 && invalid > 0 {
+            return Err(format!(
+                "zero valid certificates found in native root store: {:?}",
+                native.errors
+            ));
         }
-        if let Some((provider_id, model_id)) = base.split_once('/')
-            && provider_id == self.id
-            && self.models.get(model_id).is_some_and(|row| row.served)
-        {
-            return Some(model_id);
-        }
-        None
-    }
-
-    /// Resolve a claimed model to the bare upstream id for request encoding.
-    fn served_model_id(&self, model: &ModelRef) -> Option<String> {
-        self.served_model_name(model).map(str::to_owned)
-    }
+        let p = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        let mut tls = rustls::ClientConfig::builder_with_provider(p)
+            .with_protocol_versions(rustls::ALL_VERSIONS)
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(tls)
+    })
+    .as_ref()
+    .map_err(Clone::clone)
 }
 
-pub(crate) fn json_error(error: serde_json::Error) -> ProviderError {
-    ProviderError::Http(error.to_string())
-}
-
-/// Insert protocol-built headers into `headers`.
 pub(crate) fn insert_headers(
     headers: &mut HeaderMap,
     extra: Vec<RequestHeader>,
 ) -> Result<(), ProviderError> {
-    for header in extra {
-        let name = HeaderName::from_bytes(header.name.as_bytes())
-            .map_err(|_| ProviderError::Http("invalid auth header name".to_string()))?;
+    for h in extra {
         headers.insert(
-            name,
-            header_value(&header.value, header.sensitive, "invalid auth header value")?,
+            HeaderName::from_bytes(h.name.as_bytes())
+                .map_err(|_| ProviderError::Http("invalid auth header name".into()))?,
+            header_value(&h.value, h.sensitive, "invalid auth header value")?,
         );
     }
     Ok(())
 }
 
 fn header_value(value: &str, sensitive: bool, error: &str) -> Result<HeaderValue, ProviderError> {
-    let mut header =
-        HeaderValue::from_str(value).map_err(|_| ProviderError::Http(error.to_owned()))?;
-    header.set_sensitive(sensitive);
-    Ok(header)
+    let mut h = HeaderValue::from_str(value).map_err(|_| ProviderError::Http(error.to_owned()))?;
+    h.set_sensitive(sensitive);
+    Ok(h)
 }
 
-async fn response_error(response: reqwest::Response) -> ProviderError {
-    let status = response.status().as_u16();
-    let retry_after = response
+fn retry_delay(error: &ProviderError, attempt: usize, retry: &RetryConfig) -> Duration {
+    if let Some(d) = error.retry_after() {
+        return d.min(MAX_RETRY_AFTER).min(retry.backoff_max);
+    }
+    let exp = u32::try_from(attempt).unwrap_or(u32::MAX).min(8);
+    let base = retry
+        .backoff_base
+        .saturating_mul(2_u32.saturating_pow(exp))
+        .min(retry.backoff_max);
+    base.saturating_mul(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(100, |e| 75 + e.subsec_nanos() % 51),
+    ) / 100
+}
+
+async fn response_error(resp: reqwest::Response) -> ProviderError {
+    let status = resp.status().as_u16();
+    let retry_after = resp
         .headers()
         .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_retry_after);
-    let text = timeout(ERROR_BODY_TIMEOUT, response.text())
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.trim()
+                .parse::<u64>()
+                .ok()
+                .map(Duration::from_secs)
+                .or_else(|| {
+                    httpdate::parse_http_date(v)
+                        .ok()
+                        .map(|t| t.duration_since(SystemTime::now()).unwrap_or_default())
+                })
+                .map(|d| d.min(MAX_RETRY_AFTER))
+        });
+    let text = timeout(Duration::from_secs(2), resp.text())
         .await
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
-    let message = text.chars().take(500).collect();
     ProviderError::HttpStatus {
         status,
-        message,
+        message: text.chars().take(500).collect(),
         retry_after,
     }
-}
-
-fn parse_retry_after(value: &str) -> Option<Duration> {
-    if let Ok(seconds) = value.trim().parse::<u64>() {
-        return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
-    }
-    let retry_at = httpdate::parse_http_date(value).ok()?;
-    Some(
-        retry_at
-            .duration_since(SystemTime::now())
-            .unwrap_or_default()
-            .min(MAX_RETRY_AFTER),
-    )
-}
-
-fn retry_delay(error: &ProviderError, attempt: usize, retry: &RetryConfig) -> Duration {
-    if let Some(delay) = error.retry_after() {
-        return delay.min(MAX_RETRY_AFTER).min(retry.backoff_max);
-    }
-    let exponent = u32::try_from(attempt).unwrap_or(u32::MAX).min(8);
-    let base = retry
-        .backoff_base
-        .saturating_mul(2_u32.saturating_pow(exponent))
-        .min(retry.backoff_max);
-    let jitter_percent = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(100, |elapsed| 75 + elapsed.subsec_nanos() % 51);
-    base.saturating_mul(jitter_percent) / 100
 }
 
 #[async_trait]
@@ -1437,81 +1017,72 @@ impl Provider for HttpProvider {
     fn id(&self) -> &str {
         &self.id
     }
-
-    fn capabilities(&self, model: &ModelRef) -> Option<Capabilities> {
-        let served = self.served_model_name(model)?;
-        Some(self.caps_for_model(self.models.get(served)))
+    fn capabilities(&self, m: &ModelRef) -> Option<Capabilities> {
+        Some(self.caps_for_model(self.models.get(self.served_model_name(m)?)))
     }
-
-    fn sends_tool_images(&self, caps: &Capabilities) -> bool {
-        self.protocol.supports_tool_images() && caps.image_input == Some(true)
+    fn sends_tool_images(&self, c: &Capabilities) -> bool {
+        self.protocol.supports_tool_images() && c.image_input == Some(true)
     }
-
-    fn reasoning_replay_policy(&self) -> crate::provider::ReasoningReplayPolicy {
+    fn reasoning_replay_policy(&self) -> ReasoningReplayPolicy {
         self.protocol.reasoning_replay_policy()
     }
-
-    fn reasoning_default(&self, model: &ModelRef) -> Option<ReasoningEffort> {
-        let served_model = self.served_model_name(model)?;
+    fn reasoning_default(&self, m: &ModelRef) -> Option<ReasoningEffort> {
         self.models
-            .get(served_model)
-            .and_then(|row| row.reasoning_default.as_ref())
-            .copied()
+            .get(self.served_model_name(m)?)?
+            .reasoning_default
     }
 
-    fn supports_reasoning_effort(&self, model: &ModelRef, effort: ReasoningEffort) -> Option<bool> {
-        let served_model = self.served_model_name(model)?;
-        if effort == ReasoningEffort::Off {
+    fn supports_reasoning_effort(&self, m: &ModelRef, e: ReasoningEffort) -> Option<bool> {
+        let s = self.served_model_name(m)?;
+        if e == ReasoningEffort::Off {
             return Some(true);
         }
         if !self.caps.reasoning_request {
             return Some(false);
         }
-        if let Some(variants) = self
-            .models
-            .get(served_model)
-            .and_then(|row| row.reasoning_variants.as_ref())
-        {
-            return Some(
-                variants
-                    .iter()
-                    .any(|variant| ReasoningEffort::parse(variant) == Some(effort)),
-            );
-        }
+        let ok = |v: &str| ReasoningEffort::parse(v) == Some(e);
         Some(
-            self.protocol
-                .reasoning_variant_labels()
-                .iter()
-                .any(|variant| ReasoningEffort::parse(variant) == Some(effort)),
+            self.models
+                .get(s)
+                .and_then(|r| r.reasoning_variants.as_ref())
+                .map_or_else(
+                    || {
+                        self.protocol
+                            .reasoning_variant_labels()
+                            .iter()
+                            .any(|v| ok(v))
+                    },
+                    |vs| vs.iter().any(|v| ok(v)),
+                ),
         )
     }
 
     fn catalog(&self) -> Vec<ProviderModel> {
-        let variants = if self.caps.reasoning_request {
+        let def: Vec<String> = if self.caps.reasoning_request {
             self.protocol
                 .reasoning_variant_labels()
                 .iter()
-                .map(|label| (*label).to_string())
+                .map(|s| (*s).into())
                 .collect()
         } else {
             Vec::new()
         };
-        let mut models: Vec<_> = self.models.iter().filter(|(_, row)| row.served).collect();
-        models.sort_unstable_by_key(|(id, _)| *id);
-        models
-            .into_iter()
-            .map(|(model, row)| ProviderModel {
-                provider_id: self.id.clone(),
-                model_id: model.clone(),
-                capabilities: self.catalog_caps_for_model(row),
-                reasoning_variants: row
-                    .reasoning_variants
-                    .clone()
-                    .unwrap_or_else(|| variants.clone()),
-                reasoning_default: row.reasoning_default,
-                reasoning: row.reasoning_declared,
-                display_name: row.display_name.clone(),
-                source: row.source.unwrap_or(self.catalog_source),
+        let mut rows: Vec<_> = self.models.iter().filter(|(_, r)| r.served).collect();
+        rows.sort_unstable_by_key(|(id, _)| *id);
+        rows.into_iter()
+            .map(|(id, r)| {
+                let mut capabilities = self.caps_for_model(Some(r));
+                capabilities.max_context = r.limit.as_ref().map_or(0, |l| l.context);
+                ProviderModel {
+                    provider_id: self.id.clone(),
+                    model_id: id.clone(),
+                    capabilities,
+                    reasoning_variants: r.reasoning_variants.clone().unwrap_or_else(|| def.clone()),
+                    reasoning_default: r.reasoning_default,
+                    reasoning: r.reasoning_declared,
+                    display_name: r.display_name.clone(),
+                    source: r.source.unwrap_or(self.catalog_source),
+                }
             })
             .collect()
     }
@@ -1519,10 +1090,10 @@ impl Provider for HttpProvider {
     async fn stream(
         &self,
         req: CompletionRequest,
-        session: SessionId,
-        message: MessageId,
+        s: SessionId,
+        m: MessageId,
     ) -> Result<EventStream, ProviderError> {
-        self.stream_batches(req, session, message)
+        self.stream_batches(req, s, m)
             .await
             .map(crate::provider::router::flatten_batches)
     }
@@ -1533,15 +1104,17 @@ impl Provider for HttpProvider {
         messages: &[Message],
         system: Option<&str>,
     ) -> Result<Option<CompactedWindow>, ProviderError> {
-        if let Some(codec) = &self.host_codec {
-            let model = ModelRef::new(self.served_model_name(model).unwrap_or(model.as_str()));
-            let (credential, session_headers) = self.core.active_credential().await?;
-            let authority =
-                Authority::new(Purpose::Compaction, credential.as_ref(), session_headers);
+        let images = self
+            .capabilities(model)
+            .is_some_and(|c| self.sends_tool_images(&c));
+        let model_id = self.served_model_name(model).unwrap_or(model.as_str());
+        let (resp, slot) = if let Some(codec) = &self.host_codec {
+            let (mref, (cred, sh)) = (ModelRef::new(model_id), self.active_credential().await?);
+            let authority = Authority::new(Purpose::Compaction, cred.as_ref(), sh);
             let Some(encoded) = codec
                 .compact_request(EncodeInput {
                     base_url: &self.base_url,
-                    model: &model,
+                    model: &mref,
                     session: None,
                     authority,
                     system,
@@ -1551,11 +1124,9 @@ impl Provider for HttpProvider {
                     max_output_tokens: None,
                     reasoning: None,
                     temperature: None,
-                    images: self
-                        .capabilities(&model)
-                        .is_some_and(|caps| self.sends_tool_images(&caps)),
+                    images,
                     prompt_cache: false,
-                    compat: &crate::provider::ModelCompat::default(),
+                    compat: &ModelCompat::default(),
                     unchanged_messages: 0,
                     tool_revision: None,
                 })
@@ -1563,425 +1134,736 @@ impl Provider for HttpProvider {
             else {
                 return Ok(None);
             };
-            let (response, slot) = self
-                .core
-                .send_request(
-                    &encoded.url,
-                    HttpBody::Host {
-                        encoded: &encoded,
-                        base_url: &self.base_url,
-                        initial_credential: credential.as_ref(),
-                        authority,
-                    },
-                    &BTreeMap::new(),
-                    Some(model.as_str()),
-                    1,
-                )
-                .await?;
-            let payload = response
-                .bytes()
-                .await
-                .map_err(|error| ProviderError::Http(error.to_string()))?;
-            drop(slot);
-            return Ok(Some(CompactedWindow {
-                items: codec.compact_reply(payload.to_vec()).await?,
-            }));
-        }
-        let Some(wire) = self.protocol.compaction() else {
-            return Ok(None);
-        };
-        let model_id = self
-            .served_model_id(model)
-            .unwrap_or_else(|| model.as_str().to_string());
-        let images = self
-            .capabilities(model)
-            .is_some_and(|caps| self.sends_tool_images(&caps));
-        let body = wire.encode(messages, system, &model_id, images)?;
-        let body = Bytes::from(serde_json::to_vec(&body).map_err(json_error)?);
-        let (resp, slot) = self
-            .core
-            .send_request(
+            self.send_request(
+                &encoded.url,
+                HttpBody::Host {
+                    encoded: &encoded,
+                    base_url: &self.base_url,
+                    initial_credential: cred.as_ref(),
+                    authority,
+                },
+                &BTreeMap::new(),
+                Some(model_id),
+                1,
+            )
+            .await?
+        } else {
+            let Some(wire) = self.protocol.compaction() else {
+                return Ok(None);
+            };
+            let body = Bytes::from(
+                serde_json::to_vec(&wire.encode(messages, system, model_id, images)?)
+                    .map_err(|e| ProviderError::Http(e.to_string()))?,
+            );
+            self.send_request(
                 &wire.endpoint(&self.base_url),
                 HttpBody::Bytes(&body),
                 &BTreeMap::new(),
-                Some(&model_id),
+                Some(model_id),
                 1,
             )
-            .await?;
-        let payload: Value = resp
-            .json()
+            .await?
+        };
+        let bytes = resp
+            .bytes()
             .await
             .map_err(|e| ProviderError::Http(e.to_string()))?;
         drop(slot);
-        Ok(Some(CompactedWindow {
-            items: wire.parse(&payload)?,
-        }))
+        let items = match &self.host_codec {
+            Some(c) => c.compact_reply(bytes.to_vec()).await?,
+            None => self
+                .protocol
+                .compaction()
+                .ok_or_else(|| ProviderError::Http("missing compaction wire".into()))?
+                .parse(
+                    &serde_json::from_slice(&bytes)
+                        .map_err(|e| ProviderError::Http(e.to_string()))?,
+                )?,
+        };
+        Ok(Some(CompactedWindow { items }))
+    }
+}
+
+pub mod host_codec {
+    use super::{ProviderError, ReasoningEffort, RouteCredential, header_value};
+    use crate::provider::{
+        AuthPresence, CatalogFailure, DiscoveredModel, ModelCompat, ProviderDiscoveryOutcome,
+        catalog_discovery::{discovery_client, fetch_page, run_paginated},
+    };
+    use bytes::Bytes;
+    use futures::future::BoxFuture;
+    use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, SessionId, ToolSchema};
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Purpose {
+        Completion,
+        Compaction,
+        Catalog,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Authority<'a> {
+        pub purpose: Purpose,
+        pub has_bearer: bool,
+        pub account_id: Option<&'a str>,
+        pub gateway_partition: bool,
+    }
+    pub struct Encoded {
+        pub url: String,
+        pub slices: Vec<Bytes>,
+        pub headers: Vec<(String, Vec<u8>)>,
+        pub bindings: Vec<(String, String)>,
+    }
+    pub struct EncodeInput<'a> {
+        pub base_url: &'a str,
+        pub model: &'a ModelRef,
+        pub session: Option<SessionId>,
+        pub authority: Authority<'a>,
+        pub messages: &'a [Message],
+        pub system: Option<&'a str>,
+        pub tools: &'a [ToolSchema],
+        pub output_limit: Option<u32>,
+        pub max_output_tokens: Option<u32>,
+        pub temperature: Option<f32>,
+        pub reasoning: Option<ReasoningEffort>,
+        pub images: bool,
+        pub prompt_cache: bool,
+        pub compat: &'a ModelCompat,
+        pub unchanged_messages: usize,
+        pub tool_revision: Option<u64>,
+    }
+    #[derive(Default)]
+    pub struct SseRead {
+        pub data: Vec<u8>,
+        pub frames: Vec<std::ops::Range<usize>>,
+    }
+
+    pub type CatalogPage = (Vec<DiscoveredModel>, Option<String>);
+
+    impl<'a> Authority<'a> {
+        pub(super) fn new(purpose: Purpose, cred: Option<&'a RouteCredential>, sh: bool) -> Self {
+            Self {
+                purpose,
+                has_bearer: cred.is_some(),
+                account_id: cred.filter(|_| sh).and_then(|c| c.account_id.as_deref()),
+                gateway_partition: !sh,
+            }
+        }
+    }
+
+    impl Encoded {
+        pub(super) fn body(&self) -> reqwest::Body {
+            reqwest::Body::wrap_stream(futures::stream::iter(
+                self.slices.clone().into_iter().map(Ok::<_, std::io::Error>),
+            ))
+        }
+
+        pub(super) fn content_length(&self) -> usize {
+            self.slices.iter().map(Bytes::len).sum()
+        }
+
+        pub(super) fn header_map(
+            &self,
+            base: &str,
+            cred: Option<&RouteCredential>,
+            sh: bool,
+            extra: &BTreeMap<String, String>,
+        ) -> Result<HeaderMap, ProviderError> {
+            checked_url(base, &self.url)?;
+            let mut headers = HeaderMap::new();
+            let allowed = |n: &str| {
+                sh || !matches!(n, "chatgpt-account-id" | "originator" | "session_id")
+                    && !n.starts_with("x-xai-")
+                    && !n.starts_with("x-grok-")
+            };
+            for (name, val) in &self.headers {
+                let n = codec_header_name(name)?;
+                if allowed(n.as_str()) {
+                    headers.insert(
+                        n,
+                        HeaderValue::from_bytes(val).map_err(|_| {
+                            ProviderError::Http("invalid codec header value".into())
+                        })?,
+                    );
+                }
+            }
+            for (name, prefix) in &self.bindings {
+                let n = codec_header_name(name)?;
+                if allowed(n.as_str())
+                    && let Some(c) = cred
+                {
+                    headers.insert(
+                        n,
+                        header_value(
+                            &format!("{prefix}{}", c.token()),
+                            true,
+                            "invalid codec auth header value",
+                        )?,
+                    );
+                }
+            }
+            for (name, val) in extra {
+                headers.insert(
+                    HeaderName::from_bytes(name.as_bytes())
+                        .map_err(|_| ProviderError::Http("invalid request header name".into()))?,
+                    header_value(val, true, "invalid request header value")?,
+                );
+            }
+            Ok(headers)
+        }
+    }
+
+    fn codec_header_name(name: &str) -> Result<HeaderName, ProviderError> {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| ProviderError::Http("invalid codec header name".into()))?;
+        if matches!(
+            name.as_str(),
+            "host" | "connection" | "transfer-encoding" | "content-length" | "proxy-authorization"
+        ) {
+            return Err(ProviderError::Http(format!(
+                "codec cannot set transport header {name}"
+            )));
+        }
+        Ok(name)
+    }
+
+    fn checked_url(base: &str, url: &str) -> Result<reqwest::Url, ProviderError> {
+        let err =
+            || ProviderError::Http("codec URL is outside the configured upstream origin".into());
+        let (base, url) = (
+            reqwest::Url::parse(base).map_err(|_| err())?,
+            reqwest::Url::parse(url).map_err(|_| err())?,
+        );
+        if !matches!(url.scheme(), "https" | "http")
+            || url.origin() != base.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(err());
+        }
+        Ok(url)
+    }
+
+    pub trait HostEncoder: Send + Sync {
+        fn encode<'a>(
+            &'a mut self,
+            input: EncodeInput<'a>,
+        ) -> BoxFuture<'a, Result<Encoded, ProviderError>>;
+    }
+
+    pub trait HostDecoder: Send {
+        fn read<'a>(
+            &'a mut self,
+            read: SseRead,
+            eof: bool,
+            events: &'a mut Vec<Event>,
+        ) -> BoxFuture<'a, Result<(), ProviderError>>;
+    }
+
+    pub trait HostProtocol: Send + Sync {
+        fn reasoning_variant_labels(&self) -> &[String];
+        fn encoder(&self) -> Box<dyn HostEncoder>;
+        fn decoder<'a>(
+            &'a self,
+            session: SessionId,
+            message: MessageId,
+            reasoning: Option<ReasoningEffort>,
+        ) -> BoxFuture<'a, Result<Box<dyn HostDecoder>, ProviderError>>;
+        fn compact_request<'a>(
+            &'a self,
+            input: EncodeInput<'a>,
+        ) -> BoxFuture<'a, Result<Option<Encoded>, ProviderError>>;
+        fn compact_reply<'a>(
+            &'a self,
+            payload: Vec<u8>,
+        ) -> BoxFuture<'a, Result<Vec<serde_json::Value>, ProviderError>>;
+        fn catalog_request<'a>(
+            &'a self,
+            base_url: &'a str,
+            endpoint: Option<&'a str>,
+            cursor: Option<&'a str>,
+            authority: Authority<'a>,
+        ) -> BoxFuture<'a, Result<Encoded, ProviderError>>;
+        fn catalog_parse<'a>(
+            &'a self,
+            payload: Vec<u8>,
+        ) -> BoxFuture<'a, Result<CatalogPage, ProviderError>>;
+    }
+
+    pub async fn discover(
+        codec: &dyn HostProtocol,
+        base: &str,
+        cred: Option<RouteCredential>,
+        extra: &BTreeMap<String, String>,
+    ) -> ProviderDiscoveryOutcome {
+        let auth = if cred.is_some() {
+            AuthPresence::Credentialed
+        } else {
+            AuthPresence::Unauthenticated
+        };
+        let authority = Authority::new(Purpose::Catalog, cred.as_ref(), true);
+        let client = match discovery_client(base) {
+            Ok(c) => c,
+            Err(error) => return ProviderDiscoveryOutcome::Failed { error },
+        };
+        run_paginated(auth, None::<String>, |mut ep, cursor| {
+            let cred = cred.as_ref();
+            async move {
+                let req = codec
+                    .catalog_request(base, ep.as_deref(), cursor.as_deref(), authority)
+                    .await
+                    .map_err(|_| CatalogFailure::Schema)?;
+                let mut headers = req
+                    .header_map(base, cred, true, extra)
+                    .map_err(|_| CatalogFailure::UnsafeUrl)?;
+                headers
+                    .entry(HeaderName::from_static("accept"))
+                    .or_insert(HeaderValue::from_static("application/json"));
+                let url = checked_url(base, &req.url).map_err(|_| CatalogFailure::UnsafeUrl)?;
+                ep.get_or_insert(req.url);
+                let (page, next) = codec
+                    .catalog_parse(fetch_page(client, url, &headers).await?)
+                    .await
+                    .map_err(|_| CatalogFailure::Decode)?;
+                Ok((ep, page, next))
+            }
+        })
+        .await
+    }
+}
+
+struct Queued {
+    item: Result<Vec<Event>, ProviderError>,
+    _bytes: OwnedSemaphorePermit,
+}
+
+enum ReadDecoder {
+    Legacy(Box<dyn Decoder>),
+    Host(Box<dyn HostDecoder>),
+}
+
+#[derive(Default)]
+struct ByteCount(usize);
+impl io::Write for ByteCount {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0 += b.len();
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Framing {
+    pending: Vec<u8>,
+    in_line: bool,
+    skip_lf: bool,
+    skip_lf_count: bool,
+    comment: bool,
+    bom: usize,
+}
+
+fn start_decoder(
+    resp: reqwest::Response,
+    slot: RequestSlot,
+    decoder: ReadDecoder,
+    idle: Duration,
+) -> BatchEventStream {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let budget = Arc::new(Semaphore::new(MAX_STREAM_BYTES as usize));
+        tokio::select! {
+            biased;
+            () = tx.closed() => {}
+            () = pump_decoder(resp.bytes_stream(), decoder, &tx, idle, &budget, MAX_STREAM_BYTES) => {}
+        }
+        drop(slot);
+    });
+    Box::pin(UnboundedReceiverStream::new(rx).map(|q: Queued| q.item))
+}
+
+fn decode_frame(
+    frame: &[u8],
+    accept: &mut impl FnMut(&str) -> Result<(), ProviderError>,
+) -> Result<(), ProviderError> {
+    let frame =
+        std::str::from_utf8(frame).map_err(|e| ProviderError::Http(format!("UTF8 error: {e}")))?;
+    let mut data = frame.split(['\r', '\n']).filter_map(|l| {
+        l.strip_prefix("data:")
+            .map(|v| v.strip_prefix(' ').unwrap_or(v))
+            .or_else(|| (l == "data").then_some(""))
+    });
+    let Some(first) = data.next() else {
+        return Ok(());
+    };
+    let joined;
+    let data = if let Some(second) = data.next() {
+        joined = [first, second]
+            .into_iter()
+            .chain(data)
+            .collect::<Vec<_>>()
+            .join("\n");
+        &joined
+    } else {
+        first
+    };
+    if data.contains("\"error\"")
+        && let Ok(val) = serde_json::from_str::<Value>(data)
+        && let Some(err) = val.get("error").filter(|e| e.is_object() || e.is_string())
+    {
+        return Err(classify_error_frame(
+            err,
+            &val,
+            "provider returned an error",
+        ));
+    }
+    accept(data)
+}
+
+impl Framing {
+    fn frames(
+        &mut self,
+        mut read: &[u8],
+        mut accept: impl FnMut(&str) -> Result<(), ProviderError>,
+    ) -> Result<(), ProviderError> {
+        const BOM: &[u8] = b"\xef\xbb\xbf";
+        while self.bom < BOM.len() {
+            let Some((&b, rest)) = read.split_first() else {
+                return Ok(());
+            };
+            if b != BOM[self.bom] {
+                self.pending.extend_from_slice(&BOM[..self.bom]);
+                (self.in_line, self.bom) = (self.bom != 0, BOM.len());
+                break;
+            }
+            (self.bom, read) = (self.bom + 1, rest);
+        }
+        let (mut start, mut tail) = (0, read);
+        while let Some(&first) = tail.first() {
+            let (offset, skip_lf_count) = (
+                read.len() - tail.len(),
+                std::mem::take(&mut self.skip_lf_count),
+            );
+            if std::mem::take(&mut self.skip_lf) && first == b'\n' {
+                tail = &tail[1..];
+                if start == offset {
+                    if skip_lf_count {
+                        self.retain(b"\n")?;
+                    }
+                    start += 1;
+                }
+                continue;
+            }
+            if !self.in_line && first == b':' {
+                self.retain(&read[start..offset])?;
+                self.comment = true;
+            }
+            let Some(end) = tail.iter().position(|&b| matches!(b, b'\r' | b'\n')) else {
+                self.in_line = true;
+                break;
+            };
+            let (is_cr, index, was_comment) = (
+                tail[end] == b'\r',
+                offset + end,
+                std::mem::take(&mut self.comment),
+            );
+            tail = &tail[end + 1..];
+            if was_comment {
+                start = index + 1;
+            }
+            if std::mem::take(&mut self.in_line) || end != 0 {
+                (self.skip_lf, self.skip_lf_count) = (is_cr, is_cr && !was_comment);
+                continue;
+            }
+            (self.skip_lf, self.skip_lf_count) = (is_cr, false);
+            let piece = &read[start..index];
+            if self.pending.is_empty() {
+                Self::check_len(piece.len())?;
+                decode_frame(piece, &mut accept)?;
+            } else {
+                self.retain(piece)?;
+                decode_frame(&self.pending, &mut accept)?;
+                self.pending.clear();
+            }
+            start = index + 1;
+        }
+        if !self.comment {
+            self.retain(&read[start..])?;
+        }
+        Ok(())
+    }
+
+    fn retain(&mut self, bytes: &[u8]) -> Result<(), ProviderError> {
+        let (max, len) = (MAX_STREAM_BYTES as usize, self.pending.len() + bytes.len());
+        Self::check_len(len)?;
+        if len > self.pending.capacity() {
+            let target = len.max(self.pending.capacity().saturating_mul(2)).min(max);
+            self.pending.reserve_exact(target - self.pending.len());
+        }
+        self.pending.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn check_len(len: usize) -> Result<(), ProviderError> {
+        if len > MAX_STREAM_BYTES as usize {
+            return Err(ProviderError::Http(format!(
+                "SSE frame exceeds {MAX_STREAM_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[allow(
+    clippy::expect_used,
+    reason = "the stream owns the semaphore and never closes it"
+)]
+async fn enqueue(
+    tx: &mpsc::UnboundedSender<Queued>,
+    budget: &Arc<Semaphore>,
+    max: u32,
+    item: Result<Vec<Event>, ProviderError>,
+) -> Result<(), ProviderError> {
+    let mut bytes = ByteCount(size_of::<Queued>());
+    match &item {
+        Ok(evs) => {
+            bytes.0 += evs.capacity() * size_of::<Event>();
+            for ev in evs {
+                serde_json::to_writer(&mut bytes, ev)?;
+            }
+        }
+        Err(e) => bytes.0 += e.to_string().len(),
+    }
+    let permit = Arc::clone(budget)
+        .acquire_many_owned(bytes.0.min(max as usize) as u32)
+        .await
+        .expect("stream budget is never closed");
+    let _ = tx.send(Queued {
+        item,
+        _bytes: permit,
+    });
+    Ok(())
+}
+
+#[allow(
+    clippy::expect_used,
+    reason = "the stream owns the semaphore and never closes it"
+)]
+async fn pump_decoder(
+    mut reads: impl Stream<Item = reqwest::Result<impl AsRef<[u8]> + Send>> + Unpin,
+    mut decoder: ReadDecoder,
+    tx: &mpsc::UnboundedSender<Queued>,
+    idle_timeout: Duration,
+    budget: &Arc<Semaphore>,
+    max_stream_bytes: u32,
+) {
+    let (mut framing, mut idle) = (Framing::default(), pin!(sleep(Duration::ZERO)));
+    let min_permits = size_of::<Queued>().min(max_stream_bytes as usize) as u32;
+    let res = async {
+        loop {
+            if budget.available_permits() < min_permits as usize {
+                drop(
+                    budget
+                        .acquire_many(min_permits)
+                        .await
+                        .expect("stream budget is never closed"),
+                );
+            }
+            let mut armed = false;
+            let Some(read) = poll_fn(|cx| {
+                if let Poll::Ready(r) = Pin::new(&mut reads).poll_next(cx) {
+                    return Poll::Ready(Ok(r));
+                }
+                if !armed {
+                    let Some(dl) = TokioInstant::now().checked_add(idle_timeout) else {
+                        return Poll::Pending;
+                    };
+                    idle.as_mut().reset(dl);
+                    armed = true;
+                }
+                idle.as_mut().poll(cx).map(|()| {
+                    Err(ProviderError::StreamInterrupted(format!(
+                        "stalled stream: no network read within {idle_timeout:#?}"
+                    )))
+                })
+            })
+            .await?
+            else {
+                break;
+            };
+            let read = read
+                .map_err(|e| ProviderError::StreamInterrupted(format!("Transport error: {e}")))?;
+            let mut batch = Vec::new();
+            let decoded = match &mut decoder {
+                ReadDecoder::Legacy(dec) => framing.frames(read.as_ref(), |data| {
+                    for ev in dec.push(data)? {
+                        push_coalesced(&mut batch, ev);
+                    }
+                    Ok(())
+                }),
+                ReadDecoder::Host(dec) => {
+                    let (mut input, mut events) = (SseRead::default(), Vec::new());
+                    let parsed = framing.frames(read.as_ref(), |data| {
+                        let s = input.data.len();
+                        input.data.extend_from_slice(data.as_bytes());
+                        input.frames.push(s..input.data.len());
+                        Ok(())
+                    });
+                    let decoded = dec.read(input, false, &mut events).await;
+                    for ev in events {
+                        push_coalesced(&mut batch, ev);
+                    }
+                    decoded.and(parsed)
+                }
+            };
+            if !batch.is_empty() {
+                enqueue(tx, budget, max_stream_bytes, Ok(batch)).await?;
+            }
+            decoded?;
+        }
+        let mut events = Vec::new();
+        match &mut decoder {
+            ReadDecoder::Legacy(dec) => {
+                for ev in dec.finish()? {
+                    push_coalesced(&mut events, ev);
+                }
+            }
+            ReadDecoder::Host(dec) => dec.read(SseRead::default(), true, &mut events).await?,
+        }
+        if !events.is_empty() {
+            enqueue(tx, budget, max_stream_bytes, Ok(events)).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = res {
+        let _ = enqueue(tx, budget, max_stream_bytes, Err(err)).await;
     }
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod stream_tests {
     use super::*;
-    use crate::provider::{Decoder, OpenAiChatProtocol};
-    use hya_native_v3_wire::domain::{MessageId, SessionId};
-
-    fn credential(token: &str, account_id: Option<&str>) -> Option<RouteCredential> {
-        Some(RouteCredential::new(token, account_id.map(str::to_string)))
-    }
+    use hya_native_v3_wire::domain::{MessageId, PartId, SessionId};
 
     #[tokio::test]
-    async fn credentialless_openai_route_omits_authorization() {
-        let provider = HttpProvider::new(
-            "openai",
-            Arc::new(OpenAiChatProtocol),
-            "https://example/v1",
-            None,
-            ["gpt-5".to_string()],
-        )
-        .unwrap();
-        let (headers, _) = provider
-            .core
-            .request_headers(&BTreeMap::new(), None)
-            .await
+    async fn sse_framing_coalescing_and_byte_budget() {
+        let (mut f, mut got) = (Framing::default(), Vec::new());
+        for chunk in [
+            b"\xef\xbb".as_slice(),
+            b"\xbf: ping\n".as_slice(),
+            b"data: a\r".as_slice(),
+            b"\ndata: b\r\n\r\n".as_slice(),
+        ] {
+            f.frames(chunk, |d| {
+                got.push(d.to_owned());
+                Ok(())
+            })
             .unwrap();
-        assert!(!headers.contains_key(AUTHORIZATION));
-    }
-
-    #[tokio::test]
-    async fn credentialless_protocols_never_emit_empty_secret_headers() {
-        let protocols: [Arc<dyn Protocol>; 2] =
-            [Arc::new(OpenAiChatProtocol), Arc::new(HeaderProtocol)];
-        for protocol in protocols {
-            let label = protocol.kind().to_string();
-            let provider = HttpProvider::new(
-                "provider",
-                protocol,
-                "https://example/v1",
-                credential("", Some("account")),
-                ["model".to_string()],
+        }
+        assert_eq!(got, ["a\nb"]);
+        let mut hb = Framing::default();
+        hb.frames(b": keepalive\n\n: keepalive\r\n\r\n", |_| Ok(()))
+            .unwrap();
+        assert_eq!(hb.pending.capacity(), 0);
+        assert!(
+            Framing::default()
+                .frames(
+                    format!("data: {}\n\n", "x".repeat(MAX_STREAM_BYTES as usize)).as_bytes(),
+                    |_| Ok(())
+                )
+                .is_err()
+        );
+        let (s, m, p1, p2) = (
+            SessionId::new(),
+            MessageId::new(),
+            PartId::new(),
+            PartId::new(),
+        );
+        let mut batch = Vec::new();
+        for ev in [
+            Event::TextDelta {
+                session: s,
+                message: m,
+                part: p1,
+                delta: "a".into(),
+            },
+            Event::TextDelta {
+                session: s,
+                message: m,
+                part: p1,
+                delta: "b".into(),
+            },
+            Event::TextDelta {
+                session: s,
+                message: m,
+                part: p2,
+                delta: "c".into(),
+            },
+            Event::ReasoningDelta {
+                session: s,
+                message: m,
+                part: p2,
+                delta: "r".into(),
+            },
+            Event::ReasoningDelta {
+                session: s,
+                message: m,
+                part: p2,
+                delta: "2".into(),
+            },
+        ] {
+            push_coalesced(&mut batch, ev);
+        }
+        assert_eq!(batch.len(), 3);
+        assert!(matches!(&batch[0], Event::TextDelta { delta, .. } if delta == "ab"));
+        assert!(matches!(&batch[2], Event::ReasoningDelta { delta, .. } if delta == "r2"));
+        let ((rtx, rrx), (tx, mut rx), budget) = (
+            mpsc::unbounded_channel::<reqwest::Result<Vec<u8>>>(),
+            mpsc::unbounded_channel(),
+            Arc::new(Semaphore::new(512)),
+        );
+        let dec = Box::new(crate::provider::OpenAiChatDecoder::new(s, m));
+        let pump = tokio::spawn(async move {
+            pump_decoder(
+                UnboundedReceiverStream::new(rrx),
+                ReadDecoder::Legacy(dec),
+                &tx,
+                Duration::from_millis(80),
+                &budget,
+                512,
             )
-            .unwrap();
-            let (headers, refresh) = provider
-                .core
-                .request_headers(&BTreeMap::new(), Some("model"))
-                .await
-                .unwrap();
-            assert!(refresh.is_none(), "{label}");
-            for name in ["authorization", "x-token", "x-account"] {
-                assert!(!headers.contains_key(name), "{label} sent {name}");
-            }
-        }
-    }
-
-    /// A protocol with its own headers, to pin what the transport does with them.
-    struct HeaderProtocol;
-
-    impl Protocol for HeaderProtocol {
-        fn kind(&self) -> &str {
-            "test-headers"
-        }
-        fn description(&self) -> &str {
-            "test protocol"
-        }
-        fn auth_headers(
-            &self,
-            credential: Option<&RouteCredential>,
-            purpose: RequestPurpose,
-            model: Option<&str>,
-        ) -> Vec<RequestHeader> {
-            let mut headers = vec![RequestHeader::new(
-                "x-purpose",
-                format!("{purpose:?}"),
-                false,
-            )];
-            if let Some(credential) = credential {
-                headers.push(RequestHeader::new("x-token", credential.token(), true));
-                if let Some(account) = &credential.account_id {
-                    headers.push(RequestHeader::new("x-account", account, false));
-                }
-            }
-            if let Some(model) = model {
-                headers.push(RequestHeader::new("x-model", model, false));
-            }
-            headers
-        }
-        fn encode(&self, req: &CompletionRequest) -> Result<Value, ProviderError> {
-            OpenAiChatProtocol.encode(req)
-        }
-        fn decoder(
-            &self,
-            session: SessionId,
-            message: MessageId,
-            reasoning: Option<ReasoningEffort>,
-        ) -> Box<dyn Decoder> {
-            OpenAiChatProtocol.decoder(session, message, reasoning)
-        }
-    }
-
-    #[tokio::test]
-    async fn http_provider_applies_protocol_auth_headers_with_sensitivity_and_model() {
-        let provider = HttpProvider::new(
-            "route",
-            Arc::new(HeaderProtocol),
-            "https://example/v1",
-            credential("static", Some("acct")),
-            ["model".to_string()],
+            .await;
+        });
+        rtx.send(Ok(format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
+            "x".repeat(400)
         )
-        .unwrap();
-        let (headers, refresh) = provider
-            .core
-            .request_headers(&BTreeMap::new(), Some("served-model"))
-            .await
+        .into_bytes()))
             .unwrap();
-        assert_eq!(
-            refresh.as_ref().map(|s| s.expose_secret().as_str()),
-            Some("static")
-        );
-        assert_eq!(headers["x-purpose"], "Completion");
-        assert_eq!(headers["x-token"], "static");
-        assert!(headers["x-token"].is_sensitive());
-        assert!(!headers["x-account"].is_sensitive());
-        assert_eq!(headers["x-model"], "served-model");
-
-        // A live resolver replaces the token; the account id stays with the route.
-        let resolved = provider.with_bearer_resolver(Arc::new(|| {
-            Box::pin(async { Ok(SecretString::new("fresh".to_string())) })
-        }));
-        let (headers, refresh) = resolved
-            .core
-            .request_headers(&BTreeMap::new(), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            refresh.as_ref().map(|s| s.expose_secret().as_str()),
-            Some("fresh")
-        );
-        assert_eq!(headers["x-token"], "fresh");
-        assert_eq!(headers["x-account"], "acct");
-        assert!(!headers.contains_key("x-model"));
-    }
-
-    use crate::provider::{DevProvider, ProviderRouter};
-
-    #[test]
-    fn retry_after_seconds_are_parsed_and_bounded() {
-        assert_eq!(parse_retry_after("5"), Some(Duration::from_secs(5)));
-        assert_eq!(parse_retry_after("600"), Some(MAX_RETRY_AFTER));
-        assert_eq!(parse_retry_after("not-a-delay"), None);
-    }
-
-    fn provider() -> Result<HttpProvider, ProviderError> {
-        HttpProvider::new(
-            "12th",
-            Arc::new(OpenAiChatProtocol),
-            "https://example/v1",
-            credential("key", None),
-            ["claude-opus-4-8".to_string(), "gpt-5.5".to_string()],
-        )
-    }
-
-    #[test]
-    fn catalog_rows_carry_per_model_display_names_and_sources() -> Result<(), ProviderError> {
-        let provider = provider()?
-            .with_catalog_source(ModelCatalogSource::Discovered)
-            .with_model_display_names([("gpt-5.5".to_string(), "GPT 5.5".to_string())])
-            .with_model_sources([(
-                "claude-opus-4-8".to_string(),
-                ModelCatalogSource::Overridden,
-            )]);
-        let rows = Provider::catalog(&provider);
-        let gpt = rows.iter().find(|row| row.model_id == "gpt-5.5").unwrap();
-        assert_eq!(gpt.display_name.as_deref(), Some("GPT 5.5"));
-        assert_eq!(gpt.source, ModelCatalogSource::Discovered);
-        let claude = rows
-            .iter()
-            .find(|row| row.model_id == "claude-opus-4-8")
-            .unwrap();
-        assert_eq!(claude.display_name, None);
-        assert_eq!(claude.source, ModelCatalogSource::Overridden);
-        Ok(())
-    }
-
-    #[test]
-    fn metadata_builders_filter_empty_values_without_registering_models()
-    -> Result<(), ProviderError> {
-        let provider = provider()?
-            .with_model_display_names([
-                ("gpt-5.5".to_string(), "GPT".to_string()),
-                ("gpt-5.5".to_string(), " ".to_string()),
-                ("unserved".to_string(), "Other".to_string()),
-            ])
-            .with_model_reasoning_defaults([
-                ("gpt-5.5".to_string(), Some(ReasoningEffort::High)),
-                ("gpt-5.5".to_string(), None),
-            ]);
-        let rows = provider.catalog();
-        let row = rows.iter().find(|row| row.model_id == "gpt-5.5").unwrap();
-        assert_eq!(row.display_name.as_deref(), Some("GPT"));
-        assert_eq!(row.reasoning_default, Some(ReasoningEffort::High));
-        assert!(provider.capabilities(&ModelRef::new("unserved")).is_none());
-        assert!(!rows.iter().any(|row| row.model_id == "unserved"));
-        Ok(())
-    }
-
-    #[test]
-    fn resolves_bare_prefixed_and_variant_model_refs() -> Result<(), ProviderError> {
-        let p = provider()?;
-        assert_eq!(
-            p.served_model_id(&ModelRef::new("claude-opus-4-8"))
-                .as_deref(),
-            Some("claude-opus-4-8"),
-        );
-        assert_eq!(
-            p.served_model_id(&ModelRef::new("12th/claude-opus-4-8"))
-                .as_deref(),
-            Some("claude-opus-4-8"),
-        );
-        assert_eq!(
-            p.served_model_id(&ModelRef::new("12th/claude-opus-4-8#high"))
-                .as_deref(),
-            Some("claude-opus-4-8"),
-        );
-        assert!(p.capabilities(&ModelRef::new("12th/gpt-5.5")).is_some());
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_unknown_and_foreign_provider_refs() -> Result<(), ProviderError> {
-        let p = provider()?;
+        rtx.send(Ok(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"error\":{\"code\":429,\"message\":\"slow\"}}\n\n".to_vec())).unwrap();
+        drop(rtx);
+        tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(
-            p.served_model_id(&ModelRef::new("other/claude-opus-4-8"))
-                .is_none()
+            matches!(&rx.recv().await.unwrap().item.unwrap()[1], Event::TextDelta { delta, .. } if delta.len() == 400)
         );
         assert!(
-            p.served_model_id(&ModelRef::new("claude-sonnet-4-6"))
-                .is_none()
+            matches!(&rx.recv().await.unwrap().item.unwrap()[0], Event::TextDelta { delta, .. } if delta == "ok")
         );
-        assert!(
-            p.capabilities(&ModelRef::new("12th/unknown-model"))
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn chat_reasoning_variants_follow_the_openai_vocabulary() {
-        assert_eq!(
-            OpenAiChatProtocol.reasoning_variant_labels(),
-            ["minimal", "low", "medium", "high", "xhigh"]
-        );
-    }
-
-    #[test]
-    fn per_model_reasoning_defaults_resolve_bare_and_prefixed_refs() -> Result<(), ProviderError> {
-        let provider = provider()?.with_model_reasoning_defaults([
-            ("claude-opus-4-8".to_string(), Some(ReasoningEffort::High)),
-            ("gpt-5.5".to_string(), Some(ReasoningEffort::Off)),
-        ]);
-        assert_eq!(
-            provider.reasoning_default(&ModelRef::new("claude-opus-4-8")),
-            Some(ReasoningEffort::High)
-        );
-        assert_eq!(
-            provider.reasoning_default(&ModelRef::new("12th/claude-opus-4-8#high")),
-            Some(ReasoningEffort::High)
-        );
-        assert_eq!(
-            provider.reasoning_default(&ModelRef::new("12th/gpt-5.5")),
-            Some(ReasoningEffort::Off)
-        );
-        assert_eq!(
-            provider.reasoning_default(&ModelRef::new("12th/missing")),
-            None
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn router_default_uses_first_claiming_provider() -> Result<(), ProviderError> {
-        let first = provider()?;
-        let second = provider()?.with_model_reasoning_defaults([(
-            "claude-opus-4-8".to_string(),
-            Some(ReasoningEffort::High),
-        )]);
-        let router = ProviderRouter::new()
-            .with(Arc::new(first))
-            .with(Arc::new(second));
-        assert_eq!(
-            router.reasoning_default(&ModelRef::new("12th/claude-opus-4-8")),
-            None,
-            "a later provider must not override the first claiming route"
-        );
-        assert_eq!(
-            router.reasoning_default(&ModelRef::new("12th/unknown")),
-            None
-        );
-        Ok(())
-    }
-    #[test]
-    fn provider_effort_capability_is_route_specific_and_allocation_free()
-    -> Result<(), ProviderError> {
-        let provider = provider()?
-            .with_model_reasoning_variants([("gpt-5.5".to_string(), vec!["low".to_string()])]);
-        assert_eq!(
-            provider
-                .supports_reasoning_effort(&ModelRef::new("12th/gpt-5.5"), ReasoningEffort::Low,),
-            Some(true)
-        );
-        assert_eq!(
-            provider
-                .supports_reasoning_effort(&ModelRef::new("12th/gpt-5.5"), ReasoningEffort::High,),
-            Some(false)
-        );
-        assert_eq!(
-            provider
-                .supports_reasoning_effort(&ModelRef::new("12th/gpt-5.5"), ReasoningEffort::Off,),
-            Some(true)
-        );
-        assert_eq!(
-            provider
-                .supports_reasoning_effort(&ModelRef::new("12th/missing"), ReasoningEffort::Low,),
-            None
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn router_effort_capability_uses_first_claiming_provider() -> Result<(), ProviderError> {
-        let first = provider()?;
-        let second = provider()?.with_model_reasoning_variants([(
-            "claude-opus-4-8".to_string(),
-            vec!["high".to_string()],
-        )]);
-        let router = ProviderRouter::new()
-            .with(Arc::new(first))
-            .with(Arc::new(second));
-        assert_eq!(
-            router.supports_reasoning_effort(
-                &ModelRef::new("12th/claude-opus-4-8"),
-                ReasoningEffort::Low,
-            ),
-            Some(true),
-            "later claiming routes must not override first-match capability"
-        );
-        Ok(())
-    }
-    /// Providers without optional metadata still derive effort support from capabilities.
-    #[test]
-    fn provider_without_metadata_uses_general_reasoning_capability() {
-        let provider = DevProvider::new();
-        assert_eq!(
-            Provider::reasoning_default(&provider, &ModelRef::new("hya/offline")),
-            None
-        );
-        assert_eq!(
-            Provider::supports_reasoning_effort(
-                &provider,
-                &ModelRef::new("hya/offline"),
-                ReasoningEffort::Low,
-            ),
-            Some(false)
-        );
+        assert!(matches!(
+            rx.recv().await.unwrap().item.unwrap_err(),
+            ProviderError::HttpStatus { status: 429, .. }
+        ));
+        pump.await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod output_limit_tests;
+#[cfg(test)]
+mod shard_tests;

@@ -40,7 +40,7 @@ fn tls_fixture(protocol: &[u8]) -> (TlsAcceptor, reqwest::Certificate) {
 }
 
 fn trust_fixture(route: &HttpProvider, root: reqwest::Certificate, addr: std::net::SocketAddr) {
-    for shard in &route.core.clients {
+    for shard in &route.clients {
         assert!(
             shard
                 .client
@@ -151,7 +151,6 @@ async fn thousand_sse_streams_fit_the_peer_http2_slots() {
     .unwrap();
     assert_eq!(
         route
-            .core
             .clients
             .iter()
             .map(|s| s.slots.available_permits())
@@ -161,7 +160,6 @@ async fn thousand_sse_streams_fit_the_peer_http2_slots() {
     drop(streams);
     timeout(Duration::from_secs(2), async {
         while route
-            .core
             .clients
             .iter()
             .any(|s| s.slots.available_permits() != STREAMS_PER_SHARD)
@@ -180,7 +178,7 @@ async fn saturated_route_waits_for_a_slot_or_returns_a_transient_timeout() {
     let route = HttpProvider::new_openai_chat("test", "https://localhost", None, ["model".into()])
         .unwrap()
         .with_response_header_timeout(Duration::from_secs(10));
-    let core = &route.core;
+    let core = &route;
     // Reserve the route capacity without competing for the process budget
     // with the thousand-stream test running in another Tokio runtime.
     let mut active = core
@@ -254,7 +252,6 @@ async fn concurrent_http1_requests_dial_in_parallel() {
         Duration::from_secs(5),
         try_join_all((0..2).map(|_| async {
             let (response, _slot) = route
-                .core
                 .send_request(&url, HttpBody::Bytes(&body), &headers, None, 1)
                 .await?;
             assert_eq!(response.version(), reqwest::Version::HTTP_11);

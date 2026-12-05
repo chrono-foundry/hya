@@ -1,32 +1,40 @@
-//! Prepare immutable bundle process/MCP resources before generation publication.
+//! Prepare immutable bundle process/MCP/native resources before generation publication.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::app::bundle_config::{
+    BundleConfigLocation, argv_vars, expand_vars, resolve_process_command,
+};
+use crate::app::plugin_adapter::{
+    PluginHostAdapter, parse_skill_contribution, session_usage_reader,
+};
+use crate::app::runtime_reconcile::ReconcileError;
 use crate::bundle::{
     Bundle, PreparedApi, PreparedPermissionMode, PreparedProcessExtension, PreparedProcessKind,
-    PreparedSchema,
+    PreparedResource, PreparedSchema,
 };
 use crate::core_kernel::CoreError;
+use crate::engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
 use crate::engine::{RuntimeSource, RuntimeSourceExport, RuntimeSourceId};
+use crate::plugin::PluginHost;
 use crate::plugin::config::PluginSpec;
 use crate::plugin::mcp::{McpServerConfig, PreparedMcpServer};
-use crate::plugin::messages::PluginKindWire;
-use crate::plugin::{PluginContributionSet, PluginHost, SkillContribution};
-use crate::tool::{NamedTool, Tool, ToolPermission};
+use crate::plugin::messages::{PluginContributionSet, SkillContribution};
+use crate::tool::{NamedTool, SkillCatalogEntry, Tool, ToolPermission};
 use sha2::{Digest, Sha256};
 
-use self::source::{bundle_schema_claims, prepared_bundle_skill_exports};
-use crate::app::bundle_config::BundleConfigLocation;
-use crate::app::plugin_adapter::{PluginHostAdapter, session_usage_reader};
-
-pub(crate) mod sidecar;
-pub(crate) mod source;
+macro_rules! ensure_inv {
+    ($cond:expr, $($arg:tt)+) => {
+        if !$cond {
+            return Err(CoreError::Invalid(format!($($arg)+)));
+        }
+    };
+}
 
 #[derive(Clone)]
 pub(crate) struct CachedBundleSource {
-    pub(crate) fingerprint: [u8; 32],
     pub(crate) source: RuntimeSource,
     #[cfg(unix)]
     pub(crate) native: Option<Arc<NativeGeneration>>,
@@ -43,373 +51,35 @@ pub(crate) struct NativeGeneration {
     tools: crate::tool_loader::NativeTools,
 }
 
-#[cfg(unix)]
-impl NativeGeneration {
-    pub(crate) async fn start_services(&self) -> Result<(), CoreError> {
-        if self.services.is_empty() {
-            return Ok(());
-        }
-        if self.services.len() == 1 {
-            let service = &self.services[0];
-            if let Err(error) = service.start().await {
-                if let Some(instance) = &self.governor {
-                    instance.retire();
-                }
-                self.loaded.shutdown().await;
-                return Err(CoreError::Invalid(format!(
-                    "start native v3 service `{}`: {error}",
-                    service.name()
-                )));
-            }
-            return Ok(());
-        }
-        let results = futures::future::join_all(
-            self.services
-                .iter()
-                .map(|service| async move { (service.name(), service.start().await) }),
-        )
-        .await;
-        if let Some((name, Err(error))) = results.into_iter().find(|(_, res)| res.is_err()) {
-            if let Some(instance) = &self.governor {
-                instance.retire();
-            }
-            self.loaded.shutdown().await;
-            return Err(CoreError::Invalid(format!(
-                "start native v3 service `{name}`: {error}",
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// One bundle's configuration location plus, for bundles that start a
-/// process or MCP server, the `config.toml` content digest read at refresh.
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct BundleRuntimeConfig {
     location: BundleConfigLocation,
-    /// `None` when the file is absent or the bundle spawns nothing.
     digest: Option<[u8; 32]>,
     watched: bool,
 }
 
-impl BundleRuntimeConfig {
-    /// Capture `location` for `bundle`, reading the file only when the bundle
-    /// starts a process or MCP server that the file can influence.
-    pub(crate) fn capture(
-        bundle: &Bundle,
-        process: Option<&PreparedProcessExtension>,
-        location: BundleConfigLocation,
-    ) -> Self {
-        let watched = spawns_runtime(bundle, process);
-        let digest = if watched {
-            location.content_digest()
-        } else {
-            None
-        };
-        Self {
-            location,
-            digest,
-            watched,
-        }
-    }
-
-    pub(crate) fn location(&self) -> &BundleConfigLocation {
-        &self.location
-    }
-
-    /// Whether config edits restart this bundle's runtime source.
-    pub(crate) fn watched(&self) -> bool {
-        self.watched
-    }
-
-    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
-        self.digest
-    }
-}
-
-/// Whether `bundle` uses an in-process native runtime (`runtime.kind: native`).
-fn is_native_runtime(bundle: &Bundle) -> bool {
-    bundle
-        .runtime()
-        .is_some_and(|rt| rt.kind == crate::bundle::PreparedRuntimeKind::Native)
-}
-
-/// Whether preparing `bundle` starts an out-of-process provider: an explicit
-/// `extensions.process`, a declared MCP server, or the implicit Bun process of
-/// a JavaScript Plugin with tool or hook entrypoints.
-fn spawns_runtime(bundle: &Bundle, process: Option<&PreparedProcessExtension>) -> bool {
-    if is_native_runtime(bundle) {
-        return false;
-    }
-    process.is_some()
-        || !bundle.mcp().is_empty()
-        || (bundle.agents().is_empty()
-            && (!bundle.tools().is_empty() || !bundle.hooks().is_empty()))
-}
-
-/// Runtime source identity is the complete prepared digest plus watched configuration.
-pub(crate) fn fingerprint(
-    bundle: &Bundle,
-    config: &BundleRuntimeConfig,
-    official: bool,
-) -> Result<[u8; 32], CoreError> {
-    let config = config.watched.then_some(config);
-    let bytes = serde_json::to_vec(&(bundle.digest(), config, official))
-        .map_err(|error| CoreError::Invalid(format!("encode bundle runtime identity: {error}")))?;
-    Ok(Sha256::digest(bytes).into())
-}
-
-struct MaterializedRoot(PathBuf);
-impl Drop for MaterializedRoot {
+pub(crate) struct DirGuard(pub(crate) Option<PathBuf>);
+impl Drop for DirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_dir_all(p);
+        }
     }
 }
 
 struct BundleOwner {
-    // Drop clients before removing their restart files.
     plugin: Option<Arc<PluginHostAdapter>>,
     #[cfg(unix)]
     native: Option<Arc<NativeGeneration>>,
     _mcp: Vec<Arc<PreparedMcpServer>>,
-    _root: Option<MaterializedRoot>,
+    _root: Option<DirGuard>,
 }
 
-impl crate::engine::RuntimeSourceOwner for BundleOwner {
-    fn tool_hooks(&self) -> Option<Arc<[crate::engine::hooks::HostToolHook]>> {
-        self.plugin.as_ref().map(|plugin| plugin.tool_hooks.clone())
-    }
-
-    fn chat_params_hook(&self) -> Option<&dyn crate::engine::hooks::ChatParamsHook> {
-        self.plugin
-            .as_deref()
-            .map(|plugin| plugin as &dyn crate::engine::hooks::ChatParamsHook)
-    }
-
-    #[cfg(unix)]
-    fn register_native_tools(&self, registry: &crate::tool::ToolRegistry) -> Result<(), String> {
-        if let Some(native) = &self.native {
-            native.tools.register(registry)?;
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn native_tools(&self) -> Option<&crate::tool::ToolRegistrySnapshot> {
-        Some(self.native.as_ref()?.tools.exports())
-    }
-
-    #[cfg(unix)]
-    fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
-        self.native
-            .iter()
-            .flat_map(|native| native.services.iter().cloned())
-            .map(|service| service as Arc<dyn crate::engine::PushService>)
-            .collect()
-    }
-
-    #[cfg(unix)]
-    fn drivers(&self) -> &[Arc<dyn crate::tool::host_runtime::NativeDriver>] {
-        self.native.as_ref().map_or(&[], |native| &native.drivers)
-    }
-
-    fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
-        Box::pin(async move {
-            #[cfg(unix)]
-            if let Some(native) = &self.native {
-                for service in &native.services {
-                    if let Err(error) = service
-                        .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)
-                        .await
-                    {
-                        tracing::warn!(service = service.name(), %error, "native v3 service stop failed");
-                    }
-                }
-                let report = native.loaded.shutdown().await;
-                if !report.service_errors.is_empty() {
-                    tracing::warn!(
-                        bundle = native.loaded.description.bundle_id,
-                        ?report,
-                        "native v3 service stop failed"
-                    );
-                }
-            }
-            if let Some(plugin) = &self.plugin {
-                plugin.shutdown().await;
-            }
-            for server in &self._mcp {
-                server.shutdown().await;
-            }
-        })
-    }
-}
-
-fn materialize(bundle: &Bundle) -> Result<MaterializedRoot, CoreError> {
-    let root = std::env::temp_dir().join(format!(
-        "hya-bundle-runtime-{}",
-        hya_native_v3_wire::domain::SessionId::new()
-    ));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(&root)
-        .map_err(|error| invalid("create private bundle directory", error))?;
-    let guard = MaterializedRoot(root);
-    let executable_paths = bundle
-        .extensions()
-        .iter()
-        .filter(|resource| resource.binary_base64.is_some())
-        .map(|resource| resource.source_path.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut paths = BTreeMap::new();
-    for resource in bundle
-        .tools()
-        .iter()
-        .chain(bundle.skills())
-        .chain(bundle.mcp())
-        .chain(bundle.hooks())
-        .chain(bundle.extensions())
-    {
-        let path = Path::new(&resource.source_path);
-        if path
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-            || path.as_os_str().is_empty()
-        {
-            return Err(CoreError::Invalid(format!(
-                "invalid bundle resource path {}",
-                resource.source_path
-            )));
-        }
-        let bytes = resource
-            .source_bytes()
-            .map_err(|error| invalid("decode bundle resource", error))?;
-        let path = guard.0.join(path);
-        if let Some(previous) = paths.insert(resource.source_path.as_str(), bytes.clone()) {
-            if previous != bytes {
-                return Err(CoreError::Invalid(format!(
-                    "conflicting bundle resource {}",
-                    resource.source_path
-                )));
-            }
-            continue;
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| invalid("create bundle resource parent", error))?;
-        }
-        if executable_paths.contains(resource.source_path.as_str()) {
-            write_executable(&path, &bytes)?;
-        } else {
-            std::fs::write(&path, bytes)
-                .map_err(|error| invalid("write bundle resource", error))?;
-        }
-    }
-    Ok(guard)
-}
-
-fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
-
-    // Only the writer child opens the destination. Waiting for its exit prevents
-    // unrelated concurrent spawns from inheriting a writer and causing ETXTBSY.
-    let mut child = Command::new("tee")
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .map_err(|error| invalid("start bundle executable writer", error))?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(|| CoreError::Invalid("bundle executable writer has no stdin".into()))
-        .and_then(|mut stdin| {
-            stdin
-                .write_all(bytes)
-                .map_err(|error| invalid("write bundle executable", error))
-        });
-    // Reap the writer even if feeding its stdin failed.
-    let status = child
-        .wait()
-        .map_err(|error| invalid("wait for bundle executable writer", error))?;
-    written?;
-    if !status.success() {
-        return Err(invalid("bundle executable writer failed", status));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| invalid("mark bundle executable", error))?;
-    }
-    Ok(())
-}
-
-fn invalid(context: &str, error: impl std::fmt::Display) -> CoreError {
-    CoreError::Invalid(format!("{context}: {error}"))
-}
-
-/// Expand `${BUNDLE_ROOT}`, `${CLAUDE_PLUGIN_ROOT}`, `${BUNDLE_CONFIG_DIR}`,
-/// and `${BUNDLE_CONFIG_FILE}` in one declared argv or env value.
-fn expand(value: &str, root: &Path, config: &BundleConfigLocation) -> String {
-    value
-        .replace("${BUNDLE_ROOT}", &root.to_string_lossy())
-        .replace("${CLAUDE_PLUGIN_ROOT}", &root.to_string_lossy())
-        .replace("${BUNDLE_CONFIG_DIR}", &config.dir().to_string_lossy())
-        .replace("${BUNDLE_CONFIG_FILE}", &config.file().to_string_lossy())
-}
-
-fn argv(command: &[String], root: &Path, config: &BundleConfigLocation) -> Vec<String> {
-    command
-        .iter()
-        .map(|arg| {
-            let expanded = expand(arg, root, config);
-            let path = Path::new(&expanded);
-            if path.is_relative() && root.join(path).is_file() {
-                root.join(path).to_string_lossy().into_owned()
-            } else {
-                expanded
-            }
-        })
-        .collect()
-}
-
-/// Cleared environment for a bundle `extensions.process` provider: inherited
-/// `PATH`, the materialized root, and the bundle's configuration location.
-fn process_env(root: &Path, config: &BundleConfigLocation) -> BTreeMap<String, String> {
-    let mut env = config.env();
-    env.extend([
-        (
-            "HYA_BUNDLE_ROOT".into(),
-            root.to_string_lossy().into_owned(),
-        ),
-        (
-            "CLAUDE_PLUGIN_ROOT".into(),
-            root.to_string_lossy().into_owned(),
-        ),
-    ]);
-    if let Ok(path) = std::env::var("PATH") {
-        env.insert("PATH".into(), path);
-    }
-    env
-}
-
-/// The declared parts of one bundle that its runtime source is prepared from.
 pub(crate) struct BundleRuntimeParts<'a> {
-    /// The explicit `extensions.process`, when declared.
     pub(crate) process: Option<&'a PreparedProcessExtension>,
-    /// Declared URI-scheme extensions.
     pub(crate) schemas: &'a [PreparedSchema],
-    /// Declared API endpoints (explicit process only).
     pub(crate) apis: &'a [PreparedApi],
-    /// Declared session permission modes.
     pub(crate) permission_modes: &'a [PreparedPermissionMode],
-    /// Read-only host services behind the process's capabilities.
     pub(crate) reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
     pub(crate) host_runtime: Option<&'a Arc<crate::app::host_runtime::AppHostRuntime>>,
     pub(crate) official: bool,
@@ -419,47 +89,376 @@ pub(crate) struct BundleRuntimeParts<'a> {
     pub(crate) defer_cached_services: bool,
 }
 
-/// Publishable endpoint declarations: parsed path templates plus the JSON
-/// Schema documents read from the bundle's own declared extension files
-/// (prepare already validated both; a failure here means a corrupt catalog).
+#[cfg(unix)]
+impl NativeGeneration {
+    pub(crate) async fn start_services(&self) -> Result<(), CoreError> {
+        let res = futures::future::join_all(
+            self.services
+                .iter()
+                .map(|s| async move { (s.name(), s.start().await) }),
+        )
+        .await;
+        if let Some((name, Err(e))) = res.into_iter().find(|(_, r)| r.is_err()) {
+            if let Some(g) = &self.governor {
+                g.retire();
+            }
+            self.loaded.shutdown().await;
+            return Err(CoreError::Invalid(format!(
+                "start native v3 service `{name}`: {e}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl BundleRuntimeConfig {
+    pub(crate) fn capture(
+        bundle: &Bundle,
+        process: Option<&PreparedProcessExtension>,
+        location: BundleConfigLocation,
+    ) -> Self {
+        let has_js_res = bundle.agents().is_empty()
+            && (!bundle.tools().is_empty() || !bundle.hooks().is_empty());
+        let watched = !is_native_runtime(bundle)
+            && (process.is_some() || !bundle.mcp().is_empty() || has_js_res);
+        Self {
+            digest: watched.then(|| location.content_digest()).flatten(),
+            location,
+            watched,
+        }
+    }
+    pub(crate) fn location(&self) -> &BundleConfigLocation {
+        &self.location
+    }
+    pub(crate) fn watched(&self) -> bool {
+        self.watched
+    }
+    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
+        self.digest
+    }
+}
+
+impl crate::engine::RuntimeSourceOwner for BundleOwner {
+    fn tool_hooks(&self) -> Option<Arc<[crate::engine::hooks::HostToolHook]>> {
+        self.plugin.as_ref().map(|p| p.tool_hooks.clone())
+    }
+    fn chat_params_hook(&self) -> Option<&dyn crate::engine::hooks::ChatParamsHook> {
+        self.plugin
+            .as_deref()
+            .map(|p| p as &dyn crate::engine::hooks::ChatParamsHook)
+    }
+    #[cfg(unix)]
+    fn register_native_tools(&self, reg: &crate::tool::ToolRegistry) -> Result<(), String> {
+        if let Some(n) = &self.native {
+            n.tools.register(reg)?;
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    fn native_tools(&self) -> Option<&crate::tool::ToolRegistrySnapshot> {
+        Some(self.native.as_ref()?.tools.exports())
+    }
+    #[cfg(unix)]
+    fn push_services(&self) -> Vec<Arc<dyn crate::engine::PushService>> {
+        self.native
+            .iter()
+            .flat_map(|n| n.services.iter().cloned())
+            .map(|s| s as Arc<dyn crate::engine::PushService>)
+            .collect()
+    }
+    #[cfg(unix)]
+    fn drivers(&self) -> &[Arc<dyn crate::tool::host_runtime::NativeDriver>] {
+        self.native.as_ref().map_or(&[], |n| &n.drivers)
+    }
+    fn shutdown(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            #[cfg(unix)]
+            if let Some(n) = &self.native {
+                for s in &n.services {
+                    if let Err(e) = s
+                        .stop(hya_native_v3_wire::domain::FinishCause::Shutdown)
+                        .await
+                    {
+                        tracing::warn!(service = s.name(), %e, "native v3 service stop failed");
+                    }
+                }
+                let report = n.loaded.shutdown().await;
+                if !report.service_errors.is_empty() {
+                    tracing::warn!(
+                        bundle = n.loaded.description.bundle_id,
+                        ?report,
+                        "native v3 service stop failed"
+                    );
+                }
+            }
+            if let Some(p) = &self.plugin {
+                p.shutdown().await;
+            }
+            for s in &self._mcp {
+                s.shutdown().await;
+            }
+        })
+    }
+}
+
+fn is_native_runtime(b: &Bundle) -> bool {
+    b.runtime()
+        .is_some_and(|rt| rt.kind == crate::bundle::PreparedRuntimeKind::Native)
+}
+fn invalid(ctx: &str, e: impl std::fmt::Display) -> CoreError {
+    CoreError::Invalid(format!("{ctx}: {e}"))
+}
+pub(crate) fn fingerprint(
+    bundle: &Bundle,
+    config: &BundleRuntimeConfig,
+    official: bool,
+) -> Result<[u8; 32], CoreError> {
+    let bytes = serde_json::to_vec(&(bundle.digest(), config.watched.then_some(config), official))
+        .map_err(|e| invalid("encode bundle runtime identity", e))?;
+    Ok(Sha256::digest(bytes).into())
+}
+pub(crate) fn validate_rel_path(p: &str) -> Result<(), CoreError> {
+    let ok = crate::bundle::is_safe_rel_path(p, usize::MAX, usize::MAX)
+        && Path::new(p)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+    ensure_inv!(ok, "unsafe bundle resource path `{p}`");
+    Ok(())
+}
+
+fn materialize(bundle: &Bundle) -> Result<DirGuard, CoreError> {
+    let name = format!(
+        "hya-bundle-runtime-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    );
+    let root = std::env::temp_dir().join(name);
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(&root)
+        .map_err(|e| invalid("create private bundle directory", e))?;
+    let guard = DirGuard(Some(root.clone()));
+    let execs: BTreeSet<_> = bundle
+        .extensions()
+        .iter()
+        .filter(|r| r.binary_base64.is_some())
+        .map(|r| r.source_path.as_str())
+        .collect();
+    let mut seen = BTreeMap::new();
+    for r in crate::bundle::all_resources(bundle) {
+        if bundle.commands().iter().any(|c| std::ptr::eq(c, r)) {
+            continue;
+        }
+        validate_rel_path(&r.source_path)?;
+        let bytes = r
+            .source_bytes()
+            .map_err(|e| invalid("decode bundle resource", e))?;
+        if let Some(prev) = seen.insert(r.source_path.as_str(), bytes.clone()) {
+            ensure_inv!(
+                prev == bytes,
+                "conflicting bundle resource {}",
+                r.source_path
+            );
+            continue;
+        }
+        let path = root.join(&r.source_path);
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).map_err(|e| invalid("create bundle resource parent", e))?;
+        }
+        if execs.contains(r.source_path.as_str()) {
+            write_executable(&path, &bytes)?;
+        } else {
+            std::fs::write(&path, bytes).map_err(|e| invalid("write bundle resource", e))?;
+        }
+    }
+    Ok(guard)
+}
+
+fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("tee")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|e| invalid("start bundle executable writer", e))?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| CoreError::Invalid("writer has no stdin".into()))
+        .and_then(|mut s| {
+            s.write_all(bytes)
+                .map_err(|e| invalid("write bundle executable", e))
+        });
+    let status = child
+        .wait()
+        .map_err(|e| invalid("wait for bundle executable writer", e))?;
+    written?;
+    if !status.success() {
+        return Err(invalid("bundle executable writer failed", status));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| invalid("mark bundle executable", e))?;
+    }
+    Ok(())
+}
+
+fn process_env(root: &Path, cfg: &BundleConfigLocation) -> BTreeMap<String, String> {
+    let mut env = cfg.env();
+    let r = root.to_string_lossy().into_owned();
+    env.insert("HYA_BUNDLE_ROOT".into(), r.clone());
+    env.insert("CLAUDE_PLUGIN_ROOT".into(), r);
+    if let Ok(path) = std::env::var("PATH") {
+        env.insert("PATH".into(), path);
+    }
+    env
+}
+
 fn source_apis(
     bundle: &Bundle,
     apis: &[PreparedApi],
 ) -> Result<Vec<crate::engine::SourceApi>, CoreError> {
     let id = &bundle.identity().id;
     let schema = |path: &Option<String>| -> Result<Option<serde_json::Value>, CoreError> {
-        let Some(path) = path else {
-            return Ok(None);
-        };
-        let resource = bundle
+        let Some(path) = path else { return Ok(None) };
+        let res = bundle
             .extensions()
             .iter()
-            .find(|resource| &resource.source_path == path)
+            .find(|r| &r.source_path == path)
             .ok_or_else(|| {
                 CoreError::Invalid(format!("bundle `{id}` API schema `{path}` is not packaged"))
             })?;
-        serde_json::from_str(&resource.content)
+        serde_json::from_str(&res.content)
             .map(Some)
-            .map_err(|error| {
-                CoreError::Invalid(format!("bundle `{id}` API schema `{path}`: {error}"))
-            })
+            .map_err(|e| CoreError::Invalid(format!("bundle `{id}` API schema `{path}`: {e}")))
     };
     apis.iter()
         .map(|api| {
+            let path = crate::engine::ApiPathTemplate::parse(&api.path).map_err(|r| {
+                CoreError::Invalid(format!(
+                    "bundle `{id}` API `{}` path `{}` {r}",
+                    api.id, api.path
+                ))
+            })?;
             Ok(crate::engine::SourceApi {
                 id: api.id.clone(),
                 method: api.method,
                 scope: api.scope,
-                path: crate::engine::ApiPathTemplate::parse(&api.path).map_err(|reason| {
-                    CoreError::Invalid(format!(
-                        "bundle `{id}` API `{}` path `{}` {reason}",
-                        api.id, api.path
-                    ))
-                })?,
+                path,
                 description: api.description.clone(),
                 request_schema: schema(&api.request_schema)?,
                 response_schema: schema(&api.response_schema)?,
             })
+        })
+        .collect()
+}
+
+pub(crate) fn adapt_prepared_bundle_skills(
+    bundle_id: &str,
+    resources: &[PreparedResource],
+    contributions: &PluginContributionSet,
+) -> Result<Vec<SkillCatalogEntry>, ReconcileError> {
+    Ok(
+        prepared_bundle_skill_exports(bundle_id, resources, contributions)?
+            .into_iter()
+            .map(|s| s.entry().clone())
+            .collect(),
+    )
+}
+
+pub(crate) fn bundle_schema_claims(
+    bundle_id: &str,
+    schemas: &[PreparedSchema],
+    tools: &[PreparedResource],
+) -> Result<Vec<SourceSchema>, ReconcileError> {
+    schemas
+        .iter()
+        .map(|s| {
+            let t = tools.iter().find(|t| t.local_id == s.tool).ok_or_else(|| {
+                ReconcileError::InvalidPrepared(format!(
+                    "bundle `{bundle_id}` schema `{}` references unknown tool `{}`",
+                    s.scheme, s.tool
+                ))
+            })?;
+            Ok(SourceSchema {
+                scheme: s.scheme.clone(),
+                canonical_tool: t.stable_id.clone(),
+                writable: s.writable,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn prepared_bundle_skill_exports(
+    bundle_id: &str,
+    resources: &[PreparedResource],
+    contributions: &PluginContributionSet,
+) -> Result<Vec<RuntimeSourceSkill>, ReconcileError> {
+    let inv = ReconcileError::InvalidPrepared;
+    contributions
+        .validate(bundle_id)
+        .map_err(|e| inv(format!("Skill contribution validation failed: {e}")))?;
+    let mut by_id = BTreeMap::new();
+    for r in resources {
+        if r.stable_id != format!("bundle:{bundle_id}/skill/{}", r.local_id) {
+            return Err(inv(format!(
+                "prepared Skill `{}` has unexpected stable id `{}`",
+                r.local_id, r.stable_id
+            )));
+        }
+        if by_id.insert(r.local_id.as_str(), r).is_some() {
+            return Err(inv(format!("duplicate prepared Skill `{}`", r.local_id)));
+        }
+    }
+    if !contributions.skills.is_empty() && by_id.len() != contributions.skills.len() {
+        return Err(inv(format!(
+            "prepared Skill count {} != contribution count {}",
+            by_id.len(),
+            contributions.skills.len()
+        )));
+    }
+    let mut c_by_id = BTreeMap::new();
+    for c in &contributions.skills {
+        if c_by_id.insert(c.id.as_str(), c).is_some() {
+            return Err(inv(format!("duplicate Skill contribution `{}`", c.id)));
+        }
+    }
+    by_id
+        .into_iter()
+        .map(|(local, r)| {
+            if !contributions.skills.is_empty() {
+                let c = c_by_id.get(local).ok_or_else(|| {
+                    inv(format!(
+                        "prepared Skill `{local}` missing from contributions"
+                    ))
+                })?;
+                if c.content != r.content || c.digest != r.digest {
+                    return Err(inv(format!(
+                        "Skill contribution `{local}` differs from prepared content/digest"
+                    )));
+                }
+            }
+            let sc = SkillContribution {
+                id: local.to_string(),
+                content: r.content.clone(),
+                digest: r.digest.clone(),
+            };
+            let entry = parse_skill_contribution(
+                &sc,
+                PathBuf::from(format!("bundle:{bundle_id}/{}", r.source_path)),
+            )?;
+            Ok(RuntimeSourceSkill::new(
+                r.stable_id.clone(),
+                r.local_id.clone(),
+                r.aliases.clone(),
+                r.digest.clone(),
+                r.content.clone(),
+                entry,
+            ))
         })
         .collect()
 }
@@ -469,154 +468,119 @@ pub(crate) async fn prepare_source(
     parts: BundleRuntimeParts<'_>,
     config: &BundleRuntimeConfig,
 ) -> Result<CachedBundleSource, CoreError> {
-    let BundleRuntimeParts {
-        process,
-        schemas,
-        apis,
-        permission_modes,
-        reads,
-        host_runtime,
-        official,
-        #[cfg(unix)]
-        preload,
-        #[cfg(unix)]
-        defer_cached_services,
-    } = parts;
-    let bundle_config = config.location();
     let id = &bundle.identity().id;
-    let fingerprint = fingerprint(bundle, config, official)?;
+    let fp = fingerprint(bundle, config, parts.official)?;
     let commands = crate::server::commands_from_bundles([bundle]).map_err(CoreError::Invalid)?;
-    // A shared JavaScript Plugin has no agent activation to own a Bun sidecar.
-    // Promote its explicit executable entrypoints to a generation-owned process.
-    let implicit_process =
-        if !is_native_runtime(bundle) && process.is_none() && bundle.agents().is_empty() {
-            let entrypoints = bundle
+    let implicit =
+        if !is_native_runtime(bundle) && parts.process.is_none() && bundle.agents().is_empty() {
+            let eps: BTreeSet<_> = bundle
                 .tools()
                 .iter()
                 .chain(bundle.hooks())
-                .map(|resource| resource.source_path.as_str())
-                .collect::<BTreeSet<_>>();
-            if entrypoints.is_empty() {
+                .map(|r| r.source_path.as_str())
+                .collect();
+            if eps.is_empty() {
                 None
             } else {
-                let mut command =
-                    crate::app::plugins::bundle_sidecar_command().ok_or_else(|| {
-                        CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
-                    })?;
-                command.extend(["--plugin-id".into(), bundle.namespace().into()]);
-                for path in entrypoints {
-                    command.extend([
-                        "--bundle-extension".into(),
-                        format!("${{BUNDLE_ROOT}}/{path}"),
-                    ]);
+                let mut cmd = crate::app::plugins::bundle_sidecar_command().ok_or_else(|| {
+                    CoreError::Invalid("Bun is required for JavaScript Plugin resources".into())
+                })?;
+                cmd.extend(["--plugin-id".into(), bundle.namespace().into()]);
+                for p in eps {
+                    cmd.extend(["--bundle-extension".into(), format!("${{BUNDLE_ROOT}}/{p}")]);
                 }
                 Some(PreparedProcessExtension {
                     kind: PreparedProcessKind::Bun,
-                    command,
+                    command: cmd,
                     timeout_ms: None,
                 })
             }
         } else {
             None
         };
-    let process = process.or(implicit_process.as_ref());
-
-    let contributions = PluginContributionSet {
+    let process = parts.process.or(implicit.as_ref());
+    let contribs = PluginContributionSet {
         skills: bundle
             .skills()
             .iter()
-            .map(|resource| SkillContribution {
-                id: resource.local_id.clone(),
-                content: resource.content.clone(),
-                digest: resource.digest.clone(),
+            .map(|r| SkillContribution {
+                id: r.local_id.clone(),
+                content: r.content.clone(),
+                digest: r.digest.clone(),
             })
             .collect(),
-        ..PluginContributionSet::default()
+        ..Default::default()
     };
-    let skills = prepared_bundle_skill_exports(id, bundle.skills(), &contributions)
-        .map_err(|error| invalid("prepare bundle Skills", error))?;
-    let mut claims = bundle_schema_claims(id, schemas, bundle.tools())
-        .map_err(|error| invalid("prepare bundle schema claims", error))?;
+    let skills = prepared_bundle_skill_exports(id, bundle.skills(), &contribs)
+        .map_err(|e| invalid("prepare bundle Skills", e))?;
+    let mut claims = bundle_schema_claims(id, parts.schemas, bundle.tools())
+        .map_err(|e| invalid("prepare bundle schema claims", e))?;
     let mut exports = Vec::new();
-    if let Some(runtime) = bundle.runtime().filter(|_| is_native_runtime(bundle)) {
-        crate::bundle::require_native_abi(id, runtime.abi_version).map_err(CoreError::bundle)?;
+    if let Some(rt) = bundle.runtime().filter(|_| is_native_runtime(bundle)) {
+        crate::bundle::require_native_abi(id, rt.abi_version).map_err(CoreError::bundle)?;
     }
-    let declares_providers = bundle.runtime().is_some_and(|runtime| {
-        runtime
-            .capabilities
+    let declares_providers = bundle.runtime().is_some_and(|rt| {
+        rt.capabilities
             .contains(&crate::bundle::PreparedNativeCapability::Providers)
     });
     #[cfg(unix)]
-    let (native, registrations, native_hooks, native_apis, stateful) =
+    let (native, regs, native_hooks, native_apis, stateful) =
         if crate::tool_loader::is_v3_bundle(bundle) {
-            let host = host_runtime.ok_or_else(|| {
+            let host = parts.host_runtime.ok_or_else(|| {
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
             })?;
-            let (generation, mut registrations, services) =
-                crate::app::native_v3::load_generation_async(
-                    bundle,
-                    host,
-                    official,
-                    preload,
-                    defer_cached_services,
-                )
-                .await
-                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+            let (generation, mut regs, services) = crate::app::native_v3::load_generation_async(
+                bundle,
+                host,
+                parts.official,
+                parts.preload,
+                parts.defer_cached_services,
+            )
+            .await
+            .map_err(|e| CoreError::Invalid(e.to_string()))?;
             let loaded = Arc::clone(&generation.loaded);
             let providers = declares_providers.then(|| {
                 Arc::new(crate::app::provider_kinds::BundleKinds::negotiated(
-                    bundle, official, generation,
+                    bundle,
+                    parts.official,
+                    generation,
                 ))
             });
             let stateful = crate::app::native_v3::is_stateful(bundle, &loaded);
-            let (tools, native_hooks, reducer) = if let Some(raw) = loaded.get_if_loaded() {
-                let tools = crate::tool_loader::prepare_v3_tools(bundle, raw)
-                    .map_err(CoreError::Invalid)?;
-                let native_hooks = crate::app::native_v3::hooks::entries(
-                    bundle,
-                    raw,
-                    host,
-                    !permission_modes.is_empty(),
-                )?;
-                let reducer = raw.stateful_reducer()?;
-                (tools, native_hooks, reducer)
-            } else {
-                let tools = crate::tool_loader::prepare_v3_tools_lazy(
-                    bundle,
-                    &loaded.description,
-                    Arc::clone(&loaded) as Arc<dyn crate::tool_loader::LazyV3Loader>,
+            let has_modes = !parts.permission_modes.is_empty();
+            let (tools, hooks, reducer) = if let Some(raw) = loaded.get_if_loaded() {
+                (
+                    crate::tool_loader::prepare_v3_tools(bundle, raw)
+                        .map_err(CoreError::Invalid)?,
+                    crate::app::native_v3::hooks::entries(bundle, raw, host, has_modes)?,
+                    raw.stateful_reducer()?,
                 )
-                .map_err(CoreError::Invalid)?;
-                let native_hooks = crate::app::native_v3::hooks::entries_lazy(
-                    bundle,
-                    &loaded,
-                    host,
-                    !permission_modes.is_empty(),
-                )?;
-                let reducer = crate::tool_loader::stateful_reducer_lazy(
-                    &loaded.description,
-                    Arc::clone(&loaded) as Arc<dyn crate::tool_loader::LazyV3Loader>,
-                )?;
-                (tools, native_hooks, reducer)
+            } else {
+                let lazy = Arc::clone(&loaded) as Arc<dyn crate::tool_loader::LazyV3Loader>;
+                (
+                    crate::tool_loader::prepare_v3_tools_lazy(
+                        bundle,
+                        &loaded.description,
+                        lazy.clone(),
+                    )
+                    .map_err(CoreError::Invalid)?,
+                    crate::app::native_v3::hooks::entries_lazy(bundle, &loaded, host, has_modes)?,
+                    crate::tool_loader::stateful_reducer_lazy(&loaded.description, lazy)?,
+                )
             };
             let native_apis = crate::app::native_v3::apis(bundle, &loaded)?;
-            let governor = registrations.governor.take();
-            let drivers = std::mem::take(&mut registrations.drivers);
-            (
-                Some(Arc::new(NativeGeneration {
-                    loaded,
-                    providers,
-                    services,
-                    reducer,
-                    governor,
-                    drivers,
-                    tools,
-                })),
-                registrations,
-                native_hooks,
-                native_apis,
-                stateful,
-            )
+            let governor = regs.governor.take();
+            let drivers = std::mem::take(&mut regs.drivers);
+            let native_gen = Arc::new(NativeGeneration {
+                loaded,
+                providers,
+                services,
+                reducer,
+                governor,
+                drivers,
+                tools,
+            });
+            (Some(native_gen), regs, hooks, native_apis, stateful)
         } else {
             (
                 None,
@@ -628,10 +592,9 @@ pub(crate) async fn prepare_source(
         };
     #[cfg(not(unix))]
     let stateful = {
-        let _ = host_runtime;
         if crate::tool_loader::is_v3_bundle(bundle) {
             crate::tool_loader::load_bundle_v3(bundle)
-                .map_err(|error| CoreError::Invalid(error.to_string()))?;
+                .map_err(|e| CoreError::Invalid(e.to_string()))?;
         }
         declares_providers
     };
@@ -643,222 +606,165 @@ pub(crate) async fn prepare_source(
         _root: None,
     };
     let mut resources = BTreeMap::new();
-    let mut hooks: Option<Arc<dyn crate::engine::NativeHook>> = None;
-    let mut api_provider: Option<Arc<dyn crate::engine::BundleApiProvider>> = None;
-    let mut declaration = Sha256::new();
-    declaration.update(fingerprint);
+    let mut hooks = None;
+    let mut api_provider = None;
+    let mut decl = Sha256::new();
+    decl.update(fp);
     if process.is_some() || !bundle.mcp().is_empty() {
-        let root = materialize(bundle)?;
-        let effective = bundle_config
-            .materialize(&root.0)
-            .map_err(|error| invalid("prepare bundle configuration", error))?;
-        let bundle_config = &effective;
-        if let Some(process) = process {
-            let mut command = argv(&process.command, &root.0, bundle_config);
-            let kind = match process.kind {
-                PreparedProcessKind::Rust => PluginKindWire::Rust,
-                PreparedProcessKind::Bun => {
-                    // A release ships its own Bun, which need not be on `PATH`.
-                    if command.first().is_some_and(|program| program == "bun")
-                        && let Some(bun) = crate::app::plugins::find_bun()
-                    {
-                        command[0] = bun.to_string_lossy().into_owned();
-                    }
-                    PluginKindWire::Bun
-                }
-                PreparedProcessKind::Claude => {
-                    let bun = crate::app::plugins::find_bun()
-                        .ok_or_else(|| CoreError::Invalid("Claude bundle requires Bun".into()))?;
-                    let mut runner = vec![
-                        bun.to_string_lossy().into_owned(),
-                        "run".into(),
-                        crate::app::plugins::claude_adapter_dir()
-                            .join("src/main.ts")
-                            .to_string_lossy()
-                            .into_owned(),
-                        "--plugin-id".into(),
-                        bundle.namespace().into(),
-                    ];
-                    runner.append(&mut command);
-                    command = runner;
-                    PluginKindWire::Claude
-                }
-            };
-            let env = process_env(&root.0, bundle_config);
+        let root_guard = materialize(bundle)?;
+        let root = root_guard
+            .0
+            .as_deref()
+            .ok_or_else(|| CoreError::Invalid("bundle root missing".into()))?;
+        let eff = config
+            .location()
+            .materialize(root)
+            .map_err(|e| invalid("prepare bundle configuration", e))?;
+        if let Some(proc) = process {
+            let (command, kind) =
+                resolve_process_command(bundle.namespace(), proc, root, eff.file(), eff.dir())?;
             let spec = PluginSpec {
                 id: bundle.namespace().into(),
                 kind,
                 command,
-                timeout_ms: process.timeout_ms,
-                env,
+                timeout_ms: proc.timeout_ms,
+                env: process_env(root, &eff),
                 config: Default::default(),
                 plugin_dir: None,
                 launch: Default::default(),
             };
             let host = Arc::new(
                 PluginHost::connect(
-                    spec.in_bundle(root.0.clone()),
+                    spec.in_bundle(root.to_path_buf()),
                     crate::app::host_info(),
-                    reads.map(session_usage_reader),
+                    parts.reads.map(session_usage_reader),
                 )
                 .await
-                .map_err(|error| invalid("start bundle process", error))?,
+                .map_err(|e| invalid("start bundle process", e))?,
             );
             let tools = host.tools();
-            let declared = bundle
-                .tools()
-                .iter()
-                .map(|tool| tool.local_id.as_str())
-                .collect::<BTreeSet<_>>();
-            let actual = tools
-                .iter()
-                .map(|tool| tool.name())
-                .collect::<BTreeSet<_>>();
-            if declared != actual {
-                return Err(CoreError::Invalid(format!(
-                    "bundle `{id}` process tools differ from declared resources: expected {declared:?}, got {actual:?}"
-                )));
-            }
-            let declared_hooks = bundle
-                .hooks()
-                .iter()
-                .map(|hook| hook.local_id.as_str())
-                .collect::<BTreeSet<_>>();
-            let actual_hooks = host
+            let d_tools: BTreeSet<_> = bundle.tools().iter().map(|t| t.local_id.as_str()).collect();
+            let a_tools: BTreeSet<_> = tools.iter().map(|t| t.name()).collect();
+            ensure_inv!(
+                d_tools == a_tools,
+                "bundle `{id}` process tools differ from declared: expected {d_tools:?}, got {a_tools:?}"
+            );
+            let d_hooks: BTreeSet<_> = bundle.hooks().iter().map(|h| h.local_id.as_str()).collect();
+            let a_hooks: BTreeSet<_> = host
                 .contributions()
                 .iter()
-                .flat_map(|(_, set)| set.hooks.iter().map(|hook| hook.name.as_str()))
-                .collect::<BTreeSet<_>>();
-            if declared_hooks != actual_hooks {
-                return Err(CoreError::Invalid(format!(
-                    "bundle `{id}` process hooks differ from declared resources"
-                )));
-            }
-            // A process that implicitly started (a JavaScript Plugin) has no
-            // manifest endpoints, so this also rejects stray API declarations.
-            let declared_apis = apis
-                .iter()
-                .map(|api| api.id.as_str())
-                .collect::<BTreeSet<_>>();
-            let actual_apis = host.declared_apis();
-            let actual_apis = actual_apis
-                .iter()
-                .map(|api| api.name.as_str())
-                .collect::<BTreeSet<_>>();
-            if declared_apis != actual_apis {
-                return Err(CoreError::Invalid(format!(
-                    "bundle `{id}` process API endpoints differ from declared apis: expected {declared_apis:?}, got {actual_apis:?}"
-                )));
-            }
+                .flat_map(|(_, s)| s.hooks.iter().map(|h| h.name.as_str()))
+                .collect();
+            ensure_inv!(
+                d_hooks == a_hooks,
+                "bundle `{id}` process hooks differ from declared resources"
+            );
+            let d_apis: BTreeSet<_> = parts.apis.iter().map(|a| a.id.as_str()).collect();
+            let raw_apis = host.declared_apis();
+            let a_apis: BTreeSet<_> = raw_apis.iter().map(|a| a.name.as_str()).collect();
+            ensure_inv!(
+                d_apis == a_apis,
+                "bundle `{id}` process APIs differ from declared: expected {d_apis:?}, got {a_apis:?}"
+            );
             let adapter = Arc::new(PluginHostAdapter::new(host.clone()));
-            if !apis.is_empty() {
-                api_provider = Some(adapter.clone());
+            if !parts.apis.is_empty() {
+                api_provider = Some(adapter.clone() as Arc<dyn crate::engine::BundleApiProvider>);
             }
             for (_, set) in host.contributions() {
                 prepared_bundle_skill_exports(id, bundle.skills(), set)
-                    .map_err(|error| invalid("bundle process Skill declarations", error))?;
+                    .map_err(|e| invalid("bundle process Skill declarations", e))?;
             }
             for tool in tools {
                 let local = tool.name().to_string();
-                let metadata = bundle
+                let meta = bundle
                     .tools()
                     .iter()
-                    .find(|resource| resource.local_id == local)
+                    .find(|r| r.local_id == local)
                     .ok_or_else(|| {
                         CoreError::Invalid("bundle tool declaration disappeared".into())
                     })?;
                 let canonical = format!("{}__{local}", bundle.namespace());
                 let named: Arc<dyn Tool> = Arc::new(NamedTool::new(canonical.clone(), tool));
-                let effects = crate::tool_loader::tool_effect_selector(metadata)
-                    .map_err(CoreError::Invalid)?;
+                let effects =
+                    crate::tool_loader::tool_effect_selector(meta).map_err(CoreError::Invalid)?;
                 exports.push(
                     RuntimeSourceExport::tool(
                         local,
                         canonical.clone(),
-                        metadata.aliases.clone(),
+                        meta.aliases.clone(),
                         named,
                         ToolPermission::Tool,
                     )
                     .with_effect_selector(effects),
                 );
-                for claim in &mut claims {
-                    if bundle.agents().is_empty() && claim.canonical_tool == metadata.stable_id {
-                        claim.canonical_tool = canonical.clone();
+                for c in &mut claims {
+                    if bundle.agents().is_empty() && c.canonical_tool == meta.stable_id {
+                        c.canonical_tool = canonical.clone();
                     }
                 }
             }
-            for plugin in host.prepared_plugins() {
-                declaration.update(plugin.canonical_declaration());
+            for p in host.prepared_plugins() {
+                decl.update(p.canonical_declaration());
             }
-            hooks = Some(adapter.clone());
+            hooks = Some(adapter.clone() as Arc<dyn crate::engine::NativeHook>);
             owner.plugin = Some(adapter);
         }
-        for resource in bundle.mcp() {
-            let mut config: McpServerConfig = serde_json::from_str(&resource.content)
-                .map_err(|error| invalid("decode bundle MCP", error))?;
-            if config.enabled == Some(false) {
+        for res in bundle.mcp() {
+            let mut mc: McpServerConfig =
+                serde_json::from_str(&res.content).map_err(|e| invalid("decode bundle MCP", e))?;
+            if mc.enabled == Some(false) {
                 continue;
             }
-            // A bundle curates its agents' tools with `advertise` instead.
-            if config.description.is_some()
-                || config.exposure.is_some()
-                || config.tool_exposure.is_some()
-            {
+            if mc.description.is_some() || mc.exposure.is_some() || mc.tool_exposure.is_some() {
                 return Err(invalid(
                     "decode bundle MCP",
                     "`description`, `exposure`, and `tool_exposure` belong to `[mcp.<server>]` in the user's config",
                 ));
             }
-            config.command = argv(&config.command, &root.0, bundle_config);
-            // Host defaults sit under the declared map (declared keys win);
-            // `crate::plugin::mcp::prepare_bundle` adds inherited `PATH` below both and
-            // pins `HYA_BUNDLE_ROOT` above them.
-            let mut env = bundle_config.env();
-            if let Some(declared) = config.env.take() {
-                env.extend(declared.into_iter().map(|(key, value)| {
-                    let value = expand(&value, &root.0, bundle_config);
-                    (key, value)
-                }));
-            }
-            config.env = Some(env);
-            let server_name = format!("{}_{}", bundle.namespace(), resource.local_id);
-            let server = Arc::new(
-                crate::plugin::mcp::prepare_bundle(server_name, config, root.0.clone())
-                    .await
-                    .map_err(|error| invalid("start bundle MCP", error))?,
-            );
-            for (tool, effects) in server.tools_with_effects() {
-                declaration.update(
-                    serde_json::to_vec(&tool.schema())
-                        .map_err(|error| invalid("encode MCP schema", error))?,
+            mc.command = argv_vars(&mc.command, root, eff.file(), eff.dir());
+            let mut env = eff.env();
+            if let Some(d) = mc.env.take() {
+                env.extend(
+                    d.into_iter()
+                        .map(|(k, v)| (k, expand_vars(&v, root, eff.file(), eff.dir()))),
                 );
-                if let Some(effects) = effects {
-                    declaration.update(
-                        serde_json::to_vec(effects)
-                            .map_err(|error| invalid("encode MCP effects", error))?,
+            }
+            mc.env = Some(env);
+            let srv = Arc::new(
+                crate::plugin::mcp::prepare_bundle(
+                    format!("{}_{}", bundle.namespace(), res.local_id),
+                    mc,
+                    root.to_path_buf(),
+                )
+                .await
+                .map_err(|e| invalid("start bundle MCP", e))?,
+            );
+            for (tool, effects) in srv.tools_with_effects() {
+                decl.update(
+                    serde_json::to_vec(&tool.schema())
+                        .map_err(|e| invalid("encode MCP schema", e))?,
+                );
+                if let Some(e) = effects {
+                    decl.update(
+                        serde_json::to_vec(e).map_err(|e| invalid("encode MCP effects", e))?,
                     );
                 }
-                let prefix = format!("mcp__{}__", server.name());
                 let local = tool
                     .name()
-                    .strip_prefix(&prefix)
+                    .strip_prefix(&format!("mcp__{}__", srv.name()))
                     .ok_or_else(|| {
                         CoreError::Invalid(format!(
-                            "bundle MCP tool `{}` has an invalid server prefix",
+                            "bundle MCP tool `{}` has invalid server prefix",
                             tool.name()
                         ))
                     })?
                     .to_string();
-                let canonical = format!(
-                    "{}__mcp__{}__{local}",
-                    bundle.namespace(),
-                    resource.local_id
-                );
+                let canonical = format!("{}__mcp__{}__{local}", bundle.namespace(), res.local_id);
                 let named: Arc<dyn Tool> =
                     Arc::new(NamedTool::new(canonical.clone(), tool.clone()));
                 exports.push(
                     RuntimeSourceExport::tool(
-                        format!("mcp/{}/{local}", resource.local_id),
+                        format!("mcp/{}/{local}", res.local_id),
                         canonical,
                         Vec::new(),
                         named,
@@ -867,14 +773,14 @@ pub(crate) async fn prepare_source(
                     .with_effect_selector(effects.clone()),
                 );
             }
-            resources.extend(server.resources());
-            owner._mcp.push(server);
+            resources.extend(srv.resources());
+            owner._mcp.push(srv);
         }
-        owner._root = Some(root);
+        owner._root = Some(root_guard);
     }
     let mut source = RuntimeSource::new(
         RuntimeSourceId::bundle(id),
-        declaration.finalize().into(),
+        decl.finalize().into(),
         Arc::new(owner),
         exports,
     )
@@ -884,362 +790,586 @@ pub(crate) async fn prepare_source(
     .with_stateful(stateful)
     .with_commands(commands);
     let mut publishes_modes = hooks.is_some();
-    if let Some(hooks) = hooks {
-        source = source.with_hooks(hooks);
+    if let Some(h) = hooks {
+        source = source.with_hooks(h);
     }
     #[cfg(unix)]
     {
         publishes_modes |= !native_hooks.is_empty();
         source = source.with_native_integrations(
             native_hooks,
-            registrations.rewriters,
-            registrations.post_write_normalizers,
-            registrations.uri_handlers,
+            regs.rewriters,
+            regs.post_write_normalizers,
+            regs.uri_handlers,
         );
     }
     if publishes_modes {
-        // Preparation requires a declared approver and activation verifies its hook.
-        source = source.with_permission_modes(
-            permission_modes
-                .iter()
-                .map(|mode| crate::engine::RuntimePermissionMode {
-                    id: mode.id.clone(),
-                    title: mode.title.clone(),
-                    description: mode.description.clone(),
-                })
-                .collect(),
-        );
+        let modes = parts
+            .permission_modes
+            .iter()
+            .map(|m| crate::engine::RuntimePermissionMode {
+                id: m.id.clone(),
+                title: m.title.clone(),
+                description: m.description.clone(),
+            })
+            .collect();
+        source = source.with_permission_modes(modes);
     }
     #[cfg(unix)]
-    if let Some((apis, provider)) = native_apis {
-        source = source.with_apis(apis, provider);
+    if let Some((a, p)) = native_apis {
+        source = source.with_apis(a, p);
     }
-    if let Some(provider) = api_provider {
-        source = source.with_apis(source_apis(bundle, apis)?, provider);
+    if let Some(p) = api_provider {
+        source = source.with_apis(source_apis(bundle, parts.apis)?, p);
     }
     Ok(CachedBundleSource {
-        fingerprint,
         source,
         #[cfg(unix)]
         native,
     })
 }
 
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
+pub(crate) mod sidecar {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::path::{Component, Path, PathBuf};
+    use std::sync::Arc;
 
-    use super::*;
-    use crate::app::test_env::StableEnvGuard;
-    use crate::bundle::prepare::prepare_package;
-    use crate::bundle::{BundleSource, SourceFile};
+    use super::{DirGuard, adapt_prepared_bundle_skills, invalid, validate_rel_path};
+    use crate::app::plugin_adapter::PluginHostAdapter;
+    use crate::app::runtime::host_info;
+    use crate::app::{bundle_registry_path, plugins};
+    use crate::bundle::{ExportKind, PreparedResource};
+    use crate::core_kernel::CoreError;
+    use crate::engine::{
+        BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
+        TurnBinding,
+    };
+    use crate::plugin::config::{PluginSpec, ProcessLaunch};
+    use crate::plugin::messages::{
+        ActivationLifecycle, ActivationMetadata, HookId, HookName, HookRegistration, PluginKindWire,
+    };
+    use crate::plugin::{PluginContributionSet, PluginHost, PreparedPlugin};
+    use crate::tool::{ResolvedTool, ToolPermission};
+    use futures::future::BoxFuture;
 
-    fn test_config(bundle_id: &str) -> BundleConfigLocation {
-        let root = std::env::temp_dir().join(format!(
-            "hya-bundle-config-{}",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
-        crate::app::bundle_config::bundle_config_location(
-            &root.join("hya/config.toml"),
-            bundle_id,
-            crate::app::bundle_config::BundleConfigScope::User,
-        )
-        .unwrap()
+    pub(crate) mod environment {
+        pub(crate) use super::BundleSidecarEnvironment;
     }
 
-    #[tokio::test]
-    async fn bundle_mcp_server_sees_path_root_and_config_location() {
-        let _env = StableEnvGuard::new();
-        let report = std::env::temp_dir().join(format!(
-            "hya-bundle-mcp-env-{}.txt",
-            hya_native_v3_wire::domain::SessionId::new()
-        ));
-        let script = r#"import json,os,sys
-report = "|".join([
-    "path=" + str(bool(os.environ.get("PATH"))),
-    "home=" + str("HOME" in os.environ),
-    "root=" + str(bool(os.environ.get("HYA_BUNDLE_ROOT"))),
-    "dir=" + os.environ.get("HYA_BUNDLE_CONFIG_DIR", ""),
-    "file=" + os.environ.get("HYA_BUNDLE_CONFIG_FILE", ""),
-    "arg=" + sys.argv[1],
-    "explicit=" + os.environ.get("EXPLICIT", ""),
-])
-open(os.environ["REPORT"], "w").write(report)
-for line in sys.stdin:
-    req = json.loads(line)
-    if "id" not in req:
-        continue
-    if req["method"] == "initialize":
-        result = {"capabilities": {}}
-    elif req["method"] == "tools/list":
-        result = {"tools": [{"name": "probe", "description": "probe", "inputSchema": {"type": "object"}}]}
-    else:
-        result = {"resources": []}
-    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
-"#;
-        let declaration = serde_json::json!({
-            "command": ["python3", "server.py", "${BUNDLE_CONFIG_FILE}"],
-            "env": {"EXPLICIT": "${BUNDLE_CONFIG_DIR}", "REPORT": report.to_string_lossy()},
-        })
-        .to_string();
-        let prepared = prepare_package(BundleSource::new(
-            "mcp-env",
-            vec![
-                SourceFile::new("bundle.yaml", "kind: Bundle\nschema_version: 2\nidentity: { id: acme/mcp-env, version: 1.0.0, publisher: acme }\nresources:\n  mcp: [{ id: probe, path: mcp/probe.json }]\nassets:\n  - { id: server, path: server.py }\n"),
-                SourceFile::new("mcp/probe.json", declaration),
-                SourceFile::new("server.py", script),
-            ],
-        ))
-        .unwrap();
-        let config = test_config("acme/mcp-env");
-        let source = prepare_source(
-            &prepared.bundles()[0],
-            BundleRuntimeParts {
-                process: prepared.bundle_process("acme/mcp-env"),
-                schemas: &[],
-                apis: &[],
-                permission_modes: &[],
-                reads: None,
-                host_runtime: None,
-                official: false,
-                #[cfg(unix)]
-                preload: None,
-                #[cfg(unix)]
-                defer_cached_services: false,
-            },
-            &BundleRuntimeConfig::capture(
-                &prepared.bundles()[0],
-                prepared.bundle_process("acme/mcp-env"),
-                config.clone(),
-            ),
-        )
-        .await
-        .unwrap();
-        let observed = std::fs::read_to_string(&report).unwrap();
-        drop(source);
-        let _ = std::fs::remove_file(&report);
-        let dir = config.dir().to_string_lossy();
-        let file = config.file().to_string_lossy();
-        assert_eq!(
-            observed,
-            format!(
-                "path=True|home=False|root=True|dir={dir}|file={file}|arg={file}|explicit={dir}"
-            )
-        );
+    pub(crate) struct BundleSidecarEnvironment {
+        io_tasks: Option<tokio_util::task::TaskTracker>,
+        command: Option<Vec<String>>,
+        staging_root: PathBuf,
+    }
+    struct BundleSidecarFactory {
+        io_tasks: Option<tokio_util::task::TaskTracker>,
+        binding: TurnBinding,
+        stable_agent_id: String,
+        command: Vec<String>,
+        staging_root: PathBuf,
+    }
+    struct BundleSidecarHandle {
+        host: Option<Arc<PluginHost>>,
+        loss: tokio_util::sync::CancellationToken,
+        activation_dir: Option<PathBuf>,
+        tools: Arc<[ResolvedTool]>,
+        hooks: Option<crate::engine::HookEntry>,
     }
 
-    #[test]
-    fn fingerprint_env_and_materialized_executable() {
-        let _env = StableEnvGuard::new();
-        // 1. Config edits fold into spawning bundle fingerprints only, not static skill bundles.
-        let spawning = prepare_package(BundleSource::new(
-            "spawning",
-            vec![
-                SourceFile::new("bundle.yaml", "kind: Bundle\nschema_version: 2\nidentity: { id: acme/spawning, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\n"),
-                SourceFile::new("runtime.py", "pass\n"),
-            ],
-        ))
-        .unwrap();
-        let skills_only = prepare_package(BundleSource::new(
-            "skills-only",
-            vec![
-                SourceFile::new("bundle.yaml", "kind: Bundle\nschema_version: 2\nidentity: { id: acme/skills-only, version: 1.0.0, publisher: acme }\nresources:\n  skills: [{ id: guide, path: skills/guide/SKILL.md }]\n"),
-                SourceFile::new("skills/guide/SKILL.md", "---\nname: guide\ndescription: guide\n---\nbody\n"),
-            ],
-        ))
-        .unwrap();
-        for (prepared, id, watched) in [
-            (&spawning, "acme/spawning", true),
-            (&skills_only, "acme/skills-only", false),
-        ] {
-            let bundle = &prepared.bundles()[0];
-            let process = prepared.bundle_process(id);
-            let loc = test_config(id);
-            let absent = BundleRuntimeConfig::capture(bundle, process, loc.clone());
-            assert_eq!(absent.watched(), watched);
-            let before = fingerprint(bundle, &absent, false).unwrap();
-            std::fs::create_dir_all(loc.dir()).unwrap();
-            std::fs::write(loc.file(), "key = \"value\"\n").unwrap();
-            let after = fingerprint(
-                bundle,
-                &BundleRuntimeConfig::capture(bundle, process, loc.clone()),
-                false,
-            )
-            .unwrap();
-            assert_eq!(before != after, watched, "{id}");
-            let _ = std::fs::remove_dir_all(loc.dir());
+    impl BundleSidecarEnvironment {
+        pub(crate) fn production(io_tasks: tokio_util::task::TaskTracker) -> Self {
+            let staging_root = bundle_registry_path()
+                .parent()
+                .map_or_else(|| PathBuf::from("activations"), |p| p.join("activations"));
+            Self {
+                io_tasks: Some(io_tasks),
+                command: plugins::bundle_sidecar_command(),
+                staging_root,
+            }
         }
+    }
 
-        // 2. Process env carries root/config vars without HOME and expands argv tokens.
-        let cfg = test_config("acme/process-env");
-        let env = process_env(Path::new("/materialized"), &cfg);
-        assert_eq!(
-            env.get("HYA_BUNDLE_ROOT").map(String::as_str),
-            Some("/materialized")
-        );
-        assert_eq!(
-            env.get("CLAUDE_PLUGIN_ROOT").map(String::as_str),
-            Some("/materialized")
-        );
-        assert_eq!(
-            env.get("HYA_BUNDLE_CONFIG_FILE").map(String::as_str),
-            Some(cfg.file().to_string_lossy().as_ref())
-        );
-        assert!(!env.contains_key("HOME"));
-        assert_eq!(
-            argv(
-                &["${BUNDLE_CONFIG_FILE}".into()],
-                Path::new("/materialized"),
-                &cfg
-            ),
-            vec![cfg.file().to_string_lossy().into_owned()]
-        );
+    impl SidecarEnvironment for BundleSidecarEnvironment {
+        fn factory_for(
+            &self,
+            binding: &TurnBinding,
+            agent: &str,
+        ) -> Result<Option<Arc<dyn BoundSidecarFactory>>, CoreError> {
+            let def =
+                binding
+                    .resolve_agent(agent)
+                    .ok_or_else(|| CoreError::AgentDefinitionMissing {
+                        agent_id: agent.into(),
+                    })?;
+            let eligible = !def.origin.is_builtin()
+                && binding
+                    .has_selected_bundle_sidecar_capability(agent)
+                    .map_err(CoreError::bundle)?;
+            if !eligible {
+                return Ok(None);
+            }
+            let Some(command) = &self.command else {
+                return Err(CoreError::Invalid(
+                    "Bun is required for executable Bundle sidecars".into(),
+                ));
+            };
+            Ok(Some(Arc::new(BundleSidecarFactory {
+                io_tasks: self.io_tasks.clone(),
+                binding: binding.clone(),
+                stable_agent_id: agent.into(),
+                command: command.clone(),
+                staging_root: self.staging_root.clone(),
+            })))
+        }
+    }
 
-        // 3. Materialized native bundle executable runs with +x bit on Unix.
-        #[cfg(unix)]
-        {
-            let native = prepare_package(BundleSource::new(
-                "native-executable",
-                vec![
-                    SourceFile::new("bundle.yaml", "kind: Bundle\nschema_version: 2\nidentity: { id: acme/native-run, version: 1.0.0, publisher: acme }\nruntime: { kind: native, abi_version: 3, library: bin/provider }\nassets: [{ id: a-shared-source, path: bin/provider }]\n"),
-                    SourceFile::new("bin/provider", b"#!/bin/sh\nprintf native-ok\n"),
-                ],
+    impl BoundSidecarFactory for BundleSidecarFactory {
+        fn start<'a>(
+            &'a self,
+            start: SidecarStart,
+        ) -> BoxFuture<'a, Result<Box<dyn SidecarHandle>, CoreError>> {
+            Box::pin(async move {
+                let mut comps = Path::new(&start.activation_id).components();
+                let safe_id = !start.activation_id.is_empty()
+                    && !start.activation_id.contains(['/', '\\', ':'])
+                    && !start.activation_id.as_bytes().contains(&0)
+                    && matches!(comps.next(), Some(Component::Normal(_)))
+                    && comps.next().is_none();
+                ensure_inv!(
+                    safe_id,
+                    "unsafe bundle sidecar activation id `{}`",
+                    start.activation_id
+                );
+                ensure_inv!(!self.command.is_empty(), "bundle sidecar command is empty");
+                std::fs::create_dir_all(&self.staging_root)
+                    .map_err(|e| invalid("create staging root", e))?;
+                let dir = self.staging_root.join(&start.activation_id);
+                std::fs::create_dir(&dir).map_err(|e| invalid("create activation dir", e))?;
+                let mut guard = DirGuard(Some(dir));
+                let act_dir = guard
+                    .0
+                    .as_deref()
+                    .ok_or_else(|| CoreError::Invalid("activation dir missing".into()))?;
+                let ext_paths =
+                    materialize_resources(&self.binding, &self.stable_agent_id, act_dir)?;
+                let mut command = self.command.clone();
+                if !ext_paths.is_empty() {
+                    command.push("--".into());
+                    for p in ext_paths {
+                        ensure_inv!(
+                            p.is_absolute(),
+                            "bundle extension path must be absolute: `{}`",
+                            p.display()
+                        );
+                        let s = p.to_str().ok_or_else(|| {
+                            CoreError::Invalid("bundle extension path is not UTF-8".into())
+                        })?;
+                        command.extend(["--bundle-extension".into(), s.into()]);
+                    }
+                }
+                let def = self
+                    .binding
+                    .resolve_agent(&self.stable_agent_id)
+                    .ok_or_else(|| CoreError::AgentDefinitionMissing {
+                        agent_id: self.stable_agent_id.clone(),
+                    })?;
+                let bundle_id = def
+                    .origin
+                    .bundle_id()
+                    .ok_or_else(|| CoreError::Invalid("activation has no owning bundle".into()))?;
+                let env = crate::app::bundle_config::BundleConfigResolver::new(
+                    crate::app::config::active_config_path(),
+                    self.binding.project_bundle_dirs().clone(),
+                )
+                .location(bundle_id)
+                .and_then(|l| l.materialize(act_dir))
+                .map_err(|e| CoreError::Invalid(format!("prepare bundle configuration: {e:#}")))?
+                .env();
+                let lifecycle = match start.lifecycle {
+                    SidecarLifecycle::Transient => ActivationLifecycle::Transient,
+                    SidecarLifecycle::Persistent => ActivationLifecycle::Persistent,
+                };
+                let spec = PluginSpec {
+                    id: self.stable_agent_id.clone(),
+                    kind: PluginKindWire::Bun,
+                    command,
+                    timeout_ms: None,
+                    env,
+                    config: Default::default(),
+                    plugin_dir: None,
+                    launch: ProcessLaunch::Bundle {
+                        root: act_dir.to_path_buf(),
+                        activation: Some(ActivationMetadata {
+                            activation_id: start.activation_id,
+                            lifecycle,
+                        }),
+                    },
+                };
+                let host = Arc::new(
+                    crate::plugin::child_io::io_tasks::scope(
+                        self.io_tasks.clone(),
+                        PluginHost::connect(spec, host_info(), None),
+                    )
+                    .await
+                    .map_err(|e| invalid("initialize bundle sidecar", e))?,
+                );
+                let plugin = host.prepared_plugins().remove(0);
+                let bind_res = (|| -> Result<_, CoreError> {
+                    let c = plugin.contributions();
+                    validate_hooks(&self.binding, &self.stable_agent_id, &c.hooks)?;
+                    validate_skills(&self.binding, &self.stable_agent_id, c)?;
+                    let tools = bind_tools(&self.binding, &self.stable_agent_id, &plugin)?;
+                    ensure_inv!(
+                        c.apis.is_empty(),
+                        "bundle sidecar has undeclared API exports"
+                    );
+                    let adapter = Arc::new(PluginHostAdapter::new(host.clone()));
+                    let hooks = self
+                        .binding
+                        .sidecar_hook_view(&self.stable_agent_id, adapter.clone())
+                        .map_err(CoreError::bundle)?
+                        .map(|e| {
+                            e.with_tool_hooks(adapter.tool_hooks.clone())
+                                .with_chat_params_hook(adapter)
+                        });
+                    Ok((tools, hooks))
+                })();
+                let (tools, hooks) = match bind_res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = host.terminate().await;
+                        return Err(e);
+                    }
+                };
+                let loss = plugin.loss_token().ok_or_else(|| {
+                    CoreError::Invalid("private process has no loss token".into())
+                })?;
+                Ok(Box::new(BundleSidecarHandle {
+                    host: Some(host),
+                    loss,
+                    activation_dir: guard.0.take(),
+                    tools,
+                    hooks,
+                }) as Box<dyn SidecarHandle>)
+            })
+        }
+    }
+
+    impl BundleSidecarHandle {
+        fn cleanup(&mut self) -> Option<CoreError> {
+            self.activation_dir.take().and_then(|d| {
+                std::fs::remove_dir_all(&d)
+                    .err()
+                    .map(|e| invalid(&format!("remove activation dir `{}`", d.display()), e))
+            })
+        }
+        async fn finish(&mut self, terminate: bool) -> Result<(), CoreError> {
+            let err = match self.host.take() {
+                Some(h) if terminate => h
+                    .terminate()
+                    .await
+                    .err()
+                    .map(|e| invalid("terminate bundle sidecar", e)),
+                Some(h) => h
+                    .shutdown()
+                    .await
+                    .err()
+                    .map(|e| invalid("shutdown bundle sidecar", e)),
+                None => None,
+            };
+            err.or_else(|| self.cleanup()).map_or(Ok(()), Err)
+        }
+    }
+
+    impl Drop for BundleSidecarHandle {
+        fn drop(&mut self) {
+            if let Some(h) = self.host.take() {
+                h.stop_now();
+            }
+            let _ = self.cleanup();
+        }
+    }
+
+    impl SidecarHandle for BundleSidecarHandle {
+        fn ready<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(self.finish(false))
+        }
+        fn terminate<'a>(&'a mut self) -> BoxFuture<'a, Result<(), CoreError>> {
+            Box::pin(self.finish(true))
+        }
+        fn is_healthy(&self) -> bool {
+            self.host.is_some() && !self.loss.is_cancelled()
+        }
+        fn loss_token(&self) -> Option<tokio_util::sync::CancellationToken> {
+            Some(self.loss.clone())
+        }
+        fn tool_bindings(&self) -> Arc<[ResolvedTool]> {
+            Arc::clone(&self.tools)
+        }
+        fn hook_dispatcher(&self) -> Option<crate::engine::HookEntry> {
+            self.hooks.clone()
+        }
+    }
+
+    type SelectedEntries<'a> = (&'a str, Vec<(&'a str, &'a PreparedResource)>);
+    fn selected_entries<'a>(
+        binding: &'a TurnBinding,
+        agent: &str,
+    ) -> Result<SelectedEntries<'a>, CoreError> {
+        let (bundle_id, _) = binding
+            .bundle_catalog()
+            .resolve_agent_entry(agent)
+            .ok_or_else(|| CoreError::AgentDefinitionMissing {
+                agent_id: agent.into(),
+            })?;
+        let policy = binding
+            .agent_resource_policy(agent)
+            .map_err(CoreError::bundle)?;
+        let cat = binding.bundle_catalog();
+        let mut out = Vec::new();
+        for (kind, ids) in [
+            (ExportKind::Tool, policy.selected_bundle_tool_ids()),
+            (ExportKind::Hook, policy.canonical_hook_ids()),
+        ] {
+            for sid in ids {
+                out.push(
+                    cat.resolve_resource_entry(bundle_id, kind, sid)
+                        .map_err(CoreError::bundle)?,
+                );
+            }
+        }
+        Ok((bundle_id, out))
+    }
+
+    fn materialize_resources(
+        binding: &TurnBinding,
+        agent: &str,
+        dir: &Path,
+    ) -> Result<Vec<PathBuf>, CoreError> {
+        binding
+            .has_selected_bundle_sidecar_capability(agent)
+            .map_err(CoreError::bundle)?;
+        let (_, entries) = selected_entries(binding, agent)?;
+        let cat = binding.bundle_catalog();
+        let mut resources = BTreeMap::new();
+        let mut entrypoints = BTreeMap::new();
+        for (owner, res) in entries {
+            let exts = cat
+                .bundle_resources(owner, ExportKind::Extension)
+                .ok_or_else(|| {
+                    CoreError::Invalid(format!("bundle extension catalog missing `{owner}`"))
+                })?;
+            let matches: Vec<_> = exts
+                .iter()
+                .filter(|e| e.source_path == res.source_path)
+                .collect();
+            let [ext] = matches.as_slice() else {
+                return Err(CoreError::Invalid(format!(
+                    "expected exactly one extension for bundle resource `{}`",
+                    res.stable_id
+                )));
+            };
+            for r in [res, *ext] {
+                validate_rel_path(&r.source_path)?;
+                if let Some(prev) = resources.insert((owner.to_string(), r.source_path.clone()), r)
+                {
+                    ensure_inv!(
+                        prev.digest == r.digest && prev.content == r.content,
+                        "conflicting bundle resource path `{}`",
+                        r.source_path
+                    );
+                }
+            }
+            entrypoints
+                .entry((owner.to_string(), ext.stable_id.clone()))
+                .or_insert_with(|| ext.source_path.clone());
+        }
+        let owners: BTreeSet<_> = resources.keys().map(|(o, _)| o.as_str()).collect();
+        let slots: Option<BTreeMap<_, _>> = (owners.len() > 1).then(|| {
+            owners
+                .iter()
+                .enumerate()
+                .map(|(i, o)| ((*o).to_string(), format!("owner-{i:04}")))
+                .collect()
+        });
+        let resolve = |owner: &str, path: &str| match &slots {
+            Some(m) => Ok(dir
+                .join(
+                    m.get(owner)
+                        .ok_or_else(|| CoreError::Invalid(format!("missing slot for `{owner}`")))?,
+                )
+                .join(path)),
+            None => Ok(dir.join(path)),
+        };
+        for ((owner, path), res) in &resources {
+            let out = resolve(owner, path)?;
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p).map_err(|e| invalid("create dir", e))?;
+            }
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out)
+                .and_then(|mut f| f.write_all(res.content.as_bytes()))
+                .map_err(|e| invalid(&format!("write `{}`", out.display()), e))?;
+        }
+        entrypoints
+            .into_iter()
+            .map(|((o, _), p)| resolve(&o, &p))
+            .collect()
+    }
+
+    fn module_resources<'a>(
+        binding: &'a TurnBinding,
+        agent: &str,
+        kind: ExportKind,
+    ) -> Result<Vec<&'a PreparedResource>, CoreError> {
+        let (bundle_id, entries) = selected_entries(binding, agent)?;
+        let paths: BTreeSet<_> = entries
+            .into_iter()
+            .map(|(_, r)| r.source_path.as_str())
+            .collect();
+        Ok(binding
+            .bundle_catalog()
+            .bundle_resources(bundle_id, kind)
+            .into_iter()
+            .flatten()
+            .filter(|r| paths.contains(r.source_path.as_str()))
+            .collect())
+    }
+
+    fn bind_tools(
+        binding: &TurnBinding,
+        agent: &str,
+        plugin: &PreparedPlugin,
+    ) -> Result<Arc<[ResolvedTool]>, CoreError> {
+        let (bundle_id, _) = binding
+            .bundle_catalog()
+            .resolve_agent_entry(agent)
+            .ok_or_else(|| CoreError::AgentDefinitionMissing {
+                agent_id: agent.into(),
+            })?;
+        let policy = binding
+            .agent_resource_policy(agent)
+            .map_err(CoreError::bundle)?;
+        let selected: Vec<_> = policy
+            .selected_bundle_tool_ids()
+            .iter()
+            .map(|sid| {
+                binding
+                    .bundle_catalog()
+                    .resolve_resource_entry(bundle_id, ExportKind::Tool, sid)
+                    .map(|(_, r)| r)
+            })
+            .collect::<Result<_, _>>()
+            .map_err(CoreError::bundle)?;
+        let expected = module_resources(binding, agent, ExportKind::Tool)?;
+        let decls = &plugin.contributions().tools;
+        ensure_inv!(
+            expected.len() == decls.len(),
+            "bundle sidecar tool count mismatch: expected {}, got {}",
+            expected.len(),
+            decls.len()
+        );
+        for r in &expected {
+            ensure_inv!(
+                decls.iter().any(|d| d.name == r.local_id),
+                "missing bundle sidecar tool declaration `{}`",
+                r.local_id
+            );
+        }
+        let bound: Vec<_> = selected
+            .into_iter()
+            .map(|r| {
+                let effects = crate::tool_loader::tool_effect_selector(r)
+                    .map_err(CoreError::Invalid)?
+                    .or_else(|| {
+                        decls
+                            .iter()
+                            .find(|d| d.name == r.local_id)
+                            .and_then(|d| d.effects.clone())
+                    });
+                let tool = plugin.tool(&r.local_id, &r.stable_id).ok_or_else(|| {
+                    CoreError::Invalid(format!("missing bundle sidecar tool `{}`", r.local_id))
+                })?;
+                Ok(ResolvedTool::new(tool, ToolPermission::Tool).with_effect_selector(effects))
+            })
+            .collect::<Result<_, CoreError>>()?;
+        Ok(Arc::from(bound))
+    }
+
+    fn validate_hooks(
+        binding: &TurnBinding,
+        agent: &str,
+        regs: &[HookRegistration],
+    ) -> Result<(), CoreError> {
+        let mut actual = BTreeSet::new();
+        for reg in regs {
+            let HookId::Core(
+                n @ (HookName::ToolExecuteBefore | HookName::ToolExecuteAfter | HookName::Event),
+            ) = reg.name
+            else {
+                return Err(CoreError::Invalid(format!(
+                    "unsupported Bundle sidecar hook declaration `{}`",
+                    reg.name.as_str()
+                )));
+            };
+            actual.insert(n);
+        }
+        PluginContributionSet {
+            hooks: regs.to_vec(),
+            ..Default::default()
+        }
+        .validate("bundle sidecar")
+        .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let mut expected = BTreeSet::new();
+        for r in module_resources(binding, agent, ExportKind::Hook)? {
+            expected.insert(match r.local_id.as_str() {
+                "event" => HookName::Event,
+                "tool.execute.before" => HookName::ToolExecuteBefore,
+                "tool.execute.after" => HookName::ToolExecuteAfter,
+                other => {
+                    return Err(CoreError::Invalid(format!(
+                        "unsupported Bundle sidecar hook resource `{other}`"
+                    )));
+                }
+            });
+        }
+        ensure_inv!(
+            actual == expected,
+            "Bundle sidecar hook declaration set mismatch: expected {expected:?}, got {actual:?}"
+        );
+        Ok(())
+    }
+
+    fn validate_skills(
+        binding: &TurnBinding,
+        agent: &str,
+        c: &PluginContributionSet,
+    ) -> Result<(), CoreError> {
+        let policy = binding
+            .agent_resource_policy(agent)
+            .map_err(CoreError::bundle)?;
+        let bundle_id = policy.bundle_id().ok_or_else(|| {
+            CoreError::Invalid(format!(
+                "bundle sidecar agent `{agent}` has no owning bundle"
             ))
-            .unwrap();
-            let root = materialize(&native.bundles()[0]).unwrap();
-            let out = std::process::Command::new(root.0.join("bin/provider"))
-                .output()
-                .unwrap();
-            assert!(out.status.success() && out.stdout == b"native-ok");
-        }
-    }
-
-    async fn prepare_api_bundle(
-        manifest_apis: &str,
-        process_apis: &str,
-        extra_init: &str,
-    ) -> Result<CachedBundleSource, CoreError> {
-        let script = format!(
-            "import json,sys\nfor line in sys.stdin:\n r=json.loads(line)\n res={{'protocol_version':1,'plugin':{{'id':'apis','version':'1.0.0','kind':'bun'}},'hooks':[],'tools':[],'apis':{process_apis}{extra_init}}} if r.get('method')=='initialize' else {{}}\n if 'id' in r: print(json.dumps({{'jsonrpc':'2.0','id':r['id'],'result':res}}),flush=True)\n"
-        );
-        let prepared = prepare_package(BundleSource::new(
-            "apis",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    format!("kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/apis, version: 1.0.0, publisher: acme }}\nruntime: {{ kind: js, mode: process, command: [python3, '${{BUNDLE_ROOT}}/runtime.py'] }}\nassets: [{{ id: runtime, path: runtime.py }}, {{ id: usage-schema, path: usage.json }}]\n{manifest_apis}"),
-                ),
-                SourceFile::new("runtime.py", script),
-                SourceFile::new("usage.json", r#"{"type":"object"}"#),
-            ],
-        ))
-        .unwrap();
-        prepare_source(
-            &prepared.bundles()[0],
-            BundleRuntimeParts {
-                process: prepared.bundle_process("acme/apis"),
-                schemas: &[],
-                apis: prepared.bundle_apis("acme/apis"),
-                permission_modes: &[],
-                reads: None,
-                host_runtime: None,
-                official: false,
-                #[cfg(unix)]
-                preload: None,
-                #[cfg(unix)]
-                defer_cached_services: false,
-            },
-            &BundleRuntimeConfig::capture(
-                &prepared.bundles()[0],
-                prepared.bundle_process("acme/apis"),
-                test_config("acme/apis"),
-            ),
-        )
-        .await
-    }
-
-    #[tokio::test]
-    async fn bundle_process_validates_declared_apis_and_rejects_workspace_adapters() {
-        let _env = StableEnvGuard::new();
-        let declared = "apis: [{ id: usage, method: GET, scope: session, path: /usage, description: Token usage, response_schema: usage.json }]\n";
-        let published = prepare_api_bundle(declared, "[{'name':'usage'}]", "")
-            .await
-            .unwrap();
-        let apis = published.source.apis().unwrap().apis();
-        assert_eq!(apis.len(), 1);
-        assert_eq!(apis[0].path.as_str(), "/usage");
-        assert_eq!(
-            apis[0].response_schema,
-            Some(serde_json::json!({"type": "object"}))
-        );
-
-        for (manifest, actual) in [
-            (declared, "[]"),
-            (declared, "[{'name':'usage'},{'name':'extra'}]"),
-            ("", "[{'name':'usage'}]"),
-        ] {
-            assert!(matches!(
-                prepare_api_bundle(manifest, actual, "").await,
-                Err(CoreError::Invalid(ref d)) if d.contains("API endpoints differ")
-            ));
-        }
-
-        assert!(matches!(
-            prepare_api_bundle("", "[]", ",'workspaceAdapters':[{'type':'remote','name':'R','description':'u'}]").await,
-            Err(CoreError::Invalid(ref d)) if d.contains("workspace adapters")
-        ));
-    }
-
-    #[tokio::test]
-    async fn bundle_permission_modes_publish_on_the_runtime_source() {
-        let _env = StableEnvGuard::new();
-        let script = r#"import json,sys
-for line in sys.stdin:
- r=json.loads(line)
- result={'protocol_version':1,'plugin':{'id':'approver','version':'1.0.0','kind':'bun'},'hooks':[{'name':'permission.approve'}],'tools':[]} if r.get('method') == 'initialize' else {'outcome':'defer'}
- if 'id' in r: print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
-"#;
-        let prepared = prepare_package(BundleSource::new(
-            "approver",
-            vec![
-                SourceFile::new(
-                    "bundle.yaml",
-                    "kind: Bundle\nschema_version: 2\nidentity: { id: acme/approver, version: 1.0.0, publisher: acme }\nruntime: { kind: js, mode: process, command: [python3, '${BUNDLE_ROOT}/runtime.py'] }\nassets: [{ id: runtime, path: runtime.py }]\nresources:\n  hooks: [{ id: permission.approve, path: hooks/approve.json }]\npermission_modes:\n  - { id: careful, title: Careful, description: Approves reads }\n",
-                ),
-                SourceFile::new("runtime.py", script),
-                SourceFile::new("hooks/approve.json", "{}"),
-            ],
-        ))
-        .unwrap();
-        let bundle = &prepared.bundles()[0];
-        let process = prepared.bundle_process("acme/approver");
-        let modes = prepared.bundle_permission_modes("acme/approver");
-        let cached = prepare_source(
-            bundle,
-            BundleRuntimeParts {
-                process,
-                schemas: &[],
-                apis: &[],
-                permission_modes: modes,
-                reads: None,
-                host_runtime: None,
-                official: false,
-                #[cfg(unix)]
-                preload: None,
-                #[cfg(unix)]
-                defer_cached_services: false,
-            },
-            &BundleRuntimeConfig::capture(bundle, process, test_config("acme/approver")),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            cached.source.permission_modes(),
-            [crate::engine::RuntimePermissionMode {
-                id: "careful".into(),
-                title: "Careful".into(),
-                description: "Approves reads".into(),
-            }]
-        );
+        })?;
+        let res = binding
+            .bundle_catalog()
+            .bundle_resources(bundle_id, ExportKind::Skill)
+            .ok_or_else(|| {
+                CoreError::Invalid(format!(
+                    "bundle `{bundle_id}` has no prepared Skill namespace"
+                ))
+            })?;
+        adapt_prepared_bundle_skills(bundle_id, res, c)
+            .map(|_| ())
+            .map_err(|e| invalid("bundle sidecar Skill declaration", e))
     }
 }

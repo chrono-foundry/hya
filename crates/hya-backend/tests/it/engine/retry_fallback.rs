@@ -202,7 +202,6 @@ async fn retry_fixture(
     (engine, agent, session, opens)
 }
 
-#[tokio::test]
 async fn retries_reasoning_and_interrupted_body_before_text() -> Result<(), CoreError> {
     for (first, expected_deletes, check_steps) in [
         (vec![RetryItem::Reasoning, RetryItem::Error], 1, true),
@@ -281,7 +280,6 @@ async fn retries_reasoning_and_interrupted_body_before_text() -> Result<(), Core
     Ok(())
 }
 
-#[tokio::test]
 async fn full_mode_request_replays_to_recorded_view() {
     let provider = Arc::new(FakeProvider::scripted_turns(vec![vec![FakeStep::Text(
         "done".into(),
@@ -339,7 +337,6 @@ async fn full_mode_request_replays_to_recorded_view() {
     );
 }
 
-#[tokio::test]
 async fn does_not_retry_after_committed_text_or_tool_call() -> Result<(), CoreError> {
     let (engine, agent, session, opens) = retry_fixture(
         vec![
@@ -372,7 +369,6 @@ async fn does_not_retry_after_committed_text_or_tool_call() -> Result<(), CoreEr
     Ok(())
 }
 
-#[tokio::test]
 async fn only_reasoning_or_length_requests_empty_turn_rescue() -> Result<(), CoreError> {
     for (first, expected) in [
         (RetryItem::Reasoning, 2),
@@ -436,7 +432,6 @@ async fn only_reasoning_or_length_requests_empty_turn_rescue() -> Result<(), Cor
     Ok(())
 }
 
-#[tokio::test]
 async fn terminal_failure_and_retry_exhaustion_close_once() -> Result<(), Box<dyn std::error::Error>>
 {
     let attempts = kernel::ROUND_RETRY_WAITS.len() + 1;
@@ -480,7 +475,6 @@ async fn terminal_failure_and_retry_exhaustion_close_once() -> Result<(), Box<dy
     Ok(())
 }
 
-#[tokio::test]
 async fn cancellation_during_backoff_is_prompt() -> Result<(), Box<dyn std::error::Error>> {
     // Uses the real default backoff schedule (5s) and cancels immediately once
     // the failed step's partial part is discarded, verifying prompt abort.
@@ -734,7 +728,6 @@ async fn fallback_fixture(
     }
 }
 
-#[tokio::test]
 async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_variants() {
     // 1. Transport failure advances to beta; next turn restarts at recovered alpha.
     let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -886,7 +879,6 @@ async fn fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_vari
     );
 }
 
-#[tokio::test]
 async fn auth_post_stream_and_empty_chain_respect_failover_boundaries() {
     // 1. AuthExpired does not consume fallback chain.
     let locked_attempts = Arc::new(Mutex::new(Vec::new()));
@@ -1001,7 +993,6 @@ async fn auth_post_stream_and_empty_chain_respect_failover_boundaries() {
     assert_eq!(unused_attempts.lock().unwrap().len(), 0);
 }
 
-#[tokio::test]
 async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
     // 1. Non-retryable pre-stream failure consults hook with full metadata.
     let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -1225,7 +1216,6 @@ async fn model_fallback_hook_runs_after_chain_and_enforces_guards() {
     assert!(consults.lock().unwrap().is_empty());
 }
 
-#[test]
 fn model_failure_classes_map_provider_errors() {
     let status = |status| ProviderError::HttpStatus {
         status,
@@ -1274,7 +1264,6 @@ fn model_failure_classes_map_provider_errors() {
     );
 }
 
-#[tokio::test]
 async fn context_window_preflight_blocks_oversized_primary_fallback_and_hook_requests() {
     // 1. Primary over window.
     let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -1407,7 +1396,6 @@ impl Provider for ProbeProvider {
     }
 }
 
-#[tokio::test]
 async fn model_probe_sends_minimal_request_and_surfaces_errors() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let engine = support::engine_with_provider(
@@ -1461,4 +1449,41 @@ async fn model_probe_sends_minimal_request_and_surfaces_errors() {
             .unwrap_err(),
         ProviderError::UnknownModel(_)
     ));
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn retry_fallback_suite_1() {
+    retries_reasoning_and_interrupted_body_before_text()
+        .await
+        .unwrap();
+    full_mode_request_replays_to_recorded_view().await;
+    does_not_retry_after_committed_text_or_tool_call()
+        .await
+        .unwrap();
+    only_reasoning_or_length_requests_empty_turn_rescue()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn retry_fallback_suite_2() {
+    terminal_failure_and_retry_exhaustion_close_once()
+        .await
+        .unwrap();
+    cancellation_during_backoff_is_prompt().await.unwrap();
+    fallback_chain_advances_on_retryable_unknown_and_carries_reasoning_variants().await;
+    auth_post_stream_and_empty_chain_respect_failover_boundaries().await;
+}
+
+#[tokio::test]
+async fn retry_fallback_suite_3() {
+    model_fallback_hook_runs_after_chain_and_enforces_guards().await;
+    context_window_preflight_blocks_oversized_primary_fallback_and_hook_requests().await;
+    model_probe_sends_minimal_request_and_surfaces_errors().await;
+}
+
+#[test]
+fn retry_fallback_suite_4() {
+    model_failure_classes_map_provider_errors();
 }

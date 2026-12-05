@@ -47,7 +47,6 @@ use crate::server::support;
 
 // ---- Archive ----
 
-#[tokio::test]
 async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {
     let gate = Arc::new(Semaphore::new(0));
     let state = state_with_provider(GatedProvider::new(Arc::clone(&gate)))
@@ -173,7 +172,6 @@ async fn session_archive_filters_inflight_unarchive_and_grpc_parity() {
 
 /// With no bundle claiming the `!` command, a shell turn is refused with the
 /// bundle to enable and admits nothing.
-#[tokio::test]
 async fn shell_turn_without_a_bang_runner_names_direct_shell() {
     let base = state_with_provider(FakeProvider::scripted(vec![]))
         .await
@@ -204,7 +202,6 @@ async fn shell_turn_without_a_bang_runner_names_direct_shell() {
     assert_eq!(state.engine.replay(id).await.unwrap().len(), before);
 }
 
-#[tokio::test]
 async fn shell_turn_without_bang_runner_leaves_archived_and_model_untouched() {
     let base = state_with_provider(FakeProvider::scripted(vec![]))
         .await
@@ -252,7 +249,6 @@ async fn shell_turn_without_bang_runner_leaves_archived_and_model_untouched() {
     assert_eq!(state.engine.replay(id).await.unwrap().len(), before_len);
 }
 
-#[tokio::test]
 async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact_message_id() {
     use hya_backend::tool::host_runtime::{
         HookPoint, NativeToolBeforeInput, NativeToolBeforeOutcome,
@@ -552,7 +548,6 @@ impl Provider for RecordingSystemProvider {
     }
 }
 
-#[tokio::test]
 async fn refresh_context_invalidates_agents_md_and_checks_unknown_session() {
     let dir = support::tempdir("refresh-context");
     std::fs::write(dir.join("AGENTS.md"), "RULE_ONE_MARKER\n").unwrap();
@@ -608,7 +603,6 @@ async fn refresh_context_invalidates_agents_md_and_checks_unknown_session() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
 async fn delete_session_finishes_when_the_stored_parent_points_to_itself() {
     let store = SessionStore::connect_memory().await.unwrap();
     let session = SessionId::new();
@@ -684,7 +678,6 @@ async fn gone_within(app: &axum::Router, session: &str, within: Duration) -> boo
     false
 }
 
-#[tokio::test]
 async fn ephemeral_watched_reconnected_unclaimed_and_scratch_preservation() {
     let scratch = support::tempdir("ephemeral-scratch");
     let grace = EphemeralGrace {
@@ -755,7 +748,6 @@ async fn ephemeral_watched_reconnected_unclaimed_and_scratch_preservation() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-#[tokio::test]
 async fn ephemeral_used_non_ephemeral_and_child_sessions_are_never_reaped() {
     let grace = EphemeralGrace {
         unwatched: Duration::from_millis(40),
@@ -828,7 +820,6 @@ async fn ephemeral_used_non_ephemeral_and_child_sessions_are_never_reaped() {
 
 /// A temp chat goes once unwatched even after use, registers no Project for
 /// its directory, and leaves an ordinary fork behind.
-#[tokio::test]
 async fn a_used_temp_chat_is_dropped_once_unwatched_and_registers_no_project() {
     let grace = EphemeralGrace {
         unwatched: Duration::from_millis(40),
@@ -865,7 +856,6 @@ async fn a_used_temp_chat_is_dropped_once_unwatched_and_registers_no_project() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
 async fn temp_chat_watches_are_excluded_during_reaping() {
     use hya_backend::tool::host_runtime::{
         HookPoint, HostError, NativeSessionCloseInput, NativeSessionLifecycleInput,
@@ -995,7 +985,6 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
     assert!(gone_within(&app, &id, Duration::from_secs(2)).await);
 }
 
-#[tokio::test]
 async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
     use axum::response::IntoResponse;
 
@@ -1102,7 +1091,6 @@ async fn opening_an_empty_mcp_lease_clears_the_previous_editors_tools() {
         .unwrap();
 }
 
-#[tokio::test]
 async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewatched() {
     let dir = support::tempdir("ephemeral-sweep");
     let db = dir.join("sessions.db").to_string_lossy().into_owned();
@@ -1185,7 +1173,6 @@ async fn edit_fixture(
     (router(state.build()), engine, dir)
 }
 
-#[tokio::test]
 async fn revert_hides_turns_restores_files_commits_and_maps_errors() {
     let (app, engine, dir) = edit_fixture(
         "v1-revert",
@@ -1288,7 +1275,6 @@ async fn revert_hides_turns_restores_files_commits_and_maps_errors() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
 async fn fork_copies_head_or_cut_preserves_metadata_and_maps_errors() {
     let (app, engine, dir) =
         edit_fixture("v1-fork", [write_turn("one"), write_turn("two")].concat()).await;
@@ -1495,7 +1481,6 @@ impl SidecarEnvironment for FailingSidecar {
     }
 }
 
-#[tokio::test]
 async fn restart_prestart_cancel_failure_and_chained_restore() {
     use restart_fixture::*;
 
@@ -1626,7 +1611,6 @@ async fn restart_prestart_cancel_failure_and_chained_restore() {
     assert!(store.list_pending_resumes().await.unwrap().is_empty());
 }
 
-#[tokio::test]
 async fn undo_after_interruption_drops_pending_restore() {
     use restart_fixture::*;
 
@@ -1670,4 +1654,37 @@ async fn undo_after_interruption_drops_pending_restore() {
         );
         assert!(provider.requests.lock().unwrap().is_empty());
     }
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn v2_sessions_lifecycle_suite_1() {
+    session_archive_filters_inflight_unarchive_and_grpc_parity().await;
+    shell_turn_without_a_bang_runner_names_direct_shell().await;
+    shell_turn_without_bang_runner_leaves_archived_and_model_untouched().await;
+    shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact_message_id().await;
+}
+
+#[tokio::test]
+async fn v2_sessions_lifecycle_suite_2() {
+    refresh_context_invalidates_agents_md_and_checks_unknown_session().await;
+    delete_session_finishes_when_the_stored_parent_points_to_itself().await;
+    ephemeral_watched_reconnected_unclaimed_and_scratch_preservation().await;
+    ephemeral_used_non_ephemeral_and_child_sessions_are_never_reaped().await;
+}
+
+#[tokio::test]
+async fn v2_sessions_lifecycle_suite_3() {
+    a_used_temp_chat_is_dropped_once_unwatched_and_registers_no_project().await;
+    temp_chat_watches_are_excluded_during_reaping().await;
+    opening_an_empty_mcp_lease_clears_the_previous_editors_tools().await;
+    ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewatched().await;
+}
+
+#[tokio::test]
+async fn v2_sessions_lifecycle_suite_4() {
+    revert_hides_turns_restores_files_commits_and_maps_errors().await;
+    fork_copies_head_or_cut_preserves_metadata_and_maps_errors().await;
+    restart_prestart_cancel_failure_and_chained_restore().await;
+    undo_after_interruption_drops_pending_restore().await;
 }

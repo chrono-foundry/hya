@@ -62,7 +62,6 @@ fn allow_all_rules() -> Vec<Rule> {
 // 1. Seven standard primitives & prompt alignment
 // ---------------------------------------------------------------------------
 
-#[test]
 fn builtin_exposes_all_seven_standard_primitives_with_expected_policies() {
     let tools = kernel::tools::builtin();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
@@ -96,7 +95,6 @@ fn builtin_exposes_all_seven_standard_primitives_with_expected_policies() {
 // 2. Standard pure-Rust grep: regex, literal, .gitignore, glob, context, caps
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
 async fn grep_regex_literal_gitignore_glob_context_and_zero_hashline() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -208,7 +206,6 @@ async fn grep_regex_literal_gitignore_glob_context_and_zero_hashline() {
     );
 }
 
-#[tokio::test]
 async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -373,7 +370,6 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
 async fn grep_authorizes_each_file_before_counting_or_rendering() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -474,7 +470,6 @@ async fn grep_authorizes_each_file_before_counting_or_rendering() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
 async fn grep_skips_external_ignore_symlinks_and_nonregular_sources() {
     use std::os::unix::ffi::OsStrExt as _;
     let dir = tempfile::tempdir().unwrap();
@@ -509,7 +504,6 @@ async fn grep_skips_external_ignore_symlinks_and_nonregular_sources() {
     assert_eq!(result["total"], 1);
 }
 
-#[tokio::test]
 async fn grep_bounds_ignore_sources_even_when_they_contain_only_comments() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -532,7 +526,6 @@ async fn grep_bounds_ignore_sources_even_when_they_contain_only_comments() {
     }
 }
 
-#[tokio::test]
 async fn grep_keeps_oversized_line_warning_after_match_limit() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -558,7 +551,6 @@ async fn grep_keeps_oversized_line_warning_after_match_limit() {
     );
 }
 
-#[tokio::test]
 async fn grep_limit_keeps_component_order_and_stops_after_lookahead() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -599,7 +591,6 @@ async fn grep_limit_keeps_component_order_and_stops_after_lookahead() {
     assert!(limited["metadata"].get("warnings").is_none());
 }
 
-#[tokio::test]
 async fn grep_compiled_filters_preserve_directory_and_anchored_rules() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -640,7 +631,6 @@ async fn grep_compiled_filters_preserve_directory_and_anchored_rules() {
     }
 }
 
-#[tokio::test]
 async fn grep_preserves_line_boundaries_lossy_matching_and_context() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -716,7 +706,6 @@ async fn grep_preserves_line_boundaries_lossy_matching_and_context() {
     );
 }
 
-#[tokio::test]
 async fn grep_keeps_lf_based_display_after_lone_cr() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -742,7 +731,6 @@ async fn grep_keeps_lf_based_display_after_lone_cr() {
     );
 }
 
-#[tokio::test]
 async fn grep_warns_about_oversized_lines_even_in_no_match_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -776,7 +764,6 @@ async fn grep_warns_about_oversized_lines_even_in_no_match_files() {
 // 3. Upgraded read, write, edit, bash: permissions, ProjectScope, output caps
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
 async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -932,7 +919,6 @@ async fn read_write_edit_bash_enforce_permissions_scope_and_coding_caps() {
     assert!(dir_res["output"].as_str().unwrap().contains("huge.txt"));
 }
 
-#[tokio::test]
 async fn read_large_text_counts_all_lines_and_validates_the_unselected_tail() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -979,7 +965,6 @@ async fn read_large_text_counts_all_lines_and_validates_the_unselected_tail() {
     assert_eq!(error.to_string(), "stream did not contain valid UTF-8");
 }
 
-#[tokio::test]
 async fn read_preserves_valid_utf8_with_nul_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1010,7 +995,6 @@ async fn read_preserves_valid_utf8_with_nul_bytes() {
     assert_eq!(page["metadata"]["totalLines"], 2);
 }
 
-#[tokio::test]
 async fn read_directory_sorts_and_pages_with_directory_suffixes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1046,7 +1030,6 @@ async fn read_directory_sorts_and_pages_with_directory_suffixes() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
 async fn bash_budgeted_completion_follows_shell_exit() {
     use std::time::Duration;
 
@@ -1088,7 +1071,6 @@ async fn bash_budgeted_completion_follows_shell_exit() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
 async fn bash_budget_cap_stops_a_descendant_that_closed_its_fds() {
     use std::time::{Duration, Instant};
 
@@ -1154,7 +1136,6 @@ async fn bash_budget_cap_stops_a_descendant_that_closed_its_fds() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
 async fn bash_spill_preserves_all_bytes_and_reports_the_head_and_tail() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1261,7 +1242,6 @@ impl DynamicUriHandler for MemorySchemeHandler {
     }
 }
 
-#[tokio::test]
 async fn handle_router_supports_internal_handles_and_custom_uri_schema_handlers() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1463,7 +1443,6 @@ impl Tool for FakeOverrideTool {
     }
 }
 
-#[test]
 fn tool_registry_forbids_registering_or_aliasing_todo_and_rewrite() {
     assert!(kernel::tools::is_reserved("todo"));
     assert!(kernel::tools::is_reserved("rewrite"));
@@ -1494,4 +1473,46 @@ fn tool_registry_forbids_registering_or_aliasing_todo_and_rewrite() {
     }
     assert!(registry.get("todo").is_none());
     assert!(registry.get("rewrite").is_none());
+}
+
+// Consolidated scenario suites.
+#[test]
+fn standard_tools_suite_1() {
+    builtin_exposes_all_seven_standard_primitives_with_expected_policies();
+    tool_registry_forbids_registering_or_aliasing_todo_and_rewrite();
+}
+
+#[tokio::test]
+async fn standard_tools_suite_2() {
+    grep_regex_literal_gitignore_glob_context_and_zero_hashline().await;
+    grep_enforces_limit_output_cap_permissions_and_project_scope().await;
+    grep_authorizes_each_file_before_counting_or_rendering().await;
+    grep_skips_external_ignore_symlinks_and_nonregular_sources().await;
+    grep_bounds_ignore_sources_even_when_they_contain_only_comments().await;
+}
+
+#[tokio::test]
+async fn standard_tools_suite_3() {
+    grep_keeps_oversized_line_warning_after_match_limit().await;
+    grep_limit_keeps_component_order_and_stops_after_lookahead().await;
+    grep_compiled_filters_preserve_directory_and_anchored_rules().await;
+    grep_preserves_line_boundaries_lossy_matching_and_context().await;
+    grep_keeps_lf_based_display_after_lone_cr().await;
+}
+
+#[tokio::test]
+async fn standard_tools_suite_4() {
+    grep_warns_about_oversized_lines_even_in_no_match_files().await;
+    read_write_edit_bash_enforce_permissions_scope_and_coding_caps().await;
+    read_large_text_counts_all_lines_and_validates_the_unselected_tail().await;
+    read_preserves_valid_utf8_with_nul_bytes().await;
+    read_directory_sorts_and_pages_with_directory_suffixes().await;
+}
+
+#[tokio::test]
+async fn standard_tools_suite_5() {
+    bash_budgeted_completion_follows_shell_exit().await;
+    bash_budget_cap_stops_a_descendant_that_closed_its_fds().await;
+    bash_spill_preserves_all_bytes_and_reports_the_head_and_tail().await;
+    handle_router_supports_internal_handles_and_custom_uri_schema_handlers().await;
 }

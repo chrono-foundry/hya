@@ -704,7 +704,7 @@ async fn dynamically_loaded_cpp_exception_is_reported_without_unwinding() {
             "-I",
         ])
         .arg(root.join("../hya-native-v3-wire/include"))
-        .arg(root.join("../hya-backend/tests/fixtures/v3_exception.cc"))
+        .arg(root.join("tests/fixtures/v3_exception.cc"))
         .arg("-o")
         .arg(&library)
         .output()

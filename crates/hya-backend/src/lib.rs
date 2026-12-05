@@ -1,14 +1,6 @@
-//! `hya` — the unified command-line entry point and the workspace's primary
-//! shipped executable (built from the `hya-backend` package). Bare `hya` on a
-//! terminal starts the Bun TUI and WebUI against the database's daemon;
-//! `hya attach` connects to an existing or remote backend; subcommands select
-//! headless, server, relay, auth, provider, model, session, agent, bundle,
-//! doctor, update, completions, and bundle-contributed areas.
-
-// hyper's upgradeable connection futures exceed the default trait-solver depth on nightly.
+//! `hya` — the unified command-line entry point and backend library.
 #![recursion_limit = "256"]
 
-// Lets code shared between the library and its integration tests name `hya_backend::`.
 extern crate self as hya_backend;
 
 pub mod app;
@@ -21,7 +13,6 @@ pub mod engine;
 pub mod plugin;
 pub mod provider;
 #[cfg(test)]
-#[allow(dead_code)]
 #[path = "../../hya-e2e/src/provider_test_support.rs"]
 pub(crate) mod provider_test_support;
 pub mod relay_net;
@@ -32,713 +23,145 @@ pub mod tool_loader;
 pub mod version;
 
 mod acp;
-mod agent_cmd;
-mod auth_cmd;
-mod bridge;
+mod admin;
 mod bundle_cli;
 mod cli_args;
-mod completions_cmd;
-mod config_cmd;
 mod daemon;
-mod db_lock;
-mod db_writer;
-mod doctor_cmd;
-mod exec_stream;
 mod frontend;
-mod models_cmd;
-mod permissions_cmd;
-mod profile_cmd;
-mod prompt;
-mod provider_cmd;
-mod proxy_cmd;
-mod relay_doctor;
-mod release_install;
-mod routed;
-mod serve;
-mod serve_relay;
-mod sessions_cmd;
-mod startup;
-mod stop_signals;
+mod headless;
+mod relay;
 #[cfg(test)]
 mod test_alloc;
-mod update_cmd;
+mod update;
 
-use std::io::{Read as _, Write as _};
+use std::io::IsTerminal as _;
+use std::path::PathBuf;
 
-use crate::app::{config, open_store, prepare_driver, resolve_runtime, run_headless_lead};
-use crate::engine::render_transcript;
-use crate::store::SessionStore;
-use anyhow::Context as _;
-use hya_native_v3_wire::domain::SessionId;
-use tokio_util::sync::CancellationToken;
-
+use anyhow::{Context as _, Result, ensure};
 use cli_args::{
     AttachTarget, Cli, Command, DEFAULT_WEB_PORT, ExecArgs, FlagCaps, RelayCommand, ServerCommand,
-    validate_flag_caps,
+    command_caps, validate_flag_caps,
 };
-use stop_signals::{StopSignals, exit_if_stopped, run_until_stopped, start_headless_with_signals};
 
-/// Resolve `--db`: an explicit path (including `""` / `:memory:`) is kept as
-/// given; omitted defaults uniformly to `$XDG_STATE_HOME/hya/sessions.db`.
-fn resolve_default_db(cli_db: Option<&str>) -> String {
-    if let Some(db) = cli_db {
-        return db.to_string();
-    }
-    state_dir()
-        .join("sessions.db")
-        .to_string_lossy()
-        .into_owned()
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __cli_jobj {
+    ($($k:literal : $v:expr),* $(,)?) => {{
+        let mut m = serde_json::Map::new();
+        $(m.insert($k.into(), serde_json::json!($v));)*
+        serde_json::Value::Object(m)
+    }};
+}
+pub(crate) use __cli_jobj as jobj;
+
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
-/// `db` as an absolute path (relative to the working directory), so a
-/// daemon, its clients, and `hya server stop` name the same file wherever they
-/// run. In-memory stores and SQLite URIs are returned unchanged.
-fn absolute_db(db: String) -> String {
-    if db.is_empty() || db == ":memory:" || db.starts_with("file:") || db.starts_with("sqlite:") {
-        return db;
-    }
-    std::path::absolute(&db).map_or(db, |path| path.to_string_lossy().into_owned())
-}
-
-/// The Hya state root, created if missing. The default database and launcher
-/// log live here. Use a cwd-relative directory when no root can be resolved.
-fn state_dir() -> std::path::PathBuf {
-    let dir = crate::version::paths::state_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from(".local/state/hya"));
+pub(crate) fn state_dir() -> PathBuf {
+    let dir =
+        crate::version::paths::state_dir().unwrap_or_else(|| PathBuf::from(".local/state/hya"));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExecOutput {
-    Transcript,
-    Json,
-    TreeJson,
-}
-
-fn read_prompt_arg(mut prompt: String) -> anyhow::Result<String> {
-    if prompt == "-" {
-        prompt.clear();
-        std::io::stdin()
-            .read_to_string(&mut prompt)
-            .context("read the exec prompt from stdin as UTF-8")?;
-        if prompt.ends_with('\n') {
-            prompt.pop();
-        }
-        anyhow::ensure!(!prompt.is_empty(), "empty exec prompt on stdin");
-    }
-    Ok(prompt)
-}
-
-async fn resolve_continue_session(store: &SessionStore) -> anyhow::Result<SessionId> {
-    let cwd = std::env::current_dir()
-        .context("resolve current directory")?
-        .to_string_lossy()
-        .into_owned();
-    let mut sessions = store.list_sessions().await.context("list sessions")?;
-    sessions.sort_by_key(|a| std::cmp::Reverse(a.started_millis));
-    let mut fallback: Option<SessionId> = None;
-    for row in sessions {
-        let proj = store.read_projection_shared(row.session).await?;
-        if proj.session.parent.is_some() || proj.session.archived_at_millis().is_some() {
-            continue;
-        }
-        if proj.session.workdir.as_deref() == Some(cwd.as_str()) {
-            return Ok(row.session);
-        }
-        if fallback.is_none() {
-            fallback = Some(row.session);
-        }
-    }
-    fallback.ok_or_else(|| anyhow::anyhow!("no active session found to --continue"))
-}
-
-/// One `hya exec` or `hya -p` run.
-struct ExecRun {
-    prompt: String,
-    output: ExecOutput,
-    time_budget: Option<u64>,
-    trust_override: bool,
-    session: Option<String>,
-    continue_session: bool,
-}
-
-/// `hya exec` on `db`, respecting the database lock ([`db_writer`]).
-async fn exec_entry(run: ExecRun, db: &str, flags: startup::RunFlags) -> anyhow::Result<()> {
-    match db_writer::claim_or_memory(db, "exec").await? {
-        db_writer::Writer::Server(server) => {
-            let refusal = [
-                (
-                    run.trust_override,
-                    "--trust is local to the process that runs the session",
-                ),
-                (
-                    run.output == ExecOutput::TreeJson,
-                    "--include-subagents requires an in-process JSON stream",
-                ),
-                (
-                    flags.runtime.bare,
-                    "--bare cannot apply to a running server (it loaded its own bundle profile)",
-                ),
-                (
-                    flags.runtime.bundles.is_some(),
-                    "--bundles cannot apply to a running server (it loaded its own bundle profile)",
-                ),
-                (
-                    flags.runtime.pure,
-                    "--pure cannot apply to a running server (it loaded its own context)",
-                ),
-                (
-                    run.time_budget.is_some(),
-                    "--time-budget cannot apply to a running server (its clock is not this run's)",
-                ),
-            ];
-            if let Some((_, reason)) = refusal.into_iter().find(|(refused, _)| *refused) {
-                db_writer::exit_unroutable("exec", db, &server, reason);
-            }
-            routed::exec(
-                &server.url,
-                routed::ExecRequest {
-                    prompt: run.prompt,
-                    model: flags.model,
-                    yolo: flags.yolo,
-                    json: run.output == ExecOutput::Json,
-                    session: run.session,
-                    continue_session: run.continue_session,
-                },
-            )
-            .await
-        }
-        db_writer::Writer::Direct(store) => {
-            let existing = if let Some(id) = run.session {
-                Some(id.parse::<SessionId>().context("parse --session id")?)
-            } else if run.continue_session {
-                Some(resolve_continue_session(&store).await?)
-            } else {
-                None
-            };
-            cmd_exec(
-                run.prompt,
-                store,
-                flags,
-                run.output,
-                run.time_budget,
-                existing,
-            )
-            .await
-        }
-    }
-}
-
-async fn cmd_exec(
-    prompt: String,
-    store: SessionStore,
-    flags: startup::RunFlags,
-    output: ExecOutput,
-    time_budget: Option<u64>,
-    existing_session: Option<SessionId>,
-) -> anyhow::Result<()> {
-    let mut signals = StopSignals::install()?;
-    if let Some(seconds) = time_budget {
-        crate::tool::deadline::install(std::time::Duration::from_secs(seconds));
-    }
-    let exit_store = store.clone();
-    let mut headless =
-        start_headless_with_signals(&mut signals, store, flags, existing_session).await?;
-    let body_result: anyhow::Result<(
-        anyhow::Result<hya_native_v3_wire::domain::FinishReason>,
-        Option<stop_signals::StopSignal>,
-    )> = async {
-        let engine = headless.built.engine();
-        let session = headless.session;
-        let agent = &headless.agent;
-        let built = &mut headless.built;
-        let mut json_printer = (output != ExecOutput::Transcript).then(|| {
-            let scope = if output == ExecOutput::TreeJson {
-                exec_stream::StreamScope::tree(session, engine.store().clone())
-            } else {
-                exec_stream::StreamScope::Single(session)
-            };
-            let replay_scope = scope.clone();
-            let final_scope = scope.clone();
-            let rx = engine.bus().subscribe();
-            let engine_for_stream = engine.clone();
-            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-            let task = tokio::spawn(async move {
-                exec_stream::stream_until_done(
-                    rx,
-                    scope,
-                    done_rx,
-                    |pass| replay_scope.replay(engine_for_stream.store(), pass),
-                    std::io::stdout(),
-                )
-                .await
-            });
-            (task, done_tx, final_scope)
-        });
-        let cancel = CancellationToken::new();
-        let (turn, stop) = run_until_stopped(
-            built,
-            &mut signals,
-            &cancel,
-            run_headless_lead(&engine, session, agent, cancel.clone(), prompt),
-        )
-        .await;
-        let stop_seen = stop.is_some();
-        signals
-            .drain_background_jobs_on_exit(&exit_store, stop_seen)
-            .await;
-        if !stop_seen {
-            signals
-                .finish_with_store_report(
-                    &exit_store,
-                    false,
-                    built.drain(if turn.is_err() {
-                        hya_native_v3_wire::domain::FinishCause::LeaderFailed
-                    } else {
-                        hya_native_v3_wire::domain::FinishCause::Shutdown
-                    }),
-                )
-                .await;
-        }
-        if let Some((task, done_tx, final_scope)) = json_printer.take() {
-            let store_for_replay = engine.store().clone();
-            signals
-                .finish_with_store_report(&exit_store, stop_seen, async move {
-                    let _ = done_tx.send(());
-                    let printer = task
-                        .await
-                        .map_err(|e| anyhow::anyhow!("json stream task failed: {e}"))?
-                        .context("stream json envelopes")?;
-                    exec_stream::finish_json_stream(
-                        printer,
-                        || final_scope.replay(&store_for_replay, exec_stream::ReplayPass::Lag),
-                        std::io::stderr(),
-                    )
-                    .await
-                    .context("finish json stream")
-                })
-                .await?;
-        } else if turn.is_ok() {
-            let projection = signals
-                .finish_with_store_report(
-                    &exit_store,
-                    stop_seen,
-                    engine.read_projection_shared(session),
-                )
-                .await
-                .context("read projection")?;
-            print!("{}", render_transcript(&projection));
-            let _ = std::io::stdout().flush();
-        }
-        Ok((turn, stop))
-    }
-    .await;
-    let already_stopped = body_result
-        .as_ref()
-        .ok()
-        .is_some_and(|(_, stop)| stop.is_some());
-    let shutdown_res = signals
-        .finish_with_store_report(&exit_store, already_stopped, headless.shutdown())
-        .await;
-    signals
-        .drain_background_jobs_on_exit(&exit_store, already_stopped)
-        .await;
-    let (turn, stop) = body_result?;
-    shutdown_res?;
-    exit_if_stopped(stop);
-    turn?;
-    Ok(())
-}
-
-/// Run a bundle driver headlessly in an in-memory store and print its report.
-async fn cmd_driver(
-    driver: &str,
-    args: serde_json::Value,
-    flags: startup::RunFlags,
-) -> anyhow::Result<()> {
-    let mut signals = StopSignals::install()?;
-    let headless =
-        start_headless_with_signals(&mut signals, open_store("").await?, flags, None).await?;
-    let (report, stop) = headless
-        .run(async move |headless| {
-            let cancel = CancellationToken::new();
-            let request = crate::tool::host_runtime::DriverRequest {
-                session: headless.session,
-                agent: Some(headless.agent.name.clone()),
-                model: Some(headless.agent.model.clone()),
-                workdir: headless.agent.workdir.clone(),
-                args,
-            };
-            let work = prepare_driver(&headless.built, driver, request, cancel.clone())?;
-            let (report, stop) =
-                run_until_stopped(&headless.built, &mut signals, &cancel, work).await;
-            Ok((report, stop))
-        })
-        .await?;
-    exit_if_stopped(stop);
-    let report = report.with_context(|| format!("run driver {driver}"))?;
-    finish_driver_report(&report);
-    Ok(())
-}
-
-/// A `database: true` or `database: read` api route.
-async fn cmd_database_api(
-    cli: &Cli,
-    bundle: &str,
-    api: &str,
-    database: &bundle_cli::Database,
-    args: serde_json::Value,
-    flags: startup::RunFlags,
-) -> anyhow::Result<()> {
-    let db_path = resolve_default_db(cli.db.as_deref());
-    crate::store::validate_database_arg(&db_path)?;
-    let command = database.command.as_str();
-    if database.read {
-        let (cwd, project_roots) = read_scope_roots(&db_path).await?;
-        let body = serde_json::json!({ "args": args, "cwd": cwd.to_string_lossy() });
-        if let Some(reply) = crate::app::invoke_read_only_bundle_api_for(
-            bundle,
-            api,
-            body,
-            cwd,
-            project_roots,
-            flags.runtime.bare,
-            flags.runtime.bundles.as_deref(),
-            flags.runtime.pure,
-        )
-        .await?
-        {
-            return print_api_report(bundle, api, reply.body);
-        }
-        let store = read_scope_store(&db_path).await?;
-        return cmd_bundle_api(bundle, api, args, store, None, command, flags, true).await;
-    }
-    let session = database
-        .session(&args)
-        .map(|id| {
-            id.parse::<SessionId>()
-                .with_context(|| format!("parse {command} Session id"))
-        })
-        .transpose()?;
-    let claimed = if session.is_some() {
-        db_writer::claim(&db_path, command).await?
-    } else {
-        db_writer::claim_or_memory(&db_path, command).await?
-    };
-    match claimed {
-        db_writer::Writer::Server(server) => {
-            if cli.trust.is_some() {
-                db_writer::exit_unroutable(
-                    command,
-                    &db_path,
-                    &server,
-                    "--trust is local to the process that runs the session",
-                );
-            }
-            if let Some(reason) = database.refusal(&args, cli) {
-                db_writer::exit_unroutable(command, &db_path, &server, reason);
-            }
-            let reply = routed::bundle_api(
-                &server.url,
-                routed::BundleApiRequest {
-                    bundle,
-                    api,
-                    session,
-                    model: flags.model,
-                    args,
-                },
-            )
-            .await?;
-            print_api_report(bundle, api, reply)
-        }
-        db_writer::Writer::Direct(store) => {
-            cmd_bundle_api(bundle, api, args, store, session, command, flags, false).await
-        }
-    }
-}
-
-async fn read_scope_roots(
-    db: &str,
-) -> anyhow::Result<(std::path::PathBuf, Vec<std::path::PathBuf>)> {
-    let cwd = std::env::current_dir().context("resolve current directory")?;
-    let project = read_scope_project(db, &cwd).await?;
-    let roots = match project {
-        Some(project) if !project.roots.is_empty() => project
-            .roots
-            .into_iter()
-            .map(std::path::PathBuf::from)
-            .collect(),
-        _ => vec![cwd.clone()],
-    };
-    Ok((cwd, roots))
-}
-
-async fn read_scope_store(db: &str) -> anyhow::Result<SessionStore> {
-    let cwd = std::env::current_dir().context("resolve current directory")?;
-    let project = read_scope_project(db, &cwd).await?;
-    let store = open_store("").await?;
-    match project {
-        Some(project) => {
-            store.create_project(&project.name, &project.roots).await?;
-        }
-        None => {
-            store
-                .ensure_project_for_path(&cwd.to_string_lossy())
-                .await?;
-        }
-    }
-    Ok(store)
-}
-
-async fn read_scope_project(
-    db: &str,
-    cwd: &std::path::Path,
-) -> anyhow::Result<Option<crate::store::Project>> {
-    if db.is_empty() || !std::path::Path::new(db).try_exists()? {
-        return Ok(None);
-    }
-    let store = SessionStore::connect_read_only(db)
-        .await
-        .with_context(|| format!("open existing database read-only at {db}"))?;
-    Ok(crate::engine::catalog_scope::resolve_project(&store, cwd).await?)
-}
-
-/// Call a bundle's BundleApi endpoint `api` headlessly on `store` with
-/// `{"args": …, "cwd": …}` and print the reply's `{stdout, stderr,
-/// exit_code}`. A Session-scope endpoint gets `session` (`<command> Session …
-/// was not found` when missing) or a new session, deleted again when the call
-/// fails without writing to it; a Global one none.
-/// `offline` composes [`startup::HeadlessRuntime::start_offline`].
-#[allow(clippy::too_many_arguments)]
-async fn cmd_bundle_api(
-    bundle: &str,
-    api: &str,
-    args: serde_json::Value,
-    store: SessionStore,
-    session: Option<SessionId>,
-    command: &str,
-    flags: startup::RunFlags,
-    offline: bool,
-) -> anyhow::Result<()> {
-    let cwd = std::env::current_dir().context("resolve current directory")?;
-    let body = serde_json::json!({ "args": args, "cwd": cwd.to_string_lossy() });
-    let exit_store = store.clone();
-    let mut signals = StopSignals::install()?;
-    let started = async {
-        let mut runtime = if offline {
-            startup::HeadlessRuntime::start_offline(store, flags).await?
-        } else {
-            startup::HeadlessRuntime::start(store, flags).await?
-        };
-        let prepared = async {
-            let endpoint = runtime
-                .built
-                .engine()
-                .bundle_apis()
-                .await
-                .into_iter()
-                .find(|published| published.bundle == bundle)
-                .and_then(|published| {
-                    published
-                        .apis
-                        .into_iter()
-                        .find(|endpoint| endpoint.id == api)
-                })
-                .with_context(|| format!("bundle `{bundle}` serves no API endpoint `{api}`"))?;
-            let (session, created) = match endpoint.scope {
-                crate::engine::ApiScope::Session => {
-                    let opened = runtime.open_session(session, command).await?;
-                    let created = match session {
-                        Some(_) => None,
-                        None => {
-                            let engine = runtime.built.engine();
-                            let projection = engine.read_projection_shared(opened).await?;
-                            Some((opened, projection.last_seq))
-                        }
-                    };
-                    (Some(opened), created)
-                }
-                crate::engine::ApiScope::Global => (None, None),
-            };
-            let call = crate::engine::BundleApiCall {
-                bundle: bundle.to_string(),
-                method: endpoint.method,
-                session,
-                path: endpoint.path.as_str().to_string(),
-                query: Default::default(),
-                body,
-            };
-            Ok::<_, anyhow::Error>((call, created))
-        }
-        .await;
-        match prepared {
-            Ok((call, created)) => Ok((runtime, call, created)),
-            Err(error) => {
-                runtime.shutdown().await?;
-                Err(error)
-            }
-        }
-    };
-    let (mut runtime, call, created) = tokio::select! {
-        started = started => started?,
-        stop = signals.recv() => {
-            eprintln!("hya: stopping — draining store before exit");
-            signals.drain_store_on_exit(&exit_store, true).await;
-            crate::tool::deadline::shutdown_background_jobs().await;
-            stop_signals::exit_stopped(stop);
-        }
-    };
-    let engine = runtime.built.engine();
-    let cancel = CancellationToken::new();
-    let (reply, stop) = run_until_stopped(
-        &runtime.built,
-        &mut signals,
-        &cancel,
-        engine.invoke_bundle_api(call),
+pub(crate) fn resolve_default_db(cli_db: Option<&str>) -> String {
+    cli_db.map_or_else(
+        || {
+            state_dir()
+                .join("sessions.db")
+                .to_string_lossy()
+                .into_owned()
+        },
+        str::to_owned,
     )
-    .await;
-    let unused = match created {
-        Some((session, created_at))
-            if stop.is_none()
-                && reply
-                    .as_ref()
-                    .map_or(true, |reply| reply.body["exit_code"].as_i64() != Some(0)) =>
-        {
-            let projection = engine.read_projection_shared(session).await;
-            projection.map(|projection| (projection.last_seq == created_at).then_some(session))
-        }
-        _ => Ok(None),
+}
+
+pub(crate) fn absolute_db(db: String) -> String {
+    if db.is_empty() || db == ":memory:" || db.starts_with("file:") || db.starts_with("sqlite:") {
+        return db;
+    }
+    std::path::absolute(&db).map_or(db, |p| p.to_string_lossy().into_owned())
+}
+
+fn print_abi_info(json: bool) -> Result<()> {
+    let revs = crate::tool_loader::ABI_V3_REVISIONS;
+    let ifaces: std::collections::BTreeMap<_, _> =
+        revs.iter().map(|(n, id, _)| (*n, *id)).collect();
+    let revmap: std::collections::BTreeMap<_, _> = revs.iter().map(|(n, _, r)| (*n, *r)).collect();
+    let mut info = jobj! {
+        "hya_version": crate::version::VERSION, "target": crate::version::TARGET,
+        "abi_major": crate::tool_loader::ABI_VERSION_V3, "abi_semver": crate::version::ABI_VERSION,
+        "interfaces": ifaces, "revisions": revmap,
     };
-    signals
-        .finish_with_store_report(&exit_store, stop.is_some(), runtime.shutdown())
-        .await?;
-    exit_if_stopped(stop);
-    if let Some(session) = unused? {
-        exit_store
-            .delete_session(session)
-            .await
-            .context("delete the session the failed call left unused")?;
-    }
-    let reply = reply.map_err(|error| anyhow::anyhow!("{bundle} {api}: {error}"))?;
-    print_api_report(bundle, api, reply.body)
-}
-
-fn finish_driver_report(report: &crate::tool::host_runtime::DriverReport) {
-    print!("{}", report.stdout);
-    eprint!("{}", report.stderr);
-    let _ = std::io::stdout().flush();
-    if report.exit_code != 0 {
-        std::process::exit(report.exit_code);
-    }
-}
-
-fn print_api_report(bundle: &str, api: &str, body: serde_json::Value) -> anyhow::Result<()> {
-    let report: crate::tool::host_runtime::DriverReport = serde_json::from_value(body)
-        .with_context(|| format!("{bundle} {api} replied without stdout/stderr/exit_code"))?;
-    finish_driver_report(&report);
-    Ok(())
-}
-
-fn print_abi_info(json: bool) -> anyhow::Result<()> {
-    let info = serde_json::json!({
-        "hya_version": crate::version::VERSION,
-        "target": crate::version::TARGET,
-        "abi_major": crate::tool_loader::ABI_VERSION_V3,
-        "interfaces": crate::tool_loader::ABI_V3_REVISIONS
-            .iter().map(|(name, id, _)| (name, id)).collect::<std::collections::BTreeMap<_, _>>(),
-        "revisions": crate::tool_loader::ABI_V3_REVISIONS
-            .iter().map(|(name, _, revision)| (name, revision)).collect::<std::collections::BTreeMap<_, _>>(),
-        "abi_semver": crate::version::ABI_VERSION,
-    });
     let ledger: hya_native_v3_wire::lifecycle::Ledger =
-        serde_json::from_str(hya_native_v3_wire::lifecycle::LEDGER)
-            .context("parse embedded Native ABI v3 lifecycle ledger")?;
-    let host_minor = semver::Version::parse(crate::version::VERSION)?.minor;
-    let row = |name: &str,
-               id,
-               revision,
-               lifecycle: hya_native_v3_wire::lifecycle::Lifecycle<'_>,
-               inherited_retirement| {
-        serde_json::json!({
-            "name": name,
-            "id": id,
-            "revision": revision,
-            "introduced_in": lifecycle.introduced_in,
-            "deprecated_in": lifecycle.deprecated_in,
-            "remove_after": lifecycle.remove_after,
-            "status": if inherited_retirement { "retired" } else { lifecycle.status(host_minor) },
-        })
+        serde_json::from_str(hya_native_v3_wire::lifecycle::LEDGER)?;
+    let minor = semver::Version::parse(crate::version::VERSION)?.minor;
+    let mk = |name: &str,
+              id: u32,
+              rev: u32,
+              lc: hya_native_v3_wire::lifecycle::Lifecycle<'_>,
+              ret: bool| {
+        let st = if ret { "retired" } else { lc.status(minor) };
+        jobj! { "name": name, "id": id, "revision": rev, "introduced_in": lc.introduced_in, "deprecated_in": lc.deprecated_in, "remove_after": lc.remove_after, "status": st }
     };
-
     let table: Vec<_> = ledger
         .interfaces
         .iter()
-        .map(|interface| {
-            let mut entry = row(
-                &interface.name,
-                interface.id,
-                interface.revision,
-                interface.lifecycle(),
-                false,
-            );
-            entry["methods"] = interface
+        .map(|i| {
+            let mut e = mk(&i.name, i.id, i.revision, i.lifecycle(), false);
+            e["methods"] = i
                 .methods
                 .iter()
-                .map(|method| {
-                    row(
-                        &method.name,
-                        method.id,
-                        method.revision,
-                        method.lifecycle(),
-                        interface.retired,
-                    )
-                })
+                .map(|m| mk(&m.name, m.id, m.revision, m.lifecycle(), i.retired))
                 .collect();
-            entry
+            e
         })
         .collect();
     if json {
-        let mut info = info;
         info["interface_table"] = serde_json::Value::Array(table);
-        println!("{}", serde_json::to_string_pretty(&info)?);
-        return Ok(());
+        return admin::print_json(&info);
     }
-    if let Some(fields) = info.as_object() {
-        for (key, value) in fields {
-            println!("{key}={}", value.as_str().unwrap_or(&value.to_string()));
-        }
+    for (k, v) in info.as_object().into_iter().flatten() {
+        println!("{k}={}", v.as_str().unwrap_or(&v.to_string()));
     }
     println!("\nID   REV  INTRODUCED  DEPRECATED  REMOVE AFTER  STATUS      INTERFACE / METHOD");
-    let print_row = |row: &serde_json::Value, indent: &str| {
-        let text = |key: &str| row[key].as_str().unwrap_or("-").to_owned();
+    let show = |r: &serde_json::Value, ind: &str| {
+        let t = |k: &str| r[k].as_str().unwrap_or("-");
         println!(
-            "{:<4} {:<4} {:<11} {:<11} {:<13} {:<11} {indent}{}",
-            row["id"].to_string(),
-            row["revision"].to_string(),
-            text("introduced_in"),
-            text("deprecated_in"),
-            text("remove_after"),
-            text("status"),
-            text("name"),
+            "{:<4} {:<4} {:<11} {:<11} {:<13} {:<11} {ind}{}",
+            r["id"],
+            r["revision"],
+            t("introduced_in"),
+            t("deprecated_in"),
+            t("remove_after"),
+            t("status"),
+            t("name")
         );
     };
-    for interface in &table {
-        print_row(interface, "");
-        for method in interface["methods"].as_array().into_iter().flatten() {
-            print_row(method, "  ");
+    for i in &table {
+        show(i, "");
+        for m in i["methods"].as_array().into_iter().flatten() {
+            show(m, "  ");
         }
     }
     Ok(())
 }
+
+fn build_rt(multi: bool) -> Result<tokio::runtime::Runtime> {
+    let mut b = if multi {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    b.enable_all().build().context("build the Tokio runtime")
+}
+
 /// Runs the `hya` command line; the binary's `main` only calls this.
-pub fn cli_main() -> anyhow::Result<()> {
-    // glibc raises its mmap threshold to the size of each large block freed (up
-    // to 32 MiB), so the multi-megabyte buffers of bundle verification then
-    // come from arenas and stay resident as fragmentation for the process
-    // lifetime. A fixed threshold keeps bundle-sized blocks out of the arenas.
+pub fn cli_main() -> Result<()> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: no other thread exists yet; the parameter takes a byte count.
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 4 << 20);
     }
@@ -746,11 +169,11 @@ pub fn cli_main() -> anyhow::Result<()> {
     match bundle_cli::parse_core(&argv)? {
         Ok(cli) => run(cli, None),
         Err(scan) => {
-            let runtime = build_current_thread_runtime()?;
-            match runtime.block_on(bundle_cli::parse_bundled(argv, scan))? {
+            let rt = build_rt(false)?;
+            match rt.block_on(bundle_cli::parse_bundled(argv, scan))? {
                 bundle_cli::Parsed::Core(cli) => {
-                    let reused = uses_current_thread_runtime(&cli).then_some(runtime);
-                    run(cli, reused)
+                    let single = cli.print.is_none() && uses_single_rt(&cli);
+                    run(cli, single.then_some(rt))
                 }
                 bundle_cli::Parsed::Bundle {
                     cli,
@@ -758,32 +181,17 @@ pub fn cli_main() -> anyhow::Result<()> {
                     args,
                     label,
                 } => {
-                    drop(runtime);
-                    build_runtime()?.block_on(run_bundle_command(cli, route, args, &label))
+                    drop(rt);
+                    build_rt(true)?.block_on(run_bundle_command(cli, route, args, &label))
                 }
             }
         }
     }
 }
 
-fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("build the Tokio runtime")
-}
-
-fn build_current_thread_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("build the single-threaded Tokio runtime")
-}
-
-fn uses_current_thread_runtime(cli: &Cli) -> bool {
-    if cli.print.is_some() {
-        return false;
-    }
+fn uses_single_rt(cli: &Cli) -> bool {
+    use ServerCommand::{Logs, Restart, Start, Status, Stop};
+    use bundle_tooling::cli::BundleCommand::List;
     matches!(
         &cli.command,
         None | Some(
@@ -793,57 +201,20 @@ fn uses_current_thread_runtime(cli: &Cli) -> bool {
                 | Command::Auth { .. }
                 | Command::Provider { .. }
                 | Command::Bundle {
-                    command: bundle_tooling::cli::BundleCommand::List { .. }
+                    command: List { .. }
                 }
                 | Command::Server {
-                    action: cli_args::ServerCommand::Start { .. }
-                        | cli_args::ServerCommand::Stop { .. }
-                        | cli_args::ServerCommand::Restart { .. }
-                        | cli_args::ServerCommand::Status { .. }
-                        | cli_args::ServerCommand::Logs { .. }
+                    action: Start { .. } | Stop { .. } | Restart { .. } | Status(_) | Logs { .. }
                 }
         )
     )
 }
 
-/// A bundle-contributed command (top-level or nested under a namespace).
-async fn run_bundle_command(
-    cli: Cli,
-    route: bundle_cli::Route,
-    args: serde_json::Value,
-    label: &str,
-) -> anyhow::Result<()> {
-    if cli.print.is_some() {
-        anyhow::bail!("-p/--print cannot be combined with `{label}`");
-    }
-    cli_args::reject_bare_only_flags(&cli)?;
-    validate_flag_caps(&cli, label, route.flag_caps())?;
-    if matches!(&route, bundle_cli::Route::Api { bundle, .. } if bundle == "hya/workflow") {
-        startup::preflight_project_trust(&cli)?;
-    } else {
-        startup::apply_trust_override(&cli);
-    }
-    let flags = run_flags(&cli)?;
-    if let bundle_cli::Route::Api {
-        bundle,
-        api,
-        database: Some(database),
-    } = &route
-    {
-        return cmd_database_api(&cli, bundle, api, database, args, flags).await;
-    }
-    let err_label = route.label().to_string();
-    run_route(route, args, flags)
-        .await
-        .inspect_err(|error| eprintln!("{err_label} error: {error:#}"))
-}
-
-/// The global model and runtime flags, with `--effort` merged into the model.
-fn run_flags(cli: &Cli) -> anyhow::Result<startup::RunFlags> {
-    Ok(startup::RunFlags {
+fn run_flags(cli: &Cli) -> Result<headless::RunFlags> {
+    Ok(headless::RunFlags {
         model: cli_args::merge_model_effort(cli.model.clone(), cli.effort.clone())?,
         yolo: cli.yolo,
-        runtime: crate::app::RuntimeFlags {
+        runtime: app::RuntimeFlags {
             bare: cli.bare,
             bundles: cli.bundles.clone(),
             pure: cli.pure,
@@ -851,141 +222,149 @@ fn run_flags(cli: &Cli) -> anyhow::Result<startup::RunFlags> {
     })
 }
 
-async fn run_route(
+async fn run_bundle_command(
+    cli: Cli,
     route: bundle_cli::Route,
     args: serde_json::Value,
-    flags: startup::RunFlags,
-) -> anyhow::Result<()> {
-    match route {
-        bundle_cli::Route::Driver(driver) => cmd_driver(&driver, args, flags).await,
+    label: &str,
+) -> Result<()> {
+    ensure!(
+        cli.print.is_none(),
+        "-p/--print cannot be combined with `{label}`"
+    );
+    cli_args::reject_bare_only_flags(&cli)?;
+    validate_flag_caps(&cli, label, route.flag_caps())?;
+    if matches!(&route, bundle_cli::Route::Api { bundle, .. } if bundle == "hya/workflow") {
+        headless::preflight_project_trust(&cli)?;
+    } else {
+        headless::apply_trust_override(&cli);
+    }
+    let flags = run_flags(&cli)?;
+    if let bundle_cli::Route::Api {
+        bundle,
+        api,
+        database: Some(db_cfg),
+    } = &route
+    {
+        return headless::cmd_database_api(&cli, bundle, api, db_cfg, args, flags).await;
+    }
+    let err_lbl = route.label().to_owned();
+    let res = match route {
+        bundle_cli::Route::Driver(d) => headless::cmd_driver(&d, args, flags).await,
         bundle_cli::Route::Api { bundle, api, .. } => {
-            let cwd = std::env::current_dir().context("resolve current directory")?;
-            let body = serde_json::json!({ "args": &args, "cwd": cwd.to_string_lossy() });
-            if let Some(reply) = crate::app::invoke_stateless_bundle_api_for(
+            let cwd = std::env::current_dir()?;
+            let body = jobj! { "args": &args, "cwd": cwd.to_string_lossy() };
+            let rt = &flags.runtime;
+            if let Some(r) = app::invoke_stateless_bundle_api_for(
                 &bundle,
                 &api,
                 body,
                 cwd,
-                flags.runtime.bare,
-                flags.runtime.bundles.as_deref(),
-                flags.runtime.pure,
+                rt.bare,
+                rt.bundles.as_deref(),
+                rt.pure,
             )
             .await?
             {
-                return print_api_report(&bundle, &api, reply.body);
+                headless::print_api_report(&bundle, &api, r.body)
+            } else {
+                headless::cmd_bundle_api(
+                    &bundle,
+                    &api,
+                    args,
+                    app::open_store("").await?,
+                    None,
+                    &api,
+                    flags,
+                    false,
+                )
+                .await
             }
-            let store = open_store("").await?;
-            cmd_bundle_api(&bundle, &api, args, store, None, &api, flags, false).await
         }
-    }
+    };
+    res.inspect_err(|e| eprintln!("{err_lbl} error: {e:#}"))
 }
 
-fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result<()> {
+fn run(mut cli: Cli, rt: Option<tokio::runtime::Runtime>) -> Result<()> {
     if let Some(ref db) = cli.db {
         crate::store::validate_database_arg(db)?;
     }
-    if cli.command.is_some() {
-        if cli.print.is_some() {
-            anyhow::bail!("-p/--print cannot be combined with a subcommand");
-        }
+    if let Some(ref cmd) = cli.command {
+        ensure!(
+            cli.print.is_none(),
+            "-p/--print cannot be combined with a subcommand"
+        );
         cli_args::reject_bare_only_flags(&cli)?;
+        if let Some((lbl, caps)) = command_caps(cmd) {
+            validate_flag_caps(&cli, lbl, caps)?;
+        }
     }
     match cli.command.take() {
         Some(Command::Bundle {
             command:
-                crate::bundle_tooling::cli::BundleCommand::Verify {
+                bundle_tooling::cli::BundleCommand::Verify {
                     package,
                     conformance: true,
                     conformance_worker,
                     ..
                 },
-        }) => {
-            validate_flag_caps(&cli, "hya bundle verify", FlagCaps::NONE)?;
-            crate::bundle_tooling::cli::verify_conformance(&package, conformance_worker)
-        }
-        Some(Command::Trust { command }) => {
-            validate_flag_caps(&cli, "hya trust", FlagCaps::NONE)?;
-            permissions_cmd::trust(command)
-        }
-        Some(Command::Profile { command }) => {
-            validate_flag_caps(&cli, "hya profile", FlagCaps::NONE)?;
-            profile_cmd::run(command)
-        }
+        }) => bundle_tooling::cli::verify_conformance(&package, conformance_worker),
+        Some(Command::Trust { command }) => admin::cmd_trust(command),
+        Some(Command::Profile { command }) => admin::cmd_profile(command),
         Some(Command::Abi {
-            command: cli_args::AbiCommand::Info { json },
-        }) => {
-            validate_flag_caps(&cli, "hya abi info", FlagCaps::NONE)?;
-            print_abi_info(json)
-        }
+            command: cli_args::AbiCommand::Info(jf),
+        }) => print_abi_info(jf.json),
         Some(Command::Config {
-            command: config_cmd::ConfigCommand::Schema { kind, output },
-        }) => {
-            validate_flag_caps(&cli, "hya config", FlagCaps::NONE)?;
-            config_cmd::schema(&kind, output)
-        }
-        command => {
-            cli.command = command;
-            let runtime = match runtime {
-                Some(runtime) => runtime,
-                None if uses_current_thread_runtime(&cli) => build_current_thread_runtime()?,
-                None => build_runtime()?,
+            command: cli_args::ConfigCommand::Schema { kind, output },
+        }) => admin::cmd_config_schema(&kind, output),
+        cmd => {
+            cli.command = cmd;
+            let rt = match rt {
+                Some(r) => r,
+                None => build_rt(cli.print.is_some() || !uses_single_rt(&cli))?,
             };
-            runtime.block_on(run_async(cli))
+            rt.block_on(run_async(cli))
         }
     }
 }
 
-async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
-    // Lazy: resolving the default creates the state directory.
+async fn run_async(mut cli: Cli) -> Result<()> {
+    let rt_flags = || app::RuntimeFlags {
+        bare: cli.bare,
+        bundles: cli.bundles.clone(),
+        pure: cli.pure,
+    };
     let db = || absolute_db(resolve_default_db(cli.db.as_deref()));
-    // `-p / --print <PROMPT>`: permanent single-turn headless shortcut to `exec`.
-    if let Some(raw_prompt) = cli.print.clone() {
+    let is_tty = || {
+        frontend::should_launch(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        )
+    };
+    if let Some(raw) = cli.print.clone() {
         cli_args::reject_bare_only_flags(&cli)?;
         validate_flag_caps(&cli, "hya -p", FlagCaps::HEADLESS_RUNTIME)?;
-        startup::preflight_project_trust(&cli)?;
-        let flags = run_flags(&cli)?;
-        let run = ExecRun {
-            prompt: read_prompt_arg(raw_prompt)?,
-            output: ExecOutput::Transcript,
+        headless::preflight_project_trust(&cli)?;
+        let run = headless::ExecRun {
+            prompt: headless::read_prompt_arg(raw)?,
+            output: headless::ExecOutput::Transcript,
             time_budget: None,
             trust_override: cli.trust.is_some(),
             session: None,
             continue_session: false,
         };
-        return exec_entry(run, &db(), flags).await;
+        return headless::exec_entry(run, &db(), run_flags(&cli)?).await;
     }
-
     match cli.command.take() {
         Some(Command::Trust { .. } | Command::Profile { .. } | Command::Abi { .. }) => {
-            unreachable!("synchronous command dispatched before Tokio")
+            unreachable!()
         }
-        Some(Command::Permissions { command }) => {
-            validate_flag_caps(&cli, "hya permissions", FlagCaps::DB_ONLY)?;
-            let db = db();
-            permissions_cmd::permissions(command, &db).await
-        }
+        Some(Command::Permissions { command }) => admin::cmd_permissions(command, &db()).await,
         Some(Command::Config { command }) => {
-            let caps = match &command {
-                config_cmd::ConfigCommand::Schema { .. } => {
-                    unreachable!("config schema dispatched before Tokio")
-                }
-                config_cmd::ConfigCommand::Validate { .. }
-                | config_cmd::ConfigCommand::Paths { .. } => FlagCaps::DB_ONLY,
-                config_cmd::ConfigCommand::Show { .. } => FlagCaps {
-                    model: true,
-                    yolo: true,
-                    bundles: true,
-                    pure: false,
-                    db: true,
-                    trust: false,
-                },
-            };
-            validate_flag_caps(&cli, "hya config", caps)?;
             let model = cli_args::merge_model_effort(cli.model, cli.effort)?;
-            let db = db();
-            config_cmd::run(
+            admin::cmd_config(
                 command,
-                &db,
+                &db(),
                 model,
                 cli.bare,
                 cli.bundles.as_deref(),
@@ -993,20 +372,15 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             )
             .await
         }
-        // Bare `hya`: local TUI + WebUI against the local database's daemon.
         None => {
             validate_flag_caps(&cli, "hya", FlagCaps::FULL_RUNTIME)?;
-            let web_port = cli.web_port.unwrap_or(DEFAULT_WEB_PORT);
-            let allow_hosts = cli_args::bare_allow_hosts(&cli)?;
+            let port = cli.web_port.unwrap_or(DEFAULT_WEB_PORT);
+            let allow_hosts = cli_args::allow_host_names(&cli.allow_host)?;
             let resume = cli_args::resolve_resume(cli.continue_session, cli.resume.as_deref());
             let flags = run_flags(&cli)?;
-            use std::io::IsTerminal as _;
-            if frontend::should_launch(
-                std::io::stdin().is_terminal(),
-                std::io::stdout().is_terminal(),
-            ) {
-                return frontend::run(frontend::LaunchRequest {
-                    port: web_port,
+            if is_tty() {
+                let req = frontend::LaunchRequest {
+                    port,
                     db: db(),
                     backend: None,
                     resume,
@@ -1015,60 +389,49 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                     connect: None,
                     connect_relay_ca: None,
                     allow_hosts,
-                })
-                .await;
+                };
+                return frontend::run(req).await;
             }
             println!(
-                "hya {} — a multi-agent coding agent",
+                "hya {} — a multi-agent coding agent\nRun `hya` in a terminal to start the TUI and WebUI (http://127.0.0.1:{port}; needs Bun). Without a terminal, try `hya exec \"<prompt>\"`, `hya -p \"<prompt>\"`, `hya server start`, or `hya --help`.",
                 env!("CARGO_PKG_VERSION")
-            );
-            println!(
-                "Run `hya` in a terminal to start the TUI and WebUI \
-                 (http://127.0.0.1:{web_port}; needs Bun). Without a terminal, try \
-                 `hya exec \"<prompt>\"`, `hya -p \"<prompt>\"`, `hya server start`, or `hya --help`."
             );
             Ok(())
         }
         Some(Command::Attach(ref args)) => {
-            validate_flag_caps(&cli, "hya attach", FlagCaps::ATTACH)?;
             let target = cli_args::resolve_attach_target(args)?;
             let flags = run_flags(&cli)?;
-            let web_port = args.web_port.unwrap_or(DEFAULT_WEB_PORT);
-            let resume = cli_args::resolve_resume(args.continue_session, args.resume.as_deref());
-            use std::io::IsTerminal as _;
-            anyhow::ensure!(
-                frontend::should_launch(
-                    std::io::stdin().is_terminal(),
-                    std::io::stdout().is_terminal(),
-                ),
+            ensure!(
+                is_tty(),
                 "hya attach requires an interactive terminal (use `hya relay bridge` for a headless loopback bridge)"
             );
             let (backend, connect, connect_relay_ca) = match target {
-                AttachTarget::Http(url) => (Some(url), None, None),
+                AttachTarget::Http(u) => (Some(u), None, None),
                 AttachTarget::Relay {
                     source,
                     ca,
                     transport,
                 } => {
-                    if bridge::exposed_in_argv(&source) {
-                        eprintln!("hya: {}", bridge::ARGV_WARNING);
+                    if relay::exposed_in_argv(&source) {
+                        eprintln!("hya: {}", relay::ARGV_WARNING);
                     }
-                    let link = bridge::read_link(&source, "hya attach")?;
-                    (None, Some(bridge::with_transport(link, transport)), ca)
+                    let link =
+                        relay::with_transport(relay::read_link(&source, "hya attach")?, transport);
+                    (None, Some(link), ca)
                 }
             };
-            frontend::run(frontend::LaunchRequest {
-                port: web_port,
+            let req = frontend::LaunchRequest {
+                port: args.web_port.unwrap_or(DEFAULT_WEB_PORT),
                 db: String::new(),
                 backend,
-                resume,
+                resume: cli_args::resolve_resume(args.continue_session, args.resume.as_deref()),
                 flags,
                 state_dir: state_dir(),
                 connect,
                 connect_relay_ca,
                 allow_hosts: Vec::new(),
-            })
-            .await
+            };
+            frontend::run(req).await
         }
         Some(Command::Exec(ExecArgs {
             prompt,
@@ -1079,36 +442,32 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
             session,
             ephemeral,
         })) => {
-            validate_flag_caps(&cli, "hya exec", FlagCaps::HEADLESS_RUNTIME)?;
-            startup::preflight_project_trust(&cli)?;
-            if ephemeral && cli.db.is_some() {
-                anyhow::bail!("--ephemeral conflicts with --db");
-            }
-            let flags = run_flags(&cli)?;
-            let prompt = read_prompt_arg(prompt)?;
+            headless::preflight_project_trust(&cli)?;
+            ensure!(
+                !(ephemeral && cli.db.is_some()),
+                "--ephemeral conflicts with --db"
+            );
             let output = if include_subagents {
-                ExecOutput::TreeJson
+                headless::ExecOutput::TreeJson
             } else if json {
-                ExecOutput::Json
+                headless::ExecOutput::Json
             } else {
-                ExecOutput::Transcript
+                headless::ExecOutput::Transcript
             };
-            let db = if ephemeral { String::new() } else { db() };
-            let run = ExecRun {
-                prompt,
+            let run = headless::ExecRun {
+                prompt: headless::read_prompt_arg(prompt)?,
                 output,
                 time_budget,
                 trust_override: cli.trust.is_some(),
                 session,
                 continue_session,
             };
-            exec_entry(run, &db, flags).await
+            let path = if ephemeral { String::new() } else { db() };
+            headless::exec_entry(run, &path, run_flags(&cli)?).await
         }
-        Some(Command::Acp(args)) => {
-            validate_flag_caps(&cli, "hya acp", FlagCaps::ACP)?;
-            startup::preflight_project_trust(&cli)?;
-            let flags = run_flags(&cli)?;
-            acp::run(db(), flags, args.temp).await
+        Some(Command::Acp(a)) => {
+            headless::preflight_project_trust(&cli)?;
+            acp::run(db(), run_flags(&cli)?, a.temp).await
         }
         Some(Command::Server { action }) => match action {
             ServerCommand::Run {
@@ -1117,348 +476,63 @@ async fn run_async(mut cli: Cli) -> anyhow::Result<()> {
                 ephemeral,
                 relay,
             } => {
-                validate_flag_caps(&cli, "hya server run", FlagCaps::FULL_RUNTIME)?;
-                if ephemeral && cli.db.is_some() {
-                    anyhow::bail!("--ephemeral conflicts with --db");
-                }
-                let flags = run_flags(&cli)?;
-                let db = if ephemeral { String::new() } else { db() };
-                serve::cmd_serve(bind, db, flags, relay, allow_host).await
+                ensure!(
+                    !(ephemeral && cli.db.is_some()),
+                    "--ephemeral conflicts with --db"
+                );
+                let path = if ephemeral { String::new() } else { db() };
+                daemon::cmd_serve(bind, path, run_flags(&cli)?, relay, allow_host).await
             }
-            action @ (ServerCommand::Start { .. } | ServerCommand::Restart { .. }) => {
-                let label = if matches!(action, ServerCommand::Start { .. }) {
-                    "hya server start"
-                } else {
-                    "hya server restart"
-                };
-                validate_flag_caps(&cli, label, FlagCaps::FULL_RUNTIME)?;
-                let flags = run_flags(&cli)?;
-                serve::cmd_server_action(action, db(), flags).await
+            a @ (ServerCommand::Start { .. } | ServerCommand::Restart { .. }) => {
+                daemon::cmd_server_action(a, db(), run_flags(&cli)?).await
             }
-            action @ (ServerCommand::Stop { .. }
-            | ServerCommand::Status { .. }
-            | ServerCommand::Logs { .. }) => {
-                let label = match &action {
-                    ServerCommand::Stop { .. } => "hya server stop",
-                    ServerCommand::Status { .. } => "hya server status",
-                    ServerCommand::Logs { .. } => "hya server logs",
-                    _ => "hya server",
-                };
-                validate_flag_caps(&cli, label, FlagCaps::DB_ONLY)?;
-                serve::cmd_server_action(action, db(), Default::default()).await
-            }
+            a => daemon::cmd_server_action(a, db(), Default::default()).await,
         },
         Some(Command::Relay { command }) => match command {
-            RelayCommand::Proxy(args) => {
-                validate_flag_caps(&cli, "hya relay proxy", FlagCaps::NONE)?;
-                proxy_cmd::cmd_proxy(args).await
-            }
-            RelayCommand::Bridge(args) => {
-                validate_flag_caps(&cli, "hya relay bridge", FlagCaps::NONE)?;
-                bridge::cmd_bridge(args).await
-            }
-            RelayCommand::Doctor(args) => {
-                validate_flag_caps(&cli, "hya relay doctor", FlagCaps::NONE)?;
-                let code = relay_doctor::run(args).await?;
-                std::process::exit(code);
-            }
-            other => {
-                validate_flag_caps(&cli, "hya relay", FlagCaps::DB_ONLY)?;
-                let db = db();
-                serve_relay::run(other, &db).await
-            }
+            RelayCommand::Proxy(a) => relay::cmd_proxy(a).await,
+            RelayCommand::Bridge(a) => relay::cmd_bridge(a).await,
+            RelayCommand::Doctor(a) => std::process::exit(relay::cmd_doctor(a).await?),
+            other => relay::run_control(other, &db()).await,
         },
-        Some(Command::Auth { command }) => {
-            let (label, caps) = match &command {
-                auth_cmd::AuthCommand::Login { .. } => ("hya auth login", FlagCaps::BUNDLES_AND_DB),
-                auth_cmd::AuthCommand::Logout { .. } => {
-                    ("hya auth logout", FlagCaps::BUNDLES_AND_DB)
-                }
-                auth_cmd::AuthCommand::Use { .. } => ("hya auth use", FlagCaps::DB_ONLY),
-                auth_cmd::AuthCommand::List { .. } => ("hya auth list", FlagCaps::NONE),
-            };
-            validate_flag_caps(&cli, label, caps)?;
-            let db = db();
-            auth_cmd::run(command, &db, cli.bare, cli.bundles.as_deref(), cli.pure).await
-        }
+        Some(Command::Auth { command }) => admin::cmd_auth(command, &db(), &rt_flags()).await,
         Some(Command::Provider { command }) => {
-            let (label, caps) = match &command {
-                provider_cmd::ProviderCommand::Add(_) => {
-                    ("hya provider add", FlagCaps::BUNDLES_AND_DB)
-                }
-                provider_cmd::ProviderCommand::List { .. } => {
-                    ("hya provider list", FlagCaps::BUNDLES_AND_DB)
-                }
-                provider_cmd::ProviderCommand::Remove { .. } => {
-                    ("hya provider remove", FlagCaps::DB_ONLY)
-                }
-            };
-            validate_flag_caps(&cli, label, caps)?;
-            provider_cmd::run(command, db(), cli.bare, cli.bundles.as_deref(), cli.pure).await
+            admin::cmd_provider(command, db(), &rt_flags()).await
         }
         Some(Command::Model { command }) => match command {
-            models_cmd::ModelCommand::Default { model, json } => {
-                validate_flag_caps(&cli, "hya model default", FlagCaps::NONE)?;
-                models_cmd::cmd_default(model, json)
+            cli_args::ModelCommand::Default { model, json } => {
+                admin::cmd_model_default(model, json)
             }
-            models_cmd::ModelCommand::List {
+            cli_args::ModelCommand::List {
                 provider,
                 refresh,
                 json,
-            } => {
-                validate_flag_caps(&cli, "hya model list", FlagCaps::BUNDLES_AND_DB)?;
-                config::first_run_config_bootstrap(false)?;
-                let db = db();
-                let refreshed = if refresh && !cli.bare && cli.bundles.is_none() && !cli.pure {
-                    provider_cmd::refresh_through_backend(&db, provider.as_deref()).await?
-                } else {
-                    None
-                };
-                let mut runtime = resolve_runtime(
-                    None,
-                    crate::app::RuntimeFlags {
-                        bare: cli.bare,
-                        bundles: cli.bundles,
-                        pure: cli.pure,
-                    },
-                )
-                .await?;
-                if let Some(refreshed) = &refreshed {
-                    runtime
-                        .pending_discovery
-                        .retain(|entry| !refreshed.contains(&entry.provider_id));
-                }
-                if refresh && refreshed.is_none() {
-                    let ids = provider
-                        .clone()
-                        .map(|id| std::collections::BTreeSet::from([id]));
-                    let rebuilt = config::rebuild_providers(
-                        ids.as_ref(),
-                        config::DiscoverMode::Always,
-                        runtime.catalog.as_ref(),
-                        &runtime.router,
-                        &runtime.kinds,
-                    )
-                    .await
-                    .context("refresh provider catalog")?;
-                    for (provider_id, discovery) in &rebuilt.discovery {
-                        if let Some(error) = discovery.error_message() {
-                            eprintln!(
-                                "hya: {provider_id}: model list {}: {error}",
-                                discovery.label()
-                            );
-                        }
-                    }
-                    runtime.router = rebuilt.router;
-                    runtime.catalog = rebuilt.catalog;
-                } else if !runtime.pending_discovery.is_empty() {
-                    let pending = std::mem::take(&mut runtime.pending_discovery);
-                    let (router, catalog) = config::refresh_pending_catalogs(
-                        pending,
-                        runtime.catalog.as_ref(),
-                        &runtime.router,
-                    )
-                    .await
-                    .context("refresh provider catalog")?;
-                    runtime.router = router;
-                    runtime.catalog = catalog;
-                }
-                models_cmd::cmd_models(&runtime.catalog, provider, json)
-            }
+            } => admin::cmd_model_list(&db(), provider, refresh, json, &rt_flags()).await,
         },
         Some(Command::Session { command }) => {
-            validate_flag_caps(&cli, "hya session", FlagCaps::DB_ONLY)?;
-            sessions_cmd::run(resolve_default_db(cli.db.as_deref()), command).await
+            admin::cmd_session(resolve_default_db(cli.db.as_deref()), command).await
         }
-        Some(Command::Agent { command }) => {
-            validate_flag_caps(&cli, "hya agent list", FlagCaps::BUNDLES_ONLY)?;
-            agent_cmd::run(command, cli.bare, cli.bundles.as_deref(), cli.pure).await
-        }
+        Some(Command::Agent { command }) => admin::cmd_agent(command, &rt_flags()).await,
         Some(Command::Bundle { command }) => {
-            use crate::bundle_tooling::cli::BundleCommand;
-            let (label, caps) = match &command {
-                BundleCommand::List { .. } => ("hya bundle list", FlagCaps::BUNDLES_ONLY),
-                BundleCommand::Search { .. } => ("hya bundle search", FlagCaps::BUNDLES_ONLY),
-                BundleCommand::Install { .. } => ("hya bundle install", FlagCaps::DB_ONLY),
-                BundleCommand::Upgrade { .. } => ("hya bundle upgrade", FlagCaps::DB_ONLY),
-                BundleCommand::Remove { .. } => ("hya bundle remove", FlagCaps::DB_ONLY),
-                BundleCommand::Enable { .. } => ("hya bundle enable", FlagCaps::DB_ONLY),
-                BundleCommand::Disable { .. } => ("hya bundle disable", FlagCaps::DB_ONLY),
-                BundleCommand::Refresh => ("hya bundle refresh", FlagCaps::DB_ONLY),
-                BundleCommand::Registry(_) => ("hya bundle registry", FlagCaps::NONE),
-                BundleCommand::Mirror { .. } => ("hya bundle mirror", FlagCaps::NONE),
-                BundleCommand::Info { .. } => ("hya bundle info", FlagCaps::NONE),
-                BundleCommand::Schema { .. } => ("hya bundle schema", FlagCaps::NONE),
-                BundleCommand::Pack { .. } => ("hya bundle pack", FlagCaps::NONE),
-                BundleCommand::Verify { .. } => ("hya bundle verify", FlagCaps::NONE),
-            };
-            validate_flag_caps(&cli, label, caps)?;
-            let selection = crate::app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
-            crate::bundle_tooling::cli::run_with_selection(
+            let sel = app::builtin_selection_for(cli.bare, cli.bundles.as_deref())?;
+            bundle_tooling::cli::run_with_selection(
                 command,
                 db(),
                 &daemon::find_backend,
-                &selection,
+                &sel,
                 cli.pure,
             )
             .await
         }
-        Some(Command::Doctor { json }) => {
-            validate_flag_caps(&cli, "hya doctor", FlagCaps::BUNDLES_AND_DB)?;
-            let db = db();
-            let code =
-                doctor_cmd::run(&db, cli.bare, cli.bundles.as_deref(), cli.pure, json).await?;
-            std::process::exit(code);
+        Some(Command::Doctor(jf)) => {
+            std::process::exit(admin::cmd_doctor(&db(), &rt_flags(), jf.json).await?)
         }
-        Some(Command::UpdatePreflight { socket, args }) => {
-            update_cmd::preflight(&socket, &args).await
-        }
-        Some(Command::Update(install)) => {
-            validate_flag_caps(&cli, "hya update", FlagCaps::DB_ONLY)?;
-            update_cmd::run(&install, &resolve_default_db(cli.db.as_deref())).await
-        }
+        Some(Command::UpdatePreflight { socket, args }) => update::preflight(&socket, &args).await,
+        Some(Command::Update(a)) => update::run(&a, &resolve_default_db(cli.db.as_deref())).await,
         Some(Command::Completions { shell }) => {
-            validate_flag_caps(&cli, "hya completions", FlagCaps::BUNDLES_ONLY)?;
             let cmd =
                 bundle_cli::build_full_command(cli.bare, cli.bundles.as_deref(), cli.pure).await?;
-            print!("{}", completions_cmd::render(shell, &cmd));
+            print!("{}", admin::render_completions(shell, &cmd));
             Ok(())
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::{InvocationPolicy, agent_with_model};
-    use crate::stop_signals::StopSignal;
-    use hya_native_v3_wire::domain::{FinishCause, ModelRef};
-    use std::sync::Arc;
-
-    struct InterruptProvider(tokio::sync::mpsc::UnboundedSender<SessionId>);
-
-    #[async_trait::async_trait]
-    impl crate::provider::Provider for InterruptProvider {
-        fn id(&self) -> &str {
-            "hya"
-        }
-        fn capabilities(&self, model: &ModelRef) -> Option<crate::provider::Capabilities> {
-            crate::provider::Provider::capabilities(&crate::provider::DevProvider::new(), model)
-        }
-        async fn stream(
-            &self,
-            _request: crate::provider::CompletionRequest,
-            session: SessionId,
-            _message: hya_native_v3_wire::domain::MessageId,
-        ) -> Result<crate::provider::EventStream, crate::provider::ProviderError> {
-            let _ = self.0.send(session);
-            std::future::pending().await
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::unwrap_used)]
-    async fn headless_interrupt_drain_preserves_user_cancel_without_restore() {
-        let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
-        let router =
-            crate::provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
-        let agent = agent_with_model("hya/offline", None);
-        let settings = config::EngineSettings::default();
-        let mut built = crate::app::build_session_engine(
-            SessionStore::connect_memory().await.unwrap(),
-            router,
-            &agent,
-            Default::default(),
-            Vec::new(),
-            (InvocationPolicy::default(), settings),
-            crate::app::EngineBuild {
-                pure: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let engine = built.engine();
-        let root = engine
-            .create(crate::engine::CreateSession {
-                parent: None,
-                agent: agent.name.clone(),
-                model: agent.model.clone(),
-                workdir: agent.workdir.to_string_lossy().into_owned(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            })
-            .await
-            .unwrap();
-        engine
-            .headless_run_lines(root, crate::tool::host_runtime::HeadlessRunPhase::Start)
-            .await;
-        engine.notify_runtime_restored().await.unwrap();
-        let child = engine
-            .create(crate::engine::CreateSession {
-                parent: Some(root),
-                agent: agent.name.clone(),
-                model: agent.model.clone(),
-                workdir: agent.workdir.to_string_lossy().into_owned(),
-                project: None,
-                kind: hya_native_v3_wire::domain::SessionKind::Project,
-            })
-            .await
-            .unwrap();
-        let mut turns = Vec::new();
-        for session in [root, child] {
-            let admitted = engine
-                .admit_turn(
-                    session,
-                    crate::tool::host_runtime::TurnStart::Always,
-                    &CancellationToken::new(),
-                    async {
-                        engine
-                            .admit_user_prompt(session, "work".into())
-                            .await
-                            .map(Some)
-                    },
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            let engine = engine.clone();
-            let agent = agent.clone();
-            turns.push(tokio::spawn(async move {
-                engine
-                    .run_admitted_turn(admitted, &agent, CancellationToken::new(), &[], None, None)
-                    .await
-            }));
-        }
-        for _ in 0..2 {
-            tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
-        }
-        built.drain(StopSignal::Interrupt.cause()).await;
-        for turn in turns {
-            turn.await.unwrap().unwrap();
-        }
-        assert!(
-            engine
-                .store()
-                .list_pending_resumes()
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        for session in [root, child] {
-            let projection = engine.read_projection(session).await.unwrap();
-            let answer = projection
-                .session
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == hya_native_v3_wire::domain::Role::Assistant)
-                .unwrap();
-            assert_eq!(answer.cause, Some(FinishCause::UserCancel));
-        }
-        built.shutdown().await.unwrap();
     }
 }

@@ -34,7 +34,7 @@ pub type EventStager = dyn Fn(
     + Sync;
 
 /// The application fields in a v3 call header.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CallOptions {
     /// Numeric interface ID.
     pub interface_id: u32,
@@ -55,9 +55,7 @@ pub(super) fn call_opts(interface_id: u32, method_id: u32, encoding: u32) -> Cal
         interface_id,
         method_id,
         encoding,
-        deadline_mono_ns: 0,
-        budget_ns: 0,
-        context_token: 0,
+        ..Default::default()
     }
 }
 
@@ -412,12 +410,8 @@ impl Incoming {
                     let encoded = EncodedPayload::new(payload, &self.inner.slabs)?;
                     st.remaining = left;
                     drop(st);
-                    let (user, id, msg, att) = (
-                        self.inner.callback.user,
-                        self.call_id(),
-                        encoded.message(),
-                        encoded.attachments(),
-                    );
+                    let (user, id) = (self.inner.callback.user, self.call_id());
+                    let (msg, att) = (encoded.message(), encoded.attachments());
                     // SAFETY: delivery excludes other frames and completion.
                     unsafe {
                         match frame {
@@ -693,6 +687,7 @@ impl ReversePeer {
     }
 }
 
+#[derive(Default)]
 struct Pending {
     returned: bool,
     cancel_token: ffi::Cancel,
@@ -822,10 +817,7 @@ impl Outbound {
         let id = next_call_id().ok_or(ffi::STATUS_RESOURCE_EXHAUSTED)?;
         let scope = session.map(|s| Scope {
             session: Some(s),
-            stage: None,
-            tool: None,
-            run: None,
-            deadline_mono_ns: 0,
+            ..Default::default()
         });
         self.invoke_scoped(id, opts, payload, frame, scope, teardown)
     }
@@ -852,15 +844,7 @@ impl Outbound {
                 return Err(ffi::STATUS_UNIMPLEMENTED);
             }
             let req = EncodedPayload::new(payload, &self.slabs)?;
-            st.active.insert(
-                id,
-                Pending {
-                    returned: false,
-                    cancel_token: 0,
-                    completed: false,
-                    cancelled: false,
-                },
-            );
+            st.active.insert(id, Pending::default());
             req
         };
         let run = control::current_run();
@@ -1001,11 +985,8 @@ impl Outbound {
         }
     }
 
-    pub(super) fn cancel(&self, id: u64) {
-        if let Some(p) = lock(&self.state).active.get_mut(&id)
-            && !p.completed
-            && !p.cancelled
-        {
+    fn cancel_entry(&self, id: u64, p: &mut Pending) {
+        if !p.completed && !p.cancelled {
             p.cancelled = true;
             if p.returned {
                 self.signal_cancel(id, p.cancel_token);
@@ -1013,16 +994,17 @@ impl Outbound {
         }
     }
 
+    pub(super) fn cancel(&self, id: u64) {
+        if let Some(p) = lock(&self.state).active.get_mut(&id) {
+            self.cancel_entry(id, p);
+        }
+    }
+
     pub(super) fn close(&self) {
         let mut st = lock(&self.state);
         st.accepting = false;
         for (&id, p) in &mut st.active {
-            if !p.completed && !p.cancelled {
-                p.cancelled = true;
-                if p.returned {
-                    self.signal_cancel(id, p.cancel_token);
-                }
-            }
+            self.cancel_entry(id, p);
         }
     }
 

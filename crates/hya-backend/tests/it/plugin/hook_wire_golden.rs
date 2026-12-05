@@ -9,7 +9,6 @@ fn roundtrip<T: Serialize + DeserializeOwned>(value: &Value) {
     assert_eq!(serde_json::to_value(decoded).unwrap(), *value);
 }
 
-#[test]
 fn every_hook_keeps_its_wire_shape() {
     let fixtures: Value =
         serde_json::from_str(include_str!("../../fixtures/plugin/hook-wire.json")).unwrap();
@@ -55,7 +54,6 @@ fn every_hook_keeps_its_wire_shape() {
     assert_eq!(fixtures.as_object().unwrap().len(), HookName::ALL.len());
 }
 
-#[test]
 fn bundle_declared_hook_points_are_registered_by_name() {
     let declared: HookRegistration =
         serde_json::from_value(serde_json::json!({ "name": "hya/goal:evaluate" })).unwrap();
@@ -73,7 +71,6 @@ fn bundle_declared_hook_points_are_registered_by_name() {
     }
 }
 
-#[test]
 fn legacy_chat_params_request_normalizes_to_current_patch() {
     use serde_json::json;
 
@@ -97,4 +94,11 @@ fn legacy_chat_params_request_normalizes_to_current_patch() {
     let decoded = serde_json::from_value::<ChatParamsOutcomeWire>(legacy).unwrap();
     assert_eq!(decoded, serde_json::from_value(current.clone()).unwrap());
     assert_eq!(serde_json::to_value(decoded).unwrap(), current);
+}
+
+#[test]
+fn hook_wire_golden_declared_and_legacy_chat_params() {
+    every_hook_keeps_its_wire_shape();
+    bundle_declared_hook_points_are_registered_by_name();
+    legacy_chat_params_request_normalizes_to_current_patch();
 }

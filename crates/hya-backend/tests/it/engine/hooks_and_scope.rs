@@ -389,7 +389,6 @@ async fn completed_tool_output(engine: &SessionEngine, session: SessionId, name:
 // Section 1: Hooks seam, command hooks, text_complete, bundle hook generation
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
 async fn model_tool_authorizes_after_lookup_and_before_hook_with_call_correlation() {
     let dir = TestDir::new("hooks-auth-order");
     let provider = FakeProvider::scripted_turns(vec![
@@ -453,7 +452,6 @@ async fn model_tool_authorizes_after_lookup_and_before_hook_with_call_correlatio
     assert!(asks.try_recv().is_err(), "one invocation must prompt once");
 }
 
-#[tokio::test]
 async fn hooks_fire_once_and_carry_lineage_across_child_sessions() {
     let dir = TestDir::new("hooks-passthrough-lineage");
     let file = dir.path().join("foo.txt");
@@ -512,7 +510,6 @@ async fn hooks_fire_once_and_carry_lineage_across_child_sessions() {
     );
 }
 
-#[tokio::test]
 async fn tool_after_hook_cannot_mask_denial_and_cleans_rewritten_bash_artifact() {
     // 1. A plugin after-hook must not mask a permission denial into a result.
     let deny_dir = TestDir::new("hooks-after-deny");
@@ -600,7 +597,6 @@ async fn tool_after_hook_cannot_mask_denial_and_cleans_rewritten_bash_artifact()
     );
 }
 
-#[tokio::test]
 async fn command_execute_before_mutates_text_before_user_message_is_admitted() {
     let engine = support::engine_with_provider(
         Arc::new(DevProvider::new()),
@@ -642,7 +638,6 @@ async fn command_execute_before_mutates_text_before_user_message_is_admitted() {
     )));
 }
 
-#[tokio::test]
 async fn text_complete_replaces_assistant_text_before_projection_finishes() {
     let provider = FakeProvider::scripted_turns(vec![
         vec![
@@ -693,7 +688,6 @@ async fn text_complete_replaces_assistant_text_before_projection_finishes() {
     );
 }
 
-#[tokio::test]
 async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
     let prepared = prepare_package(BundleSource::new(
         "plugin",
@@ -921,7 +915,6 @@ async fn admit_hi(engine: &SessionEngine, session: SessionId) {
     engine.flush_event_observers().await;
 }
 
-#[tokio::test]
 async fn scoped_plugin_respawn_swaps_hooks_on_each_sessions_own_bind() {
     let dir = TestDir::new("hook-follow-respawn");
 
@@ -993,7 +986,6 @@ async fn scoped_plugin_respawn_swaps_hooks_on_each_sessions_own_bind() {
     assert_eq!(new_b.starts(busy), 1);
 }
 
-#[tokio::test]
 async fn scope_invalidation_and_idle_eviction_release_captured_session_hooks() {
     let dir = TestDir::new("hook-follow-release");
 
@@ -1129,7 +1121,6 @@ async fn run_probe(harness: &ProbeHarness, session: SessionId, workdir: &Path) -
 // Section 3: Session grant scope (ADR-0026)
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
 async fn grant_scope_uses_project_for_project_roots_and_subagents() {
     let dir = TestDir::new("grant-scope-project");
     let a = subdir(&dir, "a");
@@ -1144,7 +1135,6 @@ async fn grant_scope_uses_project_for_project_roots_and_subagents() {
     }
 }
 
-#[tokio::test]
 async fn grant_scope_falls_back_to_session_for_temporary_unassigned_and_deleted_projects() {
     let dir = TestDir::new("grant-scope-fallback");
     let h = probe_harness(3).await;
@@ -1228,7 +1218,6 @@ async fn append_root_event(
     root
 }
 
-#[tokio::test]
 async fn root_session_project_and_kind_matrix() {
     let engine = empty_engine().await;
     let project = ProjectId::new();
@@ -1261,7 +1250,6 @@ async fn root_session_project_and_kind_matrix() {
     );
 }
 
-#[tokio::test]
 async fn subagent_sessions_inherit_parent_project_and_kind() {
     let engine = empty_engine().await;
 
@@ -1299,7 +1287,6 @@ async fn subagent_sessions_inherit_parent_project_and_kind() {
 // Section 5: Workspace roots resolved at turn start (ADR-0024)
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
 async fn project_session_roots_respect_order_nested_and_external_workdirs() {
     let dir = TestDir::new("roots-project-matrix");
     let (a, b) = (subdir(&dir, "a"), subdir(&dir, "b"));
@@ -1321,7 +1308,6 @@ async fn project_session_roots_respect_order_nested_and_external_workdirs() {
     }
 }
 
-#[tokio::test]
 async fn session_roots_fallback_to_workdir_without_active_project() {
     let dir = TestDir::new("roots-fallback-matrix");
     let (a, b, w, scratch) = (
@@ -1353,7 +1339,6 @@ async fn session_roots_fallback_to_workdir_without_active_project() {
     }
 }
 
-#[tokio::test]
 async fn session_roots_inherit_in_subagents_and_refresh_across_turns() {
     let dir = TestDir::new("roots-subagent-refresh");
     let (a, b, c) = (subdir(&dir, "a"), subdir(&dir, "b"), subdir(&dir, "c"));
@@ -1374,4 +1359,32 @@ async fn session_roots_inherit_in_subagents_and_refresh_across_turns() {
         .await
         .unwrap();
     assert_eq!(run_probe(&h, root, &a).await.roots, vec![a, c]);
+}
+
+// Consolidated scenario suites.
+#[tokio::test]
+async fn hooks_and_scope_suite_1() {
+    model_tool_authorizes_after_lookup_and_before_hook_with_call_correlation().await;
+    hooks_fire_once_and_carry_lineage_across_child_sessions().await;
+    tool_after_hook_cannot_mask_denial_and_cleans_rewritten_bash_artifact().await;
+    command_execute_before_mutates_text_before_user_message_is_admitted().await;
+    text_complete_replaces_assistant_text_before_projection_finishes().await;
+}
+
+#[tokio::test]
+async fn hooks_and_scope_suite_2() {
+    removed_plugin_bundle_hooks_stay_live_until_the_session_reloads().await;
+    scoped_plugin_respawn_swaps_hooks_on_each_sessions_own_bind().await;
+    scope_invalidation_and_idle_eviction_release_captured_session_hooks().await;
+    grant_scope_uses_project_for_project_roots_and_subagents().await;
+    grant_scope_falls_back_to_session_for_temporary_unassigned_and_deleted_projects().await;
+}
+
+#[tokio::test]
+async fn hooks_and_scope_suite_3() {
+    root_session_project_and_kind_matrix().await;
+    subagent_sessions_inherit_parent_project_and_kind().await;
+    project_session_roots_respect_order_nested_and_external_workdirs().await;
+    session_roots_fallback_to_workdir_without_active_project().await;
+    session_roots_inherit_in_subagents_and_refresh_across_turns().await;
 }

@@ -18,3 +18,5 @@ pub use v3::{
 };
 #[cfg(unix)]
 pub use v3::{Attachment, conformance};
+#[cfg(unix)]
+pub(crate) use v3::{v3_event_kind, wire_finish_cause};

@@ -1,71 +1,47 @@
 use std::path::{Path, PathBuf};
 
-/// Process-local environment facts rendered into the Harness prompt layer.
-/// The working directory is the kernel prompt's `<cwd>`.
 pub(crate) struct PromptEnv {
-    /// OS/platform label for the Environment block.
     pub platform: String,
-    /// Calendar date string (`YYYY-MM-DD`).
     pub date: String,
 }
-
-/// UTC calendar date `YYYY-MM-DD` for Environment prompt material.
-#[must_use]
-pub(crate) fn today() -> String {
-    let now = time::OffsetDateTime::now_utc();
-    format!(
-        "{:04}-{:02}-{:02}",
-        now.year(),
-        u8::from(now.month()),
-        now.day()
-    )
-}
-
-/// Walk from `workdir` toward filesystem root (stopping at `$HOME`) and collect
-/// every `AGENTS.md`, parent-first.
-///
-/// Each entry is `(absolute_or_display_path, file_contents)`. Missing or
-/// unreadable files are skipped. This is the sole discovery implementation;
-/// callers re-export rather than reimplement walk order.
-#[must_use]
-pub(crate) fn discover_context_files(workdir: &Path) -> Vec<(String, String)> {
-    context_chain(workdir)
-        .into_iter()
-        .filter_map(|path| {
-            let content = std::fs::read_to_string(&path).ok()?;
-            Some((path.to_string_lossy().into_owned(), content))
-        })
-        .collect()
-}
-
-/// One `AGENTS.md` that [`discover_context_files`] reads, as frontends list it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextFileEntry {
-    /// Absolute path.
     pub path: PathBuf,
-    /// `project` (in `workdir` itself), `parent` (an ancestor), or `user`
-    /// (`$HOME/AGENTS.md`).
     pub scope: &'static str,
-    /// File size in bytes.
     pub bytes: u64,
 }
 
-/// The files [`discover_context_files`] reads for `workdir`, with their scope
-/// and size, parent-first, without reading their contents.
-#[must_use]
+fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+pub(crate) fn today() -> String {
+    let n = time::OffsetDateTime::now_utc();
+    format!("{:04}-{:02}-{:02}", n.year(), u8::from(n.month()), n.day())
+}
+pub(crate) fn discover_context_files(workdir: &Path) -> Vec<(String, String)> {
+    context_chain(&canon(workdir))
+        .into_iter()
+        .filter_map(|p| {
+            Some((
+                p.to_string_lossy().into_owned(),
+                std::fs::read_to_string(&p).ok()?,
+            ))
+        })
+        .collect()
+}
 pub fn context_file_entries(workdir: &Path) -> Vec<ContextFileEntry> {
-    let start = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| std::fs::canonicalize(&home).unwrap_or(home));
-    context_chain(workdir)
+    let (start, home) = (
+        canon(workdir),
+        std::env::var_os("HOME").map(|h| canon(Path::new(&h))),
+    );
+    context_chain(&start)
         .into_iter()
         .filter_map(|path| {
             let bytes = std::fs::metadata(&path).ok()?.len();
-            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-            let scope = if home.as_deref() == Some(dir.as_path()) {
+            let dir = path.parent();
+            let scope = if home.as_deref() == dir {
                 "user"
-            } else if dir == start {
+            } else if dir == Some(start.as_path()) {
                 "project"
             } else {
                 "parent"
@@ -74,17 +50,13 @@ pub fn context_file_entries(workdir: &Path) -> Vec<ContextFileEntry> {
         })
         .collect()
 }
-
-/// `AGENTS.md` paths from `workdir` up to `$HOME`, parent-first.
-fn context_chain(workdir: &Path) -> Vec<PathBuf> {
-    let start = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+fn context_chain(start: &Path) -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut chain: Vec<PathBuf> = Vec::new();
-    let mut dir = Some(start.as_path());
+    let (mut chain, mut dir) = (Vec::new(), Some(start));
     while let Some(d) = dir {
-        let candidate = d.join("AGENTS.md");
-        if candidate.is_file() {
-            chain.push(candidate);
+        let p = d.join("AGENTS.md");
+        if p.is_file() {
+            chain.push(p);
         }
         if home.as_deref() == Some(d) {
             break;
@@ -94,26 +66,19 @@ fn context_chain(workdir: &Path) -> Vec<PathBuf> {
     chain.reverse();
     chain
 }
-
-/// Render Environment + project-context sections without an agent base.
-///
-/// Separators match historical Harness composition (`## Environment`, then
-/// `## Project context: {name}` per discovered file).
-#[must_use]
 pub(crate) fn render_environment_and_context(
     env: &PromptEnv,
-    context_files: &[(String, String)],
+    files: &[(String, String)],
 ) -> String {
     let mut out = format!(
         "## Environment\n- platform: {}\n- date: {}\n",
         env.platform, env.date
     );
-    for (name, content) in context_files {
-        out.push_str("\n## Project context: ");
-        out.push_str(name);
-        out.push('\n');
-        out.push_str(content.trim());
-        out.push('\n');
+    for (name, content) in files {
+        out.push_str(&format!(
+            "\n## Project context: {name}\n{}\n",
+            content.trim()
+        ));
     }
     out
 }
@@ -122,77 +87,53 @@ pub(crate) fn render_environment_and_context(
 mod tests {
     use super::*;
 
-    fn env() -> PromptEnv {
-        PromptEnv {
-            platform: "linux".to_string(),
-            date: "2026-06-21".to_string(),
-        }
-    }
-
-    fn tempdir(label: &str) -> PathBuf {
-        let Ok(duration) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        else {
-            panic!("system clock before UNIX_EPOCH while creating tempdir for {label}");
-        };
-        let nanos = duration.as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "hya-core-prompt-{label}-{nanos}-{}",
-            std::process::id()
-        ));
-        assert!(
-            std::fs::create_dir_all(&dir).is_ok(),
-            "failed to create tempdir for {label}: {}",
-            dir.display()
-        );
-        std::fs::canonicalize(&dir).unwrap_or(dir)
-    }
-
     #[test]
     fn context_file_discovery_entries_and_rendering_order_parent_before_child() {
-        let out = render_environment_and_context(
-            &env(),
-            &[("AGENTS.md".to_string(), "Prefer spaces.".to_string())],
-        );
+        let env = PromptEnv {
+            platform: "linux".into(),
+            date: "2026-06-21".into(),
+        };
+        let out =
+            render_environment_and_context(&env, &[("AGENTS.md".into(), "Prefer spaces.".into())]);
         assert!(out.starts_with("## Environment\n- platform: linux\n- date: 2026-06-21\n"));
-        assert!(out.contains("## Project context: AGENTS.md") && out.contains("Prefer spaces."));
-        assert!(!out.contains("You are hya"));
-
-        let root = tempdir("discover");
-        let parent = root.join("proj");
-        let child = parent.join("nested");
+        assert!(
+            out.contains("## Project context: AGENTS.md")
+                && out.contains("Prefer spaces.")
+                && !out.contains("You are hya")
+        );
+        let root = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let (parent, child) = (root.path().join("proj"), root.path().join("proj/nested"));
         assert!(std::fs::create_dir_all(&child).is_ok());
         assert!(std::fs::write(parent.join("AGENTS.md"), "PARENT_AGENTS_BODY").is_ok());
         assert!(std::fs::write(child.join("AGENTS.md"), "CHILD_AGENTS_BODY!").is_ok());
-
         let entries = context_file_entries(&child);
-        let parent_canon = std::fs::canonicalize(&parent).unwrap_or(parent.clone());
-        let p_entry = entries
-            .iter()
-            .find(|e| e.path == parent_canon.join("AGENTS.md"));
-        let c_entry = entries
-            .iter()
-            .find(|e| e.path == parent_canon.join("nested/AGENTS.md"));
-        assert_eq!(p_entry.map(|e| (e.scope, e.bytes)), Some(("parent", 18)));
-        assert_eq!(c_entry.map(|e| (e.scope, e.bytes)), Some(("project", 18)));
-        let order: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
-        assert!(
-            order
+        let pc = canon(&parent);
+        let (pe, ce) = (
+            entries.iter().find(|e| e.path == pc.join("AGENTS.md")),
+            entries
                 .iter()
-                .position(|p| p == &parent_canon.join("AGENTS.md"))
-                < order
-                    .iter()
-                    .position(|p| p == &parent_canon.join("nested/AGENTS.md"))
+                .find(|e| e.path == pc.join("nested/AGENTS.md")),
         );
-
-        let files = discover_context_files(&child);
-        let rendered = render_environment_and_context(&env(), &files);
+        assert_eq!(
+            (
+                pe.map(|e| (e.scope, e.bytes)),
+                ce.map(|e| (e.scope, e.bytes))
+            ),
+            (Some(("parent", 18)), Some(("project", 18)))
+        );
+        assert!(
+            entries.iter().position(|e| e.path == pc.join("AGENTS.md"))
+                < entries
+                    .iter()
+                    .position(|e| e.path == pc.join("nested/AGENTS.md"))
+        );
+        let rendered = render_environment_and_context(&env, &discover_context_files(&child));
         assert!(
             rendered
                 .find("PARENT_AGENTS_BODY")
                 .zip(rendered.find("CHILD_AGENTS_BODY!"))
-                .is_some_and(|(parent_pos, child_pos)| parent_pos < child_pos)
+                .is_some_and(|(a, b)| a < b)
                 && rendered.matches("## Project context:").count() >= 2
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
