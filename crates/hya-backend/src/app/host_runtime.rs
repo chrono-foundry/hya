@@ -2436,25 +2436,11 @@ impl AppHostRuntime {
 }
 
 #[cfg(unix)]
-// Like `HostRuntime` above: the boxed future is built by an inherent fn.
 impl hya_tool_loader::PreparedApi for AppHostRuntime {
-    fn invoke<'life0, 'async_trait>(
-        &'life0 self,
+    fn invoke<'a>(
+        &'a self,
         call: BundleApiInvocation,
-    ) -> BoxFuture<'async_trait, Result<hya_tool_loader::PreparedApiReply, HostError>>
-    where
-        'life0: 'async_trait,
-    {
-        self.invoke_prepared_api(call)
-    }
-}
-
-#[cfg(unix)]
-impl AppHostRuntime {
-    fn invoke_prepared_api(
-        &self,
-        call: BundleApiInvocation,
-    ) -> BoxFuture<'_, Result<hya_tool_loader::PreparedApiReply, HostError>> {
+    ) -> BoxFuture<'a, Result<hya_tool_loader::PreparedApiReply, HostError>> {
         Box::pin(self.invoke_api_with_offers(call))
     }
 }

@@ -44,13 +44,12 @@ type Response<T> = Result<Request<T>>;
 pub type PreparedApiReply = (abi::BundleApiResult, Vec<hya_native_v3_wire::domain::Event>);
 
 /// Host adapter for scope-aware dispatch to a bundle API peer.
-#[async_trait::async_trait]
 pub trait PreparedApi: Send + Sync {
     /// Invoke the endpoint and return any events explicitly offered by the peer.
-    async fn invoke(
-        &self,
+    fn invoke<'a>(
+        &'a self,
         call: abi::BundleApiInvocation,
-    ) -> std::result::Result<PreparedApiReply, abi::HostError>;
+    ) -> futures::future::BoxFuture<'a, std::result::Result<PreparedApiReply, abi::HostError>>;
 }
 
 /// Receive only live events selected by the subscriber's host-side predicate.
