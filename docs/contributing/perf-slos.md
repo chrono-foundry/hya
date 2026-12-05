@@ -24,26 +24,22 @@ describe acceptance at target load.
 
 ## Usage
 
-From the repository root:
+From the repository root, run the active isolated performance probes documented in [Performance Bottleneck Harness](perf-harness.md) (the earlier `counters` structural test and `xtask perf-gate` harness from the HT-0/HT-19 campaigns were retired after the milestone baselines were recorded):
 
 ```sh
-# Deterministic PR fixture (also run by Rust CI).
-cargo test -p hya-backend --test counters structural
+# Round consumer CPU probe (HT-9.3)
+CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --lib \
+  round_emit_cpu_at_5000_tokens_per_second -- --ignored --nocapture --test-threads=1
 
-# Compare the default release profiles against HT-0.
-cargo run -p xtask -- perf-gate --release
+# Event hub fan-out probe (E6)
+CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --lib \
+  hub_cost_per_event -- --ignored --nocapture
 
-# Record a valid five-run distribution against a new milestone.
-cargo run --release -p xtask -- perf-gate --release \
-  --milestone ht-1 --profile text-8 --record
-
-# Replay the selected milestone check against the recorded budgets.
-cargo run --release -p xtask -- perf-gate --release \
-  --milestone ht-1 --profile text-8
-
-# Validate HT-19.1 target and overload evidence after recording that baseline.
-cargo run --release -p xtask -- perf-gate --release \
-  --milestone ht-19.1 --enforce-slos --slo-evidence measurements.json
+# SSE frame decoder and loopback transport probes (E5a / E5b)
+CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --test it \
+  perf_decoder_per_frame -- --ignored --nocapture --test-threads=1
+CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --test it \
+  perf_sse_loopback -- --ignored --nocapture --test-threads=1
 ```
 
 The same executable can use a prebuilt release backend with
