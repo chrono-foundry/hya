@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { syntaxColors } from "../src/theme"
 import { renderApp, type RenderedApp } from "./support/appHarness"
 
 let app: RenderedApp | undefined
@@ -34,6 +35,7 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
     expect(frame).toContain("Show code")
     expect(frame).toContain("Heading")
     expect(frame).toContain("const answer = 42")
+    expect(app.span("const")!.fg).toBe(syntaxColors.keyword.toLowerCase())
   })
 
   test("submitting a prompt streams the assistant reply into the transcript", async () => {

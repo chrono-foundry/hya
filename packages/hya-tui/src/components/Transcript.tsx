@@ -1,12 +1,14 @@
-import { BoxRenderable, CodeRenderable, StyledText, SyntaxStyle, TextAttributes, TextRenderable, bold, fg, type MarkdownOptions, type MarkdownRenderable, type Renderable, type ScrollBoxRenderable } from "@opentui/core"
+import { BoxRenderable, RGBA, StyledText, SyntaxStyle, TextAttributes, TextRenderable, type MarkdownOptions, type MarkdownRenderable, type Renderable, type RenderContext, type ScrollBoxRenderable, type TextChunk } from "@opentui/core"
 import { useRenderer } from "@opentui/solid"
+import hljs from "highlight.js/lib/common"
+import type { Token, Tokens } from "marked"
 import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type JSX } from "solid-js"
 import { startupInput, useApp, type TranscriptScroller } from "../app/controller"
 import { foldAttachments, foldedAttachments, formatBytes } from "../composer/input"
 import { extensionManager, type HookCard, type ToolCallInput } from "../extensions/manager"
 import { hooked } from "../extensions/renderTree"
 import { messageBlockGap, pageStep, parseSkillBlock, reasoningExpanded, reasoningLabel, ScrollFollow, skillBlockLabel, toolExpanded, transcriptViews, type Block, type MessageView, type Tone, type ToolStatus, mainContent, startupLines, type LineTone } from "../state/store"
-import { colors, currentTheme, diffColors, syntaxStylesFor, themeName, toolColors } from "../theme"
+import { colors, currentTheme, diffColors, syntaxColors, syntaxStylesFor, themeName, toolColors } from "../theme"
 
 export const spinnerFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const
 const [spinnerFrame, setSpinnerFrame] = createSignal(0); let spinnerUsers = 0, spinnerTimer: ReturnType<typeof setInterval> | undefined
@@ -20,30 +22,70 @@ export function paintSelection(root: Renderable, color: string) { for (const sta
 
 const sharedSyntax = new Map<string, SyntaxStyle>()
 export const markdownSyntaxStyle = () => { const t = currentTheme(); let s = sharedSyntax.get(t.name); if (!s) sharedSyntax.set(t.name, (s = SyntaxStyle.fromStyles(syntaxStylesFor(t)))); return s }
-const mdRenderNode: NonNullable<MarkdownOptions["renderNode"]> = (token, context) => {
-  if (token.type !== "code") return undefined; const code = context.defaultRender() as CodeRenderable | null; if (!code) return undefined
-  code.drawUnstyledText = true; code.marginTop = code.marginBottom = 0
-  const box = new BoxRenderable(code.ctx, { width: "100%", flexDirection: "column", flexShrink: 0, backgroundColor: colors.panel, paddingX: 1, marginBottom: 1 }), lang = typeof token.lang === "string" ? token.lang.trim().split(/\s+/)[0] : ""
-  if (lang) box.add(new TextRenderable(code.ctx, { content: lang, fg: colors.muted, height: 1 })); box.add(code); return box
+// Fenced code: highlight.js is synchronous, so a block shows colored in the frame it arrives in; its `hljs-*` scopes map to the theme's syntax colors.
+hljs.registerAliases(["zsh", "console"], { languageName: "bash" }); hljs.registerAliases(["toml"], { languageName: "ini" }); hljs.registerAliases(["jsonc", "json5"], { languageName: "json" })
+type Ink = { fg: string; attributes?: number }
+const scopeRoles: Record<string, keyof typeof syntaxColors | "muted" | "add" | "remove"> = { comment: "comment", doctag: "comment", quote: "comment", keyword: "keyword", "selector-tag": "keyword", "variable.language": "keyword", meta: "keyword", string: "string", regexp: "string", char: "string", symbol: "string", number: "number", literal: "number", "title.function": "function", "title.function.invoke": "function", section: "function", type: "type", built_in: "type", "title.class": "type", "title.class.inherited": "type", class: "type", name: "type", "selector-class": "type", operator: "operator", punctuation: "muted", addition: "add", deletion: "remove" }
+const scopeInk = (scope: string): Ink | undefined => { const r = scopeRoles[scope] ?? scopeRoles[scope.split(".")[0]!]; return !r ? undefined : r === "muted" ? { fg: colors.muted } : r === "add" ? { fg: diffColors.add } : r === "remove" ? { fg: diffColors.remove } : { fg: syntaxColors[r], ...(r === "comment" ? { attributes: TextAttributes.ITALIC } : {}) } }
+const htmlEntities: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&#x27;": "'", "&#39;": "'" }
+const chunk = (text: string, ink: Ink, link?: string): TextChunk => ({ __isChunk: true, text, fg: RGBA.fromHex(ink.fg), attributes: ink.attributes ?? 0, ...(link ? { link: { url: link } } : {}) })
+export function highlightCode(code: string, lang: string): TextChunk[] {
+  if (!lang || !hljs.getLanguage(lang)) return [chunk(code, { fg: colors.fg })]
+  const html = hljs.highlight(code, { language: lang, ignoreIllegals: true }).value, out: TextChunk[] = [], stack: (Ink | undefined)[] = [], re = /<span class="([^"]*)">|<\/span>|([^<]+)/g
+  // `hljs-title function_` is the scope `title.function`; an unstyled scope (`params`) inherits the enclosing style.
+  for (let m = re.exec(html); m; m = re.exec(html)) { if (m[1] !== undefined) { const [first, ...rest] = m[1].split(" "); stack.push(scopeInk([first!.replace(/^hljs-/, ""), ...rest.map((n) => n.replace(/_+$/, ""))].join(".")) ?? stack.at(-1)) } else if (m[2] === undefined) stack.pop(); else out.push(chunk(m[2].replace(/&(?:amp|lt|gt|quot|#x27|#39);/g, (e) => htmlEntities[e]!), stack.at(-1) ?? { fg: colors.fg })) }
+  return out
 }
-Object.assign(mdRenderNode, { codeBlockOnly: false })
-
-function visibleStreamingText(text: string): string {
-  const ls = text.lastIndexOf("\n") + 1; if (!/^ {0,3}#{1,6}[ \t]*$/.test(text.slice(ls))) return text
-  let fence: { m: string; l: number } | undefined
-  for (const line of text.slice(0, ls).split("\n")) { const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line); if (!f) continue; if (!fence) fence = { m: f[1]![0]!, l: f[1]!.length }; else if (fence.m === f[1]![0]! && f[1]!.length >= fence.l && !f[2]?.trim()) fence = undefined }
-  return fence ? text : text.slice(0, ls)
+const inline = (tokens: readonly Token[] | undefined, ink: Ink, link?: string): TextChunk[] => (tokens ?? []).flatMap((t): TextChunk[] => {
+  const a = ink.attributes ?? 0
+  switch (t.type) {
+    case "strong": return inline(t.tokens, { ...ink, attributes: a | TextAttributes.BOLD }, link)
+    case "em": return inline(t.tokens, { ...ink, attributes: a | TextAttributes.ITALIC }, link)
+    case "del": return inline(t.tokens, { fg: colors.muted, attributes: a | TextAttributes.STRIKETHROUGH }, link)
+    case "codespan": return [chunk(t.text, { ...ink, fg: syntaxColors.inlineCode }, link)]
+    case "br": return [chunk("\n", ink)]
+    // An OSC 8 hyperlink; the destination stays readable where the terminal draws none.
+    case "link": return [...inline(t.tokens, { fg: colors.link, attributes: a | TextAttributes.UNDERLINE }, t.href), ...(t.text !== t.href && `mailto:${t.text}` !== t.href ? [chunk(` (${t.href})`, { ...ink, fg: colors.muted })] : [])]
+    case "image": return [chunk(`[image: ${t.text || t.href}]`, { ...ink, fg: colors.muted }, t.href)]
+    case "checkbox": return []
+    case "text": return "tokens" in t && t.tokens?.length ? inline(t.tokens, ink, link) : [chunk(t.text, ink, link)]
+    default: return [chunk("text" in t && typeof t.text === "string" ? t.text : t.raw, ink, link)]
+  }
+})
+const mdText = (ctx: RenderContext, chunks: TextChunk[], wrapMode: "word" | "char" = "word") => new TextRenderable(ctx, { content: new StyledText(chunks), width: "100%", wrapMode, selectable: true })
+const mdColumn = (ctx: RenderContext, o: ConstructorParameters<typeof BoxRenderable>[1] = {}) => new BoxRenderable(ctx, { width: "100%", flexDirection: "column", flexShrink: 0, ...o })
+const bullets = ["•", "◦", "▪"]
+/** The blocks of a list item or a quote; a loose list or a quote keeps a blank row between them, but a nested list hangs right under its item's text. */
+function mdBlocks(ctx: RenderContext, tokens: readonly Token[], ink: Ink, depth: number, gap: boolean): BoxRenderable { const box = mdColumn(ctx); let first = true; for (const t of tokens) { const b = mdBlock(ctx, t, ink, depth); if (!b) continue; if (gap && !first && t.type !== "list") b.marginTop = 1; box.add(b); first = false } return box }
+function mdBlock(ctx: RenderContext, t: Token, ink: Ink, depth: number): BoxRenderable | TextRenderable | undefined {
+  const a = ink.attributes ?? 0
+  switch (t.type) {
+    // Muted text (reasoning) keeps its headings muted.
+    case "heading": { const h = t as Tokens.Heading, fg = ink.fg === colors.muted ? colors.muted : colors.heading; return mdText(ctx, inline(h.tokens, h.depth === 1 ? { fg, attributes: a | TextAttributes.BOLD | TextAttributes.UNDERLINE } : h.depth === 2 ? { fg, attributes: a | TextAttributes.BOLD } : { fg: colors.muted, attributes: a | TextAttributes.BOLD })) }
+    case "paragraph": case "text": return mdText(ctx, inline("tokens" in t && t.tokens?.length ? t.tokens : [t], ink))
+    case "list": {
+      const l = t as Tokens.List, box = mdColumn(ctx), start = typeof l.start === "number" ? l.start : 1, marks = l.items.map((it, i) => it.task ? (it.checked ? "☑" : "☐") : l.ordered ? `${start + i}.` : bullets[depth % bullets.length]!), w = Math.max(...marks.map((m) => Bun.stringWidth(m))) + 1
+      l.items.forEach((it, i) => { const row = new BoxRenderable(ctx, { width: "100%", flexDirection: "row", flexShrink: 0, marginTop: l.loose && i > 0 ? 1 : 0 }), body = mdBlocks(ctx, it.tokens, ink, depth + 1, l.loose); row.add(new TextRenderable(ctx, { content: marks[i]!, fg: it.task && it.checked ? colors.success : colors.muted, width: w, flexShrink: 0, selectable: true })); body.flexGrow = 1; body.flexShrink = 1; body.width = "auto"; row.add(body); box.add(row) })
+      return box
+    }
+    // Framed with the language as title, as every theme's panel is the terminal background; code wraps by character, as a transcript has no horizontal scroll.
+    case "code": { const c = t as Tokens.Code, lang = c.lang?.trim().split(/\s+/)[0] ?? "", box = mdColumn(ctx, { backgroundColor: colors.panel, border: true, borderStyle: "single", borderColor: colors.border, paddingX: 1, ...(lang ? { title: ` ${lang} `, titleColor: colors.muted } : {}) }); box.add(mdText(ctx, highlightCode(c.text.replace(/\n$/, ""), lang.toLowerCase()), "char")); return box }
+    case "blockquote": { const q = mdBlocks(ctx, (t as Tokens.Blockquote).tokens, { fg: colors.muted, attributes: a | TextAttributes.ITALIC }, depth, true); q.border = ["left"]; q.borderColor = colors.border; q.paddingLeft = 1; return q }
+    case "html": return mdText(ctx, [chunk(t.raw.replace(/\n+$/, ""), { ...ink, fg: colors.muted })])
+    // At the top level OpenTUI draws these; inside a list item or a quote they keep their source.
+    case "table": case "hr": return mdText(ctx, [chunk(t.raw.replace(/\n+$/, ""), ink)])
+  }
+  return undefined
 }
-export function Markdown(props: { text: string; streaming?: boolean }) {
-  let view: MarkdownRenderable | undefined; const previewed = new WeakMap<CodeRenderable, string>()
-  createEffect(() => {
-    const text = props.text, streaming = props.streaming ?? false; if (!view) return; view.streaming = streaming
-    const visible = streaming ? visibleStreamingText(text) : text
-    if (view.content !== visible) { if (!streaming) view._parseState = null; view.content = visible }
-    if (streaming) for (const b of view._blockStates) if (b.token.type === "heading" && b.renderable instanceof CodeRenderable && b.token.text) { const sig = `${colors.heading}\0${b.token.text}`; if (previewed.get(b.renderable) !== sig) { previewed.set(b.renderable, sig); b.renderable.updateStreamingPreview(b.renderable.content, new StyledText([bold(fg(colors.heading)(b.token.text))])) } }
-  })
-  createEffect(on(themeName, () => { if (!view) return; view.syntaxStyle = markdownSyntaxStyle(); view.fg = colors.fg; view.clearCache() }, { defer: true }))
-  return <markdown ref={(el: MarkdownRenderable) => (view = el)} syntaxStyle={markdownSyntaxStyle()} fg={colors.fg} conceal renderNode={mdRenderNode} internalBlockMode="top-level" width="100%" />
+const tableOptions = (): NonNullable<MarkdownOptions["tableOptions"]> => ({ style: "grid", widthMode: "content", cellPaddingX: 1, borderColor: colors.border, wrapMode: "word" })
+/** Markdown drawn block by block from `marked` tokens (OpenTUI keeps settled blocks and rebuilds the streaming one); tables and rules are OpenTUI's own. `tone: "muted"` draws muted italics (reasoning). */
+export function Markdown(props: { text: string; streaming?: boolean; tone?: "muted" }) {
+  let view: MarkdownRenderable | undefined; const base = (): Ink => props.tone === "muted" ? { fg: colors.muted, attributes: TextAttributes.ITALIC } : { fg: colors.fg }
+  // OpenTUI spaces blocks with max(block margin, its own); an unset margin reads NaN.
+  const renderNode: NonNullable<MarkdownOptions["renderNode"]> = (t) => { if (t.type === "table" || t.type === "hr") return undefined; const b = mdBlock(view!.ctx, t, base(), 0); if (b) b.marginTop = 0; return b }
+  createEffect(() => { const text = props.text, streaming = props.streaming ?? false; if (!view) return; view.streaming = streaming; if (view.content !== text) { if (!streaming) view._parseState = null; view.content = text } })
+  createEffect(on(themeName, () => { if (!view) return; view.syntaxStyle = markdownSyntaxStyle(); view.fg = base().fg; view.tableOptions = tableOptions(); view.clearCache() }, { defer: true }))
+  return <markdown ref={(el: MarkdownRenderable) => (view = el)} syntaxStyle={markdownSyntaxStyle()} fg={base().fg} conceal renderNode={renderNode} tableOptions={tableOptions()} internalBlockMode="top-level" width="100%" />
 }
 
 export function KeyedFor<T extends { id: string }>(props: { each: T[]; children: (item: () => T, index: () => number) => JSX.Element }) {
