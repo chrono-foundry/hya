@@ -18,7 +18,7 @@ export default defineTuiExtension({
       }
       return true;
     });
-    registerToolCards(api);
+    registerToolCards(api, ui);
     registerSubagentsPane(api, ui);
     registerSubagentViewer(api, ui);
     registerSubagentCommands(api, ui);
