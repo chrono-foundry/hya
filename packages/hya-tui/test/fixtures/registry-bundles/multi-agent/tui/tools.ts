@@ -42,13 +42,15 @@ function taskCard(call: ToolCallInput, context: ExtensionContext, rows: readonly
     const session = child ? context.sessions?.items.find((item) => item.id === child) : undefined;
     const row = child ? rows.find((item) => item.sessionId === child) : undefined;
     const title = session?.title || detail || who;
-    // A launch report ("running") stands in only until the session says more; a final one (completed, error) holds.
+    // A member's live state wins; an idle row (also what a bare session yields) yields to a final report
+    // (completed, error); a launch report ("running") stands in only until the session says more.
     const reported = text(outcome.status);
     const launched = reported === "running" || reported === "starting";
+    const active = row?.status && row.status !== "idle" ? row.status : undefined;
     const raw = session?.waiting ? "waiting"
-      : row?.status ?? (reported && !launched ? reported
+      : active ?? (reported && !launched ? reported
         : session ? session.busy ? "running" : "idle"
-        : reported ?? (call.status === "pending" ? "starting" : call.status));
+        : row?.status ?? reported ?? (call.status === "pending" ? "starting" : call.status));
     const status = raw === "completed" ? "done" : raw === "error" ? "failed" : raw;
     const color = statusColors[status] ?? "muted";
     const badge = status === "waiting" ? "waiting for approval or an answer" : status;
