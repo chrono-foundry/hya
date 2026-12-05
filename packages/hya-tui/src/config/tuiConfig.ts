@@ -1,501 +1,185 @@
-/**
- * `tui.toml` (ADR-0036, docs/tui-config.md): the declarative preferences and structure file.
- * The TUI only reads it; `/config init` is the one writer, and only when the
- * file does not exist.
- *
- * Location, first that applies: `$HYA_TUI_TOML`; `tui.toml` next to
- * `$HYA_TUI_CONFIG` (legacy override); `tui.toml` under the Hya config root.
- *
- * Precedence, later wins: built-in preset, the named preset chain
- * (`[presets.<name>]`, `extends`), the top-level component tables, then the
- * session's `/set`. Tables merge key by key; arrays replace.
- *
- * Errors never block startup (D6): a missing file is silent; a syntax error
- * ignores the file (with its line); an unknown key, a wrong type, or an
- * unknown name ignores that item; an unknown preset or a bad `extends` chain
- * falls back to the default preset; a key of a later version is ignored with
- * "not supported in this version". Every warning is a string for `/config`
- * and the start of the transcript.
- */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
-import { validateCustomKeybindings } from "../keys/custom"
-import type { TuiPreferences } from "../prefs"
-import { extensionPanelKey } from "../state/panes"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
+import { sandboxPolicies, type SandboxPolicy } from "../extensions/sandbox"
+import { validateCustomKeybindings, type CustomKeybindings } from "../keys"
+import { hyaConfigDir, hyaStateDir } from "../paths"
+import { extensionPanelKey, parsePaneLayout, type PaneLayout } from "../state/panes"
 import { autoThemeSetting, findTheme } from "../theme"
-import { hyaConfigDir } from "../paths"
-import {
-  availablePresets, builtinPreset, builtinPresetNames, defaultPreset, isBuiltinPreset, presetDescriptions,
-  startupSections, statusSegments, switchableComponents, type BuiltinPreset, type ComponentName, type TuiStructure,
-} from "./presets"
 
-/** Points the TUI at another `tui.toml`. */
-export const tuiTomlEnv = "HYA_TUI_TOML"
-/** The schema version this TUI writes and understands. */
-export const tuiConfigVersion = 2
-/** At most this many named presets in one `extends` chain. */
-export const maxPresetDepth = 8
-
-/** The explicit TOML override, a sibling of the preferences override, or `tui.toml` under the Hya config root. */
-export function tuiConfigPath(env: Record<string, string | undefined>): string {
-  if (env[tuiTomlEnv]) return env[tuiTomlEnv]!
-  if (env.HYA_TUI_CONFIG) return join(dirname(env.HYA_TUI_CONFIG), "tui.toml")
-  return join(hyaConfigDir(env) ?? ".config/hya", "tui.toml")
+export const statusSegments = ["model", "mode", "ctx", "connection", "agent", "cwd", "git", "tokens", "session"] as const
+export type StatusSegment = typeof statusSegments[number]
+export const defaultSegments: readonly StatusSegment[] = ["model", "mode", "cwd", "git", "ctx", "tokens"]
+export const startupSections = ["context", "skills", "commands", "mcp", "bundles", "extensions"] as const
+export type StartupSection = typeof startupSections[number]
+export interface TuiStructure { startup: { enabled: boolean; resources: "compact" | "full"; sections: StartupSection[]; quiet: boolean }; todos: { enabled: boolean; max_rows: number }; subagents: { enabled: boolean }; statusline: { enabled: boolean; segments: StatusSegment[]; placement: "below" | "band" }; composer: { style: "box" | "band"; border_info: StatusSegment[]; paste: { collapse_lines: number; collapse_chars: number; wrap: boolean; image_resize: boolean } }; sidebar: { enabled: boolean }; commands: { skill_commands: boolean } }
+export type ComponentName = keyof TuiStructure
+export const switchableComponents = ["startup", "statusline", "todos", "subagents", "sidebar"] as const satisfies readonly ComponentName[]
+export const builtinPresetNames = ["minimal", "statusline", "dock", "workspace"] as const
+export type BuiltinPreset = typeof builtinPresetNames[number]
+export const defaultPreset: BuiltinPreset = "statusline", availablePresets: readonly BuiltinPreset[] = builtinPresetNames
+export const isBuiltinPreset = (n: string): n is BuiltinPreset => (builtinPresetNames as readonly string[]).includes(n)
+export const presetDescriptions: Record<BuiltinPreset, string> = { minimal: "transcript and input; model and mode on the input border", statusline: "transcript, input, and one status row below it (default)", dock: "status band right above a ╰─ input, with open todo and running subagent rows", workspace: "the tiled workspace: Projects, Sessions, Todos, Context sidebars and the layout tree" }
+export function builtinPreset(name: BuiltinPreset): TuiStructure {
+  const s: TuiStructure = { startup: { enabled: true, resources: "compact", sections: [...startupSections], quiet: false }, todos: { enabled: false, max_rows: 3 }, subagents: { enabled: false }, statusline: { enabled: true, segments: [...defaultSegments], placement: "below" }, composer: { style: "box", border_info: [], paste: { collapse_lines: 10, collapse_chars: 1000, wrap: true, image_resize: true } }, sidebar: { enabled: false }, commands: { skill_commands: true } }
+  if (name === "minimal") { s.statusline.enabled = false; s.composer.border_info = ["model", "mode"] }
+  else if (name === "dock") { s.composer.style = "band"; s.statusline.placement = "band"; s.todos.enabled = s.subagents.enabled = true }
+  else if (name === "workspace") s.sidebar.enabled = s.todos.enabled = s.subagents.enabled = true
+  return s
 }
 
-export interface LoadedTuiConfig {
-  path: string
-  exists: boolean
-  /** The parsed table; absent when the file is missing or unusable. */
-  raw?: Record<string, unknown>
-  /** File-level problems (unreadable, syntax error). */
-  warnings: string[]
-}
-
-const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
-const parseMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/^TOML Parse error:\s*/, "")
-
-/**
- * The 1-based line of a TOML syntax error: the shortest prefix of `source`
- * that fails with the same message (Bun's parser reports no usable
- * position). `undefined` when no prefix reproduces it.
- */
-export function tomlErrorLine(source: string, message: string): number | undefined {
-  const lines = source.split("\n")
-  for (let count = 1; count <= Math.min(lines.length, 2000); count++) {
-    try {
-      Bun.TOML.parse(`${lines.slice(0, count).join("\n")}\n`)
-    } catch (error) {
-      if (parseMessage(error) === message) return count
-    }
-  }
-  return undefined
-}
-
-/** Parse `tui.toml` text; never throws. */
-export function parseTuiConfig(source: string, path: string): Pick<LoadedTuiConfig, "raw" | "warnings"> {
-  try {
-    const raw: unknown = Bun.TOML.parse(source)
-    return isTable(raw) ? { raw, warnings: [] } : { warnings: [`Ignored ${path}: not a TOML table`] }
-  } catch (error) {
-    const message = parseMessage(error)
-    const line = tomlErrorLine(source, message)
-    return { warnings: [`Ignored ${path}${line ? ` (line ${line})` : ""}: ${message}; using the ${defaultPreset} preset`] }
-  }
-}
-
-/** Read and parse `tui.toml`; never throws. */
-export function loadTuiConfig(path: string): LoadedTuiConfig {
-  let source: string
-  try {
-    source = readFileSync(path, "utf8")
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { path, exists: false, warnings: [] }
-    return { path, exists: true, warnings: [`Ignored unreadable ${path}: ${error instanceof Error ? error.message : String(error)}`] }
-  }
-  return { path, exists: true, ...parseTuiConfig(source, path) }
-}
-
-/** Session layer: `/set preset <name>` and `/set <component> on|off`; never written to a file. */
-export interface SessionOverrides {
-  preset?: string
-  enabled?: Partial<Record<typeof switchableComponents[number], boolean>>
-}
-
+export const tuiTomlEnv = "HYA_TUI_TOML", tuiConfigVersion = 2, maxPresetDepth = 8
+export interface LoadedTuiConfig { path: string; exists: boolean; raw?: Record<string, unknown>; warnings: string[] }
+export interface SessionOverrides { preset?: string; enabled?: Partial<Record<typeof switchableComponents[number], boolean>> }
 export type DeclarativePreferences = Pick<TuiPreferences, "theme" | "vim" | "notifications" | "permissionMode" | "keybindings">
 export type PaneSettings = Record<string, Record<string, unknown> & { enabled?: boolean }>
+export interface ResolvedTuiConfig { preferences: DeclarativePreferences; panes: PaneSettings; preset: string; presetSource: "default" | "tui.toml" | "this session"; chain: string[]; structure: TuiStructure; sources: Record<string, string>; warnings: string[] }
 
-export interface ResolvedTuiConfig {
-  preferences: DeclarativePreferences
-  panes: PaneSettings
-  /** The preset in effect (a built-in or a `[presets.*]` name). */
-  preset: string
-  /** Where `preset` came from. */
-  presetSource: "default" | "tui.toml" | "this session"
-  /** The `extends` chain from the preset in effect down to its built-in base. */
-  chain: string[]
-  structure: TuiStructure
-  /** `component.key` → the layer that set it (`preset statusline`, `preset focus`, `tui.toml`, `this session`). */
-  sources: Record<string, string>
-  /** Every problem found while resolving, for `/config` and the transcript. */
-  warnings: string[]
+const isTable = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
+const parseMsg = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^TOML Parse error:\s*/, "")
+export const tuiConfigPath = (env: Record<string, string | undefined>) => env[tuiTomlEnv] || join(hyaConfigDir(env) ?? ".config/hya", "tui.toml")
+export function tomlErrorLine(source: string, message: string): number | undefined {
+  const lines = source.split("\n")
+  for (let n = 1; n <= Math.min(lines.length, 2000); n++) { try { Bun.TOML.parse(`${lines.slice(0, n).join("\n")}\n`) } catch (e) { if (parseMsg(e) === message) return n } }
 }
+export function parseTuiConfig(source: string, path: string): Pick<LoadedTuiConfig, "raw" | "warnings"> {
+  try { const raw: unknown = Bun.TOML.parse(source); return isTable(raw) ? { raw, warnings: [] } : { warnings: [`Ignored ${path}: not a TOML table`] } }
+  catch (e) { const msg = parseMsg(e), line = tomlErrorLine(source, msg); return { warnings: [`Ignored ${path}${line ? ` (line ${line})` : ""}: ${msg}; using the ${defaultPreset} preset`] } }
+}
+export const loadTuiConfig = (path: string): LoadedTuiConfig => { try { return { path, exists: true, ...parseTuiConfig(readFileSync(path, "utf8"), path) } } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? { path, exists: false, warnings: [] } : { path, exists: true, warnings: [`Ignored unreadable ${path}: ${e instanceof Error ? e.message : String(e)}`] } } }
 
-type Rule = {
-  /** The value to store, or `undefined` when the value has the wrong type. */
-  read(value: unknown): unknown
-  expected: string
-  /** A value this version does not draw yet (`placement = "band"` before the dock). */
-  later?(value: unknown): boolean
+type Rule = { read(v: unknown): unknown; expected: string; list?: { known: readonly string[]; noun: string } }
+type TableRule = { table: Record<string, Rule> }
+const bool: Rule = { read: (v) => typeof v === "boolean" ? v : undefined, expected: "true or false" }
+const int = (min: number, max = Number.MAX_SAFE_INTEGER): Rule => ({ read: (v) => Number.isInteger(v) && (v as number) >= min && (v as number) <= max ? v : undefined, expected: max === Number.MAX_SAFE_INTEGER ? `an integer ≥ ${min}` : `an integer from ${min} to ${max}` })
+const oneOf = (vs: readonly string[]): Rule => ({ read: (v) => typeof v === "string" && vs.includes(v) ? v : undefined, expected: vs.map((x) => JSON.stringify(x)).join(" or ") })
+const listOf = (known: readonly string[], noun: string): Rule => ({ read: (v) => Array.isArray(v) && v.every((x) => typeof x === "string") ? v : undefined, expected: `an array of ${noun} names (${known.join(", ")})`, list: { known, noun } })
+const rules: Record<ComponentName, Record<string, Rule | TableRule>> = {
+  startup: { enabled: bool, resources: oneOf(["compact", "full"]), sections: listOf(startupSections, "section"), quiet: bool },
+  todos: { enabled: bool, max_rows: int(1, 6) }, subagents: { enabled: bool },
+  statusline: { enabled: bool, segments: listOf(statusSegments, "segment"), placement: oneOf(["below", "band"]) },
+  composer: { style: oneOf(["box", "band"]), border_info: listOf(statusSegments, "segment"), paste: { table: { collapse_lines: int(0), collapse_chars: int(1), wrap: bool, image_resize: bool } } },
+  sidebar: { enabled: bool }, commands: { skill_commands: bool },
 }
-/** A nested table (`[composer.paste]`): its keys merge one by one like a component's. */
-type TableRule = { table: Record<string, Rule>; laterKeys?: readonly string[] }
-const isTableRule = (rule: Rule | TableRule): rule is TableRule => "table" in rule
+const laterKeys: Record<ComponentName, readonly string[]> = { startup: [], todos: [], subagents: [], statusline: [], composer: ["attachments"], sidebar: ["left", "right", "min_columns"], commands: [] }
+const laterComponents = ["layout", "transcript"] as const, prefKeys = ["theme", "vim", "notifications", "permission_mode", "keys"], compNames = Object.keys(rules) as ComponentName[]
+const notSupported = (k: string) => `${k} is not supported in this version; ignored`
 
-const bool: Rule = { read: (value) => typeof value === "boolean" ? value : undefined, expected: "true or false" }
-const segmentList: Rule = {
-  read: (value) => Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined,
-  expected: `an array of segment names (${statusSegments.join(", ")})`,
-}
-const integer = (min: number, max = Number.MAX_SAFE_INTEGER): Rule => ({
-  read: (value) => Number.isInteger(value) && (value as number) >= min && (value as number) <= max ? value : undefined,
-  expected: max === Number.MAX_SAFE_INTEGER ? `an integer ≥ ${min}` : `an integer from ${min} to ${max}`,
-})
-const oneOf = (values: readonly string[], later: readonly string[] = []): Rule => ({
-  read: (value) => typeof value === "string" && values.includes(value) ? value : undefined,
-  expected: values.map((value) => JSON.stringify(value)).join(" or "),
-  later: (value) => later.includes(value as string),
-})
-
-const sectionList: Rule = {
-  read: (value) => Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined,
-  expected: `an array of section names (${startupSections.join(", ")})`,
-}
-const rules: { [Component in ComponentName]: Record<keyof TuiStructure[Component] & string, Rule | TableRule> } = {
-  startup: { enabled: bool, resources: oneOf(["compact", "full"]), sections: sectionList, quiet: bool },
-  todos: { enabled: bool, max_rows: integer(1, 6) },
-  subagents: { enabled: bool },
-  statusline: { enabled: bool, segments: segmentList, placement: oneOf(["below", "band"]) },
-  composer: {
-    style: oneOf(["box", "band"]),
-    border_info: segmentList,
-    paste: { table: { collapse_lines: integer(0), collapse_chars: integer(1), wrap: bool, image_resize: bool } },
-  },
-  sidebar: { enabled: bool },
-  commands: { skill_commands: bool },
-}
-/** Keys of a known component that a later version reads. */
-const laterKeys: Record<ComponentName, readonly string[]> = {
-  startup: [],
-  todos: [],
-  subagents: [],
-  statusline: [],
-  composer: ["attachments"],
-  sidebar: ["left", "right", "min_columns"],
-  commands: [],
-}
-/** Component tables a later version reads (startup list, dock rows, layout tree). */
-const laterComponents = ["layout", "transcript"] as const
-const preferenceKeys = ["theme", "vim", "notifications", "permission_mode", "keys"]
-const componentNames = Object.keys(rules) as ComponentName[]
-
-const notSupported = (key: string): string => `${key} is not supported in this version; ignored`
-
-/** Apply one layer's table for `component`; invalid items are skipped with a warning. */
-function applyComponent(
-  structure: TuiStructure, sources: Record<string, string>, warnings: string[],
-  component: ComponentName, table: unknown, layer: string, prefix: string,
-): void {
-  if (!isTable(table)) {
-    warnings.push(`${prefix}${component} must be a table; ignored`)
-    return
-  }
-  applyTable(
-    structure[component] as unknown as Record<string, unknown>, rules[component] as Record<string, Rule | TableRule>, laterKeys[component],
-    sources, warnings, table, layer, `${prefix}${component}`, component,
-  )
-}
-
-/** Apply `table` onto `target` key by key; nested tables recurse. */
-function applyTable(
-  target: Record<string, unknown>, tableRules: Record<string, Rule | TableRule>, later: readonly string[],
-  sources: Record<string, string>, warnings: string[], table: Record<string, unknown>, layer: string, prefix: string, path: string,
-): void {
-  for (const [key, value] of Object.entries(table)) {
-    const name = `${prefix}.${key}`
-    const rule = tableRules[key]
-    if (!Object.hasOwn(tableRules, key) || !rule) {
-      warnings.push(later.includes(key) ? notSupported(name) : `Unknown key ${name}; ignored`)
-      continue
-    }
-    if (isTableRule(rule)) {
-      if (!isTable(value)) warnings.push(`${name} must be a table; ignored`)
-      else applyTable(target[key] as Record<string, unknown>, rule.table, rule.laterKeys ?? [], sources, warnings, value, layer, name, `${path}.${key}`)
-      continue
-    }
-    const read = rule.read(value)
-    if (read === undefined) {
-      warnings.push(`${name}: expected ${rule.expected}; ignored`)
-      continue
-    }
-    if (rule.later?.(read)) {
-      warnings.push(notSupported(`${name} = ${JSON.stringify(read)}`))
-      continue
-    }
-    if (rule === segmentList || rule === sectionList) {
-      const known: readonly string[] = rule === segmentList ? statusSegments : startupSections
-      const noun = rule === segmentList ? "segment" : "section"
-      const names = read as string[]
-      const unknown = names.filter((item) => !known.includes(item))
-      if (unknown.length) warnings.push(`${name}: unknown ${noun}${unknown.length === 1 ? "" : "s"} ${unknown.join(", ")}; ignored`)
-      target[key] = [...new Set(names.filter((item) => !unknown.includes(item)))]
-    } else {
-      target[key] = read
-    }
-    sources[`${path}.${key}`] = layer
+function applyTable(target: Record<string, unknown>, tr: Record<string, Rule | TableRule>, later: readonly string[], sources: Record<string, string>, warnings: string[], table: Record<string, unknown>, layer: string, prefix: string, path: string) {
+  for (const [k, v] of Object.entries(table)) {
+    const name = `${prefix}.${k}`, rule = tr[k]
+    if (!Object.hasOwn(tr, k) || !rule) { warnings.push(later.includes(k) ? notSupported(name) : `Unknown key ${name}; ignored`); continue }
+    if ("table" in rule) { if (!isTable(v)) warnings.push(`${name} must be a table; ignored`); else applyTable(target[k] as Record<string, unknown>, rule.table, [], sources, warnings, v, layer, name, `${path}.${k}`); continue }
+    const val = rule.read(v); if (val === undefined) { warnings.push(`${name}: expected ${rule.expected}; ignored`); continue }
+    if (rule.list) { const names = val as string[], bad = names.filter((x) => !rule.list!.known.includes(x)); if (bad.length) warnings.push(`${name}: unknown ${rule.list.noun}${bad.length === 1 ? "" : "s"} ${bad.join(", ")}; ignored`); target[k] = [...new Set(names.filter((x) => !bad.includes(x)))] }
+    else target[k] = val
+    sources[`${path}.${k}`] = layer
   }
 }
-
-interface PresetLayer { name: string; table: Record<string, unknown> }
-
-/** The user presets of `raw.presets`, minus invalid entries (warned). */
+const applyComp = (s: TuiStructure, src: Record<string, string>, w: string[], c: ComponentName, t: unknown, layer: string, pfx: string) => isTable(t) ? applyTable(s[c] as unknown as Record<string, unknown>, rules[c], laterKeys[c], src, w, t, layer, `${pfx}${c}`, c) : w.push(`${pfx}${c} must be a table; ignored`)
+function applyPanes(panes: PaneSettings, val: unknown, warnings: string[], pfx: string) {
+  if (!isTable(val)) { warnings.push(`${pfx}panes must be a table; ignored`); return }
+  for (const [k, st] of Object.entries(val)) {
+    const name = `${pfx}panes.${k}`; if (!extensionPanelKey.test(k) || !isTable(st)) { warnings.push(`${name}: expected a "<bundle>#<pane>" table; ignored`); continue }
+    const { enabled, ...rest } = st; if (enabled !== undefined && typeof enabled !== "boolean") warnings.push(`${name}.enabled: expected true or false; ignored`)
+    panes[k] = { ...panes[k], ...rest, ...(typeof enabled === "boolean" ? { enabled } : {}) }
+  }
+}
 function userPresets(raw: Record<string, unknown>, warnings: string[]): Map<string, Record<string, unknown>> {
-  const presets = new Map<string, Record<string, unknown>>()
-  if (raw.presets === undefined) return presets
-  if (!isTable(raw.presets)) {
-    warnings.push("presets must be a table of named presets; ignored")
-    return presets
-  }
-  for (const [name, table] of Object.entries(raw.presets)) {
-    if (isBuiltinPreset(name)) warnings.push(`presets.${name}: ${name} is a built-in preset; choose another name. Ignored`)
-    else if (!isTable(table)) warnings.push(`presets.${name} must be a table; ignored`)
-    else presets.set(name, table)
-  }
-  return presets
+  const out = new Map<string, Record<string, unknown>>(); if (raw.presets === undefined) return out
+  if (!isTable(raw.presets)) { warnings.push("presets must be a table of named presets; ignored"); return out }
+  for (const [n, t] of Object.entries(raw.presets)) { if (isBuiltinPreset(n)) warnings.push(`presets.${n}: ${n} is a built-in preset; choose another name. Ignored`); else if (!isTable(t)) warnings.push(`presets.${n} must be a table; ignored`); else out.set(n, t) }
+  return out
 }
-
-/** The built-in base and user layers (outermost ancestor first) of preset `name`, or `undefined` (warned) to fall back. */
-function presetChain(name: string, presets: Map<string, Record<string, unknown>>, warnings: string[]): { base: BuiltinPreset; layers: PresetLayer[] } | undefined {
-  const layers: PresetLayer[] = []
-  let current = name
-  for (;;) {
-    if (isBuiltinPreset(current)) {
-      if (!availablePresets.includes(current)) {
-        warnings.push(`${notSupported(`preset ${current}`)}; using ${defaultPreset}`)
-        return undefined
-      }
-      return { base: current, layers }
-    }
-    const table = presets.get(current)
-    if (!table) {
-      warnings.push(`Unknown preset ${current}; using ${defaultPreset}`)
-      return undefined
-    }
-    if (layers.some((layer) => layer.name === current)) {
-      warnings.push(`presets.${current}: extends cycle (${[...layers.map((layer) => layer.name).reverse(), current].join(" → ")}); using ${defaultPreset}`)
-      return undefined
-    }
-    if (layers.length >= maxPresetDepth) {
-      warnings.push(`preset ${name}: more than ${maxPresetDepth} presets in its extends chain; using ${defaultPreset}`)
-      return undefined
-    }
-    layers.unshift({ name: current, table })
-    const parent = table.extends
-    if (parent !== undefined && typeof parent !== "string") warnings.push(`presets.${current}.extends must be a preset name; extending ${defaultPreset}`)
-    current = typeof parent === "string" ? parent : defaultPreset
-  }
-}
-
-/** Apply a user preset's component tables; other keys are warned. */
-function applyPresetLayer(structure: TuiStructure, panes: PaneSettings, sources: Record<string, string>, warnings: string[], layer: PresetLayer): void {
-  for (const [key, value] of Object.entries(layer.table)) {
-    if (key === "extends") continue
-    const prefix = `presets.${layer.name}.`
-    if ((componentNames as string[]).includes(key)) applyComponent(structure, sources, warnings, key as ComponentName, value, `preset ${layer.name}`, prefix)
-    else if (key === "panes") applyPanes(panes, value, warnings, prefix)
-    else if ((laterComponents as readonly string[]).includes(key)) warnings.push(notSupported(`${prefix}${key}`))
-    else warnings.push(`Unknown key ${prefix}${key}; ignored`)
-  }
-}
-
-/** `component.key` (and `component.table.key`) → value, for sources and `/config`. */
 export function structureEntries(structure: TuiStructure): [string, unknown][] {
-  const entries: [string, unknown][] = []
-  const walk = (value: Record<string, unknown>, prefix: string) => {
-    for (const [key, item] of Object.entries(value)) {
-      if (isTable(item)) walk(item, `${prefix}.${key}`)
-      else entries.push([`${prefix}.${key}`, item])
-    }
-  }
-  for (const component of componentNames) walk(structure[component] as unknown as Record<string, unknown>, component)
-  return entries
+  const out: [string, unknown][] = [], walk = (v: Record<string, unknown>, pfx: string) => { for (const [k, x] of Object.entries(v)) isTable(x) ? walk(x, `${pfx}.${k}`) : out.push([`${pfx}.${k}`, x]) }
+  for (const c of compNames) walk(structure[c] as unknown as Record<string, unknown>, c); return out
 }
+export const presetNames = (raw?: Record<string, unknown>) => [...availablePresets, ...(raw ? userPresets(raw, []).keys() : [])]
 
-function seed(name: BuiltinPreset): { structure: TuiStructure; sources: Record<string, string> } {
-  const structure = builtinPreset(name)
-  const sources = Object.fromEntries(structureEntries(structure).map(([key]) => [key, `preset ${name}`]))
-  return { structure, sources }
-}
-
-/** The names `preset` and `/set preset` accept: available built-ins and valid `[presets.*]` entries. */
-export function presetNames(raw: Record<string, unknown> | undefined): string[] {
-  return [...availablePresets, ...(raw ? userPresets(raw, []).keys() : [])]
-}
-
-function readDeclarativePreferences(file: Record<string, unknown>, warnings: string[]): DeclarativePreferences {
-  const preferences: DeclarativePreferences = {}
-  const { theme, permission_mode: permissionMode, keys } = file
-  if (theme !== undefined) {
-    if (typeof theme === "string" && (theme === autoThemeSetting || findTheme(theme))) preferences.theme = theme
-    else warnings.push("theme: expected auto or a known theme name; ignored")
-  }
-  for (const key of ["vim", "notifications"] as const) {
-    const value = file[key]
-    if (typeof value === "boolean") preferences[key] = value
-    else if (value !== undefined) warnings.push(`${key}: expected true or false; ignored`)
-  }
-  if (permissionMode !== undefined) {
-    if (typeof permissionMode === "string" && permissionMode.trim()) preferences.permissionMode = permissionMode
-    else warnings.push("permission_mode: expected a non-empty string; ignored")
-  }
-  if (keys !== undefined) {
-    if (!isTable(keys)) warnings.push("keys must be a table; ignored")
-    else {
-      let accepted: Record<string, unknown> = {}
-      let bindings = {}
-      for (const [key, binding] of Object.entries(keys)) {
-        try {
-          const next = { ...accepted, [key]: binding }
-          bindings = validateCustomKeybindings(next)
-          accepted = next
-        }
-        catch (error) { warnings.push(`keys.${key}: ${(error as Error).message}; ignored`) }
-      }
-      preferences.keybindings = bindings
-    }
-  }
-  return preferences
-}
-
-function applyPanes(panes: PaneSettings, value: unknown, warnings: string[], prefix: string): void {
-  if (!isTable(value)) {
-    warnings.push(`${prefix}panes must be a table; ignored`)
-    return
-  }
-  for (const [key, settings] of Object.entries(value)) {
-    const name = `${prefix}panes.${key}`
-    if (!extensionPanelKey.test(key) || !isTable(settings)) {
-      warnings.push(`${name}: expected a "<bundle>#<pane>" table; ignored`)
-      continue
-    }
-    const { enabled, ...rest } = settings
-    if (enabled !== undefined && typeof enabled !== "boolean") warnings.push(`${name}.enabled: expected true or false; ignored`)
-    panes[key] = { ...panes[key], ...rest, ...(typeof enabled === "boolean" ? { enabled } : {}) }
-  }
-}
-
-/** Resolve the structure from the parsed file (or none) and the session layer; never throws. */
 export function resolveTuiConfig(raw: Record<string, unknown> | undefined, session: SessionOverrides = {}): ResolvedTuiConfig {
-  const warnings: string[] = []
-  const file = raw ?? {}
-  for (const [key, value] of Object.entries(file)) {
-    if (key === "version") {
-      if (!Number.isInteger(value)) warnings.push("version must be an integer; ignored")
-      else if ((value as number) > tuiConfigVersion) warnings.push(`version ${String(value)} is newer than this TUI (${tuiConfigVersion}); reading the keys it knows`)
-    } else if (key === "preset") {
-      if (typeof value !== "string") warnings.push(`preset must be a preset name; using ${defaultPreset}`)
-    } else if (key === "presets" || key === "panes" || preferenceKeys.includes(key) || (componentNames as string[]).includes(key)) {
-      // Read below.
-    } else if ((laterComponents as readonly string[]).includes(key)) {
-      warnings.push(notSupported(`[${key}]`))
-    } else {
-      warnings.push(`Unknown key ${key}; ignored`)
-    }
+  const warnings: string[] = [], file = raw ?? {}
+  for (const [k, v] of Object.entries(file)) {
+    if (k === "version") { if (!Number.isInteger(v)) warnings.push("version must be an integer; ignored"); else if ((v as number) > tuiConfigVersion) warnings.push(`version ${v} is newer than this TUI (${tuiConfigVersion}); reading the keys it knows`) }
+    else if (k === "preset") { if (typeof v !== "string") warnings.push(`preset must be a preset name; using ${defaultPreset}`) }
+    else if (k !== "presets" && k !== "panes" && !prefKeys.includes(k) && !(compNames as string[]).includes(k)) warnings.push((laterComponents as readonly string[]).includes(k) ? notSupported(`[${k}]`) : `Unknown key ${k}; ignored`)
   }
-  const presets = userPresets(file, warnings)
-  const filePreset = typeof file.preset === "string" ? file.preset : undefined
-  let preset = session.preset ?? filePreset ?? defaultPreset
-  let presetSource: ResolvedTuiConfig["presetSource"] = session.preset ? "this session" : filePreset ? "tui.toml" : "default"
-  let chain = presetChain(preset, presets, warnings)
-  if (!chain) {
-    preset = defaultPreset
-    presetSource = "default"
-    chain = { base: defaultPreset, layers: [] }
+  const presets = userPresets(file, warnings), filePreset = typeof file.preset === "string" ? file.preset : undefined
+  let preset = session.preset ?? filePreset ?? defaultPreset, presetSource: ResolvedTuiConfig["presetSource"] = session.preset ? "this session" : filePreset ? "tui.toml" : "default"
+  const layers: { name: string; table: Record<string, unknown> }[] = []; let cur = preset, base: BuiltinPreset | undefined
+  for (;;) {
+    if (isBuiltinPreset(cur)) { base = cur; break }
+    const tbl = presets.get(cur)
+    if (!tbl) { warnings.push(`Unknown preset ${cur}; using ${defaultPreset}`); break }
+    if (layers.some((l) => l.name === cur)) { warnings.push(`presets.${cur}: extends cycle (${[...layers.map((l) => l.name).reverse(), cur].join(" → ")}); using ${defaultPreset}`); break }
+    if (layers.length >= maxPresetDepth) { warnings.push(`preset ${preset}: more than ${maxPresetDepth} presets in its extends chain; using ${defaultPreset}`); break }
+    layers.unshift({ name: cur, table: tbl })
+    if (tbl.extends !== undefined && typeof tbl.extends !== "string") warnings.push(`presets.${cur}.extends must be a preset name; extending ${defaultPreset}`)
+    cur = typeof tbl.extends === "string" ? tbl.extends : defaultPreset
   }
-  const { structure, sources } = seed(chain.base)
-  const panes: PaneSettings = {}
-  for (const layer of chain.layers) applyPresetLayer(structure, panes, sources, warnings, layer)
-  for (const component of componentNames) {
-    if (file[component] !== undefined) applyComponent(structure, sources, warnings, component, file[component], "tui.toml", "")
+  if (!base) { preset = defaultPreset; presetSource = "default"; base = defaultPreset; layers.length = 0 }
+  const structure = builtinPreset(base), panes: PaneSettings = {}, sources = Object.fromEntries(structureEntries(structure).map(([k]) => [k, `preset ${base}`]))
+  for (const l of layers) for (const [k, v] of Object.entries(l.table)) {
+    if (k === "extends") continue; const pfx = `presets.${l.name}.`
+    if ((compNames as string[]).includes(k)) applyComp(structure, sources, warnings, k as ComponentName, v, `preset ${l.name}`, pfx)
+    else if (k === "panes") applyPanes(panes, v, warnings, pfx)
+    else warnings.push((laterComponents as readonly string[]).includes(k) ? notSupported(`${pfx}${k}`) : `Unknown key ${pfx}${k}; ignored`)
   }
-  for (const [component, enabled] of Object.entries(session.enabled ?? {})) {
-    if (enabled === undefined) continue
-    structure[component as typeof switchableComponents[number]].enabled = enabled
-    sources[`${component}.enabled`] = "this session"
-  }
+  for (const c of compNames) if (file[c] !== undefined) applyComp(structure, sources, warnings, c, file[c], "tui.toml", "")
+  for (const [c, en] of Object.entries(session.enabled ?? {})) if (en !== undefined) { structure[c as typeof switchableComponents[number]].enabled = en; sources[`${c}.enabled`] = "this session" }
   if (file.panes !== undefined) applyPanes(panes, file.panes, warnings, "")
-  const preferences = readDeclarativePreferences(file, warnings)
-  return { preferences, panes, preset, presetSource, chain: [...chain.layers.map((layer) => layer.name).reverse(), chain.base], structure, sources, warnings }
+  const preferences: DeclarativePreferences = {}
+  if (file.theme !== undefined) { if (typeof file.theme === "string" && (file.theme === autoThemeSetting || findTheme(file.theme))) preferences.theme = file.theme; else warnings.push("theme: expected auto or a known theme name; ignored") }
+  for (const k of ["vim", "notifications"] as const) if (file[k] !== undefined) { if (typeof file[k] === "boolean") preferences[k] = file[k] as boolean; else warnings.push(`${k}: expected true or false; ignored`) }
+  if (file.permission_mode !== undefined) { if (typeof file.permission_mode === "string" && file.permission_mode.trim()) preferences.permissionMode = file.permission_mode; else warnings.push("permission_mode: expected a non-empty string; ignored") }
+  if (file.keys !== undefined) {
+    if (!isTable(file.keys)) warnings.push("keys must be a table; ignored")
+    else { let acc: Record<string, unknown> = {}, bindings = {}; for (const [k, b] of Object.entries(file.keys)) { try { const n = { ...acc, [k]: b }; bindings = validateCustomKeybindings(n); acc = n } catch (e) { warnings.push(`keys.${k}: ${(e as Error).message}; ignored`) } }; preferences.keybindings = bindings }
+  }
+  return { preferences, panes, preset, presetSource, chain: [...layers.map((l) => l.name).reverse(), base], structure, sources, warnings }
 }
+export const tuiConfigTemplate = () => [`#:schema https://hya.ed-aisys.com/schema/v3/tui.json`, `version = ${tuiConfigVersion}`, `# theme = "hya" | vim = false | notifications = true | permission_mode = "default"`, `# Built-in presets:`, ...builtinPresetNames.map((n) => `#   ${n.padEnd(10)} ${presetDescriptions[n]}`), `# preset = "${defaultPreset}"`, `# [presets.focus]\n# extends = "minimal"\n# statusline = { enabled = true, segments = ["model", "mode", "ctx"] }`, `# [keys]\n# F6 = { command = "/layout focus left", scope = "workspace" }`, `# [panes."hya/multi-agent#subagents"]\n# enabled = true`, `[startup]\n# enabled = true\n# resources = "compact"\n# sections = [${startupSections.map((s) => `"${s}"`).join(", ")}]\n# quiet = false`, `[todos]\n# enabled = false\n# max_rows = 3`, `[subagents]\n# enabled = false`, `[statusline]\n# enabled = true\n# segments = ["model", "mode", "cwd", "git", "ctx", "tokens"]\n# placement = "below"`, `[composer]\n# style = "box"\n# border_info = []`, `[composer.paste]\n# collapse_lines = 10\n# collapse_chars = 1000\n# wrap = true\n# image_resize = true`, `[sidebar]\n# enabled = false`, `[commands]\n# skill_commands = true\n`].join("\n")
+export function initTuiConfig(path: string): void { if (existsSync(path)) throw new Error(`${path} already exists; /config edit opens it`); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, tuiConfigTemplate(), { flag: "wx" }) }
 
-/** The commented template `/config init` writes: every preset and every component field with its default. */
-export function tuiConfigTemplate(): string {
-  const presets = builtinPresetNames.map((name) => `#   ${name.padEnd(10)} ${presetDescriptions[name]}`).join("\n")
-  return `#:schema https://hya.ed-aisys.com/schema/v3/tui.json
-# hya TUI preferences and structure.
-version = ${tuiConfigVersion}
+export interface TuiPreferences { keybindings?: CustomKeybindings; theme?: string; vim?: boolean; notifications?: boolean; permissionMode?: string; paneLayout?: PaneLayout; extensionEnabled?: Record<string, boolean>; extensionSandbox?: SandboxPolicy; extensionTrusted?: Record<string, boolean>; seenNotices?: string[] }
+export interface LoadedPreferences { preferences: TuiPreferences; warning?: string }
+export const preferencesEnv = "HYA_TUI_STATE"
 
-# Interactive overrides in tui-state.json take precedence.
-# theme = "hya"
-# vim = false
-# notifications = true
-# permission_mode = "default"
-
-# Built-in presets:
-${presets}
-# preset = "${defaultPreset}"
-
-# A named preset: start from a built-in one and change single components.
-# [presets.focus]
-# extends = "minimal"
-# statusline = { enabled = true, segments = ["model", "mode", "ctx"] }
-
-# [keys]
-# F6 = { command = "/layout focus left", scope = "workspace" }
-
-# [panes."hya/multi-agent#subagents"]
-# enabled = true
-
-# Top-level tables override the preset in effect.
-[startup]
-# The list of what was loaded, at the start of the transcript; problems always show.
-# enabled = true
-# resources = "compact"   # compact: one line per section; full: grouped by source
-# sections = ["context", "skills", "commands", "mcp", "bundles", "extensions"]
-# quiet = false           # true: only problems
-
-[todos]
-# Open todo rows above the input (the dock preset turns them on).
-# enabled = false
-# max_rows = 3            # 1 to 6
-
-[subagents]
-# Running subagent rows above the input.
-# enabled = false
-
-[statusline]
-# enabled = true
-# Segments, left to right: ${statusSegments.join(", ")}
-# segments = ["model", "mode", "cwd", "git", "ctx", "tokens"]
-# placement = "below"   # below the input, or "band": right above it (with composer.style = "band")
-
-[composer]
-# style = "box"           # box, or "band": no border, the input line starts with ╰─
-# Segments written on the input border (the minimal preset uses ["model", "mode"]).
-# border_info = []
-
-[composer.paste]
-# A text paste longer than this many lines, or characters, becomes a chip; 0 never folds.
-# collapse_lines = 10
-# collapse_chars = 1000
-# Send pastes and files as <attachment> blocks (false: their raw text).
-# wrap = true
-# Convert BMP/TIFF/HEIC images to PNG and scale images over 10 MiB down.
-# image_resize = true
-
-[sidebar]
-# true draws the tiled workspace (Projects, Sessions, Todos, Context).
-# enabled = false
-
-[commands]
-# false leaves the /skill:<name> rows out of the command menu; typing one still runs it.
-# skill_commands = true
-`
+const isBoolMap = (v: unknown) => isTable(v) && Object.values(v).every((x) => typeof x === "boolean")
+const validators: Record<keyof TuiPreferences, (v: unknown) => boolean> = {
+  keybindings: (v) => { try { validateCustomKeybindings(v); return true } catch { return false } },
+  theme: (v) => typeof v === "string" && v.length > 0, vim: (v) => typeof v === "boolean", notifications: (v) => typeof v === "boolean",
+  permissionMode: (v) => typeof v === "string" && v.trim().length > 0, paneLayout: (v) => parsePaneLayout(v) !== undefined,
+  extensionEnabled: isBoolMap, extensionSandbox: (v) => sandboxPolicies.includes(v as SandboxPolicy), extensionTrusted: isBoolMap,
+  seenNotices: (v) => Array.isArray(v) && v.every((x) => typeof x === "string"),
 }
-
-/** Write the template when `path` does not exist; throws (with a message) when it does or cannot be written. */
-export function initTuiConfig(path: string): void {
-  if (existsSync(path)) throw new Error(`${path} already exists; /config edit opens it`)
-  mkdirSync(dirname(path), { recursive: true })
-  writeFileSync(path, tuiConfigTemplate(), { flag: "wx" })
+export const preferencesPath = (env: Record<string, string | undefined>) => env[preferencesEnv] || join(hyaStateDir(env) ?? ".local/state/hya", "tui-state.json")
+function readRaw(path: string): Record<string, unknown> | undefined | null {
+  let text: string; try { text = readFileSync(path, "utf8") } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null }
+  try { const v: unknown = JSON.parse(text); return isTable(v) ? v : null } catch { return null }
+}
+export function loadPreferences(path: string): LoadedPreferences {
+  const raw = readRaw(path)
+  if (raw === undefined) return { preferences: {} }
+  if (raw === null) return { preferences: {}, warning: `Ignored unreadable TUI preferences ${path}` }
+  const prefs: Record<string, unknown> = {}; let warning: string | undefined
+  for (const [k, ok] of Object.entries(validators)) {
+    if (!(k in raw)) continue
+    if (k === "keybindings") { try { prefs[k] = validateCustomKeybindings(raw[k]) } catch (e) { warning = `Ignored invalid keybindings in ${path}: ${String(e)}` } }
+    else if (k === "paneLayout") { const l = parsePaneLayout(raw[k]); if (l) prefs[k] = l }
+    else if (ok(raw[k])) prefs[k] = raw[k]
+  }
+  return { preferences: prefs as TuiPreferences, ...(warning ? { warning } : {}) }
+}
+export function loadPaneLayout(path: string): PaneLayout {
+  const raw = readRaw(path)
+  if (raw === undefined) throw new Error(`TUI preferences file not found: ${path}; save a layout first with /layout reset`)
+  if (raw === null) throw new Error(`Cannot read TUI preferences JSON object: ${path}`)
+  if (!("paneLayout" in raw)) throw new Error(`No paneLayout in ${path}; save a layout first with /layout reset`)
+  const l = parsePaneLayout(raw.paneLayout); if (!l) throw new Error(`Invalid paneLayout in ${path}; see docs/tui.md#tiled-workspace`); return l
+}
+let writes = 0
+export function savePreferences(path: string, patch: Partial<TuiPreferences>) {
+  const next = { ...(readRaw(path) ?? {}), ...patch }, dir = dirname(path); mkdirSync(dir, { recursive: true })
+  const temp = join(dir, `.${basename(path)}.${process.pid}.${++writes}.tmp`)
+  try { writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`); renameSync(temp, path) } catch (e) { rmSync(temp, { force: true }); throw e }
 }

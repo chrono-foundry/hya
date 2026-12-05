@@ -1,345 +1,85 @@
-import { packageRoot } from "./packageRoot"
-/** Native hya.v2 gRPC transport for the shared OpenTUI workflows. */
 import * as grpc from "@grpc/grpc-js"
 import * as protoLoader from "@grpc/proto-loader"
 import { readdirSync } from "node:fs"
 import { resolve } from "node:path"
-import catalog from "./operations.json"
 import { HttpError, HyaClient, type StreamFrame } from "./client"
 import { isJson, type JsonValue } from "./extensions/wire"
+import catalog from "./operations.json"
+import { packageRoot } from "./packageRoot"
 
-export interface GrpcOperation {
-  service: string
-  method: string
-  request: Record<string, unknown>
-  streaming: boolean
-}
+export interface GrpcOperation { service: string; method: string; request: Record<string, unknown>; streaming: boolean }
+export interface GrpcWire { unary(s: string, m: string, r: Record<string, unknown>, sig?: AbortSignal): Promise<unknown>; stream(s: string, m: string, r: Record<string, unknown>, onFrame: (f: StreamFrame) => void | Promise<void>, sig: AbortSignal, onOpen?: () => void | Promise<void>): Promise<void>; close(): void }
+type WireMethod = { path: string; requestSerialize(v: Record<string, unknown>): Buffer; responseDeserialize(b: Buffer): unknown; requestStream: boolean; responseStream: boolean }
+type ProtoValue = { nullValue?: string; boolValue?: boolean; numberValue?: number; stringValue?: string; listValue?: { values?: ProtoValue[] }; structValue?: { fields?: Record<string, ProtoValue> } }
 
-interface OperationRow {
-  httpMethod: string
-  path: string
-  pattern: RegExp
-  placeholders: string[]
-  service: string
-  rpcMethod: string
-  streaming: boolean
-}
+const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase())
+const ops = catalog.map((d) => { const placeholders: string[] = [], parts = d.path.split("/").map((p) => p.startsWith("{") && p.endsWith("}") ? (placeholders.push(camel(p.slice(1, -1))), p === "{path}" ? "(.+)" : "([^/]+)") : p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), [service = "", rpcMethod = ""] = d.operationId.split("."); return { httpMethod: d.method, pattern: new RegExp(`^${parts.join("/")}$`), placeholders, service, rpcMethod, streaming: d.streaming } })
+const encodeJson = (v: JsonValue): ProtoValue => v === null ? { nullValue: "NULL_VALUE" } : typeof v === "boolean" ? { boolValue: v } : typeof v === "number" ? { numberValue: v } : typeof v === "string" ? { stringValue: v } : Array.isArray(v) ? { listValue: { values: v.map(encodeJson) } } : { structValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, encodeJson(x)])) } }
+const decodeJson = (v: ProtoValue): JsonValue => v.structValue ? Object.fromEntries(Object.entries(v.structValue.fields ?? {}).map(([k, x]) => [k, decodeJson(x)])) : v.listValue ? (v.listValue.values ?? []).map(decodeJson) : (v.boolValue ?? v.numberValue ?? v.stringValue ?? null)
 
-function camel(name: string): string {
-  return name.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())
-}
-
-function operationRows(): OperationRow[] {
-  return catalog.map((detail) => {
-    const path = detail.path
-    const placeholders: string[] = []
-    const parts = path.split("/").map((part) => {
-      if (part.startsWith("{") && part.endsWith("}")) {
-        placeholders.push(camel(part.slice(1, -1)))
-        return part === "{path}" ? "(.+)" : "([^/]+)"
-      }
-      return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    })
-    const [service = "", rpcMethod = ""] = detail.operationId.split(".")
-    return {
-      httpMethod: detail.method, path,
-      pattern: new RegExp(`^${parts.join("/")}$`), placeholders,
-      service, rpcMethod, streaming: detail.streaming,
-    }
-  })
-}
-
-const operations = operationRows()
-
-type ProtoValue = {
-  nullValue?: string
-  boolValue?: boolean
-  numberValue?: number
-  stringValue?: string
-  listValue?: { values?: ProtoValue[] }
-  structValue?: { fields?: Record<string, ProtoValue> }
-}
-
-function encodeJson(value: JsonValue): ProtoValue {
-  if (value === null) return { nullValue: "NULL_VALUE" }
-  if (typeof value === "boolean") return { boolValue: value }
-  if (typeof value === "number") return { numberValue: value }
-  if (typeof value === "string") return { stringValue: value }
-  if (Array.isArray(value)) return { listValue: { values: value.map(encodeJson) } }
-  return { structValue: { fields: Object.fromEntries(Object.entries(value).map(([key, item]) => [key, encodeJson(item)])) } }
-}
-
-function decodeJson(value: ProtoValue): JsonValue {
-  if (value.structValue) {
-    return Object.fromEntries(Object.entries(value.structValue.fields ?? {}).map(([key, item]) => [key, decodeJson(item)]))
-  }
-  if (value.listValue) return (value.listValue.values ?? []).map(decodeJson)
-  return value.boolValue ?? value.numberValue ?? value.stringValue ?? null
-}
-
-type BundleApiResponse = { status: number; body?: ProtoValue }
-
-/** Translate a generated HTTP binding into its exact gRPC service and request. */
 export function resolveGrpcOperation(method: string, path: string, body: unknown, directory: string): GrpcOperation {
   if (!path.startsWith("/v2/") || path.startsWith("//")) throw new Error("API path must start with /v2/")
-  const url = new URL(path, "http://hya.invalid")
-  const match = operations
-    .filter((row) => row.httpMethod === method.toUpperCase())
-    .map((row) => ({ row, segments: row.pattern.exec(url.pathname) }))
-    .find(({ segments }) => segments !== null)
-  if (!match || !match.segments || !match.row.service || !match.row.rpcMethod) {
-    throw new Error(`No hya.v2 gRPC operation for ${method.toUpperCase()} ${url.pathname}`)
+  const url = new URL(path, "http://hya.invalid"), upper = method.toUpperCase(), hit = ops.filter((r) => r.httpMethod === upper).map((r) => ({ r, seg: r.pattern.exec(url.pathname) })).find((x) => x.seg)
+  if (!hit?.seg || !hit.r.service || !hit.r.rpcMethod) throw new Error(`No hya.v2 gRPC operation for ${upper} ${url.pathname}`)
+  if (hit.r.service === "BundleApi" && hit.r.rpcMethod.startsWith("Invoke")) {
+    const scoped = hit.r.rpcMethod === "InvokeSessionBundleApi", [, a, b, c] = hit.seg; if (body !== undefined && !isJson(body)) throw new Error("BundleApi request body must be JSON")
+    const query: Record<string, string> = {}; for (const [k, v] of url.searchParams) query[k] = Object.hasOwn(query, k) ? `${query[k]},${v}` : v
+    return { service: hit.r.service, method: hit.r.rpcMethod, streaming: false, request: { bundle: decodeURIComponent((scoped ? b : a)!), ...(scoped ? { session: decodeURIComponent(a!) } : {}), method: upper, path: `/${scoped ? c : b}`, query, ...(body === undefined ? {} : { body: encodeJson(body) }) } }
   }
-  if (match.row.service === "BundleApi" && match.row.rpcMethod.startsWith("Invoke")) {
-    const sessionScoped = match.row.rpcMethod === "InvokeSessionBundleApi"
-    const [, first, second, third] = match.segments
-    const bundle = decodeURIComponent((sessionScoped ? second : first)!)
-    const tail = sessionScoped ? third : second
-    if (body !== undefined && !isJson(body)) throw new Error("BundleApi request body must be JSON")
-    const query: Record<string, string> = {}
-    for (const [key, value] of url.searchParams) {
-      query[key] = Object.hasOwn(query, key) ? `${query[key]},${value}` : value
-    }
-    return {
-      service: match.row.service,
-      method: match.row.rpcMethod,
-      request: {
-        bundle,
-        ...(sessionScoped ? { session: decodeURIComponent(first!) } : {}),
-        method: method.toUpperCase(),
-        path: `/${tail}`,
-        query,
-        ...(body === undefined ? {} : { body: encodeJson(body) }),
-      },
-      streaming: false,
-    }
-  }
-  if (body !== undefined && (body === null || typeof body !== "object" || Array.isArray(body))) {
-    throw new Error("gRPC request body must be a JSON object")
-  }
+  if (body !== undefined && (body === null || typeof body !== "object" || Array.isArray(body))) throw new Error("gRPC request body must be a JSON object")
   const request: Record<string, unknown> = { directory, ...(body as Record<string, unknown> | undefined) }
-  for (const [key, value] of url.searchParams) {
-    const fields = key.split(".").map(camel)
-    let target = request
-    for (const field of fields.slice(0, -1)) {
-      if (!target[field] || typeof target[field] !== "object" || Array.isArray(target[field])) target[field] = {}
-      target = target[field] as Record<string, unknown>
-    }
-    target[fields.at(-1) ?? key] = value
-  }
-  match.row.placeholders.forEach((field, index) => {
-    request[field] = decodeURIComponent(match.segments?.[index + 1] ?? "")
-  })
-  return { service: match.row.service, method: match.row.rpcMethod, request, streaming: match.row.streaming }
-}
-
-export interface GrpcWire {
-  unary(service: string, method: string, request: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>
-  stream(
-    service: string, method: string, request: Record<string, unknown>,
-    onFrame: (frame: StreamFrame) => void | Promise<void>, signal: AbortSignal,
-    onOpen?: () => void | Promise<void>,
-  ): Promise<void>
-  close(): void
-}
-
-interface WireMethod {
-  path: string
-  requestSerialize(value: Record<string, unknown>): Buffer
-  responseDeserialize(buffer: Buffer): unknown
-  requestStream: boolean
-  responseStream: boolean
+  for (const [k, v] of url.searchParams) { const fs = k.split(".").map(camel); let t = request; for (const f of fs.slice(0, -1)) { if (!t[f] || typeof t[f] !== "object" || Array.isArray(t[f])) t[f] = {}; t = t[f] as Record<string, unknown> }; t[fs.at(-1) ?? k] = v }
+  hit.r.placeholders.forEach((f, i) => { request[f] = decodeURIComponent(hit.seg?.[i + 1] ?? "") })
+  return { service: hit.r.service, method: hit.r.rpcMethod, request, streaming: hit.r.streaming }
 }
 
 class NativeGrpcWire implements GrpcWire {
-  private readonly client: grpc.Client
-  private readonly definitions: protoLoader.PackageDefinition
-
-  constructor(endpoint: string) {
-    const protoRoot = resolve(packageRoot, "src/proto")
-    const protoDir = resolve(protoRoot, "hya/v2")
-    this.definitions = protoLoader.loadSync(
-      readdirSync(protoDir).filter((name) => name.endsWith(".proto")).map((name) => resolve(protoDir, name)),
-      { includeDirs: [protoRoot], keepCase: false, longs: String, enums: String, defaults: false },
-    )
-    this.client = new grpc.Client(endpoint, grpc.credentials.createInsecure())
+  private readonly client: grpc.Client; private readonly defs: protoLoader.PackageDefinition
+  constructor(endpoint: string) { const root = resolve(packageRoot, "src/proto"), dir = resolve(root, "hya/v2"); this.defs = protoLoader.loadSync(readdirSync(dir).filter((n) => n.endsWith(".proto")).map((n) => resolve(dir, n)), { includeDirs: [root], keepCase: false, longs: String, enums: String, defaults: false }); this.client = new grpc.Client(endpoint, grpc.credentials.createInsecure()) }
+  private method(s: string, n: string): WireMethod { const m = (this.defs[`hya.v2.${s}`] as Record<string, WireMethod> | undefined)?.[n]; if (!m) throw new Error(`Unknown hya.v2 gRPC method ${s}.${n}`); return m }
+  unary(s: string, n: string, req: Record<string, unknown>, sig?: AbortSignal): Promise<unknown> {
+    const m = this.method(s, n); if (m.requestStream || m.responseStream) throw new Error(`${s}.${n} streams; use a live client`)
+    return new Promise((res, rej) => { const call = this.client.makeUnaryRequest(m.path, m.requestSerialize, m.responseDeserialize, req, new grpc.Metadata(), (e, r) => { sig?.removeEventListener("abort", abort); e ? rej(e) : res(r) }), abort = () => call.cancel(); sig?.addEventListener("abort", abort, { once: true }); if (sig?.aborted) abort() })
   }
-
-  private method(service: string, name: string): WireMethod {
-    const definition = this.definitions[`hya.v2.${service}`] as Record<string, WireMethod> | undefined
-    const method = definition?.[name]
-    if (!method) throw new Error(`Unknown hya.v2 gRPC method ${service}.${name}`)
-    return method
-  }
-
-  unary(service: string, name: string, request: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
-    const method = this.method(service, name)
-    if (method.requestStream || method.responseStream) throw new Error(`${service}.${name} streams; use a live client`)
-    return new Promise((resolve, reject) => {
-      const call = this.client.makeUnaryRequest(
-        method.path, method.requestSerialize, method.responseDeserialize, request, new grpc.Metadata(),
-        (error, response) => {
-          signal?.removeEventListener("abort", abort)
-          error ? reject(error) : resolve(response)
-        },
-      )
-      const abort = (): void => call.cancel()
-      signal?.addEventListener("abort", abort, { once: true })
-      if (signal?.aborted) abort()
+  stream(s: string, n: string, req: Record<string, unknown>, onFrame: (f: StreamFrame) => void | Promise<void>, sig: AbortSignal, onOpen?: () => void | Promise<void>): Promise<void> {
+    const m = this.method(s, n); if (m.requestStream || !m.responseStream) throw new Error(`${s}.${n} is not a server stream`)
+    return new Promise((res, rej) => {
+      const call = this.client.makeServerStreamRequest(m.path, m.requestSerialize, m.responseDeserialize, req, new grpc.Metadata())
+      let settled = false, opened = false, pending = Promise.resolve()
+      const finish = (e?: unknown) => { if (settled) return; settled = true; sig.removeEventListener("abort", abort); e ? rej(e) : res() }, abort = () => call.cancel()
+      const open = () => { if (!opened) { opened = true; pending = pending.then(() => onOpen?.()); pending.catch((e) => { call.cancel(); finish(e) }) } }
+      sig.addEventListener("abort", abort, { once: true }); if (sig.aborted) abort()
+      call.on("metadata", open); call.on("data", (f: StreamFrame) => { call.pause(); open(); pending = pending.then(() => onFrame(f)).then(() => { if (!sig.aborted) call.resume() }); pending.catch((e) => { call.cancel(); finish(e) }) })
+      call.on("error", (e: grpc.ServiceError) => finish(sig.aborted && e.code === grpc.status.CANCELLED ? undefined : e)); call.on("end", () => void pending.then(() => finish(), finish))
     })
   }
-
-  stream(
-    service: string, name: string, request: Record<string, unknown>,
-    onFrame: (frame: StreamFrame) => void | Promise<void>, signal: AbortSignal,
-    onOpen?: () => void | Promise<void>,
-  ): Promise<void> {
-    const method = this.method(service, name)
-    if (method.requestStream || !method.responseStream) throw new Error(`${service}.${name} is not a server stream`)
-    return new Promise((resolve, reject) => {
-      const call = this.client.makeServerStreamRequest(
-        method.path, method.requestSerialize, method.responseDeserialize,
-        request, new grpc.Metadata(),
-      )
-      let settled = false
-      let pending = Promise.resolve()
-      let opened = false
-      const open = (): Promise<void> => {
-        if (opened) return pending
-        opened = true
-        pending = pending.then(() => onOpen?.())
-        pending.catch((error: unknown) => { call.cancel(); finish(error) })
-        return pending
-      }
-      const finish = (error?: unknown): void => {
-        if (settled) return
-        settled = true
-        signal.removeEventListener("abort", abort)
-        if (error) reject(error)
-        else resolve()
-      }
-      const abort = (): void => { call.cancel() }
-      signal.addEventListener("abort", abort, { once: true })
-      if (signal.aborted) abort()
-      call.on("metadata", () => { void open() })
-      call.on("data", (frame: StreamFrame) => {
-        call.pause()
-        void open()
-        pending = pending.then(() => onFrame(frame)).then(() => {
-          if (!signal.aborted) call.resume()
-        })
-        pending.catch((error: unknown) => { call.cancel(); finish(error) })
-      })
-      call.on("error", (error: grpc.ServiceError) => {
-        if (signal.aborted && error.code === grpc.status.CANCELLED) finish()
-        else finish(error)
-      })
-      call.on("end", () => { void pending.then(() => finish(), finish) })
-    })
-  }
-
-  close(): void { this.client.close() }
+  close() { this.client.close() }
 }
 
-const GRPC_ERROR_CODE_HEADER = "x-hya-error-code"
+const grpcStatus: Record<number, number> = { [grpc.status.INVALID_ARGUMENT]: 400, [grpc.status.NOT_FOUND]: 404, [grpc.status.PERMISSION_DENIED]: 403, [grpc.status.FAILED_PRECONDITION]: 409, [grpc.status.UNIMPLEMENTED]: 405, [grpc.status.RESOURCE_EXHAUSTED]: 429, [grpc.status.UNAVAILABLE]: 503 }
+const wireStatus: Record<string, number> = { invalid_argument: 400, bundle_api_bad_request: 400, permission_denied: 403, not_found: 404, session_not_found: 404, bundle_api_not_found: 404, bundle_api_method_not_allowed: 405, session_busy: 409, failed_precondition: 409, conflict: 409, overloaded: 429, internal: 500, bundle_api_failed: 502, unavailable: 503 }
 
-const httpStatusByGrpcCode: Record<number, number> = {
-  [grpc.status.INVALID_ARGUMENT]: 400,
-  [grpc.status.NOT_FOUND]: 404,
-  [grpc.status.PERMISSION_DENIED]: 403,
-  [grpc.status.FAILED_PRECONDITION]: 409,
-  [grpc.status.UNIMPLEMENTED]: 405,
-  [grpc.status.RESOURCE_EXHAUSTED]: 429,
-  [grpc.status.UNAVAILABLE]: 503,
-}
-
-const httpStatusByWireCode: Record<string, number> = {
-  invalid_argument: 400,
-  bundle_api_bad_request: 400,
-  permission_denied: 403,
-  not_found: 404,
-  session_not_found: 404,
-  bundle_api_not_found: 404,
-  bundle_api_method_not_allowed: 405,
-  session_busy: 409,
-  failed_precondition: 409,
-  conflict: 409,
-  overloaded: 429,
-  internal: 500,
-  bundle_api_failed: 502,
-  unavailable: 503,
-}
-
-function grpcWireErrorCode(error: { metadata?: { get?: (key: string) => unknown[] } }): string | undefined {
-  const values = error.metadata?.get?.(GRPC_ERROR_CODE_HEADER)
-  if (!Array.isArray(values) || values.length === 0) return undefined
-  const first = values[0]
-  if (typeof first === "string" && first.length > 0) return first
-  if (first instanceof Uint8Array && first.length > 0) return Buffer.from(first).toString("utf8")
-  return undefined
-}
-
-/** Reuse the TUI workflows while connecting to the separate gRPC listener. */
 export class GrpcHyaClient extends HyaClient {
-  private readonly wire: GrpcWire
-  private direct = true
-
-  constructor(endpoint: string, directory: string, wire?: GrpcWire) {
-    super(`grpc://${endpoint}`, directory)
-    this.wire = wire ?? new NativeGrpcWire(endpoint)
-  }
-
-  override setBaseUrl(baseUrl: string, token?: string): void {
-    this.direct = baseUrl.startsWith("grpc://")
-    super.setBaseUrl(baseUrl, token)
-  }
-
+  private readonly wire: GrpcWire; private direct = true
+  constructor(endpoint: string, directory: string, wire?: GrpcWire) { super(`grpc://${endpoint}`, directory); this.wire = wire ?? new NativeGrpcWire(endpoint) }
+  override setBaseUrl(baseUrl: string, token?: string) { this.direct = baseUrl.startsWith("grpc://"); super.setBaseUrl(baseUrl, token) }
   override async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     if (!this.direct) return super.request(method, path, body, signal)
-    const operation = resolveGrpcOperation(method, path, body, this.directory)
-    if (operation.streaming) throw new Error("This endpoint streams events; open a session to view its live updates")
-    let response: unknown
-    try {
-      response = await this.wire.unary(operation.service, operation.method, operation.request, signal)
-    } catch (error) {
-      const serviceError = error as { code?: unknown; details?: unknown; metadata?: { get?: (key: string) => unknown[] } }
-      if (typeof serviceError.code !== "number") throw error
-      const wireCode = grpcWireErrorCode(serviceError)
-      const status = (wireCode ? httpStatusByWireCode[wireCode] : undefined)
-        ?? httpStatusByGrpcCode[serviceError.code]
-        ?? 500
-      const detail = String(serviceError.details ?? error)
-      const bundleMissing = status === 404 && operation.service === "BundleApi" && operation.method === "InvokeGlobalBundleApi"
-      const formatted = wireCode
-        ? `${wireCode}: ${detail}`
-        : bundleMissing ? `bundle_api_not_found: ${detail}` : detail
-      throw new HttpError(status, method, path, formatted)
+    const op = resolveGrpcOperation(method, path, body, this.directory); if (op.streaming) throw new Error("This endpoint streams events; open a session to view its live updates")
+    let res: unknown
+    try { res = await this.wire.unary(op.service, op.method, op.request, signal) } catch (e) {
+      const se = e as { code?: unknown; details?: unknown; metadata?: { get?: (k: string) => unknown[] } }; if (typeof se.code !== "number") throw e
+      const first = se.metadata?.get?.("x-hya-error-code")?.[0], wc = typeof first === "string" && first ? first : first instanceof Uint8Array && first.length ? Buffer.from(first).toString("utf8") : undefined
+      const status = (wc ? wireStatus[wc] : undefined) ?? grpcStatus[se.code] ?? 500, detail = String(se.details ?? e)
+      throw new HttpError(status, method, path, wc ? `${wc}: ${detail}` : status === 404 && op.service === "BundleApi" && op.method === "InvokeGlobalBundleApi" ? `bundle_api_not_found: ${detail}` : detail)
     }
-    if (operation.service !== "BundleApi" || !operation.method.startsWith("Invoke")) return response as T
-    const reply = response as BundleApiResponse
-    const value = reply.body ? decodeJson(reply.body) : undefined
-    if (reply.status >= 200 && reply.status < 300) return value as T
-    const envelope = value as { error?: { code?: string; message?: string } } | undefined
-    const detail = envelope?.error?.code ? `${envelope.error.code}: ${envelope.error.message ?? ""}` : `HTTP ${reply.status}`
-    throw new HttpError(reply.status, method, path, detail)
+    if (op.service !== "BundleApi" || !op.method.startsWith("Invoke")) return res as T
+    const reply = res as { status: number; body?: ProtoValue }, val = reply.body ? decodeJson(reply.body) : undefined
+    if (reply.status >= 200 && reply.status < 300) return val as T
+    const err = (val as { error?: { code?: string; message?: string } } | undefined)?.error
+    throw new HttpError(reply.status, method, path, err?.code ? `${err.code}: ${err.message ?? ""}` : `HTTP ${reply.status}`)
   }
-
-  override streamSession(
-    session: string, sinceSeq: string,
-    onFrame: (frame: StreamFrame) => void | Promise<void>, signal: AbortSignal,
-    onOpen?: () => void | Promise<void>, includeDescendants = false,
-  ): Promise<void> {
-    if (!this.direct) return super.streamSession(session, sinceSeq, onFrame, signal, onOpen, includeDescendants)
-    return this.wire.stream("Events", "StreamSessionEvents", { session, sinceSeq, ...(includeDescendants ? { includeDescendants: true } : {}) }, onFrame, signal, onOpen)
-  }
-
-  override streamGlobal(
-    onFrame: (frame: StreamFrame) => void | Promise<void>, signal: AbortSignal,
-    onOpen?: () => void | Promise<void>,
-  ): Promise<void> {
-    if (!this.direct) return super.streamGlobal(onFrame, signal, onOpen)
-    return this.wire.stream("Events", "StreamGlobalEvents", { interactionsOnly: true }, onFrame, signal, onOpen)
-  }
-
-  close(): void { this.wire.close() }
+  override streamSession(session: string, sinceSeq: string, onFrame: (f: StreamFrame) => void | Promise<void>, sig: AbortSignal, onOpen?: () => void | Promise<void>, desc = false) { return this.direct ? this.wire.stream("Events", "StreamSessionEvents", { session, sinceSeq, ...(desc ? { includeDescendants: true } : {}) }, onFrame, sig, onOpen) : super.streamSession(session, sinceSeq, onFrame, sig, onOpen, desc) }
+  override streamGlobal(onFrame: (f: StreamFrame) => void | Promise<void>, sig: AbortSignal, onOpen?: () => void | Promise<void>) { return this.direct ? this.wire.stream("Events", "StreamGlobalEvents", { interactionsOnly: true }, onFrame, sig, onOpen) : super.streamGlobal(onFrame, sig, onOpen) }
+  close() { this.wire.close() }
 }

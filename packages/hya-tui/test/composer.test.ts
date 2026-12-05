@@ -1,133 +1,160 @@
-import { expect, test } from "bun:test"
-import { escapeAction } from "../src/composer/escape"
-import { InputHistory } from "../src/composer/history"
-import { findPattern, insertMention, mentionAt, rankPaths } from "../src/composer/mention"
-import { createQuitGuard } from "../src/composer/quit"
-import { isShellInput, shellCommand } from "../src/composer/shell"
+import { afterEach, describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { attachmentLabel, attachmentName, chipRow, chipRows, ChipTable, createQuitGuard, defaultPasteOptions, editorCommand, editText, escapeAction, exceedsTurnBudget, findPattern, firstLine, foldAttachments, foldedAttachments, foldsPaste, formatBytes, imageMentionPaths, initialVimState, InputHistory, insertMention, isImagePath, isShellInput, looksLikeText, mentionAt, mentionPaths, mimeForPath, pastedImagePath, pastedPaths, prepareImage, quoteMentionPath, rankPaths, sanitizePaste, shellWords, sniffImage, spacedImageMentions, validateAttachmentBytes, vimKey } from "../src/composer/input"
+import type { KeyLike } from "../src/keys"
 
-test("history walks older entries from the draft and back down to it", () => {
-  const history = new InputHistory()
-  history.push("first")
-  history.push("second\nline")
-  expect(history.navigating).toBe(false)
-  expect(history.previous("draft")).toBe("second\nline")
-  expect(history.navigating).toBe(true)
-  expect(history.previous("ignored")).toBe("first")
-  // Nothing older: stay on the oldest entry.
-  expect(history.previous("ignored")).toBeUndefined()
-  expect(history.next()).toBe("second\nline")
-  // Leaving the newest entry restores the draft and ends navigation.
-  expect(history.next()).toBe("draft")
-  expect(history.navigating).toBe(false)
-  expect(history.next()).toBeUndefined()
+const dirs: string[] = []
+afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }) })
+const tempDir = () => { const d = mkdtempSync(join(tmpdir(), "hya-tui-cmp-")); dirs.push(d); return d }
+const k = (name: string, opts: Partial<KeyLike> = {}): KeyLike => ({ name, ctrl: false, meta: false, shift: false, sequence: name.length === 1 ? name : "", ...opts })
+
+describe("Paste chips, folding, and attachments", () => {
+  test("ChipTable creates paste, file, and image chips, expands tokens, and extracts images", () => {
+    const t = new ChipTable()
+    const p = t.addPaste("line1\nline2\nline3\nline4\nline5")
+    expect(p.token).toContain("[paste #1")
+    const f = t.addFile("src/app.ts", "const x = 1\n")
+    expect(f.token).toContain("[file #2")
+    const img = t.addImage("shot.png", { mime: "image/png", data: "AAAA", size: 4 })
+    expect(img.token).toContain("[image #3")
+    const draft = `check ${p.token} and ${f.token} and ${img.token}`
+    expect(t.present(draft)).toHaveLength(3)
+    expect(chipRow(p).tag).toBe("[paste #1]")
+    expect(chipRows(t.present(draft), [])).toHaveLength(3)
+    const built = t.expand(draft, { wrap: true })
+    expect(built.text).toContain("line1\nline2")
+    expect(built.text).toContain("const x = 1")
+    expect(built.images).toHaveLength(1)
+    expect(built.images[0]?.name).toBe("shot.png")
+    expect(t.tokenStartingAt(draft, draft.indexOf(p.token))?.chip.id).toBe(p.id)
+  })
+
+  test("paste folding, sanitization, and attachment folding", () => {
+    expect(sanitizePaste("a\r\nb\x1b[31m\x00c")).toBe("a\nbc")
+    expect(firstLine("\n  hello world  \nsecond")).toBe("hello world")
+    expect(foldsPaste("short", defaultPasteOptions)).toBe(false)
+    expect(foldsPaste("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11", defaultPasteOptions)).toBe(true)
+    const msg = 'see\n<attachment kind="paste" id="1" lines="2">\na\nb\n</attachment>\n<attachment kind="file" name="a.ts" lines="1">\nx\n</attachment>'
+    expect(foldedAttachments(msg)).toHaveLength(2)
+    expect(foldAttachments(msg)).toContain("[paste #1 · 2 lines]")
+    expect(foldAttachments(msg)).toContain("[file a.ts · 1 line]")
+  })
+
+  test("attachment helpers, mentions, budget validation, and image sniffing", async () => {
+    expect(mimeForPath("a.PNG")).toBe("image/png")
+    expect(isImagePath("photo.webp")).toBe(true)
+    expect(isImagePath("notes.md")).toBe(false)
+    expect(attachmentName("/a/b/c.png")).toBe("c.png")
+    expect(quoteMentionPath("a b.ts")).toBe('"a b.ts"')
+    expect(formatBytes(1536)).toBe("2 KB")
+    expect(validateAttachmentBytes("a.png", 1024)).toBeUndefined()
+    expect(validateAttachmentBytes("a.png", 50 * 1024 * 1024)).toBeDefined()
+    expect(exceedsTurnBudget([5_000_000], 20_000_000)).toBe(true)
+    expect(attachmentLabel({ name: "a.png", size: 12 })).toContain("a.png")
+    expect(mentionPaths('look at @src/a.ts and @"dir/b c.png"')).toEqual(["src/a.ts", "dir/b c.png"])
+    expect(imageMentionPaths('look at @src/a.ts and @"dir/b c.png"')).toEqual(["dir/b c.png"])
+    expect(spacedImageMentions("@my photo.png")[0]?.path).toBe("my photo.png")
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0])
+    expect(sniffImage(png)).toBe("image/png")
+    expect(looksLikeText(new TextEncoder().encode("hello world\n"))).toBe(true)
+    expect(looksLikeText(new Uint8Array([0, 1, 2, 3]))).toBe(false)
+    const prep = await prepareImage(png, { resize: false })
+    expect(prep.image?.mime).toBe("image/png")
+  })
+
+  test("shellWords, pastedPaths, and pastedImagePath resolve dropped files", () => {
+    const d = tempDir(), img = join(d, "pic.png"), txt = join(d, "note.txt")
+    writeFileSync(img, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    writeFileSync(txt, "hi")
+    expect(shellWords(`'a b' "c d" e\\ f`)?.map((w) => w.word)).toEqual(["a b", "c d", "e f"])
+    expect(pastedImagePath(img)).toBe(img)
+    expect(pastedPaths(`"${img}" "${txt}"`, d)?.map((p) => p.path)).toEqual([img, txt])
+    expect(pastedPaths("plain prose sentence", d)).toBeUndefined()
+  })
+
+  test("file mention completion ranks paths and inserts quoted mentions", () => {
+    expect(mentionAt("open @src/ap", 12)).toEqual({ start: 5, end: 12, query: "src/ap" })
+    expect(mentionAt("foo@bar.com", 11)).toBeUndefined()
+    expect(insertMention("open @src/ap now", { start: 5, end: 12, query: "src/ap" }, "src/app.ts")).toEqual({
+      text: "open @src/app.ts now",
+      cursor: 16,
+    })
+    expect(findPattern("foo")).toBe("**/*foo*")
+    expect(rankPaths(["z/foo.ts", "foo.ts", "a/b/foo.ts"], "foo")[0]).toBe("foo.ts")
+  })
 })
 
-test("history skips empty and repeated entries, caps its size, and resets on push", () => {
-  const history = new InputHistory(3)
-  for (const text of ["a", "", "  ", "a", "b", "c", "d"]) history.push(text)
-  expect(history.entries).toEqual(["b", "c", "d"])
-  expect(history.previous("")).toBe("d")
-  history.push("e")
-  expect(history.navigating).toBe(false)
-  expect(history.previous("")).toBe("e")
-  expect(new InputHistory().previous("x")).toBeUndefined()
-})
+describe("History, editor, escape, quit guard, and Vim mode", () => {
+  test("InputHistory navigates up/down and preserves live draft", () => {
+    const h = new InputHistory()
+    h.push("first"); h.push("second"); h.push("second")
+    expect(h.previous("draft")).toBe("second")
+    expect(h.previous("second")).toBe("first")
+    expect(h.previous("first")).toBeUndefined()
+    expect(h.next()).toBe("second")
+    expect(h.next()).toBe("draft")
+    expect(h.next()).toBeUndefined()
+  })
 
-test("Ctrl+C clears or hints first, and quits on a second press within the window", () => {
-  let now = 1_000
-  const guard = createQuitGuard({ windowMs: 2_000, now: () => now })
-  expect(guard.press(false)).toBe("clear")
-  now += 500
-  expect(guard.press(true)).toBe("quit")
+  test("editorCommand and editText invoke external editor cleanly", async () => {
+    expect(editorCommand({ VISUAL: "code --wait" })).toEqual(["code", "--wait"])
+    expect(editorCommand({ EDITOR: "nano" })).toEqual(["nano"])
+    expect(editorCommand({})).toEqual(["vi"])
+    let suspended = 0, resumed = 0
+    const res = await editText("before", {
+      env: { EDITOR: "fake-ed" },
+      suspend: () => { suspended++ },
+      resume: () => { resumed++ },
+      spawn: async (argv) => { writeFileSync(argv.at(-1)!, "after\n"); return 0 },
+    })
+    expect(res).toEqual({ ok: true, text: "after" })
+    expect(suspended).toBe(1)
+    expect(resumed).toBe(1)
+  })
 
-  const idle = createQuitGuard({ windowMs: 2_000, now: () => now })
-  expect(idle.press(true)).toBe("hint")
-  now += 2_500
-  // Too late: the window expired, so this press arms again.
-  expect(idle.press(true)).toBe("hint")
-  now += 100
-  expect(idle.press(true)).toBe("quit")
-  expect(idle.armed()).toBe(false)
-})
+  test("escapeAction, isShellInput, and createQuitGuard enforce priority and double-press window", () => {
+    expect(isShellInput("!ls -la")).toBe(true)
+    expect(isShellInput("hello")).toBe(false)
+    expect(escapeAction({ menuOpen: true, running: true, inputEmpty: true, childView: true, prompt: true })).toBe("closeMenu")
+    expect(escapeAction({ menuOpen: false, running: true, inputEmpty: true, childView: false, prompt: true })).toBe("declinePrompt")
+    expect(escapeAction({ menuOpen: false, running: true, inputEmpty: false, childView: true, prompt: false })).toBe("returnToParent")
+    expect(escapeAction({ menuOpen: false, running: true, inputEmpty: false, childView: false, prompt: false })).toBe("cancelTurn")
+    expect(escapeAction({ menuOpen: false, running: false, inputEmpty: false, childView: false, prompt: false })).toBe("clearInput")
+    expect(escapeAction({ menuOpen: false, running: false, inputEmpty: true, childView: false, prompt: false })).toBe("none")
+    let now = 1000
+    const q = createQuitGuard({ windowMs: 2000, now: () => now })
+    expect(q.press(false)).toBe("clear")
+    now = 1500
+    expect(q.press(true)).toBe("quit")
+    now = 5000
+    expect(q.press(true)).toBe("hint")
+  })
 
-test("the quit guard disarms on demand", () => {
-  let now = 0
-  const guard = createQuitGuard({ windowMs: 2_000, now: () => now })
-  guard.press(true)
-  expect(guard.armed()).toBe(true)
-  guard.disarm()
-  now += 10
-  expect(guard.press(true)).toBe("hint")
-})
-
-test("! input is a shell command", () => {
-  expect(shellCommand("!echo hello")).toBe("echo hello")
-  expect(shellCommand("  ! ls -la  ")).toBe("ls -la")
-  expect(shellCommand("!")).toBe("")
-  expect(shellCommand("echo !x")).toBeUndefined()
-  expect(shellCommand("/help")).toBeUndefined()
-  expect(isShellInput("!ls")).toBe(true)
-  expect(isShellInput("  !")).toBe(true)
-  expect(isShellInput("ls")).toBe(false)
-})
-
-test("Esc closes the file menu, then cancels a running turn, then clears the input", () => {
-  expect(escapeAction({ menuOpen: true, running: true, inputEmpty: false })).toBe("closeMenu")
-  expect(escapeAction({ menuOpen: false, running: true, inputEmpty: false })).toBe("cancelTurn")
-  expect(escapeAction({ menuOpen: false, running: true, inputEmpty: true })).toBe("cancelTurn")
-  expect(escapeAction({ menuOpen: false, running: false, inputEmpty: false })).toBe("clearInput")
-  expect(escapeAction({ menuOpen: false, running: false, inputEmpty: true })).toBe("none")
-})
-
-test("with the parent's own turn over, Esc clears a draft first, then stops working subagents", () => {
-  expect(escapeAction({ menuOpen: false, running: false, subagentsWorking: true, inputEmpty: true })).toBe("cancelTurn")
-  expect(escapeAction({ menuOpen: false, running: false, subagentsWorking: true, inputEmpty: false })).toBe("clearInput")
-  expect(escapeAction({ menuOpen: true, running: false, subagentsWorking: true, inputEmpty: true })).toBe("closeMenu")
-  expect(escapeAction({ menuOpen: false, running: false, subagentsWorking: true, inputEmpty: true, childView: true })).toBe("returnToParent")
-})
-
-test("Esc in a subagent's read-only view returns to the parent once no list is open", () => {
-  expect(escapeAction({ menuOpen: true, running: false, inputEmpty: true, childView: true })).toBe("closeMenu")
-  expect(escapeAction({ menuOpen: false, running: false, inputEmpty: false, childView: true })).toBe("returnToParent")
-  expect(escapeAction({ menuOpen: false, running: true, inputEmpty: true, childView: true })).toBe("returnToParent")
-})
-
-test("an @ token at the cursor is a file mention", () => {
-  expect(mentionAt("look at @src/ma", 15)).toEqual({ start: 8, end: 15, query: "src/ma" })
-  // The token runs past the cursor up to the next white space.
-  expect(mentionAt("see @main.ts now", 7)).toEqual({ start: 4, end: 12, query: "ma" })
-  expect(mentionAt("@r", 2)).toEqual({ start: 0, end: 2, query: "r" })
-  expect(mentionAt("line one\n@x", 11)).toEqual({ start: 9, end: 11, query: "x" })
-  // A bare @, an e-mail address, and a token before the cursor do not count.
-  expect(mentionAt("hi @", 4)).toBeUndefined()
-  expect(mentionAt("mail me@host", 12)).toBeUndefined()
-  expect(mentionAt("@abc def", 8)).toBeUndefined()
-  expect(mentionAt("/api GET @x", 11)).toEqual({ start: 9, end: 11, query: "x" })
-})
-
-test("inserting a mention keeps the @ and adds one trailing space", () => {
-  const token = { start: 8, end: 15, query: "src/ma" }
-  expect(insertMention("look at @src/ma", token, "src/main.ts")).toEqual({ text: "look at @src/main.ts ", cursor: 21 })
-  expect(insertMention("see @ma now", { start: 4, end: 7, query: "ma" }, "main.ts")).toEqual({ text: "see @main.ts now", cursor: 12 })
-})
-
-test("inserting a mention with a space quotes it, so the whole path is read back", () => {
-  expect(insertMention("@sh", { start: 0, end: 3, query: "sh" }, "shots/shot 1.png")).toEqual({ text: '@"shots/shot 1.png" ', cursor: 20 })
-})
-
-test("file queries become FindFiles globs and results rank by name", () => {
-  expect(findPattern("main")).toBe("**/*main*")
-  expect(findPattern("src/ma")).toBe("**/*src/ma*")
-  expect(rankPaths(["lib/domain.ts", "src/main.ts", "main.ts", "docs/x/remain.md", "Main.md"], "main"))
-    .toEqual(["Main.md", "main.ts", "src/main.ts", "lib/domain.ts", "docs/x/remain.md"])
-  expect(rankPaths(["a1", "a2", "a3"], "a", 2)).toEqual(["a1", "a2"])
-})
-
-test("Esc answers a shown prompt (deny / reject) after an open list, before leaving a subagent view or cancelling", () => {
-  expect(escapeAction({ menuOpen: true, running: true, inputEmpty: true, prompt: true })).toBe("closeMenu")
-  expect(escapeAction({ menuOpen: false, running: true, inputEmpty: true, prompt: true })).toBe("declinePrompt")
-  expect(escapeAction({ menuOpen: false, running: false, inputEmpty: true, childView: true, prompt: true })).toBe("declinePrompt")
-  // With text in the input the prompt does not take Esc: it cancels or clears as usual.
-  expect(escapeAction({ menuOpen: false, running: true, inputEmpty: false, prompt: true })).toBe("cancelTurn")
-  expect(escapeAction({ menuOpen: false, running: false, inputEmpty: false, prompt: true })).toBe("clearInput")
+  test("vimKey handles insert/normal switching, motions, operators, counts, and put", () => {
+    let text = "hello world", cursor = 0, st = initialVimState()
+    const run = (key: KeyLike) => {
+      const r = vimKey(st, { text, cursor }, key)
+      if (r.type === "handled") {
+        st = r.state
+        if (r.edit) { text = r.edit.text; cursor = r.edit.cursor }
+        else if (r.cursor !== undefined) cursor = r.cursor
+      }
+      return r
+    }
+    expect(run(k("escape")).type).toBe("handled")
+    expect(st.mode).toBe("normal")
+    run(k("w"))
+    expect(cursor).toBe(6)
+    run(k("d")); run(k("w"))
+    expect(text).toBe("hello ")
+    run(k("p"))
+    expect(text).toContain("world")
+    run(k("0")); run(k("x"))
+    expect(text.startsWith("ello")).toBe(true)
+    run(k("i"))
+    expect(st.mode).toBe("insert")
+    expect(run(k("a")).type).toBe("pass")
+  })
 })

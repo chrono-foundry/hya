@@ -1,1096 +1,625 @@
-/**
- * The TUI workspace state; child viewers also use ephemeral projection mirrors.
- *
- * It holds a copy of the server projection read over the v2 API (sessions,
- * transcript, interactions, catalogs) plus local UI state (view, status line,
- * the Provider View). Every field is a Solid signal, so components re-render
- * when a mutation runs; mutations are the only way to change state.
- *
- * Streaming: `fold` (a `TranscriptOverlay`) folds stream frames as they
- * arrive; `flushOverlay()` publishes it through `state.mergedTranscript`. The
- * controller flushes at most once per frame, so fast delta streams do not
- * re-render per chunk. `messages` holds the projection and
- * `mergedTranscript` is the shared display view.
- *
- * The store never holds a secret: the Provider View's key fields keep only a
- * mask length here; the key itself stays in the controller's `SecretEntry`
- * (see completion.ts, state/providers.ts).
- */
 import { batch, createMemo, createSignal, type Accessor, type Setter } from "solid-js"
-import { apiOperationNames, operations } from "../api"
-import type { VimMode } from "../composer/vim"
-import type {
-  AgentModelState,
-  AgentSummary,
-  Bootstrap,
-  BundleSummary,
-  CommandSummary,
-  Interaction,
-  McpServerStatus,
-  MessageInfo,
-  ModelSummary,
-  ProjectInfo,
-  PromptAttachment,
-  StreamEvent,
-  ProviderSummary,
-  SavedRule,
-  SessionInfo,
-  CatalogDiagnostic,
-  SkillDiagnostic,
-  SkillListing,
-  SkillSummary,
-  TodoItem,
-  TokenUsage,
-  VcsStatus,
-} from "../client"
-import type { WebInfo } from "../cli"
-import type { CompletionContext } from "../completion"
-import type { View } from "../instructions"
-import type { AgentsViewState } from "./agentsView"
-import type { DiffViewState } from "./diff"
-import { toggledProjectsSidebar, toggledSidebar, type SidebarMode } from "./layout"
-import { paneNodes, paneLeaves, defaultPaneLayout, normalizePaneFocus, type PaneLayout } from "./panes"
-import { builtinPreset, type TuiStructure } from "../config/presets"
-import type { McpViewState } from "./mcp"
-import { TranscriptOverlay, type OverlayEffect } from "./overlay"
-import { mergeInteractions, type PromptMemberPage } from "./prompts"
-import { compactionText } from "./format"
-import { defaultMode, modeCycle, modeNotice, type ModeConfirm, type PermissionModeInfo } from "./modes"
-import type { ActivePicker, PickerState } from "./picker"
-import type { ProviderViewState } from "./providers"
-import type { BundleViewState } from "./bundles"
-import { sessionRow } from "./revert"
-import type { RulesViewState } from "./rules"
-import type { SkillsViewState } from "./skills"
+import { stripTerminalControls, type WebInfo } from "../cli"
+import { HttpError, type AgentModelState, type AgentSummary, type ApprovalScope, type AttachmentPart, type Bootstrap, type BundleSummary, type CatalogDiagnostic, type CommandSummary, type ForkSource, type Interaction, type McpServerStatus, type MessageError, type MessageInfo, type MessagePart, type ModelSummary, type PermissionGroupMember, type ProjectInfo, type PromptAttachment, type ProviderSummary, type RevertedFile, type SavedRule, type SessionInfo, type SessionPlacement, type SessionRevert, type SkillDiagnostic, type SkillListing, type SkillSummary, type StreamEvent, type TodoItem, type TokenUsage, type ToolCallPart, type VcsStatus } from "../client"
+import { apiOperationNames, operations, type CompletionContext } from "../commands"
+import { formatBytes, type VimMode } from "../composer/input"
+import { builtinPreset, type StatusSegment, type TuiStructure } from "../config/tuiConfig"
+import { extensionManager, type ExtensionInfo } from "../extensions/manager"
+import { isShiftTab, type KeyLike } from "../keys"
+import type { ActiveView } from "../views/views"
+import { defaultPaneLayout, normalizePaneFocus, paneLeaves, paneNodes, toggledProjectsSidebar, toggledSidebar, visiblePaneRoot, type PaneKind, type PaneLayout, type SidebarMode, type VisiblePaneOptions } from "./panes"
 
-/** A prompt submitted while a turn runs; sent when the session is free. */
-export interface QueuedPrompt {
-  id: number
-  session: string
-  /** The prompt text, or the command of a `!command` shell turn. */
-  text: string
-  /** A `!command`: sent as a `ShellTurn`. */
-  shell?: boolean
-  /** Resolved `@path` image attachments (composer/attachments.ts), sent with the prompt on `CreateTurn`. */
-  attachments?: PromptAttachment[]
-  /** `sending` while its CreateTurn is in flight (hidden from the transcript). */
-  state: "queued" | "sending"
+export { stripTerminalControls }
+export const errorLine = (error: unknown) => (error instanceof HttpError ? error.detail : error instanceof TypeError ? `unavailable: ${error.message}` : error instanceof Error ? error.message : String(error)).split(/\r?\n/).map((p) => stripTerminalControls(p).trim()).find(Boolean) ?? "unknown error"
+
+export interface PickerRow { id: string; label: string; shortcut?: string; name?: string; detail?: string; tag?: string; current?: boolean }
+export interface PickerAction { id: string; key: string; ctrl?: boolean; label: string; prompt: "value" | "confirm" | "none"; confirmText?: string; disabled?: (row: PickerRow) => string | undefined }
+export interface PickerState { title: string; description?: string; rows: PickerRow[]; query: string; index: number; hint?: string; actions?: readonly PickerAction[]; maxRows?: number; detailPane?: boolean; columns?: { shortcut: string; label: string; tag: string }; contextMenu?: { x: number; y: number }; mode?: "list" | "rename" | "confirm"; actionRow?: string; actionId?: string; editValue?: string; confirmText?: string }
+export type PickerOutcome = { type: "none" | "close" } | { type: "update"; state: PickerState } | { type: "select"; row: PickerRow } | { type: "commit"; id: string; row: PickerRow; value?: string }
+export interface PickerCallbacks { onSelect(row: PickerRow): void | Promise<void>; onAction?(id: string, row: PickerRow, value?: string): void | Promise<void>; onHighlight?(row: PickerRow): void; onCancel?(): void }
+export type PickerSpec = Omit<PickerState, "query" | "index" | "mode" | "actionRow" | "actionId" | "editValue" | "confirmText"> & PickerCallbacks
+export type ActivePicker = PickerState & PickerCallbacks
+export const defaultPickerHint = "↑↓ select · Enter chooses · Esc closes · type to filter", pickerMaxRows = 10
+const currentIdx = (rows: PickerRow[]) => Math.max(0, rows.findIndex((r) => r.current)), isEnter = (k: KeyLike) => k.name === "return" || k.name === "enter" || k.name === "kpenter"
+export const createPicker = (o: Omit<PickerSpec, keyof PickerCallbacks>): PickerState => ({ ...o, query: "", index: currentIdx(o.rows), mode: "list" })
+export const pickerMatches = (rows: PickerRow[], query: string) => { const ws = query.toLowerCase().split(/\s+/).filter(Boolean); return ws.length ? rows.filter((r) => { const h = `${r.label}\n${r.id}\n${r.tag ?? ""}\n${r.shortcut ?? ""}\n${r.detail ?? ""}`.toLowerCase(); return ws.every((w) => h.includes(w)) }) : rows }
+export const pickerRows = (s: PickerState) => pickerMatches(s.rows, s.query), pickerHighlighted = (s: PickerState) => pickerRows(s)[s.index]
+export const pickerWindow = (count: number, index: number, height: number) => { if (count <= height) return { start: 0, end: count }; const start = Math.min(Math.max(0, index - height + 1), count - height); return { start, end: start + height } }
+const toList = (s: PickerState): PickerState => ({ ...s, mode: "list", actionRow: undefined, actionId: undefined, editValue: undefined, confirmText: undefined })
+const withQuery = (s: PickerState, query: string): PickerState => ({ ...s, query, index: query ? 0 : currentIdx(s.rows) })
+const printable = (k: KeyLike) => !k.ctrl && !k.meta && k.sequence.length === 1 && k.sequence >= " " && k.sequence !== "\x7f"
+export function pickerKey(state: PickerState, key: KeyLike): PickerOutcome {
+  if (state.mode === "rename" || state.mode === "confirm") {
+    if (key.name === "escape") return { type: "update", state: toList(state) }
+    if (isEnter(key)) { const row = state.rows.find((c) => c.id === state.actionRow); return row ? { type: "commit", id: state.actionId ?? "", row, ...(state.mode === "rename" ? { value: state.editValue ?? "" } : {}) } : { type: "update", state: toList(state) } }
+    if (state.mode === "rename") return key.name === "backspace" ? { type: "update", state: { ...state, editValue: (state.editValue ?? "").slice(0, -1) } } : printable(key) ? { type: "update", state: { ...state, editValue: (state.editValue ?? "") + key.sequence } } : { type: "none" }
+    return { type: "none" }
+  }
+  const rows = pickerRows(state), action = !key.meta && !key.shift ? (state.actions ?? []).find((a) => a.key === key.name && Boolean(a.ctrl) === Boolean(key.ctrl)) : undefined
+  if (action) {
+    const row = rows[state.index]; if (action.prompt === "none") return { type: "commit", id: action.id, row: row ?? { id: "", label: "" } }; if (!row) return { type: "none" }
+    const disabled = action.disabled?.(row); if (disabled) return { type: "update", state: { ...state, hint: disabled } }
+    return action.prompt === "value" ? { type: "update", state: { ...state, mode: "rename", actionRow: row.id, actionId: action.id, editValue: row.name ?? row.label } } : { type: "update", state: { ...state, mode: "confirm", actionRow: row.id, actionId: action.id, confirmText: (action.confirmText ?? 'Delete "{label}"? Enter confirms · Esc cancels').replace("{label}", row.name ?? row.label) } }
+  }
+  if (key.name === "escape") return { type: "close" }
+  if (isEnter(key)) { const r = rows[state.index]; return r ? { type: "select", row: r } : { type: "none" } }
+  if (key.ctrl || key.meta) return key.ctrl && !key.meta && key.name === "u" ? { type: "update", state: withQuery(state, "") } : { type: "none" }
+  if (key.name === "up" || (key.name === "tab" && key.shift)) return rows.length ? { type: "update", state: { ...state, index: (state.index - 1 + rows.length) % rows.length } } : { type: "none" }
+  if (key.name === "down" || key.name === "tab") return rows.length ? { type: "update", state: { ...state, index: (state.index + 1) % rows.length } } : { type: "none" }
+  if (state.description) return { type: "none" }
+  return key.name === "backspace" ? (state.query ? { type: "update", state: withQuery(state, state.query.slice(0, -1)) } : { type: "none" }) : printable(key) ? { type: "update", state: withQuery(state, state.query + key.sequence) } : { type: "none" }
 }
 
-export interface AppState {
-  /** False until the first catalog refresh (or connection failure) lands. */
-  readonly ready: boolean
-  readonly sessions: SessionInfo[]
-  readonly messages: MessageInfo[]
-  /** True when the open session was loaded with a tail slice and older messages remain on the server. */
-  readonly hasOlderMessages: boolean
-  /** Server pagination cursor for fetching the next older slice (`GET /v2/sessions/:id/messages?before=`). */
-  readonly olderMessagesCursor: string | undefined
-  readonly interactions: Interaction[]
-  /** Child/descendant session IDs observed on the open session's stream before `listSessions()` refreshes. */
-  readonly descendantIds: readonly string[]
-  readonly agents: AgentSummary[]
-  readonly models: ModelSummary[]
-  /** `GET /v2/providers` (id, protocol, key source, auth, model count): the Provider View's list. */
-  readonly providers: ProviderSummary[]
-  readonly backendCommands: CommandSummary[]
-  readonly selected: SessionInfo | undefined
-  /** Projection and published overlay, merged once for all display consumers. */
-  readonly mergedTranscript: MessageInfo[]
-  /** Prompts waiting for the running turn to end, oldest first. */
-  readonly queued: QueuedPrompt[]
-  /** A turn admitted (or being admitted) by this client is running. */
-  readonly running: boolean
-  /** Turn id (= user message id) of the turn this client admitted, or "". */
-  readonly turnId: string
-  /** `Date.now()` when the running turn was admitted (the working indicator's elapsed clock); `undefined` when none runs. */
-  readonly turnStartedAt: number | undefined
-  /** Last durable event sequence applied from the session stream. */
-  readonly cursor: string
-  readonly view: View
-  /** Local editable workspace inside the central panel; one passive conversation viewer and one selectable message editor. */
-  readonly paneLayout: PaneLayout
-  /**
-   * The component structure in effect (`tui.toml`, ADR-0036; app/structure.ts).
-   * The store starts in the `workspace` structure that matches
-   * `defaultPaneLayout()`; app/run.tsx applies the configured one before the
-   * first frame.
-   */
-  readonly structure: TuiStructure
-  /** Lines at the start of the transcript that outlive session switches: `tui.toml` warnings and one-time notices. */
-  readonly startupNotices: readonly string[]
-  /** `Bootstrap.skills`, then `ListSkills`: the startup list's `[Skills]` (state/startup.ts) and the Skills view. */
-  readonly skills: readonly SkillSummary[]
-  /** `ListSkillsResponse.diagnostics`: skill files skipped or warned about (the startup list's `[Skills]` problems, the Skills view). */
-  readonly skillDiagnostics: readonly SkillDiagnostic[]
-  /** `ListCommandsResponse.diagnostics`: command files skipped (reserved `skill:` names, broken frontmatter). */
-  readonly commandDiagnostics: readonly CatalogDiagnostic[]
-  /** The Skills view (`/skills`; state/skills.ts), when open. */
-  readonly skillsView: SkillsViewState | undefined
-  /** `Bootstrap.contextFiles`, the startup list's `[Context]`; `undefined` before the bootstrap. */
-  readonly contextFiles: NonNullable<Bootstrap["contextFiles"]> | undefined
-  /** The startup list of what was loaded has its data: MCP settled and bundles listed (app/controller.ts `loadStartupResources`). */
-  readonly startupReady: boolean
-  readonly apiOutput: string
-  readonly status: string
-  /** The full-screen Provider View (`/key`, state/providers.ts), while open. */
-  readonly providerView: ProviderViewState | undefined
-  /** The full-screen Diff View (`/diff`, state/diff.ts), while open. */
-  readonly diffView: DiffViewState | undefined
-  /** The full-screen Bundles View (`/bundles`), while open. */
-  readonly bundlesView: BundleViewState | undefined
-  readonly bundles: BundleSummary[]
-  /** The full-screen MCP View (`/mcp`, state/mcp.ts), while open. */
-  readonly mcpView: McpViewState | undefined
-  /** `GetMcpStatus`: every configured MCP server, read when `/mcp` opens. */
-  readonly mcpServers: McpServerStatus[]
-  /** The full-screen Saved Rules view (`/rules`, state/rules.ts), while open. */
-  readonly rulesView: RulesViewState | undefined
-  /** `ListSavedRules`: saved permission rules, read when `/rules` opens. */
-  readonly savedRules: SavedRule[]
-  /** The full-screen Agents view (`/agent`, state/agentsView.ts), while open. */
-  readonly agentsView: AgentsViewState | undefined
-  /** `ListAgentModels`: effective base model of every catalog agent, read when `/agent` opens the Agents view. */
-  readonly agentModelRows: AgentModelState[]
-  /** Sidebar mode (state/layout.ts): `auto` follows the terminal width. */
-  readonly sidebar: SidebarMode
-  /** Terminal width in columns, kept current by the root layout. */
-  readonly columns: number
-  /** Global reasoning switch (`/thinking`): expand every reasoning block. */
-  readonly thinking: boolean
-  /** Vim mode in the composer (`/vim`, the `vim` preference; composer/vim.ts). */
-  readonly vim: boolean
-  /** The composer's vim mode while `vim` is on. */
-  readonly vimMode: VimMode
-  /** A half-typed normal-mode command (`2d`, `g`), shown in the status bar. */
-  readonly vimPending: string
-  /** Desktop notifications on turn end / permission or question asks while unfocused (`/notifications`, the `notifications` preference; src/notify.ts); default on. */
-  readonly notifications: boolean
-  /** Whether the terminal (or browser tab) is focused, tracked through the terminal's focus reporting (app/run.tsx, app/controller.ts); default true (assume focused until told otherwise). */
-  readonly focused: boolean
-  /** A turn of the open session ended while the terminal was unfocused; cleared on focus (the title's `✓`/`✗`, src/title.ts). */
-  readonly unseenOutcome: "finished" | "failed" | undefined
-  /** Per-part reasoning expansion that overrides `thinking` (mouse click on a Thinking line). */
-  readonly reasoningToggles: ReadonlyMap<string, boolean>
-  /** Global tool-card switch (`/tools`); `undefined` = the defaults (collapsed, shell turns expanded). */
-  readonly tools: boolean | undefined
-  /** Per-card expansion that overrides `tools` (a click on the card header), by part id. */
-  readonly toolToggles: ReadonlyMap<string, boolean>
-  /** Bumped when the transcript should jump to its newest line (a prompt was submitted). */
-  readonly followTick: number
-  /** Commands of the shell turns run from this TUI, by the turn's assistant message id. */
-  readonly shellCommands: ReadonlyMap<string, string>
-  /** Command of the shell turn running now (its message ids are not known until it returns). */
-  readonly pendingShell: string | undefined
-  /**
-   * `/name args` invocation text of command turns run from this TUI, by the
-   * turn's user message id (`CreateTurn` returns the user message id as the
-   * turn id for a `CommandTurn`, same as a prompt turn). The transcript shows
-   * this instead of the backend's expanded template text.
-   */
-  readonly commandDisplay: ReadonlyMap<string, string>
-  /** Backend version from bootstrap (`/status`). */
-  readonly serverVersion: string
-  /** Backend pid from bootstrap (`/status`, when nothing else names it). */
-  readonly serverPid: number | undefined
-  /** The server's base URL (header, sidebar); switches when the TUI moves to another server (app/reconnect.ts). */
-  readonly serverUrl: string
-  /** Shown instead of `serverUrl` when set (`--server-label`: a remote backend behind the local bridge). */
-  readonly serverLabel: string | undefined
-  /**
-   * A concealed one-line entry replacing the composer (`/connect-remote`
-   * without a link): only its title and the number of characters typed; the
-   * text itself stays in the controller's `SecretEntry`.
-   */
-  readonly secretEntry: SecretEntryState | undefined
-  /** The open session's todo list (`/todos`, `GetSessionTodo`). */
-  readonly todos: TodoItem[]
-  /** Text of the `/status` view. */
-  readonly statusText: string
-  /** Highlighted option of the shown permission/question prompt, for the ask `id`. */
-  readonly promptMemberPage: PromptMemberPage | undefined
-  readonly promptSelection: { id: string; index: number } | undefined
-  /** The composer holds text (a prompt then leaves its keys to the input). */
-  readonly draft: boolean
-  /** Current git branch of the workspace directory (`GetVcsStatus`); "" when unknown or not a repository. */
-  readonly gitBranch: string
-  /** The whole `GetVcsStatus` answer (extensions' `git` context); `undefined` when unknown. */
-  readonly vcs: VcsStatus | undefined
-  /** The session event stream is connected (status bar "connection state"). */
-  readonly connected: boolean
-  /** The backend was stopped on purpose (`hya server stop`, app/reconnect.ts): no server is started until `/reconnect`, and prompts are refused. */
-  readonly backendStopped: boolean
-  /** Live `CompactionApplied` events and permission mode switches rendered as transcript notices, oldest first (compactions from before the session was opened are derived from their summary messages at render: state/messages.ts `withDividers`). */
-  readonly dividers: readonly Divider[]
-  /** Selectable permission modes (`GET /v2/permission-modes`); empty until read or on an older backend. */
-  readonly permissionModes: PermissionModeInfo[]
-  /** A mode chosen before any session exists; applied right after the session is created (app/modes.ts). */
-  readonly pendingMode: string | undefined
-  /** A `/model` choice made before any session exists; applied at the next `CreateSession` (C11, app/controller.ts `newSession`). */
-  readonly pendingModel: string | undefined
-  /** A `/agent` choice made before any session exists; applied at the next `CreateSession` (C12). */
-  readonly pendingAgent: string | undefined
-  /** The one-line bypass confirmation, while it is shown. */
-  readonly modeConfirm: ModeConfirm | undefined
-  /** The open modal picker (components/Picker.tsx), if any. */
-  readonly picker: ActivePicker | undefined
-  /** The open session's newest billed round with a message (`tokensRecorded`), for live context occupancy (E22). */
-  readonly liveRound: LiveRound | undefined
-  /** The backend daemon this TUI uses, for `/status`; `undefined` until known. */
-  readonly backend: BackendInfo | undefined
-  /** The WebUI bare `hya` serves next to this TUI (`--web-url` / `--web-error`); `undefined` otherwise. */
-  readonly web: WebInfo | undefined
-  /** `ListProjects` (with `busy` per Project), re-read on `projectsUpdated` (app/controller.ts). */
-  readonly projects: ProjectInfo[]
-  /** Why the last `ListProjects` failed (`errorLine`), until one succeeds; the Project view shows it. */
-  readonly projectsError: string | undefined
-  /**
-   * The Project new sessions go to and the directory scope follows
-   * (state/projects.ts); `undefined` before one is chosen (`--remote`) or
-   * when `EnsureProjectForPath` failed.
-   */
-  readonly activeProjectId: string | undefined
-  /** Left Projects sidebar mode; `auto` follows the terminal width. */
-  readonly projectsSidebar: SidebarMode
-  /** `--remote`: started without a Project for `--dir`. */
-  readonly remote: boolean
-  /** Derived from the active layout leaf: keys go to the panel drawing Projects. */
-  readonly projectsFocus: boolean
-  /** The extension panel shown as the full-screen overlay (the Project view, `/project`), by panel key. */
-  readonly extensionOverlay: string | undefined
-  /** The `/sessions` picker's "all projects" toggle (F3): shows every session instead of only the active Project's. */
-  readonly sessionsPickerAllProjects: boolean
-  /** This TUI runs in a WebUI tab (`--web-tab`): `/to-background` is not offered and Ctrl+D only shows a notice. */
-  readonly webTab: boolean
+export interface PermissionModeInfo { id: string; title?: string; description?: string; source?: string }
+export const defaultMode = "default", bypassConfirmText = "Enable bypass? Tools can run without permission prompts · Enter confirms · Esc cancels"
+export const builtinModes: readonly PermissionModeInfo[] = [
+  { id: defaultMode, title: "Default", description: "Allow workspace reads and ask for other actions.", source: "builtin" },
+  { id: "accept_edits", title: "Accept edits", description: "Allow workspace reads, edits, and writes.", source: "builtin" },
+  { id: "plan", title: "Plan", description: "Allow read-only analysis and require approval for mutations.", source: "builtin" },
+  { id: "dont_ask", title: "Don't ask", description: "Reject actions that require prompting.", source: "builtin" },
+  { id: "bypass", title: "Bypass", description: "Skip permission prompts. Policy controls explicit denials.", source: "builtin" },
+]
+export const canonicalMode = (m: string) => !m || m === "manual" ? defaultMode : m === "yolo" ? "bypass" : m
+export const effectiveMode = (s: { selected?: { permissionMode?: string }; pendingMode?: string }) => (s.selected ? s.selected.permissionMode : s.pendingMode) || defaultMode
+const listedModes = (l: readonly PermissionModeInfo[]) => !l.length ? builtinModes : [...builtinModes.flatMap((m) => l.find((r) => r.id === m.id) ?? l.find((r) => canonicalMode(r.id) === m.id) ?? []), ...l.filter((r) => r.id && !builtinModes.some((b) => b.id === canonicalMode(r.id)))]
+export const modeCycle = (l: readonly PermissionModeInfo[]) => [...new Set(listedModes(l).map((m) => m.id))]
+export const nextMode = (cur: string, cycle: readonly string[]) => { const at = cycle.findIndex((m) => canonicalMode(m) === canonicalMode(cur)); return cycle[at < 0 ? 0 : (at + 1) % cycle.length] ?? defaultMode }
+export interface ModeConfirm { target: string; from: string }
+export const requestMode = (target: string, cur: string, confirmed: boolean): { type: "same" } | { type: "confirm"; confirm: ModeConfirm } | { type: "apply"; mode: string } => canonicalMode(target) === canonicalMode(cur) ? { type: "same" } : canonicalMode(target) === "bypass" && !confirmed ? { type: "confirm", confirm: { target, from: cur || defaultMode } } : { type: "apply", mode: target }
+export { isShiftTab }
+export const confirmKey = (k: KeyLike, c: ModeConfirm, cycle: readonly string[]): { type: "confirm" | "cancel" | "pass" } | { type: "advance"; mode: string } => !k.ctrl && !k.meta && !k.shift && isEnter(k) ? { type: "confirm" } : k.name === "escape" ? { type: "cancel" } : isShiftTab(k) ? (() => { const n = nextMode(c.target, cycle); return canonicalMode(n) === canonicalMode(c.from) ? { type: "cancel" } : { type: "advance", mode: n } })() : { type: "pass" }
+export const modeDisplay = (mode: string, l: readonly PermissionModeInfo[]): { text: string; tone: "normal" | "error" | "accent" } => { const id = canonicalMode(mode); return id === defaultMode ? { text: defaultMode, tone: "normal" } : id === "bypass" ? { text: "⚠ bypass", tone: "error" } : { text: l.find((r) => r.id === id)?.title || builtinModes.find((r) => r.id === id)?.title || id, tone: "accent" } }
+export const modeNotice = (mode: string, l: readonly PermissionModeInfo[]) => { const id = canonicalMode(mode), t = l.find((r) => r.id === id)?.title; return `Permission mode → ${id !== defaultMode && id !== "bypass" && t && t !== id ? `${t} (${id})` : id}` }
+export const modeRows = (l: readonly PermissionModeInfo[], cur: string): PickerRow[] => { const eff = canonicalMode(cur); return listedModes(l).map((m) => ({ id: m.id, label: m.title || m.id, tag: m.source || "", detail: m.description ?? "", current: canonicalMode(m.id) === eff })) }
+
+export const noProjectStatus = "No project is open · choose a project or start a temporary session"
+const trimSlashes = (p: string) => p.length > 1 ? p.replace(/\/+$/, "") || "/" : p
+export const pathInside = (p: string, root: string) => { const b = trimSlashes(root), t = trimSlashes(p); return b === "/" ? t.startsWith("/") : t === b || t.startsWith(`${b}/`) }
+export const projectContains = (project: ProjectInfo, p: string) => project.roots.some((r) => pathInside(p, r))
+export const activeProject = (s: { projects: readonly ProjectInfo[]; activeProjectId: string | undefined }) => s.activeProjectId ? s.projects.find((p) => p.id === s.activeProjectId) : undefined
+export const projectScope = (project: ProjectInfo, dir: string, remote: boolean) => !remote && projectContains(project, dir) ? dir : project.roots[0] ?? (remote ? "" : dir)
+export const sessionPlacement = (i: { project: ProjectInfo | undefined; directory: string; remote: boolean; temporary?: boolean }): SessionPlacement | undefined => i.temporary ? { temporary: true } : i.project ? (!i.remote && projectContains(i.project, i.directory) ? { projectId: i.project.id, workdir: i.directory } : { projectId: i.project.id }) : i.remote ? undefined : { workdir: i.directory }
+export function sessionsInScope(sessions: readonly SessionInfo[], activeProjectId: string | undefined, allProjects: boolean): SessionInfo[] {
+  if (allProjects || !activeProjectId) return [...sessions]
+  const kept = new Set(sessions.filter((s) => !s.parent && (s.kind === "SESSION_KIND_TEMPORARY" || s.projectId === activeProjectId)).map((s) => s.id))
+  for (let ch = true; ch;) { ch = false; for (const s of sessions) if (s.parent && kept.has(s.parent) && !kept.has(s.id)) { kept.add(s.id); ch = true } }
+  return sessions.filter((s) => kept.has(s.id))
+}
+export const newestTopLevelSession = (sessions: readonly SessionInfo[], projectId: string, opts: { includeArchived?: boolean } = {}) => sessions.filter((s) => !s.parent && (opts.includeArchived || !s.archived) && s.projectId === projectId).reduce<SessionInfo | undefined>((b, s) => !b || (Date.parse(s.timeUpdated ?? "") || 0) > (Date.parse(b.timeUpdated ?? "") || 0) ? s : b, undefined)
+
+export const forkHeadId = "__head__", revertIndicatorId = "revert-pending"
+const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`
+export function revertSummary(files: readonly RevertedFile[] | undefined, { undone, workdir }: { undone: boolean; workdir: string }): string {
+  const head = undone ? "Restored" : "Reverted", rows = files ?? []; if (!rows.length) return `${head} · no file changes`
+  const root = workdir.replace(/\/+$/, ""), rel = (p: string) => root && p.startsWith(`${root}/`) ? p.slice(root.length + 1) : p, c = (a: string) => rows.filter((f) => f.action === a).length
+  return [head, c("restored") ? `${plural(c("restored"), "file")} restored` : "", c("deleted") ? `${c("deleted")} deleted` : "", c("unchanged") ? `${c("unchanged")} unchanged` : "", ...["skipped", "failed"].flatMap((a) => rows.filter((r) => r.action === a).map((f) => `${a} ${rel(f.path)}${f.reason ? ` (${f.reason})` : ""}`))].filter(Boolean).join(" · ")
+}
+export const revertIndicator = (r: SessionRevert) => { const n = r.hiddenMessages ?? 0; return `↶ ${n > 0 ? plural(n, "message") : "messages"} reverted · /redo restores ${n === 1 ? "it" : "them"} · the next prompt makes it permanent` }
+export const forkRows = (views: readonly MessageView[]): PickerRow[] => [{ id: forkHeadId, label: "Fork at the latest message", detail: "copies every message", current: true }, ...views.filter((v) => v.role === "user" && !v.queued).map((v, i): PickerRow => ({ id: v.id, label: v.blocks.map((b) => b.kind === "text" ? b.text : "").join(" ").replace(/\s+/g, " ").trim() || "(empty prompt)", tag: `#${i + 1}`, detail: "copies the messages before it" })).reverse()]
+export const forkSourceText = (src: ForkSource | undefined, sessions: readonly SessionInfo[]) => src?.session ? `forked from ${sessions.find((c) => c.id === src.session)?.title || src.session}` : undefined
+export function sessionRow(current: SessionInfo, row: SessionInfo): SessionInfo {
+  if (current.lastSeq && row.lastSeq && BigInt(row.lastSeq) < BigInt(current.lastSeq)) return current
+  const merged: SessionInfo = { ...current, ...row }; if (!row.revert) delete merged.revert; if (!row.forkedFrom) delete merged.forkedFrom; if (!row.bundlesOutdated) delete merged.bundlesOutdated; return merged
 }
 
-/** One billed provider round (`tokensRecorded` with a non-empty `message`). */
-export interface LiveRound {
-  message: string
-  /** `provider/model` that served it. */
-  model: string
-  usage: TokenUsage
+type GroupResponse = { decision: "PERMISSION_GROUP_DECISION_ALLOW"; scope: ApprovalScope } | { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } | { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" }
+export type PromptChoice = { kind: "group"; response: GroupResponse } | { kind: "allowOnce" | "allowAlways" | "deny" | "other" | "reject" } | { kind: "answer"; answer: string }
+export interface PromptOption { label: string; digit?: number; detail?: string; choice: PromptChoice }
+export interface PromptView { id: string; kind: "permission" | "question"; session: string; title: string; header?: string; headline: string; summary?: string; tool?: string; asker: string; child: boolean; body: ToolLine[]; group?: { pattern: string; effect: string; count: number; subjectsLabel: string }; options: PromptOption[]; position: number; total: number }
+export interface PromptContext { selected: SessionInfo | undefined; sessions: readonly SessionInfo[]; messages: readonly MessageInfo[]; descendantIds?: readonly string[] }
+export type RespondBody = { permissionGroup: GroupResponse } | { permission: { allowed: boolean; persist: boolean } } | { question: { answer: string } | { rejected: true } }
+export interface PromptMemberPage { id: string; members: PermissionGroupMember[]; offset: number; next?: string; loading: boolean }
+export const promptBodyLines = 8
+const rec = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}, str = (v: unknown) => typeof v === "string" ? v : undefined
+export const isQuestion = (i: Interaction) => i.type?.includes("QUESTION") ?? false
+const clipBody = (lines: ToolLine[], max = promptBodyLines): ToolLine[] => { if (lines.length <= max) return lines; const tail = Math.ceil((max - 1) / 2), head = max - 1 - tail, hidden = lines.slice(head, lines.length - tail).reduce((n, l) => { const m = l.tone === "muted" ? /^… (\d+) lines hidden$/.exec(l.text) : null; return n + (m ? Number(m[1]) : 1) }, 0); return [...lines.slice(0, head), { text: `… ${hidden} lines hidden`, tone: "muted" }, ...lines.slice(lines.length - tail)] }
+export function observedChildIds(messages: readonly MessageInfo[], selected?: SessionInfo): string[] {
+  const ids = new Set<string>(), add = (v: unknown) => { const id = str(v)?.trim(); if (id && id !== selected?.id) ids.add(id) }
+  const addList = (v: unknown) => { if (Array.isArray(v)) for (const e of v) { if (typeof e === "string") add(e); else { const r = rec(e); add(r.child); add(r.sessionId); add(r.session) } } }
+  for (const m of messages) for (const p of m.parts ?? []) if (p.toolCall?.outputJson) try { const j = rec(JSON.parse(p.toolCall.outputJson)), meta = rec(j.metadata); add(j.child_session_id); add(meta.child_session_id); addList(meta.members); addList(meta.children) } catch {}
+  for (const slice of Object.values(rec(selected?.extensions))) { const st = rec(slice); addList(st.members); addList(st.children); for (const e of Object.values(rec(st.roster))) { const r = rec(e); add(r.session); add(r.sessionId) } }
+  return [...ids]
+}
+export function treeSessionIds(root: string, sessions: readonly SessionInfo[], direct: Iterable<string> = []): Set<string> {
+  const tree = new Set([root, ...[...direct].filter(Boolean)])
+  for (let grew = true; grew;) { grew = false; for (const s of sessions) if (s.parent && tree.has(s.parent) && !tree.has(s.id)) { tree.add(s.id); grew = true } }
+  return tree
+}
+export const hasBusyDescendant = (s: { selected: SessionInfo | undefined; sessions: readonly SessionInfo[] }) => { const root = s.selected?.id; if (!root) return false; const tree = treeSessionIds(root, s.sessions); return s.sessions.some((x) => x.id !== root && tree.has(x.id) && !x.archived && x.busy === true) }
+const ctxTreeIds = (ctx: PromptContext) => ctx.selected ? treeSessionIds(ctx.selected.id, ctx.sessions, [...observedChildIds(ctx.messages, ctx.selected), ...(ctx.descendantIds ?? [])]) : new Set<string>()
+export const promptQueue = (interactions: readonly Interaction[], ctx: PromptContext) => !ctx.selected ? [] : (() => { const tree = ctxTreeIds(ctx); return interactions.filter((i) => i.session !== undefined && tree.has(i.session)) })()
+export const waitingKind = (interactions: readonly Interaction[], session: string): "approval" | "answer" | undefined => { const asks = interactions.filter((i) => i.session === session); return !asks.length ? undefined : asks.some((i) => !isQuestion(i)) ? "approval" : "answer" }
+export const mergeInteractions = (listed: readonly Interaction[], known: ReadonlyMap<string, Interaction>, resolved: ReadonlySet<string>) => listed.filter((r) => !resolved.has(r.id)).map((r) => { const live = known.get(r.id); return !live ? r : { ...r, ...(!r.options?.length && live.options?.length ? { options: live.options } : {}), ...(!r.detail && live.detail ? { detail: live.detail } : {}), ...(!r.payload && live.payload ? { payload: live.payload } : {}) } })
+const groupSubjects = (ms: readonly PermissionGroupMember[]): ToolLine[] => [...new Set(ms.map((m) => (m.action === "external_directory" ? str(m.input?.path) : undefined) || m.resource).filter((x): x is string => Boolean(x)))].map((text) => ({ text, tone: "fg" }))
+const groupDeny: PromptChoice = { kind: "group", response: { decision: "PERMISSION_GROUP_DECISION_DENY_GROUP" } }
+const groupScopes = [["APPROVAL_SCOPE_STEP", "Allow for this step"], ["APPROVAL_SCOPE_TURN", "Allow for this turn"], ["APPROVAL_SCOPE_SESSION", "Allow for this session"], ["APPROVAL_SCOPE_ALWAYS", "Always allow"]] as const
+
+export function promptView(interaction: Interaction, ctx: PromptContext, position: number, total: number): PromptView {
+  const session = interaction.session ?? "", sel = ctx.selected, listed = ctx.sessions.find((r) => r.id === session), isRoot = Boolean(sel && session === sel.id && !sel.parent)
+  const label = ["child session", listed?.agent || (session === sel?.id ? sel.agent : "")].filter(Boolean).join(" ")
+  const base = { id: interaction.id, session, asker: isRoot ? (sel!.agent || "agent") : (listed?.title ? `${label} · ${listed.title}` : label), child: !isRoot, position, total }
+  if (isQuestion(interaction)) {
+    let fb: { header?: string; options: string[] } | undefined
+    if (!interaction.options?.length) outer: for (let i = ctx.messages.length - 1; i >= 0; i--) for (const p of ctx.messages[i]!.parts ?? []) {
+      const c = p.toolCall; if (!c || c.tool !== "ask_user" || c.state === "TOOL_EXECUTION_STATE_OK" || c.state === "TOOL_EXECUTION_STATE_ERROR") continue
+      try { const q = rec((rec(JSON.parse(c.inputJson ?? "")).questions as unknown[] | undefined)?.[0]); if (str(q.question) === interaction.title) { fb = { ...(str(q.header) ? { header: str(q.header) } : {}), options: (Array.isArray(q.options) ? q.options : []).map((o) => typeof o === "string" ? o : str(rec(o).label)).filter((x): x is string => Boolean(x)) }; break outer } } catch {}
+    }
+    const labels = interaction.options?.length ? interaction.options : fb?.options ?? [], header = interaction.detail || fb?.header, title = interaction.title || "Question"
+    return { ...base, kind: "question", title, headline: header ? `${header}: ${title}` : title, ...(header ? { header } : {}), body: [], options: [...labels.map((l): PromptOption => ({ label: l, choice: { kind: "answer", answer: l } })), { label: "Other…", detail: "type the answer in the input, Enter sends", choice: { kind: "other" } }, { label: "Reject", choice: { kind: "reject" } }] }
+  }
+  const payload = rec(interaction.payload), action = str(payload.action) ?? "", resource = str(payload.resource) ?? "", tool = str(payload.tool), title = interaction.title || [action, resource].filter(Boolean).join(" ") || "permission"
+  if (interaction.group) {
+    const g = interaction.group, first = g.sampleMembers?.[0], options: PromptOption[] = []
+    groupScopes.forEach(([scope, l], i) => { if (g.availableScopes.includes(scope)) options.push({ digit: i + 1, label: l, choice: { kind: "group", response: { decision: "PERMISSION_GROUP_DECISION_ALLOW", scope } } }) })
+    options.push({ digit: 5, label: "Deny group", choice: groupDeny }, { digit: 6, label: "Review individually", choice: { kind: "group", response: { decision: "PERMISSION_GROUP_DECISION_SPLIT_INDIVIDUAL" } } })
+    return { ...base, kind: "permission", title, headline: `${tool || first?.tool || first?.action || action} · ${g.memberCount} ${g.memberCount === 1 ? "call" : "calls"}`, group: { pattern: g.groupPattern ?? "", effect: g.effectClass, count: g.memberCount, subjectsLabel: "Sample subjects" }, body: groupSubjects(g.sampleMembers ?? []), options }
+  }
+  const card = tool ? toolCard({ tool, state: "TOOL_EXECUTION_STATE_RUNNING", ...(payload.input !== undefined ? { inputJson: JSON.stringify(rec(payload.input)) } : {}) }) : undefined
+  const body = card ? (card.body.length ? card.body : card.summary ? [{ text: card.summary, tone: "fg" as const }] : []) : resource ? [{ text: resource, tone: "fg" as const }] : []
+  const covers = (Array.isArray(payload.always) ? payload.always : []).filter((x): x is string => typeof x === "string" && x !== "").join(", ")
+  return { ...base, kind: "permission", title, headline: tool && card?.summary ? `${tool}  ${card.summary}` : title, ...(card?.summary ? { summary: card.summary } : {}), ...(tool ? { tool } : {}), body: clipBody(body), options: [{ label: "Allow once", choice: { kind: "allowOnce" } }, ...(covers ? [{ label: "Always allow", detail: action ? `${action}: ${covers}` : covers, choice: { kind: "allowAlways" as const } }] : []), { label: "Deny", choice: { kind: "deny" } }] }
+}
+export function promptKey(view: PromptView, { index, draft }: { index: number; draft: string }, key: KeyLike): { type: "none" } | { type: "move"; index: number } | { type: "subjects"; action: "toggle" | "next" } | { type: "choose"; choice: PromptChoice } {
+  if (key.ctrl || key.meta || key.shift) return { type: "none" }
+  const text = draft.trim(); if (text) return view.kind === "question" && isEnter(key) && !text.startsWith("/") ? { type: "choose", choice: { kind: "answer", answer: text } } : { type: "none" }
+  if (view.group) { if (key.name === "space" || key.sequence === " ") return { type: "subjects", action: "toggle" }; if (key.sequence === "x") return { type: "subjects", action: "next" } }
+  const count = view.options.length, digit = /^[1-9]$/.test(key.sequence) ? Number(key.sequence) : /^[1-9]$/.test(key.name) ? Number(key.name) : undefined
+  if (digit !== undefined) { const opt = view.group ? view.options.find((r) => r.digit === digit) : view.options[digit - 1]; return view.group && !opt && digit <= 6 ? { type: "move", index } : opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
+  const up = key.name === "up" || (view.group && key.sequence === "k"), down = key.name === "down" || (view.group && key.sequence === "j")
+  if (up || down) return { type: "move", index: (((index + (up ? -1 : 1)) % count) + count) % count }
+  if (isEnter(key)) { const opt = view.options[Math.min(Math.max(0, index), count - 1)]; return opt ? { type: "choose", choice: opt.choice } : { type: "none" } }
+  return key.name === "escape" ? { type: "choose", choice: view.group ? groupDeny : view.kind === "question" ? { kind: "reject" } : { kind: "deny" } } : { type: "none" }
+}
+export const respondBody = (c: PromptChoice): RespondBody | undefined => c.kind === "group" ? { permissionGroup: c.response } : c.kind === "allowOnce" ? { permission: { allowed: true, persist: false } } : c.kind === "allowAlways" ? { permission: { allowed: true, persist: true } } : c.kind === "deny" ? { permission: { allowed: false, persist: false } } : c.kind === "answer" ? { question: { answer: c.answer } } : c.kind === "reject" ? { question: { rejected: true } } : undefined
+export function currentPrompt(state: PromptContext & { interactions: readonly Interaction[]; promptMemberPage?: PromptMemberPage }): { interaction: Interaction; view: PromptView } | undefined {
+  const queue = promptQueue(state.interactions, state), interaction = queue[0]; if (!interaction) return undefined
+  const view = promptView(interaction, state, 0, queue.length), page = state.promptMemberPage
+  if (view.group && page?.id === interaction.id) { if (page.members.length) view.body = groupSubjects(page.members); const a = page.offset + 1, b = page.offset + page.members.length; view.group.subjectsLabel = page.loading ? "Loading subjects…" : a === b ? `Member ${a} of ${view.group.count}` : `Members ${a}–${b} of ${view.group.count}` }
+  return { interaction, view }
+}
+export const askFrameRoute = (e: StreamEvent, sid: string): "own" | "descendantAsk" | "ignore" => !e.session || e.session === sid ? "own" : (e.permissionRequested || e.questionRequested || e.interactionResolved) ? "descendantAsk" : "ignore"
+export const globalAskRoute = (e: StreamEvent, ctx: PromptContext): "tree" | "other" | "ignore" => !e.permissionRequested && !e.questionRequested && !e.interactionResolved ? "ignore" : (() => { const a = e.session || e.permissionRequested?.interaction?.session || e.questionRequested?.interaction?.session; return !ctx.selected || !a ? "other" : ctxTreeIds(ctx).has(a) ? "tree" : "other" })()
+
+export const modelBaseReference = (s: SessionInfo) => s.model?.providerId && s.model.modelId ? `${s.model.providerId}/${s.model.modelId}` : ""
+export const modelReference = (s: SessionInfo) => { const b = modelBaseReference(s); return b ? `${b}${s.model?.variant ? `#${s.model.variant}` : ""}` : "" }
+export const thinkingEffortLabel = (s: SessionInfo | undefined) => { if (!s?.effectiveEffort) return "default"; const src = s.effortSource?.replace(/^EFFORT_SOURCE_/, "").toLowerCase(); return src && src !== "unspecified" && src !== "none" ? `${s.effectiveEffort} (${src === "preference" ? "pref" : src.replace("_", " ")})` : s.effectiveEffort }
+export const modelEffortLabel = (s: SessionInfo, short = false) => s.model?.providerId && s.model.modelId ? `${short ? s.model.modelId : `${s.model.providerId}/${s.model.modelId}`}:${s.effectiveEffort || "default"}` : ""
+export const currentModel = (s: Pick<AppState, "selected" | "models">) => { const ref = s.selected ? modelBaseReference(s.selected) : ""; return ref ? s.models.find((m) => m.id === ref) : undefined }
+export const truncate = (text: string, width?: number) => width === undefined || text.length <= width ? text : width <= 1 ? "…".slice(0, width) : `${text.slice(0, width - 1)}…`
+export const truncateStart = (text: string, width: number) => text.length <= width ? text : `…${text.slice(text.length - width + 1)}`
+export const shownServer = (s: AppState, fb: string) => s.serverLabel || s.serverUrl || fb
+export function sessionTree(sessions: readonly SessionInfo[]) {
+  const ids = new Set(sessions.map((s) => s.id)), children = new Map<string, SessionInfo[]>(), stable = (a: SessionInfo, b: SessionInfo) => (Date.parse(a.timeCreated ?? "") || 0) - (Date.parse(b.timeCreated ?? "") || 0) || a.id.localeCompare(b.id)
+  for (const s of sessions) if (s.parent && ids.has(s.parent) && s.parent !== s.id) children.set(s.parent, [...(children.get(s.parent) ?? []), s])
+  for (const g of children.values()) g.sort(stable)
+  const rows: { session: SessionInfo; depth: number; number: string }[] = [], seen = new Set<string>(), nextRoot = () => String(rows.filter((r) => r.depth === 0).length + 1)
+  const visit = (s: SessionInfo, depth: number, num: string) => { if (seen.has(s.id)) return; seen.add(s.id); rows.push({ session: s, depth, number: num }); (children.get(s.id) ?? []).forEach((c, i) => visit(c, depth + 1, `${num}.${i + 1}`)) }
+  for (const s of sessions.filter((x) => !(x.parent && ids.has(x.parent))).sort(stable)) visit(s, 0, nextRoot())
+  for (const s of sessions) if (!seen.has(s.id)) visit(s, 0, nextRoot())
+  return rows
+}
+export const webTabBackgroundNotice = "Close the tab to leave this session running"
+export const sessionNumbers = (sessions: readonly SessionInfo[], activeProjectId: string | undefined) => new Map(sessionTree(sessionsInScope(sessions, activeProjectId, false)).map((r) => [r.session.id, r.number]))
+export const askSessionLabel = (sid: string, sessions: readonly SessionInfo[], pid: string | undefined) => { const s = sessions.find((r) => r.id === sid); if (!s) return sid; const n = sessionNumbers(sessions, pid).get(sid); return n === undefined ? s.title || s.id : `${n}. ${s.title || s.id}` }
+export const pendingLines = (s: AppState, width?: number) => { const pr = new Set(promptQueue(s.interactions, s).map((i) => i.id)); return s.interactions.filter((i) => !pr.has(i.id)).map((i) => { const l = i.session ? askSessionLabel(i.session, s.sessions, s.activeProjectId) : undefined; return truncate(`${i.type?.includes("QUESTION") ? "?" : "!"} ${i.title}${l ? ` · ${l === i.session ? "saved session" : l}` : ""}`, width) }) }
+export const otherAskNotice = (i: Interaction, ss: readonly SessionInfo[], pid: string | undefined) => { const sid = i.session ?? "", l = askSessionLabel(sid, ss, pid); return `${i.type?.includes("QUESTION") ? "Question" : "Permission needed"} in ${l === sid ? "a saved session" : l} · /pending to review` }
+export const webLabel = (w: WebInfo | undefined) => !w ? undefined : w.url ? `WebUI ${w.url.replace(/\/$/, "")}` : "WebUI unavailable"
+export const webNotice = (w: WebInfo | undefined) => !w || w.url || w.error === undefined ? undefined : `WebUI unavailable: ${w.error} · hya --port <N>`
+export const todoStatusText = (s: string) => s.replace(/^[A-Z_]*STATUS_/, "").toLowerCase() || "pending"
+export const todoGlyphs: Record<string, string> = { pending: "○", in_progress: "◐", blocked: "✗", completed: "✓" }
+const stratNames: Record<string, string> = { native: "native", local_summarizer: "local summary", snap_compact: "snapshot", handoff: "handoff", rewrite: "rewrite" }
+export const strategyText = (s: string | undefined) => (s && stratNames[s]) || s || "unknown"
+export const compactionText = (p: { untilSeq?: string; strategy?: string; foldedCount?: number | string; manual?: boolean }) => { const c = Number(p.foldedCount ?? 0); return `── context compacted${c > 0 ? ` · ${c} message${c === 1 ? "" : "s"}` : ""}${p.manual ? " · manual" : ""} · ${strategyText(p.strategy)} ──` }
+export const historyCompactionText = "── context compacted ──"
+const cnt = (v: string | number | undefined) => Number(v ?? 0) || 0
+export const formatTokens = (v: string | number) => { const n = cnt(v); return n < 1000 ? String(n) : n < 100_000 ? `${(Math.floor(n / 100) / 10).toFixed(1).replace(/\.0$/, "")}k` : n < 1_000_000 ? `${Math.floor(n / 1000)}k` : `${(Math.floor(n / 100_000) / 10).toFixed(1).replace(/\.0$/, "")}M` }
+export const promptTokens = (u: TokenUsage | undefined) => cnt(u?.input) + cnt(u?.cacheRead) + cnt(u?.cacheWrite)
+export const sessionTokens = (u: TokenUsage | undefined) => { const t = promptTokens(u) + cnt(u?.output); return t > 0 ? t : undefined }
+export function contextUsage(s: Pick<AppState, "liveRound" | "mergedTranscript" | "models">) {
+  let round = s.liveRound; if (!round) { const m = [...s.mergedTranscript].reverse().find((c) => c.role === "ROLE_ASSISTANT" && c.roundUsage); if (m) round = { message: m.id, model: m.model ?? "", usage: m.roundUsage! } }
+  if (!round) return undefined; const limit = cnt(s.models.find((m) => m.id === round.model)?.contextLimit), tokens = promptTokens(round.usage)
+  return limit && tokens ? { percent: Math.round((tokens * 100) / limit), tokens, limit } : undefined
+}
+export const todosText = (items: { content: string; status: string }[]) => items.length ? items.map((i) => `${todoGlyphs[todoStatusText(i.status)] ?? "·"} ${i.content}`).join("\n") : "No todos for this session."
+export const mainTitle = (v: View) => ({ chat: "Chat", models: "Models", interactions: "Interactions", api: "API commands", todos: "Todos", status: "Status", config: "TUI config" })[v]
+export const mainContent = (s: AppState, view: View = s.view) => !s.ready ? "" : view === "chat" ? (s.mergedTranscript.length || s.queued.length ? "" : "No messages yet. Type a prompt below.") : view === "models" ? (s.models.length ? s.models.map((m) => `${m.id}  ${m.displayName ?? ""}  ${m.auth ?? ""}`).join("\n") : "No models returned by server.") : view === "interactions" ? (s.interactions.length ? s.interactions.map((i) => `${i.type} · ${i.id}\n${i.title}\n${i.detail ?? ""}\n${(i.options ?? []).join(" | ")}`).join("\n\n") : "No pending interactions.") : view === "api" ? s.apiOutput : view === "todos" ? todosText(s.todos) : s.statusText
+export const secretMask = (len: number) => len ? `${"•".repeat(Math.min(len, 32))}${len > 32 ? "…" : ""}  ${len} character${len === 1 ? "" : "s"}` : " "
+
+export const modelRows = (models: readonly ModelSummary[], current: string): PickerRow[] => { const base = current.split("#", 1)[0]; return models.map((m) => ({ id: m.id, label: m.displayName || m.modelId || m.id, tag: m.providerId || m.id.split("/")[0] || "", detail: m.contextLimit && m.contextLimit !== "0" ? `${Math.round(Number(m.contextLimit) / 1000)}k ctx` : "", current: m.id === base })) }
+export const effortChoices = (m: ModelSummary | undefined) => m?.reasoning === false ? ["none"] : ["none", ...(m?.reasoningVariants ?? []).filter((v) => v !== "none")]
+export const isKnownEffort = (m: ModelSummary | undefined, e: string) => e === "default" || !m || effortChoices(m).includes(e)
+export const effortRows = (m: ModelSummary | undefined, explicit: string | undefined, eff: string): PickerRow[] => [{ id: "default", label: "default", tag: "default", detail: explicit || eff === "default" ? "no explicit effort" : `effective ${eff}`, current: explicit === undefined }, ...effortChoices(m).map((e) => ({ id: e, label: e, tag: e === "none" ? "off" : "thinking", detail: e === "none" ? "explicitly disable reasoning" : "model effort", current: explicit === e }))]
+export const relativeTime = (time: string | undefined, now = Date.now()) => { const then = time ? Date.parse(time) : NaN; if (Number.isNaN(then)) return ""; const sec = Math.max(0, Math.floor((now - then) / 1000)); return sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m` : sec < 86400 ? `${Math.floor(sec / 3600)}h` : `${Math.floor(sec / 86400)}d` }
+const sessionDetail = (s: SessionInfo, now: number) => [s.agent, modelReference(s) || "default", relativeTime(s.timeUpdated, now) || undefined, s.busy ? "● running" : undefined].filter(Boolean).join(" · ")
+export const sessionRows = (sessions: readonly SessionInfo[], current: string | undefined, now = Date.now(), scope: { activeProjectId?: string; allProjects?: boolean; numbered?: readonly SessionInfo[] } = {}): PickerRow[] => {
+  const nums = sessionNumbers(scope.numbered ?? sessions, scope.activeProjectId)
+  return [{ id: "__new__", label: "New session", tag: "new", detail: "Create a session with the current agent and model" }, ...sessionTree(sessionsInScope(sessions, scope.activeProjectId, scope.allProjects ?? false)).map(({ session: s, depth }): PickerRow => { const n = nums.get(s.id), name = s.title || s.id; return { id: s.id, label: depth ? `${"  ".repeat(depth - 1)}↳ ${n === undefined ? "" : `${n} `}${name}` : n === undefined ? name : `${n}. ${name}`, name, tag: depth ? "subagent" : s.archived ? "archived" : "", detail: sessionDetail(s, now), current: s.id === current } })]
+}
+export const resumeRows = (sessions: readonly SessionInfo[], pid: string | undefined, current: string | undefined, now = Date.now()): PickerRow[] => sessions.filter((s) => !s.parent && (!pid || s.projectId === pid)).sort((a, b) => (Date.parse(b.timeUpdated ?? "") || 0) - (Date.parse(a.timeUpdated ?? "") || 0)).map((s) => ({ id: s.id, label: s.title || s.id, tag: s.archived ? "archived" : "", detail: sessionDetail(s, now), current: s.id === current }))
+
+export type SegmentTone = "muted" | "fg" | "accent" | "warning" | "error"
+export interface StatusPart { id: StatusSegment; text: string; tone: SegmentTone }
+export const contextWarnPercent = 80, contextAlarmPercent = 95, contextBarCells = 5, separator = " · ", elisionOrder: readonly StatusSegment[] = ["session", "tokens", "git", "cwd", "agent"]
+const tildeHome = (p: string, env: Record<string, string | undefined>) => { const d = env.HOME?.replace(/\/+$/, ""); return d && (p === d || p.startsWith(`${d}/`)) ? `~${p.slice(d.length)}` : p }
+export const contextBar = (pct: number, cells = contextBarCells) => { const c = Math.max(0, Math.min(100, pct)), f = c === 0 ? 0 : Math.max(1, Math.round((c / 100) * cells)); return "━".repeat(Math.min(cells, f)) + "─".repeat(Math.max(0, cells - f)) }
+export function statusPart(s: AppState, id: StatusSegment, env: Record<string, string | undefined> = process.env): StatusPart | undefined {
+  const ses = s.selected
+  if (id === "model") return !ses ? undefined : { id, text: ses.model?.modelId ? (ses.effectiveEffort && ses.effectiveEffort !== "default" ? `${ses.model.modelId} · ${ses.effectiveEffort}` : ses.model.modelId) : "default model", tone: "fg" }
+  if (id === "mode") { const m = modeDisplay(effectiveMode(s), s.permissionModes); return { id, text: m.text, tone: m.tone === "error" ? "error" : m.tone === "accent" ? "accent" : "muted" } }
+  if (id === "ctx") { const u = ses ? contextUsage(s) : undefined; return u ? { id, text: `ctx ${contextBar(u.percent)} ${u.percent}%`, tone: u.percent >= contextAlarmPercent ? "error" : u.percent >= contextWarnPercent ? "warning" : "muted" } : undefined }
+  if (id === "connection") return s.backendStopped ? { id, text: "backend stopped", tone: "error" } : s.connected || !s.ready ? undefined : { id, text: "reconnecting", tone: "warning" }
+  if (id === "agent") return ses?.agent ? { id, text: ses.agent, tone: "muted" } : undefined
+  if (id === "cwd") { const p = s.projects.find((r) => r.id === s.activeProjectId); return p?.name ? { id, text: p.name, tone: "muted" } : ses?.workdir ? { id, text: truncateStart(tildeHome(ses.workdir, env), 24), tone: "muted" } : undefined }
+  if (id === "git") return s.gitBranch ? { id, text: `⎇ ${s.gitBranch}`, tone: "muted" } : undefined
+  if (id === "tokens") { const t = ses ? sessionTokens(ses.usage) : undefined; return t === undefined ? undefined : { id, text: `${formatTokens(t)} tok`, tone: "muted" } }
+  return ses ? { id, text: ses.title || ses.id, tone: "muted" } : undefined
+}
+export function fitStatusLine(parts: readonly StatusPart[], cols: number): { left: StatusPart[]; right?: StatusPart } {
+  let left = parts.filter((p) => p.id !== "session"), right = parts.find((p) => p.id === "session")
+  const sw = (t: string) => Bun.stringWidth(t), total = () => left.reduce((sum, p, i) => sum + sw(p.text) + (i ? separator.length : 0), 0) + (right ? sw(right.text) + 2 : 0)
+  for (const id of elisionOrder) { if (total() <= cols) break; if (id === "session") right = undefined; else left = left.filter((p) => p.id !== id) }
+  const over = total() - cols; if (over > 0) left = left.map((p) => p.id === "model" ? { ...p, text: truncate(p.text, Math.max(1, sw(p.text) - over)) } : p)
+  return right ? { left, right } : { left }
+}
+export const statusLine = (s: AppState, segs: readonly StatusSegment[], cols: number, env: Record<string, string | undefined> = process.env) => fitStatusLine(segs.flatMap((id) => statusPart(s, id, env) ?? []), cols)
+export const statusLineText = (line: { left: StatusPart[]; right?: StatusPart }, cols: number) => { const l = line.left.map((p) => p.text).join(separator); return line.right ? l + " ".repeat(Math.max(2, cols - Bun.stringWidth(l) - Bun.stringWidth(line.right.text))) + line.right.text : l }
+export const borderInfoText = (s: AppState, segs: readonly StatusSegment[], cols: number, env: Record<string, string | undefined> = process.env) => { const t = segs.flatMap((id) => statusPart(s, id, env) ?? []).map((p) => p.text).join(separator); return t ? truncate(` ${t} `, Math.max(0, cols)) : "" }
+const isPaneVisible = (s: AppState, cols: number, kind: PaneKind, opts: VisiblePaneOptions = extensionManager.visiblePaneOptions()) => s.structure.sidebar.enabled && paneLeaves(visiblePaneRoot(s.paneLayout.root, cols, s.sidebar, s.projectsSidebar, opts)).some((p) => p.kind === kind)
+export const statusLineShown = (s: AppState, cols: number, placement: "below" | "band" = "below", opts: VisiblePaneOptions = extensionManager.visiblePaneOptions()) => s.structure.statusline.enabled && (s.structure.statusline.placement === "band" && s.structure.composer.style === "band" ? "band" : "below") === placement && !isPaneVisible(s, cols, "context", opts)
+export const bandRule = (s: AppState, cols: number, env: Record<string, string | undefined> = process.env) => { const info = borderInfoText(s, s.structure.composer.border_info, Math.max(0, cols - 4), env); return "─".repeat(Math.max(0, cols - Bun.stringWidth(info) - (info ? 1 : 0))) + info + (info ? "─" : "") }
+
+export interface DockRow { glyph: string; text: string; tone: "activity" | "muted" | "warning" | "success" }
+export const maxChildRows = 3
+export function todoDockRows(s: AppState, cols: number): DockRow[] {
+  const cfg = s.structure.todos; if (!cfg.enabled || isPaneVisible(s, cols, "todos")) return []
+  const open = s.todos.map((i) => ({ ...i, status: todoStatusText(i.status) })).filter((i) => i.status !== "completed"); if (!open.length) return []
+  const done = s.todos.length - open.length, ord = (st: string) => st === "in_progress" ? 0 : st === "pending" ? 1 : 2
+  const sorted = [...open].sort((a, b) => ord(a.status) - ord(b.status)), fits = sorted.length <= cfg.max_rows ? sorted : sorted.slice(0, cfg.max_rows - 1)
+  const rows = fits.map((i): DockRow => ({ glyph: todoGlyphs[i.status] ?? "·", text: i.content, tone: i.status === "in_progress" ? "activity" : i.status === "blocked" ? "warning" : i.status === "completed" ? "success" : "muted" }))
+  if (sorted.length > fits.length) rows.push({ glyph: "…", text: `+${sorted.length - fits.length} more${done ? ` · ${done} done` : ""} · /todos`, tone: "muted" })
+  else if (done) rows[rows.length - 1] = { ...rows[rows.length - 1]!, text: `${rows[rows.length - 1]!.text}  (${done} done)` }
+  return rows
+}
+export function childDockRows(s: AppState): DockRow[] {
+  const root = s.selected?.id; if (!root || !s.structure["subagents"].enabled) return []
+  const tree = treeSessionIds(root, s.sessions), live = s.sessions.filter((x) => x.id !== root && tree.has(x.id) && !x.archived).flatMap((x) => { const w = waitingKind(s.interactions, x.id); return !w && !x.busy ? [] : [{ label: x.title || x.agent || x.id, waiting: Boolean(w) }] })
+  const rows = live.slice(0, live.length > maxChildRows ? maxChildRows - 1 : maxChildRows).map((r): DockRow => ({ glyph: "↳", text: `${r.label}${r.waiting ? " · waiting for an answer" : ""}`, tone: r.waiting ? "warning" : "activity" }))
+  if (live.length > rows.length) rows.push({ glyph: "…", text: `+${live.length - rows.length} more`, tone: "muted" }); return rows
+}
+export const dockRowCount = (s: AppState, cols: number) => todoDockRows(s, cols).length + childDockRows(s).length
+
+export type StartupSectionId = "context" | "skills" | "commands" | "mcp" | "bundles" | "extensions"
+export interface StartupInput { notices: readonly string[]; contextFiles?: readonly { path: string; scope?: string; bytes?: string | number }[]; skills?: readonly SkillSummary[]; skillDiagnostics?: readonly CatalogDiagnostic[]; commands?: readonly CommandSummary[]; commandDiagnostics?: readonly CatalogDiagnostic[]; shadowedCommands?: readonly CommandSummary[]; mcp?: readonly McpServerStatus[]; bundles?: readonly BundleSummary[]; extensions?: readonly ExtensionInfo[]; extensionsError?: string }
+export type LineTone = "heading" | "muted" | "warning"
+const dirOf = (p: string) => p.replace(/\/[^/]*$/, "") || "/"
+export const skillGroup = (sk: SkillSummary, env: Record<string, string | undefined> = process.env) => sk.bundleId ? `bundle ${sk.bundleId}` : !sk.location || sk.location.startsWith("<") ? sk.source || "builtin" : `${sk.source && sk.source !== "builtin" ? sk.source : env.HOME && sk.location.startsWith(`${env.HOME}/`) ? "user" : "project"} ${tildeHome(dirOf(dirOf(sk.location)), env)}`
+export function compactLine(title: string, names: readonly string[], width: number): string {
+  if (!names.length) return `${title} none`; let line = title
+  for (const [i, name] of names.entries()) { const rest = names.length - i - 1, piece = `${i ? "," : ""} ${name}`; if (Bun.stringWidth(line + piece + (rest ? `, +${rest}` : "")) > width) return i > 0 ? `${line}, +${names.length - i}` : `${title} +${names.length}`; line += piece }
+  return line
+}
+export function startupLines(input: StartupInput, opts: { resources: "compact" | "full"; sections: readonly StartupSectionId[]; quiet: boolean }, width: number, env: Record<string, string | undefined> = process.env): { text: string; tone: LineTone; label?: string }[] {
+  type Item = { name: string; group: string; detail?: string; note?: string }
+  const ms = (s: McpServerStatus) => (s.state ?? "").replace(/^MCP_SERVER_STATE_/, "").toLowerCase()
+  const sec: Record<StartupSectionId, { title: string; items: Item[]; problems: string[] } | undefined> = {
+    context: input.contextFiles ? { title: "[Context]", items: input.contextFiles.map((f) => ({ name: tildeHome(f.path, env), group: f.scope || "context", ...(Number(f.bytes) > 0 ? { detail: formatBytes(Number(f.bytes)) } : {}) })), problems: [] } : undefined,
+    skills: input.skills ? { title: "[Skills]", items: input.skills.map((sk) => ({ name: sk.name, group: skillGroup(sk, env) })), problems: (input.skillDiagnostics ?? []).map((d) => `${tildeHome(d.message, env)} · /skills`) } : undefined,
+    commands: input.commands ? { title: "[Slash commands]", items: input.commands.filter((c) => (c.source ?? "command") === "command").map((c) => ({ name: `/${c.name.replace(/^\//, "")}`, group: c.scope && c.scope !== "builtin" ? `${c.scope} commands` : "commands", detail: c.description })), problems: [...(input.commandDiagnostics ?? []).map((d) => tildeHome(d.message, env)), ...(input.shadowedCommands ?? []).map((c) => `/${c.name}: the TUI's own /${c.name} hides this ${c.scope ? `${c.scope} ` : ""}command; rename its file to run it`)] } : undefined,
+    mcp: input.mcp ? { title: "[MCP]", items: input.mcp.map((s) => ({ name: s.name, group: "servers", detail: [ms(s), s.tools?.length ? `${s.tools.length} tools` : ""].filter(Boolean).join(" · "), ...(ms(s) === "desired" ? { note: "(connecting)" } : ms(s) === "disconnected" ? { note: "(disconnected)" } : {}) })), problems: input.mcp.flatMap((s) => s.authRequired ? [`${s.name}: needs login · /mcp to connect`] : ms(s) === "failed" ? [`${s.name}: failed${s.error ? `: ${s.error}` : ""} · /mcp to fix`] : []) } : undefined,
+    bundles: input.bundles ? { title: "[Bundles]", items: input.bundles.filter((b) => b.state !== "unreadable").map((b) => ({ name: b.id, group: b.scope ?? "bundles", detail: [b.version, b.state].filter(Boolean).join(" · "), ...(b.state === "disabled" || b.enabled === false ? { note: "(disabled)" } : b.state === "shadowed" ? { note: "(shadowed)" } : {}) })), problems: input.bundles.filter((b) => b.state === "unreadable").map((b) => `${b.id}: unreadable${b.error ? `: ${b.error}` : ""} · /bundles`) } : undefined,
+    extensions: input.extensions || input.extensionsError ? { title: "[Extensions]", items: (input.extensions ?? []).filter((e) => e.state !== "failed" && e.state !== "blocked").map((e) => ({ name: e.id, group: "extensions", detail: [e.version, e.state].filter(Boolean).join(" · "), ...(e.state === "disabled" ? { note: "(disabled)" } : e.state === "starting" ? { note: "(starting)" } : {}) })), problems: [...(input.extensionsError ? [input.extensionsError] : []), ...(input.extensions ?? []).flatMap((e) => e.state === "failed" || e.state === "blocked" ? [`${e.id}: ${e.state}${e.reason ? `: ${e.reason}` : ""} · /extensions`] : e.warnings.map((w) => `${e.id}: ${w}`))] } : undefined,
+  }
+  const lines: { text: string; tone: LineTone; label?: string }[] = input.notices.map((text) => ({ text, tone: "warning" }))
+  for (const id of opts.sections) {
+    const s = sec[id]; if (!s) continue; const items = [...s.items].sort((a, b) => a.name.localeCompare(b.name))
+    if (!opts.quiet) {
+      if (opts.resources === "full") {
+        lines.push({ text: s.title, tone: "heading" }); const groups = new Map<string, Item[]>()
+        for (const it of items) groups.set(it.group, [...(groups.get(it.group) ?? []), it])
+        if (!items.length) lines.push({ text: "  none", tone: "muted" })
+        for (const [g, mems] of groups) if (mems.every((m) => !m.detail)) lines.push({ text: `  ${g}: ${mems.map((m) => m.name + (m.note ? ` ${m.note}` : "")).join(", ")}`, tone: "muted" }); else { lines.push({ text: `  ${g}`, tone: "muted" }); for (const m of mems) lines.push({ text: `    ${m.name}${m.detail ? ` · ${m.detail}` : ""}`, tone: "muted" }) }
+      } else if (items.length) lines.push({ text: compactLine(s.title, items.map((m) => m.name + (m.note ? ` ${m.note}` : "")), width), tone: "muted", label: s.title })
+    }
+    for (const p of s.problems) lines.push({ text: `${opts.quiet ? `${s.title} ` : "  "}${p}`, tone: "warning" })
+  }
+  return lines
 }
 
-/** The backend daemon the TUI uses (src/launch.ts, app/reconnect.ts; `/status`). */
-export interface BackendInfo {
-  pid?: number
-  /** The database it serves (the TUI's `--db`, or the default). */
-  db?: string
-  /** Unix ms when it started listening (its discovery file). */
-  startedAt?: number
-  /** The URL came from `--server` (bare `hya --backend`), not from the database's discovery file. */
-  explicit?: boolean
-  /** A remote backend reached through this TUI's relay bridge child (`/connect-remote`). */
-  remoteBridge?: boolean
+export const reloadTargets = ["config", "keybindings", "theme", "extensions", "bundles", "mcp", "commands", "skills", "context", "layout", "tui"] as const
+export type ReloadTarget = (typeof reloadTargets)[number]
+export const reloadAllTargets: readonly ReloadTarget[] = ["config", "keybindings", "theme", "bundles", "extensions", "mcp", "commands", "skills", "context"]
+export const reloadTargetDescriptions: Record<ReloadTarget, string> = {
+  config: "Reload tui.toml (the same as /config reload)", keybindings: "Reload the custom keybindings from tui.toml and tui-state.json",
+  theme: "Reload the theme from tui.toml and tui-state.json (auto follows the terminal background)", extensions: "Reload every bundle TUI extension of the scope",
+  bundles: "Refresh bundles, plugins, MCP declarations, and the Project's bundles on the backend (RefreshBundles)", mcp: "Refresh the MCP declarations and show each server's state",
+  commands: "Re-read the command catalog (custom commands and /skill:* entries)", skills: "Re-read the skill catalog and re-record the open session's skill index at its next turn",
+  context: "Re-record the open session's AGENTS.md, environment, and skill index at its next turn", layout: "Reload the saved pane layout (the same as /layout reload)",
+  tui: "Restart this TUI from its files on disk, on the open session with the unsent draft",
+}
+export interface ReloadOutcome { target: ReloadTarget; ok: boolean; text: string }
+export const reloadSummary = (outcomes: readonly ReloadOutcome[]) => { const done = outcomes.filter((o) => o.ok).map((o) => o.text), fail = outcomes.filter((o) => !o.ok).map((o) => `Failed: ${o.text}`); return [done.length ? `Reloaded ${done.join(", ")}` : fail.length ? "Reloaded nothing" : "", ...fail].filter(Boolean).join("\n") }
+
+interface OverlayPart { id: string; kind: "text" | "reasoning" | "tool_call" | "attachment"; text: string; tool?: ToolCallPart; attachment?: AttachmentPart; durable: boolean; liveLost: boolean; view?: MessagePart }
+interface OverlayMessage { id: string; role: string | undefined; finish?: string; cause?: string; error?: MessageError; parts: Map<string, OverlayPart>; dirtyParts: Set<string>; deletedParts?: Set<string>; published?: { projection: MessageInfo | undefined; parts: MessagePart[]; projected: Map<string, MessagePart>; indices: Map<string, number> }; view?: MessageInfo }
+export interface FinishedInfo { message: string; role: string | undefined; finish: string | undefined; cause?: string }
+export interface OverlayEffect { changed: boolean; durable: boolean; foldedPartMessage?: string; finished?: FinishedInfo }
+export const assistantRole = "ROLE_ASSISTANT", toolCallsFinish = "FINISH_REASON_TOOL_CALLS"
+const emptyProjection: MessageInfo[] = [], noneEffect: OverlayEffect = { changed: false, durable: false }, toolRank: Record<string, number> = { TOOL_EXECUTION_STATE_PENDING: 0, TOOL_EXECUTION_STATE_RUNNING: 1, TOOL_EXECUTION_STATE_OK: 2, TOOL_EXECUTION_STATE_ERROR: 2 }
+
+const toPart = (p: OverlayPart): MessagePart => p.kind === "tool_call" ? { id: p.id, toolCall: { ...(p.tool ?? { tool: "" }), inputJson: p.tool?.inputJson ?? p.text } } : p.kind === "attachment" ? { id: p.id, attachment: p.attachment } : p.kind === "text" ? { id: p.id, text: { text: p.text } } : { id: p.id, reasoning: { text: p.text } }
+const mergeTool = (proj: ToolCallPart, live: ToolCallPart): ToolCallPart => proj.state === "TOOL_EXECUTION_STATE_PENDING" && live.state === "TOOL_EXECUTION_STATE_PENDING" && !proj.inputJson && live.inputJson ? { ...proj, inputJson: live.inputJson } : (toolRank[live.state ?? ""] ?? 0) <= (toolRank[proj.state ?? ""] ?? 0) ? proj : { ...proj, ...Object.fromEntries(Object.entries(live).filter(([, v]) => v !== undefined && v !== "")) }
+const mergePart = (proj: MessagePart, live: MessagePart): MessagePart => proj.toolCall && live.toolCall ? (() => { const t = mergeTool(proj.toolCall, live.toolCall); return t === proj.toolCall ? proj : { ...proj, toolCall: t } })() : (() => { const text = live.text?.text ?? live.reasoning?.text; return text === undefined || text === (proj.text?.text ?? proj.reasoning?.text) ? proj : proj.text ? { ...proj, text: { ...proj.text, text } } : proj.reasoning ? { ...proj, reasoning: { ...proj.reasoning, text } } : proj })()
+function publishMessage(m: OverlayMessage, proj: MessageInfo | undefined): MessageInfo {
+  let pub = m.published
+  if (!pub || pub.projection !== proj) { pub = { projection: proj, parts: [], projected: new Map(), indices: new Map() }; for (const p of proj?.parts ?? []) if (!m.deletedParts?.has(p.id)) { pub.projected.set(p.id, p); pub.indices.set(p.id, pub.parts.length); pub.parts.push(p) }; m.published = pub; m.view = undefined; m.dirtyParts = new Set(m.parts.keys()) }
+  for (const id of m.dirtyParts) { const part = m.parts.get(id); if (!part) continue; const live = part.view ??= toPart(part), projected = pub.projected.get(id); let i = pub.indices.get(id); if (i === undefined) { i = pub.parts.length; pub.indices.set(id, i) }; pub.parts[i] = projected ? mergePart(projected, live) : live }
+  m.dirtyParts.clear(); const finish = m.finish ?? proj?.finish, error = m.error ?? proj?.error
+  return m.view ??= { id: m.id, role: m.role ?? assistantRole, ...proj, parts: pub.parts, ...(finish ? { finish } : {}), ...(error ? { error } : {}) }
 }
 
-/** The concealed entry shown in place of the composer (`AppState.secretEntry`). */
-export interface SecretEntryState {
-  /** Border title, e.g. `Relay link`. */
-  title: string
-  /** Characters typed so far (shown as bullets). */
-  length: number
-  hint: string
+export class TranscriptOverlay {
+  private seq: bigint; private readonly byId = new Map<string, OverlayMessage>()
+  constructor(lastSeq = "0") { this.seq = BigInt(lastSeq || "0") }
+  get lastSeq() { return this.seq.toString() }
+  reset(lastSeq = "0") { this.byId.clear(); this.seq = BigInt(lastSeq || "0") }
+  knows = (id: string) => this.byId.has(id); role = (id: string) => this.byId.get(id)?.role; error = (id: string) => this.byId.get(id)?.error
+  apply(e: StreamEvent): OverlayEffect {
+    const durable = Boolean(e.seq && e.seq !== "0"); if (durable) { const seq = BigInt(e.seq!); if (seq <= this.seq) return noneEffect; this.seq = seq }
+    const base: OverlayEffect = { changed: false, durable }
+    if (e.messageStarted) { const m = this.msg(e.messageStarted.message, e.messageStarted.role); if (e.messageStarted.role && m.role !== e.messageStarted.role) { m.role = e.messageStarted.role; m.view = undefined }; return { ...base, changed: true } }
+    if (e.messageFinished) { const { message: id, finish, cause } = e.messageFinished, m = this.byId.get(id); if (m) { m.finish = finish; m.cause = cause; m.view = undefined }; return { ...base, changed: Boolean(m), finished: { message: id, role: m?.role, finish, ...(cause ? { cause } : {}) } } }
+    if (e.partStarted) { const { message: id, part: pid, kind, tool, callId } = e.partStarted; if (kind !== "text" && kind !== "reasoning" && kind !== "tool_call") return base; const m = this.msg(id, durable ? undefined : assistantRole); if (m.parts.has(pid)) return { ...base, foldedPartMessage: id }; m.parts.set(pid, { id: pid, kind, text: "", durable: false, liveLost: false, ...(kind === "tool_call" ? { tool: { tool: tool ?? "", ...(callId ? { callId } : {}), state: "TOOL_EXECUTION_STATE_PENDING" } } : {}) }); m.dirtyParts.add(pid); m.view = undefined; return { ...base, changed: true, foldedPartMessage: id } }
+    if (e.partAppended) { const { message: id, part: pid, textDelta } = e.partAppended, f = this.part(id, pid); if (!f || !textDelta || (!durable && (f.part.durable || f.part.liveLost))) return base; f.part.text += textDelta; f.part.view = undefined; f.m.dirtyParts.add(pid); f.m.view = undefined; return { ...base, changed: true } }
+    if (e.toolStateChanged) { const { message: id, part: pid, ...fields } = e.toolStateChanged; let f = this.part(id, pid); if (!f) { const m = this.msg(id, assistantRole), part: OverlayPart = { id: pid, kind: "tool_call", text: "", durable: true, liveLost: false, tool: { tool: "" } }; m.parts.set(pid, part); f = { m, part } }; f.part.tool = { ...(f.part.tool ?? { tool: "" }), ...Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined && v !== "")) }; f.part.view = undefined; f.m.dirtyParts.add(pid); f.m.view = undefined; return { ...base, changed: true, foldedPartMessage: id } }
+    if (e.partDeleted) { const m = this.msg(e.partDeleted.message, undefined); (m.deletedParts ??= new Set()).add(e.partDeleted.part); m.parts.delete(e.partDeleted.part); m.published = undefined; m.view = undefined; return { ...base, changed: true } }
+    if (e.partReplaced) { const f = this.part(e.partReplaced.message, e.partReplaced.part); if (!f) return base; f.part.text = e.partReplaced.text ?? ""; f.part.view = undefined; f.m.dirtyParts.add(e.partReplaced.part); if (durable) { f.part.durable = true; f.part.liveLost = false }; f.m.view = undefined; return { ...base, changed: true } }
+    if (e.partsAdded) { const m = this.msg(e.partsAdded.message, durable ? undefined : assistantRole); let ch = false; for (const p of e.partsAdded.parts ?? []) if (p.attachment && !m.parts.has(p.id)) { m.parts.set(p.id, { id: p.id, kind: "attachment", text: "", attachment: p.attachment, durable: true, liveLost: false }); m.dirtyParts.add(p.id); ch = true }; if (ch) m.view = undefined; return { ...base, changed: ch } }
+    if (e.errorReported?.message) { const m = this.msg(e.errorReported.message, assistantRole); m.error = { code: e.errorReported.code ?? "", message: e.errorReported.errorMessage ?? "" }; m.view = undefined; return { ...base, changed: true } }
+    return base
+  }
+  markLiveLost() { for (const m of this.byId.values()) for (const p of m.parts.values()) if (!p.durable) p.liveLost = true }
+  turnEnd(userMessage: string): FinishedInfo | undefined { let after = false; for (const m of this.byId.values()) { if (m.id === userMessage) { after = true; continue }; if (after && m.role === assistantRole && m.finish && m.finish !== toolCallsFinish) return { message: m.id, role: m.role, finish: m.finish, ...(m.cause ? { cause: m.cause } : {}) } } }
+  prune(projection: MessageInfo[]) { for (const m of projection) if (m.finish) this.byId.delete(m.id) }
+  messages(projection = emptyProjection): MessageInfo[] { if (!this.byId.size) return projection; const out = projection.map((r) => { const live = this.byId.get(r.id); return live && !r.finish ? publishMessage(live, r) : r }), ids = new Set(projection.map((r) => r.id)); for (const [id, live] of this.byId) if (!ids.has(id)) out.push(publishMessage(live, undefined)); return out }
+  lastMessageId(projection: MessageInfo[]) { const ids = new Set(projection.map((m) => m.id)); let last = projection.at(-1)?.id ?? ""; for (const id of this.byId.keys()) if (!ids.has(id)) last = id; return last }
+  private msg(id: string, role: string | undefined) { let m = this.byId.get(id); if (!m) { m = { id, role, parts: new Map(), dirtyParts: new Set() }; this.byId.set(id, m) }; return m }
+  private part(mid: string, pid: string) { const m = this.byId.get(mid), part = m?.parts.get(pid); return m && part ? { m, part } : undefined }
 }
 
-/**
- * A transcript notice (a compaction divider or a mode switch): shown right
- * before `beforeMessageId` when that message is in the transcript (a
- * compaction's summary message), else right after the message that was
- * newest when it happened.
- */
-export interface Divider {
-  id: string
-  text: string
-  /** The message that was newest when it happened; `""` = the transcript was empty (shown first); omitted = at the end. */
-  afterMessageId?: string
-  /** A compaction's summary system message (`compactionApplied.message`): the divider sits right before it. */
-  beforeMessageId?: string
+const builtinTools = new Set(["bash", "read", "edit", "write", "apply_patch", "grep", "glob", "ls", "lsp", "webfetch", "websearch", "skill", "ask_user", "todo__update_content", "todo", "todo__read", "todo__write", "todo__update", "todo__update_status", "todo__replace", "todo__add", "todo__remove", "todo__clear"])
+export type ToolStatus = "pending" | "running" | "done" | "failed"
+export type Tone = "fg" | "muted" | "add" | "remove" | "hunk" | "error"
+export interface ToolLine { text: string; tone: Tone }
+export interface ToolCardView { tool: string; status: ToolStatus; summary: string; displayArgs?: string; args?: string; duration?: string; error?: string; body: ToolLine[]; output?: ToolLine[]; resultJson?: string; command?: string }
+export const toolBodyLines = 12
+const parseJson = (t?: string) => { if (!t) return undefined; try { return JSON.parse(t) as unknown } catch { return undefined } }
+const num = (v: unknown) => typeof v === "number" && Number.isFinite(v) ? v : undefined
+const pluralCh = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : w.endsWith("ch") ? "es" : "s"}`, splitLines = (t: string) => t.replace(/\n$/, "").split("\n")
+const textLines = (t: string, tone: Tone = "muted"): ToolLine[] => { const s = t.replace(/\s+$/, ""); return s ? s.split("\n").map((text) => ({ text, tone })) : [] }
+export const toolStatus = (s?: string): ToolStatus => s === "TOOL_EXECUTION_STATE_RUNNING" ? "running" : s === "TOOL_EXECUTION_STATE_OK" ? "done" : s === "TOOL_EXECUTION_STATE_ERROR" ? "failed" : "pending"
+export const formatDuration = (ms: number) => ms < 1000 ? `${Math.round(ms)}ms` : ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(Math.round(ms / 1000) / 60)}m ${Math.round(ms / 1000) % 60}s`
+export const clipLines = (lines: ToolLine[], max = toolBodyLines): ToolLine[] => { if (lines.length <= max) return lines; const tail = Math.ceil((max - 1) / 2), head = max - 1 - tail; return [...lines.slice(0, head), { text: `… ${lines.length - head - tail} lines hidden`, tone: "muted" }, ...lines.slice(lines.length - tail)] }
+export const partialField = (text: string, key: string) => { const m = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`).exec(text); if (!m) return undefined; const raw = m[1]!.replace(/\\$/, ""); try { return JSON.parse(`"${raw}"`) as string } catch { return raw } }
+const outputText = (v: unknown) => v == null ? "" : extensionManager.format(v, typeof v === "string" ? v : (["output", "stdout", "text", "content"].map((k) => rec(v)[k]).find((x): x is string => typeof x === "string") ?? JSON.stringify(v, null, 2)))
+const diffLine = (l: string): ToolLine => l.startsWith("@@") ? { text: l, tone: "hunk" } : l.startsWith("+") ? { text: `+ ${l.slice(1)}`, tone: "add" } : l.startsWith("-") ? { text: `- ${l.slice(1)}`, tone: "remove" } : l.startsWith("\\") ? { text: l, tone: "muted" } : { text: `  ${l.startsWith(" ") ? l.slice(1) : l}`, tone: "muted" }
+export const diffLines = (diff: string): ToolLine[] => diff.replace(/\n$/, "").split("\n").filter((l) => !/^(?:\+\+\+|---|diff |index )/.test(l)).map(diffLine)
+const counted = (lines: ToolLine[]) => `+${lines.filter((l) => l.tone === "add").length} -${lines.filter((l) => l.tone === "remove").length}`
+function patchLines(patch: string) { const files: string[] = [], lines: ToolLine[] = []; for (const l of patch.replace(/\r\n?/g, "\n").split("\n")) { const h = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(l.trim()), mv = /^\*\*\* Move to: (.+)$/.exec(l.trim()); if (h) { files.push(h[2]!); lines.push({ text: h[1] === "Update" ? h[2]! : `${h[2]} (${h[1] === "Add" ? "new" : "deleted"})`, tone: "hunk" }) } else if (mv) lines.push({ text: `→ ${mv[1]}`, tone: "hunk" }); else if (l && !l.startsWith("***")) lines.push(diffLine(l)) }; return { files, lines } }
+const cardTodoGlyphs: Record<string, string> = { pending: "☐", in_progress: "▸", blocked: "!", completed: "✓", cancelled: "✗" }, scopeText = (pat?: string, p?: string, q = false) => [pat === undefined ? "" : q ? `"${pat}"` : pat, p && p !== "." ? `in ${p}` : ""].filter(Boolean).join(" "), streamingFields = ["command", "path", "filePath", "pattern", "url", "query", "name", "description"]
+
+function describeTool(tool: string, input: Record<string, unknown>, output: unknown, raw: string, shellCommand?: string): { summary: string; body: ToolLine[]; command?: string } {
+  const out = rec(output), meta = rec(out.metadata), text = outputText(output), path = str(input.path) ?? str(input.filePath) ?? str(input.file_path) ?? ""
+  if (tool === "bash") { const cmd = str(input.command) ?? shellCommand ?? "", exit = num(meta.exit), flags = [exit !== undefined && exit !== 0 ? `exit ${exit}` : "", meta.timedOut === true ? "timed out" : ""].filter(Boolean), body: ToolLine[] = cmd ? [{ text: `$ ${cmd}`, tone: "fg" }] : []; body.push(...clipLines(textLines(text), toolBodyLines - body.length - flags.length), ...flags.map((f): ToolLine => ({ text: f, tone: "error" }))); return { summary: [`${cmd.split("\n")[0] ?? ""}${cmd.includes("\n") ? " …" : ""}`, ...flags].filter(Boolean).join(" · "), body, ...(cmd ? { command: cmd } : {}) } }
+  if (tool === "read") { const d = rec(meta.display), s = num(d.lineStart), e = num(d.lineEnd), t = num(d.totalLines), o = num(input.offset), lim = num(input.limit), range = s !== undefined && e !== undefined ? `lines ${s}-${e}${t !== undefined ? ` of ${t}` : ""}` : o !== undefined && lim !== undefined ? `lines ${o}-${o + lim - 1}` : o !== undefined ? `from line ${o}` : "", c = str(d.text) ?? str(out.content); return { summary: [path, range].filter(Boolean).join(" · "), body: clipLines(c !== undefined && d.type !== "directory" ? (() => { const rows = splitLines(c), f = s ?? 1, w = String(f + rows.length - 1).length; return rows.map((r, i): ToolLine => ({ text: `${String(f + i).padStart(w)}  ${r}`, tone: "muted" })) })() : textLines(c ?? text)) } }
+  if (tool === "edit") { const diff = str(meta.diff), ls = diff ? diffLines(diff) : (Array.isArray(input.edits) ? input.edits.map(rec) : [input]).flatMap((e) => Array.isArray(e.lines) ? e.lines.map((l): ToolLine => ({ text: `+ ${String(l)}`, tone: "add" })) : []); return { summary: [path, ls.length ? counted(ls) : ""].filter(Boolean).join(" · "), body: clipLines(ls) } }
+  if (tool === "write") { const c = str(input.content), ls = c === undefined ? [] : splitLines(c).map((l): ToolLine => ({ text: `+ ${l}`, tone: "add" })); return { summary: [path, c === undefined ? "" : pluralCh(ls.length, "line")].filter(Boolean).join(" · "), body: clipLines(ls) } }
+  if (tool === "apply_patch") { const { files, lines } = patchLines(str(input.patchText) ?? str(input.patch) ?? ""); return { summary: [files.join(", "), lines.length ? counted(lines) : ""].filter(Boolean).join(" · "), body: clipLines(lines) } }
+  if (tool === "grep") { const ms = Array.isArray(out.matches) ? out.matches.map(rec) : [], count = num(meta.matches) ?? num(out.total) ?? (output === undefined ? undefined : ms.length); return { summary: [scopeText(str(input.pattern), str(input.path), true) + (str(input.glob) ? ` (${str(input.glob)})` : ""), count === undefined ? "" : pluralCh(count, "match")].filter(Boolean).join(" · "), body: clipLines(ms.length ? ms.map((m): ToolLine => ({ text: `${str(m.file) ?? ""}:${num(m.line) ?? ""}: ${str(m.text) ?? ""}`, tone: "muted" })) : textLines(text)) } }
+  if (tool === "glob") { const ps = Array.isArray(out.paths) ? out.paths.map((x) => typeof x === "string" ? x : str(rec(x).path) ?? "") : [], count = num(meta.count) ?? num(out.total) ?? (output === undefined ? undefined : ps.length); return { summary: [scopeText(str(input.pattern), str(input.path)), count === undefined ? "" : pluralCh(count, "file")].filter(Boolean).join(" · "), body: clipLines(ps.length ? ps.map((p): ToolLine => ({ text: p, tone: "muted" })) : textLines(text)) } }
+  if (tool === "ls") { const body = textLines(text); return { summary: [str(input.path) ?? ".", output === undefined ? "" : pluralCh(body.length, "entry").replace("entrys", "entries")].filter(Boolean).join(" · "), body: clipLines(body) } }
+  if (tool === "lsp") return { summary: [str(input.operation), [str(input.filePath) ?? str(input.path), num(input.line), num(input.character)].filter((p) => p !== undefined).join(":"), str(input.query) ? `"${str(input.query)}"` : ""].filter(Boolean).join(" "), body: clipLines(textLines(text)) }
+  if (tool === "webfetch" || tool === "websearch" || tool === "skill") return { summary: tool === "webfetch" ? str(input.url) ?? "" : tool === "skill" ? str(input.name) ?? "" : str(input.query) !== undefined ? `"${str(input.query)}"` : "", body: tool === "skill" ? [] : clipLines(textLines(text)) }
+  if (tool === "ask_user") { const q = rec(Array.isArray(input.questions) ? input.questions[0] : undefined); return { summary: [str(q.header), str(q.question)].filter(Boolean).join(": "), body: clipLines(textLines(text)) } }
+  if (tool === "todo" && typeof output === "string") return { summary: text.split("\n", 1)[0] ?? "", body: clipLines(textLines(text, "fg")) }
+  if (tool.startsWith("todo")) { const items = [meta.todos, out.todos, input.todos].find(Array.isArray) as unknown[] | undefined, done = items?.map(rec).filter((x) => /completed/i.test(str(x.status) ?? "")).length ?? 0; return { summary: items ? `${pluralCh(items.length, "todo")} · ${done} done` : "", body: clipLines((items ?? []).map(rec).map((x): ToolLine => { const st = (str(x.status) ?? "pending").replace(/^[A-Z_]*STATUS_/, "").toLowerCase(); return { text: `${cardTodoGlyphs[st] ?? "·"} ${str(x.content) ?? ""}`, tone: st === "completed" ? "muted" : "fg" } })) } }
+  const args = Object.keys(input).length ? JSON.stringify(input) : raw; return { summary: args.length > 160 ? `${args.slice(0, 159)}…` : args, body: clipLines(textLines(text)) }
+}
+export function toolCard(call: ToolCallPart, options: { command?: string } = {}): ToolCardView {
+  const ms = call.durationMs === undefined ? undefined : Number(call.durationMs), tool = call.tool || "tool", status = toolStatus(call.state), raw = call.inputJson ?? "", parsedArgs = parseJson(raw)
+  const input = raw && !Object.keys(rec(parsedArgs)).length && parsedArgs === undefined ? Object.fromEntries(streamingFields.map((k) => [k, partialField(raw, k)]).filter(([, v]) => v !== undefined)) : rec(parsedArgs)
+  const d = describeTool(tool, input, call.outputJson ? parseJson(call.outputJson) ?? call.outputJson : undefined, raw, options.command), args = raw || (d.command ? JSON.stringify({ command: d.command }) : Object.keys(input).length ? JSON.stringify(input) : "")
+  const displayArgs = builtinTools.has(tool) ? (d.summary && !d.summary.startsWith("{") ? d.summary : Object.entries(input).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n") || raw) : parsedArgs !== undefined ? JSON.stringify(parsedArgs, null, 2) : raw
+  return { tool, status, summary: d.summary, ...(displayArgs ? { displayArgs } : {}), args, body: d.body, output: d.command && d.body[0]?.text === `$ ${d.command}` ? d.body.slice(1) : d.body, ...(call.outputJson !== undefined ? { resultJson: call.outputJson } : {}), ...(status === "done" && ms !== undefined && Number.isFinite(ms) ? { duration: formatDuration(ms) } : {}), ...(status === "failed" ? { error: call.errorMessage || "failed" } : {}), ...(d.command !== undefined ? { command: d.command } : {}) }
 }
 
-/** Rows loaded by one full catalog refresh. */
-export interface Catalog {
-  sessions: SessionInfo[]
-  interactions: Interaction[]
-  models: ModelSummary[]
-  /** `GET /v2/agents`; kept current so the `/agent` picker (C12) reflects catalog changes, not just bootstrap. Omitted keeps the rows read before. */
-  agents?: AgentSummary[]
-  providers: ProviderSummary[]
-  commands: CommandSummary[]
-  /** `GET /v2/permission-modes`; omitted keeps the rows read before. */
-  permissionModes?: PermissionModeInfo[]
-  /** `GET /v2/projects`; omitted keeps the rows read before. */
-  projects?: ProjectInfo[]
+export interface SkillBlock { name: string; location: string; content: string; request?: string }
+const unesc = (v: string) => v.replace(/&(quot|lt|gt|amp);/g, (_, e: string) => ({ quot: "\"", lt: "<", gt: ">", amp: "&" })[e]!)
+export const parseSkillBlock = (text: string): SkillBlock | undefined => { const m = text.startsWith('<skill name="') ? /^<skill name="([^"]*)" location="([^"]*)">\n([\s\S]*)\n<\/skill>(?:\n\n([\s\S]+))?$/.exec(text) : null; if (!m) return undefined; const req = m[4]?.trim(); return { name: unesc(m[1]!), location: unesc(m[2]!), content: m[3]!, ...(req ? { request: req } : {}) } }
+export const skillBlockLabel = (b: SkillBlock, unfolded: boolean) => { const n = b.content.split("\n").length; return `${unfolded ? "▾" : "▸"} /skill:${b.name} · ${n} line${n === 1 ? "" : "s"}` }
+export const atBottom = ({ scrollTop, scrollHeight, viewportHeight }: { scrollTop: number; scrollHeight: number; viewportHeight: number }) => scrollTop >= Math.max(0, scrollHeight - viewportHeight) - 1, pageStep = (vh: number) => Math.max(1, vh - 2)
+export class ScrollFollow {
+  private following = true; private top: number | undefined; private height = 0; private unseen = false
+  observe(m: { scrollTop: number; scrollHeight: number; viewportHeight: number }) { const bottom = atBottom(m); if (bottom) this.unseen = false; else if (!this.following && m.scrollHeight > this.height) this.unseen = true; this.following = bottom || (this.following && m.scrollTop === this.top); this.top = m.scrollTop; this.height = m.scrollHeight; return { atBottom: bottom, unseen: this.unseen } }
+  reset() { this.following = true; this.top = undefined; this.height = 0; this.unseen = false }
 }
 
+export const compactedMarker = "HYA_COMPACTED_CONTEXT", shellMarker = "The following tool was executed by the user", transcriptLimit = 200
+export type Role = "user" | "assistant" | "system" | "tool" | "unknown" | "divider"
+export type Block = { kind: "text"; id: string; text: string } | { kind: "reasoning"; id: string; text: string; words: number; active: boolean } | { kind: "tool"; id: string; callId?: string; card: ToolCardView; shell?: boolean } | { kind: "attachment"; id: string; name: string; mime?: string; size?: string }
+export interface MessageView { id: string; role: Role; agent: string; model: string; blocks: Block[]; notice?: { kind: "error" | "cancelled" | "length"; text: string }; streaming: boolean; queued: boolean; compaction?: true; handoffGeneration?: string; tone?: "warning" }
+const roleMap: Record<string, Role> = { ROLE_USER: "user", ROLE_ASSISTANT: "assistant", ROLE_SYSTEM: "system", ROLE_TOOL: "tool" }
+const toolBlocks = new WeakMap<MessagePart, Block>(), viewsCache = new WeakMap<MessageInfo, { key: string; view: MessageView }>(), userWrapCache = new WeakMap<MessageView, { key: string; view: MessageView }>(), queuedViews = new WeakMap<QueuedPrompt, MessageView>()
+
+export const finishNotice = (m: MessageInfo) => m.error ? { kind: "error" as const, text: `✗ ${m.error.code ? `${m.error.code}: ` : ""}${m.error.message}` } : m.finish === "FINISH_REASON_ERROR" ? { kind: "error" as const, text: "✗ Turn failed" } : m.finish === "FINISH_REASON_CANCELLED" ? { kind: "cancelled" as const, text: "! Cancelled" } : m.finish === "FINISH_REASON_LENGTH" ? { kind: "length" as const, text: "! Reply stopped at the output length limit" } : undefined
+function toBlock(p: MessagePart, active: boolean, shell: string | undefined, shellTurn: boolean, role?: Role): Block | undefined {
+  if (p.text) return !p.text.text ? undefined : role === "tool" ? (() => { const body = [{ text: p.text.text, tone: "fg" as const }]; return { kind: "tool", id: p.id, card: { tool: "msg received", status: "done", summary: "", body, output: body } } })() : { kind: "text", id: p.id, text: p.text.text }
+  if (p.reasoning) { const text = p.reasoning.text ?? ""; return { kind: "reasoning", id: p.id, text, words: text.split(/\s+/).filter(Boolean).length, active } }
+  if (p.toolCall) { const ok = !shellTurn && shell === undefined; if (ok && toolBlocks.has(p)) return toolBlocks.get(p)!; const v: Block = { kind: "tool", id: p.id, ...(p.toolCall.callId ? { callId: p.toolCall.callId } : {}), card: toolCard(p.toolCall, shell !== undefined ? { command: shell } : {}), ...(shellTurn ? { shell: true } : {}) }; if (ok) toolBlocks.set(p, v); return v }
+  return p.attachment ? { kind: "attachment", id: p.id, name: p.attachment.name, ...(p.attachment.mime ? { mime: p.attachment.mime } : {}), ...(p.attachment.size ? { size: p.attachment.size } : {}) } : undefined
+}
+export function messageView(m: MessageInfo, fallback: { agent: string; model: string }, shell?: string, shellTurn = shell !== undefined): MessageView {
+  const key = `${fallback.agent}\0${fallback.model}\0${shell ?? "\x01"}\0${shellTurn}`, cached = viewsCache.get(m); if (cached?.key === key) return cached.view
+  const role = roleMap[m.role] ?? "unknown", streaming = role === "assistant" && !m.finish, parts = m.parts ?? []
+  const blocks = parts.map((p, i) => toBlock(p, streaming && i === parts.length - 1, shell, shellTurn, role)).filter((x): x is Block => x !== undefined).map((b) => role === "system" && b.kind === "text" && b.text.startsWith(compactedMarker) ? { ...b, text: b.text.slice(compactedMarker.length).replace(/^\s*\n/, "") } : b)
+  const notice = finishNotice(m), handoffGeneration = role === "system" ? parts.map((p) => p.text?.text?.match(/^HYA_COMPACTED_CONTEXT\nPRIOR HANDOFF \(generation (\d+)\)(?:\n|$)/)?.[1]).find((g) => g !== undefined) : undefined
+  const compaction = handoffGeneration === undefined && role === "system" && parts.some((p) => p.text?.text?.startsWith(compactedMarker))
+  const view: MessageView = { id: m.id, role, agent: m.agent || fallback.agent, model: m.model || fallback.model, blocks, ...(notice ? { notice } : {}), streaming, queued: false, ...(compaction ? { compaction: true as const } : {}), ...(handoffGeneration !== undefined ? { handoffGeneration } : {}) }
+  viewsCache.set(m, { key, view }); return view
+}
+export const queuedView = (item: QueuedPrompt): MessageView => { let v = queuedViews.get(item); if (!v) { const id = `queued-${item.id}`; queuedViews.set(item, (v = { id, role: "user", agent: "", model: "", blocks: [{ kind: "text", id, text: item.shell ? `!${item.text}` : item.text }], streaming: false, queued: true })) }; return v }
+export const dividerView = (d: { id: string; text: string }): MessageView => ({ id: d.id, role: "divider", agent: "", model: "", blocks: [{ kind: "text", id: d.id, text: d.text }], streaming: false, queued: false })
+export const lastReplyText = (views: readonly MessageView[]) => { for (let i = views.length - 1; i >= 0; i--) if (views[i]!.role === "assistant") { const t = views[i]!.blocks.flatMap((b) => b.kind === "text" && b.text ? [b.text] : []); if (t.length) return t.join("\n\n") } }
+export const messageBlockGap = (prev: Block | undefined, block: Block) => Boolean(prev && prev.kind === "text" && block.kind === "text")
+export function transcriptViews(state: AppState): MessageView[] {
+  const session = state.selected, fallback = { agent: session?.agent ?? "", model: session ? modelReference(session) : "" }, messages = state.mergedTranscript.slice(-transcriptLimit), commands = new Map(state.shellCommands)
+  let pendingUser = -1
+  if (state.pendingShell !== undefined) { const last = messages.findLastIndex((m) => roleMap[m.role] === "user"), reply = messages[last + 1]; if (messages[last]?.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker && !(reply && commands.has(reply.id))) { pendingUser = last; if (reply) commands.set(reply.id, state.pendingShell) } }
+  const markerAt = (i: number) => { const m = messages[i]; return m !== undefined && roleMap[m.role] === "user" && m.parts?.map((p) => p.text?.text ?? "").join("") === shellMarker }
+  const views = messages.map((m, i) => messageView(m, fallback, commands.get(m.id), commands.has(m.id) || markerAt(i - 1)))
+  const shown = views.map((v, i) => {
+    if (v.role !== "user") return v
+    const inv = state.commandDisplay.get(v.id), next = messages[i + 1], known = i === pendingUser ? state.pendingShell : next ? commands.get(next.id) : undefined
+    const text = v.blocks.length === 1 && v.blocks[0]!.kind === "text" ? v.blocks[0]!.text : undefined, nextTool = views[i + 1]?.role === "assistant" ? views[i + 1]!.blocks.find((b) => b.kind === "tool") : undefined
+    const replace = inv ?? ((known ?? (text === shellMarker && nextTool?.kind === "tool" ? nextTool.card.command : undefined)) !== undefined ? `!${known ?? (nextTool as Extract<Block, { kind: "tool" }>).card.command}` : undefined)
+    if (replace === undefined) return v; const c = userWrapCache.get(v); if (c?.key === replace) return c.view
+    const r = { ...v, blocks: [{ kind: "text" as const, id: v.blocks[0]?.id ?? v.id, text: replace }] }; userWrapCache.set(v, { key: replace, view: r }); return r
+  })
+  const anchored = new Set(state.dividers.flatMap((d) => d.beforeMessageId ? [d.beforeMessageId] : []))
+  const history = shown.filter((v) => (v.compaction || v.handoffGeneration !== undefined) && !anchored.has(v.id)).map((v) => ({ id: `${v.compaction ? "compaction" : "handoff"}-${v.id}`, text: v.handoffGeneration !== undefined ? `resumed from handoff (generation ${v.handoffGeneration})` : historyCompactionText, beforeMessageId: v.id }))
+  const divs: readonly { id: string; text: string; afterMessageId?: string; beforeMessageId?: string }[] = history.length ? [...history, ...state.dividers] : state.dividers
+  const result = divs.length ? [...shown] : shown; let leading = 0
+  for (const d of divs) { const dv = dividerView(d), before = d.beforeMessageId ? result.findIndex((c) => c.id === d.beforeMessageId) : -1; if (before >= 0) result.splice(before, 0, dv); else if (d.afterMessageId === "") result.splice(leading++, 0, dv); else { const at = d.afterMessageId ? result.findIndex((c) => c.id === d.afterMessageId) : -1; if (at >= 0) result.splice(at + 1, 0, dv); else result.push(dv) } }
+  return [...result, ...(session?.revert ? [{ ...dividerView({ id: revertIndicatorId, text: revertIndicator(session.revert) }), tone: "warning" as const }] : []), ...state.queued.filter((q) => q.state === "queued").map(queuedView)]
+}
+export const toolExpanded = (s: Pick<AppState, "tools" | "toolToggles">, b: Extract<Block, { kind: "tool" }>, def = false) => s.toolToggles.get(b.id) ?? s.tools ?? (def || b.shell === true)
+export const reasoningExpanded = (s: Pick<AppState, "thinking" | "reasoningToggles">, id: string) => s.reasoningToggles.get(id) ?? s.thinking
+export const reasoningLabel = (b: Extract<Block, { kind: "reasoning" }>, expanded: boolean) => `${expanded ? "▾" : "▸"} Thinking${b.active ? "…" : ""} · ${b.words} word${b.words === 1 ? "" : "s"}`
+export const formatElapsed = (ms: number) => { const t = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), p = (n: number) => String(n).padStart(2, "0"); return h > 0 ? `${h}:${p(m)}:${p(t % 60)}` : `${m}:${p(t % 60)}` }
+export function activityText(state: AppState): string | undefined {
+  const prompt = currentPrompt(state); if (prompt) return prompt.view.kind === "question" ? "Waiting for an answer" : "Waiting for approval"
+  if (!state.selected) return undefined
+  const last = [...transcriptViews(state)].reverse().find((v) => v.role === "assistant" && v.streaming)?.blocks.at(-1)
+  if (last?.kind === "tool") return last.card.status === "running" || last.card.status === "pending" ? `Running ${last.card.tool}${last.card.summary ? ` ${last.card.summary}` : ""}` : "Thinking…"
+  return last?.kind === "reasoning" ? (last.active ? "Thinking…" : "Writing…") : last?.kind === "text" ? "Writing…" : "Thinking…"
+}
+export const workingLineText = (s: AppState, now: number) => { if (!s.running) return undefined; const act = activityText(s); if (!act) return undefined; const q = s.queued.filter((x) => x.state === "queued").length; return `${formatElapsed(now - (s.turnStartedAt ?? now))} · ${act}${q ? ` · Queued ${q}` : ""} · Esc to interrupt` }
+
+export type View = "chat" | "models" | "interactions" | "api" | "todos" | "status" | "config"
+export interface QueuedPrompt { id: number; session: string; text: string; shell?: boolean; attachments?: PromptAttachment[]; state: "queued" | "sending" }
+export interface LiveRound { message: string; model: string; usage: TokenUsage }
+export interface BackendInfo { pid?: number; db?: string; startedAt?: number; explicit?: boolean; remoteBridge?: boolean }
+export interface SecretEntryState { title: string; length: number; hint: string }
+export interface Divider { id: string; text: string; afterMessageId?: string; beforeMessageId?: string }
+export interface Catalog { sessions: SessionInfo[]; interactions: Interaction[]; models: ModelSummary[]; agents?: AgentSummary[]; providers: ProviderSummary[]; commands: CommandSummary[]; permissionModes?: PermissionModeInfo[]; projects?: ProjectInfo[] }
 export const startupStatus = "Enter prompt · /help commands · /refresh · Ctrl+C quit"
 
-type StateFields = Omit<AppState, "mergedTranscript">
-
-function initialState(): StateFields {
-
-  return {
-    ready: false,
-    sessions: [],
-    messages: [],
-    hasOlderMessages: false,
-    olderMessagesCursor: undefined,
-    interactions: [],
-    descendantIds: [],
-    agents: [],
-    models: [],
-    providers: [],
-    backendCommands: [],
-    selected: undefined,
-    queued: [],
-    running: false,
-    turnId: "",
-    turnStartedAt: undefined,
-    cursor: "0",
-    view: "chat",
-    paneLayout: defaultPaneLayout(),
-    structure: builtinPreset("workspace"),
-    startupNotices: [],
-    skills: [],
-    skillDiagnostics: [],
-    commandDiagnostics: [],
-    skillsView: undefined,
-    contextFiles: undefined,
-    startupReady: false,
-    apiOutput: "Use /api METHOD /v2/path [JSON object] to call any HTTP/JSON endpoint.\n\n" + operations(),
-    status: startupStatus,
-    providerView: undefined,
-    diffView: undefined,
-    bundlesView: undefined,
-    bundles: [],
-    mcpView: undefined,
-    mcpServers: [],
-    rulesView: undefined,
-    savedRules: [],
-    agentsView: undefined,
-    agentModelRows: [],
-    sidebar: "auto",
-    columns: 80,
-    thinking: false,
-    vim: false,
-    vimMode: "insert",
-    vimPending: "",
-    notifications: true,
-    focused: true,
-    unseenOutcome: undefined,
-    reasoningToggles: new Map(),
-    tools: undefined,
-    toolToggles: new Map(),
-    followTick: 0,
-    shellCommands: new Map(),
-    pendingShell: undefined,
-    commandDisplay: new Map(),
-    serverVersion: "",
-    serverPid: undefined,
-    serverUrl: "",
-    serverLabel: undefined,
-    secretEntry: undefined,
-    todos: [],
-    statusText: "",
-    promptMemberPage: undefined,
-    promptSelection: undefined,
-    draft: false,
-    gitBranch: "",
-    vcs: undefined,
-    connected: true,
-    backendStopped: false,
-    dividers: [],
-    permissionModes: [],
-    pendingMode: undefined,
-    pendingModel: undefined,
-    pendingAgent: undefined,
-    modeConfirm: undefined,
-    picker: undefined,
-    liveRound: undefined,
-    backend: undefined,
-    web: undefined,
-    projects: [],
-    projectsError: undefined,
-    activeProjectId: undefined,
-    remote: false,
-    projectsFocus: false,
-    projectsSidebar: "auto",
-    extensionOverlay: undefined,
-    sessionsPickerAllProjects: false,
-    webTab: false,
-  }
-}
-
+const initialState = () => ({
+  ready: false, sessions: [] as SessionInfo[], messages: [] as MessageInfo[], hasOlderMessages: false, olderMessagesCursor: undefined as string | undefined,
+  interactions: [] as Interaction[], descendantIds: [] as readonly string[], agents: [] as AgentSummary[], models: [] as ModelSummary[], providers: [] as ProviderSummary[], backendCommands: [] as CommandSummary[],
+  selected: undefined as SessionInfo | undefined, queued: [] as QueuedPrompt[], running: false, turnId: "", turnStartedAt: undefined as number | undefined, cursor: "0",
+  view: "chat" as View, paneLayout: defaultPaneLayout() as PaneLayout, structure: builtinPreset("workspace") as TuiStructure, startupNotices: [] as readonly string[],
+  skills: [] as readonly SkillSummary[], skillDiagnostics: [] as readonly SkillDiagnostic[], commandDiagnostics: [] as readonly CatalogDiagnostic[],
+  contextFiles: undefined as NonNullable<Bootstrap["contextFiles"]> | undefined, startupReady: false,
+  apiOutput: "Use /api METHOD /v2/path [JSON object] to call any HTTP/JSON endpoint.\n\n" + operations(), status: startupStatus,
+  activeView: undefined as ActiveView | undefined, bundles: [] as BundleSummary[], mcpServers: [] as McpServerStatus[], savedRules: [] as SavedRule[], agentModelRows: [] as AgentModelState[],
+  sidebar: "auto" as SidebarMode, columns: 80, thinking: false, vim: false, vimMode: "insert" as VimMode, vimPending: "", notifications: true, focused: true, unseenOutcome: undefined as "finished" | "failed" | undefined,
+  reasoningToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, tools: undefined as boolean | undefined, toolToggles: new Map<string, boolean>() as ReadonlyMap<string, boolean>, followTick: 0,
+  shellCommands: new Map<string, string>() as ReadonlyMap<string, string>, pendingShell: undefined as string | undefined, commandDisplay: new Map<string, string>() as ReadonlyMap<string, string>,
+  serverVersion: "", serverPid: undefined as number | undefined, serverUrl: "", serverLabel: undefined as string | undefined, secretEntry: undefined as SecretEntryState | undefined,
+  todos: [] as TodoItem[], statusText: "", promptMemberPage: undefined as PromptMemberPage | undefined, promptSelection: undefined as { id: string; index: number } | undefined, draft: false,
+  gitBranch: "", vcs: undefined as VcsStatus | undefined, connected: true, backendStopped: false, dividers: [] as readonly Divider[],
+  permissionModes: [] as PermissionModeInfo[], pendingMode: undefined as string | undefined, pendingModel: undefined as string | undefined, pendingAgent: undefined as string | undefined,
+  modeConfirm: undefined as ModeConfirm | undefined, picker: undefined as ActivePicker | undefined, liveRound: undefined as LiveRound | undefined,
+  backend: undefined as BackendInfo | undefined, web: undefined as WebInfo | undefined, projects: [] as ProjectInfo[], projectsError: undefined as string | undefined,
+  activeProjectId: undefined as string | undefined, projectsSidebar: "auto" as SidebarMode, remote: false, projectsFocus: false,
+  extensionOverlay: undefined as string | undefined, sessionsPickerAllProjects: false, webTab: false,
+})
+type StateFields = ReturnType<typeof initialState>
+export type AppState = Readonly<StateFields & { mergedTranscript: MessageInfo[] }>
 type Signals = { [K in keyof StateFields]: [Accessor<StateFields[K]>, Setter<StateFields[K]>] }
 
+const parseModelRef = (ref: string): SessionInfo["model"] | undefined => { const [providerId, rest] = ref.split(/\/(.+)/, 2); if (!providerId || !rest) return undefined; const [modelId, variant] = rest.split("#", 2); return { providerId, modelId, ...(variant ? { variant } : {}) } }
+
 export function createAppStore() {
-  const initial = initialState()
-  const signals = Object.fromEntries(
-    Object.entries(initial).map(([key, value]) => [key, createSignal(value, { equals: false })]),
-  ) as unknown as Signals
-  const fold = new TranscriptOverlay()
-  const [overlayRevision, setOverlayRevision] = createSignal(0)
-  const publishOverlay = () => setOverlayRevision((revision) => revision + 1)
-  const mergedTranscript = createMemo(() => {
-    overlayRevision()
-    return fold.messages(signals.messages[0]())
-  })
-  const finishedMessages = createMemo(() => new Set(signals.messages[0]().filter((message) => message.finish).map((message) => message.id)))
+  const initial = initialState(), signals = Object.fromEntries(Object.entries(initial).map(([k, v]) => [k, createSignal(v, { equals: false })])) as unknown as Signals
+  const fold = new TranscriptOverlay(), [overlayRev, setOverlayRev] = createSignal(0), flushOverlay = () => setOverlayRev((r) => r + 1)
+  const mergedTranscript = createMemo(() => { overlayRev(); return fold.messages(signals.messages[0]()) }), finishedMessages = createMemo(() => new Set(signals.messages[0]().filter((m) => m.finish).map((m) => m.id)))
   const state = Object.defineProperties({} as AppState, {
-    ...Object.fromEntries(
-      Object.keys(initial).map((key) => [key, { enumerable: true, get: () => key === "projectsFocus"
-        ? paneLeaves(signals.paneLayout[0]().root).some((pane) => pane.id === signals.paneLayout[0]().active && pane.kind === "projects")
-        : signals[key as keyof StateFields][0]() }]),
-    ),
+    ...Object.fromEntries(Object.keys(initial).map((k) => [k, { enumerable: true, get: () => k === "projectsFocus" ? paneLeaves(signals.paneLayout[0]().root).some((p) => p.id === signals.paneLayout[0]().active && p.kind === "projects") : signals[k as keyof StateFields][0]() }])),
     mergedTranscript: { enumerable: true, get: mergedTranscript },
   })
-  const set = <K extends keyof StateFields>(key: K, value: StateFields[K]): void => {
-    (signals[key][1] as (value: StateFields[K]) => void)(value)
+  const set = <K extends keyof StateFields>(k: K, v: StateFields[K]) => { (signals[k][1] as (val: StateFields[K]) => void)(v) }
+  let queueIds = 0, noticedMode = defaultMode, noticeIds = 0
+  const liveAsks = new Map<string, Interaction>(), answered = new Set<string>()
+  const mapRow = (sid: string, fn: (r: SessionInfo) => SessionInfo) => { if (!state.sessions.some((r) => r.id === sid)) return false; set("sessions", state.sessions.map((r) => r.id === sid ? fn(r) : r)); return true }
+  const upsertAsk = (i: Interaction) => { if (!i.id || answered.has(i.id)) return; liveAsks.set(i.id, i); const rs = state.interactions, at = rs.findIndex((r) => r.id === i.id); set("interactions", at < 0 ? [...rs, i] : rs.map((r, idx) => idx === at ? { ...r, ...i } : r)) }
+  const dropAsk = (id: string) => { liveAsks.delete(id); if (state.interactions.some((r) => r.id === id)) set("interactions", state.interactions.filter((r) => r.id !== id)) }
+  const addNotice = (text: string, id: string, beforeMessageId?: string) => { if (!state.dividers.some((d) => d.id === id)) set("dividers", [...state.dividers, { id, text, afterMessageId: fold.lastMessageId(state.messages), ...(beforeMessageId ? { beforeMessageId } : {}) }]) }
+  const applyPermissionMode = (mode: string) => { const sel = state.selected; if (sel && mode) batch(() => { if (sel.permissionMode !== mode) set("selected", { ...sel, permissionMode: mode }); if (mode !== noticedMode) { noticedMode = mode; addNotice(modeNotice(mode, state.permissionModes), `mode-${++noticeIds}`) } }) }
+  const metaChanges = (p: { title?: string; agent?: string; model?: string; permissionMode?: string; busy?: boolean }): Partial<SessionInfo> => ({ ...(p.title !== undefined ? { title: p.title } : {}), ...(p.agent !== undefined ? { agent: p.agent } : {}), ...(p.model !== undefined && parseModelRef(p.model) ? { model: parseModelRef(p.model) } : {}), ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}), ...(p.busy !== undefined ? { busy: p.busy } : {}) })
+  const applyArchived = (sid: string, archived: boolean) => batch(() => { const open = state.selected?.id === sid; if (archived && !open) set("sessions", state.sessions.filter((r) => r.id !== sid)); else mapRow(sid, (r) => ({ ...r, archived })); if (open) set("selected", { ...state.selected!, archived }) })
+  const patchSessionRow = (sid: string, patch: { title?: string; agent?: string; model?: string; permissionMode?: string; busy?: boolean }) => { const ch = metaChanges(patch); return !Object.keys(ch).length ? state.sessions.some((r) => r.id === sid) : mapRow(sid, (r) => ({ ...r, ...ch })) }
+  const dropSessionRow = (sid: string) => { if (state.sessions.some((r) => r.id === sid)) set("sessions", state.sessions.filter((r) => r.id !== sid)) }
+  const applyAsk = (e: StreamEvent, opts?: { readonly descendantOf?: string }) => {
+    const asked = e.permissionRequested?.interaction ?? e.questionRequested?.interaction, asking = asked?.session || e.session
+    if (opts?.descendantOf && state.selected?.id === opts.descendantOf && asking && asking !== opts.descendantOf && !state.descendantIds.includes(asking)) set("descendantIds", [...state.descendantIds, asking])
+    if (asked) upsertAsk({ ...asked, ...(asked.session ? {} : e.session ? { session: e.session } : {}), type: asked.type || (e.questionRequested ? "INTERACTION_TYPE_QUESTION" : "INTERACTION_TYPE_PERMISSION") })
+    if (e.interactionResolved?.request) dropAsk(e.interactionResolved.request)
   }
-  let queueIds = 0
-  /** Asks as their live frames carried them (the listing omits a question's options), by id. */
-  const liveAsks = new Map<string, Interaction>()
-  /** Asks answered from this TUI: hidden even from a listing read before the answer landed. */
-  const answered = new Set<string>()
-  const upsertAsk = (interaction: Interaction): void => {
-    if (!interaction.id || answered.has(interaction.id)) return
-    liveAsks.set(interaction.id, interaction)
-    const rows = state.interactions
-    const at = rows.findIndex((row) => row.id === interaction.id)
-    set("interactions", at < 0 ? [...rows, interaction] : rows.map((row, index) => index === at ? { ...row, ...interaction } : row))
-  }
-  /** The mode the transcript last announced (or the opened session's mode): a switch to it adds no second notice. */
-  let noticedMode = defaultMode
-  let noticeIds = 0
-  const addNotice = (text: string, id: string, beforeMessageId?: string): void => {
-    if (state.dividers.some((divider) => divider.id === id)) return
-    const afterMessageId = fold.lastMessageId(state.messages)
-    set("dividers", [...state.dividers, { id, text, afterMessageId, ...(beforeMessageId ? { beforeMessageId } : {}) }])
-  }
-  /** The open session's tree now runs in `mode`: update the session row and announce a change once. */
-  const applyPermissionMode = (mode: string): void => {
-    const selected = state.selected
-    if (!selected || !mode) return
+  const resetSession = (session: SessionInfo | undefined) => {
+    fold.reset(session?.lastSeq ?? "0"); noticedMode = session?.permissionMode || defaultMode
     batch(() => {
-      if (selected.permissionMode !== mode) set("selected", { ...selected, permissionMode: mode })
-      if (mode !== noticedMode) {
-        noticedMode = mode
-        addNotice(modeNotice(mode, state.permissionModes), `mode-${++noticeIds}`)
-      }
+      set("selected", session); set("view", "chat"); set("cursor", fold.lastSeq); set("messages", []); set("hasOlderMessages", false); set("olderMessagesCursor", undefined)
+      set("descendantIds", []); flushOverlay(); set("queued", []); set("running", false); set("turnId", ""); set("turnStartedAt", undefined); set("dividers", []); set("liveRound", undefined)
+      if (!session) set("todos", []); else mapRow(session.id, (r) => sessionRow(r, session))
     })
   }
-  /** `"provider/model[#variant]"` → `SessionInfo.model`; empty/unparsable stays unset. */
-  const parseModelRef = (reference: string): SessionInfo["model"] | undefined => {
-    const [providerId, rest] = reference.split(/\/(.+)/, 2)
-    if (!providerId || !rest) return undefined
-    const [modelId, variant] = rest.split("#", 2)
-    return { providerId, modelId, ...(variant ? { variant } : {}) }
-  }
-  /** A `sessionUpdated` title/agent/model frame (G30): patch the row in `sessions` and, if it is the open one, `selected` too. */
-  const applySessionMeta = (sessionId: string, patch: { title?: string; agent?: string; model?: string }): void => {
-    const changes: Partial<SessionInfo> = {}
-    if (patch.title !== undefined) changes.title = patch.title
-    if (patch.agent !== undefined) changes.agent = patch.agent
-    if (patch.model !== undefined) {
-      const model = parseModelRef(patch.model)
-      if (model) changes.model = model
-    }
-    if (!Object.keys(changes).length) return
-    batch(() => {
-      if (state.sessions.some((row) => row.id === sessionId)) {
-        set("sessions", state.sessions.map((row) => row.id === sessionId ? { ...row, ...changes } : row))
-      }
-      if (state.selected?.id === sessionId) set("selected", { ...state.selected, ...changes })
-    })
-  }
-  /**
-   * A `sessionUpdated {archived}` frame (another client archived or
-   * unarchived a session): an archived row leaves the list (the default
-   * listing hides archived sessions) unless it is the open one, which stays
-   * marked; an unarchived row is marked back.
-   */
-  const applyArchived = (sessionId: string, archived: boolean): void => {
-    batch(() => {
-      const open = state.selected?.id === sessionId
-      if (archived && !open) set("sessions", state.sessions.filter((row) => row.id !== sessionId))
-      else if (state.sessions.some((row) => row.id === sessionId)) {
-        set("sessions", state.sessions.map((row) => row.id === sessionId ? { ...row, archived } : row))
-      }
-      if (open) set("selected", { ...state.selected!, archived })
-    })
-  }
-  /**
-   * A `sessionUpdated` frame from the **global** stream (`docs/protocol/README.md`
-   * "Session list push"): patch a session's sidebar/`/sessions`-picker row —
-   * title, agent, model, permission mode, or busy — for any row already
-   * listed, root or not the open one included. It never touches `selected`:
-   * the open session's own stream keeps that current (`applySessionMeta`,
-   * `applyPermissionMode`), so running this twice for the open session (the
-   * same change arrives on both streams) is a harmless idempotent re-set of
-   * the same row values, not a double-apply.
-   *
-   * Returns whether the row was known (present in `sessions`); the caller
-   * re-lists on `false` (an id it has not listed yet: a creation it missed,
-   * or this frame outran the initial `ListSessions`).
-   */
-  const patchSessionRow = (sessionId: string, patch: { title?: string; agent?: string; model?: string; permissionMode?: string; busy?: boolean }): boolean => {
-    if (!state.sessions.some((row) => row.id === sessionId)) return false
-    const changes: Partial<SessionInfo> = {}
-    if (patch.title !== undefined) changes.title = patch.title
-    if (patch.agent !== undefined) changes.agent = patch.agent
-    if (patch.model !== undefined) {
-      const model = parseModelRef(patch.model)
-      if (model) changes.model = model
-    }
-    if (patch.permissionMode !== undefined) changes.permissionMode = patch.permissionMode
-    if (patch.busy !== undefined) changes.busy = patch.busy
-    if (Object.keys(changes).length) {
-      set("sessions", state.sessions.map((row) => row.id === sessionId ? { ...row, ...changes } : row))
-    }
-    return true
-  }
-  /**
-   * A `sessionDeleted` frame (live-only, global stream): drop the row. The
-   * caller decides what to do when it was the open session (never reached
-   * here — this store never re-picks or creates a session on its own).
-   */
-  const dropSessionRow = (sessionId: string): void => {
-    if (state.sessions.some((row) => row.id === sessionId)) set("sessions", state.sessions.filter((row) => row.id !== sessionId))
-  }
-  const dropAsk = (id: string): void => {
-    liveAsks.delete(id)
-    if (state.interactions.some((row) => row.id === id)) set("interactions", state.interactions.filter((row) => row.id !== id))
-  }
-  /** A live ask frame (`permissionRequested` / `questionRequested` / `interactionResolved`), the open session's or a descendant's. */
-  const applyAsk = (event: StreamEvent, options?: { readonly descendantOf?: string }): void => {
-    const asked = event.permissionRequested?.interaction ?? event.questionRequested?.interaction
-    const askingSession = asked?.session || event.session
-    if (
-      options?.descendantOf
-      && state.selected?.id === options.descendantOf
-      && askingSession
-      && askingSession !== options.descendantOf
-      && !state.descendantIds.includes(askingSession)
-    ) {
-      set("descendantIds", [...state.descendantIds, askingSession])
-    }
-    if (asked) upsertAsk({ ...asked, ...(asked.session ? {} : event.session ? { session: event.session } : {}), type: asked.type || (event.questionRequested ? "INTERACTION_TYPE_QUESTION" : "INTERACTION_TYPE_PERMISSION") })
-    if (event.interactionResolved?.request) dropAsk(event.interactionResolved.request)
-  }
-
   return {
-    state,
-    /** The streaming fold; mutate it only through `applyEvent`. */
-    fold,
-
-    applyBootstrap(bootstrap: Bootstrap): void {
-      batch(() => {
-        set("agents", bootstrap.agents ?? [])
-        set("models", bootstrap.models ?? [])
-        set("interactions", mergeInteractions(bootstrap.interactions ?? [], liveAsks, answered))
-        set("serverVersion", bootstrap.location?.version ?? "")
-        set("serverPid", bootstrap.location?.pid || undefined)
-        if (bootstrap.skills) set("skills", bootstrap.skills)
-        // protojson omits an empty list, so an older backend and an empty chain look alike: both list none.
-        set("contextFiles", bootstrap.contextFiles ?? [])
-      })
+    state, fold, set, flushOverlay, applyPermissionMode, applyAsk, applyArchived, patchSessionRow, dropSessionRow,
+    applyBootstrap: (b: Bootstrap) => batch(() => { set("agents", b.agents ?? []); set("models", b.models ?? []); set("interactions", mergeInteractions(b.interactions ?? [], liveAsks, answered)); set("serverVersion", b.location?.version ?? ""); set("serverPid", b.location?.pid || undefined); if (b.skills) set("skills", b.skills); set("contextFiles", b.contextFiles ?? []) }),
+    applyCatalog: (c: Catalog) => batch(() => { set("sessions", c.sessions); set("interactions", mergeInteractions(c.interactions, liveAsks, answered)); set("models", c.models); if (c.agents) set("agents", c.agents); set("providers", c.providers); set("backendCommands", c.commands); if (c.permissionModes) set("permissionModes", c.permissionModes); if (c.projects) set("projects", c.projects); if (state.selected) set("selected", c.sessions.find((r) => r.id === state.selected!.id) ?? state.selected); set("ready", true) }),
+    openSession: (s: SessionInfo) => resetSession(s), closeSession: () => resetSession(undefined),
+    setSessionBusy: (id: string, busy: boolean) => { if (state.sessions.some((r) => r.id === id && r.busy !== busy)) mapRow(id, (r) => ({ ...r, busy })) },
+    applyRevert: (s: SessionInfo) => { const sel = state.selected; if (sel?.id !== s.id) return; fold.reset(fold.lastSeq); batch(() => { set("selected", sessionRow(sel, s)); flushOverlay(); mapRow(s.id, (r) => sessionRow(r, s)) }) },
+    updatePicker: (n: PickerState) => { if (state.picker) set("picker", { ...state.picker, ...n }) },
+    setSessions: (rows: SessionInfo[]) => batch(() => { set("sessions", rows); const sel = state.selected, row = sel && rows.find((c) => c.id === sel.id); if (row) set("selected", sessionRow(sel, row)) }),
+    upsertSession(row: SessionInfo) { this.setSessions([row, ...state.sessions.filter((c) => c.id !== row.id)]) },
+    setMessages: (sid: string, rows: MessageInfo[], p?: { readonly hasOlder?: boolean; readonly olderCursor?: string }) => { if (state.selected?.id !== sid) return false; fold.prune(rows); batch(() => { set("messages", rows); if (p !== undefined) { set("hasOlderMessages", p.hasOlder === true); set("olderMessagesCursor", p.olderCursor || undefined) }; flushOverlay() }); return true },
+    prependMessages: (sid: string, older: MessageInfo[], p: { readonly hasOlder: boolean; readonly olderCursor?: string }) => { if (state.selected?.id !== sid) return false; const seen = new Set(state.messages.map((r) => r.id)), fresh = older.filter((r) => !seen.has(r.id)), merged = fresh.length ? [...fresh, ...state.messages] : state.messages; fold.prune(merged); batch(() => { if (fresh.length) set("messages", merged); set("hasOlderMessages", p.hasOlder); set("olderMessagesCursor", p.olderCursor || undefined); if (fresh.length) flushOverlay() }); return true },
+    applyEvent: (e: StreamEvent): OverlayEffect => {
+      const eff = fold.apply(e); if (eff.durable) set("cursor", fold.lastSeq); applyAsk(e)
+      if (e.sessionReverted && eff.durable) { fold.reset(fold.lastSeq); flushOverlay() }
+      const sel = state.selected
+      if (e.messageStarted && eff.durable && sel?.revert && (!e.session || e.session === sel.id)) { const { revert: _r, ...rest } = sel; set("selected", rest) }
+      if (e.compactionApplied && eff.durable) addNotice(compactionText(e.compactionApplied), `divider-${e.seq}`, e.compactionApplied.message)
+      if (e.todoUpdated && eff.durable) set("todos", e.todoUpdated.items ?? [])
+      if (e.tokensRecorded?.message && e.tokensRecorded.usage && eff.durable) set("liveRound", { message: e.tokensRecorded.message, model: e.tokensRecorded.model ?? "", usage: e.tokensRecorded.usage })
+      if (e.sessionUpdated?.permissionMode && (!e.session || e.session === state.selected?.id)) applyPermissionMode(e.sessionUpdated.permissionMode)
+      if (e.sessionUpdated && e.session && (e.sessionUpdated.title !== undefined || e.sessionUpdated.agent !== undefined || e.sessionUpdated.model !== undefined)) { const ch = metaChanges(e.sessionUpdated); if (Object.keys(ch).length) batch(() => { mapRow(e.session!, (r) => ({ ...r, ...ch })); if (state.selected?.id === e.session) set("selected", { ...state.selected!, ...ch }) }) }
+      if (e.sessionUpdated?.archived !== undefined && e.session) applyArchived(e.session, e.sessionUpdated.archived)
+      return eff
     },
-
-    applyCatalog(catalog: Catalog): void {
-      batch(() => {
-        set("sessions", catalog.sessions)
-        set("interactions", mergeInteractions(catalog.interactions, liveAsks, answered))
-        set("models", catalog.models)
-        if (catalog.agents) set("agents", catalog.agents)
-        set("providers", catalog.providers)
-        set("backendCommands", catalog.commands)
-        if (catalog.permissionModes) set("permissionModes", catalog.permissionModes)
-        if (catalog.projects) set("projects", catalog.projects)
-        const selected = state.selected
-        if (selected) set("selected", catalog.sessions.find((row) => row.id === selected.id) ?? selected)
-        set("ready", true)
-      })
-    },
-
-    /** Mark the UI as painted without data (connection failure). */
-    markReady(): void { set("ready", true) },
-
-    /**
-     * Select a session: chat view, empty transcript, stream resumes from its
-     * last sequence. The overlay, prompt queue, and turn state belong to the
-     * previous session and are dropped.
-     */
-    openSession(session: SessionInfo): void {
-      fold.reset(session.lastSeq ?? "0")
-      noticedMode = session.permissionMode || defaultMode
-      batch(() => {
-        set("selected", session)
-        set("view", "chat")
-        set("cursor", fold.lastSeq)
-        set("messages", [])
-        set("hasOlderMessages", false)
-        set("olderMessagesCursor", undefined)
-        set("descendantIds", [])
-        publishOverlay()
-        set("queued", [])
-        set("running", false)
-        set("turnId", "")
-        set("turnStartedAt", undefined)
-        set("dividers", [])
-        set("liveRound", undefined)
-        // The sidebar's session list may hold a stale `busy` (the last list
-        // read, possibly before or after this session's turn ended): sync its
-        // row to this fresh read so the row does not show `running` forever.
-        if (state.sessions.some((row) => row.id === session.id)) {
-          set("sessions", state.sessions.map((row) => row.id === session.id ? sessionRow(row, session) : row))
-        }
-      })
-    },
-
-    /**
-     * The open session's `busy` flag changed (a turn on its own stream ended,
-     * `docs/tui.md` "Sidebar"): keep the sidebar row current without waiting
-     * for the next full session list refresh.
-     */
-    setSessionBusy(id: string, busy: boolean): void {
-      if (!state.sessions.some((row) => row.id === id && row.busy !== busy)) return
-      set("sessions", state.sessions.map((row) => row.id === id ? { ...row, busy } : row))
-    },
-
-    setSelected(session: SessionInfo): void { set("selected", session) },
-
-    /**
-     * No session open (`/connect-remote`, `/disconnect-remote`: the open
-     * session belongs to the server being left): the chat view empties like
-     * `openSession` does for a new one.
-     */
-    closeSession(): void {
-      fold.reset("0")
-      noticedMode = defaultMode
-      batch(() => {
-        set("selected", undefined)
-        set("view", "chat")
-        set("cursor", fold.lastSeq)
-        set("messages", [])
-        set("hasOlderMessages", false)
-        set("olderMessagesCursor", undefined)
-        set("descendantIds", [])
-        publishOverlay()
-        set("queued", [])
-        set("running", false)
-        set("turnId", "")
-        set("turnStartedAt", undefined)
-        set("dividers", [])
-        set("liveRound", undefined)
-        set("todos", [])
-      })
-    },
-
-    /**
-     * The open session after a revert or redo (`RevertSession`'s `session`):
-     * its row (with or without `revert`) replaces the open one, and the
-     * streaming overlay is dropped — no turn runs during a revert, and the
-     * overlay's messages may be the hidden ones (the projection re-read
-     * shows what is left).
-     */
-    applyRevert(session: SessionInfo): void {
-      const selected = state.selected
-      if (selected?.id !== session.id) return
-      fold.reset(fold.lastSeq)
-      batch(() => {
-        set("selected", sessionRow(selected, session))
-        publishOverlay()
-        if (state.sessions.some((row) => row.id === session.id)) {
-          set("sessions", state.sessions.map((row) => row.id === session.id ? sessionRow(row, session) : row))
-        }
-      })
-    },
-
-    /** The open session's tree runs in `mode` now (a switch or a `sessionUpdated` frame); adds the transcript notice once per change. */
-    applyPermissionMode,
-    setPermissionModes(rows: PermissionModeInfo[]): void { set("permissionModes", rows) },
-    setPendingMode(mode: string | undefined): void { set("pendingMode", mode) },
-    /** A `/model` choice made before any session exists (C11); `undefined` clears it (applied or cancelled). */
-    setPendingModel(model: string | undefined): void { set("pendingModel", model) },
-    /** A `/agent` choice made before any session exists (C12); `undefined` clears it. */
-    setPendingAgent(agent: string | undefined): void { set("pendingAgent", agent) },
-    /** No session is open (after deleting the open one with none left to switch to). */
-    clearSelected(): void { set("selected", undefined) },
-    setModeConfirm(confirm: ModeConfirm | undefined): void { set("modeConfirm", confirm) },
-    /** Show a modal picker (or replace the open one's state); `undefined` closes it. */
-    setPicker(picker: ActivePicker | undefined): void { set("picker", picker) },
-    /** Replace the open picker's list state, keeping its selection callback. */
-    updatePicker(next: PickerState): void {
-      const open = state.picker
-      if (open) set("picker", { ...open, ...next })
-    },
-
-    /** A fresh session list (sidebar nesting and `busy` flags); keeps the open session's row current. */
-    setSessions(rows: SessionInfo[]): void {
-      batch(() => {
-        set("sessions", rows)
-        const selected = state.selected
-        const row = selected && rows.find((candidate) => candidate.id === selected.id)
-        if (row) set("selected", sessionRow(selected, row))
-      })
-    },
-    /** Add or replace one session without waiting for a full catalog reload. */
-    upsertSession(row: SessionInfo): void {
-      const rows = [row, ...state.sessions.filter((candidate) => candidate.id !== row.id)]
-      this.setSessions(rows)
-    },
-
-    /**
-     * Store a projection read; ignored (returns false) when another session is
-     * selected. Overlay messages the projection shows finished are dropped in
-     * the same batch, so the handover never shows a message twice.
-     */
-    setMessages(sessionId: string, rows: MessageInfo[], pagination?: { readonly hasOlder?: boolean; readonly olderCursor?: string }): boolean {
-      if (state.selected?.id !== sessionId) return false
-      fold.prune(rows)
-      batch(() => {
-        set("messages", rows)
-        if (pagination !== undefined) {
-          set("hasOlderMessages", pagination.hasOlder === true)
-          set("olderMessagesCursor", pagination.olderCursor || undefined)
-        }
-        publishOverlay()
-      })
-      return true
-    },
-
-    /** Prepend an older slice of server-projected messages (loaded on scroll-up); deduplicates by id. */
-    prependMessages(sessionId: string, olderRows: MessageInfo[], pagination: { readonly hasOlder: boolean; readonly olderCursor?: string }): boolean {
-      if (state.selected?.id !== sessionId) return false
-      const existing = state.messages
-      const seen = new Set(existing.map((row) => row.id))
-      const fresh = olderRows.filter((row) => !seen.has(row.id))
-      const merged = fresh.length ? [...fresh, ...existing] : existing
-      fold.prune(merged)
-      batch(() => {
-        if (fresh.length) set("messages", merged)
-        set("hasOlderMessages", pagination.hasOlder)
-        set("olderMessagesCursor", pagination.olderCursor || undefined)
-        if (fresh.length) publishOverlay()
-      })
-      return true
-    },
-
-    /** Fold one stream event into the overlay (not yet visible; see `flushOverlay`). */
-    applyEvent(event: StreamEvent): OverlayEffect {
-      const effect = fold.apply(event)
-      if (effect.durable) set("cursor", fold.lastSeq)
-      // Pending asks are live frames: shown at once.
-      applyAsk(event)
-      // Durable session state below: skip a replayed duplicate (effect.durable is false for it).
-      // A revert or redo (this client's, or another's): the overlay may hold hidden messages; the controller re-reads the rest.
-      if (event.sessionReverted && effect.durable) {
-        fold.reset(fold.lastSeq)
-        publishOverlay()
-      }
-      // The next message after a revert commits it: `/redo` is no longer possible.
-      const selected = state.selected
-      if (event.messageStarted && effect.durable && selected?.revert && (!event.session || event.session === selected.id)) {
-        const { revert: _committed, ...rest } = selected
-        set("selected", rest)
-      }
-      const compaction = event.compactionApplied
-      if (compaction && effect.durable) addNotice(compactionText(compaction), `divider-${event.seq}`, compaction.message)
-      // The whole list after a todo tool changed it (E23).
-      if (event.todoUpdated && effect.durable) set("todos", event.todoUpdated.items ?? [])
-      // A billed round of a message: the live context occupancy source (E22). Side calls have no message.
-      const tokens = event.tokensRecorded
-      if (tokens?.message && tokens.usage && effect.durable) set("liveRound", { message: tokens.message, model: tokens.model ?? "", usage: tokens.usage })
-      // The tree's mode changed (another client, or this one's own switch echoed): the root's stream carries it.
-      const mode = event.sessionUpdated?.permissionMode
-      if (mode && (!event.session || event.session === state.selected?.id)) applyPermissionMode(mode)
-      // A title/agent/model change (a `/rename`, `/agent`, `/model` from elsewhere, or the backend's
-      // auto-generated title after the first turn, G30): keep the header, sidebar, and `/sessions`
-      // picker current without waiting for the next catalog refresh.
-      const updated = event.sessionUpdated
-      if (updated && event.session && (updated.title !== undefined || updated.agent !== undefined || updated.model !== undefined)) {
-        applySessionMeta(event.session, updated)
-      }
-      if (updated?.archived !== undefined && event.session) applyArchived(event.session, updated.archived)
-      return effect
-    },
-
-    /**
-     * A descendant's (subagent's) ask frame from the open session's stream
-     * (`includeDescendants=true`): only the pending list changes; its
-     * transcript is not folded into this session's.
-     */
-    applyAsk,
-    /** The backend this TUI started (`/status`). */
-    setBackend(info: BackendInfo | undefined): void { set("backend", info) },
-    setServerUrl(url: string): void { set("serverUrl", url) },
-    /** `--server-label` (src/cli.ts); `undefined` shows the URL again. */
-    setServerLabel(label: string | undefined): void { set("serverLabel", label) },
-    /** Open, update, or (`undefined`) close the concealed entry (`/connect-remote` without a link). */
-    setSecretEntry(entry: SecretEntryState | undefined): void { set("secretEntry", entry) },
-    /** The WebUI state from bare `hya` (status bar, sidebar, `/status`). */
-    setWeb(info: WebInfo | undefined): void { set("web", info) },
-    /** `--web-tab` (src/cli.ts). */
-    setWebTab(on: boolean): void { set("webTab", on) },
-    /** A `sessionUpdated {archived}` frame from the global stream (another session than the open one). */
-    applyArchived,
-    /** A `sessionUpdated {title|agent|model|permissionMode|busy}` frame from the global stream, for any row. */
-    patchSessionRow,
-    /** A `sessionDeleted` frame from the global stream. */
-    dropSessionRow,
-
-    /** Finished projection rows take precedence over the overlay. */
-    isProjectedFinished(id: string): boolean { return finishedMessages().has(id) },
-
-    /** Publish the overlay's current snapshot. */
-    flushOverlay(): void { publishOverlay() },
-
-    /** A `resync` dropped frames: see `TranscriptOverlay.markLiveLost`. */
-    markLiveLost(): void { fold.markLiveLost() },
-
-    enqueue(text: string, session: string, shell = false, attachments?: PromptAttachment[]): QueuedPrompt {
-      const item: QueuedPrompt = {
-        id: ++queueIds, session, text, ...(shell ? { shell: true } : {}), ...(attachments?.length ? { attachments } : {}), state: "queued",
-      }
-      set("queued", [...state.queued, item])
-      return item
-    },
-    setQueuedState(id: number, value: QueuedPrompt["state"]): void {
-      set("queued", state.queued.map((item) => item.id === id ? { ...item, state: value } : item))
-    },
-    dequeue(id: number): void { set("queued", state.queued.filter((item) => item.id !== id)) },
-
-    /** A fresh listing, merged with what live frames carried; asks answered here stay hidden. */
-    setInteractions(rows: Interaction[]): void { set("interactions", mergeInteractions(rows, liveAsks, answered)) },
-    /** An ask was answered from this TUI: hide it now (the answer is in flight). */
-    resolveInteraction(id: string): void {
-      answered.add(id)
-      dropAsk(id)
-    },
-    /** The answer failed: let the next listing show the ask again. */
-    unresolveInteraction(id: string): void { answered.delete(id) },
-    /** Highlighted option of the prompt for ask `id` (0 for any other ask). */
-    promptIndex(id: string): number {
-      const selection = state.promptSelection
-      return selection?.id === id ? selection.index : 0
-    },
-    setPromptMemberPage(page: AppState["promptMemberPage"]): void { set("promptMemberPage", page) },
-    setPromptIndex(id: string, index: number): void { set("promptSelection", { id, index }) },
-    setDraft(value: boolean): void {
-      if (value !== state.draft) set("draft", value)
-    },
-    setView(view: View): void { set("view", view) },
-    setPaneLayout(layout: PaneLayout): void { set("paneLayout", normalizePaneFocus(layout)) },
-    setStructure(structure: TuiStructure): void { set("structure", structure) },
-    setStartupNotices(lines: readonly string[]): void { set("startupNotices", lines) },
-    setStartupReady(ready: boolean): void { set("startupReady", ready) },
-    /** A muted notice at the end of the transcript (`/resources`); gone on a session switch. */
-    addTranscriptNotice(text: string): void { addNotice(text, `notice-${++noticeIds}`) },
-    setStatus(text: string): void { set("status", text) },
-    setApiOutput(text: string): void { set("apiOutput", text) },
-
-    setColumns(columns: number): void {
-      if (columns !== state.columns) set("columns", columns)
-    },
-    setSidebar(mode: SidebarMode): void { set("sidebar", mode) },
-    /** Show the sidebar if it is hidden at the current width, else hide it. */
-    toggleSidebar(): void { set("sidebar", toggledSidebar(state.sidebar, state.columns)) },
-
-    /** Turn vim mode on (starting in insert mode) or off. */
-    setVim(on: boolean): void {
-      batch(() => {
-        set("vim", on)
-        set("vimMode", "insert")
-        set("vimPending", "")
-      })
-    },
-    /** The composer's vim mode and half-typed command (components/Composer.tsx). */
-    setVimMode(mode: VimMode, pending = ""): void {
-      batch(() => {
-        set("vimMode", mode)
-        set("vimPending", pending)
-      })
-    },
-
-    /** Turn desktop notifications on or off (`/notifications`). */
-    setNotifications(on: boolean): void { set("notifications", on) },
-    /** The terminal's (or browser tab's) focus state, from the renderer's focus reporting. */
-    setFocused(focused: boolean): void {
-      set("focused", focused)
-      if (focused) set("unseenOutcome", undefined)
-    },
-    /** Record a turn outcome the user has not seen (the terminal is unfocused). */
-    setUnseenOutcome(outcome: "finished" | "failed" | undefined): void { set("unseenOutcome", outcome) },
-
-    /** Expand or collapse every reasoning block; forgets per-part toggles. */
-    setThinking(expanded: boolean): void {
-      batch(() => {
-        set("thinking", expanded)
-        set("reasoningToggles", new Map())
-      })
-    },
-    /** Flip one reasoning block against its current state. */
-    toggleReasoning(partId: string): void {
-      const next = new Map(state.reasoningToggles)
-      next.set(partId, !(state.reasoningToggles.get(partId) ?? state.thinking))
-      set("reasoningToggles", next)
-    },
-
-    /** Expand (`true`) or collapse every tool card; forgets per-card toggles. */
-    setTools(expanded: boolean): void {
-      batch(() => {
-        set("tools", expanded)
-        set("toolToggles", new Map())
-      })
-    },
-    /** Flip one tool card against its current state (`expanded`, as shown now). */
-    toggleTool(partId: string, expanded: boolean): void {
-      set("toolToggles", new Map(state.toolToggles).set(partId, !expanded))
-    },
-
-    /** Remember the command of a shell turn (its assistant message id) for the transcript. */
-    rememberShell(messageId: string, command: string): void {
-      if (!messageId) return
-      set("shellCommands", new Map(state.shellCommands).set(messageId, command))
-    },
-    /** The shell turn now running (or `undefined` once it returned). */
-    setPendingShell(command: string | undefined): void { set("pendingShell", command) },
-
-    /** Remember the `/name args` display text of a command turn, by its user message id. */
-    rememberCommand(messageId: string, text: string): void {
-      if (!messageId) return
-      set("commandDisplay", new Map(state.commandDisplay).set(messageId, text))
-    },
-
-    setTodos(items: TodoItem[]): void { set("todos", items) },
-    setStatusText(text: string): void { set("statusText", text) },
-
-    /** The workspace's `GetVcsStatus` (branch and change counts); `undefined` when unknown or not a repository. */
-    setVcs(vcs: VcsStatus | undefined): void {
-      const branch = vcs?.branch ?? ""
-      if (branch !== state.gitBranch) set("gitBranch", branch)
-      if (JSON.stringify(vcs) !== JSON.stringify(state.vcs)) set("vcs", vcs)
-    },
-    /** The session event stream's connection state (status bar). */
-    setConnected(value: boolean): void {
-      if (value !== state.connected) set("connected", value)
-    },
-    /** Entered or left the stopped state (app/reconnect.ts `onStopped`). */
-    setBackendStopped(value: boolean): void {
-      if (value !== state.backendStopped) set("backendStopped", value)
-    },
-
-    /**
-     * A prompt or shell turn was sent: show the transcript (leaving `/status`,
-     * `/models`, … so its reply is visible) and jump to its newest line.
-     */
-    followTranscript(): void {
-      batch(() => {
-        set("view", "chat")
-        set("followTick", state.followTick + 1)
-      })
-    },
-
-    /** A prompt is being admitted: the session counts as running from now on. */
-    beginTurn(): void {
-      batch(() => {
-        set("running", true)
-        set("turnId", "")
-        set("turnStartedAt", Date.now())
-      })
-    },
-
-    /** Record the admitted turn id (the user message id); used by /cancel and turn-end matching. */
-    setTurn(id: string): void { set("turnId", id) },
-
-    /** The turn ended (final assistant `messageFinished`) or was never admitted. */
-    endTurn(): void {
-      batch(() => {
-        set("running", false)
-        set("turnId", "")
-        set("turnStartedAt", undefined)
-      })
-    },
-
-    /** Open, update, or (`undefined`) close the Provider View. */
-    setProviderView(view: ProviderViewState | undefined): void { set("providerView", view) },
-    /** A catalog refresh (`GET /v2/providers`, `GET /v2/models`) without the rest of `applyCatalog`. */
-    setProviderCatalog(providers: ProviderSummary[], models: ModelSummary[]): void {
-      batch(() => {
-        set("providers", providers)
-        set("models", models)
-      })
-    },
-
-    /** Open, update, or (`undefined`) close the Diff View (`/diff`). */
-    setDiffView(view: DiffViewState | undefined): void { set("diffView", view) },
-
-    /** Open, update, or (`undefined`) close the Bundles View. */
-    setBundlesView(view: BundleViewState | undefined): void { set("bundlesView", view) },
-    setBundles(rows: BundleSummary[]): void { set("bundles", rows) },
-    /** Open, update, or (`undefined`) close the MCP View (`/mcp`). */
-    setMcpView(view: McpViewState | undefined): void { set("mcpView", view) },
-    setMcpServers(servers: McpServerStatus[]): void { set("mcpServers", servers) },
-
-    /** `ListCommands` rows (the command menu's backend entries, `/skill:*` included), re-read alone by `/reload-commands` and an unknown command. */
-    setBackendCommands(commands: CommandSummary[]): void { set("backendCommands", commands) },
-    /** `ListCommandsResponse.diagnostics`: command files the catalog skipped (the startup list's `[Slash commands]` problems). */
-    setCommandDiagnostics(diagnostics: CatalogDiagnostic[]): void { set("commandDiagnostics", diagnostics) },
-    /** `ListSkills` rows and diagnostics (the startup list's `[Skills]`, `/skills`), re-read by `/reload-skills` and the Skills view. */
-    setSkills(listing: SkillListing): void {
-      batch(() => {
-        set("skills", listing.skills)
-        set("skillDiagnostics", listing.diagnostics)
-      })
-    },
-    /** Open, update, or (`undefined`) close the Skills view (`/skills`). */
-    setSkillsView(view: SkillsViewState | undefined): void { set("skillsView", view) },
-
-    /** Open, update, or (`undefined`) close the Saved Rules view (`/rules`). */
-    setRulesView(view: RulesViewState | undefined): void { set("rulesView", view) },
-    setSavedRules(rules: SavedRule[]): void { set("savedRules", rules) },
-
-    /** Open, update, or (`undefined`) close the Agents view (`/agent`). */
-    setAgentsView(view: AgentsViewState | undefined): void { set("agentsView", view) },
-    setAgentModelRows(rows: AgentModelState[]): void { set("agentModelRows", rows) },
-
-    /** `ListProjects` rows (after a `projectsUpdated` frame or a Project write); a successful read clears `projectsError`. */
-    setProjects(rows: ProjectInfo[]): void { set("projects", rows); set("projectsError", undefined) },
-    setProjectsError(error: string): void { set("projectsError", error) },
-    /** The Project new sessions go to; `undefined` = none chosen. */
-    setActiveProject(id: string | undefined): void {
-      if (id !== state.activeProjectId) set("activeProjectId", id)
-    },
-    setRemote(value: boolean): void { set("remote", value) },
-
-    setProjectsSidebar(mode: SidebarMode): void { set("projectsSidebar", mode) },
-    toggleProjectsSidebar(): void { set("projectsSidebar", toggledProjectsSidebar(state.projectsSidebar, state.columns)) },
-    setProjectsFocus(focus: boolean): void {
-      const leaves = paneLeaves(state.paneLayout.root)
-      const active = leaves.find((pane) => pane.id === state.paneLayout.active)
-      const target = focus ? leaves.find((pane) => pane.kind === "projects")
-        : active?.kind === "projects" ? leaves.find((pane) => pane.kind === "composer") : undefined
-      if (target) set("paneLayout", { ...state.paneLayout, active: target.id })
-    },
-    setExtensionOverlay(extension: string | undefined): void { set("extensionOverlay", extension) },
-    setSessionsPickerAllProjects(value: boolean): void { set("sessionsPickerAllProjects", value) },
-
-    completionContext(): CompletionContext {
-      return {
-        panes: paneLeaves(state.paneLayout.root).map(({ id, kind }) => ({ id, kind })),
-        layoutContainers: paneNodes(state.paneLayout.root).flatMap((node) => node.type === "pane" ? [] : [{ id: node.id, children: node.children.map((child) => child.node.id), removable: paneLeaves(node).every((pane) => pane.kind !== "conversation" && pane.kind !== "composer") }]),
-        backendCommands: state.backendCommands.map((command) => command.name),
-        models: state.models.map((model) => model.id),
-        sessions: state.sessions.map((session) => ({ id: session.id, title: session.title })),
-        interactions: state.interactions.map((interaction) => interaction.id),
-        agents: state.agents.map((agent) => agent.name),
-        apiOperations: apiOperationNames,
-        permissionModes: modeCycle(state.permissionModes),
-        webTab: state.webTab,
-      }
-    },
+    isProjectedFinished: (id: string) => finishedMessages().has(id), markLiveLost: () => fold.markLiveLost(),
+    enqueue: (text: string, session: string, shell = false, attachments?: PromptAttachment[]): QueuedPrompt => { const item: QueuedPrompt = { id: ++queueIds, session, text, ...(shell ? { shell: true } : {}), ...(attachments?.length ? { attachments } : {}), state: "queued" }; set("queued", [...state.queued, item]); return item },
+    setQueuedState: (id: number, v: QueuedPrompt["state"]) => set("queued", state.queued.map((i) => i.id === id ? { ...i, state: v } : i)),
+    dequeue: (id: number) => set("queued", state.queued.filter((i) => i.id !== id)),
+    setInteractions: (rows: Interaction[]) => set("interactions", mergeInteractions(rows, liveAsks, answered)),
+    resolveInteraction: (id: string) => { answered.add(id); dropAsk(id) }, unresolveInteraction: (id: string) => { answered.delete(id) },
+    promptIndex: (id: string) => state.promptSelection?.id === id ? state.promptSelection.index : 0,
+    setPaneLayout: (l: PaneLayout) => set("paneLayout", normalizePaneFocus(l)), addTranscriptNotice: (text: string) => addNotice(text, `notice-${++noticeIds}`),
+    toggleSidebar: () => set("sidebar", toggledSidebar(state.sidebar, state.columns)), toggleProjectsSidebar: () => set("projectsSidebar", toggledProjectsSidebar(state.projectsSidebar, state.columns)),
+    setVim: (on: boolean) => batch(() => { set("vim", on); set("vimMode", "insert"); set("vimPending", "") }), setVimMode: (mode: VimMode, pending = "") => batch(() => { set("vimMode", mode); set("vimPending", pending) }),
+    setFocused: (f: boolean) => { set("focused", f); if (f) set("unseenOutcome", undefined) },
+    setThinking: (v: boolean) => batch(() => { set("thinking", v); set("reasoningToggles", new Map()) }), toggleReasoning: (id: string) => set("reasoningToggles", new Map(state.reasoningToggles).set(id, !(state.reasoningToggles.get(id) ?? state.thinking))),
+    setTools: (v: boolean) => batch(() => { set("tools", v); set("toolToggles", new Map()) }), toggleTool: (id: string, exp: boolean) => set("toolToggles", new Map(state.toolToggles).set(id, !exp)),
+    rememberShell: (id: string, cmd: string) => { if (id) set("shellCommands", new Map(state.shellCommands).set(id, cmd)) }, rememberCommand: (id: string, text: string) => { if (id) set("commandDisplay", new Map(state.commandDisplay).set(id, text)) },
+    setVcs: (v: VcsStatus | undefined) => { if ((v?.branch ?? "") !== state.gitBranch) set("gitBranch", v?.branch ?? ""); if (JSON.stringify(v) !== JSON.stringify(state.vcs)) set("vcs", v) },
+    followTranscript: () => batch(() => { set("view", "chat"); set("followTick", state.followTick + 1) }),
+    beginTurn: () => batch(() => { set("running", true); set("turnId", ""); set("turnStartedAt", Date.now()) }), endTurn: () => batch(() => { set("running", false); set("turnId", ""); set("turnStartedAt", undefined) }),
+    setProviderCatalog: (p: ProviderSummary[], m: ModelSummary[]) => batch(() => { set("providers", p); set("models", m) }), setSkills: (l: SkillListing) => batch(() => { set("skills", l.skills); set("skillDiagnostics", l.diagnostics) }),
+    setProjects: (v: ProjectInfo[]) => { set("projects", v); set("projectsError", undefined) },
+    setProjectsFocus: (focus: boolean) => { const ls = paneLeaves(state.paneLayout.root), act = ls.find((p) => p.id === state.paneLayout.active), target = focus ? ls.find((p) => p.kind === "projects") : act?.kind === "projects" ? ls.find((p) => p.kind === "composer") : undefined; if (target) set("paneLayout", { ...state.paneLayout, active: target.id }) },
+    completionContext: (): CompletionContext => ({ panes: paneLeaves(state.paneLayout.root).map(({ id, kind }) => ({ id, kind })), layoutContainers: paneNodes(state.paneLayout.root).flatMap((n) => n.type === "pane" ? [] : [{ id: n.id, children: n.children.map((c) => c.node.id), removable: paneLeaves(n).every((p) => p.kind !== "conversation" && p.kind !== "composer") }]), backendCommands: state.backendCommands.map((c) => c.name), models: state.models.map((m) => m.id), sessions: state.sessions.map((s) => ({ id: s.id, title: s.title })), interactions: state.interactions.map((i) => i.id), agents: state.agents.map((a) => a.name), apiOperations: apiOperationNames, permissionModes: modeCycle(state.permissionModes), webTab: state.webTab }),
   }
 }
-
 export type AppStore = ReturnType<typeof createAppStore>
