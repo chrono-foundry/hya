@@ -5,7 +5,7 @@ import { resolve } from "node:path"
 import { HttpError, HyaClient, type StreamFrame } from "./client"
 import { isJson, type JsonValue } from "./extensions/wire"
 import catalog from "./operations.json"
-import { packageRoot } from "./packageRoot"
+import { isBundled, packageRoot } from "./packageRoot"
 
 export interface GrpcOperation { service: string; method: string; request: Record<string, unknown>; streaming: boolean }
 export interface GrpcWire { unary(s: string, m: string, r: Record<string, unknown>, sig?: AbortSignal): Promise<unknown>; stream(s: string, m: string, r: Record<string, unknown>, onFrame: (f: StreamFrame) => void | Promise<void>, sig: AbortSignal, onOpen?: () => void | Promise<void>): Promise<void>; close(): void }
@@ -33,11 +33,15 @@ export function resolveGrpcOperation(method: string, path: string, body: unknown
   return { service: hit.r.service, method: hit.r.rpcMethod, request, streaming: hit.r.streaming }
 }
 
-const protoRoot = () => { for (const rel of ["dist/proto", "proto", "../../proto"]) { const p = resolve(packageRoot, rel); if (existsSync(resolve(p, "hya/v2"))) return p }; throw new Error(`hya/v2 proto directory not found relative to ${packageRoot}`) }
+export const resolveProtoRoot = (root = packageRoot, bundled = isBundled) => {
+  const order = bundled ? ["dist/proto", "proto", "../../proto"] : ["../../proto", "proto", "dist/proto"]
+  for (const rel of order) { const p = resolve(root, rel); if (existsSync(resolve(p, "hya/v2"))) return p }
+  throw new Error(`hya/v2 proto directory not found relative to ${root}`)
+}
 
 class NativeGrpcWire implements GrpcWire {
   private readonly client: grpc.Client; private readonly defs: protoLoader.PackageDefinition
-  constructor(endpoint: string) { const root = protoRoot(), dir = resolve(root, "hya/v2"); this.defs = protoLoader.loadSync(readdirSync(dir).filter((n) => n.endsWith(".proto")).map((n) => resolve(dir, n)), { includeDirs: [root], keepCase: false, longs: String, enums: String, defaults: false }); this.client = new grpc.Client(endpoint, grpc.credentials.createInsecure()) }
+  constructor(endpoint: string) { const root = resolveProtoRoot(), dir = resolve(root, "hya/v2"); this.defs = protoLoader.loadSync(readdirSync(dir).filter((n) => n.endsWith(".proto")).map((n) => resolve(dir, n)), { includeDirs: [root], keepCase: false, longs: String, enums: String, defaults: false }); this.client = new grpc.Client(endpoint, grpc.credentials.createInsecure()) }
   private method(s: string, n: string): WireMethod { const m = (this.defs[`hya.v2.${s}`] as Record<string, WireMethod> | undefined)?.[n]; if (!m) throw new Error(`Unknown hya.v2 gRPC method ${s}.${n}`); return m }
   unary(s: string, n: string, req: Record<string, unknown>, sig?: AbortSignal): Promise<unknown> {
     const m = this.method(s, n); if (m.requestStream || m.responseStream) throw new Error(`${s}.${n} streams; use a live client`)

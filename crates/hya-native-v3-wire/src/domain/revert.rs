@@ -5,10 +5,26 @@ use serde::{Deserialize, Serialize};
 use crate::domain::ids::{MessageId, ToolCallId};
 use crate::domain::projection::MessageProjection;
 
-pub_enum! {
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case")]
-    FileState { Absent, Stored { hash: String, size: u64 }, Omitted { size: u64, reason: String } };
+/// State of one file at a point in time, as recorded for revert.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileState {
+    /// Path did not exist.
+    Absent,
+    /// Regular file stored as a session blob.
+    Stored {
+        /// Lowercase hex `sha256` blob key.
+        hash: String,
+        /// Content length in bytes.
+        size: u64,
+    },
+    /// Content was not kept and cannot be restored.
+    Omitted {
+        /// File size in bytes when known.
+        size: u64,
+        /// Omission reason.
+        reason: String,
+    },
 }
 
 impl FileState {

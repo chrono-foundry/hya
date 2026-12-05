@@ -84,9 +84,19 @@ pub fn same_model_id(a: &ModelRef, b: &ModelRef) -> bool {
     bare_model_id(a) == bare_model_id(b)
 }
 
-pub_enum! {
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    ReasoningReplayPolicy { None, ProviderData, SignedCurrentTurn, ReasoningContent, GoogleThought };
+/// Which reasoning parts a route replays into its next request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReasoningReplayPolicy {
+    /// Omit reasoning parts.
+    None,
+    /// Send only provider-native reasoning payloads.
+    ProviderData,
+    /// Send signed current-turn reasoning text and metadata.
+    SignedCurrentTurn,
+    /// Send `reasoning_content` text on every turn.
+    ReasoningContent,
+    /// Replay Google Gemini thought parts and thought signatures.
+    GoogleThought,
 }
 
 /// Whether `text` is an ephemeral harness notice rendered as a trailing `Message::User`.

@@ -11,18 +11,29 @@ version-reference = "hya"
 workspace = true
 
 [features]
-# The generated tonic clients (`hya_api::v2::*_client`).
-client = ["tonic/channel"]
+# The generated tonic clients (`hya_api::v2::*_client`) and HTTP/SSE SDK (`hya_api::sdk`).
+client = [
+    "tonic/channel",
+    "dep:eventsource-stream",
+    "dep:futures",
+    "dep:reqwest",
+    "dep:serde_json",
+]
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+required-features = ["client"]
 
 [dependencies]
 base64 = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
-eventsource-stream = { workspace = true }
-futures = { workspace = true }
+eventsource-stream = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
 prost = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tonic = { workspace = true }
 
@@ -33,5 +44,6 @@ http-body-util = { workspace = true }
 hya-backend = { workspace = true }
 hya-e2e = { path = "../hya-e2e" }
 hya-native-v3-wire = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }

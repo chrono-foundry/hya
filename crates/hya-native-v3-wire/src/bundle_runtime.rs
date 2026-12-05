@@ -552,86 +552,85 @@ pub unsafe fn enter_managed(
     output: *mut BundleTable,
     configure: impl FnOnce() -> (Config, Option<Callbacks>),
 ) -> StatusCode {
-    unsafe {
-        let Some((h, o)) = host.as_ref().zip(output.as_ref()) else {
-            return STATUS_FAILED_PRECONDITION;
+    if host.is_null()
+        || output.is_null()
+        || unsafe { (*host).abi_major } != ABI_MAJOR
+        || (unsafe { (*host).struct_size } as usize) < HOST_TABLE_V3_0_SIZE
+        || (unsafe { (*output).struct_size } as usize) < BUNDLE_TABLE_V3_0_SIZE
+    {
+        return STATUS_FAILED_PRECONDITION;
+    }
+    let Some(call_host) = (unsafe { (*host).call }) else {
+        return STATUS_FAILED_PRECONDITION;
+    };
+    let hsz = unsafe { (*host).struct_size } as usize;
+    let osz = unsafe { (*output).struct_size } as usize;
+    let log = unsafe { (*host).log };
+    let has_cnt =
+        hsz >= core::mem::offset_of!(HostTable, cancel_call) + size_of::<Option<CancelCallFn>>();
+    let counted = has_cnt
+        .then(|| unsafe { ((*host).invoke, (*host).grant, (*host).cancel_call) })
+        .and_then(|(i, g, c)| i.zip(g).zip(c).map(|((i, g), c)| (i, g, c)));
+    let host = Host {
+        counted,
+        ctx: unsafe { (*host).ctx },
+        call: call_host,
+        cancel: unsafe { (*host).cancel },
+        release: unsafe { (*host).release_batch_buf },
+        alloc: unsafe { (*host).alloc_batch_buf },
+        bundle_id,
+    };
+    let res = contain(bundle_id, || {
+        let (cfg, callbacks) = configure();
+        let managed = callbacks.is_some();
+        let w = if cfg.concurrency == Concurrency::Concurrent {
+            2
+        } else {
+            1
         };
-        let (hsz, osz) = (h.struct_size as usize, o.struct_size as usize);
-        if h.abi_major != ABI_MAJOR || hsz < HOST_TABLE_V3_0_SIZE || osz < BUNDLE_TABLE_V3_0_SIZE {
-            return STATUS_FAILED_PRECONDITION;
-        }
-        let Some(call_host) = h.call else {
-            return STATUS_FAILED_PRECONDITION;
+        let rt = Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(w)
+            .max_blocking_threads(w)
+            .thread_name(format!("hya-v3:{bundle_id}"))
+            .build()
+            .map_err(|e| format!("start executor for {bundle_id}: {e}"))?;
+        let b = Box::new(Bundle {
+            host,
+            log,
+            runtime: Some(rt),
+            active: Arc::default(),
+            dispatch: Some(cfg.dispatch.into()),
+            callbacks,
+        });
+        let size = osz.min(size_of::<BundleTable>());
+        let slot = size_of::<Option<FinishFn>>();
+        let written = BUNDLE_TABLE_V3_0_SIZE + (size - BUNDLE_TABLE_V3_0_SIZE) / slot * slot;
+        let tbl = BundleTable {
+            abi_major: ABI_MAJOR,
+            struct_size: size as u32,
+            ctx: Box::into_raw(b).cast(),
+            bootstrap_encoding: cfg.bootstrap_encoding,
+            call: Some(call),
+            cancel: Some(cancel),
+            conduit_notify: managed.then_some(conduit_notify),
+            grant: Some(grant),
+            release_handles: managed.then_some(release_handles),
+            finish: Some(finish),
+            invoke: Some(invoke),
+            cancel_call: Some(cancel),
         };
-        let has_cnt = hsz
-            >= core::mem::offset_of!(HostTable, cancel_call) + size_of::<Option<CancelCallFn>>();
-        let counted = has_cnt
-            .then(|| {
-                h.invoke
-                    .zip(h.grant)
-                    .zip(h.cancel_call)
-                    .map(|((i, g), c)| (i, g, c))
-            })
-            .flatten();
-        let host = Host {
-            counted,
-            ctx: h.ctx,
-            call: call_host,
-            cancel: h.cancel,
-            release: h.release_batch_buf,
-            alloc: h.alloc_batch_buf,
-            bundle_id,
-        };
-        let res = contain(bundle_id, || {
-            let (cfg, callbacks) = configure();
-            let managed = callbacks.is_some();
-            let w = if cfg.concurrency == Concurrency::Concurrent {
-                2
-            } else {
-                1
-            };
-            let rt = Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(w)
-                .max_blocking_threads(w)
-                .thread_name(format!("hya-v3:{bundle_id}"))
-                .build()
-                .map_err(|e| format!("start executor for {bundle_id}: {e}"))?;
-            let b = Box::new(Bundle {
-                host,
-                log: h.log,
-                runtime: Some(rt),
-                active: Arc::default(),
-                dispatch: Some(cfg.dispatch.into()),
-                callbacks,
-            });
-            let size = osz.min(size_of::<BundleTable>());
-            let slot = size_of::<Option<FinishFn>>();
-            let written = BUNDLE_TABLE_V3_0_SIZE + (size - BUNDLE_TABLE_V3_0_SIZE) / slot * slot;
-            let tbl = BundleTable {
-                abi_major: ABI_MAJOR,
-                struct_size: size as u32,
-                ctx: Box::into_raw(b).cast(),
-                bootstrap_encoding: cfg.bootstrap_encoding,
-                call: Some(call),
-                cancel: Some(cancel),
-                conduit_notify: managed.then_some(conduit_notify),
-                grant: Some(grant),
-                release_handles: managed.then_some(release_handles),
-                finish: Some(finish),
-                invoke: Some(invoke),
-                cancel_call: Some(cancel),
-            };
+        unsafe {
             ptr::copy_nonoverlapping((&raw const tbl).cast::<u8>(), output.cast(), written);
-            Ok(())
-        })
-        .and_then(|r| r);
-        match res {
-            Ok(()) => STATUS_OK,
-            Err(m) => {
-                host.log_panic(&m, h.log);
-                STATUS_INTERNAL
-            }
+        }
+        Ok(())
+    })
+    .and_then(|r| r);
+    match res {
+        Ok(()) => STATUS_OK,
+        Err(m) => {
+            host.log_panic(&m, log);
+            STATUS_INTERNAL
         }
     }
 }
@@ -664,7 +663,7 @@ unsafe fn admit(
         }
         let h = header.read();
         let id = h.call_id;
-        let _slabs = SlabGuard(h.attachments, b.host);
+        let mut slabs = Some(SlabGuard(h.attachments, b.host));
         let res = contain(b.host.bundle_id, || {
             let (Some(disp), Some(rt)) = (&b.dispatch, &b.runtime) else {
                 return Err(Response::status(STATUS_FAILED_PRECONDITION));
@@ -699,6 +698,8 @@ unsafe fn admit(
                     return Err(Response::status(STATUS_INVALID_ARGUMENT));
                 }
             };
+            // Release incoming host slabs before spawning or completing.
+            drop(slabs.take());
             let context = Context {
                 encoding: h.encoding,
                 deadline_mono_ns: h.deadline_mono_ns,
@@ -714,16 +715,19 @@ unsafe fn admit(
                     .is_some_and(|c| c.transfer_response_slabs),
             );
             rt.spawn(async move {
-                let req = Request {
-                    interface: h.interface_id,
-                    method: h.method_id,
-                    context,
-                    payload,
-                    attachments,
-                    host,
-                    call: &call,
+                let work = async {
+                    let req = Request {
+                        interface: h.interface_id,
+                        method: h.method_id,
+                        context,
+                        payload,
+                        attachments,
+                        host,
+                        call: &call,
+                    };
+                    disp(req).await
                 };
-                let resp = contain_future(host.bundle_id, disp(req))
+                let resp = contain_future(host.bundle_id, work)
                     .await
                     .unwrap_or_else(Response::internal);
                 lock(&active).remove(&id);
@@ -732,6 +736,8 @@ unsafe fn admit(
             Ok(())
         })
         .unwrap_or_else(|m| Err(Response::internal(m)));
+        // On early return or panic, release incoming slabs before invoking `complete`.
+        drop(slabs);
         if let Err(resp) = res {
             cb.complete(id, resp, None);
         }

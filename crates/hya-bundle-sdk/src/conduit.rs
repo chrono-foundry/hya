@@ -151,11 +151,39 @@ unsafe impl Sync for Conduits {}
 
 impl Conduits {
     pub(crate) unsafe fn from_host(host: *const HostTable) -> Self {
-        let mut tbl = MaybeUninit::<HostTable>::zeroed();
-        let n = (unsafe { (*host).struct_size } as usize).min(size_of::<HostTable>());
-        // SAFETY: `host` exposes a valid `struct_size`-byte prefix; zeroed tail slots are `None`.
-        unsafe { ptr::copy_nonoverlapping(host.cast::<u8>(), tbl.as_mut_ptr().cast(), n) };
-        Self(unsafe { tbl.assume_init() }, Mutex::default())
+        let sz = unsafe { (*host).struct_size } as usize;
+        macro_rules! slot {
+            ($n:ident, $t:ty) => {
+                if sz >= core::mem::offset_of!(HostTable, $n) + size_of::<Option<$t>>() {
+                    unsafe { (*host).$n }
+                } else {
+                    None
+                }
+            };
+        }
+        let tbl = HostTable {
+            abi_major: unsafe { (*host).abi_major },
+            struct_size: sz as u32,
+            ctx: unsafe { (*host).ctx },
+            call: slot!(call, CallFn),
+            cancel: slot!(cancel, CancelFn),
+            alloc_batch_buf: slot!(alloc_batch_buf, AllocBatchBufFn),
+            release_batch_buf: slot!(release_batch_buf, ReleaseBatchBufFn),
+            conduit_open: slot!(conduit_open, ConduitOpenFn),
+            conduit_push: slot!(conduit_push, ConduitPushFn),
+            conduit_drain: slot!(conduit_drain, ConduitDrainFn),
+            conduit_close: slot!(conduit_close, ConduitCloseFn),
+            log: slot!(log, LogFn),
+            grant: slot!(grant, GrantFn),
+            release_handles: slot!(release_handles, ReleaseHandlesFn),
+            release_batch_bufs: slot!(release_batch_bufs, ReleaseHandlesFn),
+            invoke: slot!(invoke, InvokeFn),
+            cancel_call: slot!(cancel_call, CancelCallFn),
+            conduit_open_batch: slot!(conduit_open_batch, ConduitOpenBatchFn),
+            conduit_push_batch: slot!(conduit_push_batch, ConduitPushBatchFn),
+            conduit_drain_batch: slot!(conduit_drain_batch, ConduitDrainBatchFn),
+        };
+        Self(tbl, Mutex::default())
     }
     pub(crate) fn release_handles(&self, ids: &[u64]) {
         if let Some(f) = self.0.release_handles {

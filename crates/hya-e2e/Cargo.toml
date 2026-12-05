@@ -17,7 +17,7 @@ workspace = true
 async-trait = { workspace = true }
 axum = { workspace = true }
 futures = { workspace = true }
-hya-api = { path = "../hya-api" }
+hya-api = { path = "../hya-api", features = ["client"] }
 hya-backend = { workspace = true }
 hya-native-v3-wire = { workspace = true }
 libc = { workspace = true }

@@ -7,10 +7,15 @@ use serde::{
 
 use super::effects::EffectClass;
 
-pub_enum! {
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-    #[serde(rename_all = "snake_case")]
-    HookMode { Observe, #[default] Intercept };
+/// Whether the host awaits a tool hook's outcome.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookMode {
+    /// Deliver telemetry asynchronously.
+    Observe,
+    /// Await the hook and apply its outcome.
+    #[default]
+    Intercept,
 }
 
 /// Compiled conjunction of tool name, effect, and metadata selectors.

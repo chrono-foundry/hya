@@ -2,11 +2,32 @@
 
 use serde::{Deserialize, Serialize};
 
-pub_enum! {
-    #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
-    EffectClass { ReadOnly, WorkspaceWrite, ProcessExec, NetworkExternal, SessionControl, Irreversible };
-    #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
-    Exclusivity { Concurrent, Exclusive };
+/// Semantic class of a call's effects.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectClass {
+    /// Reads without mutating workspace or session state.
+    ReadOnly,
+    /// Writes files in the workspace.
+    WorkspaceWrite,
+    /// Runs a program with effects beyond the workspace.
+    ProcessExec,
+    /// Communicates with an external service.
+    NetworkExternal,
+    /// Changes session or turn state.
+    SessionControl,
+    /// Performs an irreversible change.
+    Irreversible,
+}
+
+/// Whether a call may overlap other calls with disjoint effects.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exclusivity {
+    /// May overlap compatible calls.
+    Concurrent,
+    /// Requires exclusive execution.
+    Exclusive,
 }
 
 pub_struct! {

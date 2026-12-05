@@ -86,7 +86,7 @@ for milestone acceptance.
 Run the Linux release probe serially from the repository root:
 
 ```sh
-CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-engine --lib \
+CARGO_TARGET_DIR="$PWD/target" cargo test --release -p hya-backend --lib \
   round_emit_cpu_at_5000_tokens_per_second -- --ignored --nocapture --test-threads=1
 ```
 

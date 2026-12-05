@@ -195,15 +195,15 @@ PERF_MODE=timing PERF_REPS=5 PERF_N=16,64,256,1024,2560 PERF_DIR=$P/scratch/e1 $
 # E7 (bash in a git workdir) + process count
 $P/tools/run_e7.sh        # uses $P/bin/engine-it-v2; or: PERF_TOOL=bash PERF_GITDIR=$PWD PERF_N=16 PERF_REPS=5 ... perf_fanout
 # E2a / E2b
-PERF_C=1,32,1000 PERF_REPS=5 PERF_SECS=5 PERF_DIR=$P/scratch/e2 $N cargo test --release -p hya-store --test it perf_writer_closed -- --ignored --nocapture
-PERF_RATE=20000 PERF_SECS=10 PERF_DIR=$P/scratch/e2 $N cargo test --release -p hya-store --test it perf_writer_overload -- --ignored --nocapture
+PERF_C=1,32,1000 PERF_REPS=5 PERF_SECS=5 PERF_DIR=$P/scratch/e2 $N cargo test --release -p hya-backend --test it perf_writer_closed -- --ignored --nocapture
+PERF_RATE=20000 PERF_SECS=10 PERF_DIR=$P/scratch/e2 $N cargo test --release -p hya-backend --test it perf_writer_overload -- --ignored --nocapture
 # E3 (first run builds $P/scratch/e3/e3.db from the copied logs in $P/scratch/srcdb)
-PERF_SRC=$P/scratch/srcdb PERF_DIR=$P/scratch/e3 PERF_REPS=5 PERF_PASSES=3 $N cargo test --release -p hya-store --test it perf_projection_cache -- --ignored --nocapture
+PERF_SRC=$P/scratch/srcdb PERF_DIR=$P/scratch/e3 PERF_REPS=5 PERF_PASSES=3 $N cargo test --release -p hya-backend --test it perf_projection_cache -- --ignored --nocapture
 # E4
 python3 -I $P/tools/gen_ctx.py $P/scratch/srcdb/db4.db $P/scratch/e4
 PERF_CTX=$P/scratch/e4 $N cargo test --release -p hya-backend --test perf_request -- --ignored --nocapture
 # E5
-$N cargo test --release -p hya-provider --test it perf_ -- --ignored --nocapture --test-threads=1
+$N cargo test --release -p hya-backend --test it perf_ -- --ignored --nocapture --test-threads=1
 # E6
 PERF_SUBS=1,10,100,1000 PERF_EVENTS=50000 $N cargo test --release -p hya-backend --lib events_perf -- --ignored --nocapture
 # tables

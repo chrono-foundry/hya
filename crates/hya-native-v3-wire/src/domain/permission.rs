@@ -4,22 +4,56 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::{ProjectId, SessionId, ToolCallId};
 
-pub_enum! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    PermissionSource { User, Mode, Rule };
+/// Source of permission authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionSource {
+    /// User approval.
+    User,
+    /// Active permission mode.
+    Mode,
+    /// Configured permission rule.
+    Rule,
+}
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    PermissionGrantScope { Call, Step, Turn, Session, Always };
+/// Grant lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionGrantScope {
+    /// One invocation.
+    Call,
+    /// One tool step.
+    Step,
+    /// One assistant turn.
+    Turn,
+    /// Issuing session.
+    Session,
+    /// Remembered rule.
+    Always,
+}
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    PermissionOutcome { Allowed, Denied, Pending };
+/// Permission decision recorded for an invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionOutcome {
+    /// Permitted.
+    Allowed,
+    /// Refused.
+    Denied,
+    /// Waiting on approval.
+    Pending,
+}
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    PermissionRevocation { Revoked, Exhausted, Expired };
+/// Why a grant left the active projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionRevocation {
+    /// Explicitly revoked.
+    Revoked,
+    /// Budget exhausted.
+    Exhausted,
+    /// Temporary grant expired.
+    Expired,
 }
 
 pub_struct! {

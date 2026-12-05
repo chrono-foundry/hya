@@ -25,13 +25,13 @@ binary if needed. Capture stdout separately for each run.
 | Experiment | Command |
 | --- | --- |
 | E1 tool fan-out | `cargo test --release -p hya-backend --test it perf_fanout -- --ignored --nocapture` |
-| E2a closed-loop SQLite writer | `cargo test --release -p hya-store --test it perf_writer_closed -- --ignored --nocapture` |
-| E2b SQLite writer overload | `cargo test --release -p hya-store --test it perf_writer_overload -- --ignored --nocapture` |
-| E3 round-robin projection reads | `cargo test --release -p hya-store --test it perf_projection_cache -- --ignored --nocapture` |
+| E2a closed-loop SQLite writer | `cargo test --release -p hya-backend --test it perf_writer_closed -- --ignored --nocapture` |
+| E2b SQLite writer overload | `cargo test --release -p hya-backend --test it perf_writer_overload -- --ignored --nocapture` |
+| E3 round-robin projection reads | `cargo test --release -p hya-backend --test it perf_projection_cache -- --ignored --nocapture` |
 | E4 cold request preparation | `cargo test --release -p hya-backend --test perf_request perf_request_passes -- --ignored --nocapture` |
 | E4 warm request preparation | `cargo test --release -p hya-backend --test perf_request perf_request_incremental_passes -- --ignored --nocapture` |
-| E5a SSE frame decoder | `cargo test --release -p hya-provider --test it perf_decoder_per_frame -- --ignored --nocapture --test-threads=1` |
-| E5b SSE loopback transport | `cargo test --release -p hya-provider --test it perf_sse_loopback -- --ignored --nocapture --test-threads=1` |
+| E5a SSE frame decoder | `cargo test --release -p hya-backend --test it perf_decoder_per_frame -- --ignored --nocapture --test-threads=1` |
+| E5b SSE loopback transport | `cargo test --release -p hya-backend --test it perf_sse_loopback -- --ignored --nocapture --test-threads=1` |
 | E6 event hub | `cargo test --release -p hya-backend --lib hub_cost_per_event -- --ignored --nocapture` |
 | E7 Git capture | `PERF_TOOL=bash cargo test --release -p hya-backend --test it perf_fanout -- --ignored --nocapture` |
 
@@ -133,7 +133,7 @@ reproduction commands and five measured samples per scenario.
 Run the five-sample release fixture serially from a checkout.
 
 ```sh
-CARGO_TARGET_DIR="$PWD/target" cargo test --locked --release -p hya-store \
+CARGO_TARGET_DIR="$PWD/target" cargo test --locked --release -p hya-backend \
   --lib read_in_code_writer_fanout -- --ignored --nocapture --test-threads=1
 ```
 

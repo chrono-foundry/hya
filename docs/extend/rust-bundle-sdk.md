@@ -95,7 +95,7 @@ CARGO_TARGET_DIR="$PWD/target" cargo +1.91.0 build --locked -p hya-bundle-sdk --
 CARGO_TARGET_DIR="$PWD/target" cargo run --locked -p hya-backend \
   --bin hya-abi-v3-conformance -- target/debug/examples/libnative_v3.so
 HYA_V3_CONFORMANCE_LIBRARY="$PWD/target/debug/examples/libnative_v3.so" \
-  CARGO_TARGET_DIR="$PWD/target" cargo test --locked -p hya-tool-loader \
+  CARGO_TARGET_DIR="$PWD/target" cargo test --locked -p hya-backend \
   --lib sdk_example_uses_real_tool_conduit -- --ignored
 ```
 

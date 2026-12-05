@@ -337,7 +337,7 @@ async fn warm_read_only_projection_observes_another_process() {
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "runtime_connect::warm_read_only_projection_observes_another_process",
+            "store::runtime_connect::warm_read_only_projection_observes_another_process",
         ])
         .env(DB, &db)
         .env(SESSION, session.to_string())

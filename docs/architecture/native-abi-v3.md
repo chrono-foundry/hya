@@ -549,7 +549,7 @@ The [Native ABI v3 conformance kit](../extend/native-v3-kit.md) packages the C
 header, protobuf schemas, reference C fixture, and target runner. The
 standalone runner and `hya bundle verify --conformance <CDYLIB>` share the
 same supervised probes. Run the workspace fixtures and fault cases with
-`cargo test -p hya-tool-loader -p hya-backend`.
+`cargo test -p hya-backend`.
 
 ## 3. Interface contract overview
 

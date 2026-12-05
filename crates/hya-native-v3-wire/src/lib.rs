@@ -28,26 +28,6 @@ macro_rules! str_enum {
     )*};
 }
 
-macro_rules! pub_enum {
-    ($($(#[$meta:meta])* $name:ident { $($body:tt)* };)*) => {$(
-        pub_enum!(@acc [$(#[$meta])*] $name [] $($body)*);
-    )*};
-    (@acc [$(#[$meta:meta])*] $name:ident [$($out:tt)*]) => {
-        #[doc = concat!("Enum `", stringify!($name), "`.")]
-        $(#[$meta])*
-        pub enum $name { $($out)* }
-    };
-    (@acc [$(#[$meta:meta])*] $name:ident [$($out:tt)*] $(#[$vm:meta])* $v:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? } $(, $($rest:tt)*)?) => {
-        pub_enum!(@acc [$(#[$meta])*] $name [$($out)* #[doc = concat!("Variant `", stringify!($v), "`.")] $(#[$vm])* $v { $(#[doc = concat!("Field `", stringify!($f), "`.")] $(#[$fm])* $f: $t,)* },] $($($rest)*)?);
-    };
-    (@acc [$(#[$meta:meta])*] $name:ident [$($out:tt)*] $(#[$vm:meta])* $v:ident ( $($(#[$fm:meta])* $t:ty),* $(,)? ) $(, $($rest:tt)*)?) => {
-        pub_enum!(@acc [$(#[$meta])*] $name [$($out)* #[doc = concat!("Variant `", stringify!($v), "`.")] $(#[$vm])* $v ( $($(#[$fm])* $t,)* ),] $($($rest)*)?);
-    };
-    (@acc [$(#[$meta:meta])*] $name:ident [$($out:tt)*] $(#[$vm:meta])* $v:ident $(, $($rest:tt)*)?) => {
-        pub_enum!(@acc [$(#[$meta])*] $name [$($out)* #[doc = concat!("Variant `", stringify!($v), "`.")] $(#[$vm])* $v,] $($($rest)*)?);
-    };
-}
-
 /// Rust shim for bundle-owned workers and C entry points.
 #[cfg(feature = "bundle-runtime")]
 pub mod bundle_runtime;

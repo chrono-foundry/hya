@@ -173,26 +173,58 @@ pub_struct! {
     MessageError { code: String, message: String };
 }
 
-pub_enum! {
-    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)] #[serde(tag = "kind", rename_all = "snake_case")]
-    PartProjection {
-        Text { id: PartId, text: String },
-        Reasoning {
-            id: PartId, text: String,
-            #[serde(default, skip_serializing_if = "Option::is_none")] reason: Option<String>,
-            #[serde(default, skip_serializing_if = "Option::is_none")] provider_data: Option<Value>,
-        },
-        Tool {
-            id: PartId, call: ToolCallId, name: ToolName, state: ToolPartState,
-            #[serde(default, skip_serializing_if = "Option::is_none")] eviction_notice: Option<String>,
-            #[serde(default, skip_serializing_if = "Option::is_none")] provider_data: Option<Value>,
-        },
-    };
-    #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-    SessionArchiveError {
-        #[error("session not found")] NotFound,
-        #[error("only root sessions can be archived")] NotRoot,
-    };
+/// Projected content part (wire tag `kind`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PartProjection {
+    /// Accumulated plain text.
+    Text {
+        /// Part id.
+        id: PartId,
+        /// Text content.
+        text: String,
+    },
+    /// Accumulated reasoning plus optional provider blob and requested effort.
+    Reasoning {
+        /// Part id.
+        id: PartId,
+        /// Reasoning text.
+        text: String,
+        /// Requested reasoning effort.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Opaque provider state.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_data: Option<serde_json::Value>,
+    },
+    /// Tool call with streaming state.
+    Tool {
+        /// Part id.
+        id: PartId,
+        /// Tool call id.
+        call: ToolCallId,
+        /// Canonical tool name.
+        name: ToolName,
+        /// Current tool phase and payloads.
+        state: ToolPartState,
+        /// Eviction notice substituted for completed output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eviction_notice: Option<String>,
+        /// Opaque provider-native metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_data: Option<serde_json::Value>,
+    },
+}
+
+/// Why a session's archive state cannot change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SessionArchiveError {
+    /// Empty projection: session does not exist.
+    #[error("session not found")]
+    NotFound,
+    /// Only root sessions can be archived.
+    #[error("only root sessions can be archived")]
+    NotRoot,
 }
 
 impl MessageProjection {

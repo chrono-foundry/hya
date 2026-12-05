@@ -37,21 +37,85 @@ str_enum! {
     ApiScope { Session => "session", Global => "global" };
 }
 
-pub_enum! {
-    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
-    AgentRole { Main, #[serde(rename = "subagent")] Child };
-    #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
-    BundleToolPlane { #[default] InternalPublic, Full };
-    #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
-    HandoffPolicy { #[default] Model, Deterministic };
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    ApiTemplateSegment { Literal(String), Param(String) };
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    CliDatabase { #[default] None, Write, Read };
-    #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
-    CliValue { #[default] String, Integer, Flag, List, Session };
-    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)] #[serde(rename_all = "snake_case")]
-    CliGlobalFlag { Pure, Yolo };
+/// Source role controlling selector visibility.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    /// Primary/main agent.
+    Main,
+    /// Child-only agent (manifest `"subagent"`).
+    #[serde(rename = "subagent")]
+    Child,
+}
+
+/// Harness tool plane requested by a bundle's agents.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleToolPlane {
+    /// Internal-public tool plane (default).
+    #[default]
+    InternalPublic,
+    /// Full Harness plane (trusted first-party bundles only).
+    Full,
+}
+
+/// How a reported episode's terminal handoff document is written.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffPolicy {
+    /// Written by summarizer model.
+    #[default]
+    Model,
+    /// Deterministic projection-derived document.
+    Deterministic,
+}
+
+/// One segment of a parsed path template.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApiTemplateSegment {
+    /// Literal segment compared byte-for-byte.
+    Literal(String),
+    /// `{name}` parameter matching any non-empty segment.
+    Param(String),
+}
+
+/// [`CliCommand::database`]: `false` (default), `true`, or `read`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CliDatabase {
+    /// Headless in-memory store.
+    #[default]
+    None,
+    /// Claim `--db`, or route through owning server.
+    Write,
+    /// Open `--db` read-only for Project lookup.
+    Read,
+}
+
+/// JSON type of a parsed [`CliArg`].
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliValue {
+    /// String.
+    #[default]
+    String,
+    /// Unsigned 32-bit integer.
+    Integer,
+    /// Boolean flag.
+    Flag,
+    /// Repeatable string list.
+    List,
+    /// Existing session id.
+    Session,
+}
+
+/// A global `hya` flag a [`CliRoutedRefusal`] can name.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliGlobalFlag {
+    /// `--pure`.
+    Pure,
+    /// `--yolo`.
+    Yolo,
 }
 
 impl AgentRole {
