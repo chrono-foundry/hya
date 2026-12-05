@@ -47,6 +47,7 @@ export async function sessionRoutes(b: FakeBackend, { method, url, pathname, bod
     if (tail === "workflow" && method === "POST") return jsonResponse({ ok: true })
     if (tail === "turns" && method === "POST") {
       session.ephemeral = false
+      if (b.busy.has(id)) return errorResponse(409, "session_busy", `session_busy: turn ${b.busy.get(id)} is running`)
       if (b.seed.onTurn) return jsonResponse({ turn: await b.seed.onTurn(id, body ?? {}, b) })
       const prompt = body?.prompt as { text?: string } | undefined
       const shell = body?.shell as { command?: string } | undefined
@@ -81,6 +82,7 @@ export async function sessionRoutes(b: FakeBackend, { method, url, pathname, bod
       if (b.seed.autoReply !== undefined) {
         const out = typeof b.seed.autoReply === "function" ? b.seed.autoReply(text, id) : b.seed.autoReply
         const replyObj = typeof out === "string" ? { text: out } : out
+        b.busy.set(id, turnId)
         queueMicrotask(() => b.emitReply(id, text, replyObj, turnId))
       }
       return jsonResponse({ turn: { id: turnId, state: "TURN_STATE_RUNNING" } })
@@ -93,6 +95,7 @@ export async function sessionRoutes(b: FakeBackend, { method, url, pathname, bod
       b.messages.set(id, list)
       b.emitSession(id, { messageStarted: { message: msgId, role: "ROLE_ASSISTANT" } })
       b.emitSession(id, { messageFinished: { message: msgId, finish: "FINISH_REASON_CANCELLED" } })
+      b.busy.delete(id)
       return jsonResponse({})
     }
     if (tail === "revert" && method === "POST") {

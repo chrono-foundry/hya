@@ -47,14 +47,20 @@ test("serves the startup snapshot with the bundle TUIs to a real client", async 
   expect(server.state().bundles.map((b) => [b.id, Boolean(b.digest)])).toEqual([["hya/plan", true]])
 })
 
-test("streams the request log and remembers the session the TUI streams", async () => {
+test("streams the request log and remembers the session the TUI has open", async () => {
   const log = await fetch(`${server.url}/__dev/log`)
   const session = server.backend.createSession({})
-  const stream = await fetch(`${server.url}/v2/sessions/${session.id}/events/stream`)
-  const entry = await readUntil<LogEntry>(log, (e) => e.kind === "request" && e.path === `/v2/sessions/${session.id}/events/stream`)
+  const child = server.backend.createSession({})
+  const path = `/v2/sessions/${session.id}/events/stream?includeDescendants=true`
+  const stream = await fetch(`${server.url}${path}`)
+  const entry = await readUntil<LogEntry>(log, (e) => e.kind === "request" && e.path === path)
   expect(entry).toMatchObject({ status: 200 })
   expect(server.state().session).toBe(session.id)
+  // A pane following a child session streams it without descendants; the open session stays.
+  const childStream = await fetch(`${server.url}/v2/sessions/${child.id}/events/stream`)
+  expect(server.state().session).toBe(session.id)
   await stream.body?.cancel()
+  await childStream.body?.cancel()
 })
 
 test("reloadBundles announces catalogUpdated only when a digest changed", async () => {

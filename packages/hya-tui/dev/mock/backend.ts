@@ -34,6 +34,7 @@ import type {
 import { minimumBackendVersion } from "../../frontend-version"
 import type { PermissionModeInfo } from "../../src/state/modes"
 import { bundleApiRoutes, type BundleApiRoutes } from "./bundleApi"
+import { Faults } from "./faults"
 import { officialBundleApi } from "./officialBundles"
 import { catalogRoutes } from "./routes/catalog"
 import { hydrateRoutes } from "./routes/hydrate"
@@ -182,6 +183,9 @@ export class FakeBackend {
   files = new Map<string, Uint8Array>()
   calls: RecordedCall[] = []
   bundleApi = new Map<string, BundleApiRoutes>()
+  faults = new Faults()
+  /** Running turn per session; `CreateTurn` answers `409 session_busy` meanwhile, as the server's run guard does. */
+  busy = new Map<string, string>()
   readonly seed: FakeBackendSeed
   private sessionStreams = new Map<string, Set<StreamSink>>()
   private globalStreams = new Set<StreamSink>()
@@ -341,6 +345,13 @@ export class FakeBackend {
     for (const sink of this.globalStreams) sink.push({ event })
   }
 
+  /** What a stopping server sends: `serverStopping` as the last frame of every stream, then the streams end. */
+  stopStreams(reason: string): void {
+    for (const set of this.sessionStreams.values()) for (const sink of set) sink.push({ event: { serverStopping: { reason } } })
+    for (const sink of this.globalStreams) sink.push({ event: { serverStopping: { reason } } })
+    this.closeAllStreams()
+  }
+
   closeAllStreams(): void {
     for (const set of this.sessionStreams.values()) for (const sink of set) sink.close()
     this.sessionStreams.clear()
@@ -363,16 +374,8 @@ export class FakeBackend {
     const parts: NonNullable<MessageInfo["parts"]> = []
     if (reply.reasoning !== undefined) parts.push({ id: `${asstId}_r`, reasoning: { text: reply.reasoning } })
     parts.push({ id: `${asstId}_t`, text: { text: reply.text } })
-    const list = this.messages.get(sessionId) ?? []
-    list.push(
-      { id: userId, role: "ROLE_USER", parts: [{ id: `${userId}_t`, text: { text: userText } }], finish: "FINISH_REASON_STOP" },
-      { id: asstId, role: "ROLE_ASSISTANT", agent, model, parts, finish },
-    )
-    this.messages.set(sessionId, list)
-    this.emitSession(sessionId, { messageStarted: { message: userId, role: "ROLE_USER" } })
-    this.emitSession(sessionId, { partStarted: { message: userId, part: `${userId}_t`, kind: "text" } })
-    this.emitSession(sessionId, { partAppended: { message: userId, part: `${userId}_t`, textDelta: userText } })
-    this.emitSession(sessionId, { messageFinished: { message: userId, finish: "FINISH_REASON_STOP" } })
+    this.emitUserMessage(sessionId, userText, userId)
+    this.messages.get(sessionId)!.push({ id: asstId, role: "ROLE_ASSISTANT", agent, model, parts, finish })
     this.emitSession(sessionId, { messageStarted: { message: asstId, role: "ROLE_ASSISTANT" } })
     if (reply.reasoning !== undefined) {
       this.emitSession(sessionId, { partStarted: { message: asstId, part: `${asstId}_r`, kind: "reasoning" } })
@@ -381,6 +384,18 @@ export class FakeBackend {
     this.emitSession(sessionId, { partStarted: { message: asstId, part: `${asstId}_t`, kind: "text" } })
     this.emitSession(sessionId, { partAppended: { message: asstId, part: `${asstId}_t`, textDelta: reply.text } })
     this.emitSession(sessionId, { messageFinished: { message: asstId, finish } })
+    if (finish !== "FINISH_REASON_TOOL_CALLS") this.busy.delete(sessionId)
+  }
+
+  /** Append and announce a finished user message (a turn's first message; its ID is the turn ID). */
+  emitUserMessage(sessionId: string, text: string, id = `msg_u${++this.messageCounter}`): void {
+    const list = this.messages.get(sessionId) ?? []
+    list.push({ id, role: "ROLE_USER", parts: [{ id: `${id}_t`, text: { text } }], finish: "FINISH_REASON_STOP" })
+    this.messages.set(sessionId, list)
+    this.emitSession(sessionId, { messageStarted: { message: id, role: "ROLE_USER" } })
+    this.emitSession(sessionId, { partStarted: { message: id, part: `${id}_t`, kind: "text" } })
+    this.emitSession(sessionId, { partAppended: { message: id, part: `${id}_t`, textDelta: text } })
+    this.emitSession(sessionId, { messageFinished: { message: id, finish: "FINISH_REASON_STOP" } })
   }
 
   fetcher: FetchLike = async (input: string, init?: RequestInit): Promise<Response> => {
@@ -391,6 +406,10 @@ export class FakeBackend {
     const body = bodyText ? JSON.parse(bodyText) as Record<string, unknown> : undefined
     const pathWithQuery = `${pathname}${url.search}`
     this.calls.push({ method, path: pathWithQuery, ...(body === undefined ? {} : { body }) })
+    if (this.faults.active) {
+      const fault = await this.faults.before(method, pathWithQuery)
+      if (fault) return fault
+    }
 
     if (this.seed.onRequest) {
       const override = await this.seed.onRequest(method, pathWithQuery, body, this)

@@ -8,13 +8,15 @@
  * forwards SIGINT, SIGTERM, and SIGHUP; the app ends itself when this
  * process goes away. A restart reopens the session the TUI had open (the
  * dev server knows it), so only the unsent draft and view state are lost.
- * The mock state lives in the dev server and survives.
+ * The mock state lives in the dev server and survives. Switching scenarios
+ * on the dev page restarts the TUI too, into the new scenario's world.
  */
 import { randomUUID } from "node:crypto"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { SseDecoder } from "../src/client"
 import { reloadFileEnv, supervisorEnv } from "../src/reload"
-import type { DevState } from "./server"
+import type { DevState, LogEntry } from "./server"
 import { watchTrees } from "./watch"
 
 const root = resolve(import.meta.dir, "..")
@@ -70,10 +72,9 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   })
 }
 
-const unwatch = watchTrees(watched, async () => {
+async function restart(session: string | undefined): Promise<void> {
   if (restarting || stopping) return
   restarting = true
-  const session = await openSession()
   app.kill("SIGTERM")
   await app.exited
   // Clear what the old app left before the new one draws.
@@ -81,7 +82,25 @@ const unwatch = watchTrees(watched, async () => {
   app = Bun.spawn([process.execPath, entry, ...withSession(argv, session)], { env, stdin: "inherit", stdout: "inherit", stderr: "inherit" })
   restarting = false
   void watchExit()
+}
+
+const unwatch = watchTrees(watched, async () => {
+  if (!restarting && !stopping) await restart(await openSession())
 }, 150)
+
+/** A scenario switch starts a fresh mock world: restart into it, with no session to reopen. */
+async function followScenarios(): Promise<void> {
+  const response = await fetch(`${server}/__dev/log?replay=0`)
+  const decoder = new SseDecoder()
+  const text = new TextDecoder()
+  const reader = response.body!.getReader()
+  for (let read = await reader.read(); !read.done; read = await reader.read()) {
+    for (const frame of decoder.push(text.decode(read.value, { stream: true }))) {
+      if ((frame as unknown as LogEntry).kind === "scenario") await restart(undefined)
+    }
+  }
+}
+void followScenarios()
 
 async function watchExit(): Promise<void> {
   const current = app

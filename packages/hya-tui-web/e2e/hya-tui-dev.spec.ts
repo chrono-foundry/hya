@@ -1,9 +1,10 @@
 // `bun run dev --terminal` (docs/contributing/tui-dev.md): the TUI from source
 // against the mock dev server in a real PTY. Saving a bundle's TUI file
 // reloads that extension in place; saving TUI source restarts the TUI into the
-// session it had open.
+// session it had open; switching scenarios restarts it into the new world.
 
 import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises"
+import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -11,6 +12,16 @@ import { expect, test } from "./harness"
 
 const tuiPackage = fileURLToPath(new URL("../../hya-tui", import.meta.url))
 const basicTuiComponents = join(tuiPackage, "test/fixtures/registry-bundles/basic-tui-components")
+
+/** A port nothing listens on right now. */
+function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const server = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as { port: number }
+      server.close(() => resolve(port))
+    })
+  })
+}
 
 async function writeProbe(dir: string, label: string): Promise<void> {
   await mkdir(join(dir, "tui"), { recursive: true })
@@ -33,7 +44,7 @@ export default defineTuiExtension({
 `)
 }
 
-test("bun run dev --terminal reloads a saved bundle in place and restarts on TUI source changes", async ({ tui }) => {
+test("bun run dev --terminal reloads a saved bundle in place and restarts on TUI source changes and scenario switches", async ({ tui }) => {
   test.setTimeout(90_000)
   const root = await mkdtemp(join(tmpdir(), "hya-tui-dev-e2e-"))
   try {
@@ -44,8 +55,9 @@ test("bun run dev --terminal reloads a saved bundle in place and restarts on TUI
     // The Context pane, where status items render, is part of the workspace preset.
     await writeFile(join(root, "tui.toml"), 'preset = "workspace"\n')
 
+    const port = await freePort()
     const term = await tui(
-      ["bun", join(tuiPackage, "dev/main.ts"), "--terminal", "--port", "0", "--bundle", basicTuiComponents, "--bundle", probe, "--dir", work],
+      ["bun", join(tuiPackage, "dev/main.ts"), "--terminal", "--port", String(port), "--bundle", basicTuiComponents, "--bundle", probe, "--dir", work],
       { env: { HYA_TUI_TOML: join(root, "tui.toml") }, viewport: { width: 1400, height: 700 } },
     )
     // The first message opens the session, and with it the Context pane.
@@ -68,6 +80,11 @@ test("bun run dev --terminal reloads a saved bundle in place and restarts on TUI
       const text = await term.text()
       return !text.includes("unsent draft") && text.includes("(mock reply) hello dev") && text.includes("probe two")
     }, { timeout: 30_000, message: "the TUI never came back into its session after the source change" }).toBe(true)
+
+    const switched = await fetch(`http://127.0.0.1:${port}/__dev/scenario`, { method: "POST", body: JSON.stringify({ id: "chat-streaming" }) })
+    expect(switched.status).toBe(200)
+    await term.waitForText("It queues prompts", 30_000)
+    expect(await term.text()).not.toContain("(mock reply) hello dev")
   } finally {
     await rm(root, { recursive: true, force: true })
   }

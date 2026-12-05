@@ -1,18 +1,26 @@
 /**
  * The TUI dev server: the mock hya.v2 backend over real HTTP+SSE, so an
  * unmodified TUI can run against it with `--server`, plus `/__dev/*` for the
- * dev tools (state, request log). It outlives TUI restarts, so the mock
- * state does too.
+ * dev tools (state, request log, scenarios). It outlives TUI restarts, so
+ * the mock state does too; switching scenarios starts a fresh backend.
  */
 import { join } from "node:path"
 import { tuiCatalogEntry, type BundleSource, type TuiCatalogEntry } from "./bundles"
-import { FakeBackend, type FakeBackendSeed } from "./mock/backend"
+import type { FakeBackend, FakeBackendSeed } from "./mock/backend"
+import { MockUnreachable } from "./mock/faults"
+import { ScenarioRunner, type RunnerEvent, type ScenarioEntry, type ScenarioRunState } from "./scenarioRunner"
 import { watchTrees } from "./watch"
 
-/** One line of the dev log: an HTTP request the TUI made, or a bundle TUI rebuilt after its files changed. */
+/**
+ * One line of the dev log: an HTTP request the TUI made, a bundle TUI
+ * rebuilt after its files changed, a scenario started (the TUI restarts),
+ * or a scenario action, timeline step, or error.
+ */
 export type LogEntry =
   | { kind: "request"; at: string; method: string; path: string; status: number; ms: number }
   | ({ kind: "bundle"; at: string } & BundleState)
+  | { kind: "scenario"; at: string; id: string }
+  | ({ at: string } & RunnerEvent)
 
 export interface BundleState {
   id: string
@@ -25,9 +33,14 @@ export interface BundleState {
 export interface DevState {
   /** The terminal page running the TUI. */
   tui?: string
-  /** The session the TUI streams most recently, which a restarted TUI reopens. */
+  /** The session the TUI has open (its latest stream with descendants), which a restarted TUI reopens. */
   session?: string
   bundles: BundleState[]
+  /** The running scenario, if any. */
+  scenario?: ScenarioRunState
+  scenarios: { id: string; file: string; description?: string; error?: string }[]
+  /** The open session's bundle state (`SessionInfo.extensions`). */
+  extensions?: Record<string, unknown>
 }
 
 export interface DevServerOptions {
@@ -39,12 +52,18 @@ export interface DevServerOptions {
   watch?: boolean
   /** The terminal page running the TUI, embedded by the dev page at `/`. */
   tuiUrl?: string
+  scenarios?: ScenarioEntry[]
+  /** The scenario to start in (default `empty` when it is among `scenarios`). */
+  scenario?: string
 }
 
 export interface DevServer {
   url: string
-  backend: FakeBackend
+  /** The running scenario's backend; replaced by `selectScenario`. */
+  readonly backend: FakeBackend
   state(): DevState
+  /** Start scenario `id` over; a TUI run by dev/tui.ts restarts into it. */
+  selectScenario(id: string): void
   /** Rebuild every bundle row; announce `catalogUpdated` when any digest changed. Returns the changed IDs. */
   reloadBundles(): string[]
   stop(): Promise<void>
@@ -54,14 +73,14 @@ const logLimit = 500
 const sessionStream = /^\/v2\/sessions\/([^/]+)\/events\/stream$/
 
 export function startDevServer(options: DevServerOptions = {}): DevServer {
-  const backend = new FakeBackend({ hydrate: true, ...options.seed })
   const sources = options.bundles ?? []
-  const seededRows = backend.tuiExtensions
   const bundles = new Map<string, BundleState>()
   const rows = new Map<string, TuiCatalogEntry>()
   const log: LogEntry[] = []
   const logSinks = new Set<ReadableStreamDefaultController<Uint8Array>>()
   const encoder = new TextEncoder()
+  const runner = new ScenarioRunner(options.scenarios ?? [], { hydrate: true, ...options.seed }, (event) => record({ at: new Date().toISOString(), ...event }), options.scenario)
+  let seededRows = runner.backend.tuiExtensions
   let session: string | undefined
 
   function rebuild(): string[] {
@@ -78,10 +97,9 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
       }
       if (rows.get(source.id)?.preparedDigest !== before) changed.push(source.id)
     }
-    backend.tuiExtensions = [...seededRows, ...rows.values()]
+    runner.backend.tuiExtensions = [...seededRows, ...rows.values()]
     return changed
   }
-  rebuild()
 
   function record(entry: LogEntry): void {
     log.push(entry)
@@ -90,13 +108,14 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
     for (const sink of logSinks) sink.enqueue(frame)
   }
 
-  function logStream(signal: AbortSignal): Response {
+  /** The log as SSE: the buffered entries first unless `replay` is false, then live ones. */
+  function logStream(signal: AbortSignal, replay: boolean): Response {
     let sink: ReadableStreamDefaultController<Uint8Array> | undefined
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         sink = controller
         controller.enqueue(encoder.encode(": open\n\n"))
-        for (const entry of log) controller.enqueue(encoder.encode(`data: ${JSON.stringify(entry)}\n\n`))
+        if (replay) for (const entry of log) controller.enqueue(encoder.encode(`data: ${JSON.stringify(entry)}\n\n`))
         logSinks.add(controller)
         signal.addEventListener("abort", () => logSinks.delete(controller), { once: true })
       },
@@ -110,12 +129,49 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
   function reloadBundles(): string[] {
     const changed = rebuild()
     for (const id of changed) record({ kind: "bundle", at: new Date().toISOString(), ...bundles.get(id)! })
-    if (changed.length) backend.emitGlobal({ catalogUpdated: {} })
+    if (changed.length) runner.backend.emitGlobal({ catalogUpdated: {} })
     return changed
   }
-  const unwatch = options.watch && sources.length ? watchTrees(sources.map((s) => s.dir), () => reloadBundles()) : undefined
 
-  const state = (): DevState => ({ ...(options.tuiUrl ? { tui: options.tuiUrl } : {}), ...(session ? { session } : {}), bundles: [...bundles.values()] })
+  function selectScenario(id: string): void {
+    runner.select(id)
+    seededRows = runner.backend.tuiExtensions
+    rebuild()
+    session = undefined
+    record({ kind: "scenario", at: new Date().toISOString(), id })
+  }
+  const unwatch = options.watch && sources.length ? watchTrees(sources.map((s) => s.dir), () => reloadBundles()) : undefined
+  rebuild()
+
+  const state = (): DevState => {
+    const scenario = runner.state()
+    const extensions = runner.backend.sessions.find((s) => s.id === session)?.extensions
+    return {
+      ...(options.tuiUrl ? { tui: options.tuiUrl } : {}),
+      ...(session ? { session } : {}),
+      bundles: [...bundles.values()],
+      ...(scenario ? { scenario } : {}),
+      scenarios: runner.entries.map((e) => ({ id: e.id, file: e.file, ...(e.scenario ? { description: e.scenario.description } : {}), ...(e.error ? { error: e.error } : {}) })),
+      ...(extensions ? { extensions } : {}),
+    }
+  }
+
+  /** `POST /__dev/<what>` with a JSON body; a bad request answers 400 with the reason. */
+  async function control(what: string, request: Request): Promise<Response> {
+    if (request.method !== "POST") return new Response("POST only", { status: 405 })
+    const body = await request.json() as { id?: unknown; label?: unknown; op?: unknown }
+    try {
+      if (what === "scenario" && typeof body.id === "string") selectScenario(body.id)
+      else if (what === "action" && typeof body.label === "string") void runner.action(body.label)
+      else if (what === "timeline" && body.op === "step") void runner.step()
+      else if (what === "timeline" && body.op === "play") void runner.play()
+      else if (what === "timeline" && body.op === "pause") runner.pause()
+      else return new Response(`bad /__dev/${what} body: ${JSON.stringify(body)}`, { status: 400 })
+    } catch (error) {
+      return new Response(error instanceof Error ? error.message : String(error), { status: 400 })
+    }
+    return Response.json(state())
+  }
 
   const server = Bun.serve({
     hostname: options.hostname ?? "127.0.0.1",
@@ -126,13 +182,21 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
       const url = new URL(request.url)
       if (url.pathname === "/") return new Response(Bun.file(join(import.meta.dir, "page.html")))
       if (url.pathname === "/__dev/state") return Response.json(state())
-      if (url.pathname === "/__dev/log") return logStream(request.signal)
+      if (url.pathname === "/__dev/log") return logStream(request.signal, url.searchParams.get("replay") !== "0")
+      const controlPath = /^\/__dev\/(scenario|action|timeline)$/.exec(url.pathname)
+      if (controlPath) return control(controlPath[1]!, request)
       if (!url.pathname.startsWith("/v2/")) return new Response("not found", { status: 404 })
       const started = performance.now()
       const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.text()
-      const response = await backend.fetcher(request.url, { method: request.method, ...(body ? { body } : {}), signal: request.signal })
+      const response = await runner.backend.fetcher(request.url, { method: request.method, ...(body ? { body } : {}), signal: request.signal })
+        // HTTP cannot refuse a connection it already accepted; the nearest is a gateway error.
+        .catch((error: unknown) => {
+          if (error instanceof MockUnreachable) return new Response(error.message, { status: 502 })
+          throw error
+        })
+      // The open session's stream includes its descendants; a pane following one child does not.
       const opened = sessionStream.exec(url.pathname)
-      if (opened && response.ok) session = decodeURIComponent(opened[1]!)
+      if (opened && response.ok && url.searchParams.get("includeDescendants") === "true") session = decodeURIComponent(opened[1]!)
       record({ kind: "request", at: new Date().toISOString(), method: request.method, path: `${url.pathname}${url.search}`, status: response.status, ms: Math.round(performance.now() - started) })
       return response
     },
@@ -140,14 +204,18 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
 
   return {
     url: server.url.href.replace(/\/$/, ""),
-    backend,
+    get backend() {
+      return runner.backend
+    },
     state,
+    selectScenario,
     reloadBundles() {
       return reloadBundles()
     },
     async stop() {
       unwatch?.()
-      backend.closeAllStreams()
+      runner.pause()
+      runner.backend.closeAllStreams()
       for (const sink of logSinks) sink.close()
       logSinks.clear()
       await server.stop(true)
