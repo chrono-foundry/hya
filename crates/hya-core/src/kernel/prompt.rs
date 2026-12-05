@@ -8,7 +8,7 @@ const INTRO: &str = "You are a coding assistant running inside hya, a coding age
 const TOOLS: [(&str, &str); 7] = [
     ("read", "read a text file, directory listing, or image"),
     ("write", "create a new file or replace an entire file"),
-    ("edit", "replace one unique exact match in a file"),
+    ("edit", "make targeted in-place edits to an existing file"),
     ("bash", "run a shell command"),
     ("grep", "search file contents by literal text or regex"),
     (
@@ -94,15 +94,17 @@ pub fn compose(
         .copied()
         .filter(|(name, _)| offered(name))
         .collect();
+    let mut seen_extra = Vec::new();
     let tools = kernel_tools
         .iter()
         .copied()
-        .chain(
-            extra
-                .iter()
-                .copied()
-                .filter(|(name, _)| !kernel_tools.iter().any(|(k, _)| k == name)),
-        )
+        .chain(extra.iter().copied().filter(|(name, _)| {
+            if TOOLS.iter().any(|(k, _)| k == name) || seen_extra.contains(name) {
+                return false;
+            }
+            seen_extra.push(*name);
+            true
+        }))
         .map(|(name, line)| format!("- {name}: {line}\n"))
         .collect::<String>();
     let default_file_rule = default_file_operations_rule(&offered);
@@ -131,7 +133,7 @@ mod tests {
 <tools>
 - read: read a text file, directory listing, or image
 - write: create a new file or replace an entire file
-- edit: replace one unique exact match in a file
+- edit: make targeted in-place edits to an existing file
 - bash: run a shell command
 - grep: search file contents by literal text or regex
 - todo: track completion criteria as checkable end states with status; survives rewrites
@@ -203,16 +205,24 @@ mod tests {
             only_bash.contains("<rules>\n- Use bash for shell commands and file operations.\n")
         );
 
-        // Duplicate extra entries for kernel tools (such as `grep`) are deduplicated.
+        // Duplicate extra entries (for offered or unoffered kernel tools, or
+        // repeated extra names) are deduplicated and kernel names stay reserved.
         let with_grep = |name: &str| ["read", "grep"].contains(&name);
         let deduped = compose(
             Path::new("/w"),
             with_grep,
-            &[("grep", "duplicate"), ("extra", "custom")],
+            &[
+                ("grep", "duplicate"),
+                ("bash", "shadow unoffered kernel tool"),
+                ("extra", "first custom"),
+                ("extra", "second custom"),
+            ],
             None,
         );
         assert_eq!(deduped.matches("- grep:").count(), 1);
-        assert!(deduped.contains("- extra: custom\n"));
+        assert!(!deduped.contains("- bash:"));
+        assert_eq!(deduped.matches("- extra:").count(), 1);
+        assert!(deduped.contains("- extra: first custom\n"));
         assert!(deduped.contains("<rules>\n- Task files, data, and stated requirements"));
     }
 }

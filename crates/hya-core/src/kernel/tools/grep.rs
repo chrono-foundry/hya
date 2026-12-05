@@ -112,7 +112,6 @@ impl Tool for Grep {
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": MAX_LIMIT,
                     "description": "Maximum matched lines to return (1–200, default 50); values above 200 are clamped"
                 }
             }),

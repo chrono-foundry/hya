@@ -254,7 +254,14 @@ async fn grep_enforces_limit_output_cap_permissions_and_project_scope() {
     assert_eq!(capped["metadata"]["truncated"], true);
 
     // 2b. `limit > 200` clamps to 200 with a clear note (both on hits and misses),
-    // while `limit == 0` stays a ToolError::Input.
+    // while `limit == 0` stays a ToolError::Input. The advertised schema omits
+    // `maximum` so schema-validating callers let values above 200 reach clamping.
+    let limit_schema = &grep.schema().input_schema["properties"]["limit"];
+    assert_eq!(limit_schema["minimum"], json!(1));
+    assert!(
+        limit_schema.get("maximum").is_none(),
+        "clamped limit must not advertise a hard schema maximum"
+    );
     let clamped = grep
         .execute(&ctx, json!({"pattern": "needle", "limit": 500}))
         .await
