@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createDevHandler, withSession } from "../dev/main"
 import { createController, createDebounce, createReconnector, createSessionKeeper, SessionViews } from "../src/app/controller"
 import { bridgeArgv, bridgeEnv, connectOrStart, containsRelayLink, databasePaths, findRunningServer, historyEntry, initialSessionId, looksLikeRelayLink, parseBridgeReady, parseConnectRemote, parseDiscovery, probeHealth, redactRelayLinks, resolveHyaBinary, startBridge, takeServerToken, type BridgeProcess } from "../src/cli"
 import { bridgeTokenHeaders, HttpError, HyaClient, parseApiCommand, SseDecoder } from "../src/client"
@@ -402,5 +403,40 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     expect(entries[0]).toMatchObject({ hya_startup: true, mark: "tui_app_entry", pid: process.pid })
     expect(typeof entries[0]?.wall_ms).toBe("number")
     expect(entries[1]).toMatchObject({ hya_startup: true, mark: "tui_extensions_loaded", detail: "hya/basic-tui-components", pid: process.pid })
+  })
+
+  test("dev session tracker updates only on foreground includeDescendants=true stream and ignores child transcript reads", async () => {
+    const handler = createDevHandler({
+      fetcher: async (input) => {
+        const u = new URL(String(input))
+        if (u.pathname.includes("missing")) return new Response("not found", { status: 404 })
+        return Response.json({ ok: true })
+      },
+    })
+    const readSession = async () => ((await (await handler(new Request("http://127.0.0.1/__dev/session"))).json()) as { session?: string }).session
+
+    // Foreground stream sets active session A
+    await handler(new Request("http://127.0.0.1/v2/sessions/hysec_A/events/stream?includeDescendants=true"))
+    expect(await readSession()).toBe("hysec_A")
+
+    // Child pane reads messages and follows child stream without includeDescendants=true -> must NOT overwrite A
+    await handler(new Request("http://127.0.0.1/v2/sessions/hysec_B/messages"))
+    await handler(new Request("http://127.0.0.1/v2/sessions/hysec_B/events/stream"))
+    await handler(new Request("http://127.0.0.1/v2/sessions/hysec_B/events/stream?includeDescendants=false"))
+    expect(await readSession()).toBe("hysec_A")
+
+    // Failed foreground stream (404) must NOT overwrite A
+    await handler(new Request("http://127.0.0.1/v2/sessions/hysec_missing/events/stream?includeDescendants=true"))
+    expect(await readSession()).toBe("hysec_A")
+
+    // Switching foreground stream to C succeeds and updates active session
+    await handler(new Request("http://127.0.0.1/v2/sessions/hysec_C/events/stream?includeDescendants=true"))
+    expect(await readSession()).toBe("hysec_C")
+
+    // Deleting active session C clears it
+    await handler(new Request("http://127.0.0.1/v2/sessions/hysec_C", { method: "DELETE" }))
+    expect(await readSession()).toBeUndefined()
+
+    expect(withSession(["--server", "http://127.0.0.1:7680", "--continue", "--session", "old"], "hysec_A")).toEqual(["--server", "http://127.0.0.1:7680", "--session", "hysec_A"])
   })
 })
