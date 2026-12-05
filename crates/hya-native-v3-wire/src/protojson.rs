@@ -244,7 +244,10 @@ pub fn ser_vec_bytes<S: Serializer>(v: &[Vec<u8>], s: S) -> Result<S::Ok, S::Err
     s.collect_seq(v.iter().map(|b| STANDARD.encode(b)))
 }
 pub fn de_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-    Ok(Option::<B64>::deserialize(d)?.map_or_default(|b| b.0))
+    Ok(match Option::<B64>::deserialize(d)? {
+        Some(b) => b.0,
+        None => Vec::new(),
+    })
 }
 pub fn de_opt_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
     Ok(Option::<B64>::deserialize(d)?.map(|b| b.0))

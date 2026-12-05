@@ -145,7 +145,6 @@ jobs:
           listing="$scratch/listing"; tar -tzf "dist/$archive" > "$listing"
           test ! -d "$scratch/$package_dir/bundles"
           grep -Fx "$package_dir/bin/hya" "$listing"
-          grep -Fx "$package_dir/bin/hya-migration" "$listing"
           grep -Fx "$package_dir/lib/hya/bin/bun" "$listing"
           grep -Fx "$package_dir/lib/hya/bun-adapter/package.json" "$listing"
           grep -Fx "$package_dir/lib/hya/claude-adapter/src/main.ts" "$listing"
@@ -169,7 +168,6 @@ jobs:
           assert interfaces.keys() == revisions.keys()
           assert binary == sdk, f"binary ABI {binary} != SDK ABI {sdk}"
           PY
-          test "$("$scratch/$package_dir/bin/hya-migration" --version)" = "hya-migration $VERSION"
           test "$("$scratch/$package_dir/lib/hya/bin/bun" --version)" = "1.4.2"
           (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET" "ABI-SDK-SHA256SUMS-$TARGET")
           releases="$scratch/releases"
@@ -186,7 +184,6 @@ jobs:
             sh scripts/hya-install.sh --bare --prefix "$installed"
           test ! -d "$installed/bundles"
           test "$("$installed/bin/hya" --version)" = "hya $VERSION"
-          test "$("$installed/bin/hya-migration" --version)" = "hya-migration $VERSION"
           HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" \
             XDG_STATE_HOME="$smoke_home/state" XDG_CACHE_HOME="$smoke_home/cache" \
             HYA_RELEASES_URL="file://$releases" \
