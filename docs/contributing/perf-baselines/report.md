@@ -182,7 +182,7 @@ Does not show: larger or dirtier repositories. `git status --untracked-files=all
 
 Code added on the branch (one commit). The bench-gated phase timers and counters are no-ops unless enabled:
 - `crates/hya-native-v3-wire/src/domain/bench.rs`: `phase` module (13 timers, 4 counters, a `Timer` guard).
-- Timer and counter call sites: `crates/hya-backend/src/engine/engine/turn/exec.rs`, `crates/hya-backend/src/engine/engine/turn.rs`, `crates/hya-backend/src/store/{mod.rs,writer.rs,cache.rs}`, `crates/hya-backend/src/core_kernel/kernel/request.rs`, `crates/hya-native-v3-wire/src/domain/context_tokens.rs`.
+- Timer and counter call sites: `crates/hya-backend/src/engine/engine/turn/exec.rs`, `crates/hya-backend/src/engine/engine/turn.rs`, `crates/hya-backend/src/store/{mod.rs,write_queue.rs,projection_cache.rs}`, `crates/hya-backend/src/core_kernel/kernel/request.rs`, `crates/hya-native-v3-wire/src/domain/context_tokens.rs`.
 - Tests, all `#[ignore]`: `perf_fanout.rs` (E1, E7, retired), `perf_store.rs` (E2a, E2b, E3, retired), `perf_request.rs` (E4, retired), `crates/hya-backend/tests/it/provider/perf_sse.rs` (E5, active), `events_perf_tests.rs` (E6, retired).
 - Outside the repo: `tools/gen_ctx.py` (E4 contexts), `tools/summarize.py` (tables), `tools/run_e7.sh`, `tools/run_rest.sh`.
 

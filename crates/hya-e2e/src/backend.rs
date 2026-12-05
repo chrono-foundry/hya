@@ -159,6 +159,14 @@ impl Drop for BackendProcess {
     }
 }
 
+fn redact_stderr(line: &str) -> &str {
+    if line.starts_with("hya relay link: ") {
+        "hya relay link: <redacted>"
+    } else {
+        line
+    }
+}
+
 fn spawn_child(cmd: &mut Command, timeout: Duration) -> Result<Spawned, E2eError> {
     let mut proc = cmd
         .process_group(0)
@@ -175,14 +183,7 @@ fn spawn_child(cmd: &mut Command, timeout: Duration) -> Result<Spawned, E2eError
     let sink = Arc::clone(&lines);
     let err_t = thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            eprintln!(
-                "[backend] {}",
-                if line.starts_with("hya relay link: ") {
-                    "<redacted>"
-                } else {
-                    &line
-                }
-            );
+            eprintln!("[backend] {}", redact_stderr(&line));
             if let Ok(mut g) = sink.lock() {
                 g.push(line);
             }
@@ -197,7 +198,15 @@ fn spawn_child(cmd: &mut Command, timeout: Duration) -> Result<Spawned, E2eError
     for t in [out_t, err_t] {
         let _ = t.join();
     }
-    let log = lines.lock().map(|l| l.join("\n")).unwrap_or_default();
+    let log = lines
+        .lock()
+        .map(|l| {
+            l.iter()
+                .map(|line| redact_stderr(line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
     Err(E2eError::Msg(format!("{err}; stderr={log}")))
 }
 
@@ -417,5 +426,22 @@ mod tests {
             be.reopen().expect("start hya");
             assert_eq!(be.shutdown().expect("exit status").code(), Some(0));
         }
+    }
+
+    #[test]
+    fn spawn_child_redacts_relay_link_in_readiness_error() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf 'hya relay link: hya://relay.example.invalid/room1#secret-token-xyz\\nother diag\\n' >&2; exit 1",
+        ]);
+        let err = match spawn_child(&mut cmd, Duration::from_secs(2)) {
+            Ok(_) => panic!("expected readiness failure"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("hya relay link: <redacted>"), "{err}");
+        assert!(err.contains("other diag"), "{err}");
+        assert!(!err.contains("secret-token-xyz"), "{err}");
+        assert!(!err.contains("hya://relay.example.invalid"), "{err}");
     }
 }

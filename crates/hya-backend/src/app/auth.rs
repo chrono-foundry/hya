@@ -55,9 +55,39 @@ struct StoredOAuth {
     #[serde(skip_serializing_if = "Option::is_none")]
     id_token: Option<String>,
 }
+#[derive(Clone)]
+enum StoredAccount {
+    SignedIn(StoredCred),
+    SignedOut(SignedOutAccount),
+}
+
+impl StoredAccount {
+    fn from_cred(cred: &AC) -> Self {
+        match cred {
+            AC::Api { token } => Self::SignedIn(StoredCred::Api {
+                token: token.clone(),
+            }),
+            AC::OAuth(o) => Self::SignedIn(StoredCred::OAuth(o.clone())),
+            AC::SignedOut(a) => Self::SignedOut(a.clone()),
+        }
+    }
+
+    fn to_cred(&self) -> io::Result<AC> {
+        match self {
+            Self::SignedIn(c) => val_cred(c.clone()),
+            Self::SignedOut(a) => val_out(a.clone()),
+        }
+        .map_err(|m| io_err(EK::InvalidData, m))
+    }
+
+    fn signed_in(&self) -> bool {
+        matches!(self, Self::SignedIn(_))
+    }
+}
+
 struct Accts {
     active: u32,
-    map: BTreeMap<u32, Result<AC, String>>,
+    map: BTreeMap<u32, StoredAccount>,
 }
 
 impl SignedOutAccount {
@@ -154,8 +184,31 @@ fn req(s: String, name: &str) -> Result<String, String> {
     nonempty(s).ok_or_else(|| format!("empty {name}"))
 }
 
-fn ok_cred(r: &Result<AC, String>) -> io::Result<AC> {
-    r.clone().map_err(|m| io_err(EK::InvalidData, m))
+impl Accts {
+    fn find_id(&self, pred: impl Fn(&AC) -> bool) -> Option<u32> {
+        self.map
+            .iter()
+            .rfind(|(_, v)| v.to_cred().is_ok_and(|c| pred(&c)))
+            .map(|(&i, _)| i)
+    }
+
+    fn select_active(&mut self) {
+        if self
+            .map
+            .get(&self.active)
+            .is_some_and(StoredAccount::signed_in)
+        {
+            return;
+        }
+        if let Some((&id, _)) = self
+            .map
+            .iter()
+            .find(|(_, v)| v.signed_in())
+            .or_else(|| self.map.first_key_value())
+        {
+            self.active = id;
+        }
+    }
 }
 
 fn val_cred(c: StoredCred) -> Result<AC, String> {
@@ -182,30 +235,6 @@ fn val_out(mut a: SignedOutAccount) -> Result<AC, String> {
     a.email = a.email.and_then(nonempty);
     a.account_id = a.account_id.and_then(nonempty);
     Ok(AC::SignedOut(a))
-}
-
-impl Accts {
-    fn find_id(&self, pred: impl Fn(&AC) -> bool) -> Option<u32> {
-        self.map
-            .iter()
-            .rfind(|(_, v)| v.as_ref().is_ok_and(&pred))
-            .map(|(&i, _)| i)
-    }
-
-    fn select_active(&mut self) {
-        let is_signed = |v: &Result<AC, String>| !matches!(v, Ok(AC::SignedOut(_)));
-        if self.map.get(&self.active).is_some_and(is_signed) {
-            return;
-        }
-        if let Some((&id, _)) = self
-            .map
-            .iter()
-            .find(|(_, v)| is_signed(v))
-            .or_else(|| self.map.first_key_value())
-        {
-            self.active = id;
-        }
-    }
 }
 
 fn same_account(old: &AC, new: &AC) -> bool {
@@ -280,10 +309,28 @@ impl JsonFileCredentialStore {
         lock_for(&self.path).map_err(io::Error::other)
     }
 
-    fn read_locked(&self) -> io::Result<(BTreeMap<String, Accts>, Regs)> {
-        let mut providers = BTreeMap::new();
-        for (p, entry) in read_json::<BTreeMap<String, StoredEntry>>(&self.path)? {
-            validate_provider_id(&p)?;
+    fn read_raw_locked(&self) -> io::Result<(BTreeMap<String, serde_json::Value>, Regs)> {
+        let raw_creds: BTreeMap<String, serde_json::Value> = read_json(&self.path)?;
+        let regs: Regs = read_json(&self.regs_path())?;
+        Ok((raw_creds, regs))
+    }
+
+    fn parse_provider(
+        &self,
+        p: &str,
+        raw_creds: &BTreeMap<String, serde_json::Value>,
+        regs: &Regs,
+    ) -> io::Result<Option<Accts>> {
+        let mut saved = if let Some(val) = raw_creds.get(p) {
+            let entry: StoredEntry = serde_json::from_value(val.clone()).map_err(|e| {
+                io_err(
+                    EK::InvalidData,
+                    format!(
+                        "invalid credential entry for `{p}` in {}: {e}",
+                        self.path.display()
+                    ),
+                )
+            })?;
             let (active, raw) = match entry {
                 StoredEntry::Single(c) => (1, BTreeMap::from([(1, c)])),
                 StoredEntry::Accounts { active, accounts } => {
@@ -308,70 +355,86 @@ impl JsonFileCredentialStore {
                     format!("provider `{p}` has no active account {active}"),
                 ));
             }
-            let map = raw.into_iter().map(|(id, c)| (id, val_cred(c))).collect();
-            providers.insert(p, Accts { active, map });
-        }
-        let regs: Regs = read_json(&self.regs_path())?;
-        for (p, map) in &regs {
-            validate_provider_id(p)?;
-            if map.is_empty() {
-                continue;
-            }
-            let saved = providers.entry(p.clone()).or_insert_with(|| Accts {
+            let map = raw
+                .into_iter()
+                .map(|(id, c)| (id, StoredAccount::SignedIn(c)))
+                .collect();
+            Some(Accts { active, map })
+        } else {
+            None
+        };
+        if let Some(map) = regs.get(p).filter(|m| !m.is_empty()) {
+            let entry = saved.get_or_insert_with(|| Accts {
                 active: 0,
                 map: BTreeMap::new(),
             });
             for (&id, r) in map {
-                saved.map.entry(id).or_insert_with(|| val_out(r.clone()));
+                entry
+                    .map
+                    .entry(id)
+                    .or_insert_with(|| StoredAccount::SignedOut(r.clone()));
             }
-            saved.select_active();
+            entry.select_active();
         }
-        Ok((providers, regs))
+        Ok(saved)
     }
 
-    fn write(
+    fn write_provider(
         &self,
-        providers: BTreeMap<String, Accts>,
-        old: Regs,
+        p: &str,
+        updated: Option<Accts>,
+        mut raw_creds: BTreeMap<String, serde_json::Value>,
+        old_regs: Regs,
         regs_first: bool,
     ) -> io::Result<()> {
-        let (mut creds, mut regs) = (BTreeMap::new(), BTreeMap::new());
-        for (p, mut a) in providers {
-            a.select_active();
-            let (mut cm, mut rm) = (BTreeMap::new(), BTreeMap::new());
-            for (id, r) in a.map {
-                match ok_cred(&r)? {
-                    AC::Api { token } => {
-                        cm.insert(id.to_string(), StoredCred::Api { token });
-                    }
-                    AC::OAuth(o) => {
-                        cm.insert(id.to_string(), StoredCred::OAuth(o));
-                    }
-                    AC::SignedOut(s) => {
-                        rm.insert(id, s);
+        let mut regs = old_regs.clone();
+        match updated {
+            Some(mut a) => {
+                a.select_active();
+                let (mut cm, mut rm) = (BTreeMap::new(), BTreeMap::new());
+                for (id, acc) in a.map {
+                    match acc {
+                        StoredAccount::SignedIn(c) => {
+                            cm.insert(id.to_string(), c);
+                        }
+                        StoredAccount::SignedOut(s) => {
+                            rm.insert(id, s);
+                        }
                     }
                 }
+                if cm.len() == 1
+                    && let Some(c) = cm.remove("1")
+                {
+                    raw_creds.insert(
+                        p.to_owned(),
+                        serde_json::to_value(StoredEntry::Single(c)).map_err(io::Error::other)?,
+                    );
+                } else if !cm.is_empty() {
+                    raw_creds.insert(
+                        p.to_owned(),
+                        serde_json::to_value(StoredEntry::Accounts {
+                            active: a.active,
+                            accounts: cm,
+                        })
+                        .map_err(io::Error::other)?,
+                    );
+                } else {
+                    raw_creds.remove(p);
+                }
+                if !rm.is_empty() {
+                    regs.insert(p.to_owned(), rm);
+                } else {
+                    regs.remove(p);
+                }
             }
-            if cm.len() == 1
-                && let Some(c) = cm.remove("1")
-            {
-                creds.insert(p.clone(), StoredEntry::Single(c));
-            } else if !cm.is_empty() {
-                creds.insert(
-                    p.clone(),
-                    StoredEntry::Accounts {
-                        active: a.active,
-                        accounts: cm,
-                    },
-                );
-            }
-            if !rm.is_empty() {
-                regs.insert(p, rm);
+            None => {
+                raw_creds.remove(p);
+                regs.remove(p);
             }
         }
-        let wc = || write_json(&self.path, &creds);
+        let wc = || write_json(&self.path, &raw_creds);
         let wr = || {
-            if regs != old {
+            if regs != old_regs {
                 write_json(&self.regs_path(), &regs)
             } else {
                 Ok(())
@@ -391,21 +454,23 @@ impl JsonFileCredentialStore {
     ) -> io::Result<R> {
         validate_provider_id(p)?;
         let _l = self.lock()?;
-        f(self.read_locked()?.0.remove(p))
+        let (raw_creds, regs) = self.read_raw_locked()?;
+        f(self.parse_provider(p, &raw_creds, &regs)?)
     }
 
     fn edit<R>(
         &self,
         p: &str,
         regs_first: bool,
-        f: impl FnOnce(&mut BTreeMap<String, Accts>) -> io::Result<(bool, R)>,
+        f: impl FnOnce(&mut Option<Accts>) -> io::Result<(bool, R)>,
     ) -> io::Result<R> {
         validate_provider_id(p)?;
         let _l = self.lock()?;
-        let (mut ps, regs) = self.read_locked()?;
-        let (dirty, out) = f(&mut ps)?;
+        let (raw_creds, regs) = self.read_raw_locked()?;
+        let mut cur = self.parse_provider(p, &raw_creds, &regs)?;
+        let (dirty, out) = f(&mut cur)?;
         if dirty {
-            self.write(ps, regs, regs_first)?;
+            self.write_provider(p, cur, raw_creds, regs, regs_first)?;
         }
         Ok(out)
     }
@@ -427,13 +492,13 @@ impl JsonFileCredentialStore {
     }
 
     pub fn load(&self, p: &str) -> io::Result<Option<AC>> {
-        self.read_provider(p, |s| s.map(|s| ok_cred(&s.map[&s.active])).transpose())
+        self.read_provider(p, |s| s.map(|s| s.map[&s.active].to_cred()).transpose())
     }
 
     pub(crate) fn load_usable(&self, p: &str) -> io::Result<Option<AC>> {
         self.read_provider(p, |s| {
             let Some(s) = s else { return Ok(None) };
-            let cred = ok_cred(&s.map[&s.active])?;
+            let cred = s.map[&s.active].to_cred()?;
             match &cred {
                 AC::SignedOut(a) => Err(io_err(EK::PermissionDenied, a.hint(p, s.active))),
                 AC::OAuth(_) => {
@@ -446,8 +511,8 @@ impl JsonFileCredentialStore {
     }
 
     pub fn save(&self, p: &str, cred: &AC) -> io::Result<u32> {
-        self.edit(p, false, |ps| {
-            let id = match ps.get_mut(p) {
+        self.edit(p, false, |cur| {
+            let id = match cur.as_mut() {
                 Some(s) => {
                     let id = match s.find_id(|o| same_account(o, cred)) {
                         Some(id) => id,
@@ -460,13 +525,13 @@ impl JsonFileCredentialStore {
                                 io::Error::other(format!("`{p}` has exhausted its account ids"))
                             })?,
                     };
-                    s.map.insert(id, Ok(cred.clone()));
+                    s.map.insert(id, StoredAccount::from_cred(cred));
                     s.active = id;
                     id
                 }
                 None => {
-                    let map = BTreeMap::from([(1, Ok(cred.clone()))]);
-                    ps.insert(p.into(), Accts { active: 1, map });
+                    let map = BTreeMap::from([(1, StoredAccount::from_cred(cred))]);
+                    *cur = Some(Accts { active: 1, map });
                     1
                 }
             };
@@ -475,15 +540,31 @@ impl JsonFileCredentialStore {
     }
 
     pub fn remove(&self, p: &str) -> io::Result<bool> {
-        self.edit(p, true, |ps| {
-            let r = ps.remove(p).is_some();
-            Ok((r, r))
-        })
+        validate_provider_id(p)?;
+        let _l = self.lock()?;
+        let (raw_creds, regs) = self.read_raw_locked()?;
+        let existed = raw_creds.contains_key(p) || regs.get(p).is_some_and(|m| !m.is_empty());
+        if existed {
+            self.write_provider(p, None, raw_creds, regs, true)?;
+        }
+        Ok(existed)
     }
 
     pub fn list(&self) -> io::Result<Vec<String>> {
         let _l = self.lock()?;
-        Ok(self.read_locked()?.0.into_keys().collect())
+        let (raw_creds, regs) = self.read_raw_locked()?;
+        let mut names = std::collections::BTreeSet::new();
+        for p in raw_creds.keys() {
+            validate_provider_id(p)?;
+            names.insert(p.clone());
+        }
+        for (p, m) in &regs {
+            validate_provider_id(p)?;
+            if !m.is_empty() {
+                names.insert(p.clone());
+            }
+        }
+        Ok(names.into_iter().collect())
     }
 
     pub(crate) fn accounts(&self, p: &str) -> io::Result<Vec<SavedAccount>> {
@@ -492,7 +573,7 @@ impl JsonFileCredentialStore {
             s.map
                 .into_iter()
                 .map(|(id, r)| {
-                    let credential = ok_cred(&r)?;
+                    let credential = r.to_cred()?;
                     Ok(SavedAccount {
                         id,
                         active: id == s.active && credential.signed_in(),
@@ -509,8 +590,8 @@ impl JsonFileCredentialStore {
         prev: &OAuthCredential,
         next: OAuthCredential,
     ) -> io::Result<bool> {
-        self.edit(p, false, |ps| {
-            let Some(s) = ps.get_mut(p) else {
+        self.edit(p, false, |cur| {
+            let Some(s) = cur.as_mut() else {
                 return Ok((false, false));
             };
             let Some(id) = s.find_id(|c| c.oauth() == Some(prev)) else {
@@ -521,7 +602,8 @@ impl JsonFileCredentialStore {
                 Err(e) if e.kind() == EK::PermissionDenied => return Ok((false, false)),
                 Err(e) => return Err(e),
             }
-            s.map.insert(id, Ok(AC::OAuth(next)));
+            s.map
+                .insert(id, StoredAccount::SignedIn(StoredCred::OAuth(next)));
             Ok((true, true))
         })
     }
@@ -549,31 +631,33 @@ impl JsonFileCredentialStore {
                 store: self,
                 provider: p.into(),
                 id,
-                credential: ok_cred(&r)?,
+                credential: r.to_cred()?,
                 _lock: lock,
             }))
         })
     }
 
     pub(crate) fn replace_account(&self, p: &str, id: u32, cred: &AC) -> io::Result<bool> {
-        self.edit(p, false, |ps| {
-            let Some(s) = ps.get_mut(p).filter(|s| s.map.contains_key(&id)) else {
+        self.edit(p, false, |cur| {
+            let Some(s) = cur.as_mut().filter(|s| s.map.contains_key(&id)) else {
                 return Ok((false, false));
             };
-            s.map.insert(id, Ok(cred.clone()));
+            s.map.insert(id, StoredAccount::from_cred(cred));
             s.active = id;
             Ok((true, true))
         })
     }
 
     pub(crate) fn activate(&self, p: &str, id: u32) -> io::Result<bool> {
-        self.edit(p, false, |ps| {
-            let Some(s) = ps.get_mut(p) else {
+        self.edit(p, false, |cur| {
+            let Some(s) = cur.as_mut() else {
                 return Ok((false, false));
             };
             match s.map.get(&id) {
-                Some(Ok(AC::SignedOut(a))) => Err(io_err(EK::PermissionDenied, a.hint(p, id))),
-                Some(_) => {
+                Some(StoredAccount::SignedOut(a)) => {
+                    Err(io_err(EK::PermissionDenied, a.hint(p, id)))
+                }
+                Some(StoredAccount::SignedIn(_)) => {
                     s.active = id;
                     Ok((true, true))
                 }
@@ -620,9 +704,15 @@ impl AccountLogout<'_> {
                 self.provider, self.id
             ))
         };
-        self.store.edit(&self.provider, true, |ps| {
-            let s = ps.get_mut(&self.provider).ok_or_else(changed)?;
-            if s.map.get(&self.id).map(ok_cred).transpose()?.as_ref() != Some(&self.credential) {
+        self.store.edit(&self.provider, true, |cur| {
+            let s = cur.as_mut().ok_or_else(changed)?;
+            if s.map
+                .get(&self.id)
+                .map(StoredAccount::to_cred)
+                .transpose()?
+                .as_ref()
+                != Some(&self.credential)
+            {
                 return Err(changed());
             }
             let ret = self.credential.oauth().filter(|_| !forget).and_then(|o| {
@@ -634,12 +724,12 @@ impl AccountLogout<'_> {
                 })
             });
             if let Some(a) = ret {
-                s.map.insert(self.id, Ok(AC::SignedOut(a)));
+                s.map.insert(self.id, StoredAccount::SignedOut(a));
             } else {
                 s.map.remove(&self.id);
             }
             if s.map.is_empty() {
-                ps.remove(&self.provider);
+                *cur = None;
             }
             Ok((true, ()))
         })
@@ -725,5 +815,45 @@ mod tests {
             .finish(false)
             .unwrap();
         assert!(store.load("openai").unwrap().is_none());
+    }
+
+    #[test]
+    fn broken_or_empty_provider_entry_does_not_block_saving_unrelated_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = auth_file_in(dir.path());
+        fs::write(
+            &path,
+            serde_json::json!({
+                "empty-provider": { "type": "api", "token": "   " },
+                "malformed-provider": { "type": "unknown", "garbage": 42 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = JsonFileCredentialStore::new(path.clone());
+        let valid = AC::Api {
+            token: "sk-valid-anthropic".into(),
+        };
+        assert_eq!(store.save("anthropic", &valid).unwrap(), 1);
+        assert_eq!(
+            store
+                .load("anthropic")
+                .unwrap()
+                .as_ref()
+                .map(AC::access_token),
+            Some("sk-valid-anthropic")
+        );
+        assert_eq!(
+            store.load("empty-provider").unwrap_err().kind(),
+            EK::InvalidData
+        );
+        assert_eq!(
+            store.load("malformed-provider").unwrap_err().kind(),
+            EK::InvalidData
+        );
+        // Untouched raw entries remain preserved on disk.
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["empty-provider"]["token"], "   ");
+        assert_eq!(raw["malformed-provider"]["garbage"], 42);
     }
 }
