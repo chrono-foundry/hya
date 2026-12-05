@@ -1,5 +1,4 @@
 use super::*;
-use futures::future::BoxFuture;
 use hya_api::v2::turn_client::TurnClient;
 use hya_native_v3_wire::domain::Role;
 use hya_store::count_projection_reads;
@@ -410,37 +409,25 @@ struct HandoffOnIdleCheck {
     release_inline: bool,
 }
 
+#[async_trait::async_trait]
 impl hya_tool::host_runtime::NativeService for HandoffOnIdleCheck {
     fn id(&self) -> &str {
         "handoff-on-idle-check"
     }
 
-    fn start<'life0, 'async_trait>(
-        &'life0 self,
+    async fn start(
+        &self,
         _: Arc<dyn hya_tool::host_runtime::HostRuntime>,
-    ) -> BoxFuture<'async_trait, Result<(), hya_tool::host_runtime::HostError>>
-    where
-        'life0: 'async_trait,
-    {
-        Box::pin(async { Ok(()) })
+    ) -> Result<(), hya_tool::host_runtime::HostError> {
+        Ok(())
     }
 
-    fn stop<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> BoxFuture<'async_trait, Result<(), hya_tool::host_runtime::HostError>>
-    where
-        'life0: 'async_trait,
-    {
-        self.stop_body()
+    async fn stop(&self) -> Result<(), hya_tool::host_runtime::HostError> {
+        Ok(())
     }
 
-    fn health<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> BoxFuture<'async_trait, hya_tool::host_runtime::ServiceHealth>
-    where
-        'life0: 'async_trait,
-    {
-        self.health_body()
+    async fn health(&self) -> hya_tool::host_runtime::ServiceHealth {
+        hya_tool::host_runtime::ServiceHealth::healthy("ready")
     }
 
     fn is_session_busy(&self, session: SessionId) -> bool {
@@ -463,16 +450,6 @@ impl hya_tool::host_runtime::NativeService for HandoffOnIdleCheck {
             }
             _ => false,
         }
-    }
-}
-
-impl HandoffOnIdleCheck {
-    fn stop_body<'a>(&'a self) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn health_body<'a>(&'a self) -> BoxFuture<'a, hya_tool::host_runtime::ServiceHealth> {
-        Box::pin(async move { hya_tool::host_runtime::ServiceHealth::healthy("ready") })
     }
 }
 

@@ -1354,6 +1354,7 @@ impl Default for StageHook {
     }
 }
 
+#[async_trait::async_trait]
 impl NativeHook for StageHook {
     fn id(&self) -> &str {
         "native-v3-stage-test"
@@ -1368,63 +1369,41 @@ impl NativeHook for StageHook {
     fn declared_points(&self) -> &[String] {
         &self.points
     }
-    fn invoke_declared<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        _: &'life1 str,
-        _: Value,
-    ) -> BoxFuture<'async_trait, Result<Option<Value>, HostError>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-    {
-        Box::pin(async { Ok(Some(json!({"hook": true}))) })
+    async fn invoke_declared(&self, _: &str, _: Value) -> Result<Option<Value>, HostError> {
+        Ok(Some(json!({"hook":true})))
     }
 
-    fn tool_execute_after<'life0, 'async_trait>(
-        &'life0 self,
+    async fn tool_execute_after(
+        &self,
         input: NativeToolAfterInput,
-    ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
-    where
-        'life0: 'async_trait,
-    {
-        self.tool_execute_after_body(input)
-    }
-}
-
-impl StageHook {
-    fn tool_execute_after_body<'a>(
-        &'a self,
-        input: NativeToolAfterInput,
-    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
-        Box::pin(async move {
-            let (engine, peer) = self.peer.get().unwrap();
-            let stage = engine
-                .upgrade()
-                .unwrap()
-                .capture_event_stager(input.session)
-                .unwrap();
-            let packet = Packet::new(h::StageExtensionEventRequest {
-                target_session: input.session.to_string(),
-                bundle: ID.into(),
-                kind: "stage".into(),
-                receipt_id: Some(42),
-                ..Default::default()
-            })
-            .encode(ENCODING_PROTOBUF)
+    ) -> Result<NativeToolAfterOutcome, HostError> {
+        let (engine, peer) = self.peer.get().unwrap();
+        let stage = engine
+            .upgrade()
+            .unwrap()
+            .capture_event_stager(input.session)
             .unwrap();
-            let call = peer
-                .invoke_with_staging_token(
-                    input.session,
-                    options(702, 4, ENCODING_PROTOBUF),
-                    Arc::new(stage),
-                    |_| Ok(packet),
-                )
-                .unwrap();
-            let reply = call.wait().await;
-            assert_eq!(reply.code, STATUS_OK, "{reply:?}");
-            Ok(NativeToolAfterOutcome::Continue {
-                result: input.result,
-            })
+        let packet = Packet::new(h::StageExtensionEventRequest {
+            target_session: input.session.to_string(),
+            bundle: ID.into(),
+            kind: "stage".into(),
+            receipt_id: Some(42),
+            ..Default::default()
+        })
+        .encode(ENCODING_PROTOBUF)
+        .unwrap();
+        let call = peer
+            .invoke_with_staging_token(
+                input.session,
+                options(702, 4, ENCODING_PROTOBUF),
+                Arc::new(stage),
+                |_| Ok(packet),
+            )
+            .unwrap();
+        let reply = call.wait().await;
+        assert_eq!(reply.code, STATUS_OK, "{reply:?}");
+        Ok(NativeToolAfterOutcome::Continue {
+            result: input.result,
         })
     }
 }
@@ -1519,7 +1498,6 @@ async fn extension_staging_commits_through_the_active_tool_result() {
     f.loaded.shutdown().await;
 }
 
-use futures::future::BoxFuture;
 use hya_engine::sidecar::{
     BoundSidecarFactory, SidecarEnvironment, SidecarHandle, SidecarLifecycle, SidecarStart,
 };
@@ -1687,6 +1665,7 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
     }
 
     struct After(OnceLock<Weak<SessionEngine>>);
+    #[async_trait::async_trait]
     impl NativeHook for After {
         fn id(&self) -> &str {
             "after"
@@ -1694,50 +1673,36 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
         fn hook_points(&self) -> &[HookPoint] {
             &[HookPoint::ToolExecuteAfter]
         }
-        fn tool_execute_after<'life0, 'async_trait>(
-            &'life0 self,
+        async fn tool_execute_after(
+            &self,
             input: NativeToolAfterInput,
-        ) -> BoxFuture<'async_trait, Result<NativeToolAfterOutcome, HostError>>
-        where
-            'life0: 'async_trait,
-        {
-            self.tool_execute_after_body(input)
-        }
-    }
-
-    impl After {
-        fn tool_execute_after_body<'a>(
-            &'a self,
-            input: NativeToolAfterInput,
-        ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
-            Box::pin(async move {
-                if input.tool != "claim_probe" {
-                    return Ok(NativeToolAfterOutcome::Continue {
-                        result: input.result,
-                    });
-                }
-                assert!(
-                    matches!(input.result, NativeToolResult::Ok { output, .. } if output == "nested-before-hook")
-                );
-                self.0
-                    .get()
-                    .unwrap()
-                    .upgrade()
-                    .unwrap()
-                    .stage_extension_event(
-                        input.session,
-                        input.session,
-                        "acme/v3-demo",
-                        "nested-stage",
-                        json!({"verified": true}),
-                        None,
-                    )?;
-                Ok(NativeToolAfterOutcome::Continue {
-                    result: NativeToolResult::Ok {
-                        output: json!("nested-after-hook"),
-                        time_ms: 0,
-                    },
-                })
+        ) -> Result<NativeToolAfterOutcome, HostError> {
+            if input.tool != "claim_probe" {
+                return Ok(NativeToolAfterOutcome::Continue {
+                    result: input.result,
+                });
+            }
+            assert!(
+                matches!(input.result, NativeToolResult::Ok { output, .. } if output == "nested-before-hook")
+            );
+            self.0
+                .get()
+                .unwrap()
+                .upgrade()
+                .unwrap()
+                .stage_extension_event(
+                    input.session,
+                    input.session,
+                    "acme/v3-demo",
+                    "nested-stage",
+                    json!({"verified": true}),
+                    None,
+                )?;
+            Ok(NativeToolAfterOutcome::Continue {
+                result: NativeToolResult::Ok {
+                    output: json!("nested-after-hook"),
+                    time_ms: 0,
+                },
             })
         }
     }
