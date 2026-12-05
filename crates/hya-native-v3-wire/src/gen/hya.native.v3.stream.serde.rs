@@ -3,82 +3,82 @@ crate::protojson::impl_de_msg!(
     deny_unknown: false,
     EventFilter,
     fields: [
-        (sessions, "sessions", "sessions", plain),
-        (event_kinds, "eventKinds", "event_kinds", plain),
-        (owner_bundles, "ownerBundles", "owner_bundles", plain),
+        (sessions, "sessions", plain),
+        (event_kinds, "eventKinds" | "event_kinds", plain),
+        (owner_bundles, "ownerBundles" | "owner_bundles", plain),
     ]
 );
 crate::protojson::impl_oneof_msg!(
     deny_unknown: false,
     LiveDelta,
     fields: [
-        (session, "session", "session", string),
-        (message_id, "messageId", "message_id", string),
-        (part_id, "partId", "part_id", string),
+        (session, "session", string),
+        (message_id, "messageId" | "message_id", string),
+        (part_id, "partId" | "part_id", string),
     ],
     oneof: delta => live_delta::Delta {
-        ("text", "text") => Text(plain),
-        ("reasoning", "reasoning") => Reasoning(plain),
-        ("toolInput", "tool_input") => ToolInput(plain),
+        ("text") => Text(plain),
+        ("reasoning") => Reasoning(plain),
+        ("toolInput" | "tool_input") => ToolInput(plain),
     }
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: false,
     DurablePart,
     fields: [
-        (envelope, "envelope", "envelope", opt_plain),
+        (envelope, "envelope", opt_plain),
     ]
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: false,
     ObserverEvent,
     fields: [
-        (envelope, "envelope", "envelope", opt_plain),
+        (envelope, "envelope", opt_plain),
     ]
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: false,
     ObserverRecord,
     fields: [
-        (event, "event", "event", opt_plain),
-        (attachments, "attachments", "attachments", plain),
+        (event, "event", opt_plain),
+        (attachments, "attachments", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: false,
     ObserverAttachment,
     fields: [
-        (media, "media", "media", num),
-        (data, "data", "data", bytes),
+        (media, "media", num),
+        (data, "data", bytes),
     ]
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: false,
     SessionLifecycle,
     fields: [
-        (session, "session", "session", plain),
-        (point, "point", "point", enum(crate::wire::bundle::HookPoint)),
-        (watermark, "watermark", "watermark", num),
+        (session, "session", plain),
+        (point, "point", enum(crate::wire::bundle::HookPoint)),
+        (watermark, "watermark", num),
     ]
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: false,
     TransientState,
     fields: [
-        (bundle, "bundle", "bundle", plain),
-        (session, "session", "session", plain),
-        (key, "key", "key", plain),
-        (value, "value", "value", opt_plain),
-        (revision, "revision", "revision", num),
+        (bundle, "bundle", plain),
+        (session, "session", plain),
+        (key, "key", plain),
+        (value, "value", opt_plain),
+        (revision, "revision", num),
     ]
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: false,
     CommitReceipt,
     fields: [
-        (staging_token, "stagingToken", "staging_token", num),
-        (receipt_id, "receiptId", "receipt_id", num),
-        (envelopes, "envelopes", "envelopes", plain),
+        (staging_token, "stagingToken" | "staging_token", num),
+        (receipt_id, "receiptId" | "receipt_id", num),
+        (envelopes, "envelopes", plain),
     ]
 );
 crate::protojson::impl_oneof_msg!(
@@ -87,23 +87,23 @@ crate::protojson::impl_oneof_msg!(
     fields: [
     ],
     oneof: update => model_chunk::Update {
-        ("textDelta", "text_delta") => TextDelta(plain),
-        ("reasoningDelta", "reasoning_delta") => ReasoningDelta(plain),
-        ("toolCall", "tool_call") => ToolCall(plain),
-        ("usage", "usage") => Usage(plain),
-        ("finished", "finished") => Finished(enum(crate::wire::FinishReason)),
-        ("error", "error") => Error(plain),
-        ("textBody", "text_body") => TextBody(plain),
-        ("reasoningBody", "reasoning_body") => ReasoningBody(plain),
+        ("textDelta" | "text_delta") => TextDelta(plain),
+        ("reasoningDelta" | "reasoning_delta") => ReasoningDelta(plain),
+        ("toolCall" | "tool_call") => ToolCall(plain),
+        ("usage") => Usage(plain),
+        ("finished") => Finished(enum(crate::wire::FinishReason)),
+        ("error") => Error(plain),
+        ("textBody" | "text_body") => TextBody(plain),
+        ("reasoningBody" | "reasoning_body") => ReasoningBody(plain),
     }
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: false,
     HookObservation,
     fields: [
-        (handle, "handle", "handle", num),
-        (hook_point_id, "hookPointId", "hook_point_id", plain),
-        (session, "session", "session", opt_plain),
-        (payload_json, "payloadJson", "payload_json", bytes),
+        (handle, "handle", num),
+        (hook_point_id, "hookPointId" | "hook_point_id", plain),
+        (session, "session", opt_plain),
+        (payload_json, "payloadJson" | "payload_json", bytes),
     ]
 );

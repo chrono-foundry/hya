@@ -141,6 +141,19 @@ async fn session_crud_defaults_and_error_model() {
             "invalid_argument",
         );
     }
+    // Unknown field diagnostics list accepted fields rather than "there are no fields".
+    let (unknown_status, unknown_body) = post(&app, "/v2/sessions", json!({"agnt": "build"})).await;
+    assert_err(
+        (unknown_status, unknown_body.clone()),
+        StatusCode::BAD_REQUEST,
+        "invalid_argument",
+    );
+    assert!(
+        unknown_body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("agent") && !m.contains("there are no fields")),
+        "{unknown_body}"
+    );
     // A valid JSON body followed by more data is rejected, not truncated.
     let resp = app
         .clone()

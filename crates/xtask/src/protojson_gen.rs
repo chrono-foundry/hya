@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use anyhow::{Result, bail};
 use heck::{ToSnakeCase, ToUpperCamelCase};
 use prost_types::field_descriptor_proto::{Label, Type};
-use prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorSet};
+use prost_types::{DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorSet};
 
 pub(crate) struct ProtojsonPlan {
     pub(crate) type_attrs: Vec<(String, String)>,
@@ -46,7 +46,7 @@ pub(crate) fn plan(
         }
         let buf = out.serde_files.entry(p.to_owned()).or_default();
         for en in &file.enum_type {
-            writeln!(buf, "crate::protojson::impl_enum!({});", camel(en.name()))?;
+            emit_enum(buf, &camel(en.name()), en)?;
         }
         let pfx = format!(".{p}");
         for msg in &file.message_type {
@@ -101,10 +101,9 @@ fn visit(
             let k = de_kind(ctx, msg, f)?;
             writeln!(
                 buf,
-                "        ({}, {:?}, {:?}, {k}),",
+                "        ({}, {}, {k}),",
                 snake(f.name()),
-                f.json_name(),
-                f.name()
+                field_names(f)
             )?;
         }
         writeln!(buf, "    ]\n);")?;
@@ -128,10 +127,9 @@ fn visit(
             let k = oneof_kind(ctx, f, false)?;
             writeln!(
                 buf,
-                "        ({}, {:?}, {:?}, {k}),",
+                "        ({}, {}, {k}),",
                 snake(f.name()),
-                f.json_name(),
-                f.name()
+                field_names(f)
             )?;
         }
         writeln!(
@@ -144,9 +142,8 @@ fn visit(
             let k = oneof_kind(ctx, f, true)?;
             writeln!(
                 buf,
-                "        ({:?}, {:?}) => {}({k}),",
-                f.json_name(),
-                f.name(),
+                "        ({}) => {}({k}),",
+                field_names(f),
                 camel(f.name())
             )?;
         }
@@ -156,11 +153,7 @@ fn visit(
     let mut nested = mods.to_vec();
     nested.push(snake(msg.name()));
     for en in &msg.enum_type {
-        writeln!(
-            buf,
-            "crate::protojson::impl_enum!({});",
-            join(&nested, &camel(en.name()))
-        )?;
+        emit_enum(buf, &join(&nested, &camel(en.name())), en)?;
     }
     for m in &msg.nested_type {
         visit(ctx, m, &fqn, &nested, ta, fa, buf)?;
@@ -335,6 +328,25 @@ fn enum_ty(ctx: &Ctx<'_>, f: &FieldDescriptorProto) -> Result<String> {
     }
     write!(path, "::{}", camel(last))?;
     Ok(path)
+}
+
+fn emit_enum(buf: &mut String, ty: &str, en: &EnumDescriptorProto) -> Result<()> {
+    let names: Vec<String> = en.value.iter().map(|v| format!("{:?}", v.name())).collect();
+    writeln!(
+        buf,
+        "crate::protojson::impl_enum!({ty}, [{}]);",
+        names.join(", ")
+    )?;
+    Ok(())
+}
+
+fn field_names(f: &FieldDescriptorProto) -> String {
+    let (jn, pn) = (f.json_name(), f.name());
+    if jn == pn {
+        format!("{jn:?}")
+    } else {
+        format!("{jn:?} | {pn:?}")
+    }
 }
 
 fn join(mods: &[String], name: &str) -> String {

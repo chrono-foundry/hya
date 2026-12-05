@@ -159,5 +159,46 @@ mod tests {
                 frame: Some(v2::pty_server_frame::Frame::Output(vec![0xff, 0x00])),
             }
         );
+
+        // 5. Unknown-field and invalid-enum diagnostics name accepted fields / variants.
+        let unknown_err = serde_json::from_str::<v2::CreateSessionRequest>(r#"{"agnt": "build"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(unknown_err.contains("agnt"), "{unknown_err}");
+        assert!(unknown_err.contains("agent"), "{unknown_err}");
+        assert!(unknown_err.contains("projectId"), "{unknown_err}");
+        assert!(
+            !unknown_err.contains("there are no fields"),
+            "{unknown_err}"
+        );
+
+        let oneof_unknown = serde_json::from_str::<v2::PtyServerFrame>(r#"{"bogus": 1}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(oneof_unknown.contains("output"), "{oneof_unknown}");
+        assert!(oneof_unknown.contains("uploadFailed"), "{oneof_unknown}");
+
+        let bad_enum_str =
+            serde_json::from_str::<v2::CreateSessionRequest>(r#"{"kind": "TEMPORARY"}"#)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            bad_enum_str.contains("SESSION_KIND_TEMPORARY"),
+            "{bad_enum_str}"
+        );
+        assert!(
+            bad_enum_str.contains("SESSION_KIND_PROJECT"),
+            "{bad_enum_str}"
+        );
+
+        for raw in [r#"{"kind": 99}"#, r#"{"kind": -1}"#] {
+            let bad_enum_num = serde_json::from_str::<v2::CreateSessionRequest>(raw)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                bad_enum_num.contains("SESSION_KIND_TEMPORARY"),
+                "{bad_enum_num}"
+            );
+        }
     }
 }

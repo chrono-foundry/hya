@@ -28,6 +28,7 @@ pub fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 }
 
 pub trait ProtoEnum: Sized + Copy + TryFrom<i32> {
+    const VARIANTS: &'static [&'static str];
     fn as_str_name(&self) -> &'static str;
     fn from_str_name(value: &str) -> Option<Self>;
     fn to_i32(self) -> i32;
@@ -124,12 +125,12 @@ impl<'de, E: ProtoEnum> Deserialize<'de> for EnumVal<E> {
         impl<E: ProtoEnum> Visitor<'_> for V<E> {
             type Value = EnumVal<E>;
             fn expecting(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt.write_str("proto enum")
+                write!(fmt, "expected one of: {:?}", E::VARIANTS)
             }
             fn visit_str<Err: de::Error>(self, v: &str) -> Result<Self::Value, Err> {
                 E::from_str_name(v)
                     .map(|e| EnumVal::new(e.to_i32()))
-                    .ok_or_else(|| Err::custom(format!("unknown enum variant: {v}")))
+                    .ok_or_else(|| Err::unknown_variant(v, E::VARIANTS))
             }
             fn visit_i64<Err: de::Error>(self, v: i64) -> Result<Self::Value, Err> {
                 let e = i32::try_from(v)
@@ -198,8 +199,9 @@ impl<E: ProtoEnum> EnumField<E> {
 }
 
 macro_rules! impl_enum {
-    ($ty:path) => {
+    ($ty:path, [$($name:literal),* $(,)?]) => {
         impl $crate::protojson::ProtoEnum for $ty {
+            const VARIANTS: &'static [&'static str] = &[$($name),*];
             fn as_str_name(&self) -> &'static str {
                 <$ty>::as_str_name(self)
             }
@@ -470,10 +472,10 @@ macro_rules! __de_variant {
 pub(crate) use __de_variant;
 
 macro_rules! __handle_unknown {
-    (true, $other:ident, $map:ident) => {
-        return Err(serde::de::Error::unknown_field($other, &[]));
+    (true, $other:ident, $map:ident, $fields:expr) => {
+        return Err(serde::de::Error::unknown_field($other, $fields));
     };
-    (false, $_other:ident, $map:ident) => {
+    (false, $_other:ident, $map:ident, $_fields:expr) => {
         let _ = $map.next_value::<serde::de::IgnoredAny>()?;
     };
 }
@@ -483,11 +485,12 @@ macro_rules! impl_de_msg {
     (
         deny_unknown: $deny:tt,
         $($msg:ident)::+,
-        fields: [ $( ($field:ident, $jname:literal, $pname:literal, $fkind:ident $( ( $fenum:path ) )? ) ),* $(,)? ]
+        fields: [ $( ($field:ident, $jname:literal $(| $pname:literal)?, $fkind:ident $( ( $fenum:path ) )? ) ),* $(,)? ]
     ) => {
         impl<'de> serde::Deserialize<'de> for $($msg)::+ {
             #[allow(deprecated)]
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                const __FIELDS: &[&str] = &[ $( $( $pname, )? $jname, )* ];
                 struct __Visitor;
                 impl<'de> serde::de::Visitor<'de> for __Visitor {
                     type Value = $($msg)::+;
@@ -499,11 +502,11 @@ macro_rules! impl_de_msg {
                         $( let mut $field = None; )*
                         while let Some(__key) = __map.next_key::<std::borrow::Cow<'de, str>>()? {
                             match __key.as_ref() {
-                                $( $jname | $pname => {
+                                $( $jname $(| $pname)? => {
                                     if $field.is_some() { return Err(serde::de::Error::duplicate_field($jname)); }
                                     $field = $crate::protojson::__de_field!(__map, $fkind $( ( $fenum ) )?);
                                 } )*
-                                _other => { $crate::protojson::__handle_unknown!($deny, _other, __map); }
+                                _other => { $crate::protojson::__handle_unknown!($deny, _other, __map, __FIELDS); }
                             }
                         }
                         Ok($($msg)::+ { $( $field: $crate::protojson::__finish_field!($field, $fkind), )* })
@@ -520,9 +523,9 @@ macro_rules! impl_oneof_msg {
     (
         deny_unknown: $deny:tt,
         $($msg:ident)::+,
-        fields: [ $( ($field:ident, $jname:literal, $pname:literal, $fkind:ident $( ( $fenum:path ) )? ) ),* $(,)? ],
+        fields: [ $( ($field:ident, $jname:literal $(| $pname:literal)?, $fkind:ident $( ( $fenum:path ) )? ) ),* $(,)? ],
         oneof: $oneof_field:ident => $oneof_ty:path {
-            $( ($vjname:literal, $vpname:literal) => $var:ident ( $vkind:ident $( ( $venum:path ) )? ) ),* $(,)?
+            $( ($vjname:literal $(| $vpname:literal)?) => $var:ident ( $vkind:ident $( ( $venum:path ) )? ) ),* $(,)?
         }
     ) => {
         impl serde::Serialize for $($msg)::+ {
@@ -543,6 +546,7 @@ macro_rules! impl_oneof_msg {
         impl<'de> serde::Deserialize<'de> for $($msg)::+ {
             #[allow(deprecated)]
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                const __FIELDS: &[&str] = &[ $( $( $pname, )? $jname, )* $( $( $vpname, )? $vjname, )* ];
                 struct __Visitor;
                 impl<'de> serde::de::Visitor<'de> for __Visitor {
                     type Value = $($msg)::+;
@@ -556,15 +560,15 @@ macro_rules! impl_oneof_msg {
                         let mut $oneof_field: Option<__Oneof> = None;
                         while let Some(__key) = __map.next_key::<std::borrow::Cow<'de, str>>()? {
                             match __key.as_ref() {
-                                $( $jname | $pname => {
+                                $( $jname $(| $pname)? => {
                                     if $field.is_some() { return Err(serde::de::Error::duplicate_field($jname)); }
                                     $field = $crate::protojson::__de_field!(__map, $fkind $( ( $fenum ) )?);
                                 } )*
-                                $( $vjname | $vpname => {
+                                $( $vjname $(| $vpname)? => {
                                     if $oneof_field.is_some() { return Err(serde::de::Error::duplicate_field($vjname)); }
                                     $oneof_field = $crate::protojson::__de_variant!(__map, $vkind $( ( $venum ) )?).map(__Oneof::$var);
                                 } )*
-                                _other => { $crate::protojson::__handle_unknown!($deny, _other, __map); }
+                                _other => { $crate::protojson::__handle_unknown!($deny, _other, __map, __FIELDS); }
                             }
                         }
                         Ok($($msg)::+ { $( $field: $crate::protojson::__finish_field!($field, $fkind), )* $oneof_field })
