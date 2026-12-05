@@ -212,7 +212,7 @@ This monorepo contains the Rust core runtime, protocol contracts, and Bun/TypeSc
 | **[`packages/hya-tui-sdk`](packages/hya-tui-sdk)** | `@hya/tui-sdk` v2 package and sandboxed extension runner for custom TUI panels |
 | **[`crates/hya-code-mode`](crates/hya-code-mode)** | Native Code Mode runtime for calling multiple tools from sandboxed TypeScript |
 
-See **[Architecture Overview](docs/architecture/overview.md)** and **[Repository & Crate Map](docs/architecture/codebase-map.md)** for the full 30-crate workspace layout. Official first-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/chrono-foundry/hya-bundles).
+See **[Architecture Overview](docs/architecture/overview.md)** and **[Repository & Crate Map](docs/architecture/codebase-map.md)** for the full workspace layout. Official first-party bundles live in [`chrono-foundry/hya-bundles`](https://github.com/chrono-foundry/hya-bundles).
 
 ---
 
