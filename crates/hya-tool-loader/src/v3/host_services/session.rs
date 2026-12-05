@@ -596,7 +596,7 @@ fn check_write_count(count: usize) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::tool_loader::v3) fn bounded_envelope<M>(
+pub(in crate::v3) fn bounded_envelope<M>(
     packet: &mut Request<M>,
     item: &p::Envelope,
 ) -> Result<w::Envelope> {

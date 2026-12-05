@@ -372,7 +372,7 @@ impl<O: WireMessage> CountedCall<O> {
 
 /// A cloneable caller bound to a negotiated generation.
 #[derive(Clone)]
-pub(crate) struct V3Client {
+pub struct V3Client {
     generation: u64,
     encodings: Vec<u32>,
     services: Arc<[u64]>,
@@ -382,8 +382,7 @@ pub(crate) struct V3Client {
 
 impl V3Client {
     /// Snapshot counters for the tool conduit transport in this generation.
-    #[cfg(test)]
-    pub(crate) fn tool_batch_metrics(&self) -> super::tool::ToolBatchMetrics {
+    pub fn tool_batch_metrics(&self) -> super::tool::ToolBatchMetrics {
         self.outbound.tool_metrics.snapshot()
     }
 
@@ -391,7 +390,7 @@ impl V3Client {
     ///
     /// # Errors
     /// Returns `CLOSED` if the ID is unavailable or `ALREADY_EXISTS` if already taken.
-    pub(crate) fn take_conduit(&self, id: ffi::ConduitHandle) -> Result<Conduit, ffi::StatusCode> {
+    pub fn take_conduit(&self, id: ffi::ConduitHandle) -> Result<Conduit, ffi::StatusCode> {
         self.outbound.conduits.take(id)
     }
 
@@ -451,7 +450,7 @@ impl V3Client {
 
     /// Start an invocation. Stream handlers run in order on the host's
     /// blocking pool, and can grant credit or start another call.
-    pub(crate) fn invoke(
+    pub fn invoke(
         &self,
         options: CallOptions,
         payload: Payload,
@@ -465,7 +464,7 @@ impl V3Client {
 
     /// Start a call with a host-minted token for this session's run notices.
     /// Replaces `options.context_token` and revokes it at terminal completion.
-    pub(crate) fn invoke_for_session(
+    pub fn invoke_for_session(
         &self,
         session: SessionId,
         options: CallOptions,
@@ -479,25 +478,8 @@ impl V3Client {
             .invoke(options, payload, frame, Some((session, None)), false)
     }
 
-    /// Start a tool after-hook with authority to stage extension events in its
-    /// pending result transaction. The C token expires with this call.
-    #[cfg(test)]
-    pub(crate) fn invoke_for_staged_session(
-        &self,
-        session: SessionId,
-        options: CallOptions,
-        payload: Payload,
-        stage: Arc<EventStager>,
-    ) -> Result<Call, ffi::StatusCode> {
-        if !self.encodings.contains(&options.encoding) {
-            return Err(ffi::STATUS_INVALID_ARGUMENT);
-        }
-        self.outbound
-            .invoke(options, payload, None, Some((session, Some(stage))), false)
-    }
-
     /// Record whether an application-managed service needs Stop during loader teardown.
-    pub(crate) fn record_service_running(&self, handle: u64, running: bool) {
+    pub fn record_service_running(&self, handle: u64, running: bool) {
         let mut managed = lock(&self.managed_services);
         let Some(services) = managed.as_mut() else {
             unreachable!("application must opt into managing service lifecycle");
@@ -510,7 +492,7 @@ impl V3Client {
     }
 
     /// Build a staged request with the same token supplied in its call header.
-    pub(crate) fn invoke_with_staging_token(
+    pub fn invoke_with_staging_token(
         &self,
         session: SessionId,
         options: CallOptions,
@@ -525,7 +507,7 @@ impl V3Client {
     }
 
     /// Signal advisory cancellation without freeing request state.
-    pub(crate) fn cancel(&self, call_id: u64) {
+    pub fn cancel(&self, call_id: u64) {
         self.outbound.cancel(call_id);
     }
 
@@ -566,7 +548,7 @@ impl V3Client {
 
 /// Result of stopping one native generation.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ShutdownReport {
+pub struct ShutdownReport {
     /// Service handles whose Stop RPC failed and the returned statuses.
     pub service_errors: Vec<(HandleIdentity, ffi::StatusCode)>,
     /// Status returned by the optional native finish function.
@@ -740,20 +722,20 @@ impl Lifecycle {
 
 impl LoadedV3 {
     /// Obtain a client for this generation. Calls are refused after shutdown starts.
-    pub(crate) fn client(&self) -> V3Client {
+    pub fn client(&self) -> V3Client {
         self.lifecycle.client.clone()
     }
 
     /// Delegate service lifecycle to the application (also used by read-only
     /// hosts that negotiate exports without ever starting services).
-    pub(crate) fn manage_services_externally(&self) {
+    pub fn manage_services_externally(&self) {
         *lock(&self.lifecycle.client.managed_services) = Some(HashSet::new());
     }
 
     /// Stop admission, cancel and drain both directions, stop exported services,
     /// and release generation-owned resources. Concurrent callers share the
     /// same drain. Dropping the waiter does not interrupt shutdown.
-    pub(crate) async fn shutdown(&self) -> ShutdownReport {
+    pub async fn shutdown(&self) -> ShutdownReport {
         let mut result = self.lifecycle.result.subscribe();
         self.lifecycle.start();
         // The lifecycle retains the sender while shutdown holds &self.

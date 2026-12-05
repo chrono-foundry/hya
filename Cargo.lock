@@ -1452,6 +1452,7 @@ dependencies = [
  "http-body-util",
  "hya-api",
  "hya-bundle",
+ "hya-bundle-trust",
  "hya-cli-driver-example",
  "hya-code-mode",
  "hya-native-v3-wire",
@@ -1462,6 +1463,7 @@ dependencies = [
  "hya-sdk",
  "hya-store",
  "hya-tool",
+ "hya-tool-loader",
  "hya-version",
  "hyper",
  "hyper-util",
@@ -1470,8 +1472,6 @@ dependencies = [
  "libsqlite3-sys",
  "memchr",
  "notify",
- "p256",
- "p384",
  "png",
  "prost",
  "rand_core 0.9.5",
@@ -1479,7 +1479,6 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
- "rsa",
  "secrecy",
  "semver",
  "serde",
@@ -1489,8 +1488,6 @@ dependencies = [
  "sevenz-rust2",
  "sha2",
  "sigstore-trust-root",
- "sigstore-types",
- "sigstore-verify",
  "sqlx",
  "tar",
  "tempfile",
@@ -1537,6 +1534,25 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "hya-bundle-trust"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "ed25519-dalek",
+ "p256",
+ "p384",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sigstore-trust-root",
+ "sigstore-types",
+ "sigstore-verify",
+ "thiserror",
+ "x509-cert",
 ]
 
 [[package]]
@@ -1785,6 +1801,31 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+]
+
+[[package]]
+name = "hya-tool-loader"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hashlink",
+ "hya-bundle",
+ "hya-native-v3-wire",
+ "hya-store",
+ "hya-tool",
+ "hya-version",
+ "libc",
+ "prost",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

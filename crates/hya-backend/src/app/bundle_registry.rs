@@ -4,9 +4,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::bundle_trust::{OfficialPolicy, TrustedRoot, verify_artifact_bundle};
 use hya_bundle::TrustTier;
 use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, inspect_public_package};
+use hya_bundle_trust::{OfficialPolicy, TrustedRoot, verify_artifact_bundle};
 use sha2::{Digest, Sha256};
 
 pub use crate::app::bundle_install::BundleInstallAction;
@@ -218,9 +218,9 @@ impl BundleRegistryRecord {
 }
 
 /// Load the root used for offline install and registry verification.
-pub(crate) fn load_bundle_trusted_root() -> Result<TrustedRoot, crate::bundle_trust::TrustError> {
+pub(crate) fn load_bundle_trusted_root() -> Result<TrustedRoot, hya_bundle_trust::TrustError> {
     let cache = hya_store::user_cache_dir().map(|path| path.join("sigstore"));
-    crate::bundle_trust::load_trusted_root(cache.as_deref())
+    hya_bundle_trust::load_trusted_root(cache.as_deref())
 }
 
 /// Exact archive bytes and proof verified under the official bundle policy.

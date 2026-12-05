@@ -2,7 +2,7 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::bundle_trust::{OfficialPolicy, TrustError, TrustedRoot, verify_artifact_bundle};
+use crate::{OfficialPolicy, TrustError, TrustedRoot, verify_artifact_bundle};
 
 /// Signed registry advisory document served at `/v1/advisories.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,12 +12,12 @@ pub struct AdvisoryList {
     /// Publisher-provided RFC 3339 timestamp.
     pub generated_at: String,
     /// Yanked artifacts.
-    pub(crate) advisories: Vec<AdvisoryEntry>,
+    pub advisories: Vec<AdvisoryEntry>,
 }
 
 /// One yanked artifact identified by bundle ID and SHA-256.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AdvisoryEntry {
+pub struct AdvisoryEntry {
     /// Qualified bundle identifier.
     pub bundle_id: String,
     /// Version attached to the advisory.
@@ -58,7 +58,7 @@ pub fn verify_advisories(
 
 impl AdvisoryList {
     /// Parse the signed generation timestamp for freshness and ordering checks.
-    pub(crate) fn generated_at(&self) -> Result<DateTime<FixedOffset>, TrustError> {
+    pub fn generated_at(&self) -> Result<DateTime<FixedOffset>, TrustError> {
         Ok(DateTime::parse_from_rfc3339(&self.generated_at)?)
     }
 

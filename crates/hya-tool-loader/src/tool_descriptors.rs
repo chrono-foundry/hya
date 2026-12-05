@@ -77,9 +77,7 @@ pub(crate) fn descriptor_value(resource: &PreparedResource) -> Result<Value, Str
 }
 
 /// Read the effects declared by a tool descriptor in a prepared JS bundle.
-pub(crate) fn tool_effect_selector(
-    resource: &PreparedResource,
-) -> Result<Option<EffectSelector>, String> {
+pub fn tool_effect_selector(resource: &PreparedResource) -> Result<Option<EffectSelector>, String> {
     let path = resource.source_path.as_str();
     if !(path.ends_with(".json") || path.ends_with(".yaml") || path.ends_with(".yml")) {
         return Ok(None);

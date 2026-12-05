@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use crate::tool_loader::{Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3, Reply};
 use async_trait::async_trait;
 use hya_native_v3_wire::{
     dispatch::provider::{oauth, oauth_host},
@@ -18,6 +17,7 @@ use hya_native_v3_wire::{
 use hya_provider::{
     OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, oauth::ProviderAuthFlow,
 };
+use hya_tool_loader::{Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, LoadedV3, Reply};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use tokio::{
@@ -587,7 +587,7 @@ struct FlowGuard<'a> {
 impl FlowGuard<'_> {
     async fn step(
         &mut self,
-        call: crate::tool_loader::Call,
+        call: hya_tool_loader::Call,
         operation: &Operation,
     ) -> Result<p::OAuthStepResponse, OAuthError> {
         let reply = self

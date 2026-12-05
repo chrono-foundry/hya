@@ -3,7 +3,7 @@ use x509_cert::{
     der::{Decode, asn1::Utf8StringRef},
 };
 
-use crate::bundle_trust::TrustError;
+use crate::TrustError;
 
 /// Claims read from a Fulcio leaf. Trust these only after cryptographic verification.
 #[derive(Debug, Clone, PartialEq, Eq)]

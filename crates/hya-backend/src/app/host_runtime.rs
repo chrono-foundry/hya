@@ -1826,11 +1826,11 @@ impl AppHostRuntime {
 
 #[cfg(unix)]
 #[async_trait]
-impl crate::tool_loader::PreparedApi for AppHostRuntime {
+impl hya_tool_loader::PreparedApi for AppHostRuntime {
     async fn invoke(
         &self,
         call: BundleApiInvocation,
-    ) -> Result<crate::tool_loader::PreparedApiReply, HostError> {
+    ) -> Result<hya_tool_loader::PreparedApiReply, HostError> {
         self.invoke_api_with_offers(call).await
     }
 }

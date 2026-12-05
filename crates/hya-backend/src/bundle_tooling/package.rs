@@ -314,7 +314,7 @@ pub(crate) fn write_public_package_for_target(
             .map_err(|error| io_error(Path::new(library), error))?;
         prepared.with_native_artifact(PreparedNativeArtifact {
             target: target.to_owned(),
-            abi_version: crate::tool_loader::ABI_VERSION_V3,
+            abi_version: hya_tool_loader::ABI_VERSION_V3,
             abi_digest: String::new(),
             rustc: rustc.to_owned(),
             library_sha256: hex::encode(Sha256::digest(bytes)),
@@ -352,7 +352,7 @@ pub(crate) fn validate_packaged_native(
         .native_artifact
         .as_ref()
         .ok_or_else(|| invalid("native library is missing artifact metadata"))?;
-    let v3 = crate::tool_loader::ABI_VERSION_V3;
+    let v3 = hya_tool_loader::ABI_VERSION_V3;
     if artifact.abi_version != v3 || !artifact.abi_digest.is_empty() {
         return Err(invalid(
             "ABI v3 artifact requires an ABI v3 runtime and an empty ABI digest",

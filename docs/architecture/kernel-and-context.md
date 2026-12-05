@@ -251,7 +251,7 @@ turn-ending tool, it names the tool the model can call to deliver its result.
     ```
 - **Permanent reservation of `todo` and `rewrite`:**
   - `hya_tool::RESERVED_KERNEL_TOOLS` / `hya_backend::core::kernel::tools::is_reserved(name)` mark `todo` and `rewrite` as permanently kernel-exclusive.
-  - `ToolRegistry` rejects registering or aliasing either name, ABI v3 bundle loading (`hya_backend::tool_loader`) rejects bundles exporting either name, and `SessionEngine` advertises the canonical kernel schemas, and `kernel::drive` intercepts the calls.
+  - `ToolRegistry` rejects registering or aliasing either name, ABI v3 bundle loading (`hya-tool-loader`) rejects bundles exporting either name, and `SessionEngine` advertises the canonical kernel schemas, and `kernel::drive` intercepts the calls.
 
 ### Bash file history
 

@@ -177,7 +177,7 @@ async fn workspace_chat_params() -> (
     hya_native_v3_wire::domain::SessionId,
     Arc<crate::engine::SessionEngine>,
     tempfile::TempDir,
-    Arc<crate::tool_loader::LoadedV3>,
+    Arc<hya_tool_loader::LoadedV3>,
 ) {
     use crate::app::host_runtime::AppHostRuntime;
     use crate::engine::{AgentSpec, CategoryRegistry, EventBus, HookChain, SessionEngine};

@@ -208,7 +208,7 @@ async fn invoke_offline_bundle_api(
     }
     #[cfg(not(unix))]
     {
-        crate::tool_loader::load_bundle_v3(target_bundle)?;
+        hya_tool_loader::load_bundle_v3(target_bundle)?;
         unreachable!("the loader requires Unix");
     }
 }
@@ -216,7 +216,7 @@ async fn invoke_offline_bundle_api(
 #[cfg(unix)]
 async fn invoke_v3_global(
     bundle: &Bundle,
-    loaded: &crate::tool_loader::LoadedV3,
+    loaded: &hya_tool_loader::LoadedV3,
     api_id: &str,
     body: Value,
     stateless: bool,

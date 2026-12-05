@@ -9,7 +9,8 @@ Design principles:
      keep `tui` (real `hya` binary <-> precompiled TUI integration) so implicit
      backend behavioral breaks are always caught.
    - Cross-boundary contract/adapter paths (`proto/`, `hya-api`, the
-     `hya-native-v3-wire` domain, `hya-backend`, `hya-plugin*`, `versions.toml`, generated
+     `hya-native-v3-wire` domain, `hya-backend` and the host crates split from it,
+     `hya-plugin*`, `versions.toml`, generated
      contract files, `packages/*/package.json`) trigger both Rust and Frontend.
 2. Pages (`public/` + `docs/`) isolation:
    - `public/**` (root landing page) and `docs/**` (Starlight documentation
@@ -106,6 +107,8 @@ CONTRACT_PREFIXES = (
     "proto/hya/native/v3/",
     "crates/hya-api/",
     "crates/hya-backend/",
+    "crates/hya-tool-loader/",
+    "crates/hya-bundle-trust/",
     "crates/hya-plugin/",
     "crates/hya-plugin-bun/",
     "crates/hya-plugin-claude/",
@@ -127,7 +130,7 @@ CONTRACT_EXACT_FILES = {
 ABI_V3_PREFIXES = (
     "proto/hya/native/v3/",
     "crates/hya-native-v3-wire/",
-    "crates/hya-backend/src/tool_loader/",
+    "crates/hya-tool-loader/",
     "crates/hya-backend/src/bin/hya-abi-v3-conformance.rs",
     "crates/hya-backend/tests/v3_conformance.rs",
     "crates/hya-backend/tests/fixtures/abi-v3.0/",

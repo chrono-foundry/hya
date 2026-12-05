@@ -4,8 +4,8 @@ use hya_native_v3_wire::wire::bundle::ExportRef;
 use prost::Message as _;
 use tokio::sync::{Notify, OnceCell, oneshot};
 
-use crate::tool_loader::v3::rpc::HostDispatch;
-use crate::tool_loader::v3::{Attachment, CallOptions, Payload, Reply, Slab, V3Client};
+use crate::v3::rpc::HostDispatch;
+use crate::v3::{Attachment, CallOptions, Payload, Reply, Slab, V3Client};
 
 use super::*;
 
@@ -610,11 +610,8 @@ async fn declined_finish_keeps_handles_available_to_a_late_native_release() {
     assert_eq!(report.leaked_handles, 1);
     drop(loaded);
     assert_eq!(probe.strong_count(), 1);
-    let late_release: unsafe extern "C" fn(u64) = unsafe {
-        std::mem::transmute(
-            crate::tool_loader::library::symbol(library, b"late_release\0").unwrap(),
-        )
-    };
+    let late_release: unsafe extern "C" fn(u64) =
+        unsafe { std::mem::transmute(crate::library::symbol(library, b"late_release\0").unwrap()) };
     unsafe { late_release(id) };
     bounded(async {
         while probe.strong_count() != 0 {

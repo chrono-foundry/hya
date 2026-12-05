@@ -8,7 +8,6 @@ use crate::engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     SourceApi,
 };
-use crate::tool_loader::{Attachment, CallOptions, LoadedV3, Slab, V3Client, V3LoadError};
 use hya_bundle::Bundle;
 use hya_native_v3_wire::domain::Event;
 use hya_native_v3_wire::{
@@ -17,6 +16,7 @@ use hya_native_v3_wire::{
     rpc::Packet,
     wire::{self as w, bundle as b},
 };
+use hya_tool_loader::{Attachment, CallOptions, LoadedV3, Slab, V3Client, V3LoadError};
 use serde_json::Value;
 
 use crate::app::host_runtime::AppHostRuntime;
@@ -33,9 +33,9 @@ pub(crate) fn load_read_only(
     bundle: &Bundle,
     host: Arc<dyn hya_tool::host_runtime::HostRuntime>,
 ) -> Result<LoadedV3, V3LoadError> {
-    let loaded = crate::tool_loader::load_bundle_v3_with_host(
+    let loaded = hya_tool_loader::load_bundle_v3_with_host(
         bundle,
-        crate::tool_loader::runtime_host_rpc(&bundle.identity().id, host, None),
+        hya_tool_loader::runtime_host_rpc(&bundle.identity().id, host, None),
     )?;
     loaded.manage_services_externally();
     Ok(loaded)
@@ -44,13 +44,13 @@ pub(crate) fn load_read_only(
 pub(crate) struct Negotiated {
     pub(crate) loaded: Arc<LoadedV3>,
     pub(crate) kinds: Vec<crate::app::provider_kinds::NativeKind>,
-    runtime: Arc<std::sync::OnceLock<crate::tool_loader::HostRpc>>,
+    runtime: Arc<std::sync::OnceLock<hya_tool_loader::HostRpc>>,
 }
 
 impl Negotiated {
     pub(crate) fn load(bundle: &Bundle, official: bool) -> anyhow::Result<Self> {
-        use crate::tool_loader::{HostRpc, RUNTIME_HOST_INTERFACES, Reply};
         use hya_native_v3_wire::dispatch::{host, provider::oauth_host};
+        use hya_tool_loader::{HostRpc, RUNTIME_HOST_INTERFACES, Reply};
         let runtime = Arc::new(std::sync::OnceLock::<HostRpc>::new());
         let dispatch_runtime = Arc::clone(&runtime);
         let mut interfaces = RUNTIME_HOST_INTERFACES.to_vec();
@@ -89,7 +89,7 @@ impl Negotiated {
                 }
             })),
         };
-        let loaded = Arc::new(crate::tool_loader::load_bundle_v3_with_host(bundle, rpc)?);
+        let loaded = Arc::new(hya_tool_loader::load_bundle_v3_with_host(bundle, rpc)?);
         loaded.manage_services_externally();
         let kinds = model_provider::registrations(bundle, &loaded, &oauth)?;
         Ok(Self {
@@ -122,7 +122,7 @@ pub(crate) fn load_generation(
     let leases = Arc::new(exports::Leases::default());
     let rewrites = Arc::new(rewrite::Scopes::default());
     let events = Arc::clone(host);
-    let rpc = crate::tool_loader::runtime_host_rpc_with_events(
+    let rpc = hya_tool_loader::runtime_host_rpc_with_events(
         &bundle.identity().id,
         host.clone(),
         Some(host.clone()),
@@ -236,7 +236,7 @@ impl Peer {
 
     fn optional_reply<O: WireMessage>(
         &self,
-        reply: crate::tool_loader::Reply,
+        reply: hya_tool_loader::Reply,
     ) -> Result<Option<Packet<O, Attachment>>, HostError> {
         if reply.code == hya_native_v3_wire::ffi::STATUS_UNIMPLEMENTED {
             return Ok(None);
@@ -250,7 +250,7 @@ impl Peer {
         request: Packet<I, Attachment>,
         session: Option<SessionId>,
         context_token: u64,
-    ) -> Result<crate::tool_loader::Call, HostError> {
+    ) -> Result<hya_tool_loader::Call, HostError> {
         let options = CallOptions {
             interface_id: method.id.interface,
             method_id: method.id.method,
@@ -260,7 +260,7 @@ impl Peer {
             context_token,
         };
         let encoded = request.encode(self.encoding).map_err(rpc_error)?;
-        if encoded.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
+        if encoded.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
             return Err(rpc_error(STATUS_RESOURCE_EXHAUSTED.into()));
         }
         match session {
@@ -274,7 +274,7 @@ impl Peer {
 
     async fn finish<O: WireMessage>(
         &self,
-        running: crate::tool_loader::Call,
+        running: hya_tool_loader::Call,
         cancel: Option<&CancellationToken>,
     ) -> Result<Packet<O, Attachment>, HostError> {
         let reply = self.wait(running, cancel).await;
@@ -283,9 +283,9 @@ impl Peer {
 
     async fn wait(
         &self,
-        running: crate::tool_loader::Call,
+        running: hya_tool_loader::Call,
         cancel: Option<&CancellationToken>,
-    ) -> crate::tool_loader::Reply {
+    ) -> hya_tool_loader::Reply {
         let mut guard = CancelCall {
             client: &self.client,
             id: Some(running.id()),
@@ -300,11 +300,11 @@ impl Peer {
 
     fn decode_reply<O: WireMessage>(
         &self,
-        reply: crate::tool_loader::Reply,
+        reply: hya_tool_loader::Reply,
     ) -> Result<Packet<O, Attachment>, HostError> {
         let reply: Result<Encoded<Attachment>, CallError> = reply.into();
         let reply = reply.map_err(rpc_error)?;
-        if reply.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
+        if reply.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
             return Err(rpc_error(STATUS_RESOURCE_EXHAUSTED.into()));
         }
         reply.decode(self.encoding).map_err(rpc_error)
@@ -329,7 +329,7 @@ impl Drop for CancelCall<'_> {
     reason = "the process cannot issue u64::MAX scope tokens"
 )]
 fn scope_token() -> u64 {
-    crate::tool_loader::reserve_v3_scope_token().expect("native v3 scope token space exhausted")
+    hya_tool_loader::reserve_v3_scope_token().expect("native v3 scope token space exhausted")
 }
 
 fn rpc_error(error: CallError) -> HostError {

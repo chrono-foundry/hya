@@ -3,7 +3,6 @@
 use crate::app::provider_kinds::NativeKind;
 use std::sync::Arc;
 
-use crate::tool_loader::{Attachment, Conduit, LoadedV3, decode_v3_event, encode_v3_message};
 use async_trait::async_trait;
 use bytes::Bytes;
 use hya_bundle::Bundle;
@@ -24,6 +23,7 @@ use hya_provider::{
         Authority, EncodeInput, Encoded, HostDecoder, HostEncoder, HostProtocol, Purpose, SseRead,
     },
 };
+use hya_tool_loader::{Attachment, Conduit, LoadedV3, decode_v3_event, encode_v3_message};
 
 use super::{Peer, rpc_error, scope_token};
 
@@ -635,7 +635,7 @@ struct Decoder {
     message: MessageId,
     handle: u64,
     conduit: Option<Conduit>,
-    pending: Option<crate::tool_loader::Call>,
+    pending: Option<hya_tool_loader::Call>,
     runtime: tokio::runtime::Handle,
 }
 

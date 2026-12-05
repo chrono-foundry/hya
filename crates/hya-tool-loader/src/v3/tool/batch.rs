@@ -303,9 +303,8 @@ pub(super) fn options(encoding: u32) -> CallOptions {
 }
 
 /// Counters for the native tool transport in one generation.
-#[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct ToolBatchMetrics {
+pub struct ToolBatchMetrics {
     /// Effects requests sent.
     pub effects: u64,
     /// Batch submissions acknowledged.
@@ -319,7 +318,7 @@ pub(crate) struct ToolBatchMetrics {
 }
 
 #[derive(Default)]
-pub(in crate::tool_loader::v3) struct Metrics {
+pub(in crate::v3) struct Metrics {
     pub effects: std::sync::atomic::AtomicU64,
     pub submits: std::sync::atomic::AtomicU64,
     pub drains: std::sync::atomic::AtomicU64,
@@ -328,7 +327,6 @@ pub(in crate::tool_loader::v3) struct Metrics {
 }
 
 impl Metrics {
-    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> ToolBatchMetrics {
         ToolBatchMetrics {
             effects: self.effects.load(Relaxed),

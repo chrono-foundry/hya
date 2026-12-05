@@ -3,10 +3,10 @@ use std::ffi::c_void;
 use std::ptr;
 
 use super::*;
-use crate::tool_loader::v3::generation::Anchor;
-use crate::tool_loader::v3::payload::EMPTY;
+use crate::v3::generation::Anchor;
+use crate::v3::payload::EMPTY;
 
-pub(in crate::tool_loader::v3) unsafe extern "C" fn open_batch(
+pub(in crate::v3) unsafe extern "C" fn open_batch(
     ctx: *mut c_void,
     token: Handle,
     config: *const ConduitConfig,
@@ -43,7 +43,7 @@ pub(in crate::tool_loader::v3) unsafe extern "C" fn open_batch(
     })
 }
 
-pub(in crate::tool_loader::v3) unsafe extern "C" fn push_batch(
+pub(in crate::v3) unsafe extern "C" fn push_batch(
     ctx: *mut c_void,
     id: ConduitHandle,
     headers: *const c_void,
@@ -117,7 +117,7 @@ pub(in crate::tool_loader::v3) unsafe extern "C" fn push_batch(
     })
 }
 
-pub(in crate::tool_loader::v3) unsafe extern "C" fn drain_batch(
+pub(in crate::v3) unsafe extern "C" fn drain_batch(
     ctx: *mut c_void,
     id: ConduitHandle,
     session_id: u64,
@@ -181,7 +181,7 @@ pub(in crate::tool_loader::v3) unsafe extern "C" fn drain_batch(
     })
 }
 
-pub(in crate::tool_loader::v3) unsafe extern "C" fn close(
+pub(in crate::v3) unsafe extern "C" fn close(
     ctx: *mut c_void,
     id: Handle,
     out: *mut ConduitCloseResult,

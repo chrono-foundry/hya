@@ -15,7 +15,7 @@ pub(super) mod abi;
 
 /// One record and its host-owned payload. Header extensions are skipped by the transport.
 #[derive(Debug)]
-pub(crate) struct ConduitItem {
+pub struct ConduitItem {
     /// Record metadata. The transport fills in the size and slab fields.
     pub header: ConduitRecordHeader,
     /// Payload allocation, or no payload for a header-only record.
@@ -24,7 +24,7 @@ pub(crate) struct ConduitItem {
 
 /// The host endpoint of a generation-scoped ABI v3 conduit.
 /// Dropping the endpoint, including on unwind, closes it.
-pub(crate) struct Conduit {
+pub struct Conduit {
     pub(super) id: ConduitHandle,
     owner: Arc<Conduits>,
     queue: Arc<ConduitQueue>,
@@ -32,12 +32,12 @@ pub(crate) struct Conduit {
 
 impl Conduit {
     /// Generation-local ID passed to the peer for this endpoint.
-    pub(crate) fn id(&self) -> ConduitHandle {
+    pub fn id(&self) -> ConduitHandle {
         self.id
     }
 
     /// The configuration selected at open.
-    pub(crate) fn config(&self) -> ConduitConfig {
+    pub fn config(&self) -> ConduitConfig {
         self.queue.config
     }
 
@@ -88,7 +88,7 @@ impl Conduit {
     ///
     /// Route IDs identify pending sessions and are retired when the session's
     /// queue empties. The encoded observation carries the durable session ID.
-    pub(crate) fn push_observation(
+    pub fn push_observation(
         &self,
         session: Option<SessionId>,
         interest: u64,
@@ -153,7 +153,7 @@ impl Conduit {
     ///
     /// # Errors
     /// Returns `CLOSED` for a closed conduit or `FAILED_PRECONDITION` for the wrong direction.
-    pub(crate) fn drain_batch(
+    pub fn drain_batch(
         &self,
         session_id: u64,
         capacity: usize,
@@ -166,7 +166,7 @@ impl Conduit {
     ///
     /// # Errors
     /// Returns `CLOSED` for a closed conduit or `FAILED_PRECONDITION` for the wrong direction.
-    pub(crate) async fn wait_readable(&self, session_id: u64) -> Result<(), StatusCode> {
+    pub async fn wait_readable(&self, session_id: u64) -> Result<(), StatusCode> {
         self.queue
             .wait(BUNDLE_TO_HOST, |state| {
                 if session_id == 0 {

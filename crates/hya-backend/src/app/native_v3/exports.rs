@@ -3,7 +3,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::engine::{PushService, ServiceLease};
-use crate::tool_loader::{Attachment, HostRpc, Incoming, LoadedV3, Reply};
 use async_trait::async_trait;
 use hya_bundle::{Bundle, PreparedNativeCapability as Capability};
 use hya_native_v3_wire::domain::SessionId;
@@ -18,6 +17,7 @@ use hya_native_v3_wire::{
 };
 use hya_tool::handle::{DynamicUriContent, DynamicUriCtx, DynamicUriHandler, HandleError};
 use hya_tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+use hya_tool_loader::{Attachment, HostRpc, Incoming, LoadedV3, Reply};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -54,7 +54,7 @@ impl Leases {
                 if o.interface_id != busy_leases::ID {
                     return next(call, packet).await;
                 }
-                if packet.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
+                if packet.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
                     return Reply::from(Err(CallError::from(
                         hya_native_v3_wire::ffi::STATUS_RESOURCE_EXHAUSTED,
                     )));
@@ -360,7 +360,7 @@ fn uri_context(ctx: &DynamicUriCtx<'_>, bundle: &str) -> b::UriContext {
         session: ctx.session.map(|id| id.to_string()),
         fence: ctx
             .actor_claim
-            .map(|claim| crate::tool_loader::wire_actor_claim(claim, bundle)),
+            .map(|claim| hya_tool_loader::wire_actor_claim(claim, bundle)),
         workdir: ctx.workdir.as_os_str().as_bytes().to_vec(),
     }
 }

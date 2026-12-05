@@ -260,7 +260,7 @@ pub(crate) fn bind_bundle_sidecar_tools(
             })?;
     }
     for resource in selected {
-        let effects = crate::tool_loader::tool_effect_selector(resource)
+        let effects = hya_tool_loader::tool_effect_selector(resource)
             .map_err(CoreError::Invalid)?
             .or_else(|| {
                 declarations

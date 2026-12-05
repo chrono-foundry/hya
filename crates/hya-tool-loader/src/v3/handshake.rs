@@ -46,8 +46,7 @@ pub(super) fn load(
         });
     }
     let handle = pinned_library(payload, digest)?;
-    let symbol = crate::tool_loader::library::symbol(handle, b"hya_v3_entry\0")
-        .map_err(V3Failure::Library)?;
+    let symbol = crate::library::symbol(handle, b"hya_v3_entry\0").map_err(V3Failure::Library)?;
     // SAFETY: v3 libraries export this symbol with the EntryFn signature.
     let entry = unsafe { std::mem::transmute::<usize, ffi::EntryFn>(symbol) };
     load_entry(
@@ -69,7 +68,7 @@ fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<usize, V3Failure> 
     if let Some(handle) = libraries.get(&digest) {
         return Ok(*handle);
     }
-    let staged = crate::tool_loader::library::stage_library(
+    let staged = crate::library::stage_library(
         payload,
         &format!("libhya-native-v3.{}", std::env::consts::DLL_EXTENSION),
     )
@@ -103,7 +102,7 @@ fn pinned_library(payload: &[u8], digest: [u8; 32]) -> Result<usize, V3Failure> 
         libraries.insert(digest, handle as usize);
         Ok(handle as usize)
     };
-    crate::tool_loader::library::remove_staged_temp(&staged);
+    crate::library::remove_staged_temp(&staged);
     result
 }
 

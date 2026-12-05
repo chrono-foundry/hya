@@ -9,16 +9,16 @@ use std::{
 };
 
 use crate::app::bundle_registry::load_bundle_trusted_root;
-use crate::bundle_trust::{OfficialPolicy, verify_artifact_bundle};
 use anyhow::{Context as _, ensure};
 use hya_bundle::BundleSource;
+use hya_bundle_trust::{OfficialPolicy, verify_artifact_bundle};
 use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, client::hya_cache_dir};
 
-const V3: u32 = crate::tool_loader::ABI_VERSION_V3;
+const V3: u32 = hya_tool_loader::ABI_VERSION_V3;
 const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
 
 /// User consent and SDK selection for one native build.
@@ -429,7 +429,7 @@ pub(super) fn check_source_abi(
             "host does not support ABI v3 source builds"
         );
         metadata.validate().map_err(anyhow::Error::msg)?;
-        metadata.check_host(crate::tool_loader::ABI_V3_REVISIONS)?;
+        metadata.check_host(hya_tool_loader::ABI_V3_REVISIONS)?;
     } else {
         if major != 0 {
             hya_bundle::require_native_abi("source recipe", Some(major))?;

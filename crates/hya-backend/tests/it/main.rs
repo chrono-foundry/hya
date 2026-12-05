@@ -47,8 +47,8 @@ fn abi_info_reports_the_running_binary_identity() -> anyhow::Result<()> {
     let info: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(info["hya_version"], hya_version::VERSION);
     assert_eq!(info["target"], hya_version::TARGET);
-    assert_eq!(info["abi_major"], hya_backend::tool_loader::ABI_VERSION_V3);
-    for &(interface, id, revision) in hya_backend::tool_loader::ABI_V3_REVISIONS {
+    assert_eq!(info["abi_major"], hya_tool_loader::ABI_VERSION_V3);
+    for &(interface, id, revision) in hya_tool_loader::ABI_V3_REVISIONS {
         assert_eq!(info["interfaces"][interface], id);
         assert_eq!(info["revisions"][interface], revision);
     }

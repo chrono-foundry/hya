@@ -211,7 +211,7 @@ pub(crate) async fn run_install_check(
     let [bundle] = public.prepared.bundles() else {
         return Err(invalid("a public package must contain exactly one bundle").into());
     };
-    crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
+    hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
     if bundle.check().is_none() {
         return Ok(SelfCheck::None);
     }

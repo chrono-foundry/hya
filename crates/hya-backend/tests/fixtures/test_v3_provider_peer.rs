@@ -11,7 +11,6 @@ use std::{
     },
 };
 
-use hya_backend::tool_loader::{Attachment, decode_v3_message};
 use hya_native_v3_wire::domain::{Message, Part, context::current_turn_start};
 use hya_native_v3_wire::{
     bundle_runtime::{self, AttachmentData, Config, Request, Response},
@@ -26,6 +25,7 @@ use hya_native_v3_wire::{
     wire::{self as w, bundle as b, handshake as hs, host as h, provider as p, stream},
 };
 use hya_provider::{CompletionRequest, OpenAiChatProtocol, Protocol};
+use hya_tool_loader::{Attachment, decode_v3_message};
 use serde_json::{Value, json};
 
 const ID: &str = "test/provider-peer";

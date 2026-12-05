@@ -204,12 +204,11 @@ async fn prepare_native(
             let bundle = &loaded.prepared.bundles()[0];
             bundle.runtime().is_some_and(|runtime| {
                 runtime.kind == PreparedRuntimeKind::Native
-                    && (runtime.abi_version != Some(crate::tool_loader::ABI_VERSION_V3)
+                    && (runtime.abi_version != Some(hya_tool_loader::ABI_VERSION_V3)
                         || runtime.native_artifact.as_ref().is_none_or(|artifact| {
                             artifact.target != target.target
-                                || artifact.abi_version != crate::tool_loader::ABI_VERSION_V3
-                                || crate::tool_loader::check_bundle_v3_compatibility(bundle)
-                                    .is_err()
+                                || artifact.abi_version != hya_tool_loader::ABI_VERSION_V3
+                                || hya_tool_loader::check_bundle_v3_compatibility(bundle).is_err()
                         }))
             })
         })

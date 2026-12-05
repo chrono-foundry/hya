@@ -1,7 +1,7 @@
 use sigstore_types::{ArtifactDigest, Bundle, KindVersion, Sha256Hash};
 use sigstore_verify::{VerificationPolicy, Verifier};
 
-use crate::bundle_trust::{FulcioExtensions, OfficialPolicy, TrustError, TrustedRoot};
+use crate::{FulcioExtensions, OfficialPolicy, TrustError, TrustedRoot};
 
 /// Provenance authenticated by Sigstore and accepted by the official policy,
 /// which makes the artifact eligible for the official trust tier.
@@ -23,7 +23,7 @@ pub fn verify_artifact_bundle(
     trusted_root: &TrustedRoot,
     policy: &OfficialPolicy,
 ) -> Result<VerifiedProvenance, TrustError> {
-    crate::bundle_trust::crypto::ensure_provider();
+    crate::crypto::ensure_provider();
     let bundle = Bundle::from_json(sigstore_bundle_json)
         .map_err(|err| Box::new(sigstore_verify::Error::from(err)))?;
     let cert = bundle

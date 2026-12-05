@@ -28,7 +28,7 @@ use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
 use serde_json::json;
 
 use super::*;
-use crate::tool_loader::Attachment;
+use hya_tool_loader::Attachment;
 
 const ID: &str = "test/host-peer";
 const ACTOR: &str = "test/requester";
@@ -210,9 +210,9 @@ impl Fixture {
     fn foreign_peer(&self) -> LoadedV3 {
         // This fixture binary uses one manifest identity. The trusted test host
         // binds this separate loader generation to another caller identity.
-        crate::tool_loader::load_bundle_v3_with_host(
+        hya_tool_loader::load_bundle_v3_with_host(
             &prepared().bundles()[0],
-            crate::tool_loader::runtime_host_rpc(ACTOR, self.host.clone(), Some(self.host.clone())),
+            hya_tool_loader::runtime_host_rpc(ACTOR, self.host.clone(), Some(self.host.clone())),
         )
         .unwrap()
     }
@@ -278,7 +278,7 @@ async fn relay<I: WireMessage, O: WireMessage>(
             .unwrap()
             .into();
     let reply = reply?;
-    assert!(reply.message.len() <= crate::tool_loader::HOST_MESSAGE_BYTES);
+    assert!(reply.message.len() <= hya_tool_loader::HOST_MESSAGE_BYTES);
     reply.decode(encoding)
 }
 
@@ -551,7 +551,7 @@ async fn session_store_ranges_masks_observation_and_project_changes() {
             &client,
             session_store::SESSION_EXISTS,
             Packet::new(w::SessionRef {
-                session: "x".repeat(crate::tool_loader::HOST_MESSAGE_BYTES)
+                session: "x".repeat(hya_tool_loader::HOST_MESSAGE_BYTES)
             }),
             ENCODING_PROTOBUF
         )
@@ -1123,7 +1123,7 @@ async fn turn_and_model_clients_use_credit_and_admission_under_the_lease() {
 
 #[tokio::test]
 async fn catalogs_hooks_and_event_observation_round_trip() {
-    let inspection = crate::tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
+    let inspection = hya_tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
     inspection.shutdown().await;
     let f = Fixture::new(Vec::new(), None).await;
     assert!(
@@ -1393,11 +1393,11 @@ impl NativeHook for StageHook {
         .encode(ENCODING_PROTOBUF)
         .unwrap();
         let call = peer
-            .invoke_for_staged_session(
+            .invoke_with_staging_token(
                 input.session,
                 options(702, 4, ENCODING_PROTOBUF),
-                packet,
                 Arc::new(stage),
+                |_| Ok(packet),
             )
             .unwrap();
         let reply = call.wait().await;
@@ -1774,7 +1774,9 @@ async fn c_v3_tool_context_preserves_fence_and_nested_staged_events() -> anyhow:
     ));
     let (loaded, registrations, _) = super::load(bundle, &host)?;
     let tools = crate::core::kernel::tools::standard_registry();
-    crate::tool_loader::register_v3_tools(&tools, bundle, &loaded).map_err(anyhow::Error::msg)?;
+    hya_tool_loader::prepare_v3_tools(bundle, &loaded)
+        .and_then(|native| native.register(&tools))
+        .map_err(anyhow::Error::msg)?;
     tools.register_with_permission(Arc::new(ClaimProbe(claim)), ToolPermission::ReadOnly)?;
     let catalog = BundleCatalog::from_verified_catalogs(&[&prepared])?;
     let runtime = Arc::new(RuntimeRegistry::new(
@@ -1956,7 +1958,7 @@ async fn native_reducer_replay_2300_events_and_reclaims_on_rollback_and_eviction
     use std::num::NonZeroUsize;
     use std::time::Instant;
 
-    let loaded = crate::tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
+    let loaded = hya_tool_loader::load_bundle_v3(&prepared().bundles()[0]).unwrap();
     let peer = loaded.client();
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("reducers.db");
@@ -2730,14 +2732,14 @@ async fn optional_calls_still_surface_other_failures() {
     let f = Fixture::new(vec![], None).await;
     let peer = Peer::new(&f.loaded);
     let absent = peer
-        .optional_reply::<w::Empty>(crate::tool_loader::Reply::new(
+        .optional_reply::<w::Empty>(hya_tool_loader::Reply::new(
             STATUS_UNIMPLEMENTED,
             Vec::new(),
         ))
         .unwrap();
     assert!(absent.is_none());
     let failed = peer
-        .optional_reply::<w::Empty>(crate::tool_loader::Reply::new(STATUS_INTERNAL, Vec::new()))
+        .optional_reply::<w::Empty>(hya_tool_loader::Reply::new(STATUS_INTERNAL, Vec::new()))
         .unwrap_err();
     assert!(
         matches!(&failed, HostError::Internal(message) if message.contains("native status 13")),
@@ -3140,7 +3142,9 @@ async fn tool_batch_fixture(
     let bundle = &prepared.bundles()[0];
     let (loaded, _, _) = super::load(bundle, &host)?;
     let tools = crate::core::kernel::tools::standard_registry();
-    crate::tool_loader::register_v3_tools(&tools, bundle, &loaded).map_err(anyhow::Error::msg)?;
+    hya_tool_loader::prepare_v3_tools(bundle, &loaded)
+        .and_then(|native| native.register(&tools))
+        .map_err(anyhow::Error::msg)?;
     let catalog = BundleCatalog::from_verified_catalogs(&[prepared])?;
     let runtime = Arc::new(RuntimeRegistry::new(
         tools,

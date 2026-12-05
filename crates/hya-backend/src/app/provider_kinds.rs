@@ -189,7 +189,7 @@ impl BundleKinds {
         #[cfg(not(unix))]
         {
             let _ = official;
-            crate::tool_loader::load_bundle_v3(bundle)?;
+            hya_tool_loader::load_bundle_v3(bundle)?;
             Ok(Self {})
         }
     }

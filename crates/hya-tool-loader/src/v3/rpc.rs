@@ -24,7 +24,7 @@ use super::ffi;
 use super::payload::{BorrowedPayload, EncodedPayload, Payload, Slabs, bytes, discard, slice};
 
 /// Host-owned authority for staging an extension event and its commit receipt.
-pub(crate) type EventStager = dyn Fn(
+pub type EventStager = dyn Fn(
         hya_native_v3_wire::domain::Event,
         Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<(), hya_tool::host_runtime::HostError>
@@ -33,7 +33,7 @@ pub(crate) type EventStager = dyn Fn(
 
 /// The application fields in a v3 call header.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CallOptions {
+pub struct CallOptions {
     /// Numeric interface ID.
     pub interface_id: u32,
     /// Numeric method ID within the interface.
@@ -124,7 +124,7 @@ impl From<Reply> for Result<Payload, CallError> {
 
 /// A stream delivery with its charge in item credits.
 #[derive(Debug)]
-pub(crate) struct Frame {
+pub struct Frame {
     /// ID of the originating call.
     #[cfg(test)]
     pub call_id: u64,
@@ -159,7 +159,7 @@ pub(crate) type HostDispatch =
 
 /// Host interfaces available for negotiation and their application dispatcher.
 #[derive(Clone, Default)]
-pub(crate) struct HostRpc {
+pub struct HostRpc {
     /// Fully qualified interface name, wire ID, and offered revision.
     pub interfaces: Vec<(&'static str, u32, u32)>,
     /// Handler for granted interfaces.
@@ -229,7 +229,7 @@ struct InboundCall {
 
 /// Application view of a reverse call. Clones may share a stream producer.
 #[derive(Clone)]
-pub(crate) struct Incoming {
+pub struct Incoming {
     /// Call header options.
     pub options: CallOptions,
     inner: Arc<InboundCall>,
@@ -375,7 +375,7 @@ impl Incoming {
 
     /// Wait for advisory cancellation. The handler is responsible for ending
     /// its work and returning so the request and callback can be released.
-    pub(crate) async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         loop {
             let changed = self.inner.changed.notified();
             let res = {
@@ -779,7 +779,7 @@ unsafe impl Sync for Outbound {}
 
 /// A started invocation. Dropping the waiter leaves request storage with the
 /// terminal callback. Use the client to signal cancellation.
-pub(crate) struct Call {
+pub struct Call {
     id: u64,
     result: oneshot::Receiver<Reply>,
     owner: Arc<Outbound>,
@@ -787,27 +787,24 @@ pub(crate) struct Call {
 
 impl Call {
     /// ID used by grant and cancel.
-    pub(crate) fn id(&self) -> u64 {
+    pub fn id(&self) -> u64 {
         self.id
     }
 
     /// Await the terminal reply.
-    pub(crate) async fn wait(mut self) -> Reply {
+    pub async fn wait(mut self) -> Reply {
         self.wait_ref().await
     }
 
     /// Wait without consuming the handle. The waiter may be dropped before
     /// completion so the caller can signal cancellation and resume waiting.
-    pub(crate) async fn wait_ref(&mut self) -> Reply {
+    pub async fn wait_ref(&mut self) -> Reply {
         (&mut self.result)
             .await
             .unwrap_or_else(|_| Reply::status(ffi::STATUS_INTERNAL))
     }
     /// Signal cancellation and wait for the peer to release call-local work.
-    pub(crate) async fn wait_cancellable(
-        self,
-        cancel: &tokio_util::sync::CancellationToken,
-    ) -> Reply {
+    pub async fn wait_cancellable(self, cancel: &tokio_util::sync::CancellationToken) -> Reply {
         let owner = self.owner.clone();
         let id = self.id;
         let wait = self.wait();
@@ -852,7 +849,7 @@ pub(super) fn next_call_id() -> Option<u64> {
 }
 
 /// Reserve a unique context token from the same allocator used by RPC calls.
-pub(crate) fn reserve_v3_scope_token() -> Option<u64> {
+pub fn reserve_v3_scope_token() -> Option<u64> {
     next_call_id()
 }
 

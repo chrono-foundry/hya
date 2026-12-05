@@ -43,6 +43,8 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-nati
 | **`hya-provider`** | Provider contract (`Provider`, `Protocol`, `ProviderKinds`, `ProviderAuthFlow`), router, preflight, the one HTTP+SSE transport and model-list discovery loop, OpenAI-compatible Chat, scripted `FakeProvider`, and offline `DevProvider`; the other wires (Anthropic, Gemini, OpenAI Responses/Codex, Grok Build) are provider kinds registered by `provider-*` in the official bundle repository. |
 | **`hya-store`** | SQLite WAL v2 persistence (`format_version = 2`): `schema_meta`, `event_log`, `projection_snapshot`, `project`/`project_root`, generic `bundle_state` (CAS KV), generic `bundle_claim` (fenced leases), `pending_resume`, `file_blob`, and `<db>.runtime-owner.lock`. The standard runtime persists grants in `permissions.toml`. Fails fast on unmigrated v1 databases. |
 | **`hya-bundle`** | Prepared catalog and `.hyabundle` reader, archive closure verification, installed bundle selection, and `overrides: hya/bare`. Verified official provenance gates the full tool plane. Its `prepare` module parses and validates `schema_version: 2` source manifests; the runtime decodes pre-prepared catalogs unless a process installs that preparer. |
+| **`hya-tool-loader`** | Host-side native ABI v3 loader: negotiates the C tables and revisions, scopes reverse RPCs, manages batched conduits, and registers exported tools under their manifest descriptors. |
+| **`hya-bundle-trust`** | Offline Sigstore verification for artifact signatures and signed advisories. |
 | **`hya-plugin`** | Out-of-process NDJSON JSON-RPC 2.0 plugin host, hook chain dispatcher, permission bridge, and `host/capability` handler; `child_io` holds the bounded NDJSON framing and child I/O task tracking shared with `mcp`, the MCP stdio, Streamable HTTP, and SSE client manager bridging `mcp__<server>__<tool>` into `hya-tool`. |
 | **`hya-plugin-bun`** | Bun JS extension adapter (`adapter/`), translating high-level JS tool/hook modules onto the JSON-RPC stdio wire. Not a Rust crate. |
 | **`hya-plugin-claude`** | Claude Code plugin importer (`--claude`) and runtime hook adapter (`adapter/`). Not a Rust crate; `hya-backend` decodes its emit envelope. |
@@ -59,8 +61,6 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-nati
 | --- | --- |
 | **`core`** | The three-primitive `kernel` loop (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, plus built-in `skill`), kernel prompt builder, and 80% `Rewrite` trigger. Loads and links no bundle. |
 | **`engine`** | Slimmed single-agent `SessionEngine` + extension host adapters (`TurnBinding`, `CatalogScope` overlays, one `HookChain` per point, `RuntimeRegistry`, `NativeService`/`NativeHook`/`ProjectionReducer` wiring, and one kernel harness for all profiles). Uses no bundle crate; the `resource_view.deny` rule reads the known-bundle set `app` hands it. |
-| **`tool_loader`** | Negotiates the ABI v3 C tables and revisions, scopes reverse RPCs, manages batched conduits, and registers exported tools under their manifest descriptors. |
-| **`bundle_trust`** | Offline Sigstore verification for artifact signatures and signed advisories. |
 | **`app`** | Runtime composition: Config v3 (`config.toml`, `models.toml`, profiles, and per-bundle TOML), OAuth/provider loading, core `code_mode` adapter (`crates/hya-code-mode`), `HostRuntime` implementation, project bundle/plugin watchers, and server runtime shutdown orchestration. |
 | **`server`** | Single-port `/v2` Axum HTTP/SSE/WS router + `V2Grpc` (`BundleApi` mounting native + JS handlers), Host allowlist guard, ephemeral session reaper, and `relay_host` connector. |
 | **`bundle_tooling`** | Offline bundle tooling: the deterministic package writer, staging of untrusted packages, install/remove/enable administration and listings (`BundleManager`, which also serves the bundle routes), and the `hya bundle` CLI. |
@@ -75,6 +75,7 @@ Lower-level crates never depend on `hya-backend` or frontend packages. `hya-nati
 flowchart BT
     Foundation["hya-native-v3-wire · hya-version · hya-api"]
     Planes["hya-tool · hya-provider · hya-store · hya-bundle"]
+    Loader["hya-tool-loader · hya-bundle-trust"]
     Sidecars["hya-plugin (child_io · mcp) · hya-plugin-bun · hya-plugin-claude"]
     Kernel["hya-backend::core (3-primitive kernel + 8 bare tools)"]
     Engine["hya-backend::engine (SessionEngine + Extension Host)"]
@@ -87,9 +88,10 @@ flowchart BT
     Planes --> Foundation
     Bundles --> Planes
     Sidecars --> Planes
+    Loader --> Planes
     Kernel --> Planes
     Engine --> Kernel & Sidecars
-    App --> Engine & Sidecars
+    App --> Engine & Sidecars & Loader
     Surface --> Engine & Foundation
     Tooling --> App & Surface
     CLI --> App & Surface & Tooling

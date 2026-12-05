@@ -32,7 +32,7 @@ pub(super) use codec::{attachment, body};
 pub(super) use session::bounded_envelope;
 
 /// Maximum encoded control message or counted frame, excluding attachments.
-pub(crate) const HOST_MESSAGE_BYTES: usize = 64 * 1024;
+pub const HOST_MESSAGE_BYTES: usize = 64 * 1024;
 const INLINE_TEXT_BYTES: usize = 1024;
 const PAGE_ITEMS: usize = 32;
 
@@ -41,11 +41,11 @@ type Result<T> = std::result::Result<T, CallError>;
 type Response<T> = Result<Request<T>>;
 
 /// A trusted peer reply containing explicit prepared extension events.
-pub(crate) type PreparedApiReply = (abi::BundleApiResult, Vec<hya_native_v3_wire::domain::Event>);
+pub type PreparedApiReply = (abi::BundleApiResult, Vec<hya_native_v3_wire::domain::Event>);
 
 /// Host adapter for scope-aware dispatch to a bundle API peer.
 #[async_trait::async_trait]
-pub(crate) trait PreparedApi: Send + Sync {
+pub trait PreparedApi: Send + Sync {
     /// Invoke the endpoint and return any events explicitly offered by the peer.
     async fn invoke(
         &self,
@@ -90,7 +90,7 @@ macro_rules! runtime_interfaces {
 }
 
 /// The runtime reverse interfaces offered before a session host is attached.
-pub(crate) const RUNTIME_HOST_INTERFACES: &[(&str, u32, u32)] = {
+pub const RUNTIME_HOST_INTERFACES: &[(&str, u32, u32)] = {
     macro_rules! descriptors {
         ($($name:ident => $module:ident),+ $(,)?) => {
             &[$((concat!("hya.native.v3.host.", stringify!($name)), $module::ID, $module::REVISION)),+]
@@ -101,7 +101,7 @@ pub(crate) const RUNTIME_HOST_INTERFACES: &[(&str, u32, u32)] = {
 
 /// Offer the runtime and tool interfaces to a bundle. Build one dispatcher per
 /// generation to bind requests to that generation's authenticated identity.
-pub(crate) fn runtime_host_rpc(
+pub fn runtime_host_rpc(
     bundle: &str,
     host: Arc<dyn abi::HostRuntime>,
     prepared_api: Option<Arc<dyn PreparedApi>>,
@@ -110,7 +110,7 @@ pub(crate) fn runtime_host_rpc(
 }
 
 /// Build the runtime dispatcher with pre-buffer event selection.
-pub(crate) fn runtime_host_rpc_with_events(
+pub fn runtime_host_rpc_with_events(
     bundle: &str,
     host: Arc<dyn abi::HostRuntime>,
     prepared_api: Option<Arc<dyn PreparedApi>>,

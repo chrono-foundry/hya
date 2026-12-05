@@ -26,7 +26,7 @@ use hya_native_v3_wire::{
     rpc::Packet,
     wire::bundle::ExportRef,
 };
-use hya_backend::tool_loader::CallOptions;
+use hya_tool_loader::CallOptions;
 
 let options = CallOptions {
     interface_id: service::ID,

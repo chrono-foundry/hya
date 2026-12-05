@@ -20,7 +20,6 @@ use super::control::{self, Scope};
 use super::host_services::{HOST_MESSAGE_BYTES, body};
 use super::rpc::next_call_id;
 pub(super) mod batch;
-#[cfg(test)]
 pub(crate) use batch::ToolBatchMetrics;
 
 use super::{Attachment, CallOptions, EventStager, LoadedV3, V3Client};
@@ -62,7 +61,7 @@ struct NativeTool {
 }
 
 /// Encode the existing actor claim for a call scoped to this bundle.
-pub(crate) fn wire_actor_claim(claim: ActorClaim, bundle: &str) -> w::SessionFence {
+pub fn wire_actor_claim(claim: ActorClaim, bundle: &str) -> w::SessionFence {
     let actor = claim.actor_id.to_string();
     w::SessionFence {
         session: actor.clone(),
@@ -74,21 +73,10 @@ pub(crate) fn wire_actor_claim(claim: ActorClaim, bundle: &str) -> w::SessionFen
     }
 }
 
-/// Register v3 tools using the same manifest-owned permissions, names, effects,
-/// overrides and aliases as in-process native tools.
-#[cfg(test)]
-pub(crate) fn register_v3_tools(
-    registry: &ToolRegistry,
-    bundle: &Bundle,
-    loaded: &LoadedV3,
-) -> Result<(), String> {
-    prepare_v3_tools(bundle, loaded)?.register(registry)
-}
-
 /// Native tool exports validated and retained by a loaded source generation.
-pub(crate) struct NativeTools {
+pub struct NativeTools {
     bundle: String,
-    declared: Vec<crate::tool_loader::tool_descriptors::DeclaredTool>,
+    declared: Vec<crate::tool_descriptors::DeclaredTool>,
     tools: Vec<Arc<NativeTool>>,
     exports: hya_tool::ToolRegistrySnapshot,
 }
@@ -96,7 +84,7 @@ pub(crate) struct NativeTools {
 impl NativeTools {
     /// The tools and invocation metadata exported by this instance.
     #[must_use]
-    pub(crate) fn exports(&self) -> &hya_tool::ToolRegistrySnapshot {
+    pub fn exports(&self) -> &hya_tool::ToolRegistrySnapshot {
         &self.exports
     }
 
@@ -104,7 +92,7 @@ impl NativeTools {
     ///
     /// # Errors
     /// Returns a diagnostic for unsupported overrides or conflicting names.
-    pub(crate) fn register(&self, registry: &ToolRegistry) -> Result<(), String> {
+    pub fn register(&self, registry: &ToolRegistry) -> Result<(), String> {
         let bundle_slots = self.tools.first().and_then(|tool| tool.permits.clone());
         let queries = self
             .tools
@@ -117,7 +105,7 @@ impl NativeTools {
                 )
             })
             .collect();
-        crate::tool_loader::tool_descriptors::register_native_tools(
+        crate::tool_descriptors::register_native_tools(
             registry,
             &self.bundle,
             self.declared.clone(),
@@ -136,11 +124,11 @@ impl NativeTools {
 ///
 /// # Errors
 /// Returns a diagnostic for invalid descriptors or missing implementations.
-pub(crate) fn prepare_v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<NativeTools, String> {
+pub fn prepare_v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<NativeTools, String> {
     let registry = ToolRegistry::default();
     let mut tools = NativeTools {
         bundle: bundle.identity().id.clone(),
-        declared: crate::tool_loader::tool_descriptors::declared_tools(bundle)?,
+        declared: crate::tool_descriptors::declared_tools(bundle)?,
         tools: v3_tools(bundle, loaded)?,
         exports: registry.snapshot(),
     };
@@ -190,7 +178,7 @@ fn v3_tools(bundle: &Bundle, loaded: &LoadedV3) -> Result<Vec<Arc<NativeTool>>, 
             .iter()
             .find(|tool| tool.local_id == schema.name)
             .ok_or_else(|| format!("{id}: undeclared tool {}", schema.name))?;
-        let descriptor = crate::tool_loader::tool_descriptors::descriptor_value(resource)?;
+        let descriptor = crate::tool_descriptors::descriptor_value(resource)?;
         let schema = ToolSchema {
             name: schema.name.clone().into(),
             description: schema.description.clone(),

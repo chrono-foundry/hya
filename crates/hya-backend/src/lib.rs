@@ -13,12 +13,10 @@ extern crate self as hya_backend;
 
 pub mod app;
 pub mod bundle_tooling;
-pub mod bundle_trust;
 pub mod core;
 pub mod engine;
 pub mod migration;
 pub mod server;
-pub mod tool_loader;
 
 mod acp;
 mod agent_cmd;
@@ -633,10 +631,10 @@ fn print_abi_info(json: bool) -> anyhow::Result<()> {
     let info = serde_json::json!({
         "hya_version": hya_version::VERSION,
         "target": hya_version::TARGET,
-        "abi_major": crate::tool_loader::ABI_VERSION_V3,
-        "interfaces": crate::tool_loader::ABI_V3_REVISIONS
+        "abi_major": hya_tool_loader::ABI_VERSION_V3,
+        "interfaces": hya_tool_loader::ABI_V3_REVISIONS
             .iter().map(|(name, id, _)| (name, id)).collect::<std::collections::BTreeMap<_, _>>(),
-        "revisions": crate::tool_loader::ABI_V3_REVISIONS
+        "revisions": hya_tool_loader::ABI_V3_REVISIONS
             .iter().map(|(name, _, revision)| (name, revision)).collect::<std::collections::BTreeMap<_, _>>(),
         "abi_semver": hya_version::ABI_VERSION,
     });

@@ -9,9 +9,9 @@ use std::{
 };
 
 use crate::app::bundle_registry::{BundleInstallProvenance, load_bundle_trusted_root};
-use crate::bundle_trust::{AdvisoryList, OfficialPolicy, verify_advisories};
 use anyhow::Context as _;
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
+use hya_bundle_trust::{AdvisoryList, OfficialPolicy, verify_advisories};
 use reqwest::{StatusCode, Url, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};

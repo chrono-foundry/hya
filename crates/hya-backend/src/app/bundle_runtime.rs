@@ -34,13 +34,13 @@ pub(crate) struct CachedBundleSource {
 
 #[cfg(unix)]
 pub(crate) struct NativeGeneration {
-    pub(crate) loaded: Arc<crate::tool_loader::LoadedV3>,
+    pub(crate) loaded: Arc<hya_tool_loader::LoadedV3>,
     pub(crate) providers: Option<Arc<crate::app::provider_kinds::BundleKinds>>,
     pub(crate) services: Vec<Arc<crate::app::native_v3::Service>>,
     pub(crate) reducer: Option<Arc<dyn hya_store::StatefulReducer>>,
     pub(crate) governor: Option<Arc<crate::app::native_v3::governor::Instance>>,
     drivers: Vec<Arc<dyn hya_tool::host_runtime::NativeDriver>>,
-    tools: crate::tool_loader::NativeTools,
+    tools: hya_tool_loader::NativeTools,
 }
 
 #[cfg(unix)]
@@ -524,7 +524,7 @@ pub(crate) async fn prepare_source(
     });
     #[cfg(unix)]
     let (native, registrations, native_hooks, native_apis, stateful) =
-        if crate::tool_loader::is_v3_bundle(bundle) {
+        if hya_tool_loader::is_v3_bundle(bundle) {
             let host = host_runtime.ok_or_else(|| {
                 CoreError::Invalid(format!("native bundle `{id}` needs a host runtime"))
             })?;
@@ -538,8 +538,8 @@ pub(crate) async fn prepare_source(
                 ))
             });
             let stateful = crate::app::native_v3::is_stateful(bundle, &loaded);
-            let tools = crate::tool_loader::prepare_v3_tools(bundle, &loaded)
-                .map_err(CoreError::Invalid)?;
+            let tools =
+                hya_tool_loader::prepare_v3_tools(bundle, &loaded).map_err(CoreError::Invalid)?;
             let native_hooks = crate::app::native_v3::hooks::entries(
                 bundle,
                 &loaded,
@@ -577,8 +577,8 @@ pub(crate) async fn prepare_source(
     #[cfg(not(unix))]
     let stateful = {
         let _ = host_runtime;
-        if crate::tool_loader::is_v3_bundle(bundle) {
-            crate::tool_loader::load_bundle_v3(bundle)
+        if hya_tool_loader::is_v3_bundle(bundle) {
+            hya_tool_loader::load_bundle_v3(bundle)
                 .map_err(|error| CoreError::Invalid(error.to_string()))?;
         }
         declares_providers
@@ -722,8 +722,8 @@ pub(crate) async fn prepare_source(
                     })?;
                 let canonical = format!("{}__{local}", bundle.namespace());
                 let named: Arc<dyn Tool> = Arc::new(NamedTool::new(canonical.clone(), tool));
-                let effects = crate::tool_loader::tool_effect_selector(metadata)
-                    .map_err(CoreError::Invalid)?;
+                let effects =
+                    hya_tool_loader::tool_effect_selector(metadata).map_err(CoreError::Invalid)?;
                 exports.push(
                     RuntimeSourceExport::tool(
                         local,

@@ -6,10 +6,6 @@ use std::{
     time::Duration,
 };
 
-use crate::tool_loader::{
-    Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, Payload, Reply, decode_v3_event,
-    encode_v3_message,
-};
 use async_trait::async_trait;
 use hya_native_v3_wire::domain::{
     Event, Message, MessageId, Part, PartId, Role, ToolPartState,
@@ -30,6 +26,10 @@ use hya_tool::{
     handle::ArtifactPlane,
     post_write::{PostWriteNormalizer, PostWriteOutcome},
     rewrite::{RewriteCtx, Rewriter},
+};
+use hya_tool_loader::{
+    Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, Payload, Reply, decode_v3_event,
+    encode_v3_message,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -136,7 +136,7 @@ impl NativeRewriter {
         let context = Some(b::RewriteContext {
             session: cx.session.to_string(),
             message_id: cx.message.to_string(),
-            model: Some(crate::tool_loader::wire_model_ref(cx.model)),
+            model: Some(hya_tool_loader::wire_model_ref(cx.model)),
             max_context: cx.window.map(|window| u64::from(window.max_context)),
             usage_reporting: cx.window.is_some_and(|window| window.usage_reporting),
             sends_tool_images: cx.window.is_some_and(|window| window.sends_tool_images),

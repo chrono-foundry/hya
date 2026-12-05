@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
-use crate::tool_loader::v3::generation::{Anchor, executor};
+use crate::v3::generation::{Anchor, executor};
 
 const HEADER_BYTES: u64 = size_of::<ConduitRecordHeader>() as u64;
 

@@ -230,11 +230,11 @@ pub(crate) fn exit_if_stopped(stop: Option<StopSignal>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool_loader::{CallOptions, Payload};
     use hya_native_v3_wire::{
         dispatch, ffi,
         wire::host::{RegisterJobRequest, RegisterJobResponse},
     };
+    use hya_tool_loader::{CallOptions, Payload};
     use std::process::Stdio;
 
     #[tokio::test]
@@ -344,7 +344,7 @@ mod tests {
                 hya_bundle::SourceFile::new("jobs.so", std::fs::read(lib)?),
             ],
         ))?;
-        let loaded = crate::tool_loader::load_bundle_v3(&bundle.bundles()[0])?;
+        let loaded = hya_tool_loader::load_bundle_v3(&bundle.bundles()[0])?;
         let reply = loaded
             .client()
             .invoke(

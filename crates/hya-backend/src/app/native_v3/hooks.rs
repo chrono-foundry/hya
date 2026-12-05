@@ -4,7 +4,6 @@ use std::os::unix::ffi::OsStringExt;
 use std::sync::{Arc, Mutex};
 
 use crate::engine::hooks::*;
-use crate::tool_loader::{Attachment, CallOptions, EventStager, LoadedV3, Slab, V3Client};
 use hya_native_v3_wire::domain::{Envelope, Event, FinishCause, FinishReason, ModelRef, SessionId};
 use hya_native_v3_wire::{
     dispatch::bundle::hook,
@@ -14,6 +13,7 @@ use hya_native_v3_wire::{
 };
 use hya_tool::host_runtime::{HostError, NativeTurnAdmitInput, NativeTurnAdmitOutcome};
 use hya_tool::{Action, Decision, Resource, glob_match};
+use hya_tool_loader::{Attachment, CallOptions, EventStager, LoadedV3, Slab, V3Client};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -377,7 +377,7 @@ impl Hook {
         };
         let encode = |packet: Packet<I, Attachment>| {
             let payload = packet.encode(self.encoding).map_err(|error| error.code)?;
-            if payload.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
+            if payload.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
                 return Err(ffi::STATUS_RESOURCE_EXHAUSTED);
             }
             Ok(payload)
@@ -416,7 +416,7 @@ impl Hook {
         guard.1 = None;
         let payload = std::result::Result::<Encoded<Attachment>, CallError>::from(reply)
             .map_err(rpc_error)?;
-        if payload.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
+        if payload.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
             return Err(status(ffi::STATUS_RESOURCE_EXHAUSTED));
         }
         payload.decode(self.encoding).map_err(rpc_error)

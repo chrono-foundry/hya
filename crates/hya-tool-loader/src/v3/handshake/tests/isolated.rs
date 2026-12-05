@@ -8,7 +8,7 @@ use wire::host::{
 };
 
 use super::*;
-use crate::tool_loader::{Attachment, CallOptions, Payload, Reply, Slab};
+use crate::{Attachment, CallOptions, Payload, Reply, Slab};
 
 const ID: &str = "acme/isolated";
 const VERSION: &str = "1.0.0";
@@ -240,10 +240,10 @@ impl<'call> uri_handler::Handler<Request<'call>, AttachmentData> for TypedBundle
 
 struct TypedHost;
 
-impl session_store::Handler<crate::tool_loader::Incoming, Attachment> for TypedHost {
+impl session_store::Handler<crate::Incoming, Attachment> for TypedHost {
     async fn read_events<'a>(
         &'a self,
-        call: &'a crate::tool_loader::Incoming,
+        call: &'a crate::Incoming,
         request: Packet<wire::host::ReadEventsRequest, Attachment>,
     ) -> Result<Packet<wire::host::ReadEventsResponse, Attachment>, CallError> {
         assert_eq!(request.message.session, "fixture:typed");
@@ -275,7 +275,7 @@ impl session_store::Handler<crate::tool_loader::Incoming, Attachment> for TypedH
 
     async fn append_extension_event<'a>(
         &'a self,
-        _: &'a crate::tool_loader::Incoming,
+        _: &'a crate::Incoming,
         mut request: Packet<wire::host::AppendExtensionEventRequest, Attachment>,
     ) -> Result<Packet<wire::host::AppendExtensionEventResponse, Attachment>, CallError> {
         let input = request.message.payload.as_ref().unwrap();
@@ -696,7 +696,7 @@ async fn dynamically_loaded_cpp_exception_is_reported_without_unwinding() {
             "-I",
         ])
         .arg(root.join("../hya-native-v3-wire/include"))
-        .arg(root.join("tests/fixtures/v3_exception.cc"))
+        .arg(root.join("../hya-backend/tests/fixtures/v3_exception.cc"))
         .arg("-o")
         .arg(&library)
         .output()

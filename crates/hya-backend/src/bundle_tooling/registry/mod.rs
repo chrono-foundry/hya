@@ -137,7 +137,7 @@ pub(crate) async fn stage_native_replacement(
     std::fs::write(path, bytes)?;
     let public = crate::bundle_tooling::admin::inspect_installable(path)?;
     let replacement = &public.prepared.bundles()[0];
-    crate::tool_loader::check_bundle_v3_compatibility(replacement)?;
+    hya_tool_loader::check_bundle_v3_compatibility(replacement)?;
     check_replacement_prerequisites(
         &replacement.identity().id,
         &replacement.identity().version,
