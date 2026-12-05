@@ -1,207 +1,57 @@
-/**
- * The extension's isolation boundary: the bundled extension and the SDK
- * runner execute inside a QuickJS VM compiled to WebAssembly. The VM has only
- * ECMAScript built-ins, a `console` (to the host's log), and one host bridge,
- * `__hyaHost(method, paramsJson)`, through which the SDK's `api.fs` reaches the
- * TUI. No file system, network, process, timers, or Bun/Node APIs. Its memory
- * is one capped `WebAssembly.Memory` (QuickJS's own limit is not a hard cap),
- * and VM execution runs under a deadline enforced by QuickJS's interrupt hook.
- *
- * Host side (Bun): bundle the entry with `Bun.build` (relative imports and
- * `@hya/tui-sdk` only), then pass each JSON-RPC frame as a string to the VM.
- */
-import { newQuickJSWASMModuleFromVariant, newVariant, shouldInterruptAfterDeadline, type QuickJSContext, type QuickJSHandle, type QuickJSRuntime } from "quickjs-emscripten-core"
-import releaseSync from "@jitl/quickjs-wasmfile-release-sync"
-import { bundleExtension, ExtensionBuildError } from "./bundle"
-import { VM_DEADLINE_MS, VM_STOPPED_ERROR_CODE } from "./protocol"
-
-export { bundleExtension, ExtensionBuildError }
-
-/** Hard cap of one extension VM's memory. */
-export const VM_MEMORY_BYTES = 64 * 1024 * 1024
-
-const WASM_PAGE = 64 * 1024
-/** The QuickJS build's declared minimum memory (pages): a VM's memory starts at least this large. */
-const QUICKJS_MIN_PAGES = 256
-
-/** A call from the VM to its host (the SDK's `api.fs`); resolves to the JSON value the VM receives. */
-export type HostCall = (method: string, params: Record<string, unknown>) => Promise<unknown>
-
-/**
- * The QuickJS WebAssembly module, compiled once per thread: every VM
- * instantiates it with its own memory. The shared host's worker calls this at
- * boot so the compile overlaps the TUI's catalog fetch and bundling.
- */
-let compiled: Promise<WebAssembly.Module> | undefined
-export function quickJsModule(): Promise<WebAssembly.Module> {
-  compiled ??= Bun.file(Bun.resolveSync("@jitl/quickjs-wasmfile-release-sync/wasm", import.meta.dir)).arrayBuffer().then((bytes) => WebAssembly.compile(bytes))
-  return compiled
+import { dirname, resolve } from "node:path";
+import type { InterruptHandler, QuickJSContext, QuickJSHandle, QuickJSRuntime } from "quickjs-emscripten-core";
+import { VM_DEADLINE_MS, VM_STOPPED_ERROR_CODE } from "./wire";
+export const VM_MEMORY_BYTES = 64 * 1024 * 1024; const sdkSource = resolve(import.meta.dir);
+export type HostCall = (method: string, params: Record<string, unknown>) => Promise<unknown>;
+export interface VmOptions { readonly memoryBytes?: number; readonly deadlineMs?: number; readonly log?: (line: string) => void; readonly hostCall?: HostCall }
+export class ExtensionBuildError extends Error { override name = "ExtensionBuildError"; }
+export async function bundleExtension(entry: string): Promise<string> {
+  const abs = resolve(entry), res = await Bun.build({
+    entrypoints: ["hya:extension-entry"], target: "browser", format: "iife", root: dirname(abs),
+    plugins: [{ name: "hya-tui-extension", setup(b) {
+      b.onResolve({ filter: /^hya:extension-entry$/ }, () => ({ path: "entry", namespace: "hya" }));
+      b.onLoad({ filter: /.*/, namespace: "hya" }, () => ({ loader: "ts", contents: `import e from ${JSON.stringify(abs)}\nimport { TuiExtensionRunner } from ${JSON.stringify(resolve(sdkSource, "runtime.ts"))}\nconst r = new TuiExtensionRunner(e, (m, p) => globalThis.__hyaHost(m, JSON.stringify(p)).then(JSON.parse))\nglobalThis.__hyaHandle = async (j) => JSON.stringify(await r.handle(JSON.parse(j)))` }));
+      b.onResolve({ filter: /^@hya\/tui-sdk$/ }, () => ({ path: resolve(sdkSource, "index.ts") }));
+      b.onResolve({ filter: /^[^./]/ }, (a) => { if (a.namespace !== "hya" && !a.path.startsWith("@hya/tui-sdk")) throw new ExtensionBuildError(`cannot import ${JSON.stringify(a.path)}: extensions run in an isolated VM; only relative imports and @hya/tui-sdk are available`); return undefined; });
+    } }],
+  }).catch((e: unknown) => { throw new ExtensionBuildError(e instanceof AggregateError ? e.errors.map(String).join("; ") : String(e)); });
+  if (!res.success || !res.outputs[0]) throw new ExtensionBuildError(res.logs.map(String).join("; ") || "bundle failed");
+  return res.outputs[0].text();
 }
-
-export interface VmOptions {
-  readonly memoryBytes?: number
-  readonly deadlineMs?: number
-  readonly log?: (line: string) => void
-  /** Serves `api.fs`; without it every host call rejects. */
-  readonly hostCall?: HostCall
-}
-
-/** One extension's VM: `handle` evaluates one JSON-RPC request frame and resolves to the response frame. */
+let compiled: Promise<WebAssembly.Module> | undefined;
+export const quickJsModule = (): Promise<WebAssembly.Module> => compiled ??= Bun.file(Bun.resolveSync("@jitl/quickjs-wasmfile-release-sync/wasm", import.meta.dir)).arrayBuffer().then((b) => WebAssembly.compile(b));
 export class ExtensionVm {
-  /** Host calls the VM is waiting for; `handle` awaits them between job runs. */
-  private readonly outstanding = new Set<Promise<void>>()
-
-  /** A request is running (it runs released jobs itself). */
-  private handling = false
-  private disposed = false
-  /**
-   * A handler ran past the deadline: its state may be half-updated, and every
-   * further request could spin again on the thread other VMs share. Later
-   * requests answer the deadline error at once; the TUI restarts the extension.
-   */
-  private exceeded = false
-
-  private constructor(
-    private readonly runtime: QuickJSRuntime,
-    private readonly vm: QuickJSContext,
-    private readonly deadlineMs: number,
-  ) {}
-
-  static async create(script: string, options: VmOptions = {}): Promise<ExtensionVm> {
-    const pages = Math.ceil((options.memoryBytes ?? VM_MEMORY_BYTES) / WASM_PAGE)
-    const memory = new WebAssembly.Memory({ initial: Math.min(QUICKJS_MIN_PAGES, pages), maximum: Math.max(QUICKJS_MIN_PAGES, pages) })
-    const module = await newQuickJSWASMModuleFromVariant(newVariant(releaseSync, { wasmMemory: memory, wasmModule: await quickJsModule() }))
-    const runtime = module.newRuntime()
-    runtime.setMaxStackSize(512 * 1024)
-    const vm = runtime.newContext()
-    const instance = new ExtensionVm(runtime, vm, options.deadlineMs ?? VM_DEADLINE_MS)
-    instance.installConsole(options.log ?? ((line) => process.stderr.write(`${line}\n`)))
-    instance.installHost(options.hostCall)
-    runtime.setInterruptHandler(shouldInterruptAfterDeadline(Date.now() + instance.deadlineMs))
-    const loaded = vm.evalCode(script, "extension.js")
-    if (loaded.error) {
-      const error = vm.dump(loaded.error)
-      loaded.error.dispose()
-      instance.dispose()
-      throw new ExtensionBuildError(`extension failed to load: ${typeof error === "object" && error ? `${error.name}: ${error.message}` : String(error)}`)
-    }
-    loaded.value.dispose()
-    return instance
+  private readonly outstanding = new Set<Promise<void>>(); private handling = false; private disposed = false; private exceeded = false;
+  private constructor(private readonly rt: QuickJSRuntime, private readonly vm: QuickJSContext, private readonly deadlineMs: number, private readonly interrupt: (d: number) => InterruptHandler) {}
+  static async create(script: string, opts: VmOptions = {}): Promise<ExtensionVm> {
+    const [{ newQuickJSWASMModuleFromVariant, newVariant, shouldInterruptAfterDeadline }, { default: releaseSync }] = await Promise.all([import("quickjs-emscripten-core"), import("@jitl/quickjs-wasmfile-release-sync")]);
+    const pages = Math.ceil((opts.memoryBytes ?? VM_MEMORY_BYTES) / 65536), mod = await newQuickJSWASMModuleFromVariant(newVariant(releaseSync, { wasmMemory: new WebAssembly.Memory({ initial: Math.min(256, pages), maximum: Math.max(256, pages) }), wasmModule: await quickJsModule() })), rt = mod.newRuntime(); rt.setMaxStackSize(512 * 1024);
+    const vm = rt.newContext(), inst = new ExtensionVm(rt, vm, opts.deadlineMs ?? VM_DEADLINE_MS, shouldInterruptAfterDeadline), log = opts.log ?? ((l) => process.stderr.write(`${l}\n`)), con = vm.newObject(), wr = vm.newFunction("log", (...a) => log(a.map((x) => { const v = vm.dump(x); return typeof v === "string" ? v : JSON.stringify(v); }).join(" ").slice(0, 4_000)));
+    for (const k of ["log", "info", "warn", "error", "debug"]) vm.setProp(con, k, wr); vm.setProp(vm.global, "console", con); wr.dispose(); con.dispose();
+    const hostFn = vm.newFunction("__hyaHost", (mh, ph) => { const m = vm.dump(mh), p = vm.dump(ph), d = vm.newPromise(), s = (typeof m === "string" && typeof p === "string" && opts.hostCall ? opts.hostCall(m, JSON.parse(p) as Record<string, unknown>) : Promise.reject(new Error("host unavailable"))).then((v) => { if (!inst.disposed) { const j = vm.newString(JSON.stringify(v ?? null)); d.resolve(j); j.dispose(); } }, (e: unknown) => { if (!inst.disposed) { const r = vm.newError(e instanceof Error ? e.message : String(e)); d.reject(r); r.dispose(); } }).finally(() => { inst.outstanding.delete(s); if (!inst.handling && !inst.disposed) { inst.rt.setInterruptHandler(inst.interrupt(Date.now() + inst.deadlineMs)); const j = inst.rt.executePendingJobs(); if (j.error) inst.describe(j.error); } }); inst.outstanding.add(s); return d.handle; });
+    vm.setProp(vm.global, "__hyaHost", hostFn); hostFn.dispose(); rt.setInterruptHandler(shouldInterruptAfterDeadline(Date.now() + inst.deadlineMs));
+    const loaded = vm.evalCode(script, "extension.js"); if (loaded.error) { const e = vm.dump(loaded.error); loaded.error.dispose(); inst.dispose(); throw new ExtensionBuildError(`extension failed to load: ${typeof e === "object" && e ? `${e.name}: ${e.message}` : String(e)}`); }
+    loaded.value.dispose(); return inst;
   }
-
-  private installConsole(log: (line: string) => void): void {
-    const { vm } = this
-    const console = vm.newObject()
-    const write = vm.newFunction("log", (...args) => {
-      log(args.map((arg) => { const value = vm.dump(arg); return typeof value === "string" ? value : JSON.stringify(value) }).join(" ").slice(0, 4_000))
-    })
-    for (const name of ["log", "info", "warn", "error", "debug"]) vm.setProp(console, name, write)
-    vm.setProp(vm.global, "console", console)
-    write.dispose()
-    console.dispose()
-  }
-
-  /** `__hyaHost(method, paramsJson)` → a VM promise settled by the host's answer (a JSON string). */
-  private installHost(hostCall: HostCall | undefined): void {
-    const { vm } = this
-    const host = vm.newFunction("__hyaHost", (methodHandle, paramsHandle) => {
-      const method = vm.dump(methodHandle)
-      const params = vm.dump(paramsHandle)
-      const deferred = vm.newPromise()
-      const call = typeof method === "string" && typeof params === "string" && hostCall
-        ? hostCall(method, JSON.parse(params) as Record<string, unknown>)
-        : Promise.reject(new Error("host unavailable"))
-      const settled = call.then(
-        (value) => { if (this.disposed) return; const json = vm.newString(JSON.stringify(value ?? null)); deferred.resolve(json); json.dispose() },
-        (error: unknown) => { if (this.disposed) return; const reason = vm.newError(error instanceof Error ? error.message : String(error)); deferred.reject(reason); reason.dispose() },
-      ).finally(() => {
-        this.outstanding.delete(settled)
-        // Settled between requests (a call an earlier handler did not await): run what it released now.
-        if (!this.handling && !this.disposed) this.drain()
-      })
-      this.outstanding.add(settled)
-      return deferred.handle
-    })
-    vm.setProp(vm.global, "__hyaHost", host)
-    host.dispose()
-  }
-
-  /**
-   * Run one request: execute the handler and its jobs; while it waits for
-   * host calls, await them (that wait is outside the deadline) and run the
-   * jobs they released. A handler still pending with nothing outstanding can
-   * never settle and is answered with an error.
-   */
   async handle(frameJson: string, id: string | number | null): Promise<string> {
-    if (this.exceeded) return JSON.stringify({ jsonrpc: "2.0", id, error: this.deadlineError() })
-    this.handling = true
+    if (this.exceeded) return JSON.stringify({ jsonrpc: "2.0", id, error: this.deadlineErr() }); this.handling = true;
     try {
-      return await this.run(frameJson, id)
-    } finally {
-      this.handling = false
-    }
-  }
-
-  /** Run the jobs released between requests; a failure there belongs to no request and is dropped. */
-  private drain(): void {
-    this.runtime.setInterruptHandler(shouldInterruptAfterDeadline(Date.now() + this.deadlineMs))
-    const jobs = this.runtime.executePendingJobs()
-    if (jobs.error) this.describe(jobs.error)
-  }
-
-  private async run(frameJson: string, id: string | number | null): Promise<string> {
-    const { vm, runtime } = this
-    const failure = (error: { code: number; message: string }) => JSON.stringify({ jsonrpc: "2.0", id, error })
-    const fault = (message: string) => failure({ code: -32000, message })
-    const run = <T>(work: () => T): T => {
-      runtime.setInterruptHandler(shouldInterruptAfterDeadline(Date.now() + this.deadlineMs))
-      return work()
-    }
-    const handler = vm.getProp(vm.global, "__hyaHandle")
-    const argument = vm.newString(frameJson)
-    const called = run(() => vm.callFunction(handler, vm.undefined, argument))
-    argument.dispose()
-    handler.dispose()
-    if (called.error) return failure(this.describe(called.error))
-    const promise = called.value
-    try {
-      for (;;) {
+      const { vm, rt } = this, fail = (error: { code: number; message: string }) => JSON.stringify({ jsonrpc: "2.0", id, error }), exec = <T>(fn: () => T) => (rt.setInterruptHandler(this.interrupt(Date.now() + this.deadlineMs)), fn());
+      const h = vm.getProp(vm.global, "__hyaHandle"), a = vm.newString(frameJson), c = exec(() => vm.callFunction(h, vm.undefined, a)); a.dispose(); h.dispose(); if (c.error) return fail(this.describe(c.error));
+      const p = c.value;
+      try {
         for (;;) {
-          const jobs = run(() => runtime.executePendingJobs())
-          if (jobs.error) return failure(this.describe(jobs.error))
-          if (jobs.value === 0) break
+          for (;;) { const j = exec(() => rt.executePendingJobs()); if (j.error) return fail(this.describe(j.error)); if (j.value === 0) break; }
+          const st = vm.getPromiseState(p);
+          if (st.type === "rejected") return fail(this.describe(st.error));
+          if (st.type === "fulfilled") { const out = vm.dump(st.value); st.value.dispose(); return typeof out === "string" ? out : fail({ code: -32000, message: "handler returned no response" }); }
+          if (!this.outstanding.size) return fail({ code: -32000, message: "handler never settles (extensions have no timers; only host APIs are asynchronous)" });
+          await Promise.race(this.outstanding);
         }
-        const state = vm.getPromiseState(promise)
-        if (state.type === "rejected") return failure(this.describe(state.error))
-        if (state.type === "fulfilled") {
-          const response = vm.dump(state.value)
-          state.value.dispose()
-          return typeof response === "string" ? response : fault("handler returned no response")
-        }
-        if (this.outstanding.size === 0) return fault("handler never settles (extensions have no timers; only host APIs are asynchronous)")
-        await Promise.race(this.outstanding)
-      }
-    } finally {
-      promise.dispose()
-    }
+      } finally { p.dispose(); }
+    } finally { this.handling = false; }
   }
-
-  dispose(): void {
-    this.disposed = true
-    this.vm.dispose()
-    this.runtime.dispose()
-  }
-
-  private describe(handle: QuickJSHandle): { code: number; message: string } {
-    const error = this.vm.dump(handle)
-    handle.dispose()
-    const message = error && typeof error === "object" && "message" in error ? String(error.message) : String(error)
-    if (message !== "interrupted") return { code: -32000, message }
-    this.exceeded = true
-    return this.deadlineError()
-  }
-
-  private deadlineError(): { code: number; message: string } {
-    return { code: VM_STOPPED_ERROR_CODE, message: `extension exceeded its ${this.deadlineMs} ms limit` }
-  }
+  dispose() { this.disposed = true; this.vm.dispose(); this.rt.dispose(); }
+  private describe(h: QuickJSHandle) { const e = this.vm.dump(h); h.dispose(); const m = e && typeof e === "object" && "message" in e ? String(e.message) : String(e); return m === "interrupted" ? (this.exceeded = true, this.deadlineErr()) : { code: -32000, message: m }; }
+  private deadlineErr = () => ({ code: VM_STOPPED_ERROR_CODE, message: `extension exceeded its ${this.deadlineMs} ms limit` });
 }
