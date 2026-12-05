@@ -138,3 +138,23 @@ test("a cancelled turn's handler stops and cannot end the next turn; each prompt
   expect(replies("hysec_2")).toEqual(["reply to e"])
   expect(backend.busy.size).toBe(0)
 })
+
+test("a cancelled turn's handler also stops writing to other sessions, such as a subagent's", async () => {
+  let release!: () => void
+  const scenario: Scenario = {
+    name: "child-writer",
+    description: "the prompt streams into a child session after a gate",
+    seed: { sessions: [{ id: "hysec_1", agent: "hya-main", workdir: "/workspace" }, { id: "hysec_child", agent: "hya-task", workdir: "/workspace", parent: "hysec_1" }] },
+    async onPrompt(ctx) {
+      await new Promise<void>((resolve) => { release = resolve })
+      await ctx.streamReply("child work", { session: "hysec_child", delayMs: 0 })
+    },
+  }
+  const { backend } = scenarioBackend(scenario)
+  const turn = (await (await backend.fetcher("http://mock/v2/sessions/hysec_1/turns", { method: "POST", body: JSON.stringify({ prompt: { text: "go" } }) })).json()).turn.id
+  await Bun.sleep(0)
+  await backend.fetcher(`http://mock/v2/sessions/hysec_1/turns/${turn}/cancel`, { method: "POST" })
+  release()
+  await Bun.sleep(5)
+  expect(backend.messages.get("hysec_child") ?? []).toEqual([])
+})

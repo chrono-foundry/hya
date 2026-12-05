@@ -86,9 +86,9 @@ export class ScenarioContext {
     }
   }
 
-  /** In a prompt's context, stop before touching its session once its turn is no longer the running one. */
-  private live(session: string): void {
-    if (this.turn?.session === session && this.backend.busy.get(session) !== this.turn.id) throw new TurnEnded(`turn ${this.turn.id} ended`)
+  /** In a prompt's context, stop before emitting anything, in any session, once its turn is no longer the running one. */
+  private live(): void {
+    if (this.turn && this.backend.busy.get(this.turn.session) !== this.turn.id) throw new TurnEnded(`turn ${this.turn.id} ended`)
   }
 
   sleep(ms: number): Promise<void> {
@@ -96,7 +96,7 @@ export class ScenarioContext {
   }
 
   private startAssistant(session: string, parts: Part[] = []): MessageInfo {
-    this.live(session)
+    this.live()
     const b = this.backend
     const row = b.sessions.find((s) => s.id === session)
     if (!row) throw new Error(`scenario: no session ${session}`)
@@ -112,7 +112,7 @@ export class ScenarioContext {
   }
 
   private finish(session: string, message: MessageInfo, finish: string): void {
-    this.live(session)
+    this.live()
     message.finish = finish
     this.backend.emitSession(session, { messageFinished: { message: message.id, finish } })
     // Only a prompt's own reply ends its turn.
@@ -124,7 +124,7 @@ export class ScenarioContext {
     message.parts!.push(part)
     this.backend.emitSession(session, { partStarted: { message: message.id, part: part.id, kind } })
     for (let at = 0; at < text.length; at += chunk) {
-      this.live(session)
+      this.live()
       const delta = text.slice(at, at + chunk)
       const body = kind === "text" ? part.text! : part.reasoning!
       body.text += delta
@@ -152,7 +152,7 @@ export class ScenarioContext {
     this.backend.emitSession(session, { partStarted: { message: message.id, part: id, kind: "tool_call", tool, callId: call.callId } })
     this.backend.emitSession(session, { toolStateChanged: { message: message.id, part: id, ...call } })
     await this.sleep(runMs)
-    this.live(session)
+    this.live()
     Object.assign(call, error === undefined
       ? { state: "TOOL_EXECUTION_STATE_OK", outputJson: JSON.stringify(output ?? {}), durationMs: String(runMs) }
       : { state: "TOOL_EXECUTION_STATE_ERROR", errorCode: "tool_error", errorMessage: error })
@@ -161,7 +161,7 @@ export class ScenarioContext {
   }
 
   private ask(session: string, interaction: Omit<Interaction, "id" | "session">, event: "permissionRequested" | "questionRequested"): Promise<Record<string, unknown>> {
-    this.live(session)
+    this.live()
     const full: Interaction = { id: `ask_${++this.shared.asks}`, session, ...interaction }
     this.backend.interactions.push(full)
     const answer = new Promise<Record<string, unknown>>((resolve) => this.shared.waiting.set(full.id, resolve))
