@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use crate::app::bundle_registry::BundleRegistryError;
+use crate::bundle::PreparedCatalog;
 use crate::bundle_tooling::project_install::{ProjectBundle, find_project_bundle};
-use hya_bundle::PreparedCatalog;
 
 use super::{ReadScope, installed_record_if_exists, project_dir};
 use crate::bundle_tooling::admin as bundle_admin;
@@ -63,7 +63,7 @@ pub(super) async fn schema(name: &str, scope: ReadScope, json: bool) -> anyhow::
     print_schema_rows(prepared.bundle_schemas(name), json)
 }
 
-fn print_schema_rows(schemas: &[hya_bundle::PreparedSchema], json: bool) -> anyhow::Result<()> {
+fn print_schema_rows(schemas: &[crate::bundle::PreparedSchema], json: bool) -> anyhow::Result<()> {
     if json {
         let rows: Vec<serde_json::Value> = schemas
             .iter()
@@ -82,7 +82,7 @@ fn print_schema_rows(schemas: &[hya_bundle::PreparedSchema], json: bool) -> anyh
     Ok(())
 }
 
-pub(super) fn format_schema_rows(schemas: &[hya_bundle::PreparedSchema]) -> String {
+pub(super) fn format_schema_rows(schemas: &[crate::bundle::PreparedSchema]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("SCHEME TOOL WRITABLE\n");
     for schema in schemas {

@@ -8,16 +8,18 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hya_backend::app::plugin_adapter::PluginHostAdapter;
-use hya_domain::{AgentName, Envelope, Event, EventSeq, MessageId, PartId, SessionId, ToolCallId};
-use hya_engine::hooks::{
+use hya_backend::engine::hooks::{
     ChatParamsContext, ChatParamsHook, ChatParamsState, NativeCommandBeforeInput,
     NativeCommandBeforeOutcome, NativeCompactionAfterInput, NativeCompactionBeforeInput,
     NativeCompactionDecision, NativeCompactionTrigger, NativeHook, NativeSessionLifecycleInput,
     NativeTextCompleteInput, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
-use hya_plugin::PluginHost;
-use hya_plugin::config::PluginSpec;
-use hya_plugin::messages::PluginKindWire;
+use hya_backend::plugin::PluginHost;
+use hya_backend::plugin::config::PluginSpec;
+use hya_backend::plugin::messages::PluginKindWire;
+use hya_native_v3_wire::domain::{
+    AgentName, Envelope, Event, EventSeq, MessageId, PartId, SessionId, ToolCallId,
+};
 use serde_json::json;
 
 use super::{host_info, py_spec, wire_request};
@@ -447,8 +449,8 @@ for line in sys.stdin:
 #[tokio::test]
 async fn native_and_plugin_hooks_dispatch_through_one_ordered_chain() {
     use futures::future::BoxFuture;
-    use hya_engine::hooks::{HookChain, HookPoint, NativeMessageUserBeforeInput};
-    use hya_tool::host_runtime::HostError;
+    use hya_backend::engine::hooks::{HookChain, HookPoint, NativeMessageUserBeforeInput};
+    use hya_backend::tool::host_runtime::HostError;
 
     struct Suffix(&'static str);
 
@@ -501,7 +503,9 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn matcher_registrations_filter_rpc_and_fold_in_order() {
-    use hya_engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
+    use hya_backend::engine::hooks::{
+        NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult,
+    };
 
     let script = r#"
 import json, sys
@@ -657,14 +661,14 @@ for line in sys.stdin:
 #[tokio::test]
 async fn process_after_hooks_overlap_parallel_reads_only_with_opt_in() {
     use futures::future::BoxFuture;
-    use hya_domain::{SessionKind, ToolSchema};
-    use hya_engine::hooks::{HookChain, HookEntry};
-    use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-    use hya_provider::ProviderRouter;
-    use hya_provider_test_support::{FakeProvider, FakeStep};
-    use hya_tool::{
+    use hya_backend::engine::hooks::{HookChain, HookEntry};
+    use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+    use hya_backend::provider::ProviderRouter;
+    use hya_backend::tool::{
         PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
     };
+    use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+    use hya_native_v3_wire::domain::{SessionKind, ToolSchema};
     use serde_json::Value;
     use tokio::sync::Barrier;
 
@@ -756,7 +760,9 @@ for line in sys.stdin:
         let workdir = tempfile::tempdir().unwrap();
         let runtime = crate::support::test_runtime(tools, &[]);
         let engine = SessionEngine::new(
-            hya_store::SessionStore::connect_memory().await.unwrap(),
+            hya_backend::store::SessionStore::connect_memory()
+                .await
+                .unwrap(),
             Arc::new(ProviderRouter::new().with(provider)),
             runtime,
             PermissionPlane::new(PermissionRules::default()).0,
@@ -767,7 +773,7 @@ for line in sys.stdin:
             adapter,
         )]));
         let agent = AgentSpec {
-            name: hya_engine::MAIN_AGENT_ID.into(),
+            name: hya_backend::engine::MAIN_AGENT_ID.into(),
             model: "fake".into(),
             workdir: workdir.path().to_owned(),
             system_prompt: String::new(),

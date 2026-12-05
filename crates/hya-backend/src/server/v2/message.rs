@@ -30,8 +30,8 @@ pub(crate) fn router() -> Router<ServerState> {
 /// Slice the trailing `limit` (default 50, max 500) messages of `all` in append
 /// order, returning `(messages, has_older, older_cursor)`.
 pub(crate) fn tail_messages(
-    session: hya_domain::SessionId,
-    all: &[hya_domain::MessageProjection],
+    session: hya_native_v3_wire::domain::SessionId,
+    all: &[hya_native_v3_wire::domain::MessageProjection],
     limit: u32,
 ) -> (Vec<pb::MessageInfo>, bool, String) {
     let limit = if limit == 0 {
@@ -160,10 +160,10 @@ async fn delete_message_part(
 ) -> Result<Json<pb::DeleteMessagePartResponse>, V2Error> {
     let session = parse_session(&id)?;
     let message = message
-        .parse::<hya_domain::MessageId>()
+        .parse::<hya_native_v3_wire::domain::MessageId>()
         .map_err(|_| V2Error::invalid_argument(format!("invalid message id: {message}")))?;
     let part = part
-        .parse::<hya_domain::PartId>()
+        .parse::<hya_native_v3_wire::domain::PartId>()
         .map_err(|_| V2Error::invalid_argument(format!("invalid part id: {part}")))?;
     st.engine
         .delete_part(session, message, part)
@@ -187,7 +187,7 @@ async fn get_session_todo(
 }
 
 /// Map the session projection's todo rows onto the wire list.
-pub(crate) fn todo_list(items: &[hya_domain::TodoItem]) -> pb::TodoList {
+pub(crate) fn todo_list(items: &[hya_native_v3_wire::domain::TodoItem]) -> pb::TodoList {
     pb::TodoList {
         items: items
             .iter()
@@ -195,10 +195,18 @@ pub(crate) fn todo_list(items: &[hya_domain::TodoItem]) -> pb::TodoList {
                 id: item.id.clone(),
                 content: item.content.clone(),
                 status: match item.status {
-                    hya_domain::TodoStatus::Pending => pb::TodoStatus::Pending as i32,
-                    hya_domain::TodoStatus::InProgress => pb::TodoStatus::InProgress as i32,
-                    hya_domain::TodoStatus::Blocked => pb::TodoStatus::Blocked as i32,
-                    hya_domain::TodoStatus::Completed => pb::TodoStatus::Completed as i32,
+                    hya_native_v3_wire::domain::TodoStatus::Pending => {
+                        pb::TodoStatus::Pending as i32
+                    }
+                    hya_native_v3_wire::domain::TodoStatus::InProgress => {
+                        pb::TodoStatus::InProgress as i32
+                    }
+                    hya_native_v3_wire::domain::TodoStatus::Blocked => {
+                        pb::TodoStatus::Blocked as i32
+                    }
+                    hya_native_v3_wire::domain::TodoStatus::Completed => {
+                        pb::TodoStatus::Completed as i32
+                    }
                 },
             })
             .collect(),

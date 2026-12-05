@@ -4,15 +4,15 @@ use axum::{
     http::{Request, StatusCode},
 };
 use futures::stream;
-use hya_domain::{
-    AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, OwnerRunId, Role, SessionId,
-};
-use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-use hya_provider::{
+use hya_backend::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
-use hya_store::SessionStore;
-use hya_tool::{PermissionPlane, PermissionRules};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_native_v3_wire::domain::{
+    AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, OwnerRunId, Role, SessionId,
+};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -58,7 +58,7 @@ pub(super) fn next_engine(
     SessionEngine::new(
         store.clone(),
         Arc::new(ProviderRouter::new().with(provider)),
-        support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
+        support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
         permission,
         EventBus::default(),
     )
@@ -88,7 +88,7 @@ pub(super) async fn fixture() -> (
         .create(CreateSession {
             parent: None,
             project: None,
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
             agent: agent.name.clone(),
             model: agent.model.clone(),
             workdir: agent.workdir.to_string_lossy().into_owned(),
@@ -165,7 +165,7 @@ pub(super) async fn restore_count(store: &SessionStore, session: SessionId) -> u
 }
 
 pub(super) fn messages(
-    projection: &hya_domain::Projection,
+    projection: &hya_native_v3_wire::domain::Projection,
 ) -> Vec<(Role, Option<FinishReason>, Option<FinishCause>)> {
     projection
         .session

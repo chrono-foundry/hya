@@ -7,6 +7,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::bundle::{BundleSource, PreparedCatalog, SourceFile};
+use crate::provider::{
+    MaxTokensField, OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest,
+    OpenAiChatProtocol, RetryConfig, RouteCredential,
+    http::{HttpProvider, host_codec},
+    oauth::OAuthHttpResponse,
+};
+use crate::tool::{
+    Action, Mode, PermissionPlane, PermissionRules, PostWritePlane, Rule, ToolCtx, ToolError,
+    rewrite::{RewriteCtx, SessionLog, Transcript},
+};
 use async_trait::async_trait;
 use axum::{
     Router,
@@ -17,19 +28,8 @@ use axum::{
 };
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use hya_bundle::{BundleSource, PreparedCatalog, SourceFile};
-use hya_domain::{
+use hya_native_v3_wire::domain::{
     FinishReason, Message, ModelRef, Part, PartId, Projection, Role, ToolCallId, ToolPartState,
-};
-use hya_provider::{
-    MaxTokensField, OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest,
-    OpenAiChatProtocol, RetryConfig, RouteCredential,
-    http::{HttpProvider, host_codec},
-    oauth::OAuthHttpResponse,
-};
-use hya_tool::{
-    Action, Mode, PermissionPlane, PermissionRules, PostWritePlane, Rule, ToolCtx, ToolError,
-    rewrite::{RewriteCtx, SessionLog, Transcript},
 };
 use serde_json::{Value, json};
 
@@ -69,7 +69,7 @@ runtime:
   capabilities: [providers, rewriters, tools, services]
 "#
     );
-    hya_bundle::prepare::prepare_package(BundleSource::new(
+    crate::bundle::prepare::prepare_package(BundleSource::new(
         "test-provider-peer",
         vec![
             SourceFile::new("bundle.yaml", manifest.into_bytes()),
@@ -101,9 +101,9 @@ struct ProviderReload {
     dir: tempfile::TempDir,
     _env: crate::app::test_env::EnvGuard,
     registry: crate::app::bundle_registry::BundleRegistry,
-    runtime: Arc<hya_engine::RuntimeRegistry>,
+    runtime: Arc<crate::engine::RuntimeRegistry>,
     refresh: Arc<crate::app::ProjectScopeRefresh>,
-    engine: Arc<hya_engine::SessionEngine>,
+    engine: Arc<crate::engine::SessionEngine>,
     providers: Arc<crate::app::ProviderManager>,
 }
 
@@ -134,24 +134,24 @@ models = ["fixture"]
         let registry = crate::app::bundle_registry::BundleRegistry::connect(path.to_str().unwrap())
             .await
             .unwrap();
-        let runtime = Arc::new(hya_engine::RuntimeRegistry::new(
-            hya_tool::ToolRegistry::default(),
+        let runtime = Arc::new(crate::engine::RuntimeRegistry::new(
+            crate::tool::ToolRegistry::default(),
             crate::app::runtime::builtin_agent_catalog().unwrap(),
         ));
-        let store = hya_store::SessionStore::connect_memory().await.unwrap();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
         let host = Arc::new(crate::app::host_runtime::AppHostRuntime::new(
             store.clone(),
-            hya_domain::OwnerRunId::new(),
+            hya_native_v3_wire::domain::OwnerRunId::new(),
             config.clone(),
-            Arc::new(hya_provider::ProviderRouter::new()),
-            hya_engine::AgentSpec {
+            Arc::new(crate::provider::ProviderRouter::new()),
+            crate::engine::AgentSpec {
                 name: "build".into(),
                 model: ModelRef::new("demo/fixture"),
                 workdir: dir.path().into(),
                 system_prompt: String::new(),
                 reasoning: None,
             },
-            Arc::new(hya_engine::CategoryRegistry::default()),
+            Arc::new(crate::engine::CategoryRegistry::default()),
         ));
         let refresh = Arc::new(
             crate::app::ProjectScopeRefresh::new(Arc::new(
@@ -168,12 +168,12 @@ models = ["fixture"]
             .unwrap(),
         );
         let engine = Arc::new(
-            hya_engine::SessionEngine::new(
+            crate::engine::SessionEngine::new(
                 store,
-                Arc::new(hya_provider::ProviderRouter::new()),
+                Arc::new(crate::provider::ProviderRouter::new()),
                 runtime.clone(),
                 PermissionPlane::new(PermissionRules::default()).0,
-                hya_engine::EventBus::default(),
+                crate::engine::EventBus::default(),
             )
             .with_catalog_refresh(refresh.clone()),
         );
@@ -217,19 +217,19 @@ models = ["fixture"]
 
     async fn bind(&self) {
         self.engine
-            .bind_scope_runtime(&hya_engine::CatalogScope::Global, self.dir.path())
+            .bind_scope_runtime(&crate::engine::CatalogScope::Global, self.dir.path())
             .await
             .unwrap();
     }
 
-    async fn refresh_now(&self) -> hya_engine::BundleRefresh {
+    async fn refresh_now(&self) -> crate::engine::BundleRefresh {
         self.engine
-            .refresh_bundles(&hya_engine::CatalogScope::Global, self.dir.path())
+            .refresh_bundles(&crate::engine::CatalogScope::Global, self.dir.path())
             .await
             .unwrap()
     }
 
-    fn router(&self) -> Arc<hya_provider::ProviderRouter> {
+    fn router(&self) -> Arc<crate::provider::ProviderRouter> {
         self.engine.provider_router()
     }
 
@@ -262,11 +262,11 @@ fn mismatched_peer() -> PreparedCatalog {
     prepare_peer("test", "2.0.0")
 }
 
-fn assert_handshake_failure(result: &hya_engine::BundleRefresh) {
+fn assert_handshake_failure(result: &crate::engine::BundleRefresh) {
     assert!(
         result.errors.iter().any(|error| matches!(
             error,
-            hya_core::CoreError::BundleRefresh(errors) if errors.iter().any(|(id, error)| {
+            crate::core_kernel::CoreError::BundleRefresh(errors) if errors.iter().any(|(id, error)| {
                 id == &bundle().identity().id && error.contains("1.0.0") && error.contains("2.0.0")
             })
         )),
@@ -701,7 +701,7 @@ async fn http_route_flushes_pre_error_events_and_eof_reasoning() {
 
 #[tokio::test]
 async fn http_catalog_and_compaction_use_rpc_controls() {
-    use hya_provider::Provider as _;
+    use crate::provider::Provider as _;
     let kinds = kinds();
     let codec = kinds.host_codec("fixture").unwrap();
     let app = Router::new()
@@ -724,7 +724,7 @@ async fn http_catalog_and_compaction_use_rpc_controls() {
     let credential = Some(RouteCredential::new("fixture-token", None));
     let outcome =
         host_codec::discover(codec.as_ref(), &base, credential.clone(), &BTreeMap::new()).await;
-    let hya_provider::ProviderDiscoveryOutcome::Discovered { models, .. } = outcome else {
+    let crate::provider::ProviderDiscoveryOutcome::Discovered { models, .. } = outcome else {
         panic!("expected catalog pages");
     };
     assert_eq!(
@@ -747,11 +747,11 @@ async fn http_catalog_and_compaction_use_rpc_controls() {
         .unwrap();
     drop(route);
     drop(kinds);
-    let mut persisted = hya_provider::format_responses_compact_system(&marker.items);
+    let mut persisted = crate::provider::format_responses_compact_system(&marker.items);
     persisted.push_str("\n\n");
-    persisted.push_str(hya_domain::context::TODO_LIST_HEADER);
+    persisted.push_str(hya_native_v3_wire::domain::context::TODO_LIST_HEADER);
     persisted.push_str("\n- [ ] carried");
-    let items = hya_provider::parse_responses_compact_items(&persisted)
+    let items = crate::provider::parse_responses_compact_items(&persisted)
         .unwrap()
         .unwrap();
     assert_eq!(items[0]["encrypted_content"], "fixture");
@@ -961,7 +961,7 @@ printf '%s' "$1" > "$HYA_TEST_BROWSER_URL"
     ] {
         let client_id = saved.then(|| "issued-client".to_owned());
         let login_hint = saved.then(|| "fixture@example.invalid".to_owned());
-        let id_token_hint = signed_in.then(|| hya_provider::SecretString::new(hint.clone()));
+        let id_token_hint = signed_in.then(|| crate::provider::SecretString::new(hint.clone()));
         let mut expected_probe = vec![("client_id".into(), client_id.clone().unwrap_or_default())];
         if let Some(email) = &login_hint {
             expected_probe.push(("login_hint".into(), email.clone()));
@@ -1024,7 +1024,7 @@ printf '%s' "$1" > "$HYA_TEST_BROWSER_URL"
 }
 
 struct StoreTranscript {
-    store: hya_store::SessionStore,
+    store: crate::store::SessionStore,
     messages: Vec<Message>,
 }
 
@@ -1061,7 +1061,7 @@ impl SessionLog for StoreTranscript {
     }
 }
 
-impl hya_tool::rewrite::ModelHost for StoreTranscript {
+impl crate::tool::rewrite::ModelHost for StoreTranscript {
     fn compact_window<'a>(
         &'a self,
         model: &'a ModelRef,
@@ -1070,7 +1070,7 @@ impl hya_tool::rewrite::ModelHost for StoreTranscript {
         Box::pin(async move {
             assert_eq!(model.as_str(), "fixture");
             assert_eq!(messages, self.messages);
-            Ok(Some(hya_provider::format_responses_compact_system(&[
+            Ok(Some(crate::provider::format_responses_compact_system(&[
                 json!({"type":"compaction","encrypted_content":"summary"}),
             ])))
         })
@@ -1091,7 +1091,7 @@ async fn rewriter_measures_a_2560_tool_step() {
 
 async fn rewrite_through_peer(tools: usize) {
     let workdir = tempfile::tempdir().unwrap();
-    let store = hya_store::SessionStore::connect_memory().await.unwrap();
+    let store = crate::store::SessionStore::connect_memory().await.unwrap();
     let session = SessionId::new();
     let model = ModelRef::new("fixture");
     let log = StoreTranscript {
@@ -1114,14 +1114,14 @@ async fn rewrite_through_peer(tools: usize) {
                 model: model.clone(),
                 workdir: workdir.path().to_str().unwrap().to_owned(),
                 project: None,
-                kind: hya_domain::SessionKind::Temporary,
+                kind: hya_native_v3_wire::domain::SessionKind::Temporary,
             },
             Event::TodosUpdated {
                 session,
-                todos: vec![hya_domain::TodoItem {
+                todos: vec![hya_native_v3_wire::domain::TodoItem {
                     id: "1".into(),
                     content: "carried criterion".into(),
-                    status: hya_domain::TodoStatus::Pending,
+                    status: hya_native_v3_wire::domain::TodoStatus::Pending,
                 }],
             },
             Event::MessageStarted {
@@ -1145,17 +1145,17 @@ async fn rewrite_through_peer(tools: usize) {
     let projection = log.projection(session).await.unwrap();
     let host = Arc::new(crate::app::host_runtime::AppHostRuntime::new(
         log.store.clone(),
-        hya_domain::OwnerRunId::new(),
+        hya_native_v3_wire::domain::OwnerRunId::new(),
         workdir.path().join("config.toml"),
-        Arc::new(hya_provider::ProviderRouter::new()),
-        hya_engine::AgentSpec {
+        Arc::new(crate::provider::ProviderRouter::new()),
+        crate::engine::AgentSpec {
             name: "build".into(),
             model: model.clone(),
             workdir: workdir.path().into(),
             system_prompt: String::new(),
             reasoning: None,
         },
-        Arc::new(hya_engine::CategoryRegistry::default()),
+        Arc::new(crate::engine::CategoryRegistry::default()),
     ));
     let (_loaded, regs, _) = super::super::load(bundle(), &host).unwrap();
     assert!(
@@ -1189,9 +1189,9 @@ async fn rewrite_through_peer(tools: usize) {
             _ => None,
         })
         .unwrap();
-    let artifact = hya_tool::handle::ArtifactPlane.store(workdir.path());
-    let id =
-        hya_tool::handle::ArtifactId::parse(spilled.strip_prefix("artifact://").unwrap()).unwrap();
+    let artifact = crate::tool::handle::ArtifactPlane.store(workdir.path());
+    let id = crate::tool::handle::ArtifactId::parse(spilled.strip_prefix("artifact://").unwrap())
+        .unwrap();
     assert_eq!(artifact.load(&id).unwrap().1, "tool body");
     assert!(events.iter().any(
         |env| matches!(&env.event, Event::TextDelta { delta, .. } if delta.contains("summary") && delta.contains("carried criterion"))
@@ -1226,7 +1226,7 @@ async fn post_write_keeps_reservation_until_peer_acknowledges_cancellation() {
     .0;
     let mut ctx = ToolCtx::new(dir.path().into(), permission, cancel.clone());
     ctx.post_write = Some(PostWritePlane::new(vec![normalizer]));
-    let registry = hya_core::kernel::tools::standard_registry();
+    let registry = crate::core_kernel::kernel::tools::standard_registry();
     let tool = registry.resolve("write").unwrap().tool;
     let output = tool
         .execute(&ctx, json!({"path":"normal.txt","content":"initial"}))
@@ -1244,7 +1244,7 @@ async fn post_write_keeps_reservation_until_peer_acknowledges_cancellation() {
     let weak = Arc::downgrade(&held);
     let tasks = tokio_util::task::TaskTracker::new();
     let reservation = weak.clone();
-    let metadata = hya_tool::tool_host::Metadata {
+    let metadata = crate::tool::tool_host::Metadata {
         raw_input: None,
         notices: Arc::new(std::sync::OnceLock::new()),
         message: MessageId::new(),
@@ -1260,7 +1260,7 @@ async fn post_write_keeps_reservation_until_peer_acknowledges_cancellation() {
         bundle_slot: std::sync::Mutex::new(None),
     };
     let cancel_tool = cancel.clone();
-    let worker = tokio::spawn(hya_tool::tool_host::CONTEXT.scope(metadata, async move {
+    let worker = tokio::spawn(crate::tool::tool_host::CONTEXT.scope(metadata, async move {
         tokio::select! {
             biased;
             () = cancel_tool.cancelled() => {}

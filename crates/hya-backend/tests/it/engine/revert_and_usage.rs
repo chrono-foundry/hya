@@ -11,23 +11,23 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream;
-use hya_domain::{
-    AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role,
-    SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
-};
-use hya_engine::bundle_apis::session_usage_report;
-use hya_engine::{
+use hya_backend::engine::bundle_apis::session_usage_report;
+use hya_backend::engine::{
     AgentSpec, CalibratedTokenizer, EventBus, HostSessionReads, RevertError, RevertTarget,
     SessionEngine, StoreSessionReads, TokenAccounting, TokenAccountingMode, TokenSource, Tokenizer,
     UsageScope,
 };
-use hya_provider::{
+use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningReplayPolicy,
 };
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
+    AgentName, Event, FileState, FinishReason, Message, MessageId, ModelRef, Part, PartId, Role,
+    SessionId, TokenUsage, ToolCallId, ToolName, ToolPartState, UsagePurpose,
+};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -859,9 +859,11 @@ async fn revert_validation_busy_oversized_and_read_timeout() {
         Ok(outcome) => outcome,
         // HT-3.2 enforces `read_timeout` on healthy reads so slow queries
         // cannot pin WAL read marks. Verify clean timeout + healthy retry.
-        Err(hya_engine::RevertError::Core(hya_core::CoreError::Store(
-            hya_store::StoreError::StorageTimeout { timeout, .. },
-        ))) if timeout == read_timeout => {
+        Err(hya_backend::engine::RevertError::Core(
+            hya_backend::core_kernel::CoreError::Store(
+                hya_backend::store::StoreError::StorageTimeout { timeout, .. },
+            ),
+        )) if timeout == read_timeout => {
             let normal_store = SessionStore::connect_with_timeouts(
                 db_str,
                 std::time::Duration::from_secs(5),
@@ -1325,7 +1327,7 @@ async fn bundle_usage_tree_scope_folds_descendants_and_merges_totals() {
                     model: ModelRef::new("fake/model"),
                     workdir: "/tmp".into(),
                     project: None,
-                    kind: hya_domain::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 },
             )
             .await

@@ -58,7 +58,7 @@ Omit `--cross-compiler` to run the seeded, additive, and restricted profiles
 with the pinned compiler alone. The matrix builds the seeds once and reuses the
 resulting libraries across host profiles. The C header and source and the Rust
 source, manifest, lockfile, and compressed wire sources under
-`crates/hya-tool-loader/tests/fixtures/abi-v3.0/` are frozen at the v3.0 contract.
+`crates/hya-backend/tests/fixtures/abi-v3.0/` are frozen at the v3.0 contract.
 Keep those inputs when adding a host revision. The cross-compiler checks load
 the Rust peer built with Rust 1.91.0 into the pinned host and the pinned peer into
 the Rust 1.91.0 host.

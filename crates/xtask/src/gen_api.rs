@@ -1,16 +1,15 @@
-//! `gen-api` — regenerate the hya v2 dual-protocol contract.
+//! `gen-api` and `gen-relay` — regenerate the hya v2 and relay protobuf contracts.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use serde_json::{Map, Value, json};
 
 const HTTP_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
-const ANY_METHOD: &str = "ANY";
 const DIRECT_RPCS: [&str; 7] = [
     "StreamSessionEvents",
     "StreamGlobalEvents",
@@ -21,32 +20,32 @@ const DIRECT_RPCS: [&str; 7] = [
     "WaitTurn",
 ];
 
+#[cfg(test)]
+pub(crate) fn workspace_root() -> Result<PathBuf> {
+    Ok(crate::root())
+}
+
+fn clean_and_protos(gen_dir: &Path, proto_sub: &Path) -> Result<Vec<PathBuf>> {
+    fs::create_dir_all(gen_dir)?;
+    for p in crate::files_with_ext(gen_dir, "rs")? {
+        fs::remove_file(p)?;
+    }
+    let protos = crate::files_with_ext(proto_sub, "proto")?;
+    ensure!(
+        !protos.is_empty(),
+        "no .proto files under {}",
+        proto_sub.display()
+    );
+    Ok(protos)
+}
+
 pub fn run(_args: Vec<String>) -> Result<()> {
-    let root = workspace_root()?;
+    let root = crate::root();
     let (proto_dir, gen_dir) = (root.join("proto"), root.join("crates/hya-api/src/gen"));
-    fs::create_dir_all(&gen_dir)?;
-    for e in fs::read_dir(&gen_dir)? {
-        let p = e?.path();
-        if p.extension().is_some_and(|x| x == "rs") {
-            fs::remove_file(&p)?;
-        }
-    }
-    let mut protos: Vec<_> = fs::read_dir(proto_dir.join("hya/v2"))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "proto"))
-        .collect();
-    protos.sort();
-    if protos.is_empty() {
-        bail!("no .proto files under proto/hya/v2");
-    }
-
-    let protoc = protoc_bin_vendored::protoc_bin_path().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let target = root.join("target/xtask");
-    fs::create_dir_all(&target)?;
-    let desc_path = target.join("hya-v2-descriptor.bin");
-    let desc = run_protoc_descriptor(&protoc, &proto_dir, &protos, &desc_path)?;
-    fs::write(&desc_path, &desc)?;
-
+    let protos = clean_and_protos(&gen_dir, &proto_dir.join("hya/v2"))?;
+    let desc_path = root.join("target/xtask/hya-v2-descriptor.bin");
+    fs::create_dir_all(desc_path.parent().context("desc dir")?)?;
+    let desc = crate::protoc_fds(&proto_dir, &protos, &desc_path, false)?;
     let fds = prost_types::FileDescriptorSet::decode(desc.as_slice())?;
     let plan = crate::protojson_gen::plan(&fds, "hya.v2", "crate::v2", true, false)?;
     let mut b = tonic_build::configure()
@@ -73,33 +72,10 @@ pub fn run(_args: Vec<String>) -> Result<()> {
         &c,
     )?;
     let docs = root.join("docs/protocol");
-    fs::create_dir_all(&docs)?;
     write_api_reference(&docs.join("api-reference.md"), &c)?;
-    write_openapi_and_tui_ops(
-        &docs.join("openapi.json"),
-        &root.join("packages/hya-tui/src/operations.json"),
-        &c,
-    )?;
-    let tui_proto = root.join("packages/hya-tui/src/proto/hya");
-    if tui_proto.join("v1").try_exists()? {
-        fs::remove_dir_all(tui_proto.join("v1"))?;
-    }
-    let staging = tempfile::tempdir_in(&tui_proto)?;
-    let staged = staging.path().join("v2");
-    fs::create_dir(&staged)?;
-    for p in &protos {
-        fs::copy(p, staged.join(p.file_name().context("filename")?))?;
-    }
-    let dst = tui_proto.join("v2");
-    if dst.try_exists()? {
-        fs::remove_dir_all(&dst)?;
-    }
-    fs::rename(staged, dst)?;
-
-    let emitted = fs::read_dir(&gen_dir)?
-        .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "rs"))
-        .count();
+    let tui_ops = root.join("packages/hya-tui/src/operations.json");
+    write_openapi_and_tui_ops(&docs.join("openapi.json"), &tui_ops, &c)?;
+    let emitted = crate::files_with_ext(&gen_dir, "rs")?.len();
     let rpcs: usize = c.services.iter().map(|s| s.rpcs.len()).sum();
     println!(
         "gen-api: emitted {emitted} gen files\ngen-api: {} services, {rpcs} rpcs, {} messages",
@@ -109,141 +85,121 @@ pub fn run(_args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run_protoc_descriptor(
-    protoc: &Path,
-    proto_dir: &Path,
-    protos: &[PathBuf],
-    out: &Path,
-) -> Result<Vec<u8>> {
-    let include = protoc_bin_vendored::include_path().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let output = std::process::Command::new(protoc)
-        .args(["--include_imports", "--include_source_info", "--proto_path"])
-        .arg(proto_dir)
-        .arg("--proto_path")
-        .arg(&include)
-        .arg("--descriptor_set_out")
-        .arg(out)
-        .args(protos)
-        .output()?;
-    if !output.status.success() {
-        bail!(
-            "protoc failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    Ok(fs::read(out)?)
+pub fn run_relay(_args: Vec<String>) -> Result<()> {
+    let root = crate::root();
+    let (proto_dir, gen_dir) = (
+        root.join("proto"),
+        root.join("crates/hya-backend/src/relay_net/gen"),
+    );
+    let protos = clean_and_protos(&gen_dir, &proto_dir.join("hya/relay/v1"))?;
+    let scratch = tempfile::tempdir()?;
+    let desc = crate::protoc_fds(&proto_dir, &protos, &scratch.path().join("desc.bin"), false)?;
+    let fds =
+        prost_types::FileDescriptorSet::decode(desc.as_slice()).context("decode descriptor set")?;
+    tonic_build::configure()
+        .build_client(true)
+        .build_server(true)
+        .out_dir(&gen_dir)
+        .compile_fds(fds)?;
+    println!("gen-relay: regenerated {}", gen_dir.display());
+    Ok(())
 }
 
-pub(crate) fn workspace_root() -> Result<PathBuf> {
-    Ok(crate::root())
-}
-
+#[derive(Default)]
 struct Contract {
-    services: Vec<ServiceDoc>,
-    messages: Vec<MessageDoc>,
-    enums: Vec<EnumDoc>,
+    services: Vec<Svc>,
+    messages: Vec<Named<Fld>>,
+    enums: Vec<Named<(String, String, Vec<String>)>>,
 }
-struct ServiceDoc {
+struct Svc {
     name: String,
-    comment: Vec<String>,
-    rpcs: Vec<RpcDoc>,
+    doc: Vec<String>,
+    rpcs: Vec<Rpc>,
 }
-struct RpcDoc {
+struct Named<T> {
     name: String,
-    comment: Vec<String>,
+    doc: Vec<String>,
+    items: Vec<T>,
+}
+struct Rpc {
+    name: String,
+    doc: Vec<String>,
     method: String,
     path: String,
     input: String,
     output: String,
     streaming: bool,
 }
-struct MessageDoc {
-    name: String,
-    comment: Vec<String>,
-    fields: Vec<FieldDoc>,
-}
-struct FieldDoc {
+struct Fld {
     name: String,
     number: String,
     kind: String,
     label: String,
     oneof: Option<String>,
-    comment: Vec<String>,
-}
-struct EnumDoc {
-    name: String,
-    comment: Vec<String>,
-    values: Vec<(String, String, Vec<String>)>,
+    doc: Vec<String>,
 }
 
 fn expand(m: &str) -> Vec<&str> {
-    if m == ANY_METHOD {
+    if m == "ANY" {
         HTTP_METHODS.to_vec()
     } else {
         vec![m]
     }
 }
 
+fn block_name(line: &str, kw: &str) -> Option<String> {
+    line.strip_prefix(kw)?
+        .strip_suffix('{')
+        .map(|s| s.trim().to_owned())
+}
+
 fn parse_contract(protos: &[PathBuf]) -> Result<Contract> {
-    let mut c = Contract {
-        services: Vec::new(),
-        messages: Vec::new(),
-        enums: Vec::new(),
-    };
-    let mut seen: BTreeMap<(String, String), String> = BTreeMap::new();
+    enum Scope {
+        Msg(usize),
+        Enum(usize),
+        Oneof(String),
+    }
+    let (mut c, mut seen) = (
+        Contract::default(),
+        BTreeMap::<(String, String), String>::new(),
+    );
     for proto in protos {
-        let mut comment: Vec<String> = Vec::new();
-        let mut http: Option<(String, String)> = None;
-        let mut depth = 0usize;
-        let mut m_stack: Vec<(usize, usize)> = Vec::new();
-        let mut e_stack: Vec<(usize, usize)> = Vec::new();
-        let mut o_stack: Vec<(usize, String)> = Vec::new();
+        let (mut doc, mut http, mut depth, mut stack) = (Vec::new(), None, 0usize, Vec::new());
         for line in fs::read_to_string(proto)?.lines().map(str::trim) {
             if let Some(body) = line
                 .strip_prefix("//")
                 .map(|s| s.trim_start_matches('/').trim())
             {
                 if let Some(m) = body.strip_prefix("hya.http:").map(str::trim) {
-                    let (method, path) = m
+                    let (meth, path) = m
                         .split_once(' ')
                         .with_context(|| format!("malformed hya.http: {m}"))?;
-                    if method != ANY_METHOD && !HTTP_METHODS.contains(&method) {
-                        bail!("unsupported hya.http method `{method}`");
-                    }
-                    http = Some((method.into(), path.into()));
+                    ensure!(
+                        meth == "ANY" || HTTP_METHODS.contains(&meth),
+                        "unsupported hya.http method `{meth}`"
+                    );
+                    http = Some((meth.to_owned(), path.to_owned()));
                 } else {
-                    comment.push(body.into());
+                    doc.push(body.to_owned());
                 }
             } else if line.starts_with("syntax")
                 || line.starts_with("package")
                 || line.starts_with("import")
             {
-                comment.clear();
+                doc.clear();
                 http = None;
-            } else if let Some(name) = block_decl(line, "service ") {
-                c.services.push(ServiceDoc {
+            } else if let Some(name) = block_name(line, "service ") {
+                c.services.push(Svc {
                     name,
-                    comment: std::mem::take(&mut comment),
+                    doc: std::mem::take(&mut doc),
                     rpcs: Vec::new(),
                 });
                 depth += 1;
-            } else if line.starts_with("rpc ") {
-                let l = line.trim_end_matches(';').trim();
-                let (head, rest) = l
-                    .strip_prefix("rpc ")
-                    .context("rpc")?
-                    .split_once('(')
-                    .context("rpc (")?;
+            } else if let Some(rest) = line.trim_end_matches(';').trim().strip_prefix("rpc ") {
+                let (head, rest) = rest.split_once('(').context("rpc (")?;
                 let (input, tail) = rest.split_once(')').context("rpc )")?;
-                let out = tail
-                    .split_once("returns")
-                    .context("returns")?
-                    .1
-                    .trim()
-                    .trim_start_matches('(')
-                    .trim_end_matches(')')
-                    .trim();
+                let ret = tail.split_once("returns").context("returns")?.1.trim();
+                let out = ret.trim_start_matches('(').trim_end_matches(')').trim();
                 let (streaming, output) = out
                     .strip_prefix("stream ")
                     .map_or((false, out), |s| (true, s.trim()));
@@ -262,98 +218,96 @@ fn parse_contract(protos: &[PathBuf]) -> Result<Contract> {
                         );
                     }
                 }
-                svc.rpcs.push(RpcDoc {
+                svc.rpcs.push(Rpc {
                     name,
-                    comment: std::mem::take(&mut comment),
+                    doc: std::mem::take(&mut doc),
                     method,
                     path,
                     input: input.trim().into(),
                     output: output.into(),
                     streaming,
                 });
-            } else if let Some(name) = block_decl(line, "message ") {
-                c.messages.push(MessageDoc {
+            } else if let Some(name) = block_name(line, "message ") {
+                c.messages.push(Named {
                     name,
-                    comment: std::mem::take(&mut comment),
-                    fields: Vec::new(),
+                    doc: std::mem::take(&mut doc),
+                    items: Vec::new(),
                 });
-                m_stack.push((depth, c.messages.len() - 1));
+                stack.push((depth, Scope::Msg(c.messages.len() - 1)));
                 depth += 1;
-            } else if let Some(name) = block_decl(line, "enum ") {
-                c.enums.push(EnumDoc {
+            } else if let Some(name) = block_name(line, "enum ") {
+                c.enums.push(Named {
                     name,
-                    comment: std::mem::take(&mut comment),
-                    values: Vec::new(),
+                    doc: std::mem::take(&mut doc),
+                    items: Vec::new(),
                 });
-                e_stack.push((depth, c.enums.len() - 1));
+                stack.push((depth, Scope::Enum(c.enums.len() - 1)));
                 depth += 1;
-            } else if let Some(name) = block_decl(line, "oneof ") {
-                o_stack.push((depth, name));
+            } else if let Some(name) = block_name(line, "oneof ") {
+                stack.push((depth, Scope::Oneof(name)));
                 depth += 1;
             } else if line == "}" || line == "};" {
                 depth = depth.saturating_sub(1);
-                if m_stack.last().is_some_and(|&(d, _)| d == depth) {
-                    m_stack.pop();
+                while stack.last().is_some_and(|(d, _)| *d == depth) {
+                    stack.pop();
                 }
-                if e_stack.last().is_some_and(|&(d, _)| d == depth) {
-                    e_stack.pop();
-                }
-                if o_stack.last().is_some_and(|&(d, _)| d == depth) {
-                    o_stack.pop();
-                }
-                comment.clear();
-            } else if let Some(&(_, i)) = m_stack.last() {
-                if let Some(mut f) = parse_field(line, o_stack.last().map(|(_, n)| n)) {
-                    f.comment = std::mem::take(&mut comment);
-                    c.messages[i].fields.push(f);
-                }
-            } else if let Some(&(_, i)) = e_stack.last()
-                && let Some((n, num)) = line.trim_end_matches(';').trim().split_once('=')
-                && !num.trim().is_empty()
-                && num.trim().chars().all(|ch| ch.is_ascii_digit())
-                && n.trim()
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_alphabetic())
+                doc.clear();
+            } else if let Some((left, num)) = line.trim_end_matches(';').trim().rsplit_once('=')
+                && let num = num.trim()
+                && !num.is_empty()
+                && num.chars().all(|ch| ch.is_ascii_digit())
             {
-                c.enums[i].values.push((
-                    n.trim().into(),
-                    num.trim().into(),
-                    std::mem::take(&mut comment),
-                ));
+                let oneof = stack.iter().rev().find_map(|(_, s)| match s {
+                    Scope::Oneof(n) => Some(n.clone()),
+                    _ => None,
+                });
+                let owner = stack.iter().rev().find_map(|(_, s)| match s {
+                    Scope::Msg(i) => Some(Ok(*i)),
+                    Scope::Enum(i) => Some(Err(*i)),
+                    Scope::Oneof(_) => None,
+                });
+                match owner {
+                    Some(Ok(i)) => {
+                        let lt = left.trim();
+                        let (label, body) = ["optional ", "repeated "]
+                            .into_iter()
+                            .find_map(|p| lt.strip_prefix(p).map(|r| (p.trim(), r.trim())))
+                            .unwrap_or(("", lt));
+                        if let Some((kind, name)) = body.split_once(' ')
+                            && let name = name.trim()
+                            && name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+                        {
+                            c.messages[i].items.push(Fld {
+                                name: name.into(),
+                                number: num.into(),
+                                kind: kind.trim().into(),
+                                label: label.into(),
+                                oneof,
+                                doc: std::mem::take(&mut doc),
+                            });
+                        }
+                    }
+                    Some(Err(i))
+                        if left.trim().starts_with(|ch: char| ch.is_ascii_alphabetic()) =>
+                    {
+                        c.enums[i].items.push((
+                            left.trim().into(),
+                            num.into(),
+                            std::mem::take(&mut doc),
+                        ));
+                    }
+                    _ => {}
+                }
             }
         }
     }
     Ok(c)
 }
 
-fn block_decl(line: &str, kw: &str) -> Option<String> {
-    Some(line.strip_prefix(kw)?.strip_suffix('{')?.trim().to_owned())
-}
-
-fn parse_field(line: &str, oneof: Option<&String>) -> Option<FieldDoc> {
-    let (left, num) = line.trim_end_matches(';').trim().rsplit_once('=')?;
-    let num = num.trim();
-    if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
-        return None;
+fn push_doc(out: &mut String, doc: &[String]) {
+    for l in doc {
+        let _ = writeln!(out, "{l}");
     }
-    let (label, left) = ["optional ", "repeated "]
-        .into_iter()
-        .find_map(|p| left.trim().strip_prefix(p).map(|r| (p.trim(), r.trim())))
-        .unwrap_or(("", left.trim()));
-    let (kind, name) = left.split_once(' ')?;
-    let name = name.trim();
-    name.chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        .then(|| FieldDoc {
-            name: name.into(),
-            number: num.into(),
-            kind: kind.trim().into(),
-            label: label.into(),
-            oneof: oneof.cloned(),
-            comment: Vec::new(),
-        })
 }
 
 fn write_api_reference(path: &Path, c: &Contract) -> Result<()> {
@@ -380,41 +334,33 @@ fn write_api_reference(path: &Path, c: &Contract) -> Result<()> {
     out.push_str("- [Messages](#messages)\n- [Enums](#enums)\n\n---\n\n");
     for s in &c.services {
         writeln!(out, "## Service `{}`\n", s.name)?;
-        for l in &s.comment {
-            writeln!(out, "{l}")?;
-        }
+        push_doc(&mut out, &s.doc);
         out.push_str("\n| RPC | HTTP | gRPC | Request | Response |\n|---|---|---|---|---|\n");
         for r in &s.rpcs {
             let st = if r.streaming { " (stream)" } else { "" };
+            let (inp, outp) = (
+                r.input.trim_start_matches("hya.v2."),
+                r.output.trim_start_matches("hya.v2."),
+            );
             writeln!(
                 out,
-                "| `{}` | `{} {}{st}` | `hya.v2.{}.{}` | `{}` | `{}` |",
-                r.name,
-                r.method,
-                r.path,
-                s.name,
-                r.name,
-                r.input.trim_start_matches("hya.v2."),
-                r.output.trim_start_matches("hya.v2.")
+                "| `{}` | `{} {}{st}` | `hya.v2.{}.{}` | `{inp}` | `{outp}` |",
+                r.name, r.method, r.path, s.name, r.name
             )?;
         }
         out.push('\n');
-        for r in s.rpcs.iter().filter(|r| !r.comment.is_empty()) {
+        for r in s.rpcs.iter().filter(|r| !r.doc.is_empty()) {
             writeln!(out, "### `{}.{}`\n", s.name, r.name)?;
-            for l in &r.comment {
-                writeln!(out, "{l}")?;
-            }
+            push_doc(&mut out, &r.doc);
             out.push('\n');
         }
     }
     out.push_str("## Messages\n\n");
     for m in &c.messages {
         writeln!(out, "### `{}`\n", m.name)?;
-        for l in &m.comment {
-            writeln!(out, "{l}")?;
-        }
+        push_doc(&mut out, &m.doc);
         out.push_str("\n| Field | Type | Description |\n|---|---|---|\n");
-        for f in &m.fields {
+        for f in &m.items {
             let mut k = if f.label.is_empty() {
                 f.kind.clone()
             } else {
@@ -428,7 +374,7 @@ fn write_api_reference(path: &Path, c: &Contract) -> Result<()> {
                 "| `{}` ({}) | `{k}` | {} |",
                 f.name,
                 f.number,
-                f.comment.join(" ")
+                f.doc.join(" ")
             )?;
         }
         out.push('\n');
@@ -436,24 +382,21 @@ fn write_api_reference(path: &Path, c: &Contract) -> Result<()> {
     out.push_str("## Enums\n\n");
     for e in &c.enums {
         writeln!(out, "### `{}`\n", e.name)?;
-        for l in &e.comment {
-            writeln!(out, "{l}")?;
-        }
+        push_doc(&mut out, &e.doc);
         out.push_str("\n| Value | Number | Description |\n|---|---|---|\n");
-        for (n, num, com) in &e.values {
+        for (n, num, com) in &e.items {
             writeln!(out, "| `{n}` | {num} | {} |", com.join(" "))?;
         }
         out.push('\n');
     }
-    Ok(fs::write(path, out)?)
+    crate::write_file(path, out)
 }
 
 fn write_openapi_and_tui_ops(openapi: &Path, tui_ops: &Path, c: &Contract) -> Result<()> {
-    let mut paths: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    let mut ops: Vec<(String, String, Value)> = Vec::new();
+    let (mut paths, mut ops) = (BTreeMap::<String, Map<String, Value>>::new(), Vec::new());
     for s in &c.services {
         for r in &s.rpcs {
-            let any = r.method == ANY_METHOD;
+            let any = r.method == "ANY";
             for m in expand(&r.method) {
                 let (ml, mu) = (m.to_lowercase(), m.to_uppercase());
                 let op_id = if any {
@@ -461,81 +404,84 @@ fn write_openapi_and_tui_ops(openapi: &Path, tui_ops: &Path, c: &Contract) -> Re
                 } else {
                     format!("{}.{}", s.name, r.name)
                 };
-                let mut op = json!({"operationId": op_id, "summary": r.comment.first().cloned().unwrap_or_default(), "tags": [s.name], "x-grpc-method": format!("hya.v2.{}.{}", s.name, r.name), "x-server-streaming": r.streaming});
+                let mut op = json!({
+                    "operationId": op_id,
+                    "summary": r.doc.first().cloned().unwrap_or_default(),
+                    "tags": [s.name],
+                    "x-grpc-method": format!("hya.v2.{}.{}", s.name, r.name),
+                    "x-server-streaming": r.streaming
+                });
                 if any && let Some(o) = op.as_object_mut() {
                     o.insert("x-hya-any-method".into(), Value::Bool(true));
                 }
                 paths.entry(r.path.clone()).or_default().insert(ml, op);
-                ops.push((r.path.clone(), mu.clone(), json!({"method": mu, "path": r.path, "operationId": op_id, "streaming": r.streaming})));
+                let row = json!({"method": mu, "path": r.path, "operationId": op_id, "streaming": r.streaming});
+                ops.push((r.path.clone(), mu, row));
             }
         }
     }
     let mut schemas = Map::new();
     for m in &c.messages {
         let props: Map<_, _> = m
-            .fields
+            .items
             .iter()
             .map(|f| (f.name.clone(), json_schema_type(f)))
             .collect();
         schemas.insert(
             m.name.clone(),
-            json!({"type": "object", "description": m.comment.join(" "), "properties": props}),
+            json!({"type": "object", "description": m.doc.join(" "), "properties": props}),
         );
     }
     for e in &c.enums {
-        let vals: Vec<_> = e.values.iter().map(|(v, _, _)| v.clone()).collect();
+        let vals: Vec<_> = e.items.iter().map(|(v, _, _)| v.clone()).collect();
         schemas.insert(
             e.name.clone(),
-            json!({"type": "string", "description": e.comment.join(" "), "enum": vals}),
+            json!({"type": "string", "description": e.doc.join(" "), "enum": vals}),
         );
     }
-    let paths: Map<_, _> = paths
-        .into_iter()
-        .map(|(k, v)| (k, Value::Object(v)))
-        .collect();
     let doc = json!({
         "openapi": "3.1.0",
         "info": {"title": "hya API v2", "summary": "Generated from proto/hya/v2 by cargo run -p xtask -- gen-api; do not edit by hand.", "version": "2.0.0"},
-        "paths": Value::Object(paths),
+        "paths": Value::Object(paths.into_iter().map(|(k, v)| (k, Value::Object(v))).collect()),
         "components": {"schemas": Value::Object(schemas)},
     });
-    fs::write(openapi, serde_json::to_string_pretty(&doc)?)?;
+    crate::write_file(openapi, serde_json::to_string_pretty(&doc)?)?;
     ops.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    let vals: Vec<_> = ops.into_iter().map(|(_, _, v)| v).collect();
-    Ok(fs::write(
-        tui_ops,
-        format!("{}\n", serde_json::to_string_pretty(&vals)?),
-    )?)
+    let body = ops
+        .into_iter()
+        .map(|(_, _, v)| Ok(format!("  {}", serde_json::to_string(&v)?)))
+        .collect::<Result<Vec<_>>>()?
+        .join(",\n");
+    crate::write_file(tui_ops, format!("[\n{body}\n]\n"))
 }
 
-fn json_schema_type(f: &FieldDoc) -> Value {
-    let base = match f.kind.as_str() {
+fn json_schema_type(f: &Fld) -> Value {
+    let prim = |k: &str| match k {
+        "bool" => Some(json!({"type": "boolean"})),
+        "uint32" | "uint64" | "int32" | "int64" => {
+            Some(json!({"type": "integer", "format": "int64"}))
+        }
+        _ => None,
+    };
+    let base = prim(&f.kind).unwrap_or_else(|| match f.kind.as_str() {
         "string" => json!({"type": "string"}),
-        "bool" => json!({"type": "boolean"}),
         "bytes" => json!({"type": "string", "contentEncoding": "base64"}),
-        "uint32" | "uint64" | "int32" | "int64" => json!({"type": "integer", "format": "int64"}),
         "float" | "double" => json!({"type": "number"}),
         "google.protobuf.Timestamp" => json!({"type": "string", "format": "date-time"}),
         "google.protobuf.Struct" => json!({"type": "object"}),
-        other => match other
+        other => other
             .strip_prefix("map<")
             .and_then(|s| s.strip_suffix('>'))
             .and_then(|s| s.split_once(','))
-        {
-            Some((k, v)) => {
-                let (k, v) = (k.trim(), v.trim());
-                let prim = match v {
-                    "bool" => json!({"type": "boolean"}),
-                    "uint32" | "uint64" | "int32" | "int64" => {
-                        json!({"type": "integer", "format": "int64"})
-                    }
-                    _ => json!({"type": "string"}),
-                };
-                json!({"type": "object", "additionalProperties": prim, "x-map-key": if k.is_empty() { "string" } else { k }})
-            }
-            None => json!({"$ref": format!("#/components/schemas/{other}")}),
-        },
-    };
+            .map_or_else(
+                || json!({"$ref": format!("#/components/schemas/{other}")}),
+                |(k, v)| json!({
+                    "type": "object",
+                    "additionalProperties": prim(v.trim()).unwrap_or_else(|| json!({"type": "string"})),
+                    "x-map-key": if k.trim().is_empty() { "string" } else { k.trim() }
+                }),
+            ),
+    });
     if f.label == "repeated" {
         json!({"type": "array", "items": base})
     } else {
@@ -545,41 +491,42 @@ fn json_schema_type(f: &FieldDoc) -> Value {
 
 fn write_grpc_routes(path: &Path, c: &Contract) -> Result<()> {
     let mut out = String::from(
-        "// @generated by xtask gen-api; do not edit.\n// gRPC path, HTTP method, HTTP path, request, and response of each\n// unary rpc the gRPC binding answers through its HTTP route.\nroutes! {\n",
+        "// @generated by xtask gen-api; do not edit.\n\
+         // gRPC path, HTTP method, HTTP path, request, and response of each\n\
+         // unary rpc the gRPC binding answers through its HTTP route.\nroutes! {\n",
     );
     for s in &c.services {
-        for r in &s.rpcs {
-            if DIRECT_RPCS.contains(&r.name.as_str()) {
-                continue;
-            }
-            if r.streaming || r.method == ANY_METHOD {
-                bail!("{} needs a direct gRPC implementation", r.name);
-            }
-            let mut http_path = String::new();
-            let mut rest = r.path.as_str();
-            while let Some(start) = rest.find('{') {
-                let end = rest[start..]
-                    .find('}')
-                    .context("unclosed route parameter")?
-                    + start;
+        for r in s
+            .rpcs
+            .iter()
+            .filter(|r| !DIRECT_RPCS.contains(&r.name.as_str()))
+        {
+            ensure!(
+                !r.streaming && r.method != "ANY",
+                "{} needs a direct gRPC implementation",
+                r.name
+            );
+            let (mut http, mut rest) = (String::new(), r.path.as_str());
+            while let Some(st) = rest.find('{') {
+                let end = rest[st..].find('}').context("unclosed route parameter")? + st;
                 write!(
-                    http_path,
+                    http,
                     "{}{{{}}}",
-                    &rest[..start],
-                    heck::AsLowerCamelCase(&rest[start + 1..end])
+                    &rest[..st],
+                    heck::AsLowerCamelCase(&rest[st + 1..end])
                 )?;
                 rest = &rest[end + 1..];
             }
-            http_path.push_str(rest);
+            http.push_str(rest);
             writeln!(
                 out,
-                "    \"/hya.v2.{}/{}\" {} {http_path:?} {} {};",
+                "    \"/hya.v2.{}/{}\" {} {http:?} {} {};",
                 s.name, r.name, r.method, r.input, r.output
             )?;
         }
     }
     out.push_str("}\n");
-    Ok(fs::write(path, out)?)
+    crate::write_file(path, out)
 }
 
 #[cfg(test)]

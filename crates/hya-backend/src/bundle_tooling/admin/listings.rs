@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::app::bundle_registry::NamespaceInstallPolicy;
+use crate::bundle::{Bundle, PreparedCatalog};
 use crate::bundle_tooling::project_install::project_bundles;
 use crate::server::{BundleControlError, BundleListing, BundleListingComponents};
-use hya_bundle::{Bundle, PreparedCatalog};
 
 use super::changes::{InstallTarget, install, remove, set_enabled};
 use super::check::{inspect_installable, run_self_check};
@@ -15,7 +15,7 @@ use super::{SCOPE_PROJECT, SCOPE_USER, existing_registry, failure, open_registry
 /// What one prepared bundle contributes.
 fn components(prepared: &PreparedCatalog, bundle: &Bundle) -> BundleListingComponents {
     let id = &bundle.identity().id;
-    let ids = |resources: &[hya_bundle::PreparedResource]| {
+    let ids = |resources: &[crate::bundle::PreparedResource]| {
         resources
             .iter()
             .map(|resource| resource.stable_id.clone())
@@ -93,7 +93,7 @@ pub(crate) async fn listings(
 /// The registry cannot be read.
 pub(crate) async fn listings_for(
     project_dir: Option<&Path>,
-    selection: &hya_bundle::BuiltinBundleSelection,
+    selection: &crate::bundle::BuiltinBundleSelection,
 ) -> Result<Vec<BundleListing>, BundleControlError> {
     let registry = existing_registry().await?;
     let (disabled, installed, unreadable) = match &registry {
@@ -116,7 +116,7 @@ pub(crate) async fn listings_for(
         let bundle = match entry {
             Ok(bundle) => bundle,
             Err(unreadable) => {
-                let id = hya_bundle::prepare::read_bundle_identity(&unreadable.dir)
+                let id = crate::bundle::prepare::read_bundle_identity(&unreadable.dir)
                     .map(|(id, _)| id)
                     .unwrap_or_else(|_| unreadable.dir.display().to_string());
                 rows.push(BundleListing {
@@ -184,14 +184,14 @@ pub(crate) async fn listings_for(
 /// The server's bundle management: the same operations `hya bundle` runs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BundleManager {
-    builtin_selection: Option<hya_bundle::BuiltinBundleSelection>,
+    builtin_selection: Option<crate::bundle::BuiltinBundleSelection>,
 }
 
 impl BundleManager {
     /// Construct a manager pinned to an explicit built-in bundle selection
     /// (such as `--bare` on `hya server run --bare`).
     #[must_use]
-    pub(crate) fn with_selection(selection: hya_bundle::BuiltinBundleSelection) -> Self {
+    pub(crate) fn with_selection(selection: crate::bundle::BuiltinBundleSelection) -> Self {
         Self {
             builtin_selection: Some(selection),
         }

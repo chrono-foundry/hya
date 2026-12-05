@@ -10,7 +10,7 @@ use hya_backend::app::bundle_registry::BundleRegistry;
 use sqlx::Error as SqlxError;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
-include!("../../hya-store/tests/support/fault_vfs.rs");
+include!("support/fault_vfs.rs");
 
 fn db_error_details(err: &SqlxError) -> Option<(String, String)> {
     if let SqlxError::Database(db) = err {

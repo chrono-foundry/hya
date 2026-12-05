@@ -6,15 +6,15 @@ use std::fmt::Write;
 
 use serde_json::Value;
 
-use crate::domain::{Message, Part, PartId, TodoItem, ToolPartState};
+use crate::domain::{Message, ModelRef, Part, PartId, TodoItem, ToolPartState};
 
-/// Name of the kernel tool that updates the session's completion criteria.
+/// Kernel todo tool name.
 pub const TODO_TOOL: &str = "todo";
 /// Prefix of the rendered todo list.
 pub const TODO_LIST_HEADER: &str = "Current todos:";
-/// System-message prefix of compacted context (`HYA_COMPACTED_CONTEXT`).
+/// System-message prefix of compacted context.
 pub const COMPACT_CONTEXT_MARKER: &str = "HYA_COMPACTED_CONTEXT";
-/// System-message prefix written after a successful `POST /responses/compact`.
+/// System-message prefix written after `POST /responses/compact`.
 pub const RESPONSES_COMPACT_ITEMS_MARKER: &str = "<<<RESPONSES_COMPACT_ITEMS>>>";
 /// `provider_data` type for chat `delta.reasoning_content`.
 pub const REASONING_CONTENT_TYPE: &str = "reasoning_content";
@@ -37,28 +37,20 @@ pub fn render_todos(items: &[TodoItem]) -> String {
         return format!("{TODO_LIST_HEADER} (empty)");
     }
     let mut out = TODO_LIST_HEADER.to_string();
-    for item in items {
-        let _ = write!(
-            out,
-            "\n- #{} [{}] {}",
-            item.id,
-            item.status.as_str(),
-            item.content
-        );
+    for i in items {
+        let _ = write!(out, "\n- #{} [{}] {}", i.id, i.status.as_str(), i.content);
     }
     out
 }
-
 /// The goal section of a rewrite or compaction marker.
 #[must_use]
 pub fn marker_criteria(items: &[TodoItem]) -> String {
     if items.is_empty() {
-        NO_CRITERIA.to_string()
+        NO_CRITERIA.into()
     } else {
         format!("{KEPT_RESULTS}\n\n{}", render_todos(items))
     }
 }
-
 /// A marker body without its trailing goal section.
 #[must_use]
 pub fn without_marker_criteria(body: &str) -> &str {
@@ -70,27 +62,25 @@ pub fn without_marker_criteria(body: &str) -> &str {
     .filter_map(|s| body.rfind(s.as_str()))
     .max()
     .map_or(body, |at| {
-        let kept = &body[..at];
-        kept.strip_suffix(KEPT_RESULTS)
+        body[..at]
+            .strip_suffix(KEPT_RESULTS)
             .and_then(|r| r.strip_suffix("\n\n"))
-            .unwrap_or(kept)
+            .unwrap_or(&body[..at])
     })
 }
-
 /// Normalize a model reference to its bare upstream model id.
 #[must_use]
-pub fn bare_model_id(model: &crate::domain::ModelRef) -> &str {
+pub fn bare_model_id(model: &ModelRef) -> &str {
     let s = model.as_str();
-    let head = match s.rsplit_once('#') {
-        Some((h, v)) if !v.is_empty() => h,
-        _ => s,
-    };
+    let head = s
+        .rsplit_once('#')
+        .filter(|(_, v)| !v.is_empty())
+        .map_or(s, |(h, _)| h);
     head.rsplit_once('/').map_or(head, |(_, tail)| tail)
 }
-
 /// Whether two model references identify the same upstream model.
 #[must_use]
-pub fn same_model_id(a: &crate::domain::ModelRef, b: &crate::domain::ModelRef) -> bool {
+pub fn same_model_id(a: &ModelRef, b: &ModelRef) -> bool {
     bare_model_id(a) == bare_model_id(b)
 }
 
@@ -112,15 +102,14 @@ pub enum ReasoningReplayPolicy {
 /// Whether `text` is an ephemeral harness notice rendered as a trailing `Message::User`.
 #[must_use]
 pub fn is_harness_transient_notice_text(text: &str) -> bool {
-    [
+    const PFX: [&str; 5] = [
         "[hya] Reasoning replay notice:",
         REASONING_DEADLINE_NOTICE_PREFIX,
         "[hya] Goal checkpoint:",
         "[hya] Completion check, sent once before this run ends.",
         "[hya] Your last turn ended with thinking only:",
-    ]
-    .iter()
-    .any(|p| text.starts_with(p))
+    ];
+    PFX.iter().any(|p| text.starts_with(p))
         || text.strip_prefix("HEADLESS RUN — ").is_some_and(|r| {
             ["TIME: ", "FINAL ", "clock: "]
                 .iter()
@@ -131,59 +120,60 @@ pub fn is_harness_transient_notice_text(text: &str) -> bool {
 /// Index of the latest non-transient user message carrying text.
 #[must_use]
 pub fn current_turn_start(messages: &[Message]) -> Option<usize> {
-    messages.iter().rposition(|message| {
-        let Message::User { parts, .. } = message else {
+    messages.iter().rposition(|m| {
+        let Message::User { parts, .. } = m else {
             return false;
         };
-        let combined: String = parts
+        let s: String = parts
             .iter()
             .filter_map(|p| match p {
                 Part::Text { text, .. } if !text.is_empty() => Some(text.as_str()),
                 _ => None,
             })
             .collect();
-        !combined.is_empty() && !is_harness_transient_notice_text(&combined)
+        !s.is_empty() && !is_harness_transient_notice_text(&s)
     })
 }
 
-fn non_empty_str(v: &Value, key: &str) -> bool {
-    v.get(key)
+fn non_empty_str(v: &Value, k: &str) -> bool {
+    v.get(k)
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty())
 }
+fn pdata_ty(d: &Value) -> Option<&str> {
+    d.get("type").and_then(Value::as_str)
+}
 
 impl ReasoningReplayPolicy {
-    /// Whether the route's encoder sends `part` at `message_index`.
+    /// Whether the route's encoder sends `part` at `idx`.
     #[must_use]
-    pub fn replays(self, turn_start: Option<usize>, message_index: usize, part: &Part) -> bool {
-        let Part::Reasoning { provider_data, .. } = part else {
+    pub fn replays(self, turn_start: Option<usize>, idx: usize, part: &Part) -> bool {
+        let Part::Reasoning {
+            provider_data: Some(d),
+            ..
+        } = part
+        else {
             return false;
         };
-        fn ty(d: &Value) -> Option<&str> {
-            d.get("type").and_then(Value::as_str)
-        }
         match self {
             Self::None => false,
-            Self::ProviderData => provider_data.is_some(),
+            Self::ProviderData => true,
             Self::SignedCurrentTurn => {
-                turn_start.is_some_and(|s| message_index > s)
-                    && provider_data.as_ref().is_some_and(|d| match ty(d) {
+                turn_start.is_some_and(|s| idx > s)
+                    && match pdata_ty(d) {
                         Some("thinking") => non_empty_str(d, "signature"),
                         Some("redacted_thinking") => non_empty_str(d, "data"),
                         _ => false,
-                    })
+                    }
             }
-            Self::ReasoningContent => provider_data
-                .as_ref()
-                .is_some_and(|d| ty(d) == Some(REASONING_CONTENT_TYPE)),
-            Self::GoogleThought => provider_data.as_ref().is_some_and(|d| match ty(d) {
+            Self::ReasoningContent => pdata_ty(d) == Some(REASONING_CONTENT_TYPE),
+            Self::GoogleThought => match pdata_ty(d) {
                 Some(t) if t == GOOGLE_THOUGHT_TYPE => true,
                 Some(t) if t == GOOGLE_TEXT_SIGNATURE_TYPE => non_empty_str(d, "thought_signature"),
                 _ => false,
-            }),
+            },
         }
     }
-
     /// Whether replaying prior reasoning expands the next request's reported prompt tokens.
     #[must_use]
     pub fn expands_next_prompt(self) -> bool {
@@ -193,13 +183,11 @@ impl ReasoningReplayPolicy {
 
 /// Text of a completed tool result before attachment notices.
 #[must_use]
-pub fn tool_result_text(value: &Value) -> Cow<'_, str> {
-    value
-        .as_str()
-        .or_else(|| value.get("output").and_then(Value::as_str))
-        .map_or_else(|| Cow::Owned(value.to_string()), Cow::Borrowed)
+pub fn tool_result_text(v: &Value) -> Cow<'_, str> {
+    v.as_str()
+        .or_else(|| v.get("output").and_then(Value::as_str))
+        .map_or_else(|| Cow::Owned(v.to_string()), Cow::Borrowed)
 }
-
 /// Notice appended when the tool-result size cap dropped an attachment.
 #[must_use]
 pub fn tool_attachment_limit_notice(output: &Value) -> Option<&'static str> {
@@ -214,7 +202,6 @@ pub struct ToolImageReplay<'a> {
     round: HashSet<&'a PartId>,
     attached: HashSet<(&'a PartId, usize)>,
 }
-
 impl<'a> ToolImageReplay<'a> {
     /// Compute the images to attach from the last step of the last assistant message.
     #[must_use]
@@ -231,19 +218,18 @@ impl<'a> ToolImageReplay<'a> {
         if send && let Some((parts, Some(start))) = last {
             let mut used = 0usize;
             for part in parts.iter().skip(start) {
-                let Part::Tool {
+                if let Part::Tool {
                     id,
                     state: ToolPartState::Completed { output, .. },
                     ..
                 } = part
-                else {
-                    continue;
-                };
-                round.insert(id);
-                for (index, _, data) in attached_images(output) {
-                    used = used.saturating_add(data.len());
-                    if attached.is_empty() || used <= MAX_ROUND_IMAGE_BYTES {
-                        attached.insert((id, index));
+                {
+                    round.insert(id);
+                    for (idx, _, data) in attached_images(output) {
+                        used = used.saturating_add(data.len());
+                        if attached.is_empty() || used <= MAX_ROUND_IMAGE_BYTES {
+                            attached.insert((id, idx));
+                        }
                     }
                 }
             }
@@ -254,36 +240,26 @@ impl<'a> ToolImageReplay<'a> {
             attached,
         }
     }
-
     /// Whether this request carries at least one tool-result image attachment.
     #[must_use]
     pub fn has_attached(&self) -> bool {
         !self.attached.is_empty()
     }
-
     /// Image candidates for a completed result as `(mime, data, omission_notice)`.
-    pub fn attachments<'output>(
+    pub fn attachments<'o>(
         &self,
         part: &PartId,
-        output: &'output Value,
+        output: &'o Value,
         accepts: impl Fn(&str, &str) -> bool,
-    ) -> impl Iterator<Item = (&'output str, &'output str, Option<String>)> {
-        attached_images(output).map(move |(index, mime, data)| {
-            let not_shown = || {
-                format!(
-                    "\n\n[The image attached to this result ({mime}) is not shown to you. Inspect it with a program instead (an image library, OCR, a conversion to text).]"
-                )
-            };
-            let notice = if self.send && self.attached.contains(&(part, index)) {
+    ) -> impl Iterator<Item = (&'o str, &'o str, Option<String>)> {
+        attached_images(output).map(move |(i, mime, data)| {
+            let not_shown = || format!("\n\n[The image attached to this result ({mime}) is not shown to you. Inspect it with a program instead (an image library, OCR, a conversion to text).]");
+            let notice = if self.send && self.attached.contains(&(part, i)) {
                 (!accepts(mime, data)).then(not_shown)
             } else if self.send && self.round.contains(part) {
-                Some(format!(
-                    "\n\n[The image attached to this result ({mime}) was not shown: this step's images exceed what one request can carry. Read it again in a later step, fewer images at a time.]"
-                ))
+                Some(format!("\n\n[The image attached to this result ({mime}) was not shown: this step's images exceed what one request can carry. Read it again in a later step, fewer images at a time.]"))
             } else if self.send {
-                Some(format!(
-                    "\n\n[An image is sent to you only in the request right after the call that produced it; later requests, like this one, carry this note instead. This is the normal course, not a failure. To look at the image of this result ({mime}), make the call again (for a file: read it again).]"
-                ))
+                Some(format!("\n\n[An image is sent to you only in the request right after the call that produced it; later requests, like this one, carry this note instead. This is the normal course, not a failure. To look at the image of this result ({mime}), make the call again (for a file: read it again).]"))
             } else {
                 Some(not_shown())
             };

@@ -18,19 +18,21 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use futures::stream;
 use hya_api::v2 as pb;
-use hya_backend::server::{AppState, AppStateBuilder, EphemeralGrace, router};
-use hya_core::CoreError;
-use hya_domain::{
-    AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
-};
-use hya_engine::{
+use hya_backend::core_kernel::CoreError;
+use hya_backend::engine::{
     BoundSidecarFactory, CreateSession, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
 };
-use hya_provider::{Capabilities, CompletionRequest, EventStream, Provider, ProviderError};
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::{Action, Mode, PermissionRules, Rule};
+use hya_backend::provider::{
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError,
+};
+use hya_backend::server::{AppState, AppStateBuilder, EphemeralGrace, router};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{Action, Mode, PermissionRules, Rule};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
+    AgentName, Event, FinishCause, FinishReason, MessageId, ModelRef, Role, SessionId,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 use tower::ServiceExt;
@@ -252,13 +254,15 @@ async fn shell_turn_without_bang_runner_leaves_archived_and_model_untouched() {
 
 #[tokio::test]
 async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact_message_id() {
-    use hya_tool::host_runtime::{HookPoint, NativeToolBeforeInput, NativeToolBeforeOutcome};
+    use hya_backend::tool::host_runtime::{
+        HookPoint, NativeToolBeforeInput, NativeToolBeforeOutcome,
+    };
 
     struct VetoHook {
         veto_prefix: &'static str,
     }
 
-    impl hya_engine::NativeHook for VetoHook {
+    impl hya_backend::engine::NativeHook for VetoHook {
         fn id(&self) -> &str {
             "veto-hook"
         }
@@ -268,8 +272,10 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
         fn tool_execute_before<'a>(
             &'a self,
             input: NativeToolBeforeInput,
-        ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError>>
-        {
+        ) -> BoxFuture<
+            'a,
+            Result<NativeToolBeforeOutcome, hya_backend::tool::host_runtime::HostError>,
+        > {
             Box::pin(async move {
                 if input.input["command"].as_str() == Some("bad-input") {
                     return Ok(NativeToolBeforeOutcome::Continue { input: json!({}) });
@@ -861,7 +867,7 @@ async fn a_used_temp_chat_is_dropped_once_unwatched_and_registers_no_project() {
 
 #[tokio::test]
 async fn temp_chat_watches_are_excluded_during_reaping() {
-    use hya_tool::host_runtime::{
+    use hya_backend::tool::host_runtime::{
         HookPoint, HostError, NativeSessionCloseInput, NativeSessionLifecycleInput,
     };
 
@@ -872,7 +878,7 @@ async fn temp_chat_watches_are_excluded_during_reaping() {
         finish: Notify,
     }
 
-    impl hya_engine::NativeHook for LifecycleHook {
+    impl hya_backend::engine::NativeHook for LifecycleHook {
         fn id(&self) -> &str {
             "temp-chat-lifecycle"
         }
@@ -1116,7 +1122,7 @@ async fn ephemeral_startup_sweep_drops_abandoned_and_spares_used_plain_and_rewat
                         model: ModelRef::new("fake"),
                         workdir: std::env::temp_dir().to_string_lossy().into_owned(),
                         project: None,
-                        kind: hya_domain::SessionKind::Project,
+                        kind: hya_native_v3_wire::domain::SessionKind::Project,
                     })
                     .await
                     .unwrap(),
@@ -1419,7 +1425,7 @@ async fn fork_copies_head_or_cut_preserves_metadata_and_maps_errors() {
             model: ModelRef::new("fake"),
             workdir: dir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_domain::SessionKind::Temporary,
+            kind: hya_native_v3_wire::domain::SessionKind::Temporary,
         })
         .await
         .unwrap();
@@ -1436,7 +1442,7 @@ async fn fork_copies_head_or_cut_preserves_metadata_and_maps_errors() {
             .unwrap()
             .session
             .kind,
-        hya_domain::SessionKind::Temporary
+        hya_native_v3_wire::domain::SessionKind::Temporary
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

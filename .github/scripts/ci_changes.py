@@ -105,15 +105,9 @@ CONTRACT_PREFIXES = (
     "proto/hya/native/v3/",
     "crates/hya-api/",
     "crates/hya-backend/",
-    "crates/hya-core/",
-    "crates/hya-engine/",
-    "crates/hya-tool-loader/",
-    "crates/hya-bundle-trust/",
-    "crates/hya-plugin/",
     "crates/hya-plugin-bun/",
     "crates/hya-plugin-claude/",
     "crates/hya-native-v3-wire/src/domain/",
-    "packages/hya-tui/src/proto/",
     ".github/actions/setup-bun/",
 )
 
@@ -130,8 +124,12 @@ CONTRACT_EXACT_FILES = {
 ABI_V3_PREFIXES = (
     "proto/hya/native/v3/",
     "crates/hya-native-v3-wire/",
-    "crates/hya-tool-loader/",
+    "crates/hya-backend/src/tool_loader/",
+    "crates/hya-backend/src/bin/hya-abi-v3-conformance.rs",
+    "crates/hya-backend/tests/v3_conformance.rs",
+    "crates/hya-backend/tests/fixtures/abi-v3.0/",
     "crates/hya-backend/tests/fixtures/build_v3.rs",
+    "crates/hya-backend/tests/fixtures/conformance.",
     "crates/hya-backend/tests/fixtures/test_v3_bundle.c",
     "crates/hya-backend/tests/fixtures/v3_exception.cc",
     "crates/hya-backend/tests/fixtures/v3_extensions.c",
@@ -140,7 +138,7 @@ ABI_V3_PREFIXES = (
     "crates/hya-backend/tests/fixtures/v3_tool_fixture.c",
     "crates/hya-bundle-sdk/",
     "crates/hya-backend/src/app/native_v3",
-    "crates/hya-bundle/src/native_v3",
+    "crates/hya-backend/src/bundle/native_v3",
 )
 
 ABI_V3_FILES = {

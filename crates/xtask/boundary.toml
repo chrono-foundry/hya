@@ -7,7 +7,7 @@
 [scan]
 roots = ["crates", "packages/hya-tui/src", "packages/hya-tui-sdk/src", "proto/hya/v2", "proto/hya/native/v3", "crates/hya-native-v3-wire/include/hya_bundle.h"]
 # Tooling is not core.
-exclude = ["crates/xtask", "crates/hya-e2e", "packages/hya-tui/src/proto"]
+exclude = ["crates/xtask", "crates/hya-e2e"]
 
 [identifiers]
 deny = ["subagent", "resident", "episode", "team", "mailbox", "channel", "workflow", "goal", "loop_driver", "lsp", "formatter", "task_agent", "spawn_model"]
@@ -44,10 +44,10 @@ exempt = [
 # on a client or on tooling. Every directory under `crates/` and `packages/`
 # is in exactly one group, and every mapped directory must exist on disk.
 [rings]
-r0 = ["crates/hya-version", "crates/hya-store", "crates/hya-provider", "crates/hya-tool", "crates/hya-core", "crates/hya-domain", "crates/hya-native-v3-wire"]
-r1 = ["crates/hya-tool-loader", "crates/hya-bundle-trust", "crates/hya-bundle", "crates/hya-engine", "crates/hya-plugin", "crates/hya-plugin-bun", "crates/hya-plugin-claude", "crates/hya-code-mode"]
-r2 = ["crates/hya-api", "crates/hya-relay", "proto"]
+r0 = ["crates/hya-native-v3-wire"]
+r1 = ["crates/hya-plugin-bun", "crates/hya-plugin-claude"]
+r2 = ["crates/hya-api", "proto"]
 entry = ["crates/hya-backend"]
-clients = ["crates/hya-sdk", "packages/hya-tui", "packages/hya-tui-web", "packages/hya-tui-sdk"]
+clients = ["packages/hya-tui", "packages/hya-tui-web", "packages/hya-tui-sdk"]
 bundle_sdk = ["crates/hya-bundle-sdk"]
-repo_tooling = ["crates/xtask", "crates/hya-e2e", "crates/hya-provider-test-support"]
+repo_tooling = ["crates/xtask", "crates/hya-e2e"]

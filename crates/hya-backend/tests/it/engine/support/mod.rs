@@ -9,51 +9,51 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use hya_bundle::{
+use hya_backend::bundle::{
     AgentRole, Bundle, BundleCatalog, BundleIdentity, ModelPolicy, PreparedAgent, ResourceView,
 };
-use hya_domain::{
-    AgentName, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName, ToolSchema,
-};
-use hya_engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
-use hya_engine::{
+use hya_backend::engine::hooks::{NativeToolAfterInput, NativeToolAfterOutcome, NativeToolResult};
+use hya_backend::engine::{
     AgentCatalog, AgentSpec, CreateSession, EventBus, NativeHook, RuntimeRegistry, SessionEngine,
 };
-use hya_provider::{Provider, ProviderRouter};
-use hya_store::SessionStore;
-use hya_tool::{
+use hya_backend::provider::{Provider, ProviderRouter};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{
     PermissionPlane, PermissionRules, SkillDiscovery, Tool, ToolCtx, ToolError, ToolRegistry,
+};
+use hya_native_v3_wire::domain::{
+    AgentName, ModelRef, PartProjection, Role, SessionId, SessionKind, ToolName, ToolSchema,
 };
 use serde_json::{Value, json};
 
-#[path = "../../../../../hya-engine/src/test_support/stand_ins.rs"]
+#[path = "../../../../src/engine/test_support/stand_ins.rs"]
 mod stand_ins;
 pub use stand_ins::stand_in_registry;
 
 static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
-/// Zero-delay retry schedule matching [`hya_core::kernel::ROUND_RETRY_WAITS`] length
+/// Zero-delay retry schedule matching [`hya_backend::core_kernel::kernel::ROUND_RETRY_WAITS`] length
 /// so retry/fallback integration tests run without wall-clock sleeps.
 pub const ZERO_RETRY_WAITS: [Duration; 8] = [Duration::ZERO; 8];
 
 /// Discover skills only from `workdir` and `roots` (plus bundled builtins),
 /// never reading `$HOME`, so tests never mutate process-global env vars.
 pub fn discover_local_skills(workdir: Option<&Path>, roots: &[PathBuf]) -> SkillDiscovery {
-    let project_dirs = hya_engine::catalog_scope::inert_catalog_dirs(workdir, roots);
+    let project_dirs = hya_backend::engine::catalog_scope::inert_catalog_dirs(workdir, roots);
     let mut dirs = Vec::new();
     dirs.extend(project_dirs.iter().map(|d| d.join(".hya/skills")));
     dirs.extend(project_dirs.iter().map(|d| d.join(".agents/skills")));
-    hya_engine::skill_catalog::discover_skills_from_dirs_with_diagnostics(&dirs)
+    hya_backend::engine::skill_catalog::discover_skills_from_dirs_with_diagnostics(&dirs)
 }
 
 /// Load a first-party bundle catalog with source preparation registered for
 /// isolated test processes (e.g. `cargo-nextest`).
-pub fn first_party_bundle(identity: &str) -> &'static hya_bundle::PreparedCatalog {
+pub fn first_party_bundle(identity: &str) -> &'static hya_backend::bundle::PreparedCatalog {
     stand_ins::fixture_catalog(identity)
 }
 
 /// The first-party `hya/core-agents` package (`hya-main`, `hya-title`).
-pub fn core_agents() -> &'static hya_bundle::PreparedCatalog {
+pub fn core_agents() -> &'static hya_backend::bundle::PreparedCatalog {
     first_party_bundle("hya/core-agents")
 }
 
@@ -110,7 +110,7 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
                     .collect(),
                 hook_refs: Vec::new(),
                 advertise: Vec::new(),
-                handoff: hya_bundle::HandoffPolicy::Model,
+                handoff: hya_backend::bundle::HandoffPolicy::Model,
             }],
             tools: Vec::new(),
             skills: Vec::new(),
@@ -129,7 +129,7 @@ pub fn test_catalog(agents: &[(&str, AgentRole, &[&str])]) -> Arc<AgentCatalog> 
             requires: Vec::new(),
             default_agent: None,
             overrides: None,
-            tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
+            tool_plane: hya_backend::bundle::BundleToolPlane::InternalPublic,
         })
         .collect::<Vec<_>>();
     let fixture_ids: std::collections::BTreeSet<&str> =
@@ -209,9 +209,9 @@ pub fn kernel_engine(
     let registry = ToolRegistry::default();
     for tool in tools {
         let permission = match tool.name() {
-            "read" | "grep" => hya_tool::ToolPermission::ReadOnly,
-            "bash" => hya_tool::ToolPermission::Command,
-            _ => hya_tool::ToolPermission::Tool,
+            "read" | "grep" => hya_backend::tool::ToolPermission::ReadOnly,
+            "bash" => hya_backend::tool::ToolPermission::Command,
+            _ => hya_backend::tool::ToolPermission::Tool,
         };
         registry.register_builtin(tool.clone(), permission, [], "hya/bare", None);
     }
@@ -296,14 +296,20 @@ pub async fn user_bash(
     agent: &AgentSpec,
     command: String,
     cancel: tokio_util::sync::CancellationToken,
-) -> Result<(hya_domain::MessageId, hya_domain::FinishReason), hya_core::CoreError> {
+) -> Result<
+    (
+        hya_native_v3_wire::domain::MessageId,
+        hya_native_v3_wire::domain::FinishReason,
+    ),
+    hya_backend::core_kernel::CoreError,
+> {
     engine
         .run_claimed_shell(
             session,
-            hya_domain::MessageId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
             agent,
             None,
-            hya_engine::ClaimedUserTool {
+            hya_backend::engine::ClaimedUserTool {
                 tool: ToolName::new("bash"),
                 input: json!({ "command": command }),
             },
@@ -320,7 +326,7 @@ pub async fn run_fenced_child(
     engine: &SessionEngine,
     parent: SessionId,
     agent: &AgentSpec,
-    binding: hya_engine::TurnBinding,
+    binding: hya_backend::engine::TurnBinding,
     prompt: &str,
 ) -> SessionId {
     let child = engine
@@ -334,11 +340,11 @@ pub async fn run_fenced_child(
         })
         .await
         .expect("create child session");
-    let owner = hya_domain::OwnerRunId::new();
+    let owner = hya_native_v3_wire::domain::OwnerRunId::new();
     let fence = engine
         .store()
         .acquire_bundle_claim(
-            hya_domain::SESSION_FENCE_CLAIMS,
+            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
             &child.to_string(),
             &owner.as_uuid().to_string(),
             None,
@@ -346,9 +352,9 @@ pub async fn run_fenced_child(
         )
         .await
         .expect("fence child");
-    let claim = hya_domain::ActorClaim {
+    let claim = hya_native_v3_wire::domain::ActorClaim {
         actor_id: child,
-        epoch: hya_domain::ActorEpoch::from_storage(fence.epoch),
+        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(fence.epoch),
         owner_run_id: owner,
     };
     let stable = agent.name.as_str();
@@ -365,7 +371,7 @@ pub async fn run_fenced_child(
     engine
         .run_driven_turn(
             child,
-            hya_engine::DrivenTurn {
+            hya_backend::engine::DrivenTurn {
                 agent: agent.clone(),
                 binding,
                 resolved: Some((agents, resources)),
@@ -375,7 +381,7 @@ pub async fn run_fenced_child(
                 lease: None,
                 admitted_prompt: Some(admitted),
             },
-            &hya_engine::FencedSidecars::default(),
+            &hya_backend::engine::FencedSidecars::default(),
             tokio_util::sync::CancellationToken::new(),
         )
         .await
@@ -433,7 +439,7 @@ where
     }
 }
 
-/// Run a test requiring process-global state (such as `hya_tool::deadline::install`)
+/// Run a test requiring process-global state (such as `hya_backend::tool::deadline::install`)
 /// inside an isolated child invocation of the current test binary when running under `cargo test`, or directly when already
 /// isolated by `cargo nextest` or the child env marker.
 pub async fn run_isolated_subproc<F, Fut>(key: &str, exact_test_name: &str, body: F)
@@ -562,14 +568,15 @@ impl NativeHook for MaskFirstResult {
     fn id(&self) -> &str {
         "MaskFirstResult"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-        &[hya_tool::host_runtime::HookPoint::ToolExecuteAfter]
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
     }
 
     fn tool_execute_after<'a>(
         &'a self,
         input: NativeToolAfterInput,
-    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             if let NativeToolResult::Ok { output, .. } = &input.result
                 && let Some(path) = output["metadata"]["outputPath"].as_str()

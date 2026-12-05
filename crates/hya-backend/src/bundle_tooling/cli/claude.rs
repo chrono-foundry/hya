@@ -73,17 +73,17 @@ pub(super) async fn stage_claude_source(source: &Path) -> anyhow::Result<PathBuf
     let emit = emit::parse_manifest_emit(&String::from_utf8_lossy(&output.stdout))
         .map_err(|error| anyhow::anyhow!("parse claude adapter manifest envelope: {error}"))?;
     let mut files = Vec::with_capacity(emit.files.len() + 1);
-    files.push(hya_bundle::SourceFile::new(
+    files.push(crate::bundle::SourceFile::new(
         "bundle.yaml",
         emit.manifest.clone().into_bytes(),
     ));
     for file in &emit.files {
-        files.push(hya_bundle::SourceFile::new(
+        files.push(crate::bundle::SourceFile::new(
             file.path.clone(),
             file.content.clone().into_bytes(),
         ));
     }
-    let bundle_source = hya_bundle::BundleSource::new(source.display().to_string(), files);
+    let bundle_source = crate::bundle::BundleSource::new(source.display().to_string(), files);
     // `write_public_package` runs the canonical prepare pipeline, so namespace,
     // digest, and identity validation is shared with every other install path.
     let bytes = write_public_package(&bundle_source).context("prepare claude plugin bundle")?;

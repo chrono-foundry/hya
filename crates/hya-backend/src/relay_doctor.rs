@@ -14,12 +14,14 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::relay_net::client::{
+    Binding, ClientConfig, ProbeFailure, ProbeFailureKind, RelayClient,
+};
+use crate::relay_net::keys::OpenToken;
+use crate::relay_net::link::{RelayAddress, RelayLink, RoomId, redact_input};
+use crate::relay_net::proto::{Chunk, Heartbeat, chunk};
+use crate::relay_net::transport::TransportError;
 use futures::{SinkExt, StreamExt};
-use hya_relay::client::{Binding, ClientConfig, ProbeFailure, ProbeFailureKind, RelayClient};
-use hya_relay::keys::OpenToken;
-use hya_relay::link::{RelayAddress, RelayLink, RoomId, redact_input};
-use hya_relay::proto::{Chunk, Heartbeat, chunk};
-use hya_relay::transport::TransportError;
 use serde::Serialize;
 use tokio::time::timeout;
 
@@ -429,7 +431,7 @@ fn write_probe(out: &mut String, name: &str, probe: &ProbeReport) {
 mod tests {
     use std::io::Cursor;
 
-    use hya_relay::server::{RelayServer, RelayServerConfig};
+    use crate::relay_net::server::{RelayServer, RelayServerConfig};
 
     use super::*;
 

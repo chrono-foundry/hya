@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use hya_core::CoreError;
-use hya_domain::SessionId;
-use hya_engine::AgentSpec;
+use crate::core_kernel::CoreError;
+use crate::engine::AgentSpec;
+use hya_native_v3_wire::domain::SessionId;
 
 use crate::server::ServerState;
 
@@ -31,7 +31,7 @@ pub(crate) async fn session_workdir(
 pub(crate) async fn session_agent(
     st: &ServerState,
     session: SessionId,
-    model: Option<&hya_domain::ModelRef>,
+    model: Option<&hya_native_v3_wire::domain::ModelRef>,
 ) -> Result<AgentSpec, CoreError> {
     let projection = st.engine.store().read_projection_shared(session).await?;
     let workdir = projection
@@ -77,7 +77,7 @@ pub(crate) async fn keep_shell_model(
             st.engine
                 .switch_model(
                     session,
-                    hya_domain::ModelRef::new(format!("{provider}/{model_id}")),
+                    hya_native_v3_wire::domain::ModelRef::new(format!("{provider}/{model_id}")),
                 )
                 .await?;
         }

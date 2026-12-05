@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use hya_tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+use crate::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::BuiltSessionEngine;
@@ -51,9 +51,9 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    use crate::provider::{DevProvider, ProviderRouter};
     use futures::future::BoxFuture;
-    use hya_domain::{AgentName, ModelRef, SessionKind};
-    use hya_provider::{DevProvider, ProviderRouter};
+    use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
     use serde_json::json;
 
     struct ProbingDriver;
@@ -104,7 +104,7 @@ mod tests {
             .register_drivers("acme/driver", vec![Arc::new(ProbingDriver)]);
         let session = built
             .engine()
-            .create(hya_engine::CreateSession {
+            .create(crate::engine::CreateSession {
                 parent: None,
                 agent: AgentName::new("hya-main"),
                 model: ModelRef::new("hya/offline"),

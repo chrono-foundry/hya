@@ -12,24 +12,24 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
 use hya_api::v2 as pb;
+use hya_backend::engine::{EventBus, SessionEngine};
+use hya_backend::provider::{
+    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
+};
 use hya_backend::server::router;
-use hya_domain::{
+use hya_backend::store::{SavedPermission, SessionStore};
+use hya_backend::tool::interaction::{
+    QuestionInfo, QuestionKind, QuestionOption, QuestionPrompt, QuestionRequest,
+};
+use hya_backend::tool::permission::{
+    Action, AskRequest, Decision, Invocation, InvocationPolicy, Mode, RememberScope, Resource,
+};
+use hya_backend::tool::{PermissionPlane, PermissionRules, Rule};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
     Envelope, Event, FinishReason, MemberId, Message, MessageId, ModelRef, Part,
     PermissionRequestId, QuestionRequestId, Role, SessionId, ToolCallId,
 };
-use hya_engine::{EventBus, SessionEngine};
-use hya_provider::{
-    Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
-};
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::{SavedPermission, SessionStore};
-use hya_tool::interaction::{
-    QuestionInfo, QuestionKind, QuestionOption, QuestionPrompt, QuestionRequest,
-};
-use hya_tool::permission::{
-    Action, AskRequest, Decision, Invocation, InvocationPolicy, Mode, RememberScope, Resource,
-};
-use hya_tool::{PermissionPlane, PermissionRules, Rule};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -69,7 +69,7 @@ fn select_question(
     session: SessionId,
 ) -> (
     QuestionRequest,
-    oneshot::Receiver<Vec<hya_tool::interaction::QuestionAnswer>>,
+    oneshot::Receiver<Vec<hya_backend::tool::interaction::QuestionAnswer>>,
 ) {
     let info = QuestionInfo {
         question: "Which branch?".into(),
@@ -100,7 +100,7 @@ fn select_question(
             info: info.clone(),
             kind: kind.clone(),
             questions: vec![QuestionPrompt::new(info, kind)],
-            reply: hya_tool::QuestionReply::Many(tx),
+            reply: hya_backend::tool::QuestionReply::Many(tx),
         },
         rx,
     )
@@ -535,7 +535,7 @@ async fn bypass_rechecks_pending_and_late_asks_against_explicit_denies() {
     let plane = PermissionPlane::new(PermissionRules::default())
         .0
         .with_policy(
-            hya_tool::PermissionPolicy::compile(hya_tool::PermissionRuleSpec {
+            hya_backend::tool::PermissionPolicy::compile(hya_backend::tool::PermissionRuleSpec {
                 deny: vec!["Bash(blocked)".into()],
                 ..Default::default()
             })
@@ -544,7 +544,7 @@ async fn bypass_rechecks_pending_and_late_asks_against_explicit_denies() {
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new()),
-        support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
+        support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
         plane,
         EventBus::default(),
     ));
@@ -1462,13 +1462,13 @@ async fn prompt_attachments_five_mib_image_matches_between_http_and_grpc() {
 
 struct NestedRead;
 
-impl hya_tool::Tool for NestedRead {
+impl hya_backend::tool::Tool for NestedRead {
     fn name(&self) -> &str {
         "nested_read"
     }
 
-    fn schema(&self) -> hya_domain::ToolSchema {
-        hya_domain::ToolSchema {
+    fn schema(&self) -> hya_native_v3_wire::domain::ToolSchema {
+        hya_native_v3_wire::domain::ToolSchema {
             name: self.name().into(),
             description: "Read a file through the nested tool plane".into(),
             input_schema: json!({"type": "object"}),
@@ -1478,9 +1478,9 @@ impl hya_tool::Tool for NestedRead {
 
     fn execute<'a>(
         &'a self,
-        ctx: &'a hya_tool::ToolCtx,
+        ctx: &'a hya_backend::tool::ToolCtx,
         input: Value,
-    ) -> BoxFuture<'a, Result<Value, hya_tool::ToolError>> {
+    ) -> BoxFuture<'a, Result<Value, hya_backend::tool::ToolError>> {
         Box::pin(async move { ctx.nested.call("read", input).await })
     }
 }

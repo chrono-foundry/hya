@@ -13,10 +13,10 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
-use hya_domain::{AgentName, ModelRef};
-use hya_engine::{AgentSpec, EventBus, SessionEngine};
-use hya_store::SessionStore;
-use hya_tool::{PermissionPlane, PermissionRules};
+use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_native_v3_wire::domain::{AgentName, ModelRef};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -154,8 +154,8 @@ fn full_kinds() -> Arc<hya_backend::app::provider_kinds::ProviderKinds> {
     kinds
         .register(
             "fixture/anthropic",
-            hya_provider::ProviderKindEntry {
-                protocol: hya_provider_test_support::stub_protocol("anthropic"),
+            hya_backend::provider::ProviderKindEntry {
+                protocol: hya_e2e::provider_test_support::stub_protocol("anthropic"),
                 auth_flow: None,
             },
         )
@@ -164,13 +164,13 @@ fn full_kinds() -> Arc<hya_backend::app::provider_kinds::ProviderKinds> {
 }
 
 async fn app(
-    engine_router: hya_provider::ProviderRouter,
+    engine_router: hya_backend::provider::ProviderRouter,
 ) -> (axum::Router, hya_backend::server::AppState) {
     app_with_kinds(engine_router, full_kinds()).await
 }
 
 async fn app_with_kinds(
-    engine_router: hya_provider::ProviderRouter,
+    engine_router: hya_backend::provider::ProviderRouter,
     kinds: Arc<hya_backend::app::provider_kinds::ProviderKinds>,
 ) -> (axum::Router, hya_backend::server::AppState) {
     let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
@@ -236,7 +236,7 @@ fn model<'a>(provider: &'a Value, id: &str) -> Option<&'a Value> {
 /// An OAuth flow that is never run: it only gives its kind an OAuth type.
 struct NoLoginFlow;
 
-impl hya_provider::ProviderAuthFlow for NoLoginFlow {
+impl hya_backend::provider::ProviderAuthFlow for NoLoginFlow {
     fn oauth_type(&self) -> &str {
         "acme-oauth"
     }
@@ -248,16 +248,22 @@ impl hya_provider::ProviderAuthFlow for NoLoginFlow {
     }
     fn login<'a>(
         &'a self,
-        _: hya_provider::OAuthLoginRequest,
-        _: Arc<dyn hya_provider::OAuthHttpClient>,
-    ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, hya_provider::OAuthError>> {
+        _: hya_backend::provider::OAuthLoginRequest,
+        _: Arc<dyn hya_backend::provider::OAuthHttpClient>,
+    ) -> BoxFuture<
+        'a,
+        Result<hya_backend::provider::OAuthCredential, hya_backend::provider::OAuthError>,
+    > {
         Box::pin(async move { unreachable!("the listing never logs in") })
     }
     fn refresh<'a>(
         &'a self,
-        _: &'a hya_provider::OAuthCredential,
-        _: Arc<dyn hya_provider::OAuthHttpClient>,
-    ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, hya_provider::OAuthError>> {
+        _: &'a hya_backend::provider::OAuthCredential,
+        _: Arc<dyn hya_backend::provider::OAuthHttpClient>,
+    ) -> BoxFuture<
+        'a,
+        Result<hya_backend::provider::OAuthCredential, hya_backend::provider::OAuthError>,
+    > {
         Box::pin(async move { unreachable!("the listing never refreshes") })
     }
 }
@@ -270,15 +276,15 @@ async fn provider_list_carries_registered_kinds_without_aliases() {
     for (label, auth_flow) in [
         (
             "acme-wire",
-            Some(Arc::new(NoLoginFlow) as Arc<dyn hya_provider::ProviderAuthFlow>),
+            Some(Arc::new(NoLoginFlow) as Arc<dyn hya_backend::provider::ProviderAuthFlow>),
         ),
         ("anthropic", None),
     ] {
         kinds
             .register(
                 "test/bundle",
-                hya_provider::ProviderKindEntry {
-                    protocol: hya_provider_test_support::stub_protocol(label),
+                hya_backend::provider::ProviderKindEntry {
+                    protocol: hya_e2e::provider_test_support::stub_protocol(label),
                     auth_flow,
                 },
             )
@@ -709,7 +715,7 @@ fn cached_row(id: &str) -> hya_backend::app::model_cache::CachedModel {
 
 #[tokio::test]
 async fn model_cache_restores_metadata_merges_pinned_and_queues_miss() {
-    use hya_provider::ModelCatalogSource as S;
+    use hya_backend::provider::ModelCatalogSource as S;
 
     let _lock = env_lock().await;
 
@@ -869,7 +875,7 @@ api_key = "test"
     assert_eq!(row["imageInput"], true);
     assert_eq!(row["reasoning"], true);
     let snapshot = state.engine.provider_snapshot();
-    let model = hya_domain::ModelRef::new("anthropic/claude-sonnet-4-6");
+    let model = hya_native_v3_wire::domain::ModelRef::new("anthropic/claude-sonnet-4-6");
     assert!(snapshot.router().resolve(&model).is_some());
 
     std::fs::remove_file(path).unwrap();

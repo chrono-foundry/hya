@@ -5,9 +5,9 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use crate::app::bundle_registry::BundleRegistry;
 use crate::app::bundle_runtime::CachedBundleSource;
-use hya_bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};
-use hya_core::CoreError;
-use hya_engine::{
+use crate::bundle::{Bundle, BundleCatalog, PreparedCatalog, missing_prerequisites};
+use crate::core_kernel::CoreError;
+use crate::engine::{
     RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceKind, ScopeKey,
 };
 use tokio::sync::Mutex;
@@ -44,7 +44,7 @@ pub(crate) struct ActiveBundles {
 /// Resolve the active user-installed bundles from the default
 /// bundle registry (skipped with an empty selection or `pure`).
 pub(crate) async fn resolve_active_bundles(
-    selection: &hya_bundle::BuiltinBundleSelection,
+    selection: &crate::bundle::BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<ActiveBundles> {
     resolve_active_bundles_at(selection, pure, &bundle_registry_path()).await
@@ -53,7 +53,7 @@ pub(crate) async fn resolve_active_bundles(
 /// Resolve the active user-installed bundles from `registry_path`
 /// (skipped with an empty selection or `pure`).
 pub(crate) async fn resolve_active_bundles_at(
-    selection: &hya_bundle::BuiltinBundleSelection,
+    selection: &crate::bundle::BuiltinBundleSelection,
     pure: bool,
     registry_path: &std::path::Path,
 ) -> anyhow::Result<ActiveBundles> {
@@ -154,7 +154,7 @@ async fn installed_catalogs(
 
 /// Filter readable registry bundles by selection, disabled IDs, and prerequisites.
 pub(crate) fn resolve_active_bundles_from(
-    selection: &hya_bundle::BuiltinBundleSelection,
+    selection: &crate::bundle::BuiltinBundleSelection,
     all_installed: Vec<PreparedCatalog>,
     disabled: BTreeSet<String>,
 ) -> ActiveBundles {
@@ -229,7 +229,7 @@ pub(crate) fn retain_satisfied(
 /// fallback when the root cannot be resolved.
 #[must_use]
 pub(crate) fn bundle_registry_path() -> PathBuf {
-    hya_version::paths::data_dir()
+    crate::version::paths::data_dir()
         .unwrap_or_else(|| PathBuf::from(".local/share/hya"))
         .join("bundles/registry.sqlite3")
 }
@@ -418,7 +418,7 @@ pub(crate) async fn compose(
     disabled: &BTreeSet<String>,
     resolver: &BundleConfigResolver,
     cache: &SourceCache,
-    reads: Option<&Arc<dyn hya_engine::HostSessionReads>>,
+    reads: Option<&Arc<dyn crate::engine::HostSessionReads>>,
     host_runtime: Option<&Arc<crate::app::host_runtime::AppHostRuntime>>,
 ) -> Result<Composition, CoreError> {
     compose_with_options(
@@ -441,7 +441,7 @@ async fn compose_with_options(
     disabled: &BTreeSet<String>,
     resolver: &BundleConfigResolver,
     cache: &SourceCache,
-    reads: Option<&Arc<dyn hya_engine::HostSessionReads>>,
+    reads: Option<&Arc<dyn crate::engine::HostSessionReads>>,
     host_runtime: Option<&Arc<crate::app::host_runtime::AppHostRuntime>>,
     defer_cached_services: bool,
 ) -> Result<Composition, CoreError> {
@@ -604,11 +604,11 @@ pub struct InstalledBundleRefresh {
     sources: Arc<SourceCache>,
     base: std::sync::Mutex<Arc<BaseCatalogs>>,
     /// Read-only host services behind bundle process capabilities.
-    host_reads: Option<Arc<dyn hya_engine::HostSessionReads>>,
+    host_reads: Option<Arc<dyn crate::engine::HostSessionReads>>,
     host_runtime: Option<Arc<crate::app::host_runtime::AppHostRuntime>>,
     providers: OnceLock<Weak<ProviderManager>>,
     /// Active built-in bundle selection from `config.toml`.
-    builtin_selection: hya_bundle::BuiltinBundleSelection,
+    builtin_selection: crate::bundle::BuiltinBundleSelection,
 }
 
 impl InstalledBundleRefresh {
@@ -631,7 +631,7 @@ impl InstalledBundleRefresh {
             #[cfg(unix)]
             pending_deferred_services: std::sync::Mutex::new(Vec::new()),
             sources: Arc::new(SourceCache::default()),
-            builtin_selection: hya_bundle::BuiltinBundleSelection::full(),
+            builtin_selection: crate::bundle::BuiltinBundleSelection::full(),
             base: std::sync::Mutex::new(Arc::new(BaseCatalogs {
                 revision: 0,
                 installed: Vec::new(),
@@ -696,7 +696,10 @@ impl InstalledBundleRefresh {
     /// Back bundle process capabilities (`session.usage`, for tool calls and
     /// bundle API requests) with these read-only host services.
     #[must_use]
-    pub(crate) fn with_host_reads(mut self, reads: Arc<dyn hya_engine::HostSessionReads>) -> Self {
+    pub(crate) fn with_host_reads(
+        mut self,
+        reads: Arc<dyn crate::engine::HostSessionReads>,
+    ) -> Self {
         self.host_reads = Some(reads);
         self
     }
@@ -705,14 +708,14 @@ impl InstalledBundleRefresh {
     #[must_use]
     pub(crate) fn with_builtin_selection(
         mut self,
-        selection: hya_bundle::BuiltinBundleSelection,
+        selection: crate::bundle::BuiltinBundleSelection,
     ) -> Self {
         self.builtin_selection = selection;
         self
     }
 
     /// Runtime selection governing installed bundle loading.
-    pub(crate) fn builtin_selection(&self) -> &hya_bundle::BuiltinBundleSelection {
+    pub(crate) fn builtin_selection(&self) -> &crate::bundle::BuiltinBundleSelection {
         &self.builtin_selection
     }
 
@@ -761,7 +764,7 @@ impl InstalledBundleRefresh {
         self.host_runtime.as_ref()
     }
 
-    pub(crate) fn host_reads(&self) -> Option<&Arc<dyn hya_engine::HostSessionReads>> {
+    pub(crate) fn host_reads(&self) -> Option<&Arc<dyn crate::engine::HostSessionReads>> {
         self.host_reads.as_ref()
     }
 
@@ -816,7 +819,7 @@ impl InstalledBundleRefresh {
         }
         #[cfg(not(unix))]
         let _ = explicit;
-        hya_plugin::child_io::io_tasks::scope(
+        crate::plugin::child_io::io_tasks::scope(
             self.io_tasks(),
             self.refresh_scoped(runtime, inspect_configs, explicit),
         )
@@ -1252,7 +1255,7 @@ impl InstalledBundleRefresh {
         };
         let static_sources = composition.runtime_sources();
         let agent_catalog = Arc::new(
-            hya_engine::AgentCatalog::new(Arc::clone(&composition.bundles))
+            crate::engine::AgentCatalog::new(Arc::clone(&composition.bundles))
                 .map_err(CoreError::bundle)?,
         );
         let providers = self.providers.get().and_then(Weak::upgrade);
@@ -1295,7 +1298,7 @@ impl InstalledBundleRefresh {
                             .filter_map(|native| native.reducer.as_ref())
                             .collect::<Vec<_>>();
                         let publication_error = |error: &dyn std::fmt::Display| {
-                            hya_engine::RuntimeRefreshError::InvalidCandidate(error.to_string())
+                            crate::engine::RuntimeRefreshError::InvalidCandidate(error.to_string())
                         };
                         if reducers.len() != old_reducers.len()
                             || reducers
@@ -1428,7 +1431,7 @@ impl RuntimeCatalogRefresh for InstalledBundleRefresh {
 
     fn diagnostics<'a>(
         &'a self,
-        _scope: &'a hya_engine::CatalogScope,
+        _scope: &'a crate::engine::CatalogScope,
     ) -> BoxFuture<'a, Vec<String>> {
         Box::pin(async move { InstalledBundleRefresh::diagnostics(self) })
     }
@@ -1486,7 +1489,7 @@ mod tests {
                 .await
                 .unwrap();
         };
-        let selection = hya_bundle::BuiltinBundleSelection::default();
+        let selection = crate::bundle::BuiltinBundleSelection::default();
         let resolve = async || {
             resolve_active_bundles_at(&selection, false, &path)
                 .await
@@ -1520,10 +1523,10 @@ mod tests {
             .await
             .unwrap();
         let id = "test/oauth-provider";
-        let prepared = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
+        let prepared = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
             id,
             vec![
-                hya_bundle::SourceFile::new(
+                crate::bundle::SourceFile::new(
                     "bundle.yaml",
                     r#"kind: Bundle
 schema_version: 2
@@ -1537,7 +1540,7 @@ runtime:
     - { interface_id: 203, min_revision: 2 }
 "#,
                 ),
-                hya_bundle::SourceFile::new("libprovider.so", b"provider-loader-fixture"),
+                crate::bundle::SourceFile::new("libprovider.so", b"provider-loader-fixture"),
             ],
         ))
         .unwrap();
@@ -1568,9 +1571,9 @@ runtime:
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, publisher: acme }}\n{body}"
         );
-        hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
+        crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
             id,
-            vec![hya_bundle::SourceFile::new("bundle.yaml", manifest)],
+            vec![crate::bundle::SourceFile::new("bundle.yaml", manifest)],
         ))
         .unwrap_or_else(|error| panic!("prepare {id}: {error}"))
     }

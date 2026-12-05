@@ -1,0 +1,798 @@
+//! Native bundle extension traits used by the host.
+//!
+//! Alongside [`crate::tool::Tool`] and [`crate::tool::rewrite::Rewriter`], native
+//! bundles may register lifecycle services, runtime hooks, bundle HTTP/gRPC API
+//! handlers, event projection reducers, custom URI scheme handlers, and
+//! drivers.
+
+use crate::tool::{Action, Decision, Resource};
+use futures::future::BoxFuture;
+use hya_native_v3_wire::domain::{
+    ActorClaim, AgentName, Envelope, FinishCause, FinishReason, MessageId, ModelRef, PartId,
+    SessionId, ToolCallId,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use super::error::HostError;
+
+// ---------------------------------------------------------------------------
+// ServiceHealth
+// ---------------------------------------------------------------------------
+
+/// Health snapshot reported by a native service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceHealth {
+    /// Whether the service is healthy and ready to serve requests.
+    pub healthy: bool,
+    /// Short human-readable status label (e.g. `"ready"`, `"starting"`, `"stopped"`).
+    pub status: String,
+    /// Optional structured diagnostic details.
+    pub details: Option<Value>,
+}
+
+impl ServiceHealth {
+    /// Construct a healthy status snapshot.
+    #[must_use]
+    pub fn healthy(status: impl Into<String>) -> Self {
+        Self {
+            healthy: true,
+            status: status.into(),
+            details: None,
+        }
+    }
+
+    /// Construct an unhealthy status snapshot.
+    #[must_use]
+    pub fn unhealthy(status: impl Into<String>) -> Self {
+        Self {
+            healthy: false,
+            status: status.into(),
+            details: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NativeHook
+// ---------------------------------------------------------------------------
+
+/// Named hook interception points supported by [`NativeHook`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookPoint {
+    /// Intercept or veto tool arguments before execution (`tool.execute.before`).
+    ToolExecuteBefore,
+    /// Rewrite tool results or errors after execution (`tool.execute.after`).
+    ToolExecuteAfter,
+    /// Filter or adjust advertised tools for a turn (`tool.visibility`).
+    ToolVisibility,
+    /// Intercept or supply instructions before compaction (`compaction.before`).
+    CompactionBefore,
+    /// Observe committed compaction summary size (`compaction.after`).
+    CompactionAfter,
+    /// Observe session creation (`session.start`).
+    SessionStart,
+    /// Observe session closure/archive (`session.end`).
+    SessionEnd,
+    /// Rewrite command text before admission, or claim the `!` command
+    /// (`command.execute.before`).
+    CommandExecuteBefore,
+    /// Rewrite user prompt text before admission (`message.user.before`).
+    MessageUserBefore,
+    /// Consulted before running a turn (`turn.admit`).
+    TurnAdmit,
+    /// Rewrite completed assistant text (`text.complete`).
+    TextComplete,
+    /// Adjust completion parameters before provider call (`chat.params`).
+    ChatParams,
+    /// Choose fallback model on pre-stream provider failure (`model.fallback`).
+    ModelFallback,
+    /// Intercept permission ask (`permission.ask`).
+    PermissionAsk,
+    /// Approve under a bundle-declared permission mode (`permission.approve`).
+    PermissionApprove,
+    /// Observe live envelopes published on the event bus (`event`).
+    EventObserve,
+    /// Observe a user stop before the host cancels the turn (`turn.stop`).
+    TurnStop,
+    /// Approve or refuse deleting a session tree (`session.close.before`).
+    SessionClose,
+    /// Report pending work around a headless run (`run.headless`).
+    HeadlessRun,
+    /// Add text to a session's restore prompt (`session.restore`).
+    SessionRestore,
+    /// Observe that every restore prompt was admitted (`runtime.restored`).
+    RuntimeRestored,
+}
+
+impl HookPoint {
+    /// Every core hook point, in dispatch-table order.
+    pub const ALL: [Self; 21] = [
+        Self::ToolExecuteBefore,
+        Self::ToolExecuteAfter,
+        Self::ToolVisibility,
+        Self::CompactionBefore,
+        Self::CompactionAfter,
+        Self::SessionStart,
+        Self::SessionEnd,
+        Self::CommandExecuteBefore,
+        Self::MessageUserBefore,
+        Self::TurnAdmit,
+        Self::TextComplete,
+        Self::ChatParams,
+        Self::ModelFallback,
+        Self::PermissionAsk,
+        Self::PermissionApprove,
+        Self::EventObserve,
+        Self::TurnStop,
+        Self::SessionClose,
+        Self::HeadlessRun,
+        Self::SessionRestore,
+        Self::RuntimeRestored,
+    ];
+
+    /// Hook name used by bundle manifests and, where supported, the plugin wire.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ToolExecuteBefore => "tool.execute.before",
+            Self::ToolExecuteAfter => "tool.execute.after",
+            Self::ToolVisibility => "tool.visibility",
+            Self::CompactionBefore => "compaction.before",
+            Self::CompactionAfter => "compaction.after",
+            Self::SessionStart => "session.start",
+            Self::SessionEnd => "session.end",
+            Self::CommandExecuteBefore => "command.execute.before",
+            Self::MessageUserBefore => "message.user.before",
+            Self::TurnAdmit => "turn.admit",
+            Self::TextComplete => "experimental.text.complete",
+            Self::ChatParams => "chat.params",
+            Self::ModelFallback => "model.fallback",
+            Self::PermissionAsk => "permission.ask",
+            Self::PermissionApprove => "permission.approve",
+            Self::EventObserve => "event",
+            Self::TurnStop => "turn.stop",
+            Self::SessionClose => "session.close.before",
+            Self::HeadlessRun => "run.headless",
+            Self::SessionRestore => "session.restore",
+            Self::RuntimeRestored => "runtime.restored",
+        }
+    }
+
+    /// Parse a hook name produced by [`Self::name`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|point| point.name() == name)
+    }
+}
+
+/// Input passed to `tool.execute.before` native hooks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeToolBeforeInput {
+    /// Session executing the tool.
+    pub session: SessionId,
+    /// Assistant message id.
+    pub message: MessageId,
+    /// Tool call id.
+    pub call: ToolCallId,
+    /// Canonical tool name.
+    pub tool: String,
+    /// Tool input arguments JSON.
+    pub input: Value,
+}
+
+/// Outcome returned by `tool.execute.before` native hooks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum NativeToolBeforeOutcome {
+    /// Continue execution with (possibly rewritten) input.
+    Continue {
+        /// Tool arguments JSON.
+        input: Value,
+    },
+    /// Veto tool execution with a diagnostic reason.
+    Veto {
+        /// Human/model-visible veto reason.
+        reason: String,
+    },
+}
+
+/// Native tool execution result passed to `tool.execute.after` hooks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NativeToolResult {
+    /// Successful tool JSON output and elapsed duration.
+    Ok {
+        /// Tool JSON output.
+        output: Value,
+        /// Execution duration in milliseconds.
+        time_ms: u64,
+    },
+    /// Failed tool execution with error text.
+    Err {
+        /// Display error text.
+        message: String,
+    },
+}
+
+/// Input passed to `tool.execute.after` native hooks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeToolAfterInput {
+    /// Session that ran the tool.
+    pub session: SessionId,
+    /// Assistant message id.
+    pub message: MessageId,
+    /// Tool call id.
+    pub call: ToolCallId,
+    /// Canonical tool name.
+    pub tool: String,
+    /// Executed tool input arguments.
+    pub input: Value,
+    /// Tool outcome prior to hook processing.
+    pub result: NativeToolResult,
+    /// Whether the host lets an after-hook append notices to this result:
+    /// false for a turn-ending call and the rest of its round, a tool that
+    /// withholds notices, a paged or altered result, and a user shell command.
+    pub notices: bool,
+}
+
+/// Outcome returned by `tool.execute.after` native hooks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum NativeToolAfterOutcome {
+    /// Continue with (possibly rewritten) tool result.
+    Continue {
+        /// Updated outcome.
+        result: NativeToolResult,
+    },
+}
+
+/// Input passed to `tool.visibility` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolVisibilityInput {
+    /// Session preparing a turn.
+    pub session: SessionId,
+    /// Bound agent name for the turn, if known.
+    pub agent: Option<AgentName>,
+    /// Candidate tool names before visibility filtering.
+    pub candidate_tools: Vec<String>,
+    /// Whether an interactive user-question channel is currently connected.
+    #[serde(default)]
+    pub interactive: bool,
+    /// Number of parent links between the session and its tree root.
+    #[serde(default)]
+    pub depth: u32,
+}
+
+/// Outcome returned by `tool.visibility` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ToolVisibilityOutcome {
+    /// Leave the candidate tool list unchanged.
+    Preserve,
+    /// Restrict visibility by excluding these tool names.
+    Hide {
+        /// Tool names to hide from the model for this turn.
+        tools: Vec<String>,
+    },
+    /// Restrict visibility strictly to the listed tool names (intersection).
+    AllowOnly {
+        /// Permitted tool names for this turn.
+        tools: Vec<String>,
+    },
+}
+
+/// Trigger classification for `compaction.before`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeCompactionTrigger {
+    /// Context exceeded threshold; compaction is mandatory.
+    Overflow,
+    /// Proactive pre-threshold compaction.
+    Proactive,
+}
+
+/// Input passed to `compaction.before` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeCompactionBeforeInput {
+    /// Session whose context is about to be compacted.
+    pub session: SessionId,
+    /// Trigger reason.
+    pub trigger: NativeCompactionTrigger,
+    /// Estimated token occupancy prior to compaction.
+    pub messages_token_estimate: usize,
+}
+
+/// Decision returned by `compaction.before` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum NativeCompactionDecision {
+    /// Proceed with standard compaction.
+    Proceed,
+    /// Request skipping proactive compaction.
+    Skip {
+        /// Reason shown in warning logs.
+        reason: String,
+    },
+    /// Replace summarizer instructions for this compaction pass.
+    Replace {
+        /// Replacement summarizer prompt instructions.
+        instructions: String,
+    },
+}
+
+/// Input passed to `compaction.after` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeCompactionAfterInput {
+    /// Session whose context was compacted.
+    pub session: SessionId,
+    /// Estimated token size of the committed summary.
+    pub summary_tokens: usize,
+}
+
+/// Input passed to `session.start` and `session.end` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSessionLifecycleInput {
+    /// Affected session identifier.
+    pub session: SessionId,
+}
+
+/// Command name of a `/v2` shell turn on `command.execute.before`. Its
+/// `arguments` and `text` are the user's shell command line; a hook may
+/// rewrite the text, and a hook that claims it runs the text.
+pub const SHELL_COMMAND: &str = "!";
+
+/// Input passed to `command.execute.before` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeCommandBeforeInput {
+    /// Session running the command.
+    pub session: SessionId,
+    /// Command name ([`SHELL_COMMAND`] for a shell turn).
+    pub command: String,
+    /// Argument string.
+    pub arguments: String,
+    /// Full command text.
+    pub text: String,
+}
+
+/// Outcome returned by `command.execute.before` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum NativeCommandBeforeOutcome {
+    /// Continue with the (possibly rewritten) command text.
+    Continue {
+        /// Command text for later hooks and admission.
+        text: String,
+    },
+    /// Claim the command and ask the host to execute one user-issued tool call
+    /// on the session: later hooks are skipped and the host binds user
+    /// approval strictly to the authentic inbound `/v2` shell request.
+    /// Accepted only for [`SHELL_COMMAND`]; a claimed slash command fails its
+    /// admission.
+    ExecuteUserTool {
+        /// Canonical tool name to invoke (e.g. `"bash"`).
+        tool: String,
+        /// Tool input arguments JSON payload.
+        input: Value,
+    },
+}
+
+/// Input passed to `message.user.before` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeMessageUserBeforeInput {
+    /// Target session id.
+    pub session: SessionId,
+    /// Raw user text.
+    pub text: String,
+}
+
+/// Input passed to `text.complete` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeTextCompleteInput {
+    /// Session owning the message.
+    pub session: SessionId,
+    /// Message id.
+    pub message: MessageId,
+    /// Text part id.
+    pub part: PartId,
+    /// Completed assistant text.
+    pub text: String,
+}
+
+/// Input passed to `chat.params` native hooks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeChatParamsInput {
+    /// Session for the completion.
+    pub session: SessionId,
+    /// Root session of the spawn tree.
+    pub root_session: SessionId,
+    /// Bound agent id, if known.
+    pub agent: Option<AgentName>,
+    /// Assistant message id.
+    pub message: MessageId,
+    /// Serialized completion request parameters.
+    pub params: Value,
+}
+
+/// Input passed to `model.fallback` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeModelFallbackInput {
+    /// Session making the completion.
+    pub session: SessionId,
+    /// Root session of the spawn tree.
+    pub root_session: SessionId,
+    /// Bound agent id, if known.
+    pub agent: Option<AgentName>,
+    /// Assistant message id.
+    pub message: MessageId,
+    /// Model that just failed.
+    pub model: ModelRef,
+    /// Error classification tag (`retryable`, `unknown_model`, `auth`, `invalid_request`, `other`).
+    pub error_class: String,
+    /// Diagnostic failure text.
+    pub error_message: String,
+    /// 1-based failed attempt count.
+    pub attempt: u32,
+    /// Models already tried in this round.
+    pub tried: Vec<ModelRef>,
+}
+
+/// Input passed to `permission.approve` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativePermissionApproveInput {
+    /// Session whose tool call triggered the ask.
+    pub session: SessionId,
+    /// Root session owning the permission mode.
+    pub root_session: SessionId,
+    /// Bound agent id, if known.
+    pub agent: Option<AgentName>,
+    /// Bundle-local permission mode id.
+    pub mode: String,
+    /// Permission action requested.
+    pub action: Action,
+    /// Target resource.
+    pub resource: Resource,
+}
+
+/// The session, tree root, and agent binding of a turn being admitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeTurnAdmitInput {
+    /// Session running the turn.
+    pub session: SessionId,
+    /// The top ancestor, or `session` for a root turn.
+    pub root: SessionId,
+    /// The session's bound agent, when it has a recorded binding.
+    pub agent: Option<AgentName>,
+    /// The fence of a bundle-driven turn; `None` for a client turn.
+    pub actor_claim: Option<ActorClaim>,
+}
+
+/// Input passed to `turn.stop` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeTurnStopInput {
+    /// Session the user stopped.
+    pub session: SessionId,
+    /// Cause the host records on the cancelled turns.
+    pub cause: FinishCause,
+}
+
+/// Input passed to `session.close.before` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSessionCloseInput {
+    /// Session about to be deleted (the root of the deleted tree).
+    pub session: SessionId,
+}
+
+/// Where a headless run is when `run.headless` is dispatched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum HeadlessRunPhase {
+    /// Before the first turn.
+    Start,
+    /// After a turn ended with `finish`.
+    TurnEnded {
+        /// The ended turn's finish reason.
+        finish: FinishReason,
+    },
+    /// Before the run exits.
+    End,
+}
+
+/// Input passed to `run.headless` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeHeadlessRunInput {
+    /// Session the headless run drives.
+    pub session: SessionId,
+    /// Point of the run.
+    pub phase: HeadlessRunPhase,
+}
+
+/// Input passed to `session.restore` native hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeSessionRestoreInput {
+    /// Session whose interrupted turn is being restored.
+    pub session: SessionId,
+}
+
+/// One hook's decision about a turn.
+pub enum NativeTurnAdmitOutcome {
+    /// Continue to the next admission hook.
+    Admit,
+    /// Wait for a readiness signal before continuing the chain.
+    Defer {
+        /// A closed sender refuses admission. Turn cancellation interrupts the wait.
+        until: tokio::sync::oneshot::Receiver<()>,
+    },
+    /// Refuse the turn and discard any accumulated steering.
+    Refuse {
+        /// Diagnostic presented to the caller.
+        reason: String,
+    },
+    /// Add a system message if the chain admits the turn.
+    Steer {
+        /// Text of the system message.
+        message: String,
+    },
+}
+
+/// Hook implementation registered by a native bundle.
+pub trait NativeHook: Send + Sync {
+    /// Unique hook identifier within the bundle.
+    fn id(&self) -> &str;
+
+    /// Hook points this implementation handles.
+    fn hook_points(&self) -> &[HookPoint];
+
+    /// Intercept or veto tool execution before running (`tool.execute.before`).
+    fn tool_execute_before<'a>(
+        &'a self,
+        input: NativeToolBeforeInput,
+    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, HostError>> {
+        Box::pin(async move { Ok(NativeToolBeforeOutcome::Continue { input: input.input }) })
+    }
+
+    /// Rewrite tool results or errors after running (`tool.execute.after`).
+    fn tool_execute_after<'a>(
+        &'a self,
+        input: NativeToolAfterInput,
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, HostError>> {
+        Box::pin(async move {
+            Ok(NativeToolAfterOutcome::Continue {
+                result: input.result,
+            })
+        })
+    }
+
+    /// Filter visible tools for a turn (`tool.visibility`).
+    fn tool_visibility<'a>(
+        &'a self,
+        _input: ToolVisibilityInput,
+    ) -> BoxFuture<'a, Result<ToolVisibilityOutcome, HostError>> {
+        Box::pin(async move { Ok(ToolVisibilityOutcome::Preserve) })
+    }
+
+    /// Consulted before context compaction (`compaction.before`).
+    fn compaction_before<'a>(
+        &'a self,
+        _input: NativeCompactionBeforeInput,
+    ) -> BoxFuture<'a, Result<NativeCompactionDecision, HostError>> {
+        Box::pin(async move { Ok(NativeCompactionDecision::Proceed) })
+    }
+
+    /// Notified after context compaction (`compaction.after`).
+    fn compaction_after<'a>(
+        &'a self,
+        _input: NativeCompactionAfterInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    /// Notified on session start (`session.start`).
+    fn session_start<'a>(
+        &'a self,
+        _input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    /// Notified on session end (`session.end`).
+    fn session_end<'a>(
+        &'a self,
+        _input: NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    /// Rewrite command text before admission, or claim and run the command
+    /// (`command.execute.before`).
+    fn command_execute_before<'a>(
+        &'a self,
+        input: NativeCommandBeforeInput,
+    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome, HostError>> {
+        Box::pin(async move { Ok(NativeCommandBeforeOutcome::Continue { text: input.text }) })
+    }
+
+    /// Rewrite user text before message admission (`message.user.before`).
+    fn message_user_before<'a>(
+        &'a self,
+        input: NativeMessageUserBeforeInput,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move { Ok(input.text) })
+    }
+
+    /// Inspect turn admission before the provider starts.
+    fn turn_admit<'a>(
+        &'a self,
+        _input: NativeTurnAdmitInput,
+    ) -> BoxFuture<'a, Result<NativeTurnAdmitOutcome, HostError>> {
+        Box::pin(async move { Ok(NativeTurnAdmitOutcome::Admit) })
+    }
+
+    /// Rewrite completed assistant text (`text.complete`).
+    fn text_complete<'a>(
+        &'a self,
+        input: NativeTextCompleteInput,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move { Ok(input.text) })
+    }
+
+    /// Adjust completion request JSON parameters (`chat.params`).
+    fn chat_params<'a>(
+        &'a self,
+        input: NativeChatParamsInput,
+    ) -> BoxFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move { Ok(input.params) })
+    }
+
+    /// Propose a fallback model after a pre-stream failure (`model.fallback`).
+    fn model_fallback<'a>(
+        &'a self,
+        _input: NativeModelFallbackInput,
+    ) -> BoxFuture<'a, Result<Option<ModelRef>, HostError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    /// Intercept a permission ask (`permission.ask`).
+    fn permission_ask<'a>(
+        &'a self,
+        _session: Option<SessionId>,
+        _action: Action,
+        _resource: &'a Resource,
+    ) -> BoxFuture<'a, Result<Option<Decision>, HostError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    /// Approve under a bundle-declared permission mode (`permission.approve`).
+    fn permission_approve<'a>(
+        &'a self,
+        _input: NativePermissionApproveInput,
+    ) -> BoxFuture<'a, Result<Option<Decision>, HostError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    /// Bundle-declared hook points (`<bundle-id>:<point>`) this hook implements.
+    fn declared_points(&self) -> &[String] {
+        &[]
+    }
+
+    /// Answer a bundle-declared hook point listed in [`Self::declared_points`].
+    ///
+    /// `Ok(None)` defers to the next implementer. The declaring bundle owns
+    /// the payload shapes.
+    fn invoke_declared<'a>(
+        &'a self,
+        point: &'a str,
+        input: Value,
+    ) -> BoxFuture<'a, Result<Option<Value>, HostError>> {
+        Box::pin(async move {
+            let _ = (point, input);
+            Ok(None)
+        })
+    }
+
+    /// Whether the hook's process can still serve calls; an unhealthy hook
+    /// cancels the turn that checks it.
+    fn is_healthy(&self) -> bool {
+        true
+    }
+
+    /// Stable identity of this hook's `permission.ask` decisions, used to pin
+    /// saved permission grants. `None` means the hook does not pin.
+    fn permission_identity(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Observe a live envelope published on the event bus (`event`).
+    ///
+    /// Called synchronously in publish order; implementors must not block.
+    fn on_event(&self, envelope: &Envelope) {
+        let _ = envelope;
+    }
+
+    /// Notified before the host cancels a user-stopped turn (`turn.stop`).
+    /// `true` when the stop held back work of the bundle's own (a member's
+    /// owed turn), so it took effect even with no turn active.
+    fn turn_stop<'a>(
+        &'a self,
+        _input: NativeTurnStopInput,
+    ) -> BoxFuture<'a, Result<bool, HostError>> {
+        Box::pin(async move { Ok(false) })
+    }
+
+    /// Consulted before a session tree is deleted (`session.close.before`);
+    /// an error refuses the deletion.
+    fn session_close<'a>(
+        &'a self,
+        _input: NativeSessionCloseInput,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    /// Report a line of pending work for a headless run (`run.headless`).
+    fn headless_run<'a>(
+        &'a self,
+        _input: NativeHeadlessRunInput,
+    ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    /// Text appended to a session's restore prompt (`session.restore`).
+    fn session_restore<'a>(
+        &'a self,
+        _input: NativeSessionRestoreInput,
+    ) -> BoxFuture<'a, Result<Option<String>, HostError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    /// Notified once restore prompts have been admitted (`runtime.restored`).
+    fn runtime_restored<'a>(&'a self) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NativeDriver
+// ---------------------------------------------------------------------------
+
+/// Input of one [`NativeDriver`] run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DriverRequest {
+    /// Session the run drives.
+    pub session: SessionId,
+    /// Agent bound to the session.
+    pub agent: Option<AgentName>,
+    /// The session's worker model.
+    pub model: Option<ModelRef>,
+    /// Working directory of the run.
+    pub workdir: std::path::PathBuf,
+    /// Driver arguments; for a CLI command, its parsed arguments by id.
+    pub args: Value,
+}
+
+/// What a driver run leaves for its caller to print, and its exit code.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverReport {
+    /// Text for standard output.
+    pub stdout: String,
+    /// Text for standard error.
+    pub stderr: String,
+    /// Process exit code (`0` on success).
+    pub exit_code: i32,
+}
+
+/// A run that owns a session until it returns: an iteration strategy such as
+/// goal mode or loop mode. The host knows only that a driver of this name
+/// exists (`<bundle-id>:<name>`).
+pub trait NativeDriver: Send + Sync {
+    /// Driver name, local to its bundle.
+    fn name(&self) -> &str;
+
+    /// Run to completion.
+    fn run<'a>(
+        &'a self,
+        request: DriverRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<DriverReport, HostError>>;
+}

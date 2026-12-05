@@ -37,15 +37,13 @@ fn get<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
 
 #[test]
 fn foundation_crates_have_no_feature_splits() {
-    for krate in ["hya-store", "hya-bundle", "hya-tool", "hya-provider"] {
-        let m = toml_file(&format!("crates/{krate}/Cargo.toml"));
-        assert!(
-            m.get("features")
-                .and_then(toml::Value::as_table)
-                .is_none_or(toml::Table::is_empty),
-            "{krate} must not split features"
-        );
-    }
+    let m = toml_file("crates/hya-backend/Cargo.toml");
+    assert!(
+        m.get("features")
+            .and_then(toml::Value::as_table)
+            .is_none_or(toml::Table::is_empty),
+        "hya-backend must not split features"
+    );
 }
 
 #[test]
@@ -80,14 +78,13 @@ fn integration_tests_are_consolidated() {
         "crates/hya-backend/tests/app/main.rs",
         "crates/hya-backend/tests/bundle_registry_fault_injection.rs",
         "crates/hya-backend/tests/bundle_trust_verification.rs",
+        "crates/hya-backend/tests/fault_injection.rs",
         "crates/hya-backend/tests/http_retry_body.rs",
         "crates/hya-backend/tests/update_abi.rs",
         "crates/hya-backend/tests/v2_no_process_cwd.rs",
+        "crates/hya-backend/tests/v3_conformance.rs",
         "crates/hya-bundle-sdk/tests/contract.rs",
-        "crates/hya-bundle/tests/prepared_only_runtime.rs",
         "crates/hya-native-v3-wire/tests/protojson.rs",
-        "crates/hya-store/tests/fault_injection.rs",
-        "crates/hya-tool-loader/tests/v3_conformance.rs",
     ]
     .into();
     let extra: Vec<_> = tracked_files()

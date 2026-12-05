@@ -54,71 +54,6 @@ pub enum FinishCause {
     Other,
 }
 
-/// Normalized token counters on a finished message or stream round.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    /// Uncached prompt tokens.
-    #[serde(default, alias = "prompt")]
-    pub input: u64,
-    /// All generated tokens including thinking.
-    #[serde(default, alias = "completion")]
-    pub output: u64,
-    /// Thinking tokens within `output`, when reported.
-    #[serde(default)]
-    pub reasoning: u64,
-    /// Prompt tokens read from cache.
-    #[serde(default)]
-    pub cache_read: u64,
-    /// Prompt tokens written to cache.
-    #[serde(default)]
-    pub cache_write: u64,
-    /// Whether the provider omitted the thinking share of `output`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub reasoning_unknown: bool,
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-impl TokenUsage {
-    /// True when every counter is zero.
-    #[must_use]
-    pub fn is_zero(self) -> bool {
-        self.input == 0
-            && self.output == 0
-            && self.reasoning == 0
-            && self.cache_read == 0
-            && self.cache_write == 0
-    }
-    /// Whole prompt size: `input + cache_read + cache_write`.
-    #[must_use]
-    pub fn prompt(self) -> u64 {
-        self.input
-            .saturating_add(self.cache_read)
-            .saturating_add(self.cache_write)
-    }
-    /// Take the per-field maximum with another cumulative sample.
-    pub fn merge(&mut self, o: Self) {
-        self.input = self.input.max(o.input);
-        self.output = self.output.max(o.output);
-        self.reasoning = self.reasoning.max(o.reasoning);
-        self.cache_read = self.cache_read.max(o.cache_read);
-        self.cache_write = self.cache_write.max(o.cache_write);
-        self.reasoning_unknown |= o.reasoning_unknown;
-    }
-    /// Saturating sum with another round's usage.
-    pub fn add(&mut self, o: Self) {
-        self.input = self.input.saturating_add(o.input);
-        self.output = self.output.saturating_add(o.output);
-        self.reasoning = self.reasoning.saturating_add(o.reasoning);
-        self.cache_read = self.cache_read.saturating_add(o.cache_read);
-        self.cache_write = self.cache_write.saturating_add(o.cache_write);
-        self.reasoning_unknown |= o.reasoning_unknown;
-    }
-}
-
 /// Why a provider call was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -259,6 +194,56 @@ pub enum Message {
         /// System content.
         content: String,
     },
+}
+
+pub_struct! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    TokenUsage {
+        #[serde(default, alias = "prompt")] input: u64,
+        #[serde(default, alias = "completion")] output: u64,
+        #[serde(default)] reasoning: u64,
+        #[serde(default)] cache_read: u64,
+        #[serde(default)] cache_write: u64,
+        #[serde(default, skip_serializing_if = "is_false")] reasoning_unknown: bool,
+    };
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+impl TokenUsage {
+    /// True when every counter is zero.
+    #[must_use]
+    pub fn is_zero(self) -> bool {
+        (self.input | self.output | self.reasoning | self.cache_read | self.cache_write) == 0
+    }
+    /// Whole prompt size: `input + cache_read + cache_write`.
+    #[must_use]
+    pub fn prompt(self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+    /// Take the per-field maximum with another cumulative sample.
+    pub fn merge(&mut self, o: Self) {
+        self.input = self.input.max(o.input);
+        self.output = self.output.max(o.output);
+        self.reasoning = self.reasoning.max(o.reasoning);
+        self.cache_read = self.cache_read.max(o.cache_read);
+        self.cache_write = self.cache_write.max(o.cache_write);
+        self.reasoning_unknown |= o.reasoning_unknown;
+    }
+    /// Saturating sum with another round's usage.
+    pub fn add(&mut self, o: Self) {
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.reasoning = self.reasoning.saturating_add(o.reasoning);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+        self.cache_write = self.cache_write.saturating_add(o.cache_write);
+        self.reasoning_unknown |= o.reasoning_unknown;
+    }
 }
 
 impl Message {

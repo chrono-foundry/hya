@@ -16,13 +16,13 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
+use hya_backend::engine::{AgentSpec, EventBus, SessionEngine};
+use hya_backend::provider::ProviderRouter;
 use hya_backend::server::{AppState, router};
-use hya_domain::{AgentName, FinishReason, ModelRef};
-use hya_engine::{AgentSpec, EventBus, SessionEngine};
-use hya_provider::ProviderRouter;
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::{PermissionPlane, PermissionRules};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{AgentName, FinishReason, ModelRef};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -86,7 +86,7 @@ async fn nothing_reads_the_server_process_working_directory() {
         FakeStep::Finish(FinishReason::Stop),
     ]]);
     let providers = Arc::new(ProviderRouter::new().with(Arc::new(provider)));
-    let tools = Arc::new(hya_tool::ToolRegistry::default());
+    let tools = Arc::new(hya_backend::tool::ToolRegistry::default());
     let (perm, _rx) = PermissionPlane::new(PermissionRules::default());
     let store = SessionStore::connect_memory().await.unwrap();
     let engine = SessionEngine::new(

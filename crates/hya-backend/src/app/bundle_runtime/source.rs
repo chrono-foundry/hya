@@ -3,10 +3,10 @@ use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::Arc;
 
-use hya_bundle::{PreparedResource, PreparedSchema};
-use hya_engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
-use hya_plugin::messages::{PluginContributionSet, SkillContribution};
-use hya_tool::SkillCatalogEntry;
+use crate::bundle::{PreparedResource, PreparedSchema};
+use crate::engine::runtime_registry::{RuntimeSourceSkill, SourceSchema};
+use crate::plugin::messages::{PluginContributionSet, SkillContribution};
+use crate::tool::SkillCatalogEntry;
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 

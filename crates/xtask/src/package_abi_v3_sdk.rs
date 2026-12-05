@@ -1,168 +1,158 @@
-//! Deterministic source SDK for matching a released native ABI.
+//! Deterministic source SDK and conformance kit packaging for Native ABI v3.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use flate2::{Compression, GzBuilder};
-use hya_version::TARGET;
 use toml::{Table, Value};
 
+const ABI_VERSION: &str = env!("HYA_ABI_VERSION");
+const TARGET: &str = env!("HYA_TARGET_TRIPLE");
 const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
 
 pub(crate) fn run(args: Vec<String>) -> Result<()> {
     let [flag, out] = args.as_slice() else {
-        bail!("usage: cargo run -p xtask -- package-abi-v3-sdk --out <dir>");
+        bail!("usage: package-abi-v3-sdk --out <dir>");
     };
     ensure!(flag == "--out", "expected --out <dir>");
-    package(&crate::root(), Path::new(out))?;
+    package(&crate::root(), Path::new(out)).map(drop)
+}
+
+pub(crate) fn run_kit(args: Vec<String>) -> Result<()> {
+    let [a, out, b, runner, c, rust] = args.as_slice() else {
+        bail!("usage: package-abi-v3-kit --out <dir> --runner <path> --rust-fixture <path>");
+    };
+    ensure!(
+        a == "--out" && b == "--runner" && c == "--rust-fixture",
+        "expected --out <dir> --runner <path> --rust-fixture <path>"
+    );
+    let (root, scratch) = (crate::root(), tempfile::tempdir()?);
+    let source = root.join("crates/hya-backend/tests/fixtures/conformance.c");
+    let suf = std::env::consts::DLL_SUFFIX;
+    let (c_name, r_name) = (
+        format!("conformance-c{suf}"),
+        format!("conformance-rust{suf}"),
+    );
+    let c_lib = scratch.path().join(&c_name);
+    let flags = [
+        "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-pthread", "-I",
+    ];
+    let inc = root.join("crates/hya-native-v3-wire/include");
+    crate::run_cmd(
+        Command::new("cc")
+            .args(flags)
+            .arg(&inc)
+            .arg(&source)
+            .arg("-o")
+            .arg(&c_lib),
+        "compile kit C fixture",
+    )?;
+    let name = format!("hya-abi-v3-kit-{ABI_VERSION}-{TARGET}.tar.gz");
+    let path = crate::write_tgz(Path::new(out), &name, |tar| {
+        for (src, entry, mode) in [
+            (inc.join("hya_bundle.h"), "hya_bundle.h", 0o644),
+            (source, "conformance.c", 0o644),
+            (c_lib, c_name.as_str(), 0o644),
+            (PathBuf::from(rust), r_name.as_str(), 0o644),
+            (PathBuf::from(runner), "hya-abi-v3-conformance", 0o755),
+        ] {
+            crate::tar_file(tar, &src, entry, mode)?;
+        }
+        crate::tar_tree(tar, &root, Path::new("proto/hya/native/v3"))
+    })?;
+    println!("{}", path.display());
     Ok(())
 }
 
 pub(crate) fn package(root: &Path, out: &Path) -> Result<PathBuf> {
-    let primary = "hya-bundle-sdk";
-    let mut sdk_version = String::new();
-    let staging = tempfile::tempdir()?;
-    let sdk = staging.path();
-    let mut deps = BTreeSet::new();
+    let (primary, staging) = ("hya-bundle-sdk", tempfile::tempdir()?);
+    let (sdk, mut deps, mut sdk_ver) = (staging.path(), BTreeSet::new(), String::new());
     for &name in V3_CRATES {
-        let rel = Path::new("crates").join(name);
-        let (src, dst) = (root.join(&rel), sdk.join(&rel));
-        fs::create_dir_all(&dst)?;
-        let mut table: Table = toml::from_str(&fs::read_to_string(src.join("Cargo.toml"))?)?;
-        table.remove("dev-dependencies");
+        let (src, dst) = (
+            root.join("crates").join(name),
+            sdk.join("crates").join(name),
+        );
+        let mut t: Table = toml::from_str(&fs::read_to_string(src.join("Cargo.toml"))?)?;
+        t.remove("dev-dependencies");
         if name == primary {
-            sdk_version = table["package"]["version"]
+            sdk_ver = t["package"]["version"]
                 .as_str()
-                .context("missing Rust SDK version")?
+                .context("missing SDK version")?
                 .to_owned();
         }
-        for section in ["dependencies", "build-dependencies"] {
-            if let Some(entries) = table.get(section).and_then(Value::as_table) {
-                deps.extend(entries.keys().cloned());
+        for sec in ["dependencies", "build-dependencies"] {
+            if let Some(m) = t.get(sec).and_then(Value::as_table) {
+                deps.extend(m.keys().cloned());
             }
         }
-        fs::write(dst.join("Cargo.toml"), toml::to_string(&table)?)?;
-        for dir in ["src", "examples", "include"] {
-            if src.join(dir).is_dir() {
-                copy_tree(&src.join(dir), &dst.join(dir))?;
+        crate::write_file(&dst.join("Cargo.toml"), toml::to_string(&t)?)?;
+        for d in ["src", "examples", "include"] {
+            if src.join(d).is_dir() {
+                crate::copy_tree(&src.join(d), &dst.join(d), false)?;
             }
         }
         if src.join("build.rs").is_file() {
-            fs::copy(src.join("build.rs"), dst.join("build.rs"))?;
+            crate::copy_file(&src.join("build.rs"), &dst.join("build.rs"))?;
         }
     }
-
-    let mut manifest: Table = toml::from_str(&fs::read_to_string(root.join("Cargo.toml"))?)?;
-    manifest.retain(|k, _| k == "workspace");
-    let ws = manifest
+    let mut m: Table = toml::from_str(&fs::read_to_string(root.join("Cargo.toml"))?)?;
+    m.retain(|k, _| k == "workspace");
+    let ws = m
         .get_mut("workspace")
         .and_then(Value::as_table_mut)
-        .context("workspace table is missing")?;
-    ws.insert(
-        "members".into(),
-        Value::Array(
-            V3_CRATES
-                .iter()
-                .map(|n| Value::String(format!("crates/{n}")))
-                .collect(),
-        ),
-    );
+        .context("missing workspace")?;
+    let members = V3_CRATES
+        .iter()
+        .map(|n| Value::String(format!("crates/{n}")))
+        .collect();
+    ws.insert("members".into(), Value::Array(members));
     ws.remove("exclude");
     ws.insert(
         "default-members".into(),
         Value::Array(vec![Value::String(format!("crates/{primary}"))]),
     );
-    ws.get_mut("dependencies")
+    let ws_deps = ws
+        .get_mut("dependencies")
         .and_then(Value::as_table_mut)
-        .context("workspace dependencies are missing")?
-        .retain(|k, _| k == primary || deps.contains(k));
-    fs::write(sdk.join("Cargo.toml"), toml::to_string(&manifest)?)?;
-    fs::copy(
-        root.join("rust-toolchain.toml"),
-        sdk.join("rust-toolchain.toml"),
-    )?;
-    fs::copy(root.join("Cargo.lock"), sdk.join("Cargo.lock"))?;
-
+        .context("missing deps")?;
+    ws_deps.retain(|k, _| k == primary || deps.contains(k));
+    crate::write_file(&sdk.join("Cargo.toml"), toml::to_string(&m)?)?;
+    for f in ["rust-toolchain.toml", "Cargo.lock"] {
+        crate::copy_file(&root.join(f), &sdk.join(f))?;
+    }
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo)
-        .env("CARGO_TERM_COLOR", "never")
-        .args([
-            "tree",
-            "--color",
-            "never",
-            "--offline",
-            "--target",
-            TARGET,
-            "-p",
-            primary,
-        ])
-        .current_dir(sdk)
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "resolve the ABI SDK lockfile: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    fs::rename(sdk.join("Cargo.lock"), sdk.join("Cargo.lock.abi"))?;
-
-    let mut json = serde_json::to_vec_pretty(
-        &serde_json::json!({"abi_major": 3, "sdk_version": sdk_version, "target": TARGET}),
+    let tree_args = [
+        "tree",
+        "--color",
+        "never",
+        "--offline",
+        "--target",
+        TARGET,
+        "-p",
+        primary,
+    ];
+    crate::run_cmd(
+        Command::new(cargo)
+            .env("CARGO_TERM_COLOR", "never")
+            .args(tree_args)
+            .current_dir(sdk),
+        "resolve ABI SDK lockfile",
     )?;
+    fs::rename(sdk.join("Cargo.lock"), sdk.join("Cargo.lock.abi"))?;
+    let info = serde_json::json!({"abi_major": 3, "sdk_version": sdk_ver, "target": TARGET});
+    let mut json = serde_json::to_vec_pretty(&info)?;
     json.push(b'\n');
-    fs::write(sdk.join("abi-manifest.json"), &json)?;
-    fs::create_dir_all(out)?;
-    let archive = tempfile::NamedTempFile::new_in(out)?;
-    let mut tar =
-        tar::Builder::new(GzBuilder::new().write(archive.reopen()?, Compression::default()));
-    append_tree(&mut tar, sdk, Path::new(""))?;
-    tar.into_inner()?.finish()?;
-    let archive_path = out.join(format!("hya-abi-v3-sdk-{sdk_version}-{TARGET}.tar.gz"));
-    archive.persist(&archive_path)?;
-    Ok(archive_path)
+    crate::write_file(&sdk.join("abi-manifest.json"), &json)?;
+    let name = format!("hya-abi-v3-sdk-{sdk_ver}-{TARGET}.tar.gz");
+    crate::write_tgz(out, &name, |tar| crate::tar_tree(tar, sdk, Path::new("")))
 }
 
-fn sorted_entries(path: &Path) -> Result<Vec<PathBuf>> {
-    let mut entries: Vec<_> = fs::read_dir(path)?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<_>>()?;
-    entries.sort();
-    Ok(entries)
-}
-
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    if src.is_dir() {
-        fs::create_dir(dst)?;
-        for p in sorted_entries(src)? {
-            copy_tree(&p, &dst.join(p.file_name().context("missing name")?))?;
-        }
-    } else {
-        fs::copy(src, dst)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn append_tree(
-    tar: &mut tar::Builder<impl std::io::Write>,
-    root: &Path,
-    rel: &Path,
-) -> Result<()> {
-    for p in sorted_entries(&root.join(rel))? {
-        let entry = p.strip_prefix(root)?;
-        if p.is_dir() {
-            append_tree(tar, root, entry)?;
-        } else {
-            let file = File::open(&p)?;
-            let mut h = tar::Header::new_gnu();
-            h.set_mode(0o644);
-            h.set_size(file.metadata()?.len());
-            tar.append_data(&mut h, entry, file)?;
-        }
-    }
-    Ok(())
-}
+#[cfg(test)]
+use crate::sorted_entries;
+#[cfg(test)]
+use std::fs::File;
 
 #[cfg(test)]
 mod tests {

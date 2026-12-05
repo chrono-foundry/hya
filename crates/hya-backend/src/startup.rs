@@ -1,10 +1,10 @@
 //! Runtime composition for headless CLI commands.
 
 use crate::app::BuiltSessionEngine;
+use crate::engine::{AgentSpec, CreateSession};
+use crate::store::SessionStore;
 use anyhow::Context as _;
-use hya_domain::SessionId;
-use hya_engine::{AgentSpec, CreateSession};
-use hya_store::SessionStore;
+use hya_native_v3_wire::domain::SessionId;
 
 /// The model and runtime flags a command composes its engine (or daemon) with.
 #[derive(Clone, Debug, Default)]
@@ -24,7 +24,7 @@ pub(crate) async fn start(store: SessionStore, flags: RunFlags) -> anyhow::Resul
     let exit_store = store.clone();
     if let Err(error) = crate::app::config::first_run_config_bootstrap(false) {
         exit_store
-            .drain_and_report_exit(hya_store::EXIT_DRAIN_TIMEOUT)
+            .drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
             .await;
         return Err(error);
     }
@@ -32,7 +32,7 @@ pub(crate) async fn start(store: SessionStore, flags: RunFlags) -> anyhow::Resul
         Ok(runtime) => runtime,
         Err(error) => {
             exit_store
-                .drain_and_report_exit(hya_store::EXIT_DRAIN_TIMEOUT)
+                .drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
                 .await;
             return Err(error);
         }
@@ -55,7 +55,7 @@ async fn start_with(
         Ok(agent) => agent,
         Err(error) => {
             exit_store
-                .drain_and_report_exit(hya_store::EXIT_DRAIN_TIMEOUT)
+                .drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
                 .await;
             return Err(error);
         }
@@ -79,7 +79,7 @@ async fn start_with(
         Ok(built) => built,
         Err(error) => {
             exit_store
-                .drain_and_report_exit(hya_store::EXIT_DRAIN_TIMEOUT)
+                .drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
                 .await;
             return Err(error);
         }
@@ -177,12 +177,12 @@ impl HeadlessRuntime {
             session
         } else {
             let agent = &mut self.agent;
-            agent.workdir = hya_engine::catalog_scope::canonical_project_path(&agent.workdir)?;
+            agent.workdir = crate::engine::catalog_scope::canonical_project_path(&agent.workdir)?;
             engine.validate_scope_trust(&agent.workdir, &[])?;
             let store = engine.store();
             // Ensure before resolving agent/model so new Projects get their catalog.
             let project =
-                match hya_engine::catalog_scope::resolve_project(store, &agent.workdir).await? {
+                match crate::engine::catalog_scope::resolve_project(store, &agent.workdir).await? {
                     Some(project) => project,
                     None => {
                         store
@@ -219,7 +219,7 @@ impl HeadlessRuntime {
                     model,
                     workdir: agent.workdir.to_string_lossy().into_owned(),
                     project: Some(project.id),
-                    kind: hya_domain::SessionKind::Project,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
                 })
                 .await
                 .context("create session")?
@@ -227,7 +227,7 @@ impl HeadlessRuntime {
         // A headless run drives its root itself: bundles hold back autonomous
         // root turns before recovered work starts at `runtime.restored`.
         engine
-            .headless_run_lines(session, hya_tool::host_runtime::HeadlessRunPhase::Start)
+            .headless_run_lines(session, crate::tool::host_runtime::HeadlessRunPhase::Start)
             .await;
         self.session = Some(session);
         engine
@@ -315,7 +315,7 @@ impl HeadlessSession {
 async fn end_headless_run(built: &BuiltSessionEngine, session: SessionId) {
     built
         .engine()
-        .headless_run_lines(session, hya_tool::host_runtime::HeadlessRunPhase::End)
+        .headless_run_lines(session, crate::tool::host_runtime::HeadlessRunPhase::End)
         .await;
 }
 
@@ -367,7 +367,7 @@ mod tests {
             return Ok(());
         }
         let headless = super::HeadlessSession::start(
-            hya_store::SessionStore::connect_memory().await?,
+            crate::store::SessionStore::connect_memory().await?,
             super::RunFlags {
                 model: Some("hya/offline".into()),
                 yolo: false,

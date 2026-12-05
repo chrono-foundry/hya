@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_domain::SessionId;
-use hya_tool::{
+use crate::tool::{
     QuestionAnswer, QuestionInfo as ToolQuestionInfo, QuestionKind, QuestionPrompt, QuestionReply,
     QuestionRequest,
 };
+use hya_native_v3_wire::domain::SessionId;
 use serde::Serialize;
 use tokio::sync::{Mutex, broadcast, mpsc};
 

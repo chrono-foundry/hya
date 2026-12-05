@@ -1,8 +1,8 @@
 use super::*;
+use crate::store::count_projection_reads;
 use futures::future::BoxFuture;
 use hya_api::v2::turn_client::TurnClient;
-use hya_domain::Role;
-use hya_store::count_projection_reads;
+use hya_native_v3_wire::domain::Role;
 use tokio::sync::Notify;
 use tower::ServiceExt as _;
 
@@ -77,26 +77,29 @@ struct RefuseAfterPrompt {
     resume: Notify,
 }
 
-impl hya_tool::host_runtime::NativeHook for RefuseAfterPrompt {
+impl crate::tool::host_runtime::NativeHook for RefuseAfterPrompt {
     fn id(&self) -> &str {
         "refuse-after-prompt"
     }
 
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-        &[hya_tool::host_runtime::HookPoint::TurnAdmit]
+    fn hook_points(&self) -> &[crate::tool::host_runtime::HookPoint] {
+        &[crate::tool::host_runtime::HookPoint::TurnAdmit]
     }
 
     fn turn_admit<'a>(
         &'a self,
-        _: hya_tool::host_runtime::NativeTurnAdmitInput,
+        _: crate::tool::host_runtime::NativeTurnAdmitInput,
     ) -> BoxFuture<
         'a,
-        Result<hya_tool::host_runtime::NativeTurnAdmitOutcome, hya_tool::host_runtime::HostError>,
+        Result<
+            crate::tool::host_runtime::NativeTurnAdmitOutcome,
+            crate::tool::host_runtime::HostError,
+        >,
     > {
         Box::pin(async move {
             self.entered.notify_one();
             self.resume.notified().await;
-            Ok(hya_tool::host_runtime::NativeTurnAdmitOutcome::Refuse {
+            Ok(crate::tool::host_runtime::NativeTurnAdmitOutcome::Refuse {
                 reason: "refused before starting the assistant".into(),
             })
         })
@@ -109,7 +112,7 @@ async fn failure_before_assistant_start_is_published_and_replayed() {
         entered: Notify::new(),
         resume: Notify::new(),
     });
-    let store = hya_store::SessionStore::connect_memory().await.unwrap();
+    let store = crate::store::SessionStore::connect_memory().await.unwrap();
     let (app, st, agent, parent) = fixture_with_store(store, Some(hook.clone())).await;
     let session = st
         .engine
@@ -119,7 +122,7 @@ async fn failure_before_assistant_start_is_published_and_replayed() {
             model: agent.model.clone(),
             workdir: agent.workdir.to_string_lossy().into_owned(),
             project: None,
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -132,9 +135,12 @@ async fn failure_before_assistant_start_is_published_and_replayed() {
     let run = st.start_run(session).unwrap();
     let claimed = st
         .engine
-        .admit_turn::<hya_core::CoreError>(session, TurnStart::IfIdle, &run.token(), async {
-            Ok(Some(prompt))
-        })
+        .admit_turn::<crate::core_kernel::CoreError>(
+            session,
+            TurnStart::IfIdle,
+            &run.token(),
+            async { Ok(Some(prompt)) },
+        )
         .await
         .unwrap()
         .unwrap();
@@ -177,7 +183,7 @@ async fn wait_timeout_and_cancellation_match_over_http_and_grpc() {
     let (app, st, agent, session) = fixture().await;
     st.engine.publish_provider_catalog(
         Arc::new(ProviderRouter::new().with(Arc::new(PausedProvider))),
-        Arc::new(hya_provider::ProviderCatalogSnapshot::build(
+        Arc::new(crate::provider::ProviderCatalogSnapshot::build(
             Vec::new(),
             Vec::new(),
             None,
@@ -267,7 +273,7 @@ async fn wait_timeout_and_cancellation_match_over_http_and_grpc() {
 
 #[tokio::test]
 async fn wait_survives_run_release_and_two_continuation_wakes() {
-    use hya_provider_test_support::{FakeProvider, FakeStep};
+    use crate::provider_test_support::{FakeProvider, FakeStep};
     let (app, st, agent, session) = fixture().await;
     let results = [FinishReason::Stop, FinishReason::Length];
     let provider = FakeProvider::scripted_turns(
@@ -282,7 +288,7 @@ async fn wait_survives_run_release_and_two_continuation_wakes() {
     );
     st.engine.publish_provider_catalog(
         Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-        Arc::new(hya_provider::ProviderCatalogSnapshot::build(
+        Arc::new(crate::provider::ProviderCatalogSnapshot::build(
             Vec::new(),
             Vec::new(),
             None,
@@ -370,7 +376,7 @@ async fn wait_turn_loopback_completion_latency() {
         let stop = stop.clone();
         async move { server.serve(listener, stop.cancelled_owned()).await }
     });
-    let http = Arc::new(hya_sdk::Client::new(&url));
+    let http = Arc::new(hya_api::sdk::Client::new(&url));
     // Spread the burst across HTTP/2 connections so each request can park
     // concurrently without reaching the connection's stream limit.
     let mut grpc = Vec::new();
@@ -588,7 +594,7 @@ async fn live_timeout_and_cancel_count_reads_across_completion_and_waiters() {
                 run,
                 completion,
                 outcomes,
-                Err(hya_core::CoreError::Cancelled),
+                Err(crate::core_kernel::CoreError::Cancelled),
             )
             .await;
         };

@@ -142,7 +142,7 @@ fn declared_project_plugins(roots: &[PathBuf]) -> anyhow::Result<BTreeSet<String
         for entry in entries {
             let path = entry?.path().join("plugin.toml");
             if let Ok(raw) = std::fs::read_to_string(path)
-                && let Ok(manifest) = hya_plugin::manifest::Manifest::parse(&raw)
+                && let Ok(manifest) = crate::plugin::manifest::Manifest::parse(&raw)
             {
                 declared.insert(manifest.id);
             }
@@ -204,7 +204,7 @@ fn validate_project(config: &Path, table: &toml::Table) -> anyhow::Result<()> {
     if let Some(bundles) = table.get("bundles") {
         for (id, value) in bundles.as_table().context("bundles must be a table")? {
             if id == "builtin" {
-                let selection: hya_bundle::BuiltinBundleSelection = value.clone().try_into()?;
+                let selection: crate::bundle::BuiltinBundleSelection = value.clone().try_into()?;
                 ensure!(
                     value.get("profile").is_none() && selection.disable.is_empty(),
                     "project bundles.builtin cannot change the built-in profile or disable built-in bundles"
@@ -447,7 +447,7 @@ fn apply_environment(report: &mut EffectiveConfigReport) -> anyhow::Result<()> {
         );
     }
     if let Ok(value) = std::env::var("HYA_TOKEN_ACCOUNTING")
-        && hya_engine::TokenAccountingMode::parse(&value).is_some()
+        && crate::engine::TokenAccountingMode::parse(&value).is_some()
     {
         add(
             "HYA_TOKEN_ACCOUNTING",
@@ -495,11 +495,11 @@ fn apply_environment(report: &mut EffectiveConfigReport) -> anyhow::Result<()> {
             );
         }
     }
-    if let Some(spec) = std::env::var(hya_bundle::BUILTIN_BUNDLES_ENV)
+    if let Some(spec) = std::env::var(crate::bundle::BUILTIN_BUNDLES_ENV)
         .ok()
         .filter(|spec| !spec.trim().is_empty())
     {
-        let selection = hya_bundle::BuiltinBundleSelection::parse_spec(&spec)?;
+        let selection = crate::bundle::BuiltinBundleSelection::parse_spec(&spec)?;
         report
             .provenance
             .retain(|key, _| !key.starts_with(&["bundles".into(), "builtin".into()]));
@@ -520,7 +520,7 @@ fn apply_environment(report: &mut EffectiveConfigReport) -> anyhow::Result<()> {
                 )])),
             )]),
             &mut report.provenance,
-            &ConfigSource::Env(hya_bundle::BUILTIN_BUNDLES_ENV.into()),
+            &ConfigSource::Env(crate::bundle::BUILTIN_BUNDLES_ENV.into()),
         );
     }
     Ok(())
@@ -551,9 +551,9 @@ impl EffectiveConfigReport {
                 !matches!(
                     preset.default_mode,
                     Some(
-                        hya_tool::PermissionModel::Allow
-                            | hya_tool::PermissionModel::Bypass
-                            | hya_tool::PermissionModel::Danger
+                        crate::tool::PermissionModel::Allow
+                            | crate::tool::PermissionModel::Bypass
+                            | crate::tool::PermissionModel::Danger
                     )
                 ) && preset.bypass_ignores_deny != Some(true),
                 "shared project configuration cannot select profile {:?} with an allow or bypass permission preset",

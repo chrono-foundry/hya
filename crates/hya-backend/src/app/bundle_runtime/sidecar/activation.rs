@@ -4,20 +4,20 @@ use futures::future::BoxFuture;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use hya_core::CoreError;
-use hya_engine::{SidecarHandle, SidecarStart};
-use hya_tool::ResolvedTool;
+use crate::core_kernel::CoreError;
+use crate::engine::{SidecarHandle, SidecarStart};
+use crate::tool::ResolvedTool;
 use tokio_util::task::TaskTracker;
 
-use hya_plugin::config::PluginSpec;
-use hya_plugin::{HostInfo, PluginHost, PreparedPlugin};
+use crate::plugin::config::PluginSpec;
+use crate::plugin::{HostInfo, PluginHost, PreparedPlugin};
 
 /// Capabilities selected from a completed activation handshake.
 pub(crate) struct ActivationBindings {
     /// Tools exposed to the activated agent.
     pub tools: Arc<[ResolvedTool]>,
     /// Hooks exposed to the activated agent.
-    pub hooks: Option<hya_engine::HookEntry>,
+    pub hooks: Option<crate::engine::HookEntry>,
 }
 
 /// Initialize one private activation, validate its selected exports, and retain its process owner.
@@ -53,9 +53,12 @@ pub(crate) async fn start_activation_sidecar(
     let activation_dir = BundleActivationDirGuard::new(activation_dir);
     let spec = launch(&start, activation_dir.path())?;
     let host = Arc::new(
-        hya_plugin::child_io::io_tasks::scope(io_tasks, PluginHost::connect(spec, host_info, None))
-            .await
-            .map_err(|error| CoreError::Invalid(format!("initialize bundle sidecar: {error}")))?,
+        crate::plugin::child_io::io_tasks::scope(
+            io_tasks,
+            PluginHost::connect(spec, host_info, None),
+        )
+        .await
+        .map_err(|error| CoreError::Invalid(format!("initialize bundle sidecar: {error}")))?,
     );
     let plugin = host.prepared_plugins().remove(0);
     let ActivationBindings { tools, hooks } = match bind(&plugin, host.clone()) {
@@ -109,7 +112,7 @@ struct BundleSidecarHandle {
     loss: tokio_util::sync::CancellationToken,
     activation_dir: Option<PathBuf>,
     tools: Arc<[ResolvedTool]>,
-    hooks: Option<hya_engine::HookEntry>,
+    hooks: Option<crate::engine::HookEntry>,
 }
 
 impl BundleSidecarHandle {
@@ -184,7 +187,7 @@ impl SidecarHandle for BundleSidecarHandle {
         Arc::clone(&self.tools)
     }
 
-    fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
+    fn hook_dispatcher(&self) -> Option<crate::engine::HookEntry> {
         self.hooks.clone()
     }
 }

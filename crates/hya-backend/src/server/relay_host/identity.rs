@@ -17,11 +17,11 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use crate::relay_net::keys::{OpenToken, Psk, StaticKeypair};
+use crate::relay_net::link::RoomId;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::SigningKey;
-use hya_relay::keys::{OpenToken, Psk, StaticKeypair};
-use hya_relay::link::RoomId;
 use rand_core::{OsRng, TryRngCore as _};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;

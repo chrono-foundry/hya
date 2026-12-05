@@ -7,14 +7,14 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::{StreamExt, stream};
-use hya_core::CoreError;
-use hya_core::kernel::{DeadlineCut, Emit, round};
-use hya_domain::{
+use hya_backend::core_kernel::CoreError;
+use hya_backend::core_kernel::kernel::{DeadlineCut, Emit, round};
+use hya_backend::provider::{EventStream, ProviderError};
+use hya_backend::tool::deadline::{self, Stage};
+use hya_native_v3_wire::domain::{
     Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage, ToolCallId,
     ToolName,
 };
-use hya_provider::{EventStream, ProviderError};
-use hya_tool::deadline::{self, Stage};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 

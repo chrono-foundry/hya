@@ -7,9 +7,9 @@ mod support;
 
 use std::sync::Arc;
 
-use hya_domain::FinishReason;
-use hya_provider::ProviderRouter;
-use hya_provider_test_support::oauth_round_retry_route;
+use hya_backend::provider::ProviderRouter;
+use hya_e2e::provider_test_support::oauth_round_retry_route;
+use hya_native_v3_wire::domain::FinishReason;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]

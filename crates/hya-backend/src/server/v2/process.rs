@@ -38,7 +38,7 @@ async fn health(State(st): State<ServerState>) -> Result<Json<pb::GetHealthRespo
     }
     Ok(Json(pb::GetHealthResponse {
         ok: true,
-        version: hya_version::BACKEND_VERSION.to_owned(),
+        version: crate::version::BACKEND_VERSION.to_owned(),
     }))
 }
 
@@ -59,7 +59,7 @@ fn location_info(scope: Option<&std::path::Path>) -> pb::LocationInfo {
             .unwrap_or_default(),
         hostname: hostname(),
         pid: std::process::id(),
-        version: hya_version::BACKEND_VERSION.to_owned(),
+        version: crate::version::BACKEND_VERSION.to_owned(),
     }
 }
 
@@ -145,7 +145,7 @@ async fn bootstrap(
     let tools = super::catalog::tool_rows(&st);
     // What a full-mode session here reads into its initial context (`--pure` reads none).
     let context_files = match place.workdir() {
-        Some(workdir) if !st.pure_guidance => hya_engine::context_file_entries(workdir)
+        Some(workdir) if !st.pure_guidance => crate::engine::context_file_entries(workdir)
             .into_iter()
             .map(|entry| pb::ContextFile {
                 path: entry.path.to_string_lossy().into_owned(),
@@ -198,7 +198,7 @@ async fn hydrate_tui(
     // project-scoped catalogs or performing any ensure/session mutations.
     let resolved_project = match canonical_dir.as_deref() {
         Some(dir) => {
-            hya_engine::catalog_scope::resolve_project(st.engine.store(), Path::new(dir)).await?
+            crate::engine::catalog_scope::resolve_project(st.engine.store(), Path::new(dir)).await?
         }
         None => None,
     };
@@ -267,7 +267,7 @@ async fn hydrate_tui(
     let (skills, skill_diagnostics) = super::catalog::skill_listing(&st, &place);
     let tools = super::catalog::tool_rows(&st);
     let context_files = match place.workdir() {
-        Some(workdir) if !st.pure_guidance => hya_engine::context_file_entries(workdir)
+        Some(workdir) if !st.pure_guidance => crate::engine::context_file_entries(workdir)
             .into_iter()
             .map(|entry| pb::ContextFile {
                 path: entry.path.to_string_lossy().into_owned(),
@@ -280,12 +280,12 @@ async fn hydrate_tui(
     let location = location_info(place.workdir());
 
     struct ScannedSession {
-        id: hya_domain::SessionId,
+        id: hya_native_v3_wire::domain::SessionId,
         started: i64,
         updated: i64,
-        projection: std::sync::Arc<hya_domain::Projection>,
-        parent: Option<hya_domain::SessionId>,
-        project: Option<hya_domain::ProjectId>,
+        projection: std::sync::Arc<hya_native_v3_wire::domain::Projection>,
+        parent: Option<hya_native_v3_wire::domain::SessionId>,
+        project: Option<hya_native_v3_wire::domain::ProjectId>,
         archived: bool,
         ephemeral: bool,
     }
@@ -404,9 +404,11 @@ async fn hydrate_tui(
     }
 
     let active_project_id = active_project_model.as_ref().map(|project| project.id);
-    let mut initial_session_id: Option<hya_domain::SessionId> = None;
+    let mut initial_session_id: Option<hya_native_v3_wire::domain::SessionId> = None;
     let mut initial_session_info: Option<pb::SessionInfo> = None;
-    let mut initial_session_projection: Option<std::sync::Arc<hya_domain::Projection>> = None;
+    let mut initial_session_projection: Option<
+        std::sync::Arc<hya_native_v3_wire::domain::Projection>,
+    > = None;
     let mut initial_session_created = false;
     let mut initial_session_resumed = false;
     let mut initial_session_missing = String::new();

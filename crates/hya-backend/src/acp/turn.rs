@@ -6,8 +6,8 @@ use futures::{
     future::BoxFuture,
     stream::{BoxStream, FuturesUnordered},
 };
+use hya_api::sdk::SessionMirror;
 use hya_api::v2 as pb;
-use hya_sdk::SessionMirror;
 use std::{collections::HashSet, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -109,7 +109,7 @@ struct Output<'a> {
 impl Output<'_> {
     async fn drive(
         &mut self,
-        mut live: BoxStream<'_, std::result::Result<pb::StreamFrame, hya_sdk::SdkError>>,
+        mut live: BoxStream<'_, std::result::Result<pb::StreamFrame, hya_api::sdk::SdkError>>,
         cancel: &CancellationToken,
     ) -> Result<acp::StopReason> {
         let sdk = &self.session.sdk;

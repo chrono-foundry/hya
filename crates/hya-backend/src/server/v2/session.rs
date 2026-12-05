@@ -10,10 +10,10 @@ use futures::stream::StreamExt as _;
 
 use super::Json;
 
+use crate::engine::CreateSession;
 use crate::server::ServerState;
 use hya_api::v2 as pb;
-use hya_domain::SessionId;
-use hya_engine::CreateSession;
+use hya_native_v3_wire::domain::SessionId;
 
 use super::V2Error;
 use super::convert::session_info;
@@ -59,7 +59,7 @@ pub(super) async fn create_session(
     let requested = Some(request.agent.trim()).filter(|agent| !agent.is_empty());
     let explicit = Some(request.model.trim())
         .filter(|model| !model.is_empty())
-        .map(hya_domain::ModelRef::new);
+        .map(hya_native_v3_wire::domain::ModelRef::new);
     let (agent, model) =
         crate::server::support::bound_agent_metadata::resolve_new_session_agent_model(
             &st,
@@ -110,8 +110,8 @@ struct Placement {
     session: SessionId,
     parent: Option<SessionId>,
     workdir: String,
-    scope: hya_engine::CatalogScope,
-    kind: hya_domain::SessionKind,
+    scope: crate::engine::CatalogScope,
+    kind: hya_native_v3_wire::domain::SessionKind,
 }
 
 /// Apply the `CreateSessionRequest` placement rules (ADR-0024; see the
@@ -166,9 +166,9 @@ async fn session_placement(
         return Ok(Placement {
             session,
             parent: None,
-            scope: hya_engine::CatalogScope::Directory(workdir.clone().into()),
+            scope: crate::engine::CatalogScope::Directory(workdir.clone().into()),
             workdir,
-            kind: hya_domain::SessionKind::Temporary,
+            kind: hya_native_v3_wire::domain::SessionKind::Temporary,
         });
     }
     if !project_id.is_empty() {
@@ -179,7 +179,7 @@ async fn session_placement(
             .ok_or_else(|| V2Error::internal("project has no roots"))?;
         let workdir = super::project::canonical_workdir(raw_workdir)?;
         let inside = project.roots.iter().any(|root| {
-            hya_engine::catalog_scope::canonical_project_path(std::path::Path::new(root))
+            crate::engine::catalog_scope::canonical_project_path(std::path::Path::new(root))
                 .is_ok_and(|root| std::path::Path::new(&workdir).starts_with(root))
         });
         if !inside {
@@ -194,7 +194,7 @@ async fn session_placement(
             parent: None,
             workdir,
             scope,
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         });
     }
     let Some(workdir) = workdir else {
@@ -206,15 +206,15 @@ async fn session_placement(
     if request.temp_chat {
         // A temp chat leaves nothing behind: it joins a Project, never registers one.
         super::project::check_trust(st, &workdir)?;
-        let project = hya_engine::catalog_scope::resolve_project(
+        let project = crate::engine::catalog_scope::resolve_project(
             st.engine.store(),
             std::path::Path::new(&workdir),
         )
         .await?;
         let kind = if project.is_some() {
-            hya_domain::SessionKind::Project
+            hya_native_v3_wire::domain::SessionKind::Project
         } else {
-            hya_domain::SessionKind::Temporary
+            hya_native_v3_wire::domain::SessionKind::Temporary
         };
         let scope = checked_scope(st, &workdir, project)?;
         return Ok(Placement {
@@ -229,27 +229,27 @@ async fn session_placement(
     Ok(Placement {
         session,
         parent: None,
-        scope: hya_engine::CatalogScope::Project {
+        scope: crate::engine::CatalogScope::Project {
             id: project.id,
             roots: project.roots.into_iter().map(Into::into).collect(),
         },
         workdir,
-        kind: hya_domain::SessionKind::Project,
+        kind: hya_native_v3_wire::domain::SessionKind::Project,
     })
 }
 
 fn checked_scope(
     st: &ServerState,
     workdir: &str,
-    project: Option<hya_store::Project>,
-) -> Result<hya_engine::CatalogScope, V2Error> {
+    project: Option<crate::store::Project>,
+) -> Result<crate::engine::CatalogScope, V2Error> {
     super::project::check_placement(st, workdir, project.as_ref().map_or(&[], |p| &p.roots))?;
     Ok(match project {
-        Some(project) => hya_engine::CatalogScope::Project {
+        Some(project) => crate::engine::CatalogScope::Project {
             id: project.id,
             roots: project.roots.into_iter().map(Into::into).collect(),
         },
-        None => hya_engine::CatalogScope::Directory(workdir.into()),
+        None => crate::engine::CatalogScope::Directory(workdir.into()),
     })
 }
 
@@ -301,18 +301,18 @@ pub(crate) async fn projection_info(
     projection_info_at(st, session, started, updated).await
 }
 
-type ScopeCacheKey = (Option<hya_domain::ProjectId>, String);
+type ScopeCacheKey = (Option<hya_native_v3_wire::domain::ProjectId>, String);
 
 struct EffortPreferences {
-    agents: BTreeMap<String, hya_provider::ReasoningEffort>,
-    models: BTreeMap<(String, String), hya_provider::ReasoningEffort>,
+    agents: BTreeMap<String, crate::provider::ReasoningEffort>,
+    models: BTreeMap<(String, String), crate::provider::ReasoningEffort>,
 }
 
 /// Per-request cache of reusable runtime bindings and effort preferences for
 /// session summary listings.
 #[derive(Default)]
 pub(crate) struct SessionInfoContext {
-    bindings: HashMap<ScopeCacheKey, hya_engine::TurnBinding>,
+    bindings: HashMap<ScopeCacheKey, crate::engine::TurnBinding>,
     effort_prefs: Option<EffortPreferences>,
 }
 
@@ -328,7 +328,7 @@ impl SessionInfoContext {
             .filter_map(|row| {
                 Some((
                     row.agent_id,
-                    hya_provider::ReasoningEffort::parse(&row.effort)?,
+                    crate::provider::ReasoningEffort::parse(&row.effort)?,
                 ))
             })
             .collect();
@@ -337,7 +337,7 @@ impl SessionInfoContext {
             .filter_map(|row| {
                 Some((
                     (row.provider_id, row.model_id),
-                    hya_provider::ReasoningEffort::parse(&row.effort)?,
+                    crate::provider::ReasoningEffort::parse(&row.effort)?,
                 ))
             })
             .collect();
@@ -350,9 +350,9 @@ impl SessionInfoContext {
     /// Seed an already-bound scope for `(project, workdir)`.
     pub(crate) fn insert_binding(
         &mut self,
-        project: Option<hya_domain::ProjectId>,
+        project: Option<hya_native_v3_wire::domain::ProjectId>,
         workdir: String,
-        binding: hya_engine::TurnBinding,
+        binding: crate::engine::TurnBinding,
     ) {
         self.bindings.insert((project, workdir), binding);
     }
@@ -363,9 +363,13 @@ impl SessionInfoContext {
     pub(crate) async fn prewarm_bindings<'a>(
         &mut self,
         st: &ServerState,
-        sessions: impl IntoIterator<Item = (SessionId, &'a hya_domain::Projection)>,
+        sessions: impl IntoIterator<Item = (SessionId, &'a hya_native_v3_wire::domain::Projection)>,
     ) -> Result<(), V2Error> {
-        let mut pending: Vec<(ScopeCacheKey, SessionId, &'a hya_domain::Projection)> = Vec::new();
+        let mut pending: Vec<(
+            ScopeCacheKey,
+            SessionId,
+            &'a hya_native_v3_wire::domain::Projection,
+        )> = Vec::new();
         let mut seen: std::collections::HashSet<ScopeCacheKey> =
             self.bindings.keys().cloned().collect();
         for (session, projection) in sessions {
@@ -423,7 +427,7 @@ pub(crate) async fn projection_info_at(
 pub(crate) async fn projection_info_from_projection(
     st: &ServerState,
     session: SessionId,
-    projection: &hya_domain::Projection,
+    projection: &hya_native_v3_wire::domain::Projection,
     started: i64,
     updated: i64,
     mut ctx: Option<&mut SessionInfoContext>,
@@ -483,12 +487,12 @@ pub(crate) async fn projection_info_from_projection(
             .map(|value| value.as_str().to_string())
             .unwrap_or_default();
         info.effort_source = match source {
-            hya_engine::EffortSource::Suffix => pb::EffortSource::Suffix,
-            hya_engine::EffortSource::Agent => pb::EffortSource::Agent,
-            hya_engine::EffortSource::Preference => pb::EffortSource::Preference,
-            hya_engine::EffortSource::ModelDefault => pb::EffortSource::ModelDefault,
-            hya_engine::EffortSource::GlobalDefault => pb::EffortSource::GlobalDefault,
-            hya_engine::EffortSource::None => pb::EffortSource::None,
+            crate::engine::EffortSource::Suffix => pb::EffortSource::Suffix,
+            crate::engine::EffortSource::Agent => pb::EffortSource::Agent,
+            crate::engine::EffortSource::Preference => pb::EffortSource::Preference,
+            crate::engine::EffortSource::ModelDefault => pb::EffortSource::ModelDefault,
+            crate::engine::EffortSource::GlobalDefault => pb::EffortSource::GlobalDefault,
+            crate::engine::EffortSource::None => pb::EffortSource::None,
         } as i32;
     }
     info.busy = busy;
@@ -625,7 +629,7 @@ async fn apply_session_update(
     // Validate the mode before applying any other field, so an unknown mode
     // leaves the session unchanged.
     if let Some(mode) = request.permission_mode.as_deref()
-        && hya_engine::SessionPermissionMode::parse(mode).is_none()
+        && crate::engine::SessionPermissionMode::parse(mode).is_none()
     {
         return Err(V2Error::invalid_argument(format!(
             "unknown permission mode: {mode:?}"
@@ -642,7 +646,7 @@ async fn apply_session_update(
             .is_some()
     {
         return Err(V2Error::invalid_argument(
-            hya_domain::SessionArchiveError::NotRoot.to_string(),
+            hya_native_v3_wire::domain::SessionArchiveError::NotRoot.to_string(),
         ));
     }
     if let Some(title) = request.title
@@ -653,7 +657,7 @@ async fn apply_session_update(
     let model = request
         .model
         .filter(|model| !model.is_empty())
-        .map(hya_domain::ModelRef::new);
+        .map(hya_native_v3_wire::domain::ModelRef::new);
     if let Some(model) = &model {
         st.engine.switch_model(session, model.clone()).await?;
     }
@@ -661,7 +665,7 @@ async fn apply_session_update(
         && !agent.is_empty()
     {
         st.engine
-            .switch_agent(session, hya_domain::AgentName::new(agent))
+            .switch_agent(session, hya_native_v3_wire::domain::AgentName::new(agent))
             .await?;
     }
     // A pinned agent (`agents.<id>.model`, authored policy) outranks the
@@ -687,7 +691,9 @@ async fn apply_session_update(
             .set_permission_mode(session, &mode)
             .await
             .map_err(|error| match error {
-                hya_core::CoreError::Invalid(message) => V2Error::invalid_argument(message),
+                crate::core_kernel::CoreError::Invalid(message) => {
+                    V2Error::invalid_argument(message)
+                }
                 other => V2Error::from(other),
             })?;
         st.permission_requests
@@ -712,9 +718,9 @@ async fn apply_session_update(
     Ok(Json(projection_info(st, session).await?))
 }
 
-fn archive_error(error: hya_core::CoreError) -> V2Error {
+fn archive_error(error: crate::core_kernel::CoreError) -> V2Error {
     match error {
-        hya_core::CoreError::Invalid(message) => V2Error::invalid_argument(message),
+        crate::core_kernel::CoreError::Invalid(message) => V2Error::invalid_argument(message),
         other => V2Error::from(other),
     }
 }
@@ -750,7 +756,7 @@ async fn fork_session(
     if envs.is_empty() {
         return Err(V2Error::session_not_found(&id));
     }
-    let projection = hya_domain::Projection::from_events(&envs);
+    let projection = hya_native_v3_wire::domain::Projection::from_events(&envs);
     let workdir = projection
         .session
         .workdir
@@ -763,20 +769,20 @@ async fn fork_session(
     };
     checked_scope(&st, &workdir, project)?;
     let at = if !request.message_id.is_empty() {
-        hya_engine::ForkAt::Message(parse_message(&request.message_id)?)
+        crate::engine::ForkAt::Message(parse_message(&request.message_id)?)
     } else if request.until_seq > 0 {
-        hya_engine::ForkAt::UntilSeq(request.until_seq)
+        crate::engine::ForkAt::UntilSeq(request.until_seq)
     } else {
-        hya_engine::ForkAt::Head
+        crate::engine::ForkAt::Head
     };
-    let before = hya_engine::fork_cut(&envs, &projection, at).map_err(|error| match error {
-        hya_engine::ForkError::MessageNotFound(_) => {
+    let before = crate::engine::fork_cut(&envs, &projection, at).map_err(|error| match error {
+        crate::engine::ForkError::MessageNotFound(_) => {
             V2Error::new(hya_api::error::Code::NotFound, error.to_string())
         }
-        hya_engine::ForkError::NotUserMessage(_) => V2Error::invalid_argument(error.to_string()),
+        crate::engine::ForkError::NotUserMessage(_) => V2Error::invalid_argument(error.to_string()),
     })?;
     let prompt_text = match at {
-        hya_engine::ForkAt::Message(cut) => projection
+        crate::engine::ForkAt::Message(cut) => projection
             .session
             .messages
             .iter()
@@ -834,7 +840,10 @@ async fn fork_session(
 /// Title of a fork: `<source title> (fork)`, the source id standing in for
 /// a missing or default title. The suffix is not stacked on a fork of a
 /// fork. Not a default title, so automatic titling never renames the fork.
-fn fork_title(source: &hya_domain::Projection, id: hya_domain::SessionId) -> String {
+fn fork_title(
+    source: &hya_native_v3_wire::domain::Projection,
+    id: hya_native_v3_wire::domain::SessionId,
+) -> String {
     const SUFFIX: &str = " (fork)";
     let title = source
         .session
@@ -842,7 +851,8 @@ fn fork_title(source: &hya_domain::Projection, id: hya_domain::SessionId) -> Str
         .as_deref()
         .map(str::trim)
         .filter(|title| {
-            !title.is_empty() && !hya_domain::title::is_default_or_fallback_title(title)
+            !title.is_empty()
+                && !hya_native_v3_wire::domain::title::is_default_or_fallback_title(title)
         });
     match title {
         Some(title) if title.ends_with(SUFFIX) => title.to_owned(),
@@ -851,8 +861,8 @@ fn fork_title(source: &hya_domain::Projection, id: hya_domain::SessionId) -> Str
     }
 }
 
-fn parse_message(id: &str) -> Result<hya_domain::MessageId, V2Error> {
-    id.parse::<hya_domain::MessageId>()
+fn parse_message(id: &str) -> Result<hya_native_v3_wire::domain::MessageId, V2Error> {
+    id.parse::<hya_native_v3_wire::domain::MessageId>()
         .map_err(|_| V2Error::invalid_argument(format!("invalid message id: {id}")))
 }
 
@@ -874,13 +884,15 @@ async fn compact_session(
                 .iter()
                 .rev()
                 .find_map(|envelope| match &envelope.event {
-                    hya_domain::Event::ContextCompacted {
-                        message, strategy, ..
+                    hya_native_v3_wire::domain::Event::ContextCompacted {
+                        message,
+                        strategy,
+                        ..
                     } if *message == marker => Some(*strategy),
                     _ => None,
                 })
                 .ok_or_else(|| {
-                    V2Error::from(hya_core::CoreError::Invalid(
+                    V2Error::from(crate::core_kernel::CoreError::Invalid(
                         "compaction record missing".to_string(),
                     ))
                 })?;
@@ -890,7 +902,7 @@ async fn compact_session(
                 strategy: strategy.as_str().to_owned(),
             }))
         }
-        Err(hya_core::CoreError::Invalid(message)) if message == "session not found" => {
+        Err(crate::core_kernel::CoreError::Invalid(message)) if message == "session not found" => {
             Err(V2Error::session_not_found(&id))
         }
         Err(other) => Err(V2Error::from(other)),
@@ -906,7 +918,7 @@ async fn summarize_session(
         Ok(summary) => Ok(Json(pb::SummarizeSessionResponse {
             summary_message: summary.to_string(),
         })),
-        Err(hya_core::CoreError::Invalid(message)) if message == "session not found" => {
+        Err(crate::core_kernel::CoreError::Invalid(message)) if message == "session not found" => {
             Err(V2Error::session_not_found(&id))
         }
         Err(other) => Err(V2Error::from(other)),
@@ -931,10 +943,10 @@ async fn refresh_session_context(
     let _run = st.start_run(session).ok_or_else(V2Error::session_busy)?;
     match st.engine.refresh_initial_context(session).await {
         Ok(pending) => Ok(Json(pb::RefreshSessionContextResponse { pending })),
-        Err(hya_core::CoreError::Invalid(message)) if message == "session busy" => {
+        Err(crate::core_kernel::CoreError::Invalid(message)) if message == "session busy" => {
             Err(V2Error::session_busy())
         }
-        Err(hya_core::CoreError::Invalid(message)) if message == "session not found" => {
+        Err(crate::core_kernel::CoreError::Invalid(message)) if message == "session not found" => {
             Err(V2Error::session_not_found(&id))
         }
         Err(other) => Err(V2Error::from(other)),
@@ -955,9 +967,9 @@ async fn revert_session(
         ));
     }
     let target = if request.message_id.is_empty() {
-        hya_engine::RevertTarget::LastUserMessage
+        crate::engine::RevertTarget::LastUserMessage
     } else {
-        hya_engine::RevertTarget::Message(parse_message(&request.message_id)?)
+        crate::engine::RevertTarget::Message(parse_message(&request.message_id)?)
     };
     if st.is_busy(session) {
         return Err(V2Error::session_busy());
@@ -981,8 +993,8 @@ async fn revert_session(
     }))
 }
 
-fn revert_error(error: hya_engine::RevertError) -> V2Error {
-    use hya_engine::RevertError as E;
+fn revert_error(error: crate::engine::RevertError) -> V2Error {
+    use crate::engine::RevertError as E;
     match error {
         E::SessionNotFound => {
             V2Error::new(hya_api::error::Code::SessionNotFound, error.to_string())

@@ -80,7 +80,8 @@ pub(crate) fn host_config(db: &str, flags: &RelayFlags) -> RelayHostConfig {
         ..RelayHostConfig::default()
     };
     if let Some(seconds) = flags.relay_heartbeat {
-        config.heartbeat = hya_relay::client::HeartbeatConfig::every(Duration::from_secs(seconds));
+        config.heartbeat =
+            crate::relay_net::client::HeartbeatConfig::every(Duration::from_secs(seconds));
     }
     config
 }

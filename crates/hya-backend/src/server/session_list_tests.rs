@@ -2,10 +2,10 @@ use super::*;
 
 use std::time::Duration;
 
+use crate::engine::TurnLease;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use hya_domain::{Event, SessionKind};
-use hya_engine::TurnLease;
+use hya_native_v3_wire::domain::{Event, SessionKind};
 use tower::ServiceExt as _;
 
 use crate::server::AppState;
@@ -191,8 +191,8 @@ async fn busy_tracker_seeds_archive_state_and_ignores_older_publication() {
 
 #[tokio::test]
 async fn busy_tracker_closes_an_engine_turn_that_errors_before_assistant_start() {
-    use hya_core::CoreError;
-    use hya_engine::{BoundSidecarFactory, SidecarEnvironment, TurnBinding};
+    use crate::core_kernel::CoreError;
+    use crate::engine::{BoundSidecarFactory, SidecarEnvironment, TurnBinding};
 
     struct FailingSidecar;
 
@@ -248,7 +248,7 @@ async fn busy_tracker_closes_an_engine_turn_that_errors_before_assistant_start()
             .any(|entry| matches!(
                 entry.event,
                 Event::MessageStarted {
-                    role: hya_domain::Role::Assistant,
+                    role: hya_native_v3_wire::domain::Role::Assistant,
                     ..
                 }
             ))
@@ -276,10 +276,11 @@ async fn busy_tracker_publishes_archive_after_file_writer_caller_cancels() {
     let dir = crate::server::test_support::tempdir("cancelled-archive");
     let path = dir.join("events.db");
     let path = path.to_str().unwrap();
-    let store = hya_store::SessionStore::connect_with_write_timeout(path, Duration::from_secs(10))
-        .await
-        .unwrap();
-    let blocker = hya_store::SessionStore::connect(path).await.unwrap();
+    let store =
+        crate::store::SessionStore::connect_with_write_timeout(path, Duration::from_secs(10))
+            .await
+            .unwrap();
+    let blocker = crate::store::SessionStore::connect(path).await.unwrap();
     let project = store
         .create_project("busy", &[dir.display().to_string()])
         .await
@@ -315,7 +316,7 @@ async fn busy_tracker_publishes_archive_after_file_writer_caller_cancels() {
 
     assert!(matches!(
         store.drain_for_exit(Duration::from_secs(5)).await,
-        hya_store::ExitDrainReport::Clean
+        crate::store::ExitDrainReport::Clean
     ));
     let response = router
         .oneshot(

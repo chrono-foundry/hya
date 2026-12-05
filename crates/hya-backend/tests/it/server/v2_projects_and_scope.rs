@@ -12,18 +12,18 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use futures::future::BoxFuture;
 use hya_api::v2 as pb;
-use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
-use hya_core::CoreError;
-use hya_domain::FinishReason;
-use hya_engine::{
+use hya_backend::core_kernel::CoreError;
+use hya_backend::engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimePermissionMode, RuntimeRegistry,
     RuntimeSource, RuntimeSourceId, ScopeOverlay, SessionEngine, SourceApi,
 };
-use hya_provider::ProviderRouter;
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::{PermissionPlane, PermissionRules};
+use hya_backend::provider::ProviderRouter;
+use hya_backend::server::{AppState, AppStateBuilder, V2Grpc, build, router};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::FinishReason;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
@@ -152,7 +152,7 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
             "invalid_argument",
         );
     }
-    let missing = hya_domain::ProjectId::new().to_string();
+    let missing = hya_native_v3_wire::domain::ProjectId::new().to_string();
     for (method, uri, body) in [
         (Method::GET, format!("/v2/projects/{missing}"), Value::Null),
         (
@@ -223,7 +223,7 @@ async fn project_crud_and_error_codes_over_http_and_grpc() {
         grpc_code(
             projects
                 .get_project(pb::GetProjectRequest {
-                    project: hya_domain::ProjectId::new().to_string()
+                    project: hya_native_v3_wire::domain::ProjectId::new().to_string()
                 })
                 .await
         ),
@@ -534,7 +534,7 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
     assert_err(
         create_session_with(
             &app,
-            json!({"projectId": hya_domain::ProjectId::new().to_string()}),
+            json!({"projectId": hya_native_v3_wire::domain::ProjectId::new().to_string()}),
         )
         .await,
         StatusCode::NOT_FOUND,
@@ -613,7 +613,10 @@ async fn project_session_placement_inheritance_filtering_and_validation() {
     assert!(
         listed_session_ids(
             &app,
-            &format!("?projectId={}", hya_domain::ProjectId::new())
+            &format!(
+                "?projectId={}",
+                hya_native_v3_wire::domain::ProjectId::new()
+            )
         )
         .await
         .is_empty()
@@ -993,7 +996,7 @@ async fn catalog_state() -> AppState {
         SessionEngine::new(
             SessionStore::connect_memory().await.unwrap(),
             Arc::new(ProviderRouter::new().with(Arc::new(provider))),
-            support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
+            support::test_runtime(Arc::new(hya_backend::tool::ToolRegistry::default())),
             perm,
             EventBus::default(),
         )
@@ -1400,7 +1403,7 @@ async fn scoped_tui_extensions_permission_modes_and_bundle_apis() {
 }
 
 struct TestPermissions {
-    trust: std::sync::Mutex<Option<hya_tool::ProjectTrust>>,
+    trust: std::sync::Mutex<Option<hya_backend::tool::ProjectTrust>>,
     rules: std::sync::Mutex<Vec<hya_backend::server::StoredRuleView>>,
 }
 
@@ -1419,7 +1422,7 @@ impl hya_backend::server::PermissionsControl for TestPermissions {
     fn set_project_trust<'a>(
         &'a self,
         path: &'a Path,
-        trust: hya_tool::ProjectTrust,
+        trust: hya_backend::tool::ProjectTrust,
     ) -> BoxFuture<'a, Result<PathBuf, String>> {
         Box::pin(async move {
             *self.trust.lock().unwrap() = Some(trust);
@@ -1445,7 +1448,7 @@ impl hya_backend::server::PermissionsControl for TestPermissions {
     fn add_grant<'a>(
         &'a self,
         _project_root: Option<&'a Path>,
-        _action: hya_tool::Action,
+        _action: hya_backend::tool::Action,
         _pattern: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         unreachable!("this test does not answer permission requests");
@@ -1454,7 +1457,7 @@ impl hya_backend::server::PermissionsControl for TestPermissions {
     fn add_remembered_grant<'a>(
         &'a self,
         _project_root: Option<&'a Path>,
-        _action: hya_tool::Action,
+        _action: hya_backend::tool::Action,
         _rule: &'a str,
         _pattern: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {

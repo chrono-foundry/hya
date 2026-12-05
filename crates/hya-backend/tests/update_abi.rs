@@ -17,7 +17,7 @@ use std::{
 };
 
 use hya_backend::app::bundle_registry::BundleRegistry;
-use hya_bundle::{
+use hya_backend::bundle::{
     BundleSource, PREPARED_ARCHIVE_ENTRY, SourceFile,
     validation::{digest_bytes, set_bundle_digest},
 };
@@ -44,7 +44,7 @@ fn succeeded(output: Output) {
 }
 
 fn release(root: &Path, version: &str, restart_fails: bool) {
-    let target = hya_version::TARGET;
+    let target = hya_backend::version::TARGET;
     let name = format!("hya-{version}-{target}");
     let package = root.join(&name);
     let restart = if restart_fails {
@@ -129,13 +129,14 @@ fn native_parts(id: &str, target: &str) -> (Vec<u8>, String) {
             SourceFile::new("libfixture.so", library_fixture()),
         ],
     );
-    let (catalog, files) = hya_bundle::prepare::package_closure_with_prepared(&source).unwrap();
+    let (catalog, files) =
+        hya_backend::bundle::prepare::package_closure_with_prepared(&source).unwrap();
     let catalog = catalog
-        .with_native_artifact(hya_domain::bundle::PreparedNativeArtifact {
+        .with_native_artifact(hya_native_v3_wire::domain::bundle::PreparedNativeArtifact {
             target: target.into(),
             abi_version: 3,
             abi_digest: String::new(),
-            rustc: hya_version::RUSTC.into(),
+            rustc: hya_backend::version::RUSTC.into(),
             library_sha256: digest_bytes(
                 files
                     .iter()
@@ -161,7 +162,7 @@ fn native_parts(id: &str, target: &str) -> (Vec<u8>, String) {
 }
 
 fn native_package(id: &str) -> Vec<u8> {
-    let (prepared, manifest) = native_parts(id, hya_version::TARGET);
+    let (prepared, manifest) = native_parts(id, hya_backend::version::TARGET);
     let library = library_fixture();
     let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
     writer.set_encrypt_header(false);
@@ -180,7 +181,8 @@ fn native_package(id: &str) -> Vec<u8> {
 
 async fn seed_incompatible(path: &Path, id: &str) {
     let (bytes, _) = native_parts(id, "other-target");
-    let prepared = hya_bundle::PreparedCatalog::decode(&bytes, &digest_bytes(&bytes)).unwrap();
+    let prepared =
+        hya_backend::bundle::PreparedCatalog::decode(&bytes, &digest_bytes(&bytes)).unwrap();
     let sql = sqlx::SqlitePool::connect(path.to_str().unwrap())
         .await
         .unwrap();
@@ -217,7 +219,7 @@ fn publish(registry: &Path, name: &str, bytes: &[u8]) {
             "version": "1.0.0", "published_at": "2026-01-01T00:00:00Z", "requires": [],
             "runtime_kind": "native",
             "artifacts": [{
-                "target": hya_version::TARGET, "abi_major": 3,
+                "target": hya_backend::version::TARGET, "abi_major": 3,
                 "filename": format!("{name}.hyabundle"), "download_url": path,
                 "sha256": digest_bytes(bytes), "size_bytes": bytes.len(),
             }],
@@ -249,7 +251,7 @@ async fn update_preflights_the_staged_release_and_rolls_back_restart_failure() {
             .env("HYA_TEST_RESTART_MARKER", &restart_marker)
             .env("HYA_TEST_REAL_HYA", &hya_bin)
             .env("HYA_BUILTIN_BUNDLES", "bare")
-            .env("HYA_TARGET", hya_version::TARGET)
+            .env("HYA_TARGET", hya_backend::version::TARGET)
             .env("HYA_RELEASES_URL", release_url.as_str())
             .env_remove("HYA_HOME")
             .env("XDG_CONFIG_HOME", root.join("config"))

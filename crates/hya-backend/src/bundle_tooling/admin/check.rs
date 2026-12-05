@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::app::bundle_registry::{BundleInstallCandidate, BundleInstallProvenance};
+use crate::bundle::Bundle;
 use crate::server::BundleControlError;
-use hya_bundle::Bundle;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::{failure, invalid};
@@ -211,7 +211,7 @@ pub(crate) async fn run_install_check(
     let [bundle] = public.prepared.bundles() else {
         return Err(invalid("a public package must contain exactly one bundle").into());
     };
-    hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
+    crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
     if bundle.check().is_none() {
         return Ok(SelfCheck::None);
     }
@@ -310,7 +310,7 @@ pub(crate) async fn run_check(
 /// `hya-bare`. Other agent id clashes fail at catalog composition.
 #[must_use]
 pub(crate) fn reserved_agent_ids() -> Vec<&'static str> {
-    vec![hya_engine::BARE_AGENT_ID]
+    vec![crate::engine::BARE_AGENT_ID]
 }
 
 /// Verify a detached Sigstore proof against the exact archive that was inspected.
@@ -327,7 +327,7 @@ pub(crate) fn verify_install_provenance(
     let mut archive = Vec::new();
     std::fs::File::open(package)
         .with_context(|| format!("open signed archive {}", package.display()))?
-        .take(hya_bundle::PUBLIC_PACKAGE_MAX_BYTES as u64 + 1)
+        .take(crate::bundle::PUBLIC_PACKAGE_MAX_BYTES as u64 + 1)
         .read_to_end(&mut archive)
         .with_context(|| format!("read signed archive {}", package.display()))?;
     let signature = std::fs::read_to_string(sidecar)
@@ -348,7 +348,7 @@ pub(crate) fn install_candidate(public: &PublicPackageInspection) -> BundleInsta
         source_digest: public.source_digest,
         prepared_digest: public.prepared.digest().to_owned(),
         prepared_bytes: public.prepared.bytes().to_vec(),
-        installed_at: hya_domain::now_millis(),
+        installed_at: hya_native_v3_wire::domain::now_millis(),
     }
 }
 

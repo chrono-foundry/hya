@@ -11,24 +11,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hya_domain::{
-    Event, FinishReason, Message, MessageId, ModelRef, Part, PartProjection, Role, SessionId,
-    ToolPartState,
-};
-use hya_engine::hooks::{
+use hya_backend::engine::hooks::{
     HookPoint, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeToolAfterInput,
     NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
 };
-use hya_engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
-use hya_provider::{
+use hya_backend::engine::{AgentSpec, EventBus, NativeHook, SessionEngine};
+use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, HttpProvider, Provider, ProviderError,
     ProviderRouter, RouteCredential,
 };
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::host_runtime::{HostError, SHELL_COMMAND};
-use hya_tool::{
+use hya_backend::store::SessionStore;
+use hya_backend::tool::host_runtime::{HostError, SHELL_COMMAND};
+use hya_backend::tool::{
     Action, InvocationPolicy, Mode, PermissionModel, PermissionPlane, PermissionRules, Rule,
+};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
+    Event, FinishReason, Message, MessageId, ModelRef, Part, PartProjection, Role, SessionId,
+    ToolPartState,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -82,14 +82,15 @@ impl NativeHook for OversizedDirectResultHook {
     fn id(&self) -> &str {
         "OversizedDirectResultHook"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-        &[hya_tool::host_runtime::HookPoint::ToolExecuteAfter]
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter]
     }
 
     fn tool_execute_after<'a>(
         &'a self,
         input: NativeToolAfterInput,
-    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             if let NativeToolResult::Ok { output, .. } = &input.result
                 && let Some(path) = output["metadata"]["outputPath"].as_str()
@@ -119,7 +120,7 @@ async fn policy_shell_engine(
     policy: InvocationPolicy,
 ) -> (
     SessionEngine,
-    tokio::sync::mpsc::UnboundedReceiver<hya_tool::AskRequest>,
+    tokio::sync::mpsc::UnboundedReceiver<hya_backend::tool::AskRequest>,
     SessionId,
     AgentSpec,
     support::TestDir,
@@ -337,7 +338,7 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
         )
         .await;
     assert!(
-        matches!(&refused, Err(hya_core::CoreError::Invalid(message)) if message.contains("hya/direct-shell")),
+        matches!(&refused, Err(hya_backend::core_kernel::CoreError::Invalid(message)) if message.contains("hya/direct-shell")),
         "{refused:?}"
     );
     assert_eq!(bare.replay(session).await.unwrap().len(), before);
@@ -390,7 +391,10 @@ async fn shell_command_runs_only_through_the_hook_that_claims_bang() {
         .run_shell(session, &agent, "true".into(), CancellationToken::new())
         .await;
     assert!(
-        matches!(busy, Err(hya_core::CoreError::TurnAlreadyActive { .. })),
+        matches!(
+            busy,
+            Err(hya_backend::core_kernel::CoreError::TurnAlreadyActive { .. })
+        ),
         "{busy:?}"
     );
     drop(lease);
@@ -410,7 +414,7 @@ async fn a_claimed_slash_command_fails_its_admission() {
         .admit_command_prompt(session, "review".into(), String::new(), "Review".into())
         .await;
     assert!(
-        matches!(&refused, Err(hya_core::CoreError::Invalid(message)) if message.contains("/review")),
+        matches!(&refused, Err(hya_backend::core_kernel::CoreError::Invalid(message)) if message.contains("/review")),
         "{refused:?}"
     );
     let projection = engine.read_projection(session).await.unwrap();
@@ -421,7 +425,7 @@ async fn a_claimed_slash_command_fails_its_admission() {
         .run_shell(session, &agent, "true".into(), CancellationToken::new())
         .await;
     assert!(
-        matches!(&refused, Err(hya_core::CoreError::Invalid(message)) if message.contains("empty tool name")),
+        matches!(&refused, Err(hya_backend::core_kernel::CoreError::Invalid(message)) if message.contains("empty tool name")),
         "{refused:?}"
     );
 }
@@ -543,14 +547,15 @@ impl NativeHook for ShellBeforeHook {
     fn id(&self) -> &str {
         "ShellBeforeHook"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-        &[hya_tool::host_runtime::HookPoint::ToolExecuteBefore]
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+        &[hya_backend::tool::host_runtime::HookPoint::ToolExecuteBefore]
     }
 
     fn tool_execute_before<'a>(
         &'a self,
         input: NativeToolBeforeInput,
-    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             if self.veto {
                 return Ok(NativeToolBeforeOutcome::Veto {
@@ -832,7 +837,7 @@ async fn image_attachment_reaches_the_route_and_replays_in_order() {
     let (base_url, requests) = start_chat_capture_server(2).await;
     let provider = HttpProvider::new(
         "openai",
-        Arc::new(hya_provider::OpenAiChatProtocol),
+        Arc::new(hya_backend::provider::OpenAiChatProtocol),
         &base_url,
         Some(RouteCredential::new("test-token", None)),
         ["gpt-5.6-luna".to_string()],
@@ -1036,11 +1041,11 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
 
     struct CountingRewriter(Arc<AtomicUsize>);
 
-    impl hya_tool::rewrite::Rewriter for CountingRewriter {
+    impl hya_backend::tool::rewrite::Rewriter for CountingRewriter {
         fn before_round<'a>(
             &'a self,
-            _cx: hya_tool::rewrite::RewriteCtx<'a>,
-        ) -> BoxFuture<'a, Result<bool, hya_tool::ToolError>> {
+            _cx: hya_backend::tool::rewrite::RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, hya_backend::tool::ToolError>> {
             Box::pin(async move {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(false)
@@ -1049,8 +1054,8 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
 
         fn rewrite_now<'a>(
             &'a self,
-            _cx: hya_tool::rewrite::RewriteCtx<'a>,
-        ) -> BoxFuture<'a, Result<bool, hya_tool::ToolError>> {
+            _cx: hya_backend::tool::rewrite::RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, hya_backend::tool::ToolError>> {
             Box::pin(async move {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(false)
@@ -1071,8 +1076,8 @@ async fn direct_shell_skips_context_rewriters_and_does_not_spill_to_tool_output_
         .runtime_registry()
         .refresh(|candidate| {
             candidate.upsert_sources(vec![
-                hya_engine::RuntimeSource::new(
-                    hya_engine::RuntimeSourceId::bundle("test/rewriter"),
+                hya_backend::engine::RuntimeSource::new(
+                    hya_backend::engine::RuntimeSourceId::bundle("test/rewriter"),
                     [0; 32],
                     Arc::new(()),
                     Vec::new(),

@@ -9,20 +9,15 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{ffi, wire::AttachmentRef};
 
-/// A generated protobuf message with its canonical protojson codec.
+/// Generated protobuf message with its canonical protojson codec.
 pub trait WireMessage: Message + Default + Serialize + DeserializeOwned {}
 impl<T: Message + Default + Serialize + DeserializeOwned> WireMessage for T {}
 
-/// A non-OK terminal status, with optional detail in the call encoding.
-#[derive(Debug, thiserror::Error)]
-#[error("native status {code}: {message}")]
-pub struct CallError {
-    /// C ABI status code.
-    pub code: ffi::StatusCode,
-    /// UTF-8 diagnostic.
-    pub message: String,
-    /// Encoded error detail.
-    pub detail: Vec<u8>,
+pub_struct! {
+    #[derive(Debug, thiserror::Error)] #[error("native status {code}: {message}")]
+    CallError { code: ffi::StatusCode, message: String, detail: Vec<u8> };
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    MethodId { interface: u32, method: u32, since: u32 };
 }
 
 impl From<ffi::StatusCode> for CallError {
@@ -34,17 +29,23 @@ impl From<ffi::StatusCode> for CallError {
         }
     }
 }
+fn err(code: ffi::StatusCode, msg: impl ToString) -> CallError {
+    CallError {
+        code,
+        message: msg.to_string(),
+        detail: Vec::new(),
+    }
+}
 
-/// A message and its ordered, record-local out-of-band attachments.
+/// Message and its ordered, record-local out-of-band attachments.
 #[derive(Debug)]
 pub struct Packet<M, A> {
     /// Typed or encoded message.
     pub message: M,
-    /// Contents selected by the message's attachment references.
+    /// Contents selected by attachment references.
     pub attachments: Vec<A>,
 }
-
-/// A protobuf or protojson packet.
+/// Protobuf or protojson packet.
 pub type Encoded<A> = Packet<Vec<u8>, A>;
 
 impl<M: Default, A> Default for Packet<M, A> {
@@ -52,7 +53,6 @@ impl<M: Default, A> Default for Packet<M, A> {
         Self::new(M::default())
     }
 }
-
 impl<M, A> Packet<M, A> {
     /// Create a packet with no attachments.
     pub fn new(message: M) -> Self {
@@ -61,34 +61,27 @@ impl<M, A> Packet<M, A> {
             attachments: Vec::new(),
         }
     }
-
     /// Append an attachment and return its zero-based wire reference.
-    pub fn attach(&mut self, attachment: A) -> Result<AttachmentRef, CallError> {
+    pub fn attach(&mut self, a: A) -> Result<AttachmentRef, CallError> {
         let index =
             u32::try_from(self.attachments.len()).map_err(|_| ffi::STATUS_RESOURCE_EXHAUSTED)?;
-        self.attachments.push(attachment);
+        self.attachments.push(a);
         Ok(AttachmentRef { index })
     }
-
-    /// Resolve a present reference, checking it against this packet's table.
-    pub fn attachment(&self, reference: &AttachmentRef) -> Result<&A, CallError> {
+    /// Resolve a reference against this packet's attachment table.
+    pub fn attachment(&self, r: &AttachmentRef) -> Result<&A, CallError> {
         self.attachments
-            .get(reference.index as usize)
+            .get(r.index as usize)
             .ok_or_else(|| ffi::STATUS_INVALID_ARGUMENT.into())
     }
 }
-
 impl<M: WireMessage, A> Packet<M, A> {
-    /// Encode only the message and preserve attachment order and ownership.
-    pub fn encode(self, encoding: u32) -> Result<Encoded<A>, CallError> {
-        let message = match encoding {
+    /// Encode the message while preserving attachment order and ownership.
+    pub fn encode(self, enc: u32) -> Result<Encoded<A>, CallError> {
+        let message = match enc {
             ffi::ENCODING_PROTOBUF => self.message.encode_to_vec(),
             ffi::ENCODING_PROTOJSON => {
-                serde_json::to_vec(&self.message).map_err(|err| CallError {
-                    code: ffi::STATUS_INTERNAL,
-                    message: err.to_string(),
-                    detail: Vec::new(),
-                })?
+                serde_json::to_vec(&self.message).map_err(|e| err(ffi::STATUS_INTERNAL, e))?
             }
             _ => return Err(ffi::STATUS_INVALID_ARGUMENT.into()),
         };
@@ -98,69 +91,54 @@ impl<M: WireMessage, A> Packet<M, A> {
         })
     }
 }
-
 impl<A> Encoded<A> {
-    /// Decode only the message. Unknown protojson keys are ignored.
-    pub fn decode<M: WireMessage>(self, encoding: u32) -> Result<Packet<M, A>, CallError> {
+    /// Decode the message; unknown protojson keys are ignored.
+    pub fn decode<M: WireMessage>(self, enc: u32) -> Result<Packet<M, A>, CallError> {
         Ok(Packet {
-            message: decode_message(&self.message, encoding)?,
+            message: decode_message(&self.message, enc)?,
             attachments: self.attachments,
         })
     }
 }
 
-/// Decode a message directly from borrowed bytes, such as a conduit slab.
-pub fn decode_message<M: WireMessage>(bytes: &[u8], encoding: u32) -> Result<M, CallError> {
-    match encoding {
-        ffi::ENCODING_PROTOBUF => M::decode(bytes).map_err(|err| err.to_string()),
-        ffi::ENCODING_PROTOJSON => serde_json::from_slice(bytes).map_err(|err| err.to_string()),
-        _ => return Err(ffi::STATUS_INVALID_ARGUMENT.into()),
+/// Decode a message directly from borrowed bytes.
+pub fn decode_message<M: WireMessage>(bytes: &[u8], enc: u32) -> Result<M, CallError> {
+    match enc {
+        ffi::ENCODING_PROTOBUF => {
+            M::decode(bytes).map_err(|e| err(ffi::STATUS_INVALID_ARGUMENT, e))
+        }
+        ffi::ENCODING_PROTOJSON => {
+            serde_json::from_slice(bytes).map_err(|e| err(ffi::STATUS_INVALID_ARGUMENT, e))
+        }
+        _ => Err(ffi::STATUS_INVALID_ARGUMENT.into()),
     }
-    .map_err(|message| CallError {
-        code: ffi::STATUS_INVALID_ARGUMENT,
-        message,
-        detail: Vec::new(),
-    })
 }
 
-/// A frame batch and its charge against the existing C transport's credit counter.
+/// Frame batch and its charge against the transport's credit counter.
 #[derive(Debug)]
 pub struct FrameBatch<M, A> {
     /// Positive number of items in the batch.
     pub items: NonZeroU64,
-    /// Batch message and its own attachment table.
+    /// Batch message and its attachment table.
     pub packet: Packet<M, A>,
 }
-
 impl<M: WireMessage, A> FrameBatch<M, A> {
     /// Encode a batch before handing it to the transport's credited sender.
-    pub fn encode(self, encoding: u32) -> Result<FrameBatch<Vec<u8>, A>, CallError> {
+    pub fn encode(self, enc: u32) -> Result<FrameBatch<Vec<u8>, A>, CallError> {
         Ok(FrameBatch {
             items: self.items,
-            packet: self.packet.encode(encoding)?,
+            packet: self.packet.encode(enc)?,
         })
     }
 }
-
 impl<A> FrameBatch<Vec<u8>, A> {
-    /// Decode a transport batch. Credit accounting stays in the transport.
-    pub fn decode<M: WireMessage>(self, encoding: u32) -> Result<FrameBatch<M, A>, CallError> {
+    /// Decode a transport batch.
+    pub fn decode<M: WireMessage>(self, enc: u32) -> Result<FrameBatch<M, A>, CallError> {
         Ok(FrameBatch {
             items: self.items,
-            packet: self.packet.decode(encoding)?,
+            packet: self.packet.decode(enc)?,
         })
     }
-}
-
-/// Stable wire method address and revision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MethodId {
-    /// Interface ID.
-    pub interface: u32,
-    /// Method ID local to that interface.
-    pub method: u32,
-    /// First revision implementing the method.
-    pub since: u32,
 }
 
 /// Generated typed caller for one method, independent of FFI lifetimes.
@@ -170,7 +148,6 @@ pub struct Method<I, O> {
     pub id: MethodId,
     types: PhantomData<fn(I) -> O>,
 }
-
 impl<I: WireMessage, O: WireMessage> Method<I, O> {
     pub(crate) const fn new(interface: u32, method: u32, since: u32) -> Self {
         Self {
@@ -182,48 +159,44 @@ impl<I: WireMessage, O: WireMessage> Method<I, O> {
             types: PhantomData,
         }
     }
-
     /// Encode the request, invoke the wire transport and decode its OK reply.
     pub async fn call<A, F>(
         &self,
-        encoding: u32,
-        request: Packet<I, A>,
+        enc: u32,
+        req: Packet<I, A>,
         invoke: impl FnOnce(MethodId, Encoded<A>) -> F,
     ) -> Result<Packet<O, A>, CallError>
     where
         F: Future<Output = Result<Encoded<A>, CallError>>,
     {
-        invoke(self.id, request.encode(encoding)?)
-            .await?
-            .decode(encoding)
+        invoke(self.id, req.encode(enc)?).await?.decode(enc)
     }
 }
 
 macro_rules! service {
-    ($module:ident = ($interface:literal, $revision:literal); $($constant:ident : $method:ident($input:path) -> $output:path = ($id:literal, $since:literal);)*) => {
-        #[doc = concat!("Typed callers and dispatcher for ", stringify!($module), ".")]
-        pub mod $module {
+    ($m:ident = ($iface:literal, $rev:literal); $($c:ident : $f:ident($in:path) -> $out:path = ($id:literal, $since:literal);)*) => {
+        #[doc = concat!("Typed callers and dispatcher for ", stringify!($m), ".")]
+        pub mod $m {
             use crate::ffi::STATUS_UNIMPLEMENTED;
             use crate::rpc::{CallError, Encoded, Method, Packet};
             /// Stable wire interface ID.
-            pub const ID: u32 = $interface;
+            pub const ID: u32 = $iface;
             /// Current interface revision.
-            pub const REVISION: u32 = $revision;
-            $(#[doc = concat!("Typed caller for ", stringify!($method), ".")] pub const $constant: Method<$input, $output> = Method::new(ID, $id, $since);)*
+            pub const REVISION: u32 = $rev;
+            $(#[doc = concat!("Typed caller for ", stringify!($f), ".")] pub const $c: Method<$in, $out> = Method::new(ID, $id, $since);)*
             /// Implement the methods offered by this peer.
             pub trait Handler<C, A>: Sync {
-                $(#[doc = concat!("Handle ", stringify!($method), ".")]
-                fn $method<'a>(&'a self, _context: &'a C, _request: Packet<$input, A>) -> impl std::future::Future<Output = Result<Packet<$output, A>, CallError>> + Send + 'a { async { Err(STATUS_UNIMPLEMENTED.into()) } })*
+                $(#[doc = concat!("Handle ", stringify!($f), ".")]
+                fn $f<'a>(&'a self, _c: &'a C, _r: Packet<$in, A>) -> impl std::future::Future<Output = Result<Packet<$out, A>, CallError>> + Send + 'a { async { Err(STATUS_UNIMPLEMENTED.into()) } })*
             }
             /// Dispatch a request routed to this interface.
-            pub async fn dispatch<C, A>(handler: &impl Handler<C, A>, context: &C, revision: u32, method: u32, encoding: u32, request: Encoded<A>) -> Result<Encoded<A>, CallError> {
-                match method {
-                    $($id if revision >= $since => handler.$method(context, request.decode(encoding)?).await?.encode(encoding),)*
+            pub async fn dispatch<C, A>(h: &impl Handler<C, A>, c: &C, rev: u32, m: u32, enc: u32, req: Encoded<A>) -> Result<Encoded<A>, CallError> {
+                match m {
+                    $($id if rev >= $since => h.$f(c, req.decode(enc)?).await?.encode(enc),)*
                     _ => Err(STATUS_UNIMPLEMENTED.into()),
                 }
             }
         }
     };
 }
-
 pub(crate) use service;

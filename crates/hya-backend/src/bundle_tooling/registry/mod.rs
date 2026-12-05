@@ -110,7 +110,7 @@ pub(crate) async fn stage_native_replacement(
         version,
         artifact,
     };
-    let require_official = installed.trust_tier == hya_bundle::TrustTier::Official
+    let require_official = installed.trust_tier == crate::bundle::TrustTier::Official
         || bundle.registry.is_official()
         || bundle.manifest.trust_tier == "official";
     let (bytes, provenance) = if bundle.artifact.is_some() {
@@ -137,7 +137,7 @@ pub(crate) async fn stage_native_replacement(
     std::fs::write(path, bytes)?;
     let public = crate::bundle_tooling::admin::inspect_installable(path)?;
     let replacement = &public.prepared.bundles()[0];
-    hya_tool_loader::check_bundle_v3_compatibility(replacement)?;
+    crate::tool_loader::check_bundle_v3_compatibility(replacement)?;
     check_replacement_prerequisites(
         &replacement.identity().id,
         &replacement.identity().version,
@@ -163,8 +163,8 @@ fn check_replacement_prerequisites(
     }
     let existing_requires: std::collections::BTreeSet<String> =
         if installed_versions.is_none() && !installed_prepared_bytes.is_empty() {
-            let digest = hya_bundle::validation::digest_bytes(installed_prepared_bytes);
-            hya_bundle::PreparedCatalog::decode(installed_prepared_bytes, &digest)
+            let digest = crate::bundle::validation::digest_bytes(installed_prepared_bytes);
+            crate::bundle::PreparedCatalog::decode(installed_prepared_bytes, &digest)
                 .ok()
                 .and_then(|catalog| catalog.bundles().first().map(|b| b.requires().to_vec()))
                 .unwrap_or_default()

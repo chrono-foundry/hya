@@ -375,8 +375,8 @@ fn documented_samples_parse_and_validate() -> anyhow::Result<()> {
 /// compatibility and cost overrides.
 #[test]
 fn models_schema_covers_provider_wire_fields() -> anyhow::Result<()> {
-    use hya_provider::registry::{MaxTokensField, ReasoningField};
-    let compat = hya_provider::ModelCompat {
+    use hya_backend::provider::registry::{MaxTokensField, ReasoningField};
+    let compat = hya_backend::provider::ModelCompat {
         reasoning_field: Some(ReasoningField::ReasoningContent),
         require_reasoning_replay: Some(true),
         max_tokens_field: Some(MaxTokensField::MaxTokens),
@@ -384,7 +384,7 @@ fn models_schema_covers_provider_wire_fields() -> anyhow::Result<()> {
         supports_developer_role: Some(false),
         headers: [("X-Example".into(), "sample".into())].into(),
     };
-    let cost = hya_provider::ModelCost {
+    let cost = hya_backend::provider::ModelCost {
         input: 1.0,
         output: 2.0,
         cache_read: Some(0.5),

@@ -1,9 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use hya_domain::{Event, SessionId};
+use crate::tool_loader::{Conduit, Slab};
+use hya_native_v3_wire::domain::{Event, SessionId};
 use hya_native_v3_wire::{ffi::*, rpc::Packet, wire::stream::HookObservation};
-use hya_tool_loader::{Conduit, Slab};
 use serde::Serialize;
 
 use crate::app::native_v3::LazyLoaded;

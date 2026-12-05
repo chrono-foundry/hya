@@ -1,8 +1,8 @@
 //! Admit a prompt into a session another turn may hold.
 use agent_client_protocol::Result;
 use futures::{StreamExt, stream::BoxStream};
+use hya_api::sdk::Sdk;
 use hya_api::v2 as pb;
-use hya_sdk::Sdk;
 use std::{collections::HashSet, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -14,7 +14,8 @@ use super::api;
 pub(super) const BUSY_BACKOFF_MS: [u64; 10] =
     [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000];
 
-pub(super) type Live<'a> = BoxStream<'a, std::result::Result<pb::StreamFrame, hya_sdk::SdkError>>;
+pub(super) type Live<'a> =
+    BoxStream<'a, std::result::Result<pb::StreamFrame, hya_api::sdk::SdkError>>;
 
 /// Admit `kind` as the session's next turn. The server has no prompt queue:
 /// while another turn holds the session (another client's, or a resident
@@ -44,7 +45,7 @@ pub(super) async fn admit<'a>(
             }
             match sdk.create_turn(session, kind.clone()).await {
                 Ok(turn) => return Ok(Some(turn)),
-                Err(hya_sdk::SdkError::Api { code, .. }) if code == "session_busy" => {}
+                Err(hya_api::sdk::SdkError::Api { code, .. }) if code == "session_busy" => {}
                 Err(error) => return Err(api(error)),
             }
             let Some(&ms) = delay else { break };
@@ -178,7 +179,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let sdk = hya_sdk::Sdk::for_local_daemon(&url, "").unwrap();
+        let sdk = hya_api::sdk::Sdk::for_local_daemon(&url, "").unwrap();
         let mut live = sdk.stream_session("lead", 0).await.unwrap();
         let cancel = CancellationToken::new();
         let kind = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {

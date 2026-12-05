@@ -5,18 +5,18 @@
 mod fixture;
 
 use self::fixture::*;
+use crate::engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
+use crate::provider::ProviderRouter;
 use crate::server::{AppState, router, test_support as support};
+use crate::store::SessionStore;
+use crate::tool::{PermissionPlane, PermissionRules};
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use hya_domain::{
+use hya_native_v3_wire::domain::{
     AgentName, FinishCause, FinishReason, MessageId, ModelRef, OwnerRunId, Role, SessionId,
 };
-use hya_engine::{AgentSpec, CreateSession, EventBus, SessionEngine};
-use hya_provider::ProviderRouter;
-use hya_store::SessionStore;
-use hya_tool::{PermissionPlane, PermissionRules};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Barrier;
@@ -222,7 +222,7 @@ async fn restored_turn_has_guidance_and_rejects_a_concurrent_client_turn() {
         SessionEngine::new(
             store.clone(),
             Arc::new(ProviderRouter::new().with(provider.clone())),
-            support::test_runtime(Arc::new(hya_tool::ToolRegistry::default())),
+            support::test_runtime(Arc::new(crate::tool::ToolRegistry::default())),
             permission,
             EventBus::default(),
         )
@@ -240,7 +240,7 @@ async fn restored_turn_has_guidance_and_rejects_a_concurrent_client_turn() {
         .create(CreateSession {
             parent: None,
             project: None,
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
             agent: agent.name.clone(),
             model: agent.model.clone(),
             workdir: workdir.to_string_lossy().into_owned(),
@@ -251,10 +251,10 @@ async fn restored_turn_has_guidance_and_rejects_a_concurrent_client_turn() {
     store
         .append_event(
             busy,
-            &hya_domain::Event::MessageStarted {
+            &hya_native_v3_wire::domain::Event::MessageStarted {
                 session: busy,
                 message: interrupted,
-                role: hya_domain::Role::Assistant,
+                role: hya_native_v3_wire::domain::Role::Assistant,
                 agent: None,
                 model: None,
             },
@@ -262,14 +262,18 @@ async fn restored_turn_has_guidance_and_rejects_a_concurrent_client_turn() {
         .await
         .unwrap();
     store
-        .close_open_turns(busy, hya_domain::FinishCause::Shutdown, "stopping")
+        .close_open_turns(
+            busy,
+            hya_native_v3_wire::domain::FinishCause::Shutdown,
+            "stopping",
+        )
         .await
         .unwrap();
     let session = engine
         .create(CreateSession {
             parent: None,
             project: None,
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
             agent: agent.name.clone(),
             model: agent.model.clone(),
             workdir: workdir.to_string_lossy().into_owned(),
@@ -280,10 +284,10 @@ async fn restored_turn_has_guidance_and_rejects_a_concurrent_client_turn() {
     store
         .append_event(
             session,
-            &hya_domain::Event::MessageStarted {
+            &hya_native_v3_wire::domain::Event::MessageStarted {
                 session,
                 message,
-                role: hya_domain::Role::Assistant,
+                role: hya_native_v3_wire::domain::Role::Assistant,
                 agent: None,
                 model: None,
             },
@@ -291,7 +295,11 @@ async fn restored_turn_has_guidance_and_rejects_a_concurrent_client_turn() {
         .await
         .unwrap();
     store
-        .close_open_turns(session, hya_domain::FinishCause::Shutdown, "stopping")
+        .close_open_turns(
+            session,
+            hya_native_v3_wire::domain::FinishCause::Shutdown,
+            "stopping",
+        )
         .await
         .unwrap();
     let barrier = Arc::new(Barrier::new(2));
@@ -366,7 +374,7 @@ async fn restored_turn_has_guidance_and_rejects_a_concurrent_client_turn() {
         events
             .iter()
             .filter(|event| matches!(&event.event,
-        hya_domain::Event::TextDelta { delta, .. } if delta.contains("Your previous turn was interrupted by a restart.")))
+        hya_native_v3_wire::domain::Event::TextDelta { delta, .. } if delta.contains("Your previous turn was interrupted by a restart.")))
             .count(),
         1
     );

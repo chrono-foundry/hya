@@ -12,8 +12,24 @@
 extern crate self as hya_backend;
 
 pub mod app;
+pub mod bundle;
 pub mod bundle_tooling;
+pub mod bundle_trust;
+pub mod code_mode;
+pub mod core_kernel;
+pub mod engine;
+pub mod plugin;
+pub mod provider;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../hya-e2e/src/provider_test_support.rs"]
+pub(crate) mod provider_test_support;
+pub mod relay_net;
 pub mod server;
+pub mod store;
+pub mod tool;
+pub mod tool_loader;
+pub mod version;
 
 mod acp;
 mod agent_cmd;
@@ -50,10 +66,10 @@ mod update_cmd;
 use std::io::{Read as _, Write as _};
 
 use crate::app::{config, open_store, prepare_driver, resolve_runtime, run_headless_lead};
+use crate::engine::render_transcript;
+use crate::store::SessionStore;
 use anyhow::Context as _;
-use hya_domain::SessionId;
-use hya_engine::render_transcript;
-use hya_store::SessionStore;
+use hya_native_v3_wire::domain::SessionId;
 use tokio_util::sync::CancellationToken;
 
 use cli_args::{
@@ -87,7 +103,7 @@ fn absolute_db(db: String) -> String {
 /// The Hya state root, created if missing. The default database and launcher
 /// log live here. Use a cwd-relative directory when no root can be resolved.
 fn state_dir() -> std::path::PathBuf {
-    let dir = hya_version::paths::state_dir()
+    let dir = crate::version::paths::state_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(".local/state/hya"));
     let _ = std::fs::create_dir_all(&dir);
     dir
@@ -224,13 +240,13 @@ async fn cmd_exec(
 ) -> anyhow::Result<()> {
     let mut signals = StopSignals::install()?;
     if let Some(seconds) = time_budget {
-        hya_tool::deadline::install(std::time::Duration::from_secs(seconds));
+        crate::tool::deadline::install(std::time::Duration::from_secs(seconds));
     }
     let exit_store = store.clone();
     let mut headless =
         start_headless_with_signals(&mut signals, store, flags, existing_session).await?;
     let body_result: anyhow::Result<(
-        anyhow::Result<hya_domain::FinishReason>,
+        anyhow::Result<hya_native_v3_wire::domain::FinishReason>,
         Option<stop_signals::StopSignal>,
     )> = async {
         let engine = headless.built.engine();
@@ -278,9 +294,9 @@ async fn cmd_exec(
                     &exit_store,
                     false,
                     built.drain(if turn.is_err() {
-                        hya_domain::FinishCause::LeaderFailed
+                        hya_native_v3_wire::domain::FinishCause::LeaderFailed
                     } else {
-                        hya_domain::FinishCause::Shutdown
+                        hya_native_v3_wire::domain::FinishCause::Shutdown
                     }),
                 )
                 .await;
@@ -347,7 +363,7 @@ async fn cmd_driver(
     let (report, stop) = headless
         .run(async move |headless| {
             let cancel = CancellationToken::new();
-            let request = hya_tool::host_runtime::DriverRequest {
+            let request = crate::tool::host_runtime::DriverRequest {
                 session: headless.session,
                 agent: Some(headless.agent.name.clone()),
                 model: Some(headless.agent.model.clone()),
@@ -376,7 +392,7 @@ async fn cmd_database_api(
     flags: startup::RunFlags,
 ) -> anyhow::Result<()> {
     let db_path = resolve_default_db(cli.db.as_deref());
-    hya_store::validate_database_arg(&db_path)?;
+    crate::store::validate_database_arg(&db_path)?;
     let command = database.command.as_str();
     if database.read {
         let (cwd, project_roots) = read_scope_roots(&db_path).await?;
@@ -478,14 +494,14 @@ async fn read_scope_store(db: &str) -> anyhow::Result<SessionStore> {
 async fn read_scope_project(
     db: &str,
     cwd: &std::path::Path,
-) -> anyhow::Result<Option<hya_store::Project>> {
+) -> anyhow::Result<Option<crate::store::Project>> {
     if db.is_empty() || !std::path::Path::new(db).try_exists()? {
         return Ok(None);
     }
     let store = SessionStore::connect_read_only(db)
         .await
         .with_context(|| format!("open existing database read-only at {db}"))?;
-    Ok(hya_engine::catalog_scope::resolve_project(&store, cwd).await?)
+    Ok(crate::engine::catalog_scope::resolve_project(&store, cwd).await?)
 }
 
 /// Call a bundle's BundleApi endpoint `api` headlessly on `store` with
@@ -531,7 +547,7 @@ async fn cmd_bundle_api(
                 })
                 .with_context(|| format!("bundle `{bundle}` serves no API endpoint `{api}`"))?;
             let (session, created) = match endpoint.scope {
-                hya_engine::ApiScope::Session => {
+                crate::engine::ApiScope::Session => {
                     let opened = runtime.open_session(session, command).await?;
                     let created = match session {
                         Some(_) => None,
@@ -543,9 +559,9 @@ async fn cmd_bundle_api(
                     };
                     (Some(opened), created)
                 }
-                hya_engine::ApiScope::Global => (None, None),
+                crate::engine::ApiScope::Global => (None, None),
             };
-            let call = hya_engine::BundleApiCall {
+            let call = crate::engine::BundleApiCall {
                 bundle: bundle.to_string(),
                 method: endpoint.method,
                 session,
@@ -569,7 +585,7 @@ async fn cmd_bundle_api(
         stop = signals.recv() => {
             eprintln!("hya: stopping — draining store before exit");
             signals.drain_store_on_exit(&exit_store, true).await;
-            hya_tool::deadline::shutdown_background_jobs().await;
+            crate::tool::deadline::shutdown_background_jobs().await;
             stop_signals::exit_stopped(stop);
         }
     };
@@ -608,7 +624,7 @@ async fn cmd_bundle_api(
     print_api_report(bundle, api, reply.body)
 }
 
-fn finish_driver_report(report: &hya_tool::host_runtime::DriverReport) {
+fn finish_driver_report(report: &crate::tool::host_runtime::DriverReport) {
     print!("{}", report.stdout);
     eprint!("{}", report.stderr);
     let _ = std::io::stdout().flush();
@@ -618,7 +634,7 @@ fn finish_driver_report(report: &hya_tool::host_runtime::DriverReport) {
 }
 
 fn print_api_report(bundle: &str, api: &str, body: serde_json::Value) -> anyhow::Result<()> {
-    let report: hya_tool::host_runtime::DriverReport = serde_json::from_value(body)
+    let report: crate::tool::host_runtime::DriverReport = serde_json::from_value(body)
         .with_context(|| format!("{bundle} {api} replied without stdout/stderr/exit_code"))?;
     finish_driver_report(&report);
     Ok(())
@@ -626,19 +642,19 @@ fn print_api_report(bundle: &str, api: &str, body: serde_json::Value) -> anyhow:
 
 fn print_abi_info(json: bool) -> anyhow::Result<()> {
     let info = serde_json::json!({
-        "hya_version": hya_version::VERSION,
-        "target": hya_version::TARGET,
-        "abi_major": hya_tool_loader::ABI_VERSION_V3,
-        "interfaces": hya_tool_loader::ABI_V3_REVISIONS
+        "hya_version": crate::version::VERSION,
+        "target": crate::version::TARGET,
+        "abi_major": crate::tool_loader::ABI_VERSION_V3,
+        "interfaces": crate::tool_loader::ABI_V3_REVISIONS
             .iter().map(|(name, id, _)| (name, id)).collect::<std::collections::BTreeMap<_, _>>(),
-        "revisions": hya_tool_loader::ABI_V3_REVISIONS
+        "revisions": crate::tool_loader::ABI_V3_REVISIONS
             .iter().map(|(name, _, revision)| (name, revision)).collect::<std::collections::BTreeMap<_, _>>(),
-        "abi_semver": hya_version::ABI_VERSION,
+        "abi_semver": crate::version::ABI_VERSION,
     });
     let ledger: hya_native_v3_wire::lifecycle::Ledger =
         serde_json::from_str(hya_native_v3_wire::lifecycle::LEDGER)
             .context("parse embedded Native ABI v3 lifecycle ledger")?;
-    let host_minor = semver::Version::parse(hya_version::VERSION)?.minor;
+    let host_minor = semver::Version::parse(crate::version::VERSION)?.minor;
     let row = |name: &str,
                id,
                revision,
@@ -866,7 +882,7 @@ async fn run_route(
 
 fn run(mut cli: Cli, runtime: Option<tokio::runtime::Runtime>) -> anyhow::Result<()> {
     if let Some(ref db) = cli.db {
-        hya_store::validate_database_arg(db)?;
+        crate::store::validate_database_arg(db)?;
     }
     if cli.command.is_some() {
         if cli.print.is_some() {
@@ -1316,25 +1332,25 @@ mod tests {
     use super::*;
     use crate::app::{InvocationPolicy, agent_with_model};
     use crate::stop_signals::StopSignal;
-    use hya_domain::{FinishCause, ModelRef};
+    use hya_native_v3_wire::domain::{FinishCause, ModelRef};
     use std::sync::Arc;
 
     struct InterruptProvider(tokio::sync::mpsc::UnboundedSender<SessionId>);
 
     #[async_trait::async_trait]
-    impl hya_provider::Provider for InterruptProvider {
+    impl crate::provider::Provider for InterruptProvider {
         fn id(&self) -> &str {
             "hya"
         }
-        fn capabilities(&self, model: &ModelRef) -> Option<hya_provider::Capabilities> {
-            hya_provider::Provider::capabilities(&hya_provider::DevProvider::new(), model)
+        fn capabilities(&self, model: &ModelRef) -> Option<crate::provider::Capabilities> {
+            crate::provider::Provider::capabilities(&crate::provider::DevProvider::new(), model)
         }
         async fn stream(
             &self,
-            _request: hya_provider::CompletionRequest,
+            _request: crate::provider::CompletionRequest,
             session: SessionId,
-            _message: hya_domain::MessageId,
-        ) -> Result<hya_provider::EventStream, hya_provider::ProviderError> {
+            _message: hya_native_v3_wire::domain::MessageId,
+        ) -> Result<crate::provider::EventStream, crate::provider::ProviderError> {
             let _ = self.0.send(session);
             std::future::pending().await
         }
@@ -1344,7 +1360,8 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     async fn headless_interrupt_drain_preserves_user_cancel_without_restore() {
         let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
-        let router = hya_provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
+        let router =
+            crate::provider::ProviderRouter::new().with(Arc::new(InterruptProvider(entered)));
         let agent = agent_with_model("hya/offline", None);
         let settings = config::EngineSettings::default();
         let mut built = crate::app::build_session_engine(
@@ -1363,28 +1380,28 @@ mod tests {
         .unwrap();
         let engine = built.engine();
         let root = engine
-            .create(hya_engine::CreateSession {
+            .create(crate::engine::CreateSession {
                 parent: None,
                 agent: agent.name.clone(),
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_domain::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await
             .unwrap();
         engine
-            .headless_run_lines(root, hya_tool::host_runtime::HeadlessRunPhase::Start)
+            .headless_run_lines(root, crate::tool::host_runtime::HeadlessRunPhase::Start)
             .await;
         engine.notify_runtime_restored().await.unwrap();
         let child = engine
-            .create(hya_engine::CreateSession {
+            .create(crate::engine::CreateSession {
                 parent: Some(root),
                 agent: agent.name.clone(),
                 model: agent.model.clone(),
                 workdir: agent.workdir.to_string_lossy().into_owned(),
                 project: None,
-                kind: hya_domain::SessionKind::Project,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
             })
             .await
             .unwrap();
@@ -1393,7 +1410,7 @@ mod tests {
             let admitted = engine
                 .admit_turn(
                     session,
-                    hya_tool::host_runtime::TurnStart::Always,
+                    crate::tool::host_runtime::TurnStart::Always,
                     &CancellationToken::new(),
                     async {
                         engine
@@ -1438,7 +1455,7 @@ mod tests {
                 .messages
                 .iter()
                 .rev()
-                .find(|message| message.role == hya_domain::Role::Assistant)
+                .find(|message| message.role == hya_native_v3_wire::domain::Role::Assistant)
                 .unwrap();
             assert_eq!(answer.cause, Some(FinishCause::UserCancel));
         }

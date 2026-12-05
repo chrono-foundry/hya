@@ -29,13 +29,15 @@ fn listing(
 
 #[test]
 fn info_file_formats_declarations_and_rejects_bad_suffix_and_private_format() {
-    let dir =
-        std::env::temp_dir().join(format!("hya-bundle-info-{}", hya_domain::SessionId::new()));
+    let dir = std::env::temp_dir().join(format!(
+        "hya-bundle-info-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
-    let source = hya_bundle::BundleSource::new(
+    let source = crate::bundle::BundleSource::new(
         "decl-demo",
         vec![
-            hya_bundle::SourceFile::new(
+            crate::bundle::SourceFile::new(
                 "bundle.yaml",
                 br#"schema_version: 2
 kind: Bundle
@@ -57,10 +59,10 @@ assets:
 agents: [{ id: decl-lead, role: main, resource_view: { allow: [query, runtime] } }]
 "#,
             ),
-            hya_bundle::SourceFile::new("extensions/runtime.js", b"export default {}".to_vec()),
-            hya_bundle::SourceFile::new("schemas/item.json", br#"{"type":"object"}"#.to_vec()),
-            hya_bundle::SourceFile::new("hooks/permission-approve.json", b"{}".to_vec()),
-            hya_bundle::SourceFile::new("mcp/vecdb.json", br#"{"command":["python3","vecdb.py"]}"#.to_vec()),
+            crate::bundle::SourceFile::new("extensions/runtime.js", b"export default {}".to_vec()),
+            crate::bundle::SourceFile::new("schemas/item.json", br#"{"type":"object"}"#.to_vec()),
+            crate::bundle::SourceFile::new("hooks/permission-approve.json", b"{}".to_vec()),
+            crate::bundle::SourceFile::new("mcp/vecdb.json", br#"{"command":["python3","vecdb.py"]}"#.to_vec()),
         ],
     );
     let pkg = dir.join("decl-demo.hyabundle");

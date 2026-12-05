@@ -9,7 +9,7 @@ use axum::routing::{get, put};
 
 use super::Json;
 use hya_api::v2 as pb;
-use hya_domain::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 
 use crate::app::{AgentModelIdentity, PersistentAgentModelControl};
 use crate::server::ServerState;
@@ -52,7 +52,7 @@ async fn agent_model_body(
     body: Option<&serde_json::Value>,
     field: &str,
     label: &str,
-) -> Result<(hya_engine::TurnBinding, Option<AgentModelIdentity>), V2Error> {
+) -> Result<(crate::engine::TurnBinding, Option<AgentModelIdentity>), V2Error> {
     let body_text = |name: &str| -> Result<String, V2Error> {
         match body.and_then(|value| value.get(name)) {
             None | Some(serde_json::Value::Null) => Ok(String::new()),
@@ -102,14 +102,14 @@ async fn save_agent_model_configuration(
 /// uses: runtime choice > `agents.<id>.reasoning` > authored policy.
 async fn with_agent_effort(
     st: &ServerState,
-    binding: &hya_engine::TurnBinding,
+    binding: &crate::engine::TurnBinding,
     mut row: pb::AgentModelState,
 ) -> Result<pb::AgentModelState, V2Error> {
     let authored = binding
         .agent_catalog()
         .resolve(&row.agent_id)
         .and_then(|definition| definition.model_policy.reasoning.clone())
-        .and_then(|label| hya_provider::ReasoningEffort::parse(&label));
+        .and_then(|label| crate::provider::ReasoningEffort::parse(&label));
     if let Some((effort, source)) = st
         .engine
         .agent_effort(&row.agent_id, authored, Some(binding))
@@ -117,9 +117,9 @@ async fn with_agent_effort(
     {
         row.effort = effort.as_str().to_string();
         row.effort_source = match source {
-            hya_engine::AgentEffortSource::Preference => pb::AgentEffortSource::Preference,
-            hya_engine::AgentEffortSource::Configured => pb::AgentEffortSource::Configured,
-            hya_engine::AgentEffortSource::Authored => pb::AgentEffortSource::Authored,
+            crate::engine::AgentEffortSource::Preference => pb::AgentEffortSource::Preference,
+            crate::engine::AgentEffortSource::Configured => pb::AgentEffortSource::Configured,
+            crate::engine::AgentEffortSource::Authored => pb::AgentEffortSource::Authored,
         } as i32;
     }
     Ok(row)
@@ -143,7 +143,7 @@ async fn model_binding(
     st: &ServerState,
     directory: &str,
     session: Option<SessionId>,
-) -> Result<hya_engine::TurnBinding, V2Error> {
+) -> Result<crate::engine::TurnBinding, V2Error> {
     match session {
         Some(session) => {
             if !st.engine.session_exists(session).await? {
@@ -214,7 +214,7 @@ async fn list_model_effort_preferences(
     }))
 }
 
-fn effort_preference(row: hya_store::ModelEffortPreference) -> pb::ModelEffortPreference {
+fn effort_preference(row: crate::store::ModelEffortPreference) -> pb::ModelEffortPreference {
     pb::ModelEffortPreference {
         provider_id: row.provider_id,
         model_id: row.model_id,
@@ -270,7 +270,7 @@ async fn set_agent_effort(
             ));
         }
     };
-    if !effort.is_empty() && hya_provider::ReasoningEffort::parse(&effort).is_none() {
+    if !effort.is_empty() && crate::provider::ReasoningEffort::parse(&effort).is_none() {
         return Err(V2Error::invalid_argument(format!(
             "unknown thinking effort `{effort}`"
         )));

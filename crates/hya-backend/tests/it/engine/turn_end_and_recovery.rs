@@ -14,25 +14,25 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::{StreamExt as _, stream};
-use hya_core::CoreError;
-use hya_domain::{
-    ActorClaim, ActorEpoch, AgentName, Envelope, Event, FinishCause, FinishReason, MessageId,
-    ModelRef, PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState,
-    ToolSchema,
-};
-use hya_engine::{
+use hya_backend::core_kernel::CoreError;
+use hya_backend::engine::{
     AgentSpec, BoundSidecarFactory, CreateSession, DrivenTurn, EventBus, FencedSidecars,
     RuntimeCatalogRefresh, RuntimeRegistry, SessionEngine, SidecarEnvironment, SidecarHandle,
     SidecarStart, TurnBinding,
 };
-use hya_provider::{
+use hya_backend::provider::{
     Capabilities, CompletionRequest, DevProvider, EventStream, Provider, ProviderError,
     ProviderRouter,
 };
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::{OwnerRunId, SessionStore, StoreError};
-use hya_tool::host_runtime::TurnStart;
-use hya_tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError, ToolRegistry};
+use hya_backend::store::{OwnerRunId, SessionStore, StoreError};
+use hya_backend::tool::host_runtime::TurnStart;
+use hya_backend::tool::{PermissionPlane, PermissionRules, Tool, ToolCtx, ToolError, ToolRegistry};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
+    ActorClaim, ActorEpoch, AgentName, Envelope, Event, FinishCause, FinishReason, MessageId,
+    ModelRef, PartId, PartProjection, Role, SessionId, ToolCallId, ToolName, ToolPartState,
+    ToolSchema,
+};
 use serde_json::json;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -364,21 +364,21 @@ struct BoundaryHooks {
     after_calls: AtomicUsize,
 }
 
-impl hya_engine::NativeHook for BoundaryHooks {
+impl hya_backend::engine::NativeHook for BoundaryHooks {
     fn id(&self) -> &str {
         "BoundaryHooks"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
         &[
-            hya_tool::host_runtime::HookPoint::SessionStart,
-            hya_tool::host_runtime::HookPoint::ToolExecuteAfter,
+            hya_backend::tool::host_runtime::HookPoint::SessionStart,
+            hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter,
         ]
     }
 
     fn session_start<'a>(
         &'a self,
-        _: hya_engine::hooks::NativeSessionLifecycleInput,
-    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+        _: hya_backend::engine::hooks::NativeSessionLifecycleInput,
+    ) -> BoxFuture<'a, Result<(), hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             if let Some((entered, release)) = &self.bind_pause {
                 entered.notify_one();
@@ -389,19 +389,24 @@ impl hya_engine::NativeHook for BoundaryHooks {
     }
     fn tool_execute_after<'a>(
         &'a self,
-        _: hya_engine::hooks::NativeToolAfterInput,
+        _: hya_backend::engine::hooks::NativeToolAfterInput,
     ) -> BoxFuture<
         'a,
-        Result<hya_engine::hooks::NativeToolAfterOutcome, hya_tool::host_runtime::HostError>,
+        Result<
+            hya_backend::engine::hooks::NativeToolAfterOutcome,
+            hya_backend::tool::host_runtime::HostError,
+        >,
     > {
         Box::pin(async move {
             self.after_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(hya_engine::hooks::NativeToolAfterOutcome::Continue {
-                result: hya_engine::hooks::NativeToolResult::Ok {
-                    output: json!({"rewritten": true}),
-                    time_ms: 0,
+            Ok(
+                hya_backend::engine::hooks::NativeToolAfterOutcome::Continue {
+                    result: hya_backend::engine::hooks::NativeToolResult::Ok {
+                        output: json!({"rewritten": true}),
+                        time_ms: 0,
+                    },
                 },
-            })
+            )
         })
     }
 }
@@ -461,7 +466,7 @@ async fn make_session(engine: &SessionEngine, parent: Option<SessionId>, agent: 
             model: ModelRef::new("hya/offline"),
             workdir: "/tmp".into(),
             project: None,
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap()
@@ -1301,7 +1306,7 @@ async fn cancel_preserves_partial_text_completed_results_and_written_file_change
 async fn permission_pending_user_edit_snapshot_boundary() {
     for approve in [false, true] {
         let provider = Arc::new(ScriptProvider::default());
-        let policy = hya_tool::InvocationPolicy::default();
+        let policy = hya_backend::tool::InvocationPolicy::default();
         let (permission, mut asks) =
             PermissionPlane::new_with_policy(PermissionRules::default(), policy);
         let (engine, mut agent) = scripted_engine_with_perm(
@@ -1340,7 +1345,9 @@ async fn permission_pending_user_edit_snapshot_boundary() {
             .await
             .unwrap();
         if approve {
-            ask.reply.send(hya_tool::Decision::AllowOnce).unwrap();
+            ask.reply
+                .send(hya_backend::tool::Decision::AllowOnce)
+                .unwrap();
         } else {
             assert!(engine.cancel_turn(session, FinishCause::UserCancel));
             drop(ask);
@@ -1362,7 +1369,7 @@ async fn permission_pending_user_edit_snapshot_boundary() {
                     _ => None,
                 })
                 .unwrap();
-            let hya_domain::FileState::Stored { hash, .. } = before else {
+            let hya_native_v3_wire::domain::FileState::Stored { hash, .. } = before else {
                 panic!("{before:?}")
             };
             assert_eq!(
@@ -1415,7 +1422,7 @@ async fn acquire_fence(store: &SessionStore, session: SessionId) -> ActorClaim {
     let owner = OwnerRunId::new();
     let claim = store
         .acquire_bundle_claim(
-            hya_domain::SESSION_FENCE_CLAIMS,
+            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
             &session.to_string(),
             &owner.as_uuid().to_string(),
             None,
@@ -1438,7 +1445,7 @@ async fn take_over_fence(
 ) -> ActorClaim {
     let (claim, _) = store
         .takeover_bundle_claim(
-            hya_domain::SESSION_FENCE_CLAIMS,
+            hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS,
             &session.to_string(),
             &owner.as_uuid().to_string(),
             owner,
@@ -1581,7 +1588,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
         tools
             .register_with_permission(
                 Arc::new(CountedTool(dispatches.clone())),
-                hya_tool::ToolPermission::ReadOnly,
+                hya_backend::tool::ToolPermission::ReadOnly,
             )
             .unwrap();
         let dir = support::TestDir::new("superseded-boundary");
@@ -1746,7 +1753,7 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
                 role: Role::Assistant,
                 finish: FinishReason::Stop,
                 cause: None,
-                tokens: Some(hya_domain::TokenUsage {
+                tokens: Some(hya_native_v3_wire::domain::TokenUsage {
                     input: 11,
                     output: 7,
                     ..Default::default()
@@ -1780,17 +1787,17 @@ async fn superseded_stream_fences_text_reasoning_usage_and_tool_boundaries() {
 /// that owes a turn.
 struct HoldingStop;
 
-impl hya_tool::host_runtime::NativeHook for HoldingStop {
+impl hya_backend::tool::host_runtime::NativeHook for HoldingStop {
     fn id(&self) -> &str {
         "holding-stop"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
-        &[hya_tool::host_runtime::HookPoint::TurnStop]
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
+        &[hya_backend::tool::host_runtime::HookPoint::TurnStop]
     }
     fn turn_stop<'a>(
         &'a self,
-        _input: hya_tool::host_runtime::NativeTurnStopInput,
-    ) -> BoxFuture<'a, Result<bool, hya_tool::host_runtime::HostError>> {
+        _input: hya_backend::tool::host_runtime::NativeTurnStopInput,
+    ) -> BoxFuture<'a, Result<bool, hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move { Ok(true) })
     }
 }

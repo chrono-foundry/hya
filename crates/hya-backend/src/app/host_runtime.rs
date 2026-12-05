@@ -1,34 +1,34 @@
-//! App-layer [`hya_tool::host_runtime::HostRuntime`] implementation injected into
+//! App-layer [`crate::tool::host_runtime::HostRuntime`] implementation injected into
 //! ABI v2 native bundles (`hya/coding-extras`, `hya/hashline`, `hya/goal`, `hya/loop`, etc.).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
-use futures::StreamExt as _;
-use hya_bundle::{Bundle, PreparedAgent};
-use hya_core::CoreError;
-use hya_domain::{
-    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
-    MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
-    SessionId, SessionKind, TokenUsage,
-};
-use hya_engine::{
+use crate::bundle::{Bundle, PreparedAgent};
+use crate::core_kernel::CoreError;
+use crate::engine::{
     AgentSpec, BundleApiCall, BundleApiError, CategoryRegistry, CreateSession, DrivenTurn,
     DrivenTurnAdmission, DrivenTurnEnd, ExplicitModelRoute, ExplicitModelRouteCandidate,
     ExplicitTurnRoute, FencedSidecars, HookChain, SessionEngine, SidecarEnvironment as _,
     StoreHostAdapter, TurnBinding, apply_agent_model_preference, resolve_configured_agent_model,
 };
-use hya_provider::{CompletionRequest, EventStream, ProviderRouter, ReasoningEffort};
-use hya_store::SessionStore;
-use hya_tool::AgentDef;
-use hya_tool::host_runtime::{
+use crate::provider::{CompletionRequest, EventStream, ProviderRouter, ReasoningEffort};
+use crate::store::SessionStore;
+use crate::tool::AgentDef;
+use crate::tool::host_runtime::{
     AgentCallOptions, AppendBatch, AppendedBatch, BundleApiInvocation, BundleApiResult,
     BundleClaimLease, BundleClaimRequest, BundleStateEntry, HostError, HostRuntime,
     ModelCallRequest, ModelCallResponse, ModelCatalogEntry, ModelCatalogSnapshot, ModelRouteEntry,
     ModelStreamChunk, ModelToolCall, NativeDriver, ResolvedModelRoute, ResolvedModelRouteCandidate,
     ScopeCatalogSnapshot, SessionSummaryMeta, TurnAdmission, TurnOutcome, TurnSpawnRequest,
     TurnStart, TurnStartRequest, TurnStatus,
+};
+use futures::StreamExt as _;
+use hya_native_v3_wire::domain::{
+    ActorClaim, AgentName, Envelope, Event, EventSeq, FinishCause, FinishReason, Message,
+    MessageId, ModelRef, OwnerRunId, PartProjection, ProjectChanges, ProjectId, Projection, Role,
+    SessionId, SessionKind, TokenUsage,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -91,7 +91,7 @@ impl AppHostRuntime {
     #[cfg(unix)]
     pub(crate) fn with_governor(
         mut self,
-        policy: hya_engine::StreamGovernorPolicy,
+        policy: crate::engine::StreamGovernorPolicy,
         override_: bool,
     ) -> Self {
         self.governor = crate::app::native_v3::governor::Control::new(policy, override_);
@@ -179,7 +179,10 @@ impl AppHostRuntime {
         }
     }
 
-    fn pin_service_projection(&self, session: SessionId) -> Option<hya_store::ProjectionPinGuard> {
+    fn pin_service_projection(
+        &self,
+        session: SessionId,
+    ) -> Option<crate::store::ProjectionPinGuard> {
         self.engine()
             .ok()
             .filter(|engine| engine.has_active_service_work(session))
@@ -369,7 +372,7 @@ impl AppHostRuntime {
                     .session
                     .messages
                     .last()
-                    .filter(|message| message.role == hya_domain::Role::User)
+                    .filter(|message| message.role == hya_native_v3_wire::domain::Role::User)
                     .map(|message| message.id)
             };
             let admission_error: Arc<std::sync::Mutex<Option<HostError>>> = Arc::default();
@@ -437,13 +440,13 @@ impl AppHostRuntime {
                 }
                 DrivenTurnEnd::SidecarLost => {
                     return Err(HostError::Unavailable(
-                        hya_tool::host_runtime::SIDECAR_LOST.into(),
+                        crate::tool::host_runtime::SIDECAR_LOST.into(),
                     ));
                 }
                 DrivenTurnEnd::SidecarLostStopFailed(stop_error) => {
                     return Err(HostError::Unavailable(format!(
                         "{}; sidecar did not stop: {stop_error}",
-                        hya_tool::host_runtime::SIDECAR_LOST
+                        crate::tool::host_runtime::SIDECAR_LOST
                     )));
                 }
                 DrivenTurnEnd::Finished(_) => {}
@@ -481,7 +484,14 @@ impl AppHostRuntime {
         caller: Option<&AgentName>,
         agent: &AgentName,
         route: Option<&ResolvedModelRoute>,
-    ) -> Result<(AgentSpec, Arc<[AgentDef]>, hya_engine::AgentResourcePolicy), HostError> {
+    ) -> Result<
+        (
+            AgentSpec,
+            Arc<[AgentDef]>,
+            crate::engine::AgentResourcePolicy,
+        ),
+        HostError,
+    > {
         let definition = match caller {
             Some(caller) => binding
                 .resolve_agent_run(caller.as_str(), agent.as_str())
@@ -600,7 +610,7 @@ fn map_core_error(error: CoreError) -> HostError {
         CoreError::Invalid(msg) => HostError::InvalidInput(msg),
         CoreError::Store(err) => HostError::Storage(err.to_string()),
         CoreError::TurnAlreadyActive { .. } => HostError::Unavailable(error.to_string()),
-        CoreError::Tool(error) if matches!(&*error, hya_tool::ToolError::Overloaded(_)) => {
+        CoreError::Tool(error) if matches!(&*error, crate::tool::ToolError::Overloaded(_)) => {
             HostError::Unavailable(error.to_string())
         }
         other => HostError::Internal(other.to_string()),
@@ -611,7 +621,7 @@ fn map_core_error(error: CoreError) -> HostError {
 /// [`HostError::StaleClaim`].
 fn map_turn_error(error: CoreError) -> HostError {
     match error {
-        CoreError::Store(hya_store::StoreError::StaleBundleClaim { .. }) => {
+        CoreError::Store(crate::store::StoreError::StaleBundleClaim { .. }) => {
             HostError::StaleClaim(error.to_string())
         }
         other => map_core_error(other),
@@ -657,7 +667,7 @@ fn declared_hook_chain(
         .resolve_agent(stable_agent_id)
         .is_some_and(|agent| agent.origin.bundle_id() == owner);
     let selected = binding.bundle_hooks_for_agent(if active_is_owner {
-        hya_engine::MAIN_AGENT_ID
+        crate::engine::MAIN_AGENT_ID
     } else {
         stable_agent_id
     });
@@ -1351,7 +1361,7 @@ impl HostRuntime for AppHostRuntime {
         })
     }
 
-    fn drain_cause(&self) -> Option<hya_domain::FinishCause> {
+    fn drain_cause(&self) -> Option<hya_native_v3_wire::domain::FinishCause> {
         self.engine().ok()?.drain_cause()
     }
 
@@ -1562,7 +1572,7 @@ impl HostRuntime for AppHostRuntime {
                 .bundles()
                 .iter()
                 .find(|bundle| bundle.identity().id == id)
-                .map(|bundle| hya_bundle::without_binary_payloads(bundle)))
+                .map(|bundle| crate::bundle::without_binary_payloads(bundle)))
         })
     }
 
@@ -1655,14 +1665,14 @@ impl HostRuntime for AppHostRuntime {
                 };
                 // Only these directories can contribute repository catalog assets.
                 let roots = binding.trusted_skill_roots().unwrap_or_default();
-                let trusted_workdir = hya_engine::catalog_scope::trusted_workdir(
+                let trusted_workdir = crate::engine::catalog_scope::trusted_workdir(
                     &workdir,
                     binding.scope().roots(),
                     roots,
                 )
                 .then_some(workdir.as_path());
                 let project_roots =
-                    hya_engine::catalog_scope::inert_catalog_dirs(trusted_workdir, roots)
+                    crate::engine::catalog_scope::inert_catalog_dirs(trusted_workdir, roots)
                         .into_iter()
                         .map(Path::to_path_buf)
                         .collect();
@@ -1671,7 +1681,7 @@ impl HostRuntime for AppHostRuntime {
                     .bundles()
                     .iter()
                     .filter(|bundle| !bundle.agents().is_empty() || !bundle.extensions().is_empty())
-                    .map(|bundle| hya_bundle::without_binary_payloads(bundle))
+                    .map(|bundle| crate::bundle::without_binary_payloads(bundle))
                     .collect();
                 let base_fingerprint = engine
                     .runtime_semantic_fingerprint_v1(&binding)
@@ -1783,8 +1793,8 @@ impl HostRuntime for AppHostRuntime {
 
     fn authorize_permission<'a>(
         &'a self,
-        action: hya_tool::Action,
-        resource: hya_tool::Resource,
+        action: crate::tool::Action,
+        resource: crate::tool::Resource,
         tool: Option<&'a str>,
         read_only: bool,
     ) -> BoxFuture<'a, Result<(), HostError>> {
@@ -1793,13 +1803,13 @@ impl HostRuntime for AppHostRuntime {
             self.on_host(async move {
                 let engine = self.engine()?;
                 let fallback = if read_only {
-                    hya_tool::Mode::Allow
+                    crate::tool::Mode::Allow
                 } else {
-                    hya_tool::Mode::Ask
+                    crate::tool::Mode::Ask
                 };
-                let invocation = tool.map(|name| hya_tool::Invocation::tool(name, fallback));
+                let invocation = tool.map(|name| crate::tool::Invocation::tool(name, fallback));
                 let binding = match &resource {
-                    hya_tool::Resource::Path(path) => Some(
+                    crate::tool::Resource::Path(path) => Some(
                         engine
                             .bind_root_runtime(Path::new(path))
                             .await
@@ -1872,14 +1882,14 @@ impl HostRuntime for AppHostRuntime {
 }
 
 /// The session fence `lease` holds, when it is a claim on a session id in
-/// [`hya_domain::SESSION_FENCE_CLAIMS`].
+/// [`hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS`].
 fn lease_fence(lease: &BundleClaimLease) -> Option<ActorClaim> {
-    if lease.bundle != hya_domain::SESSION_FENCE_CLAIMS {
+    if lease.bundle != hya_native_v3_wire::domain::SESSION_FENCE_CLAIMS {
         return None;
     }
     Some(ActorClaim {
         actor_id: lease.resource_key.parse().ok()?,
-        epoch: hya_domain::ActorEpoch::from_storage(lease.epoch),
+        epoch: hya_native_v3_wire::domain::ActorEpoch::from_storage(lease.epoch),
         owner_run_id: serde_json::from_value(Value::String(lease.owner_id.clone())).ok()?,
     })
 }
@@ -1926,11 +1936,11 @@ impl AppHostRuntime {
 }
 
 #[cfg(unix)]
-impl hya_tool_loader::PreparedApi for AppHostRuntime {
+impl crate::tool_loader::PreparedApi for AppHostRuntime {
     fn invoke<'a>(
         &'a self,
         call: BundleApiInvocation,
-    ) -> BoxFuture<'a, Result<hya_tool_loader::PreparedApiReply, HostError>> {
+    ) -> BoxFuture<'a, Result<crate::tool_loader::PreparedApiReply, HostError>> {
         Box::pin(self.invoke_api_with_offers(call))
     }
 }
@@ -1939,8 +1949,8 @@ impl hya_tool_loader::PreparedApi for AppHostRuntime {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_engine::{AgentCatalog, EventBus, RuntimeRegistry};
-    use hya_tool::{PermissionPlane, PermissionRules, ToolRegistry};
+    use crate::engine::{AgentCatalog, EventBus, RuntimeRegistry};
+    use crate::tool::{PermissionPlane, PermissionRules, ToolRegistry};
 
     #[tokio::test]
     async fn global_config_reads_toml_and_suppresses_ambient_config_in_pure_mode() {
@@ -1983,7 +1993,7 @@ mod tests {
                         ToolRegistry::default().snapshot(),
                         Arc::new(
                             AgentCatalog::new(Arc::new(
-                                hya_bundle::BundleCatalog::from_prepared(&[]).unwrap(),
+                                crate::bundle::BundleCatalog::from_prepared(&[]).unwrap(),
                             ))
                             .unwrap(),
                         ),
@@ -2009,14 +2019,14 @@ mod tests {
     }
     #[tokio::test]
     async fn catalog_reads_omit_native_payloads() {
-        let prepared = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
+        let prepared = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
             "native",
             vec![
-                hya_bundle::SourceFile::new(
+                crate::bundle::SourceFile::new(
                     "bundle.yaml",
                     "kind: Bundle\nschema_version: 2\nidentity: { id: test/native, version: 1.0.0, publisher: test }\nruntime: { kind: native, abi_version: 3, library: native/library.so }\n",
                 ),
-                hya_bundle::SourceFile::new("native/library.so", vec![0x7f, b'E', b'L', b'F']),
+                crate::bundle::SourceFile::new("native/library.so", vec![0x7f, b'E', b'L', b'F']),
             ],
         ))
         .unwrap();
@@ -2035,7 +2045,7 @@ mod tests {
             PathBuf::new(),
             Arc::clone(&router),
             AgentSpec {
-                name: AgentName::new(hya_engine::BARE_AGENT_ID),
+                name: AgentName::new(crate::engine::BARE_AGENT_ID),
                 model: ModelRef::new("offline/echo"),
                 workdir: workdir.clone(),
                 system_prompt: String::new(),
@@ -2043,7 +2053,7 @@ mod tests {
             },
             Arc::new(CategoryRegistry::default()),
         ));
-        let catalog = hya_bundle::BundleCatalog::from_verified_catalogs(&[&prepared]).unwrap();
+        let catalog = crate::bundle::BundleCatalog::from_verified_catalogs(&[&prepared]).unwrap();
         let engine = Arc::new(SessionEngine::new(
             store,
             router,
@@ -2070,7 +2080,7 @@ mod tests {
 
     #[tokio::test]
     async fn detached_model_handoffs_use_background_stream_capacity() {
-        use hya_provider_test_support::{FakeProvider, FakeStep};
+        use crate::provider_test_support::{FakeProvider, FakeStep};
 
         let store = SessionStore::connect_memory().await.unwrap();
         let router = Arc::new(
@@ -2079,7 +2089,7 @@ mod tests {
             )]))),
         );
         let agent = AgentSpec {
-            name: AgentName::new(hya_engine::BARE_AGENT_ID),
+            name: AgentName::new(crate::engine::BARE_AGENT_ID),
             model: ModelRef::new("fake"),
             workdir: ".".into(),
             system_prompt: String::new(),
@@ -2093,7 +2103,7 @@ mod tests {
             agent,
             Arc::new(CategoryRegistry::default()),
         );
-        let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
+        let catalog = crate::bundle::BundleCatalog::from_prepared(&[]).unwrap();
         let engine = Arc::new(SessionEngine::new(
             store,
             router,

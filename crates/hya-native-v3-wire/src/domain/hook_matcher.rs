@@ -101,22 +101,14 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
     while ti < t.len() {
         if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            mark = ti;
-            pi += 1;
+            (star, mark, pi) = (Some(pi), ti, pi + 1);
         } else if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
+            (pi, ti) = (pi + 1, ti + 1);
         } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ti = mark;
+            (pi, mark, ti) = (s + 1, mark + 1, mark + 1);
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
+    p[pi..].iter().all(|&b| b == b'*')
 }

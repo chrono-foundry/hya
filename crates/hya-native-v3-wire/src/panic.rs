@@ -6,29 +6,29 @@ use std::task::Poll;
 
 /// Run a boundary operation and reduce an unwind payload to a wire diagnostic.
 pub fn contain<T>(bundle_id: &str, f: impl FnOnce() -> T) -> Result<T, String> {
-    catch_unwind(AssertUnwindSafe(f)).map_err(|panic| {
-        let payload = panic
+    catch_unwind(AssertUnwindSafe(f)).map_err(|p| {
+        let s = p
             .downcast_ref::<&str>()
             .copied()
-            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .or_else(|| p.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("non-string panic payload");
-        let message = format!("panic in bundle {bundle_id}: {payload}");
-        if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
-            std::mem::forget(nested);
+        let msg = format!("panic in bundle {bundle_id}: {s}");
+        if let Err(n) = catch_unwind(AssertUnwindSafe(|| drop(p))) {
+            std::mem::forget(n);
         }
-        message
+        msg
     })
 }
 
-/// Contain unwinds during both polling and destruction of a dispatched future.
+/// Contain unwinds during polling and destruction of a dispatched future.
 pub async fn contain_future<F: Future>(bundle_id: &str, future: F) -> Result<F::Output, String> {
-    let mut future = Box::pin(future);
-    let result = poll_fn(|cx| match contain(bundle_id, || future.as_mut().poll(cx)) {
+    let mut fut = Box::pin(future);
+    let res = poll_fn(|cx| match contain(bundle_id, || fut.as_mut().poll(cx)) {
         Ok(Poll::Pending) => Poll::Pending,
-        Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
-        Err(message) => Poll::Ready(Err(message)),
+        Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
+        Err(m) => Poll::Ready(Err(m)),
     })
     .await;
-    let cleanup = contain(bundle_id, || drop(future));
-    result.and_then(|value| cleanup.map(|()| value))
+    let cleanup = contain(bundle_id, || drop(fut));
+    res.and_then(|v| cleanup.map(|()| v))
 }

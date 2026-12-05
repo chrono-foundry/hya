@@ -1,22 +1,22 @@
 //! E6 measures event hub fan-out with one subscriber per session.
 
 use super::*;
-use hya_domain::{AgentName, Event, MessageId, ModelRef, PartId};
-use hya_engine::{AgentCatalog, AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
-use hya_provider::ProviderRouter;
-use hya_tool::{PermissionPlane, PermissionRules};
+use crate::engine::{AgentCatalog, AgentSpec, EventBus, RuntimeRegistry, SessionEngine};
+use crate::provider::ProviderRouter;
+use crate::tool::{PermissionPlane, PermissionRules};
+use hya_native_v3_wire::domain::{AgentName, Event, MessageId, ModelRef, PartId};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 async fn state() -> crate::server::AppState {
-    let catalog = hya_bundle::BundleCatalog::from_prepared(&[]).unwrap();
+    let catalog = crate::bundle::BundleCatalog::from_prepared(&[]).unwrap();
     let runtime = RuntimeRegistry::from_snapshot(
-        hya_tool::ToolRegistry::default().snapshot(),
+        crate::tool::ToolRegistry::default().snapshot(),
         Arc::new(AgentCatalog::new(Arc::new(catalog)).unwrap()),
     );
     let (permission, _asks) = PermissionPlane::new(PermissionRules::default());
     let engine = SessionEngine::new(
-        hya_store::SessionStore::connect_memory().await.unwrap(),
+        crate::store::SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new()),
         Arc::new(runtime),
         permission,
@@ -90,16 +90,18 @@ async fn hub_cost_per_event() {
                     }
                 }
                 let session = sessions[(i as usize) % subscribers];
-                st.engine.bus().publish(hya_domain::Envelope {
-                    seq: hya_domain::EventSeq(0),
-                    ts_millis: 0,
-                    event: Event::TextDelta {
-                        session,
-                        message,
-                        part,
-                        delta: " tok".into(),
-                    },
-                });
+                st.engine
+                    .bus()
+                    .publish(hya_native_v3_wire::domain::Envelope {
+                        seq: hya_native_v3_wire::domain::EventSeq(0),
+                        ts_millis: 0,
+                        event: Event::TextDelta {
+                            session,
+                            message,
+                            part,
+                            delta: " tok".into(),
+                        },
+                    });
             }
             while delivered.load(Ordering::Relaxed) < events && resyncs.load(Ordering::Relaxed) == 0
             {

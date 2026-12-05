@@ -1,4 +1,4 @@
-//! An isolated Rust executor with terminal-once C wrappers.
+//! Isolated Rust executor with terminal-once C ABI v3 wrappers.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -25,17 +25,9 @@ pub type Dispatch = dyn for<'call> Fn(Request<'call>) -> Pin<Box<dyn Future<Outp
 /// Callback for a batch of retired bundle-owned handles.
 pub type HandleRelease = dyn Fn(&[Handle]) + Send + Sync;
 
-macro_rules! rt_structs {
-    ($($(#[$m:meta])* $name:ident { $($f:ident : $t:ty),* $(,)? };)*) => {$(
-        #[doc = concat!("Runtime type `", stringify!($name), "`.")]
-        $(#[$m])*
-        pub struct $name { $(#[doc = concat!("Field `", stringify!($f), "`.")] pub $f: $t,)* }
-    )*};
-}
-
-rt_structs! {
+pub_struct! {
     Config { concurrency: Concurrency, bootstrap_encoding: u32, dispatch: Box<Dispatch> };
-    #[derive(Debug)] Response { code: StatusCode, message: String, payload: Vec<u8>, attachments: Vec<AttachmentData>, detail: Vec<u8> };
+    #[derive(Debug, Default)] Response { code: StatusCode, message: String, payload: Vec<u8>, attachments: Vec<AttachmentData>, detail: Vec<u8> };
     #[derive(Clone, Copy)] Context { encoding: u32, deadline_mono_ns: u64, budget_ns: u64, context_token: Handle };
     #[derive(Debug)] AttachmentData { media: u32, bytes: Vec<u8> };
     Callbacks { conduit_notify: Box<dyn Fn(Handle, u32) + Send + Sync>, release_handles: Box<HandleRelease>, transfer_response_slabs: bool };
@@ -46,42 +38,39 @@ impl Response {
     pub fn status(code: StatusCode) -> Self {
         Self {
             code,
-            message: String::new(),
-            payload: Vec::new(),
-            attachments: Vec::new(),
-            detail: Vec::new(),
+            ..Self::default()
         }
     }
     /// Produce an OK response.
     pub fn ok(payload: Vec<u8>) -> Self {
         Self {
+            code: STATUS_OK,
             payload,
-            ..Self::status(STATUS_OK)
+            ..Self::default()
         }
     }
     fn internal(message: String) -> Self {
         Self {
+            code: STATUS_INTERNAL,
             message,
-            ..Self::status(STATUS_INTERNAL)
+            ..Self::default()
         }
     }
 }
-
 impl From<Result<Encoded<AttachmentData>, CallError>> for Response {
     fn from(r: Result<Encoded<AttachmentData>, CallError>) -> Self {
         match r {
             Ok(p) => Self {
+                code: STATUS_OK,
+                payload: p.message,
                 attachments: p.attachments,
-                ..Self::ok(p.message)
+                ..Self::default()
             },
-            Err(CallError {
-                code,
-                message,
-                detail,
-            }) => Self {
-                message,
-                detail,
-                ..Self::status(code)
+            Err(e) => Self {
+                code: e.code,
+                message: e.message,
+                detail: e.detail,
+                ..Self::default()
             },
         }
     }
@@ -102,7 +91,6 @@ impl From<Response> for Result<Encoded<AttachmentData>, CallError> {
         }
     }
 }
-
 impl crate::conversion::CodecAttachment for AttachmentData {
     fn owned(media: u32, bytes: Vec<u8>) -> Self {
         Self { media, bytes }
@@ -165,15 +153,14 @@ impl Request<'_> {
             .send_frame(b.items.get(), &b.packet.message, &b.packet.attachments)
             .await?)
     }
-
     async fn send_frame(
         &mut self,
-        count: u64,
-        payload: &[u8],
-        attachments: &[AttachmentData],
+        n: u64,
+        data: &[u8],
+        atts: &[AttachmentData],
     ) -> Result<(), StatusCode> {
-        let frame = self.call.callback.frame.ok_or(STATUS_FAILED_PRECONDITION)?;
-        if count == 0 {
+        let frame = self.call.cb.frame.ok_or(STATUS_FAILED_PRECONDITION)?;
+        if n == 0 {
             return Err(STATUS_INVALID_ARGUMENT);
         }
         loop {
@@ -181,34 +168,25 @@ impl Request<'_> {
             if self.call.cancel.is_cancelled() {
                 return Err(STATUS_CANCELLED);
             }
-            let ready = matches!(frame, FrameCallback::Legacy(_)) || {
+            let ok = matches!(frame, FrameCb::Legacy(_)) || {
                 let mut c = lock(&self.call.credit);
-                c.checked_sub(count).is_some_and(|left| {
-                    *c = left;
+                c.checked_sub(n).is_some_and(|l| {
+                    *c = l;
                     true
                 })
             };
-            if ready {
-                let desc = borrowed_attachments(attachments);
-                let table = Attachments {
-                    ptr: desc.as_ptr(),
-                    len: desc.len(),
-                };
+            if ok {
+                let desc = borrowed_atts(atts);
+                let (u, id, b, t) = (
+                    self.call.cb.user,
+                    self.call.id,
+                    bytes(data),
+                    att_table(&desc),
+                );
                 unsafe {
                     match frame {
-                        FrameCallback::Legacy(cb) => cb(
-                            self.call.callback.user,
-                            self.call.id,
-                            bytes(payload),
-                            &table,
-                        ),
-                        FrameCallback::Counted(cb) => cb(
-                            self.call.callback.user,
-                            self.call.id,
-                            bytes(payload),
-                            &table,
-                            count,
-                        ),
+                        FrameCb::Legacy(f) => f(u, id, b, &t),
+                        FrameCb::Counted(f) => f(u, id, b, &t, n),
                     }
                 }
                 return Ok(());
@@ -216,74 +194,69 @@ impl Request<'_> {
             tokio::select! { _ = changed => {}, _ = self.cancelled() => return Err(STATUS_CANCELLED) }
         }
     }
-
     /// Issue a unary reverse RPC with the originating deadline and scope.
-    pub async fn call_host(&self, interface: u32, method: u32, payload: Vec<u8>) -> Response {
-        unsafe {
-            self.host
-                .call(self.context, interface, method, payload)
-                .await
-        }
+    pub async fn call_host(&self, iface: u32, method: u32, payload: Vec<u8>) -> Response {
+        unsafe { self.host.call(self.context, iface, method, payload).await }
     }
     /// Issue an encoded reverse RPC with record-local attachments.
     pub async fn call_host_encoded(
         &self,
-        interface: u32,
+        iface: u32,
         method: u32,
-        packet: Encoded<AttachmentData>,
+        pkt: Encoded<AttachmentData>,
     ) -> Response {
         unsafe {
             self.host
-                .call_packet(self.context, interface, method, packet)
+                .call_packet(self.context, iface, method, pkt)
                 .await
         }
     }
     /// Issue a generated host method with the originating deadline and scope.
     pub async fn call_host_typed<I: WireMessage, O: WireMessage>(
         &self,
-        method: Method<I, O>,
+        m: Method<I, O>,
         req: Packet<I, AttachmentData>,
     ) -> Result<Packet<O, AttachmentData>, CallError> {
-        method
-            .call(self.context.encoding, req, |id, p| async move {
-                self.call_host_encoded(id.interface, id.method, p)
-                    .await
-                    .into()
-            })
-            .await
+        m.call(self.context.encoding, req, |id, p| async move {
+            self.call_host_encoded(id.interface, id.method, p)
+                .await
+                .into()
+        })
+        .await
     }
     /// Issue a typed counted reverse call.
     pub async fn call_host_counted<I: WireMessage, O: WireMessage, F: WireMessage>(
         &self,
-        method: Method<I, O>,
+        m: Method<I, O>,
         req: Packet<I, AttachmentData>,
-        initial_credits: NonZeroU64,
+        init: NonZeroU64,
         mut on_frame: impl FnMut(FrameBatch<F, AttachmentData>) -> u64,
     ) -> Result<Packet<O, AttachmentData>, CallError> {
         let counted = self.host.counted.ok_or(STATUS_UNIMPLEMENTED)?;
-        let (send, mut frames) = mpsc::unbounded_channel();
-        let (mut pending, terminal) = unsafe {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let enc = self.context.encoding;
+        let pkt = req.encode(enc)?;
+        let (mut guard, done) = unsafe {
             self.host.start_call(
                 self.context,
-                method.id.interface,
-                method.id.method,
-                req.encode(self.context.encoding)?,
-                Some((counted, send)),
+                m.id.interface,
+                m.id.method,
+                pkt,
+                Some((counted, tx)),
             )
         }?;
-        let grant = |n| match unsafe { (counted.grant)(self.host.ctx, pending.token, n) } {
+        let grant = |n| match unsafe { (counted.1)(self.host.ctx, guard.2, n) } {
             STATUS_OK | STATUS_NOT_FOUND | STATUS_CANCELLED => Ok(()),
             code => Err(CallError::from(code)),
         };
-        grant(initial_credits.get())?;
-        while let Some(frame) = frames.recv().await {
-            let extra = on_frame(frame?.decode(self.context.encoding)?);
+        grant(init.get())?;
+        while let Some(f) = rx.recv().await {
+            let extra = on_frame(f?.decode(enc)?);
             if extra != 0 {
                 grant(extra)?;
             }
         }
-        Result::<Encoded<AttachmentData>, CallError>::from(pending.reply(terminal).await)?
-            .decode(self.context.encoding)
+        Result::<Encoded<AttachmentData>, CallError>::from(guard.reply(done).await)?.decode(enc)
     }
 }
 
@@ -295,15 +268,8 @@ pub struct Host {
     cancel: Option<CancelFn>,
     release: Option<ReleaseBatchBufFn>,
     alloc: Option<AllocBatchBufFn>,
-    counted: Option<CountedHost>,
+    counted: Option<(InvokeFn, GrantFn, CancelCallFn)>,
     bundle_id: &'static str,
-}
-
-#[derive(Clone, Copy)]
-struct CountedHost {
-    invoke: InvokeFn,
-    grant: GrantFn,
-    cancel: CancelCallFn,
 }
 unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
@@ -335,19 +301,18 @@ impl Host {
         pkt: Encoded<AttachmentData>,
     ) -> Response {
         match unsafe { self.start_call(ctx, iface, method, pkt, None) } {
-            Ok((mut p, rx)) => p.reply(rx).await,
-            Err(code) => Response::status(code),
+            Ok((mut g, rx)) => g.reply(rx).await,
+            Err(c) => Response::status(c),
         }
     }
-
     unsafe fn start_call(
         self,
-        ctx: Context,
+        c: Context,
         iface: u32,
         method: u32,
-        packet: Encoded<AttachmentData>,
-        stream: Option<(CountedHost, ReverseFrames)>,
-    ) -> Result<(ReverseCancel, oneshot::Receiver<Response>), StatusCode> {
+        pkt: Encoded<AttachmentData>,
+        stream: Option<((InvokeFn, GrantFn, CancelCallFn), ReverseFrames)>,
+    ) -> Result<(CancelGuard, oneshot::Receiver<Response>), StatusCode> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         #[allow(deprecated)]
         let id = NEXT
@@ -355,65 +320,43 @@ impl Host {
             .map_err(|_| STATUS_RESOURCE_EXHAUSTED)?;
         let (send, rx) = oneshot::channel();
         let (counted, frames) = stream.unzip();
-        let descriptors = borrowed_attachments(&packet.attachments);
+        let desc = borrowed_atts(&pkt.attachments);
         let req = Box::new(Reverse {
             id,
             host: self,
-            packet,
-            descriptors,
+            pkt,
+            desc,
             send,
             frames,
         });
-        let header = CallHeader {
+        let hdr = CallHeader {
             struct_size: CALL_HEADER_V3_0_SIZE as u32,
             call_id: id,
             interface_id: iface,
             method_id: method,
-            encoding: ctx.encoding,
-            deadline_mono_ns: ctx.deadline_mono_ns,
-            budget_ns: ctx.budget_ns,
-            context_token: ctx.context_token,
-            request: bytes(&req.packet.message),
-            attachments: Attachments {
-                ptr: req.descriptors.as_ptr(),
-                len: req.descriptors.len(),
-            },
+            encoding: c.encoding,
+            deadline_mono_ns: c.deadline_mono_ns,
+            budget_ns: c.budget_ns,
+            context_token: c.context_token,
+            request: bytes(&req.pkt.message),
+            attachments: att_table(&req.desc),
         };
         let user = Box::into_raw(req).cast();
-        let mut pending = ReverseCancel {
-            host: self,
-            cancel: self.cancel,
-            token: 0,
-        };
+        let mut g = CancelGuard(self, self.cancel, 0);
         unsafe {
-            if let Some(c) = counted {
-                pending.token = id;
-                pending.cancel = Some(c.cancel);
-                (c.invoke)(
-                    self.ctx,
-                    &header,
-                    reverse_complete,
-                    user,
-                    Some(reverse_frame),
-                );
+            if let Some((inv, _, cxl)) = counted {
+                (g.1, g.2) = (Some(cxl), id);
+                inv(self.ctx, &hdr, reverse_complete, user, Some(reverse_frame));
             } else {
-                (self.call)(
-                    self.ctx,
-                    &header,
-                    reverse_complete,
-                    user,
-                    None,
-                    &mut pending.token,
-                );
+                (self.call)(self.ctx, &hdr, reverse_complete, user, None, &mut g.2);
             }
         }
-        Ok((pending, rx))
+        Ok((g, rx))
     }
-
     fn log_panic(self, msg: &str, log: Option<LogFn>) {
-        if let Some(log) = log {
+        if let Some(f) = log {
             unsafe {
-                log(
+                f(
                     self.ctx,
                     LOG_ERROR,
                     bytes(b"hya.native.v3"),
@@ -429,38 +372,26 @@ type ReverseFrames = mpsc::UnboundedSender<Result<FrameBatch<Vec<u8>, Attachment
 struct Reverse {
     id: u64,
     host: Host,
-    packet: Encoded<AttachmentData>,
-    descriptors: Vec<Attachment>,
+    pkt: Encoded<AttachmentData>,
+    desc: Vec<Attachment>,
     send: oneshot::Sender<Response>,
     frames: Option<ReverseFrames>,
 }
-struct ReverseCancel {
-    host: Host,
-    cancel: Option<CancelFn>,
-    token: Cancel,
-}
-
-impl ReverseCancel {
+struct CancelGuard(Host, Option<CancelFn>, Cancel);
+impl CancelGuard {
     async fn reply(&mut self, rx: oneshot::Receiver<Response>) -> Response {
         let r = rx
             .await
             .unwrap_or_else(|_| Response::status(STATUS_INTERNAL));
-        self.token = 0;
+        self.2 = 0;
         r
     }
 }
-impl Drop for ReverseCancel {
+impl Drop for CancelGuard {
     fn drop(&mut self) {
-        if let Some(cancel) = self.cancel.filter(|_| self.token != 0) {
-            unsafe { cancel(self.host.ctx, self.token) };
+        if let Some(c) = self.1.filter(|_| self.2 != 0) {
+            unsafe { c(self.0.ctx, self.2) };
         }
-    }
-}
-
-unsafe fn recv_opt_atts(atts: *const Attachments, host: Host) -> Option<Vec<AttachmentData>> {
-    unsafe {
-        atts.as_ref()
-            .map_or(Some(Vec::new()), |t| receive_attachments(*t, host))
     }
 }
 
@@ -471,56 +402,55 @@ unsafe extern "C" fn reverse_frame(
     atts: *const Attachments,
     items: u64,
 ) {
-    let req = unsafe { &*user.cast::<Reverse>() };
-    if let Some(frames) = &req.frames {
-        let batch = contain(req.host.bundle_id, || {
-            match (
-                unsafe { slice(frame.ptr, frame.len) },
-                unsafe { recv_opt_atts(atts, req.host) },
-                NonZeroU64::new(items),
-            ) {
-                (Some(msg), Some(attachments), Some(items)) if id == req.id => Ok(FrameBatch {
-                    items,
-                    packet: Packet {
-                        message: msg.to_vec(),
-                        attachments,
-                    },
-                }),
-                _ => Err(STATUS_DATA_LOSS.into()),
-            }
+    let r = unsafe { &*user.cast::<Reverse>() };
+    let Some(tx) = &r.frames else { return };
+    let batch = contain(r.host.bundle_id, || unsafe {
+        match (
+            slice(frame.ptr, frame.len),
+            recv_opt_atts(atts, r.host),
+            NonZeroU64::new(items),
+        ) {
+            (Some(m), Some(attachments), Some(items)) if id == r.id => Ok(FrameBatch {
+                items,
+                packet: Packet {
+                    message: m.to_vec(),
+                    attachments,
+                },
+            }),
+            _ => Err(STATUS_DATA_LOSS.into()),
+        }
+    })
+    .unwrap_or_else(|message| {
+        Err(CallError {
+            code: STATUS_INTERNAL,
+            message,
+            detail: Vec::new(),
         })
-        .unwrap_or_else(|message| {
-            Err(CallError {
-                code: STATUS_INTERNAL,
-                message,
-                detail: Vec::new(),
-            })
-        });
-        let _ = contain(req.host.bundle_id, || frames.send(batch));
-    }
+    });
+    let _ = contain(r.host.bundle_id, || tx.send(batch));
 }
 
 unsafe extern "C" fn reverse_complete(
     user: *mut c_void,
     id: u64,
-    status: *const Status,
+    st: *const Status,
     resp: Bytes,
     atts: *const Attachments,
 ) {
-    let req = unsafe { Box::from_raw(user.cast::<Reverse>()) };
-    let result = contain(req.host.bundle_id, || {
+    let r = unsafe { Box::from_raw(user.cast::<Reverse>()) };
+    let res = contain(r.host.bundle_id, || unsafe {
         match (
-            unsafe { status.as_ref() },
-            unsafe { slice(resp.ptr, resp.len) },
-            unsafe { recv_opt_atts(atts, req.host) },
+            st.as_ref(),
+            slice(resp.ptr, resp.len),
+            recv_opt_atts(atts, r.host),
         ) {
-            (Some(s), Some(payload), Some(attachments)) if id == req.id => Response {
+            (Some(s), Some(p), Some(attachments)) if id == r.id => Response {
                 code: s.code,
-                message: unsafe { slice(s.message.ptr, s.message.len) }
+                message: slice(s.message.ptr, s.message.len)
                     .map_or_else(String::new, |b| String::from_utf8_lossy(b).into_owned()),
-                payload: payload.to_vec(),
+                payload: p.to_vec(),
                 attachments,
-                detail: unsafe { slice(s.detail.ptr, s.detail.len) }
+                detail: slice(s.detail.ptr, s.detail.len)
                     .unwrap_or_default()
                     .to_vec(),
             },
@@ -528,13 +458,13 @@ unsafe extern "C" fn reverse_complete(
         }
     })
     .unwrap_or_else(Response::internal);
-    let _ = contain(req.host.bundle_id, || {
-        let _ = req.send.send(result);
+    let _ = contain(r.host.bundle_id, || {
+        let _ = r.send.send(res);
     });
 }
 
 #[derive(Clone, Copy)]
-enum FrameCallback {
+enum FrameCb {
     Legacy(FrameFn),
     Counted(FrameBatchFn),
 }
@@ -542,35 +472,25 @@ enum FrameCallback {
 struct Callback {
     user: *mut c_void,
     complete: CompleteFn,
-    frame: Option<FrameCallback>,
+    frame: Option<FrameCb>,
 }
 unsafe impl Send for Callback {}
 unsafe impl Sync for Callback {}
 
 impl Callback {
-    fn complete(self, id: u64, response: Response, host: Option<Host>) {
-        let mut desc = borrowed_attachments(&response.attachments);
-        if let Some(host) = host.filter(|h| h.alloc.is_some() && h.release.is_some())
-            && let Some(alloc) = host.alloc
-        {
-            for (i, d) in response
+    fn complete(self, id: u64, resp: Response, host: Option<Host>) {
+        let mut desc = borrowed_atts(&resp.attachments);
+        if let Some((h, alloc)) = host.and_then(|h| h.release.and(h.alloc).map(|a| (h, a))) {
+            for (i, d) in resp
                 .attachments
                 .iter()
                 .enumerate()
                 .filter(|(_, d)| !d.bytes.is_empty())
             {
                 let (mut slab_id, mut out) = (0, ptr::null_mut());
-                let code = unsafe { alloc(host.ctx, d.bytes.len(), &mut slab_id, &mut out) };
+                let code = unsafe { alloc(h.ctx, d.bytes.len(), &mut slab_id, &mut out) };
                 if code != STATUS_OK {
-                    unsafe {
-                        release_slabs(
-                            Attachments {
-                                ptr: desc.as_ptr(),
-                                len: desc.len(),
-                            },
-                            host,
-                        )
-                    };
+                    unsafe { release_slabs(att_table(&desc), h) };
                     return self.complete(id, Response::status(code), None);
                 }
                 unsafe { ptr::copy_nonoverlapping(d.bytes.as_ptr(), out, d.bytes.len()) };
@@ -585,22 +505,19 @@ impl Callback {
                 };
             }
         }
-        let status = Status {
-            code: response.code,
-            message: bytes(response.message.as_bytes()),
-            detail: bytes(&response.detail),
+        let st = Status {
+            code: resp.code,
+            message: bytes(resp.message.as_bytes()),
+            detail: bytes(&resp.detail),
         };
-        let table = Attachments {
-            ptr: desc.as_ptr(),
-            len: desc.len(),
-        };
-        unsafe { (self.complete)(self.user, id, &status, bytes(&response.payload), &table) };
+        let tbl = att_table(&desc);
+        unsafe { (self.complete)(self.user, id, &st, bytes(&resp.payload), &tbl) };
     }
 }
 
 struct Call {
     id: u64,
-    callback: Callback,
+    cb: Callback,
     credit: Mutex<u64>,
     cancel: CancellationToken,
     changed: Notify,
@@ -618,12 +535,12 @@ struct Bundle {
 /// # Safety
 /// The caller must follow the entry contract for the two table pointers.
 pub unsafe fn enter(
-    bundle_id: &'static str,
+    id: &'static str,
     host: *const HostTable,
-    output: *mut BundleTable,
-    configure: impl FnOnce() -> Config,
+    out: *mut BundleTable,
+    cfg: impl FnOnce() -> Config,
 ) -> StatusCode {
-    unsafe { enter_managed(bundle_id, host, output, || (configure(), None)) }
+    unsafe { enter_managed(id, host, out, || (cfg(), None)) }
 }
 
 /// Build a bundle generation with optional SDK lifecycle callbacks.
@@ -646,20 +563,14 @@ pub unsafe fn enter_managed(
     let Some(call_host) = (unsafe { (*host).call }) else {
         return STATUS_FAILED_PRECONDITION;
     };
+    let hsz = unsafe { (*host).struct_size } as usize;
+    let osz = unsafe { (*output).struct_size } as usize;
     let log = unsafe { (*host).log };
-    let counted = ((unsafe { (*host).struct_size } as usize)
-        >= core::mem::offset_of!(HostTable, cancel_call) + size_of::<Option<CancelCallFn>>())
-    .then(
-        || match unsafe { ((*host).invoke, (*host).grant, (*host).cancel_call) } {
-            (Some(invoke), Some(grant), Some(cancel)) => Some(CountedHost {
-                invoke,
-                grant,
-                cancel,
-            }),
-            _ => None,
-        },
-    )
-    .flatten();
+    let has_cnt =
+        hsz >= core::mem::offset_of!(HostTable, cancel_call) + size_of::<Option<CancelCallFn>>();
+    let counted = has_cnt
+        .then(|| unsafe { ((*host).invoke, (*host).grant, (*host).cancel_call) })
+        .and_then(|(i, g, c)| i.zip(g).zip(c).map(|((i, g), c)| (i, g, c)));
     let host = Host {
         counted,
         ctx: unsafe { (*host).ctx },
@@ -672,33 +583,33 @@ pub unsafe fn enter_managed(
     let res = contain(bundle_id, || {
         let (cfg, callbacks) = configure();
         let managed = callbacks.is_some();
-        let workers = if cfg.concurrency == Concurrency::Concurrent {
+        let w = if cfg.concurrency == Concurrency::Concurrent {
             2
         } else {
             1
         };
-        let runtime = Builder::new_multi_thread()
+        let rt = Builder::new_multi_thread()
             .enable_all()
-            .worker_threads(workers)
-            .max_blocking_threads(workers)
+            .worker_threads(w)
+            .max_blocking_threads(w)
             .thread_name(format!("hya-v3:{bundle_id}"))
             .build()
             .map_err(|e| format!("start executor for {bundle_id}: {e}"))?;
-        let bundle = Box::new(Bundle {
+        let b = Box::new(Bundle {
             host,
             log,
-            runtime: Some(runtime),
+            runtime: Some(rt),
             active: Arc::default(),
             dispatch: Some(cfg.dispatch.into()),
             callbacks,
         });
-        let size = (unsafe { (*output).struct_size } as usize).min(size_of::<BundleTable>());
+        let size = osz.min(size_of::<BundleTable>());
         let slot = size_of::<Option<FinishFn>>();
         let written = BUNDLE_TABLE_V3_0_SIZE + (size - BUNDLE_TABLE_V3_0_SIZE) / slot * slot;
-        let table = BundleTable {
+        let tbl = BundleTable {
             abi_major: ABI_MAJOR,
             struct_size: size as u32,
-            ctx: Box::into_raw(bundle).cast(),
+            ctx: Box::into_raw(b).cast(),
             bootstrap_encoding: cfg.bootstrap_encoding,
             call: Some(call),
             cancel: Some(cancel),
@@ -710,85 +621,31 @@ pub unsafe fn enter_managed(
             cancel_call: Some(cancel),
         };
         unsafe {
-            ptr::copy_nonoverlapping((&raw const table).cast::<u8>(), output.cast(), written)
-        };
+            ptr::copy_nonoverlapping((&raw const tbl).cast::<u8>(), output.cast(), written);
+        }
         Ok(())
     })
     .and_then(|r| r);
     match res {
         Ok(()) => STATUS_OK,
-        Err(msg) => {
-            host.log_panic(&msg, log);
+        Err(m) => {
+            host.log_panic(&m, log);
             STATUS_INTERNAL
         }
     }
 }
 
-struct BorrowedHeader(CallHeader);
-unsafe impl Send for BorrowedHeader {}
-impl BorrowedHeader {
-    unsafe fn receive(self, host: Host, call: &Call) -> Option<Request<'_>> {
-        let h = self.0;
-        let attachments = unsafe { receive_attachments(h.attachments, host) }?;
-        let payload = unsafe { slice(h.request.ptr, h.request.len) }?.to_vec();
-        Some(Request {
-            interface: h.interface_id,
-            method: h.method_id,
-            context: Context {
-                encoding: h.encoding,
-                deadline_mono_ns: h.deadline_mono_ns,
-                budget_ns: h.budget_ns,
-                context_token: h.context_token,
-            },
-            payload,
-            attachments,
-            host,
-            call,
-        })
-    }
-}
-
-unsafe extern "C" fn call(
-    ctx: *mut c_void,
-    header: *const CallHeader,
-    complete: CompleteFn,
-    user: *mut c_void,
-    frame: Option<FrameFn>,
-    out_cancel: *mut Cancel,
-) {
-    unsafe {
-        admit(
-            ctx,
-            header,
-            Callback {
-                user,
-                complete,
-                frame: frame.map(FrameCallback::Legacy),
-            },
-            out_cancel,
-        )
+macro_rules! c_admit_fn {
+    ($name:ident, $fty:ty, $var:ident $(, $out:ident : *mut Cancel)?) => {
+        unsafe extern "C" fn $name(ctx: *mut c_void, h: *const CallHeader, complete: CompleteFn, user: *mut c_void, f: Option<$fty> $(, $out: *mut Cancel)?) {
+            let mut _null = ptr::null_mut();
+            $(_null = $out;)?
+            unsafe { admit(ctx, h, Callback { user, complete, frame: f.map(FrameCb::$var) }, _null) };
+        }
     };
 }
-unsafe extern "C" fn invoke(
-    ctx: *mut c_void,
-    header: *const CallHeader,
-    complete: CompleteFn,
-    user: *mut c_void,
-    frame: Option<FrameBatchFn>,
-) {
-    unsafe {
-        admit(
-            ctx,
-            header,
-            Callback {
-                user,
-                complete,
-                frame: frame.map(FrameCallback::Counted),
-            },
-            ptr::null_mut(),
-        )
-    };
-}
+c_admit_fn!(call, FrameFn, Legacy, out_cancel: *mut Cancel);
+c_admit_fn!(invoke, FrameBatchFn, Counted);
 
 unsafe fn admit(
     ctx: *mut c_void,
@@ -796,68 +653,94 @@ unsafe fn admit(
     cb: Callback,
     out_cancel: *mut Cancel,
 ) {
-    let bundle = unsafe { &*ctx.cast::<Bundle>() };
-    if !out_cancel.is_null() {
-        unsafe { out_cancel.write(0) };
-    }
-    if header.is_null() || (unsafe { (*header).struct_size } as usize) < CALL_HEADER_V3_0_SIZE {
-        return cb.complete(0, Response::status(STATUS_INVALID_ARGUMENT), None);
-    }
-    let header = unsafe { header.read() };
-    let id = header.call_id;
-    let res = contain(bundle.host.bundle_id, || {
-        let (Some(dispatch), Some(runtime)) = (&bundle.dispatch, &bundle.runtime) else {
-            return Err(Response::status(STATUS_FAILED_PRECONDITION));
-        };
-        let call = Arc::new(Call {
-            id,
-            callback: cb,
-            credit: Mutex::default(),
-            cancel: CancellationToken::new(),
-            changed: Notify::new(),
-        });
-        {
-            let mut active = lock(&bundle.active);
+    unsafe {
+        let b = &*ctx.cast::<Bundle>();
+        if !out_cancel.is_null() {
+            out_cancel.write(0);
+        }
+        if header.is_null() || ((*header).struct_size as usize) < CALL_HEADER_V3_0_SIZE {
+            return cb.complete(0, Response::status(STATUS_INVALID_ARGUMENT), None);
+        }
+        let h = header.read();
+        let id = h.call_id;
+        let mut slabs = Some(SlabGuard(h.attachments, b.host));
+        let res = contain(b.host.bundle_id, || {
+            let (Some(disp), Some(rt)) = (&b.dispatch, &b.runtime) else {
+                return Err(Response::status(STATUS_FAILED_PRECONDITION));
+            };
             if id == 0 {
                 return Err(Response::status(STATUS_INVALID_ARGUMENT));
             }
-            if active.contains_key(&id) {
-                return Err(Response::status(STATUS_ALREADY_EXISTS));
+            let call = Arc::new(Call {
+                id,
+                cb,
+                credit: Mutex::default(),
+                cancel: CancellationToken::new(),
+                changed: Notify::new(),
+            });
+            {
+                let mut act = lock(&b.active);
+                if act.contains_key(&id) {
+                    return Err(Response::status(STATUS_ALREADY_EXISTS));
+                }
+                act.insert(id, Arc::clone(&call));
             }
-            active.insert(id, Arc::clone(&call));
-        }
-        if !out_cancel.is_null() {
-            unsafe { out_cancel.write(id) };
-        }
-        let (header, host, active, dispatch) = (
-            BorrowedHeader(header),
-            bundle.host,
-            Arc::clone(&bundle.active),
-            Arc::clone(dispatch),
-        );
-        let transfer = bundle
-            .callbacks
-            .as_ref()
-            .is_some_and(|c| c.transfer_response_slabs);
-        runtime.spawn(async move {
-            let work = async {
-                match unsafe { header.receive(host, &call) } {
-                    Some(req) => dispatch(req).await,
-                    None => Response::status(STATUS_INVALID_ARGUMENT),
+            if !out_cancel.is_null() {
+                out_cancel.write(id);
+            }
+            let (attachments, payload) = match (
+                copy_atts(h.attachments),
+                slice(h.request.ptr, h.request.len),
+            ) {
+                (Some(a), Some(r)) => (a, r.to_vec()),
+                _ => {
+                    lock(&b.active).remove(&id);
+                    return Err(Response::status(STATUS_INVALID_ARGUMENT));
                 }
             };
-            let resp = contain_future(host.bundle_id, work)
-                .await
-                .unwrap_or_else(Response::internal);
-            lock(&active).remove(&id);
-            cb.complete(id, resp, transfer.then_some(host));
-        });
-        Ok(())
-    })
-    .unwrap_or_else(|m| Err(Response::internal(m)));
-    if let Err(resp) = res {
-        unsafe { release_slabs(header.attachments, bundle.host) };
-        cb.complete(id, resp, None);
+            // Release incoming host slabs before spawning or completing.
+            drop(slabs.take());
+            let context = Context {
+                encoding: h.encoding,
+                deadline_mono_ns: h.deadline_mono_ns,
+                budget_ns: h.budget_ns,
+                context_token: h.context_token,
+            };
+            let (host, active, disp, transfer) = (
+                b.host,
+                Arc::clone(&b.active),
+                Arc::clone(disp),
+                b.callbacks
+                    .as_ref()
+                    .is_some_and(|c| c.transfer_response_slabs),
+            );
+            rt.spawn(async move {
+                let work = async {
+                    let req = Request {
+                        interface: h.interface_id,
+                        method: h.method_id,
+                        context,
+                        payload,
+                        attachments,
+                        host,
+                        call: &call,
+                    };
+                    disp(req).await
+                };
+                let resp = contain_future(host.bundle_id, work)
+                    .await
+                    .unwrap_or_else(Response::internal);
+                lock(&active).remove(&id);
+                cb.complete(id, resp, transfer.then_some(host));
+            });
+            Ok(())
+        })
+        .unwrap_or_else(|m| Err(Response::internal(m)));
+        // On early return or panic, release incoming slabs before invoking `complete`.
+        drop(slabs);
+        if let Err(resp) = res {
+            cb.complete(id, resp, None);
+        }
     }
 }
 
@@ -869,7 +752,6 @@ macro_rules! c_bundle_cb {
         }
     };
 }
-
 c_bundle_cb!(cancel(id: u64) -> () = (); |b| { if let Some(c) = lock(&b.active).get(&id) { c.cancel.cancel(); } });
 c_bundle_cb!(conduit_notify(id: Handle, edge: u32) -> () = (); |b| { if let Some(cb) = &b.callbacks { (cb.conduit_notify)(id, edge); } });
 c_bundle_cb!(release_handles(ids: *const Handle, len: usize) -> () = (); |b| { if let (Some(cb), Some(ids)) = (&b.callbacks, unsafe { slice(ids, len) }) { (cb.release_handles)(ids); } });
@@ -877,7 +759,7 @@ c_bundle_cb!(grant(id: u64, count: u64) -> StatusCode = STATUS_INTERNAL; |b| {
     let active = lock(&b.active);
     let Some(call) = active.get(&id) else { return STATUS_NOT_FOUND; };
     if call.cancel.is_cancelled() { return STATUS_CANCELLED; }
-    if !matches!(call.callback.frame, Some(FrameCallback::Counted(_))) { return STATUS_FAILED_PRECONDITION; }
+    if !matches!(call.cb.frame, Some(FrameCb::Counted(_))) { return STATUS_FAILED_PRECONDITION; }
     let mut c = lock(&call.credit);
     let Some(total) = c.checked_add(count) else { return STATUS_OUT_OF_RANGE; };
     *c = total;
@@ -886,20 +768,26 @@ c_bundle_cb!(grant(id: u64, count: u64) -> StatusCode = STATUS_INTERNAL; |b| {
 });
 
 unsafe extern "C" fn finish(ctx: *mut c_void) -> StatusCode {
-    let bundle = unsafe { &mut *ctx.cast::<Bundle>() };
-    contain(bundle.host.bundle_id, || {
-        if !lock(&bundle.active).is_empty() {
+    let b = unsafe { &mut *ctx.cast::<Bundle>() };
+    contain(b.host.bundle_id, || {
+        if !lock(&b.active).is_empty() {
             return STATUS_FAILED_PRECONDITION;
         }
-        drop(bundle.runtime.take());
-        drop(bundle.dispatch.take());
+        drop(b.runtime.take());
+        drop(b.dispatch.take());
         drop(unsafe { Box::from_raw(ctx.cast::<Bundle>()) });
         STATUS_OK
     })
     .unwrap_or(STATUS_INTERNAL)
 }
 
-fn borrowed_attachments(atts: &[AttachmentData]) -> Vec<Attachment> {
+struct SlabGuard(Attachments, Host);
+impl Drop for SlabGuard {
+    fn drop(&mut self) {
+        unsafe { release_slabs(self.0, self.1) };
+    }
+}
+fn borrowed_atts(atts: &[AttachmentData]) -> Vec<Attachment> {
     atts.iter()
         .map(|d| Attachment {
             kind: ATTACHMENT_BORROWED,
@@ -909,14 +797,13 @@ fn borrowed_attachments(atts: &[AttachmentData]) -> Vec<Attachment> {
         })
         .collect()
 }
-unsafe fn receive_attachments(atts: Attachments, host: Host) -> Option<Vec<AttachmentData>> {
-    struct Release(Attachments, Host);
-    impl Drop for Release {
-        fn drop(&mut self) {
-            unsafe { release_slabs(self.0, self.1) };
-        }
+fn att_table(d: &[Attachment]) -> Attachments {
+    Attachments {
+        ptr: d.as_ptr(),
+        len: d.len(),
     }
-    let _r = Release(atts, host);
+}
+unsafe fn copy_atts(atts: Attachments) -> Option<Vec<AttachmentData>> {
     unsafe { slice(atts.ptr, atts.len) }?
         .iter()
         .map(|i| {
@@ -931,12 +818,23 @@ unsafe fn receive_attachments(atts: Attachments, host: Host) -> Option<Vec<Attac
         })
         .collect()
 }
+unsafe fn recv_opt_atts(atts: *const Attachments, host: Host) -> Option<Vec<AttachmentData>> {
+    unsafe {
+        atts.as_ref().map_or(Some(Vec::new()), |t| {
+            let _g = SlabGuard(*t, host);
+            copy_atts(*t)
+        })
+    }
+}
 unsafe fn release_slabs(atts: Attachments, host: Host) {
-    if let Some(release) = host.release
-        && let Some(items) = unsafe { slice(atts.ptr, atts.len) }
-    {
-        for item in items.iter().filter(|i| i.kind == ATTACHMENT_SLAB) {
-            unsafe { release(host.ctx, item.slab_id) };
+    unsafe {
+        if let Some(rel) = host.release
+            && let Some(items) = slice(atts.ptr, atts.len)
+        {
+            items
+                .iter()
+                .filter(|i| i.kind == ATTACHMENT_SLAB)
+                .for_each(|i| rel(host.ctx, i.slab_id));
         }
     }
 }
@@ -945,10 +843,10 @@ const EMPTY: Bytes = Bytes {
     ptr: ptr::null(),
     len: 0,
 };
-fn bytes(data: &[u8]) -> Bytes {
+fn bytes(d: &[u8]) -> Bytes {
     Bytes {
-        ptr: data.as_ptr(),
-        len: data.len(),
+        ptr: d.as_ptr(),
+        len: d.len(),
     }
 }
 unsafe fn slice<'a, T>(p: *const T, len: usize) -> Option<&'a [T]> {

@@ -4,15 +4,15 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use hya_core::kernel::request::{
+use crate::core_kernel::kernel::request::{
     AttachmentData, RenderedTranscriptCache, projection_to_messages, request_with_messages,
 };
-use hya_domain::{
+use crate::provider::router::CompletionRequestView;
+use crate::store::TranscriptChange;
+use hya_native_v3_wire::domain::{
     AgentName, Envelope, Event, EventSeq, MessageId, ModelRef, PartId, Projection, Role, SessionId,
     ToolSchema,
 };
-use hya_provider::router::CompletionRequestView;
-use hya_store::TranscriptChange;
 
 use crate::test_alloc::REQUESTED as BYTES;
 

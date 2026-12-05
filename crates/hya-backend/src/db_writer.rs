@@ -5,7 +5,7 @@ use crate::db_lock::{self, Discovery};
 /// How a writing command reaches its database.
 pub(crate) enum Writer {
     /// An opened store already holding ownership (or an in-memory store).
-    Direct(hya_store::SessionStore),
+    Direct(crate::store::SessionStore),
     /// A live server owns the database: go through it.
     Server(Discovery),
 }
@@ -28,7 +28,7 @@ pub(crate) async fn claim_or_memory(db: &str, command: &str) -> anyhow::Result<W
 }
 
 fn claim_with(
-    opened: Result<hya_store::SessionStore, crate::app::RuntimeStoreOpenError>,
+    opened: Result<crate::store::SessionStore, crate::app::RuntimeStoreOpenError>,
     db: &str,
     command: &str,
 ) -> anyhow::Result<Writer> {

@@ -3,8 +3,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use hya_core::CoreError;
-use hya_engine::{SessionEngine, StreamGovernorPolicy};
+use crate::core_kernel::CoreError;
+use crate::engine::{SessionEngine, StreamGovernorPolicy};
+use crate::tool_loader::Attachment;
+#[cfg(test)]
+use crate::tool_loader::{CallOptions, LoadedV3};
 #[cfg(test)]
 use hya_native_v3_wire::{dispatch::bundle::service, rpc::Encoded, wire::bundle as b};
 use hya_native_v3_wire::{
@@ -13,9 +16,6 @@ use hya_native_v3_wire::{
     rpc::{CallError, Packet},
     wire::{self as w, host as h},
 };
-use hya_tool_loader::Attachment;
-#[cfg(test)]
-use hya_tool_loader::{CallOptions, LoadedV3};
 
 const INTERFACE: &str = "hya.native.v3.host.StreamGovernor";
 
@@ -73,8 +73,8 @@ impl Control {
     pub(crate) fn offer(
         &self,
         bundle_id: &str,
-        mut rpc: hya_tool_loader::HostRpc,
-    ) -> (hya_tool_loader::HostRpc, Arc<Instance>) {
+        mut rpc: crate::tool_loader::HostRpc,
+    ) -> (crate::tool_loader::HostRpc, Arc<Instance>) {
         let instance = Arc::new(Instance {
             id: bundle_id.to_owned(),
             policy: OnceLock::new(),
@@ -93,8 +93,8 @@ impl Control {
             Box::pin(async move {
                 let options = call.options;
                 if options.interface_id == stream_governor::ID {
-                    if packet.message.len() > hya_tool_loader::HOST_MESSAGE_BYTES {
-                        return hya_tool_loader::Reply::new(STATUS_RESOURCE_EXHAUSTED, vec![]);
+                    if packet.message.len() > crate::tool_loader::HOST_MESSAGE_BYTES {
+                        return crate::tool_loader::Reply::new(STATUS_RESOURCE_EXHAUSTED, vec![]);
                     }
                     return stream_governor::dispatch(
                         &Configurator { control, instance },
@@ -109,7 +109,7 @@ impl Control {
                 }
                 match dispatch {
                     Some(dispatch) => dispatch(call, packet).await,
-                    None => hya_tool_loader::Reply::new(STATUS_UNIMPLEMENTED, vec![]),
+                    None => crate::tool_loader::Reply::new(STATUS_UNIMPLEMENTED, vec![]),
                 }
             })
         }));
@@ -168,7 +168,7 @@ impl Control {
 
     pub(crate) fn retain_owner(
         &self,
-        bundles: &hya_bundle::BundleCatalog,
+        bundles: &crate::bundle::BundleCatalog,
     ) -> Result<(), CoreError> {
         let mut state = self
             .state
@@ -282,10 +282,10 @@ struct Configurator {
     instance: Arc<Instance>,
 }
 
-impl stream_governor::Handler<hya_tool_loader::Incoming, Attachment> for Configurator {
+impl stream_governor::Handler<crate::tool_loader::Incoming, Attachment> for Configurator {
     async fn configure(
         &self,
-        _: &hya_tool_loader::Incoming,
+        _: &crate::tool_loader::Incoming,
         packet: Packet<h::ConfigureRequest, Attachment>,
     ) -> Result<Packet<w::Empty, Attachment>, CallError> {
         self.control.configure(&self.instance, packet.message)?;
@@ -377,7 +377,7 @@ mod tests {
         let rejected = control.configure(&other, request.clone()).unwrap_err();
         assert_eq!(rejected.code, STATUS_ALREADY_EXISTS);
         control.publish(&owner).unwrap();
-        let empty = hya_bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap();
+        let empty = crate::bundle::BundleCatalog::from_verified_catalogs(&[]).unwrap();
         control.retain_owner(&empty).unwrap();
         let retired = control.configure(&owner, request.clone()).unwrap_err();
         assert_eq!(retired.code, STATUS_FAILED_PRECONDITION);

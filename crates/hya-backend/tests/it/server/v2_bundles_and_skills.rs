@@ -13,16 +13,16 @@ use futures::future::BoxFuture;
 use http_body_util::BodyExt;
 use hya_api::v2 as pb;
 use hya_api::v2::bundle_api_client::BundleApiClient;
-use hya_backend::server::{AppState, V2Grpc, router};
-use hya_domain::SessionId;
-use hya_engine::{
+use hya_backend::engine::{
     ApiMethod, ApiPathTemplate, ApiScope, BundleApiProvider, BundleApiReply, BundleApiRequest,
     EventBus, RuntimeSource, RuntimeSourceId, SessionEngine, SourceApi,
 };
-use hya_provider::ProviderRouter;
-use hya_provider_test_support::FakeProvider;
-use hya_store::SessionStore;
-use hya_tool::{PermissionPlane, PermissionRules};
+use hya_backend::provider::ProviderRouter;
+use hya_backend::server::{AppState, V2Grpc, router};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_e2e::provider_test_support::FakeProvider;
+use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -86,7 +86,7 @@ fn api(id: &str, method: ApiMethod, scope: ApiScope, path: &str) -> SourceApi {
 
 async fn bundle_api_state() -> AppState {
     let runtime = support::runtime_with_catalog(
-        Arc::new(hya_tool::ToolRegistry::default()),
+        Arc::new(hya_backend::tool::ToolRegistry::default()),
         &[
             AgentFixture::main("build"),
             AgentFixture::subagent("api-user"),
@@ -346,7 +346,7 @@ async fn bundle_api_host_errors_and_grpc_invocation() {
         Body::from("not json"),
         Body::from(format!(
             "\"{}\"",
-            "x".repeat(hya_engine::MAX_BUNDLE_API_BODY_BYTES)
+            "x".repeat(hya_backend::engine::MAX_BUNDLE_API_BODY_BYTES)
         )),
     ] {
         let reply = send_body(&app, Method::POST, &format!("{gb}/items/1"), body).await;
@@ -482,7 +482,7 @@ async fn bundle_apis_dispatch_uniformly_over_http_and_grpc() {
     }
 
     let runtime = support::runtime_with_catalog(
-        Arc::new(hya_tool::ToolRegistry::default()),
+        Arc::new(hya_backend::tool::ToolRegistry::default()),
         &[
             AgentFixture::main("build"),
             AgentFixture::subagent("native-api-test"),
@@ -569,7 +569,10 @@ async fn skill_app() -> axum::Router {
     let engine = Arc::new(SessionEngine::new(
         SessionStore::connect_memory().await.unwrap(),
         Arc::new(ProviderRouter::new().with(Arc::new(TextProvider))),
-        support::runtime_with_catalog(Arc::new(hya_tool::ToolRegistry::default()), &agents),
+        support::runtime_with_catalog(
+            Arc::new(hya_backend::tool::ToolRegistry::default()),
+            &agents,
+        ),
         perm,
         EventBus::default(),
     ));

@@ -1,6 +1,6 @@
 # Event Model & SQLite Storage
 
-`crates/hya-native-v3-wire/src/domain` defines Hya's wire/domain event vocabulary, and `crates/hya-store` persists it in SQLite WAL mode. Together they guarantee that crashes, restarts, and concurrent clients never corrupt or fork session state.
+`crates/hya-native-v3-wire/src/domain` defines Hya's wire/domain event vocabulary, and `crates/hya-backend/src/store` persists it in SQLite WAL mode. Together they guarantee that crashes, restarts, and concurrent clients never corrupt or fork session state.
 
 ---
 

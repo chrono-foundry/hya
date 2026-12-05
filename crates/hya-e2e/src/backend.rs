@@ -838,11 +838,11 @@ pub fn mcp_echo_command() -> Vec<String> {
 /// Absolute path to the public package bytes used by Track P bundle scenarios.
 pub fn public_bundle_source() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../hya-bundle/tests/fixtures/packages/valid_public_bundle_copy.7z")
+        .join("../hya-backend/tests/fixtures/bundle/packages/valid_public_bundle_copy.7z")
         .canonicalize()
         .unwrap_or_else(|_| {
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../hya-bundle/tests/fixtures/packages/valid_public_bundle_copy.7z")
+                .join("../hya-backend/tests/fixtures/bundle/packages/valid_public_bundle_copy.7z")
         })
 }
 

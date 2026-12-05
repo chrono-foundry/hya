@@ -4,11 +4,22 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+default-run = "hya"
 
 [[bin]]
 name = "hya"
 path = "src/main.rs"
 test = false
+
+[[bin]]
+name = "hya-abi-v3-conformance"
+path = "src/bin/hya-abi-v3-conformance.rs"
+test = false
+
+[[example]]
+name = "conformance_v3"
+path = "tests/fixtures/conformance.rs"
+crate-type = ["cdylib"]
 
 [[example]]
 name = "test_v3_host_peer"
@@ -33,77 +44,87 @@ base64 = { workspace = true }
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { workspace = true }
+data-encoding = { workspace = true }
 ed25519-dalek = { workspace = true }
+eventsource-stream = { workspace = true }
 flate2 = "1"
 futures = { workspace = true }
 gif = { version = "0.14", default-features = false, features = ["std"] }
 hashlink = "0.10"
 hex = "0.4"
-hya-api = { workspace = true }
-hya-bundle = { workspace = true }
-hya-bundle-trust = { workspace = true }
-hya-code-mode = { workspace = true }
-hya-core = { workspace = true }
-hya-engine = { workspace = true }
-hya-domain = { workspace = true }
+hmac = { workspace = true }
+http-body-util = { workspace = true }
+httpdate = { workspace = true }
+hya-api = { workspace = true, features = ["client"] }
 hya-native-v3-wire = { workspace = true }
-hya-plugin = { workspace = true }
-hya-provider = { workspace = true }
-hya-relay = { workspace = true }
-hya-sdk = { workspace = true }
-hya-store = { workspace = true }
-hya-tool = { workspace = true }
-hya-tool-loader = { workspace = true }
-hya-version = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 image-webp = "0.2"
 libc = { workspace = true }
+libsqlite3-sys = { version = "=0.30.1", default-features = false }
 memchr = "2"
 notify = "8.2"
+oxc_allocator = { workspace = true }
+oxc_ast = { workspace = true }
+oxc_ast_visit = { workspace = true }
+oxc_parser = { workspace = true }
+oxc_semantic = { workspace = true }
+oxc_span = { workspace = true }
+oxc_syntax = { workspace = true }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 png = "0.18"
 prost = { workspace = true }
 rand_core = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
+rquickjs = { workspace = true }
+rsa = { version = "0.9", default-features = false, features = ["std"] }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+rustls-pki-types = { workspace = true }
 secrecy = { workspace = true }
 semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
 sevenz-rust2 = { workspace = true, features = ["compress"] }
-sha2 = { workspace = true }
+sha2 = { workspace = true, features = ["oid"] }
+sigstore-trust-root = { version = "0.17", default-features = false }
+sigstore-types = { version = "0.17", default-features = false }
+sigstore-verify = { version = "0.17", default-features = false }
+smallvec = "1"
+snow = { workspace = true }
 sqlx = { workspace = true }
+subtle = { workspace = true }
 tar = { version = "0.4", default-features = false }
 tempfile = "3"
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true }
+tokio-tungstenite = { workspace = true }
 tokio-util = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
-tower = { workspace = true }
+tower = { workspace = true, features = ["limit"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
+url = "2"
 uuid = { workspace = true }
+webpki-roots = { workspace = true }
+x509-cert = "0.2"
 zeroize = { workspace = true }
 zune-jpeg = "0.5"
 
 [dev-dependencies]
-eventsource-stream = { workspace = true }
-http-body-util = { workspace = true }
-hya-api = { workspace = true, features = ["client"] }
 hya-cli-driver-example = { path = "tests/fixtures/cli-driver-example/native" }
+hya-e2e = { path = "../hya-e2e" }
 hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"] }
-hya-provider-test-support = { workspace = true }
-libsqlite3-sys = { version = "=0.30.1", default-features = false }
 rcgen = { workspace = true }
 ring = "0.17"
 serde_json_canonicalizer = "0.4"
-sigstore-trust-root = { version = "0.17", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
-tokio-tungstenite = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
-x509-cert = "0.2"

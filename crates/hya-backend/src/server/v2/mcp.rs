@@ -6,7 +6,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::routing::{get, post};
 
 use super::Json;
-use hya_plugin::mcp::{McpServerConfig, McpStatus};
+use crate::plugin::mcp::{McpServerConfig, McpStatus};
 
 use crate::server::ServerState;
 use hya_api::v2 as pb;

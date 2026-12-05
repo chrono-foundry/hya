@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hya_bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
-use hya_core::CoreError;
-use hya_engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
-use hya_tool::{Action, PermissionModel, PermissionPlane, permission_batch::saved_selector_scope};
+use crate::bundle::{BuiltinBundleSelection, BundleCatalog, PreparedCatalog};
+use crate::core_kernel::CoreError;
+use crate::engine::{CatalogScope, RuntimeCatalogRefresh, RuntimeRegistry, ScopeKey, ScopeOverlay};
+use crate::tool::{
+    Action, PermissionModel, PermissionPlane, permission_batch::saved_selector_scope,
+};
 use sha2::Digest as _;
 
 use crate::app::config::permissions_file::{path_for_config, runtime_roots_trust};
@@ -570,7 +572,7 @@ impl ProjectScopeRefresh {
         let retained_plugins =
             previous_overlay.map_or_else(Vec::new, |overlay| overlay.plugin_sources.clone());
         let (plugin_sources, plugin_errors, plugins_changed) =
-            hya_plugin::child_io::io_tasks::scope(
+            crate::plugin::child_io::io_tasks::scope(
                 self.installed.io_tasks(),
                 state.plugins.refresh(
                     roots,
@@ -632,7 +634,7 @@ impl ProjectScopeRefresh {
                 error: None,
             });
             let identity = if scan_bundles && bundle_manifests_are_local(dir) {
-                hya_bundle::prepare::read_bundle_identity(dir).ok()
+                crate::bundle::prepare::read_bundle_identity(dir).ok()
             } else {
                 record.published.as_ref().map(|published| {
                     let bundle = &published.catalog.bundles()[0];
@@ -805,7 +807,7 @@ impl ProjectScopeRefresh {
                 },
             ));
             let catalog = Arc::new(
-                hya_engine::AgentCatalog::new(Arc::new(bundles)).map_err(CoreError::bundle)?,
+                crate::engine::AgentCatalog::new(Arc::new(bundles)).map_err(CoreError::bundle)?,
             );
             (catalog, bundle_sources, project_bundle_dirs, sources)
         };
@@ -888,7 +890,7 @@ impl ProjectScopeRefresh {
             BTreeMap::from([(id, dir.to_path_buf())]),
         )
         .with_inline(inline.clone());
-        let composition = hya_plugin::child_io::io_tasks::scope(
+        let composition = crate::plugin::child_io::io_tasks::scope(
             self.installed.io_tasks(),
             compose(
                 &[&published.catalog],
@@ -918,7 +920,7 @@ fn prepare_bundle_catalog(
                 dir.display()
             ))
         })?;
-    let catalog = hya_bundle::prepare::prepare_package(source)
+    let catalog = crate::bundle::prepare::prepare_package(source)
         .map_err(|error| CoreError::Invalid(error.to_string()))?;
     if catalog.bundles().len() != 1 {
         return Err(CoreError::Invalid(
@@ -1073,7 +1075,7 @@ struct ScopeInputs {
     fingerprint: [u8; 32],
     bundle_inputs: [u8; 32],
     permission_preset: Option<String>,
-    plugins: BTreeMap<String, hya_plugin::config::PluginEntry>,
+    plugins: BTreeMap<String, crate::plugin::config::PluginEntry>,
     inline: BTreeMap<String, toml::Table>,
 }
 
@@ -1215,14 +1217,14 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
             .permissions_snapshot()
             .map(|snapshot| runtime_roots_trust(&snapshot, scope.roots()).trusted_all_roots)
             .unwrap_or_default();
-        let skills = if hya_engine::catalog_scope::trusted_workdir(workdir, scope.roots(), &trusted)
-        {
-            hya_engine::skill_catalog::skill_dirs_for(workdir, &trusted)
-        } else if let Some(root) = trusted.first() {
-            hya_engine::skill_catalog::skill_dirs_for(root, &trusted)
-        } else {
-            hya_engine::skill_catalog::skill_dirs(&[])
-        };
+        let skills =
+            if crate::engine::catalog_scope::trusted_workdir(workdir, scope.roots(), &trusted) {
+                crate::engine::skill_catalog::skill_dirs_for(workdir, &trusted)
+            } else if let Some(root) = trusted.first() {
+                crate::engine::skill_catalog::skill_dirs_for(root, &trusted)
+            } else {
+                crate::engine::skill_catalog::skill_dirs(&[])
+            };
         let mut paths: Vec<_> = skills
             .into_iter()
             .map(|path| (path, WatchPath::Tree))
@@ -1346,7 +1348,7 @@ mod tests {
         );
         let refresh = ProjectScopeRefresh::new(installed);
         let runtime = runtime();
-        let key = ScopeKey::Project(hya_domain::ProjectId::new());
+        let key = ScopeKey::Project(hya_native_v3_wire::domain::ProjectId::new());
         let roots = [path];
         refresh
             .refresh_project(&runtime, key.clone(), &roots, false)
@@ -1370,12 +1372,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "serial release measurement"]
     async fn read_in_code_project_scope_detachment() {
-        use hya_domain::{AgentName, ModelRef, SessionKind};
-        use hya_engine::{
+        use crate::engine::{
             CatalogScopeCacheConfig, CreateSession, EventBus, RuntimeSource, RuntimeSourceId,
             SessionEngine,
             hooks::{HookPoint, NativeHook},
         };
+        use hya_native_v3_wire::domain::{AgentName, ModelRef, SessionKind};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
 
@@ -1405,8 +1407,8 @@ mod tests {
 
             fn session_start<'a>(
                 &'a self,
-                _: hya_tool::host_runtime::NativeSessionLifecycleInput,
-            ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+                _: crate::tool::host_runtime::NativeSessionLifecycleInput,
+            ) -> BoxFuture<'a, Result<(), crate::tool::host_runtime::HostError>> {
                 Box::pin(async move {
                     self.0.fetch_add(1, Ordering::Relaxed);
                     Ok(())
@@ -1422,8 +1424,8 @@ mod tests {
             ))));
             let runtime = Arc::new(crate::app::read_in_code_tests::runtime());
             let engine = SessionEngine::new(
-                hya_store::SessionStore::connect_memory().await.unwrap(),
-                Arc::new(hya_provider::ProviderRouter::new()),
+                crate::store::SessionStore::connect_memory().await.unwrap(),
+                Arc::new(crate::provider::ProviderRouter::new()),
                 runtime.clone(),
                 PermissionPlane::new(Default::default()).0,
                 EventBus::default(),
@@ -1467,7 +1469,7 @@ mod tests {
                 let session = engine
                     .create(CreateSession {
                         parent: None,
-                        agent: AgentName::new(hya_engine::BARE_AGENT_ID),
+                        agent: AgentName::new(crate::engine::BARE_AGENT_ID),
                         model: ModelRef::new("offline"),
                         workdir: workdir.to_string_lossy().into_owned(),
                         project: Some(project.id),
@@ -1558,9 +1560,9 @@ mod tests {
         let manifest = format!(
             "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: 1.0.0, publisher: acme }}\n{body}"
         );
-        hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
+        crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
             id,
-            vec![hya_bundle::SourceFile::new("bundle.yaml", manifest)],
+            vec![crate::bundle::SourceFile::new("bundle.yaml", manifest)],
         ))
         .unwrap()
     }
@@ -1604,8 +1606,8 @@ mod config_plugin_tests;
 #[cfg(test)]
 mod remembered_tests {
     use super::*;
-    use hya_domain::SessionId;
-    use hya_tool::{GrantScope, Invocation, Mode, PermissionRules};
+    use crate::tool::{GrantScope, Invocation, Mode, PermissionRules};
+    use hya_native_v3_wire::domain::SessionId;
 
     #[tokio::test]
     async fn remembered_rules_refresh_compiled_sessions_and_survive_reopen() -> anyhow::Result<()> {
@@ -1620,7 +1622,7 @@ mod remembered_tests {
         let snapshot = store.snapshot();
         let plane = plane.with_policy(compile_effective_policy(&snapshot, None, &[], None)?);
         let runtime = RuntimePermissions::new(store, None, None, plane, snapshot);
-        let project = hya_domain::ProjectId::new();
+        let project = hya_native_v3_wire::domain::ProjectId::new();
         let key = ScopeKey::Project(project);
         let mut slot = None;
         runtime

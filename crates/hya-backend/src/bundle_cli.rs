@@ -8,13 +8,13 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use crate::app::CliContribution;
+use crate::bundle::{
+    CliArg, CliCommand, CliDatabase, CliGlobalFlag, CliRoutedRefusal, CliValue,
+    is_reserved_long_flag, is_reserved_short_flag,
+};
 use anyhow::Context as _;
 use clap::{
     Arg, ArgAction, ArgMatches, Command as ClapCommand, CommandFactory, FromArgMatches, Parser as _,
-};
-use hya_bundle::{
-    CliArg, CliCommand, CliDatabase, CliGlobalFlag, CliRoutedRefusal, CliValue,
-    is_reserved_long_flag, is_reserved_short_flag,
 };
 use serde_json::{Map, Value};
 

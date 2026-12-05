@@ -10,15 +10,15 @@ mod hooks_dispatch;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use hya_domain::{ModelRef, SessionId};
-use hya_plugin::config::PluginSpec;
-use hya_plugin::messages::{
+use hya_backend::plugin::config::PluginSpec;
+use hya_backend::plugin::messages::{
     CompactionAfterParams, CompactionBeforeOutcomeWire, CompactionBeforeParams,
     CompactionTriggerWire, HookId, HookName, HostInfo, ModelFallbackOutcomeWire,
     ModelFallbackParams, PermissionApproveParams, PermissionOutcomeWire, PluginKindWire,
     SessionLifecycleParams, WireResource,
 };
-use hya_tool::{Action, InteractionPlane, PermissionPlane, PermissionRules, ToolCtx};
+use hya_backend::tool::{Action, InteractionPlane, PermissionPlane, PermissionRules, ToolCtx};
+use hya_native_v3_wire::domain::{ModelRef, SessionId};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -42,8 +42,8 @@ pub(super) fn py_spec(id: &str, script: &str) -> PluginSpec {
     }
 }
 
-pub(super) fn wire_request(model: &str) -> hya_provider::CompletionRequest {
-    hya_provider::CompletionRequest {
+pub(super) fn wire_request(model: &str) -> hya_backend::provider::CompletionRequest {
+    hya_backend::provider::CompletionRequest {
         model: ModelRef::new(model),
         system: None,
         messages: Vec::new(),
@@ -133,9 +133,9 @@ fn wire_hook_names_and_shapes_round_trip() {
     );
 
     // Legacy chat.params without additive lineage fields still decodes.
-    let legacy: hya_plugin::messages::ChatParamsParams = serde_json::from_value(json!({
+    let legacy: hya_backend::plugin::messages::ChatParamsParams = serde_json::from_value(json!({
         "session": session,
-        "message": hya_domain::MessageId::new(),
+        "message": hya_native_v3_wire::domain::MessageId::new(),
         "request": {"model": "fake/model", "messages": [], "tools": [], "headers": {}},
     }))
     .unwrap();
@@ -145,7 +145,7 @@ fn wire_hook_names_and_shapes_round_trip() {
     let fallback: ModelFallbackParams = serde_json::from_value(json!({
         "session": session,
         "root_session": session,
-        "message": hya_domain::MessageId::new(),
+        "message": hya_native_v3_wire::domain::MessageId::new(),
         "model": "a/b",
         "error": {"class": "unknown_model", "message": "unknown provider for model: a/b"},
         "attempt": 1,

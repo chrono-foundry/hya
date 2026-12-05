@@ -9,16 +9,16 @@ use std::{
 };
 
 use crate::app::bundle_registry::load_bundle_trusted_root;
+use crate::bundle::BundleSource;
+use crate::bundle_trust::{OfficialPolicy, verify_artifact_bundle};
 use anyhow::{Context as _, ensure};
-use hya_bundle::BundleSource;
-use hya_bundle_trust::{OfficialPolicy, verify_artifact_bundle};
 use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 use super::{ArtifactTarget, RegistryClient, RegistrySourceRecipe, client::hya_cache_dir};
 
-const V3: u32 = hya_tool_loader::ABI_VERSION_V3;
+const V3: u32 = crate::tool_loader::ABI_VERSION_V3;
 const V3_CRATES: &[&str] = &["hya-bundle-sdk", "hya-native-v3-wire"];
 
 /// User consent and SDK selection for one native build.
@@ -415,12 +415,12 @@ struct Runtime {
     library: String,
     crate_dir: Option<String>,
     #[serde(default, flatten)]
-    native_v3: hya_bundle::NativeV3Metadata,
+    native_v3: crate::bundle::NativeV3Metadata,
 }
 
 pub(super) fn check_source_abi(
     major: u32,
-    metadata: &hya_bundle::NativeV3Metadata,
+    metadata: &crate::bundle::NativeV3Metadata,
     target: &ArtifactTarget,
 ) -> anyhow::Result<()> {
     if major == V3 {
@@ -429,10 +429,10 @@ pub(super) fn check_source_abi(
             "host does not support ABI v3 source builds"
         );
         metadata.validate().map_err(anyhow::Error::msg)?;
-        metadata.check_host(hya_tool_loader::ABI_V3_REVISIONS)?;
+        metadata.check_host(crate::tool_loader::ABI_V3_REVISIONS)?;
     } else {
         if major != 0 {
-            hya_bundle::require_native_abi("source recipe", Some(major))?;
+            crate::bundle::require_native_abi("source recipe", Some(major))?;
         }
         ensure!(metadata.is_empty(), "interface metadata requires ABI v3");
     }
@@ -747,7 +747,7 @@ impl super::SelectedBundle {
             "ABI v3 source recipes require Registry v2"
         );
         let bytes = build(recipe, std::slice::from_ref(&self.registry), options).await?;
-        let catalog = hya_bundle::inspect_public_package(&bytes)?;
+        let catalog = crate::bundle::inspect_public_package(&bytes)?;
         let [bundle] = catalog.bundles() else {
             anyhow::bail!("expected one native bundle");
         };

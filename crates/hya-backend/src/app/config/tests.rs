@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hya_provider::{
+use crate::provider::{
     ModelCatalogSource, OpenAiChatProtocol, Protocol, ProviderCatalogSource, ProviderRouter,
     ReasoningEffort,
 };
@@ -100,16 +100,16 @@ impl Protocol for TestKind {
     }
     fn encode(
         &self,
-        req: &hya_provider::CompletionRequest,
-    ) -> Result<serde_json::Value, hya_provider::ProviderError> {
+        req: &crate::provider::CompletionRequest,
+    ) -> Result<serde_json::Value, crate::provider::ProviderError> {
         OpenAiChatProtocol.encode(req)
     }
     fn decoder(
         &self,
-        session: hya_domain::SessionId,
-        message: hya_domain::MessageId,
+        session: hya_native_v3_wire::domain::SessionId,
+        message: hya_native_v3_wire::domain::MessageId,
         reasoning: Option<ReasoningEffort>,
-    ) -> Box<dyn hya_provider::Decoder> {
+    ) -> Box<dyn crate::provider::Decoder> {
         OpenAiChatProtocol.decoder(session, message, reasoning)
     }
 }
@@ -117,7 +117,7 @@ impl Protocol for TestKind {
 /// An OAuth flow that is never run.
 struct TestFlow(&'static str);
 
-impl hya_provider::ProviderAuthFlow for TestFlow {
+impl crate::provider::ProviderAuthFlow for TestFlow {
     fn oauth_type(&self) -> &str {
         self.0
     }
@@ -129,22 +129,22 @@ impl hya_provider::ProviderAuthFlow for TestFlow {
     }
     fn login<'a>(
         &'a self,
-        _request: hya_provider::OAuthLoginRequest,
-        _http: std::sync::Arc<dyn hya_provider::OAuthHttpClient>,
-    ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, hya_provider::OAuthError>> {
+        _request: crate::provider::OAuthLoginRequest,
+        _http: std::sync::Arc<dyn crate::provider::OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<crate::provider::OAuthCredential, crate::provider::OAuthError>> {
         Box::pin(async move {
-            Err(hya_provider::OAuthError::Protocol(
+            Err(crate::provider::OAuthError::Protocol(
                 "no login in tests".into(),
             ))
         })
     }
     fn refresh<'a>(
         &'a self,
-        _credential: &'a hya_provider::OAuthCredential,
-        _http: std::sync::Arc<dyn hya_provider::OAuthHttpClient>,
-    ) -> BoxFuture<'a, Result<hya_provider::OAuthCredential, hya_provider::OAuthError>> {
+        _credential: &'a crate::provider::OAuthCredential,
+        _http: std::sync::Arc<dyn crate::provider::OAuthHttpClient>,
+    ) -> BoxFuture<'a, Result<crate::provider::OAuthCredential, crate::provider::OAuthError>> {
         Box::pin(async move {
-            Err(hya_provider::OAuthError::Protocol(
+            Err(crate::provider::OAuthError::Protocol(
                 "no refresh in tests".into(),
             ))
         })
@@ -183,7 +183,7 @@ fn kinds() -> std::sync::Arc<ProviderKinds> {
         kinds
             .register(
                 "test",
-                hya_provider::ProviderKindEntry {
+                crate::provider::ProviderKindEntry {
                     protocol: std::sync::Arc::new(TestKind {
                         label,
                         variants,
@@ -196,7 +196,7 @@ fn kinds() -> std::sync::Arc<ProviderKinds> {
                         } else {
                             label
                         }))
-                            as std::sync::Arc<dyn hya_provider::ProviderAuthFlow>
+                            as std::sync::Arc<dyn crate::provider::ProviderAuthFlow>
                     }),
                 },
             )
@@ -299,7 +299,7 @@ fn parses_provider_kinds_aliases_empty_and_no_apikey() {
 fn provider_retry_precedence_defaults_global_per_provider_and_env() {
     let mut env = EnvGuard::new();
     for p in parse_providers(FIXTURE).unwrap() {
-        assert_eq!(p.retry, hya_provider::RetryConfig::default());
+        assert_eq!(p.retry, crate::provider::RetryConfig::default());
     }
     let yaml = "[provider_retry]\nmax_attempts = 5\nbackoff_base_ms = 250\nbackoff_max_ms = 60000\n\n[providers.tuned]\nkind = \"openai\"\nbase_url = \"https://a/v1\"\napi_key = \"x\"\nmodels = [\"m1\"]\n\n[providers.tuned.retry]\nmax_attempts = 2\n\n[providers.stock]\nkind = \"openai\"\nbase_url = \"https://b/v1\"\napi_key = \"x\"\nmodels = [\"m2\"]\n";
     let parsed = parse_providers(yaml).unwrap();
@@ -393,7 +393,7 @@ fn reasoning_variants_order_boolean_and_validation() {
     assert_eq!(unsupported.state.kind, "openai-responses");
     assert_eq!(
         unsupported.state.result,
-        hya_provider::ProviderCatalogResult::Unsupported
+        crate::provider::ProviderCatalogResult::Unsupported
     );
     assert!(parse_providers("[providers.g]\nkind = \"openai-response\"\nbase_url = \"https://x\"\nmodels = [{ id = \"m\", reasoning = { variants = [\"medium\", \"extreme\"] } }]\n").unwrap_err().to_string().contains("unknown reasoning variant extreme"));
     assert!(parse_providers("[providers.g]\nkind = \"openai-response\"\nbase_url = \"https://x\"\nmodels = [{ id = \"m\", reasoning = { default = \"high\", variants = [\"low\", \"medium\"] } }]\n").unwrap_err().to_string().contains("reasoning default high is not advertised"));
@@ -446,9 +446,9 @@ fn model_limits_and_modalities_validate_and_reach_route_capabilities() {
         (262_144, 0, Some(false))
     );
     assert_eq!(
-        hya_provider::Provider::capabilities(
+        crate::provider::Provider::capabilities(
             &plan.routes[0],
-            &hya_domain::ModelRef::new("12th/glm-5.3-flash")
+            &hya_native_v3_wire::domain::ModelRef::new("12th/glm-5.3-flash")
         )
         .map(|c| c.max_output),
         Some(131_072)
@@ -509,17 +509,21 @@ fn model_kind_override_partitions_routes_and_applies_to_cached_rows() {
     }
     assert!(
         router
-            .resolve(&hya_domain::ModelRef::new("12th/gpt-6-astra"))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new(
+                "12th/gpt-6-astra"
+            ))
             .is_some()
     );
     assert!(
         router
-            .resolve(&hya_domain::ModelRef::new("12th/claude-opus-5"))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new(
+                "12th/claude-opus-5"
+            ))
             .is_some()
     );
     assert!(
         router
-            .resolve(&hya_domain::ModelRef::new("missing"))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new("missing"))
             .is_none()
     );
 
@@ -540,7 +544,7 @@ fn model_kind_override_partitions_routes_and_applies_to_cached_rows() {
     assert!(plan.routes.is_empty() && plan.models.is_empty());
     assert_eq!(
         plan.state.result,
-        hya_provider::ProviderCatalogResult::Unsupported
+        crate::provider::ProviderCatalogResult::Unsupported
     );
     for label in kinds().labels() {
         let provider = parse_providers(&format!("[providers.12th]\nkind = \"openai\"\nbase_url = \"https://x\"\nmodels = [{{ id = \"m\", kind = \"{label}\" }}]\n")).unwrap().remove(0);
@@ -608,9 +612,9 @@ fn cache_and_config_merge_preserves_overrides_unknowns_and_constraints() {
         assert_eq!((row.capabilities.max_context, row.reasoning), (0, None));
     }
     assert_eq!(
-        hya_provider::Provider::capabilities(
+        crate::provider::Provider::capabilities(
             &plan.routes[0],
-            &hya_domain::ModelRef::new("gw/plain")
+            &hya_native_v3_wire::domain::ModelRef::new("gw/plain")
         )
         .map(|c| c.max_context),
         Some(200_000)
@@ -832,8 +836,10 @@ const MIXED_KINDS: &str = "schema_version = 3\ndefault_model = \"local/qwen\"\n\
 
 #[tokio::test]
 async fn unregistered_kind_is_unsupported_and_other_providers_route() {
-    let home =
-        std::env::temp_dir().join(format!("hya-unsupported-{}", hya_domain::SessionId::new()));
+    let home = std::env::temp_dir().join(format!(
+        "hya-unsupported-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     let mut env = EnvGuard::with_home(&home, &home);
     env.set("XDG_CACHE_HOME", home.join("cache"));
     std::fs::create_dir_all(home.join("hya")).unwrap();
@@ -882,22 +888,22 @@ async fn unregistered_kind_is_unsupported_and_other_providers_route() {
     assert_eq!(
         (state("claude").result, state("claude").kind.as_str()),
         (
-            hya_provider::ProviderCatalogResult::Unsupported,
+            crate::provider::ProviderCatalogResult::Unsupported,
             "anthropic"
         )
     );
     assert_eq!(
         state("codex").result,
-        hya_provider::ProviderCatalogResult::Unsupported
+        crate::provider::ProviderCatalogResult::Unsupported
     );
     assert_eq!(
         state("local").result,
-        hya_provider::ProviderCatalogResult::Models
+        crate::provider::ProviderCatalogResult::Models
     );
     let routed = |model: &str| {
         resolved
             .router
-            .resolve(&hya_domain::ModelRef::new(model))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new(model))
             .is_some()
     };
     assert!(routed("local/qwen") && !routed("claude/sonnet") && !routed("codex/m"));
@@ -914,12 +920,12 @@ async fn unregistered_kind_is_unsupported_and_other_providers_route() {
     let full = resolve(parse().unwrap().unwrap(), &kinds()).await.unwrap();
     assert!(
         full.router
-            .resolve(&hya_domain::ModelRef::new("claude/sonnet"))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new("claude/sonnet"))
             .is_some()
     );
     assert!(
         full.router
-            .resolve(&hya_domain::ModelRef::new("codex/m"))
+            .resolve(&hya_native_v3_wire::domain::ModelRef::new("codex/m"))
             .is_none()
     );
     drop(env);
@@ -994,7 +1000,7 @@ fn unavailable_model_override_keeps_servable_partitions_online_and_skips_cached_
     let plan = plan_for_provider(&provider, &no_key(), &cached, None, &bare_kinds()).unwrap();
     assert_eq!(
         plan.state.result,
-        hya_provider::ProviderCatalogResult::Models
+        crate::provider::ProviderCatalogResult::Models
     );
     assert_eq!(plan.routes.len(), 1);
     assert_eq!(plan.routes[0].kind(), "openai");
@@ -1004,7 +1010,7 @@ fn unavailable_model_override_keeps_servable_partitions_online_and_skips_cached_
 
 #[tokio::test]
 async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_partition() {
-    use hya_provider::{
+    use crate::provider::{
         Provider as _, RequestHeader, RequestPurpose, RouteCredential, bearer_header,
     };
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1012,7 +1018,7 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
     struct SessionHeaderProtocol {
         kind: &'static str,
     }
-    impl hya_provider::Protocol for SessionHeaderProtocol {
+    impl crate::provider::Protocol for SessionHeaderProtocol {
         fn kind(&self) -> &str {
             self.kind
         }
@@ -1054,16 +1060,16 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
         }
         fn encode(
             &self,
-            req: &hya_provider::CompletionRequest,
-        ) -> Result<serde_json::Value, hya_provider::ProviderError> {
+            req: &crate::provider::CompletionRequest,
+        ) -> Result<serde_json::Value, crate::provider::ProviderError> {
             OpenAiChatProtocol.encode(req)
         }
         fn decoder(
             &self,
-            session: hya_domain::SessionId,
-            message: hya_domain::MessageId,
+            session: hya_native_v3_wire::domain::SessionId,
+            message: hya_native_v3_wire::domain::MessageId,
             reasoning: Option<ReasoningEffort>,
-        ) -> Box<dyn hya_provider::Decoder> {
+        ) -> Box<dyn crate::provider::Decoder> {
             OpenAiChatProtocol.decoder(session, message, reasoning)
         }
     }
@@ -1073,7 +1079,7 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
         kinds
             .register(
                 "test",
-                hya_provider::ProviderKindEntry {
+                crate::provider::ProviderKindEntry {
                     protocol: std::sync::Arc::new(SessionHeaderProtocol { kind }),
                     auth_flow: None,
                 },
@@ -1130,8 +1136,8 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
     let codex_direct_plan =
         plan_for_provider(codex_direct, &shared_cred, &[], None, &kinds).unwrap();
 
-    let make_req = |model: &str| hya_provider::CompletionRequest {
-        model: hya_domain::ModelRef::new(model),
+    let make_req = |model: &str| crate::provider::CompletionRequest {
+        model: hya_native_v3_wire::domain::ModelRef::new(model),
         system: None,
         messages: vec![],
         tools: vec![],
@@ -1144,32 +1150,32 @@ async fn mixed_gateway_scopes_grok_and_codex_session_headers_strictly_to_own_par
     let _ = grok_gw_route
         .stream(
             make_req("grok-via-gw"),
-            hya_domain::SessionId::new(),
-            hya_domain::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
         .unwrap();
     let _ = codex_gw_route
         .stream(
             make_req("codex-via-gw"),
-            hya_domain::SessionId::new(),
-            hya_domain::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
         .unwrap();
     let _ = grok_direct_plan.routes[0]
         .stream(
             make_req("grok-4.5"),
-            hya_domain::SessionId::new(),
-            hya_domain::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
         .unwrap();
     let _ = codex_direct_plan.routes[0]
         .stream(
             make_req("gpt-5-codex"),
-            hya_domain::SessionId::new(),
-            hya_domain::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
         .unwrap();
@@ -1238,7 +1244,7 @@ limit = { output = 8192 }
     assert_eq!(provider.kind, "anthropic");
     assert_eq!(provider.base_url, "https://api.anthropic.com/v1");
     provider.registry = Some(std::sync::Arc::new(
-        hya_provider::registry::parse_models_dev_json(r#"{"anthropic":{"models":{
+        crate::provider::registry::parse_models_dev_json(r#"{"anthropic":{"models":{
             "claude-sonnet-4-6":{"limit":{"context":123456},"cost":{"input":4,"output":16,"tiers":[]}}
         }}}"#).unwrap()
     ));
@@ -1366,7 +1372,7 @@ fn toml_parse_error_never_echoes_adjacent_inline_secret() {
 fn saved_credential_wins_over_unresolved_inline_api_key() {
     let home = std::env::temp_dir().join(format!(
         "hya-saved-cred-win-{}",
-        hya_domain::SessionId::new()
+        hya_native_v3_wire::domain::SessionId::new()
     ));
     let mut env = EnvGuard::with_home(&home, &home);
     env.set("XDG_DATA_HOME", home.join("data"));
@@ -1391,7 +1397,7 @@ fn saved_credential_wins_over_unresolved_inline_api_key() {
 
 #[tokio::test]
 async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyhow::Result<()> {
-    use hya_provider::Provider as _;
+    use crate::provider::Provider as _;
     let home = tempfile::tempdir()?;
     let _env = EnvGuard::with_home(home.path(), home.path());
     let dir = crate::app::auth::auth_dir().unwrap();
@@ -1402,7 +1408,7 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
         body.len()
     );
     let (url, _, requests) =
-        hya_provider_test_support::start_scripted_server(vec![response; 3]).await;
+        crate::provider_test_support::start_scripted_server(vec![response; 3]).await;
     let parsed = parse_providers(&format!(
         "schema_version = 3\n[providers.oauth-test]\nkind = 'openai'\nbase_url = '{url}'\nmodels = ['m']\n"
     ))?;
@@ -1412,7 +1418,7 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
     let plan = plan_for_provider(provider, &initial, &[], None, &kinds())?;
     let route = &plan.routes[0];
     let cache = crate::app::auth::cached_auth(&dir);
-    let request = || hya_provider::CompletionRequest {
+    let request = || crate::provider::CompletionRequest {
         model: "oauth-test/m".into(),
         system: None,
         messages: vec![],
@@ -1426,8 +1432,8 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
         route
             .stream(
                 request(),
-                hya_domain::SessionId::new(),
-                hya_domain::MessageId::new(),
+                hya_native_v3_wire::domain::SessionId::new(),
+                hya_native_v3_wire::domain::MessageId::new(),
             )
             .await?,
     );
@@ -1471,8 +1477,8 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
             route
                 .stream(
                     request(),
-                    hya_domain::SessionId::new(),
-                    hya_domain::MessageId::new(),
+                    hya_native_v3_wire::domain::SessionId::new(),
+                    hya_native_v3_wire::domain::MessageId::new(),
                 )
                 .await?,
         );
@@ -1483,8 +1489,8 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
     let Err(during) = route
         .stream(
             request(),
-            hya_domain::SessionId::new(),
-            hya_domain::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
     else {
@@ -1495,8 +1501,8 @@ async fn published_route_uses_external_oauth_login_and_changed_issuer() -> anyho
     let Err(after) = route
         .stream(
             request(),
-            hya_domain::SessionId::new(),
-            hya_domain::MessageId::new(),
+            hya_native_v3_wire::domain::SessionId::new(),
+            hya_native_v3_wire::domain::MessageId::new(),
         )
         .await
     else {

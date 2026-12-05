@@ -12,15 +12,17 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use futures::StreamExt;
 use hya_api::v2 as pb;
-use hya_backend::server::{AppState, ShutdownReason, V2Grpc, build, router};
-use hya_domain::{Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage};
-use hya_engine::{EventBus, SessionEngine};
-use hya_provider::{
+use hya_backend::engine::{EventBus, SessionEngine};
+use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
 };
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_backend::server::{AppState, ShutdownReason, V2Grpc, build, router};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{Action, Mode, PermissionPlane, PermissionRules, Rule};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
+    Event, FinishReason, MessageId, ModelRef, PartId, Role, SessionId, TokenUsage,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 

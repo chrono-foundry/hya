@@ -3,29 +3,29 @@
 //! load order, and applies fixed failure behavior (guards fail safe,
 //! enrichment fails open).
 
-use hya_domain::{Envelope, ModelRef, SessionId};
-use hya_engine::{HookPoint, NativeHook};
-use hya_tool::host_runtime::{
+use crate::engine::{HookPoint, NativeHook};
+use crate::tool::host_runtime::{
     HostError, NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeCompactionAfterInput,
     NativeCompactionBeforeInput, NativeCompactionDecision, NativeCompactionTrigger,
     NativeMessageUserBeforeInput, NativeModelFallbackInput, NativePermissionApproveInput,
     NativeSessionLifecycleInput, NativeTextCompleteInput, NativeToolAfterInput,
     NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome, NativeToolResult,
 };
-use hya_tool::{Action, Decision, Resource};
+use crate::tool::{Action, Decision, Resource};
+use hya_native_v3_wire::domain::{Envelope, ModelRef, SessionId};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use hya_engine::hooks::{
+use crate::engine::hooks::{
     BeforeHookOutcome, ChatParamsContext, ChatParamsHook, ChatParamsScalarPatch, ChatParamsScope,
     ChatParamsState, HookChain, HookEntry, HookMode, HostHook, HostToolHook,
 };
-use hya_plugin::PreparedPlugin;
-use hya_plugin::messages::ChatParamsScope as WireScope;
-use hya_plugin::messages::{
+use crate::plugin::PreparedPlugin;
+use crate::plugin::messages::ChatParamsScope as WireScope;
+use crate::plugin::messages::{
     ChatParamsOutcomeWire, ChatParamsParams, CommandBeforeOutcomeWire, CommandExecuteBeforeParams,
     CompactionAfterParams, CompactionBeforeOutcomeWire, CompactionBeforeParams, HookId, HookName,
     MessageUserBeforeOutcomeWire, MessageUserBeforeParams, ModelFailureClassWire,
@@ -33,7 +33,7 @@ use hya_plugin::messages::{
     SessionLifecycleParams, TextCompleteOutcomeWire, TextCompleteParams, ToolAfterOutcomeWire,
     ToolBeforeOutcomeWire, WireCompletionRequest, WireToolResult,
 };
-use hya_provider::ReasoningEffort;
+use crate::provider::ReasoningEffort;
 
 use super::PluginHostAdapter;
 use futures::future::BoxFuture;
@@ -134,8 +134,8 @@ struct MatchedParams<'a, T> {
 #[derive(Serialize)]
 struct ToolAfterParams<'a> {
     session: SessionId,
-    message: hya_domain::MessageId,
-    call: hya_domain::ToolCallId,
+    message: hya_native_v3_wire::domain::MessageId,
+    call: hya_native_v3_wire::domain::ToolCallId,
     tool: &'a str,
     input: &'a Value,
     result: ToolResultRef<'a>,
@@ -450,10 +450,10 @@ impl NativeHook for PluginHostAdapter {
         Box::pin(async move {
             let trigger = match input.trigger {
                 NativeCompactionTrigger::Overflow => {
-                    hya_plugin::messages::CompactionTriggerWire::Overflow
+                    crate::plugin::messages::CompactionTriggerWire::Overflow
                 }
                 NativeCompactionTrigger::Proactive => {
-                    hya_plugin::messages::CompactionTriggerWire::Proactive
+                    crate::plugin::messages::CompactionTriggerWire::Proactive
                 }
             };
             for conn in self.with_hook(HookName::CompactionBefore) {

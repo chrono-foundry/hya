@@ -1,0 +1,1174 @@
+//! `PluginHost` — spawns every configured plugin, preserves declared load
+//! order, runs the hook chains the bridges drive, and supervises each child:
+//! a crash (EOF mid-call) marks the plugin `Dead`, the next call respawns it,
+//! and exceeding the restart budget moves it to `Disabled`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::tool::{Tool, ToolCtx};
+use hya_native_v3_wire::domain::{Envelope, SessionId, ToolCallId};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use tokio::sync::{Mutex, mpsc};
+
+use crate::plugin::client::{ChildGuard, PluginClient};
+use crate::plugin::config::PluginSpec;
+use crate::plugin::error::PluginError;
+use crate::plugin::messages::{
+    ApiRequestParams, ApiRequestResult, EventNotificationParams, HookName, HostInfo, METHOD_EVENT,
+    PluginContributionSet, ToolCallReply,
+};
+
+use crate::plugin::native_capability::{BundleCapability, SessionUsageReader};
+use crate::plugin::plugin_tool::PluginTool;
+
+mod connection;
+
+const EVENT_QUEUE_CAP: usize = 256;
+const EVENT_DROP_WARN_EVERY: u64 = 256;
+const MAX_RESTARTS: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+
+/// Lifecycle status of one loaded plugin connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginStatus {
+    /// Child is running and accepting calls.
+    Alive,
+    /// Child exited or EOF; next call may respawn within the restart budget.
+    Dead,
+    /// Respawned child changed its initialize declaration; no longer usable.
+    DeclarationDrift,
+    /// Restart budget exceeded; host will not respawn.
+    Disabled,
+}
+
+/// Multi-plugin manager: connect-all, tools, hooks, and crash/restart policy.
+pub struct PluginHost {
+    plugins: Vec<Arc<PluginConn>>,
+}
+
+/// One successfully connected plugin, ready for tool registration and dispatch.
+pub type PreparedPlugin = Arc<PluginConn>;
+
+struct LiveClient {
+    client: PluginClient,
+    guard: ChildGuard,
+}
+
+/// A configured plugin process with its validated declaration and restart policy.
+pub struct PluginConn {
+    io_tasks: Option<tokio_util::task::TaskTracker>,
+    pub(crate) id: String,
+    pub(crate) hooks: HashSet<crate::plugin::messages::HookId>,
+    pub(crate) contributions: PluginContributionSet,
+    canonical_declaration: Arc<[u8]>,
+    pub(crate) timeout: Duration,
+    spec: PluginSpec,
+    host_info: HostInfo,
+    live: std::sync::Mutex<Option<LiveClient>>,
+    connecting: Mutex<()>,
+    restarts: Mutex<Vec<Instant>>,
+    disabled: AtomicBool,
+    stopped: AtomicBool,
+    activation_loss: Option<tokio_util::sync::CancellationToken>,
+    declaration_drift: AtomicBool,
+    tool_observations: std::sync::Mutex<tokio_util::task::TaskTracker>,
+    event_tx: mpsc::Sender<Envelope>,
+    event_drops: AtomicU64,
+    #[cfg(test)]
+    event_clones: AtomicU64,
+    event_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Read-only host services behind bundle capabilities (bundle processes
+    /// only; `None` for configured plugins and hosts without a store).
+    host_reads: Option<SessionUsageReader>,
+}
+
+impl Drop for PluginConn {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .event_task
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+        if let Some(live) = self
+            .live
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            live.guard.stop_now();
+        }
+    }
+}
+
+impl PluginConn {
+    /// The hooks the plugin registered during initialization.
+    pub fn hook_ids(&self) -> impl Iterator<Item = &crate::plugin::messages::HookId> {
+        self.hooks.iter()
+    }
+
+    /// Call a registered bundle-declared hook point with JSON params.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for transport or reply failures.
+    pub async fn call_declared(&self, point: &str, params: Value) -> Result<Value, String> {
+        self.call_hook_value(
+            crate::plugin::messages::HookId::Declared(point.to_string()),
+            params,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    /// Send typed hook params and decode the reply for a registered hook.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for serialization, transport, or reply decoding failures.
+    pub async fn call_hook<P: Serialize, O: DeserializeOwned>(
+        &self,
+        hook: HookName,
+        params: P,
+    ) -> Result<O, String> {
+        let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
+        let reply = self
+            .call_hook_value(hook, params)
+            .await
+            .map_err(|error| error.to_string())?;
+        serde_json::from_value(reply).map_err(|error| error.to_string())
+    }
+
+    /// Track an accepted observation, or return `None` when shutdown has closed admission.
+    pub fn track_observation(&self) -> Option<tokio_util::task::task_tracker::TaskTrackerToken> {
+        let observations = self
+            .tool_observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!observations.is_closed()).then(|| observations.token())
+    }
+
+    /// Deliver best-effort observation to the connected process.
+    pub async fn observe_hook(&self, hook: HookName, params: impl Serialize) -> Result<(), String> {
+        let client = self
+            .lock_live()
+            .as_ref()
+            .map(|live| live.client.clone())
+            .ok_or_else(|| PluginError::Closed.to_string())?;
+        let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
+        client
+            .call_observation(&hook.method(), params, self.timeout)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// Deliver a notification-style hook and log any failure.
+    pub async fn notify_hook(&self, hook: HookName, params: impl Serialize) {
+        let value = match serde_json::to_value(params) {
+            Ok(value) => value,
+            Err(failed) => {
+                tracing::warn!(
+                    plugin = %self.id(),
+                    hook = hook.as_str(),
+                    "hook params failed to serialize: {failed}"
+                );
+                return;
+            }
+        };
+        if let Err(failed) = self.call_hook_value(hook, value).await {
+            tracing::warn!(
+                plugin = %self.id(),
+                hook = hook.as_str(),
+                "notification hook failed: {failed}"
+            );
+        }
+    }
+
+    /// Stop this connection and join its I/O even while tools retain it.
+    pub async fn shutdown(&self) -> Result<(), PluginError> {
+        self.close(false).await
+    }
+
+    /// Transport-loss signal for a session-private activation. Shared sources respawn instead.
+    #[must_use]
+    pub fn loss_token(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.activation_loss.clone()
+    }
+
+    /// Bind an exported tool under a consumer's canonical name.
+    /// Selection changes the adapter only; the connection retains all exports.
+    #[must_use]
+    pub fn tool(self: &Arc<Self>, local: &str, canonical: &str) -> Option<Arc<dyn Tool>> {
+        let info = self
+            .contributions
+            .tools
+            .iter()
+            .find(|tool| tool.name == local)?;
+        Some(PluginTool::named(Arc::clone(self), info.clone(), canonical))
+    }
+
+    /// Configured plugin id.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Canonical bytes of the initialize declaration (identity / drift checks).
+    #[must_use]
+    pub fn canonical_declaration(&self) -> &[u8] {
+        &self.canonical_declaration
+    }
+
+    /// Typed tool, Skill, hook, and workspace-adapter declarations.
+    #[must_use]
+    pub fn contributions(&self) -> &PluginContributionSet {
+        &self.contributions
+    }
+
+    /// Tool adapters for this plugin's validated complete declaration.
+    #[must_use]
+    pub fn tools(self: &Arc<Self>) -> Vec<Arc<dyn Tool>> {
+        self.contributions
+            .tools
+            .iter()
+            .map(|tool| PluginTool::bind(Arc::clone(self), tool.clone()))
+            .collect()
+    }
+
+    async fn close(&self, force: bool) -> Result<(), PluginError> {
+        self.stopped.store(true, Ordering::Relaxed);
+        let observations = self.close_tool_observations();
+        if !force {
+            observations.wait().await;
+        }
+        let _connecting = self.connecting.lock().await;
+        let task = self
+            .event_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(mut live) = self.stop() {
+            if force || live.client.is_closed() {
+                live.guard.terminate().await?;
+            } else {
+                live.guard.shutdown().await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn close_tool_observations(&self) -> tokio_util::task::TaskTracker {
+        let observations = self
+            .tool_observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        observations.close();
+        observations.clone()
+    }
+
+    /// Whether this connection belongs to a session-private activation.
+    pub fn is_activation(&self) -> bool {
+        self.spec.is_activation()
+    }
+
+    pub(crate) fn activation_is_lost(&self) -> bool {
+        !self.stopped.load(Ordering::Relaxed)
+            && self
+                .activation_loss
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+    }
+
+    /// Whether the plugin declared this hook during initialization.
+    pub fn has_hook(&self, hook: HookName) -> bool {
+        self.hooks
+            .contains(&crate::plugin::messages::HookId::Core(hook))
+    }
+
+    /// Whether the plugin registered the bundle-declared hook point `point`.
+    pub fn declares(&self, point: &str) -> bool {
+        self.hooks
+            .contains(&crate::plugin::messages::HookId::Declared(
+                point.to_string(),
+            ))
+    }
+
+    /// Scope declared by this plugin's chat-params hook.
+    pub fn chat_params_scope(&self) -> crate::plugin::messages::ChatParamsScope {
+        self.contributions
+            .hooks
+            .iter()
+            .find(|hook| hook.name == HookName::ChatParams.into())
+            .map_or_else(Default::default, |hook| hook.scope)
+    }
+
+    pub(crate) async fn call_hook_value(
+        &self,
+        hook: impl Into<crate::plugin::messages::HookId>,
+        params: Value,
+    ) -> Result<Value, PluginError> {
+        let hook = hook.into();
+        let limit = if hook == HookName::ChatParams.into()
+            && self.chat_params_scope() == crate::plugin::messages::ChatParamsScope::FullHistory
+        {
+            crate::plugin::messages::FULL_HISTORY_FRAME_BYTES
+        } else {
+            crate::plugin::child_io::codec::MAX_LINE_BYTES
+        };
+        let client = self.ensure_client().await?;
+        match client
+            .call_with_limit(&hook.method(), params, self.timeout, limit)
+            .await
+        {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                self.invalidate_client(&client).await;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) async fn call_tool(
+        &self,
+        ctx: &ToolCtx,
+        tool: &str,
+        session: SessionId,
+        call: ToolCallId,
+        input: Value,
+    ) -> Result<ToolCallReply, PluginError> {
+        let client = self.ensure_client().await?;
+        // Every installed-bundle process (any kind) receives a call-scoped,
+        // read-only / permission-checked capability; configured plugins never do.
+        let capability = self.spec.has_capabilities().then(|| {
+            Arc::new(BundleCapability::tool_call(ctx, self.host_reads.clone()))
+                as Arc<dyn crate::plugin::client::HostCapabilityHandler>
+        });
+        let reply = client
+            .call_tool(tool, session, call, input, capability, self.timeout)
+            .await;
+        match reply {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                self.invalidate_client(&client).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Forward one routed bundle API request to this bundle process.
+    pub(crate) async fn request_api(
+        &self,
+        request: ApiRequestParams,
+    ) -> Result<ApiRequestResult, PluginError> {
+        if !self.spec.has_capabilities() {
+            return Err(PluginError::Json(
+                "only bundle processes serve API endpoints".to_string(),
+            ));
+        }
+        let client = self.ensure_client().await?;
+        let capability = Arc::new(BundleCapability::api(
+            &request.api,
+            request.session,
+            request.call,
+            self.host_reads.clone(),
+        ));
+        match client.request_api(request, capability, self.timeout).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                self.invalidate_client(&client).await;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) async fn status(&self) -> PluginStatus {
+        if self.disabled.load(Ordering::Relaxed) {
+            PluginStatus::Disabled
+        } else if self.declaration_drift.load(Ordering::Relaxed) {
+            PluginStatus::DeclarationDrift
+        } else if self
+            .lock_live()
+            .as_ref()
+            .is_some_and(|live| !live.client.is_closed())
+        {
+            PluginStatus::Alive
+        } else {
+            PluginStatus::Dead
+        }
+    }
+
+    fn lock_live(&self) -> std::sync::MutexGuard<'_, Option<LiveClient>> {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn invalidate_client(&self, used: &PluginClient) {
+        if !used.is_closed() {
+            return;
+        }
+        let _connecting = self.connecting.lock().await;
+        let previous = {
+            let mut live = self.lock_live();
+            if live
+                .as_ref()
+                .is_some_and(|current| current.client.same_connection(used))
+            {
+                live.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut previous) = previous
+            && let Err(error) = previous.guard.terminate().await
+        {
+            tracing::warn!(%error, "reap closed plugin connection");
+        }
+    }
+
+    fn stop(&self) -> Option<LiveClient> {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.lock_live().take()
+    }
+
+    async fn ensure_client(&self) -> Result<PluginClient, PluginError> {
+        let _connecting = self.connecting.lock().await;
+        if self.disabled.load(Ordering::Relaxed) {
+            return Err(PluginError::Disabled);
+        }
+        if self.declaration_drift.load(Ordering::Relaxed) {
+            return Err(PluginError::DeclarationDrift {
+                plugin: self.id.clone(),
+            });
+        }
+        let previous = {
+            let mut live = self.lock_live();
+            if self.stopped.load(Ordering::Relaxed) {
+                return Err(PluginError::Closed);
+            }
+            if let Some(current) = live.as_ref()
+                && !current.client.is_closed()
+            {
+                return Ok(current.client.clone());
+            }
+            live.take()
+        };
+        if let Some(mut previous) = previous
+            && let Err(error) = previous.guard.terminate().await
+        {
+            tracing::warn!(%error, "reap previous plugin connection");
+        }
+        // Session-private state must be recovered by the session supervisor.
+        if self.spec.is_activation() {
+            return Err(PluginError::Closed);
+        }
+        if !self.charge_restart().await {
+            self.disabled.store(true, Ordering::Relaxed);
+            tracing::warn!(plugin = %self.id, "plugin disabled after exceeding restart budget");
+            return Err(PluginError::Disabled);
+        }
+        let (mut started, init) = crate::plugin::child_io::io_tasks::scope(
+            self.io_tasks.clone(),
+            connection::start_client(&self.spec, &self.host_info),
+        )
+        .await?;
+        if canonical_initialize(&init)?.as_slice() != self.canonical_declaration.as_ref() {
+            self.declaration_drift.store(true, Ordering::Relaxed);
+            let _ = started.guard.shutdown().await;
+            return Err(PluginError::DeclarationDrift {
+                plugin: self.id.clone(),
+            });
+        }
+        if self.stopped.load(Ordering::Relaxed) {
+            let _ = started.guard.terminate().await;
+            return Err(PluginError::Closed);
+        }
+        let client = started.client.clone();
+        *self.lock_live() = Some(started);
+        tracing::info!(plugin = %self.id, "plugin respawned");
+        Ok(client)
+    }
+
+    async fn charge_restart(&self) -> bool {
+        let mut restarts = self.restarts.lock().await;
+        let now = Instant::now();
+        restarts.retain(|stamp| now.duration_since(*stamp) < RESTART_WINDOW);
+        if restarts.len() >= MAX_RESTARTS {
+            return false;
+        }
+        restarts.push(now);
+        true
+    }
+
+    fn enqueue_event(&self, envelope: &Envelope) {
+        if let Ok(permit) = self.event_tx.try_reserve() {
+            #[cfg(test)]
+            self.event_clones.fetch_add(1, Ordering::Relaxed);
+            permit.send(envelope.clone());
+        } else {
+            let dropped = self.event_drops.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped % EVENT_DROP_WARN_EVERY == 1 {
+                tracing::warn!(plugin = %self.id, dropped, "event backpressure; dropping notification");
+            }
+        }
+    }
+
+    async fn notify_event(client: PluginClient, envelope: Envelope) {
+        match serde_json::to_value(EventNotificationParams { envelope }) {
+            Ok(params) => {
+                let _ = client.notify(METHOD_EVENT, params).await;
+            }
+            Err(error) => tracing::warn!(%error, "event notification serialize failed"),
+        }
+    }
+}
+
+fn validate_initialize(
+    spec: &PluginSpec,
+    init: &crate::plugin::messages::InitializeResult,
+) -> Result<(), PluginError> {
+    if init.protocol_version != crate::plugin::messages::PROTOCOL_VERSION {
+        return Err(PluginError::ProtocolMismatch {
+            expected: crate::plugin::messages::PROTOCOL_VERSION,
+            got: init.protocol_version,
+        });
+    }
+    if !spec.is_activation() && init.plugin.id != spec.id {
+        return Err(PluginError::IdentityMismatch {
+            expected: spec.id.clone(),
+            got: init.plugin.id.clone(),
+        });
+    }
+    if spec.is_activation() && init.plugin.kind != crate::plugin::messages::PluginKindWire::Bun {
+        return Err(PluginError::Json(
+            "bundle sidecar initialize declaration is incompatible".into(),
+        ));
+    }
+    init.contributions.validate(&spec.id)
+}
+
+#[allow(
+    deprecated,
+    reason = "preserve legacy adapter declaration canonicalization"
+)]
+fn canonical_initialize(
+    init: &crate::plugin::messages::InitializeResult,
+) -> Result<Vec<u8>, PluginError> {
+    let mut declaration = init.clone();
+    declaration
+        .contributions
+        .hooks
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    declaration.contributions.tools.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.description.cmp(&right.description))
+            .then_with(|| {
+                canonical_json(&left.input_schema)
+                    .to_string()
+                    .cmp(&canonical_json(&right.input_schema).to_string())
+            })
+    });
+    declaration.contributions.skills.sort_by(|left, right| {
+        left.id
+            .cmp(&right.id)
+            .then_with(|| left.content.cmp(&right.content))
+            .then_with(|| left.digest.cmp(&right.digest))
+    });
+    declaration.contributions.apis.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.description.cmp(&right.description))
+    });
+    let value =
+        serde_json::to_value(declaration).map_err(|error| PluginError::Json(error.to_string()))?;
+    serde_json::to_vec(&canonical_json(&value))
+        .map_err(|error| PluginError::Json(error.to_string()))
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut entries = object.iter().collect::<Vec<_>>();
+            entries.sort_by_key(|(left, _)| *left);
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.clone(), canonical_json(value)))
+                    .collect(),
+            )
+        }
+        Value::Array(values) => Value::Array(values.iter().map(canonical_json).collect()),
+        scalar => scalar.clone(),
+    }
+}
+
+impl PluginHost {
+    /// Signal connections and kill synchronously, even when views survive.
+    /// Retain handles so explicit shutdown can join the I/O and reap processes.
+    pub fn stop_now(&self) {
+        for conn in &self.plugins {
+            conn.stopped.store(true, Ordering::Relaxed);
+            conn.close_tool_observations();
+            if let Some(task) = conn
+                .event_task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                task.abort();
+            }
+            if let Some(live) = conn.lock_live().as_mut() {
+                live.guard.stop_now();
+            }
+        }
+    }
+
+    /// Gracefully stop and reap this owner's processes. Retained views cannot respawn them.
+    pub async fn shutdown(&self) -> Result<(), PluginError> {
+        self.stop(false).await
+    }
+
+    /// Terminate and reap this owner's processes without a shutdown handshake.
+    pub async fn terminate(&self) -> Result<(), PluginError> {
+        self.stop(true).await
+    }
+
+    async fn stop(&self, force: bool) -> Result<(), PluginError> {
+        let mut first_error = None;
+        for conn in &self.plugins {
+            if let Err(error) = conn.close(force).await {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Whether all connections are unstopped and private activations still have transport.
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        self.plugins.iter().all(|conn| {
+            !conn.stopped.load(Ordering::Relaxed)
+                && conn
+                    .activation_loss
+                    .as_ref()
+                    .is_none_or(|token| !token.is_cancelled())
+        })
+    }
+
+    /// Connect one descriptor, retaining its launch policy and process handle.
+    /// `reads` backs the read-only capabilities of generation-owned bundle processes.
+    pub async fn connect(
+        spec: PluginSpec,
+        host: HostInfo,
+        reads: Option<SessionUsageReader>,
+    ) -> Result<Self, PluginError> {
+        let conn = connection::connect_one(spec, host, reads).await?;
+        Ok(Self {
+            plugins: vec![conn],
+        })
+    }
+
+    /// API endpoints declared by this host's processes in their initialize
+    /// replies.
+    #[must_use]
+    pub fn declared_apis(&self) -> Vec<crate::plugin::messages::ApiInfo> {
+        self.plugins
+            .iter()
+            .flat_map(|conn| conn.contributions.apis.iter().cloned())
+            .collect()
+    }
+
+    /// Connect every spec in parallel; failed plugins are logged and omitted.
+    pub async fn connect_all(specs: Vec<PluginSpec>, host: HostInfo) -> Self {
+        Self::connect_all_observed(specs, host).await.0
+    }
+
+    /// Like [`PluginHost::connect_all`], but also returns per-id connect failures.
+    ///
+    /// Successful plugins keep their original `specs` order. Failures map plugin
+    /// id → [`PluginError`].
+    pub async fn connect_all_observed(
+        specs: Vec<PluginSpec>,
+        host: HostInfo,
+    ) -> (Self, BTreeMap<String, PluginError>) {
+        let mut set = tokio::task::JoinSet::new();
+        for (index, spec) in specs.into_iter().enumerate() {
+            let host = host.clone();
+            let id = spec.id.clone();
+            set.spawn(crate::plugin::child_io::io_tasks::scope(
+                crate::plugin::child_io::io_tasks::current(),
+                async move { (index, id, connection::connect_one(spec, host, None).await) },
+            ));
+        }
+        let mut collected: Vec<(usize, Arc<PluginConn>)> = Vec::new();
+        let mut failures = BTreeMap::new();
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((index, _, Ok(conn))) => collected.push((index, conn)),
+                Ok((index, id, Err(error))) => {
+                    tracing::warn!(%error, index, "plugin unavailable");
+                    failures.insert(id, error);
+                }
+                Err(error) => tracing::warn!(%error, "plugin connect task failed"),
+            }
+        }
+        collected.sort_by_key(|(index, _)| *index);
+        let plugins = collected.into_iter().map(|(_, conn)| conn).collect();
+        (Self { plugins }, failures)
+    }
+
+    /// Whether no plugins connected successfully.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.plugins.is_empty()
+    }
+
+    /// Number of successfully connected plugins.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.plugins.len()
+    }
+
+    /// Typed contribution sets per plugin id in declared load order.
+    #[must_use]
+    pub fn contributions(&self) -> Vec<(&str, &PluginContributionSet)> {
+        self.plugins
+            .iter()
+            .map(|conn| (conn.id.as_str(), &conn.contributions))
+            .collect()
+    }
+
+    /// All plugin tools as host [`Tool`] adapters.
+    #[must_use]
+    pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.plugins.iter().flat_map(PluginConn::tools).collect()
+    }
+
+    /// Connected plugins as [`PreparedPlugin`] handles (same order as connect).
+    #[must_use]
+    pub fn prepared_plugins(&self) -> Vec<PreparedPlugin> {
+        self.plugins.clone()
+    }
+
+    /// Current lifecycle status for `id`, if that plugin is loaded.
+    pub async fn plugin_status(&self, id: &str) -> Option<PluginStatus> {
+        for conn in &self.plugins {
+            if conn.id == id {
+                return Some(conn.status().await);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn plugins(&self) -> &[Arc<PluginConn>] {
+        &self.plugins
+    }
+
+    /// Queue an event for every connection that declared the event hook.
+    pub fn fan_out_event(&self, envelope: &Envelope) {
+        for conn in &self.plugins {
+            if conn.has_hook(HookName::Event) {
+                conn.enqueue_event(envelope);
+            }
+        }
+    }
+
+    /// Send a routed API request to the bundle process that declares the endpoint.
+    ///
+    /// Supply a fresh synthetic call id. The client fills the host capability token.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when no bundle process declares the endpoint or it cannot reply.
+    pub async fn request_api(&self, request: ApiRequestParams) -> Result<ApiRequestResult, String> {
+        let conn = self
+            .plugins
+            .iter()
+            .find(|conn| {
+                conn.spec.has_capabilities()
+                    && conn
+                        .contributions
+                        .apis
+                        .iter()
+                        .any(|declared| declared.name == request.api)
+            })
+            .ok_or_else(|| format!("no bundle process declares API endpoint `{}`", request.api))?;
+        conn.request_api(request)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use serde_json::json;
+
+    use super::canonical_initialize;
+    use crate::plugin::messages::{
+        HookName, HookRegistration, InitializeResult, PROTOCOL_VERSION, PluginContributionSet,
+        PluginInfo, PluginKindWire, ToolInfo,
+    };
+
+    async fn control(listener: &TcpListener, mode: &str) -> BufReader<TcpStream> {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket
+            .write_all(format!("{mode}\n").as_bytes())
+            .await
+            .unwrap();
+        BufReader::new(socket)
+    }
+
+    async fn controlled_connection(
+        timeout_ms: u64,
+    ) -> (
+        std::sync::Arc<super::PluginConn>,
+        TcpListener,
+        BufReader<TcpStream>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let script = r#"
+import json, socket, sys, os, threading
+control = socket.create_connection(('127.0.0.1', int(sys.argv[1]))).makefile('rw')
+mode = control.readline().strip()
+threading.Thread(target=lambda: (control.readline(), os._exit(1)), daemon=True).start()
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get('method') == 'initialize':
+        result = {'protocol_version': 1, 'plugin': {'id': 'controlled', 'version': '1', 'kind': 'rust'}, 'hooks': [{'name': 'tool.execute.before'}]}
+    elif req.get('method') == 'shutdown' and not req.get('params', {}).get('hold'):
+        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': {}}), flush=True)
+        break
+    elif mode == 'hold' and not req.get('params', {}).get('ready'):
+        control.write('call\n')
+        control.flush()
+        continue
+    else:
+        result = {}
+    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}), flush=True)
+"#;
+        let spec = crate::plugin::config::PluginSpec {
+            id: "controlled".into(),
+            kind: PluginKindWire::Rust,
+            command: vec![
+                "python3".into(),
+                "-c".into(),
+                script.into(),
+                listener.local_addr().unwrap().port().to_string(),
+            ],
+            timeout_ms: Some(timeout_ms),
+            env: Default::default(),
+            config: Default::default(),
+            plugin_dir: None,
+            launch: crate::plugin::config::ProcessLaunch::Bundle {
+                root: std::env::current_dir().unwrap(),
+                activation: None,
+            },
+        };
+        let (conn, control) = tokio::join!(
+            super::connection::connect_one(
+                spec,
+                crate::plugin::messages::HostInfo {
+                    name: "test".into(),
+                    version: "1".into()
+                },
+                None
+            ),
+            control(&listener, "hold"),
+        );
+        (conn.unwrap(), listener, control)
+    }
+
+    #[tokio::test]
+    async fn full_event_queue_skips_clones_and_worker_joins_on_shutdown() {
+        let spec = crate::plugin::config::PluginSpec {
+            id: "events".into(), kind: PluginKindWire::Rust,
+            command: vec!["python3".into(), "-c".into(), r#"
+import json,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ if 'id' not in r: continue
+ if r['method']=='initialize':
+  result={'protocol_version':1,'plugin':{'id':'events','version':'1','kind':'rust'},'hooks':[{'name':'event'}]}
+ else: result={}
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
+"#.into()],
+            timeout_ms: Some(1000), env: Default::default(), config: Default::default(), plugin_dir: None, launch: Default::default(),
+        };
+        let conn = super::connection::connect_one(
+            spec,
+            crate::plugin::messages::HostInfo {
+                name: "test".into(),
+                version: "1".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let envelope = hya_native_v3_wire::domain::Envelope {
+            seq: hya_native_v3_wire::domain::EventSeq(0),
+            ts_millis: 0,
+            event: hya_native_v3_wire::domain::Event::SessionTitled {
+                session: hya_native_v3_wire::domain::SessionId::new(),
+                title: "queued".into(),
+            },
+        };
+        // The drain task cannot run during this burst on the current-thread runtime.
+        for _ in 0..super::EVENT_QUEUE_CAP + 16 {
+            conn.enqueue_event(&envelope);
+        }
+        assert_eq!(conn.event_tx.capacity(), 0);
+        assert_eq!(
+            conn.event_clones.load(std::sync::atomic::Ordering::Relaxed),
+            super::EVENT_QUEUE_CAP as u64
+        );
+        assert_eq!(
+            conn.event_drops.load(std::sync::atomic::Ordering::Relaxed),
+            16
+        );
+
+        let event = conn
+            .event_task
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .abort_handle();
+        let retained = conn.clone();
+        let host = super::PluginHost {
+            plugins: vec![conn.clone()],
+        };
+        host.stop_now();
+        tokio::time::timeout(std::time::Duration::from_secs(5), host.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), retained.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(event.is_finished());
+        assert!(conn.lock_live().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(5), retained.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_old_failures_do_not_invalidate_replacement() {
+        let (conn, listener, mut child) = controlled_connection(5000).await;
+        let mut calls = (0..8)
+            .map(|_| Box::pin(conn.call_hook_value(HookName::ToolExecuteBefore, json!({}))))
+            .collect::<Vec<_>>();
+        for call in &mut calls {
+            poll_fn(|cx| {
+                assert!(call.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        let mut line = String::new();
+        for _ in 0..8 {
+            child.read_line(&mut line).await.unwrap();
+        }
+        child.get_mut().write_all(b"exit\n").await.unwrap();
+        assert!(matches!(
+            calls.remove(0).await,
+            Err(crate::plugin::PluginError::Closed)
+        ));
+        let (fresh, _child) = tokio::join!(
+            conn.call_hook_value(HookName::ToolExecuteBefore, json!({})),
+            control(&listener, "reply"),
+        );
+        fresh.unwrap();
+        for call in calls {
+            assert!(matches!(
+                call.await,
+                Err(crate::plugin::PluginError::Closed)
+            ));
+        }
+        let status = conn.status().await;
+        let restarts = conn.restarts.lock().await.len();
+        let host = super::PluginHost {
+            plugins: vec![conn],
+        };
+        host.terminate().await.unwrap();
+        assert_eq!(
+            status,
+            super::PluginStatus::Alive,
+            "stale failures must leave the replacement alive"
+        );
+        assert_eq!(restarts, 1, "one crash must cost one restart");
+    }
+
+    #[tokio::test]
+    async fn ordinary_hook_timeout_reuses_the_live_sidecar() {
+        let (conn, _listener, mut child) = controlled_connection(100).await;
+        let old = conn.ensure_client().await.unwrap();
+        let call = conn.call_hook_value(HookName::ToolExecuteBefore, json!({}));
+        let mut line = String::new();
+        let (result, received) = tokio::join!(call, child.read_line(&mut line));
+        assert!(received.unwrap() > 0);
+        assert!(matches!(
+            result,
+            Err(crate::plugin::PluginError::Timeout { .. })
+        ));
+        assert!(!old.is_closed());
+        let current = conn.ensure_client().await.unwrap();
+        assert!(old.same_connection(&current));
+        assert_eq!(
+            conn.call_hook_value(HookName::ToolExecuteBefore, json!({"ready": true}))
+                .await
+                .unwrap(),
+            json!({})
+        );
+        assert!(conn.restarts.lock().await.is_empty());
+        super::PluginHost {
+            plugins: vec![conn],
+        }
+        .terminate()
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_client_replaces_sidecar_after_shutdown_timeout() {
+        let (conn, listener, mut child) = controlled_connection(100).await;
+        let old = conn.ensure_client().await.unwrap();
+        let mut call = Box::pin(old.call(
+            crate::plugin::messages::METHOD_SHUTDOWN,
+            json!({"hold": true}),
+            std::time::Duration::from_millis(100),
+        ));
+        poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        child.read_line(&mut String::new()).await.unwrap();
+        assert!(matches!(
+            call.await,
+            Err(crate::plugin::PluginError::Timeout { .. })
+        ));
+        assert!(old.is_closed());
+        let replacement = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(conn.ensure_client(), control(&listener, "reply"))
+        })
+        .await;
+        let closed = replacement
+            .as_ref()
+            .map(|(client, _)| client.as_ref().unwrap().is_closed())
+            .unwrap_or(true);
+        let host = super::PluginHost {
+            plugins: vec![conn],
+        };
+        host.terminate().await.unwrap();
+        assert!(
+            !closed,
+            "ensure_client must replace the sidecar after a shutdown timeout"
+        );
+    }
+
+    fn declaration() -> InitializeResult {
+        InitializeResult {
+            protocol_version: PROTOCOL_VERSION,
+            plugin: PluginInfo {
+                id: "complete-declaration".to_string(),
+                version: "1.0.0".to_string(),
+                kind: PluginKindWire::Rust,
+            },
+            contributions: PluginContributionSet {
+                hooks: vec![
+                    HookRegistration {
+                        scope: Default::default(),
+                        name: HookName::PermissionAsk.into(),
+                        mode: None,
+                        matcher: None,
+                        cache_grants: None,
+                        registration_id: None,
+                        parallel: None,
+                    },
+                    HookRegistration {
+                        scope: Default::default(),
+                        name: HookName::CommandExecuteBefore.into(),
+                        mode: None,
+                        matcher: None,
+                        cache_grants: None,
+                        registration_id: None,
+                        parallel: None,
+                    },
+                ],
+                tools: vec![
+                    ToolInfo {
+                        effects: None,
+                        name: "zeta".to_string(),
+                        description: "zeta tool".to_string(),
+                        input_schema: json!({
+                            "properties": { "second": { "type": "string" }, "first": { "type": "boolean" } },
+                            "type": "object"
+                        }),
+                    },
+                    ToolInfo {
+                        effects: None,
+                        name: "alpha".to_string(),
+                        description: "alpha tool".to_string(),
+                        input_schema: json!({ "type": "object" }),
+                    },
+                ],
+                skills: Vec::new(),
+                apis: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn initialize_declaration_is_order_independent_and_complete() {
+        let original = declaration();
+        let mut reordered = original.clone();
+        reordered.contributions.hooks.reverse();
+        reordered.contributions.tools.reverse();
+
+        reordered.contributions.tools[1].input_schema = json!({
+            "type": "object",
+            "properties": { "first": { "type": "boolean" }, "second": { "type": "string" } }
+        });
+
+        let canonical = canonical_initialize(&original).unwrap_or_default();
+        assert_eq!(
+            canonical,
+            canonical_initialize(&reordered).unwrap_or_default()
+        );
+
+        let mut changed_hook = original.clone();
+        changed_hook.contributions.hooks[0].name = HookName::SessionEnd.into();
+
+        assert_ne!(
+            canonical,
+            canonical_initialize(&changed_hook).unwrap_or_default()
+        );
+
+        let mut changed_tool = original;
+        changed_tool.contributions.tools[0].description = "changed".to_string();
+
+        assert_ne!(
+            canonical,
+            canonical_initialize(&changed_tool).unwrap_or_default()
+        );
+    }
+}

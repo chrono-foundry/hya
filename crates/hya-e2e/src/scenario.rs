@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use hya_api::sdk::Client;
 use hya_api::v2 as pb;
-use hya_domain::SessionId;
-use hya_sdk::Client;
+use hya_native_v3_wire::domain::SessionId;
 use serde_json::Value;
 
 use crate::backend::{
@@ -405,7 +405,7 @@ pub async fn load_raw_events(
     client: &Client,
     session: SessionId,
     since_seq: Option<u64>,
-) -> Result<Vec<hya_domain::Envelope>, E2eError> {
+) -> Result<Vec<hya_native_v3_wire::domain::Envelope>, E2eError> {
     let response = client
         .list_events_request(&pb::ListEventsRequest {
             session: session.to_string(),
@@ -489,7 +489,7 @@ impl E2eEnv {
         &self,
         session: SessionId,
         since_seq: Option<u64>,
-    ) -> Result<Vec<hya_domain::Envelope>, E2eError> {
+    ) -> Result<Vec<hya_native_v3_wire::domain::Envelope>, E2eError> {
         load_raw_events(&self.client, session, since_seq).await
     }
 

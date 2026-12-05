@@ -7,6 +7,10 @@ use std::{
     time::Duration,
 };
 
+use crate::provider::{
+    OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, oauth::ProviderAuthFlow,
+};
+use crate::tool_loader::{Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply};
 use futures::future::BoxFuture;
 use hya_native_v3_wire::{
     dispatch::provider::{oauth, oauth_host},
@@ -14,10 +18,6 @@ use hya_native_v3_wire::{
     rpc::{CallError, Packet},
     wire::provider as p,
 };
-use hya_provider::{
-    OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, oauth::ProviderAuthFlow,
-};
-use hya_tool_loader::{Attachment, HOST_MESSAGE_BYTES, HostRpc, Incoming, Reply};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use tokio::{
@@ -366,9 +366,10 @@ impl Flow {
             .as_ref()
             .is_some_and(|login| login.loopback || self.facts.loopback_only);
         let host_id = match login {
-            Some(_) => Some(load_host_id(&hya_version::paths::data_dir().ok_or_else(
-                || OAuthError::Config(crate::app::auth::MISSING_DATA_DIR.into()),
-            )?)?),
+            Some(_) => Some(load_host_id(
+                &crate::version::paths::data_dir()
+                    .ok_or_else(|| OAuthError::Config(crate::app::auth::MISSING_DATA_DIR.into()))?,
+            )?),
             None => None,
         };
         let mut listener = if loopback {
@@ -589,9 +590,9 @@ struct FlowGuard<'a> {
 impl FlowGuard<'_> {
     async fn step(
         &mut self,
-        client: &hya_tool_loader::V3Client,
+        client: &crate::tool_loader::V3Client,
         encoding: u32,
-        call: hya_tool_loader::Call,
+        call: crate::tool_loader::Call,
         operation: &Operation,
     ) -> Result<p::OAuthStepResponse, OAuthError> {
         let reply = self

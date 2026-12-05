@@ -15,13 +15,13 @@ use ed25519_dalek::SigningKey;
 use futures::{Sink, Stream, StreamExt};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
-use hya_relay::client::{ClientConfig, RelayClient, register_host};
-use hya_relay::keys::{Psk, StaticKeypair};
-use hya_relay::link::{RelayAddress, RelayLink, RoomId, Transport};
-use hya_relay::proto::{Chunk, ProxyToHost, chunk, proxy_to_host};
-use hya_relay::server::{RelayServer, RelayServerConfig};
-use hya_relay::transport::{ChunkTransport, TransportError};
-use hya_relay::tunnel::{NoiseStream, TunnelConfig};
+use hya_backend::relay_net::client::{ClientConfig, RelayClient, register_host};
+use hya_backend::relay_net::keys::{Psk, StaticKeypair};
+use hya_backend::relay_net::link::{RelayAddress, RelayLink, RoomId, Transport};
+use hya_backend::relay_net::proto::{Chunk, ProxyToHost, chunk, proxy_to_host};
+use hya_backend::relay_net::server::{RelayServer, RelayServerConfig};
+use hya_backend::relay_net::transport::{ChunkTransport, TransportError};
+use hya_backend::relay_net::tunnel::{NoiseStream, TunnelConfig};
 use hyper::body::{Bytes, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -103,7 +103,7 @@ async fn start_host(relay: SocketAddr, seed: u8, mode: Mode) -> Host {
     let addr = RelayAddress::new(false, "127.0.0.1", Some(relay.port()), "").unwrap();
     let client = RelayClient::new(addr, ClientConfig::default()).unwrap();
     let mut control = client.host().await.unwrap();
-    let hash = hya_relay::keys::OpenToken::derive(&id.psk, &id.room()).hash();
+    let hash = hya_backend::relay_net::keys::OpenToken::derive(&id.psk, &id.room()).hash();
     let room = register_host(&mut control, &id.key, &hash, WAIT)
         .await
         .unwrap()

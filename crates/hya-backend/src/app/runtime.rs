@@ -10,26 +10,26 @@ use crate::app::provider_kinds::ProviderKinds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Context as _;
-use hya_bundle::BundleCatalog;
-use hya_core::CoreError;
-use hya_engine::agent_catalog::AgentCatalog;
-use hya_engine::{
+use crate::bundle::BundleCatalog;
+use crate::core_kernel::CoreError;
+use crate::engine::agent_catalog::AgentCatalog;
+use crate::engine::{
     AgentSpec, CategoryRegistry, DRAIN_DEADLINE, EventBus, RuntimeRegistry, SessionEngine,
     TokenAccounting, TurnDrainReport,
 };
+use anyhow::Context as _;
 
 // Single discovery/date implementation lives in crate::engine; re-export for callers.
-use hya_domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
-use hya_plugin::HostInfo;
-use hya_plugin::config::PluginSpec;
-use hya_plugin::mcp::McpServerConfig;
-use hya_provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
-use hya_store::SessionStore;
-use hya_tool::{
+use crate::plugin::HostInfo;
+use crate::plugin::config::PluginSpec;
+use crate::plugin::mcp::McpServerConfig;
+use crate::provider::{DevProvider, ProviderCatalogSnapshot, ProviderRouter, ReasoningEffort};
+use crate::store::SessionStore;
+use crate::tool::{
     Action, AskRequest, InteractionPlane, InvocationPolicy, Mode, PermissionModel, PermissionPlane,
     PermissionRules, QuestionRequest, Rule,
 };
+use hya_native_v3_wire::domain::{AgentName, FinishCause, ModelRef, OwnerRunId, SessionId};
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -47,7 +47,7 @@ pub fn builtin_agent_catalog() -> anyhow::Result<Arc<AgentCatalog>> {
 }
 
 fn catalog_from_prepared(
-    prepared: &[&hya_bundle::PreparedCatalog],
+    prepared: &[&crate::bundle::PreparedCatalog],
 ) -> anyhow::Result<Arc<AgentCatalog>> {
     let bundles = BundleCatalog::from_verified_catalogs(prepared)?;
     Ok(Arc::new(AgentCatalog::new(Arc::new(bundles))?))
@@ -58,7 +58,7 @@ fn catalog_from_prepared(
 /// # Errors
 /// The registry cannot be read or the bundle catalog has conflicting agents.
 pub(crate) async fn installed_agent_catalog(
-    selection: &hya_bundle::BuiltinBundleSelection,
+    selection: &crate::bundle::BuiltinBundleSelection,
     pure: bool,
 ) -> anyhow::Result<Arc<AgentCatalog>> {
     let active =
@@ -66,20 +66,20 @@ pub(crate) async fn installed_agent_catalog(
     catalog_from_prepared(&active.installed.iter().collect::<Vec<_>>())
 }
 
-/// Standalone [`hya_tool::ToolRegistry`] containing the six registry-backed
+/// Standalone [`crate::tool::ToolRegistry`] containing the six registry-backed
 /// standard `hya-bare` tools (`read`, `write`, `edit`, `bash`, `grep`, `skill`).
 /// Combined with the two kernel-exclusive primitives (`todo`, `rewrite`), this
 /// forms the complete 8-tool `hya-bare` surface (ADR-0039).
 #[must_use]
-pub fn bare_tool_registry() -> hya_tool::ToolRegistry {
-    hya_core::kernel::tools::standard_registry()
+pub fn bare_tool_registry() -> crate::tool::ToolRegistry {
+    crate::core_kernel::kernel::tools::standard_registry()
 }
 
 /// Host identity sent to plugins during `initialize` (`name` + crate version).
 pub fn host_info() -> HostInfo {
     HostInfo {
         name: "hya".to_string(),
-        version: hya_version::BACKEND_VERSION.to_string(),
+        version: crate::version::BACKEND_VERSION.to_string(),
     }
 }
 
@@ -101,7 +101,7 @@ pub(crate) const HARNESS_AGENT_BASE: &str = "You are hya, a coding agent.";
 /// Built-in root-session agent id used when neither an explicit override nor
 /// config `default_agent` selects one. Matches `serve`'s own fallback
 /// (`ServerState.default_agent`, then this same built-in agent).
-pub(crate) const BUILTIN_DEFAULT_AGENT_ID: &str = hya_engine::MAIN_AGENT_ID;
+pub(crate) const BUILTIN_DEFAULT_AGENT_ID: &str = crate::engine::MAIN_AGENT_ID;
 
 /// Agent base for server and interactive TUI sessions.
 ///
@@ -197,7 +197,7 @@ pub(crate) async fn resolve_headless_agent_name(
         .resolve_agent(candidate)
         .map(|definition| AgentName::new(definition.stable_id))
         .ok_or_else(|| {
-            CoreError::bundle(hya_bundle::BundleError::UnknownAgentId {
+            CoreError::bundle(crate::bundle::BundleError::UnknownAgentId {
                 agent_id: candidate.to_string(),
             })
         })
@@ -267,10 +267,10 @@ pub struct RuntimeConfig {
     pub(crate) active_bundles: Option<crate::app::installed_bundle_refresh::ActiveBundles>,
 }
 
-/// Read a non-empty [`hya_bundle::BUILTIN_BUNDLES_ENV`] value from the process
+/// Read a non-empty [`crate::bundle::BUILTIN_BUNDLES_ENV`] value from the process
 /// environment.
 pub(crate) fn env_builtin_bundles() -> Option<String> {
-    std::env::var(hya_bundle::BUILTIN_BUNDLES_ENV)
+    std::env::var(crate::bundle::BUILTIN_BUNDLES_ENV)
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -288,7 +288,7 @@ pub struct RuntimeFlags {
     /// (unless `pure` is also set).
     pub bare: bool,
     /// `--bundles <SPEC>`: explicit built-in bundle selection specification
-    /// parsed by [`hya_bundle::BuiltinBundleSelection::parse_spec`]. Takes
+    /// parsed by [`crate::bundle::BuiltinBundleSelection::parse_spec`]. Takes
     /// precedence over `HYA_BUILTIN_BUNDLES` and `config.toml`
     /// `bundles.builtin`; conflicts with `bare`.
     pub bundles: Option<String>,
@@ -334,11 +334,11 @@ impl RuntimeConfig {
     pub(crate) fn with_flags(mut self, flags: RuntimeFlags) -> Self {
         if flags.bare {
             self.settings
-                .set_builtin_bundles(hya_bundle::BuiltinBundleSelection::bare());
+                .set_builtin_bundles(crate::bundle::BuiltinBundleSelection::bare());
             self.default_agent = None;
             self.active_bundles = None;
         } else if let Some(spec) = flags.bundles.as_deref()
-            && let Ok(selection) = hya_bundle::BuiltinBundleSelection::parse_spec(spec)
+            && let Ok(selection) = crate::bundle::BuiltinBundleSelection::parse_spec(spec)
         {
             if !selection.is_enabled("hya/core-agents")
                 && self.default_agent.as_deref() == Some(BUILTIN_DEFAULT_AGENT_ID)
@@ -362,22 +362,24 @@ impl RuntimeConfig {
 fn selection_override(
     bare: bool,
     bundles: Option<&str>,
-) -> anyhow::Result<Option<hya_bundle::BuiltinBundleSelection>> {
+) -> anyhow::Result<Option<crate::bundle::BuiltinBundleSelection>> {
     if bare && bundles.is_some() {
         anyhow::bail!(
             "`--bare` cannot be combined with `--bundles`; omit `--bare` or pass `--bundles bare`"
         );
     }
     if bare {
-        return Ok(Some(hya_bundle::BuiltinBundleSelection::bare()));
+        return Ok(Some(crate::bundle::BuiltinBundleSelection::bare()));
     }
     if let Some(spec) = bundles {
-        return Ok(Some(hya_bundle::BuiltinBundleSelection::parse_spec(spec)?));
+        return Ok(Some(crate::bundle::BuiltinBundleSelection::parse_spec(
+            spec,
+        )?));
     }
     env_builtin_bundles()
         .map(|spec| {
-            hya_bundle::BuiltinBundleSelection::parse_spec(&spec)
-                .with_context(|| format!("parse {}={spec:?}", hya_bundle::BUILTIN_BUNDLES_ENV))
+            crate::bundle::BuiltinBundleSelection::parse_spec(&spec)
+                .with_context(|| format!("parse {}={spec:?}", crate::bundle::BUILTIN_BUNDLES_ENV))
         })
         .transpose()
 }
@@ -386,7 +388,7 @@ fn selection_override(
 pub(crate) fn builtin_selection_for(
     bare: bool,
     bundles: Option<&str>,
-) -> anyhow::Result<hya_bundle::BuiltinBundleSelection> {
+) -> anyhow::Result<crate::bundle::BuiltinBundleSelection> {
     selection_override(bare, bundles)?.map_or_else(config::configured_builtin_bundles, Ok)
 }
 
@@ -539,14 +541,14 @@ async fn configured_runtime(
 pub(crate) struct RuntimeStoreOpenError {
     context: String,
     #[source]
-    source: hya_store::StoreError,
+    source: crate::store::StoreError,
 }
 
 impl RuntimeStoreOpenError {
     /// Whether another runtime owns the database before SQLite opens.
     #[must_use]
     pub(crate) fn is_owner_busy(&self) -> bool {
-        matches!(self.source, hya_store::StoreError::RuntimeOwnerBusy)
+        matches!(self.source, crate::store::StoreError::RuntimeOwnerBusy)
     }
 
     fn into_anyhow(self) -> anyhow::Error {
@@ -618,7 +620,7 @@ pub struct BuiltSessionEngine {
     asks: Option<tokio::sync::mpsc::UnboundedReceiver<AskRequest>>,
     questions: Option<tokio::sync::mpsc::UnboundedReceiver<QuestionRequest>>,
     mcp_control: Arc<dyn crate::server::McpControl>,
-    host_runtime: Arc<dyn hya_tool::host_runtime::HostRuntime>,
+    host_runtime: Arc<dyn crate::tool::host_runtime::HostRuntime>,
     pub(crate) app_host_runtime: Arc<crate::app::host_runtime::AppHostRuntime>,
     lifecycle: RuntimeTaskOwner,
     #[cfg(all(unix, test))]
@@ -637,7 +639,7 @@ impl BuiltSessionEngine {
 
     /// Host runtime handle backing native RPC and drivers.
     #[must_use]
-    pub fn host_runtime(&self) -> Arc<dyn hya_tool::host_runtime::HostRuntime> {
+    pub fn host_runtime(&self) -> Arc<dyn crate::tool::host_runtime::HostRuntime> {
         Arc::clone(&self.host_runtime)
     }
 
@@ -647,7 +649,7 @@ impl BuiltSessionEngine {
     pub(crate) fn driver(
         &self,
         name: &str,
-    ) -> Option<Arc<dyn hya_tool::host_runtime::NativeDriver>> {
+    ) -> Option<Arc<dyn crate::tool::host_runtime::NativeDriver>> {
         self.app_host_runtime.driver(name)
     }
 
@@ -765,7 +767,7 @@ impl BuiltSessionEngine {
     async fn finish_shutdown(&mut self) -> Result<(), CoreError> {
         self.engine
             .store()
-            .drain_and_report_exit(hya_store::EXIT_DRAIN_TIMEOUT)
+            .drain_and_report_exit(crate::store::EXIT_DRAIN_TIMEOUT)
             .await;
         if let Some(owner) = self.runtime_owner {
             self.engine.store().release_runtime_owner(owner)?;
@@ -929,8 +931,8 @@ async fn build_session_engine_inner(
     let app_host_runtime =
         app_host_runtime.with_governor(settings.admission(), settings.has_stream_override());
     let app_host_runtime = Arc::new(app_host_runtime);
-    let host_runtime: Arc<dyn hya_tool::host_runtime::HostRuntime> = app_host_runtime.clone();
-    let registry = hya_core::kernel::tools::standard_registry();
+    let host_runtime: Arc<dyn crate::tool::host_runtime::HostRuntime> = app_host_runtime.clone();
+    let registry = crate::core_kernel::kernel::tools::standard_registry();
     let catalog = catalog_from_prepared(&[])?;
 
     let project_plugins = if options.pure || !options.project_plugins {
@@ -947,7 +949,7 @@ async fn build_session_engine_inner(
     let defer_mcp = options.defer_mcp && !mcp.is_empty();
     let code_mode = settings.code_mode();
     let runtime_registry = RuntimeRegistry::new(registry, catalog)
-        .with_skill_discovery(hya_engine::skill_catalog::discover, Vec::new);
+        .with_skill_discovery(crate::engine::skill_catalog::discover, Vec::new);
     let runtime_registry = if !options.pure
         && let Some(tool) = crate::app::code_mode::tool_for_mode(
             code_mode,
@@ -963,12 +965,12 @@ async fn build_session_engine_inner(
         )
         .context("configured code mode must offer an agent tool")?;
         runtime_registry.with_tool_configuration(move |registry| {
-            let tool = if registry.has_permission(hya_tool::ToolPermission::Task) {
+            let tool = if registry.has_permission(crate::tool::ToolPermission::Task) {
                 Arc::clone(&agent_tool)
             } else {
                 Arc::clone(&tool)
             };
-            hya_code_mode::register(registry, tool)?;
+            crate::code_mode::register(registry, tool)?;
             Ok(())
         })?
     } else {
@@ -1013,13 +1015,15 @@ async fn build_session_engine_inner(
         .map_or(permission, |config| config.global().clone());
     let installed_refresh = InstalledBundleRefresh::new(bundle_registry_path())
         .with_builtin_selection(if options.pure {
-            hya_bundle::BuiltinBundleSelection::bare()
+            crate::bundle::BuiltinBundleSelection::bare()
         } else {
             builtins
         })
         .with_config_file(settings.resolved_config_file())
         .with_io_tasks(lifecycle.io_tasks.clone())
-        .with_host_reads(Arc::new(hya_engine::StoreSessionReads::new(store.clone())))
+        .with_host_reads(Arc::new(crate::engine::StoreSessionReads::new(
+            store.clone(),
+        )))
         .with_host_runtime(app_host_runtime.clone())
         .with_startup_provider_kinds(startup_provider_kinds.clone())
         .with_preloaded_registry(preloaded_bundles)
@@ -1466,20 +1470,20 @@ mod open_store_tests {
 
     #[tokio::test]
     async fn runtime_owner_guard_releases_on_drop_unless_disarmed() {
-        let store = hya_store::SessionStore::connect_memory().await.unwrap();
-        let first = hya_domain::OwnerRunId::new();
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
+        let first = hya_native_v3_wire::domain::OwnerRunId::new();
         store.claim_runtime_owner(first).unwrap();
         {
             let _guard = super::RuntimeOwnerGuard::new(store.clone(), first);
             // While held, another owner cannot claim the store.
             assert!(
                 store
-                    .claim_runtime_owner(hya_domain::OwnerRunId::new())
+                    .claim_runtime_owner(hya_native_v3_wire::domain::OwnerRunId::new())
                     .is_err()
             );
         }
         // Dropping the guard released `first`, so `second` can now claim cleanly.
-        let second = hya_domain::OwnerRunId::new();
+        let second = hya_native_v3_wire::domain::OwnerRunId::new();
         store.claim_runtime_owner(second).unwrap();
         let disarmed = {
             let mut guard = super::RuntimeOwnerGuard::new(store.clone(), second);
@@ -1489,7 +1493,7 @@ mod open_store_tests {
         // Still owned because the guard was disarmed before drop.
         assert!(
             store
-                .claim_runtime_owner(hya_domain::OwnerRunId::new())
+                .claim_runtime_owner(hya_native_v3_wire::domain::OwnerRunId::new())
                 .is_err()
         );
         store.release_runtime_owner(second).unwrap();

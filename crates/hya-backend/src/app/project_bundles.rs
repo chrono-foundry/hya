@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use hya_bundle::{BundleError, BundleSource, PreparedCatalog, SourceFile};
+use crate::bundle::{BundleError, BundleSource, PreparedCatalog, SourceFile};
 
 use crate::app::bundle_registry::BundleRegistryError;
 
@@ -95,7 +95,7 @@ pub(crate) fn load_project_bundle_dirs(
             ))
         })?;
         let content_digest = source_digest(&source);
-        let prepared = hya_bundle::prepare::prepare_package(source)?;
+        let prepared = crate::bundle::prepare::prepare_package(source)?;
         let [bundle] = prepared.bundles() else {
             return Err(BundleRegistryError::BundleRegistryData(format!(
                 "project bundle {} must prepare to exactly one bundle",

@@ -1,0 +1,733 @@
+use std::sync::Arc;
+
+use crate::tool::host_runtime::{HookPoint, HostError, NativeTurnAdmitInput, SHELL_COMMAND};
+use hya_native_v3_wire::domain::{
+    ActorClaim, AgentName, Event, FinishReason, MessageId, PartId, Role, SessionId,
+};
+use tokio_util::sync::CancellationToken;
+
+use super::SessionEngine;
+use crate::core_kernel::CoreError;
+use crate::engine::hooks::{
+    NativeCommandBeforeInput, NativeCommandBeforeOutcome, NativeMessageUserBeforeInput,
+    activation_hook_for,
+};
+use crate::engine::{HookChain, TurnBinding};
+
+fn map_admission_error(error: HostError) -> CoreError {
+    match error {
+        HostError::Cancelled => CoreError::Cancelled,
+        HostError::InvalidInput(reason) => CoreError::Invalid(reason),
+        other => CoreError::Tool(Arc::new(other.into())),
+    }
+}
+
+fn completed_text_events(session: SessionId, role: Role, text: String) -> (MessageId, [Event; 5]) {
+    let message = MessageId::new();
+    let part = PartId::new();
+    (
+        message,
+        [
+            Event::MessageStarted {
+                session,
+                message,
+                role,
+                agent: None,
+                model: None,
+            },
+            Event::TextStart {
+                session,
+                message,
+                part,
+            },
+            Event::TextDelta {
+                session,
+                message,
+                part,
+                delta: text,
+            },
+            Event::TextEnd {
+                session,
+                message,
+                part,
+            },
+            Event::MessageFinished {
+                session,
+                message,
+                role,
+                finish: FinishReason::Stop,
+                tokens: None,
+                cause: None,
+            },
+        ],
+    )
+}
+
+impl SessionEngine {
+    pub(super) async fn admission_binding(
+        &self,
+        session: SessionId,
+    ) -> Result<(TurnBinding, String), CoreError> {
+        let projection = self.read_projection_shared(session).await?;
+        // Every session records its workdir at creation; there is no
+        // process-level fallback (ADR-0024).
+        let workdir = projection
+            .session
+            .workdir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))?;
+        let binding = match self.active_turn_binding(session) {
+            Some(binding) => binding,
+            None => self.bind_session_runtime(session, &workdir).await?,
+        };
+        let stable_id = projection
+            .session
+            .agent
+            .as_ref()
+            .map_or(
+                binding.agent_catalog().default_agent_id(),
+                hya_native_v3_wire::domain::AgentName::as_str,
+            )
+            .to_string();
+        Ok((binding, stable_id))
+    }
+
+    async fn apply_bundle_message_hook(
+        &self,
+        binding: &TurnBinding,
+        stable_id: &str,
+        session: SessionId,
+        text: String,
+    ) -> String {
+        let hooks = binding.bundle_hooks_for_agent(stable_id);
+        if hooks.is_empty() {
+            return text;
+        }
+        crate::engine::HookChain::new(hooks)
+            .message_user_before(NativeMessageUserBeforeInput { session, text })
+            .await
+    }
+
+    /// `command.execute.before` through the process-wide chain, then the
+    /// agent's bundle hooks, until a hook claims the command.
+    pub(super) async fn command_execute_before(
+        &self,
+        binding: &TurnBinding,
+        stable_id: &str,
+        input: NativeCommandBeforeInput,
+    ) -> NativeCommandBeforeOutcome {
+        let text = match self.hooks.command_execute_before(input.clone()).await {
+            NativeCommandBeforeOutcome::Continue { text } => text,
+            claimed @ NativeCommandBeforeOutcome::ExecuteUserTool { .. } => return claimed,
+        };
+        let hooks = binding.bundle_hooks_for_agent(stable_id);
+        if hooks.is_empty() {
+            return NativeCommandBeforeOutcome::Continue { text };
+        }
+        crate::engine::HookChain::new(hooks)
+            .command_execute_before(NativeCommandBeforeInput { text, ..input })
+            .await
+    }
+    /// Let the `turn.admit` hooks refuse a client turn or execution-state
+    /// edit on a child session (input without an actor claim).
+    ///
+    /// # Errors
+    /// [`CoreError::Invalid`] with a hook's refusal; store failures.
+    pub async fn ensure_external_turn_allowed(&self, session: SessionId) -> Result<(), CoreError> {
+        let (root, depth) = self.session_lineage(session).await?;
+        if depth == 0 {
+            return Ok(());
+        }
+        let (binding, _) = self.admission_binding(session).await?;
+        let hooks = HookChain::concat([
+            &self.global_hooks(),
+            &HookChain::new(binding.native_hooks().cloned().collect()),
+        ]);
+        if !hooks.handles(HookPoint::TurnAdmit) {
+            return Ok(());
+        }
+        let agent = self
+            .store
+            .with_projection(session, |projection| projection.session.agent.clone())
+            .await?;
+        hooks
+            .turn_admit(NativeTurnAdmitInput {
+                session,
+                root,
+                agent,
+                actor_claim: None,
+            })
+            .await
+            .map_err(map_admission_error)?;
+        Ok(())
+    }
+
+    fn turn_admit_hooks(&self, session: SessionId) -> HookChain {
+        let global = self.global_hooks();
+        let scoped = activation_hook_for(session);
+        HookChain::concat([Some(&global), scoped.as_deref()].into_iter().flatten())
+    }
+
+    pub(super) async fn apply_turn_admission_hooks(
+        &self,
+        session: SessionId,
+        agent: AgentName,
+        claim: Option<&ActorClaim>,
+        cancel: &CancellationToken,
+    ) -> Result<(), CoreError> {
+        let hooks = self.turn_admit_hooks(session);
+        if !hooks.handles(HookPoint::TurnAdmit) {
+            return Ok(());
+        }
+        let (root, _) = self.session_lineage(session).await?;
+        let input = NativeTurnAdmitInput {
+            session,
+            root,
+            agent: Some(agent),
+            actor_claim: claim.copied(),
+        };
+        let steering = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
+            result = hooks.turn_admit(input) => result.map_err(map_admission_error)?,
+        };
+        if !steering.is_empty() {
+            let events = steering
+                .into_iter()
+                .flat_map(|text| completed_text_events(session, Role::System, text).1)
+                .collect();
+            self.emit_batch_for_actor(claim, session, events).await?;
+        }
+        Ok(())
+    }
+
+    /// Append a system message to the session transcript.
+    pub async fn inject_system_message(
+        &self,
+        session: SessionId,
+        content: String,
+    ) -> Result<MessageId, CoreError> {
+        self.inject_completed_text_message(session, content, Role::System)
+            .await
+    }
+
+    /// Append one completed text message with `role` and return its generated message id.
+    ///
+    /// `session` selects the event log and `content` supplies the only text part. The returned id
+    /// identifies the fully emitted message.
+    async fn inject_completed_text_message(
+        &self,
+        session: SessionId,
+        content: String,
+        role: Role,
+    ) -> Result<MessageId, CoreError> {
+        let (message, events) = completed_text_events(session, role, content);
+        for event in events {
+            self.emit(session, event).await?;
+        }
+        Ok(message)
+    }
+
+    /// Admit a user prompt message and return its id.
+    pub async fn admit_user_prompt(
+        &self,
+        session: SessionId,
+        text: String,
+    ) -> Result<MessageId, CoreError> {
+        self.admit_user_prompt_with_id(session, MessageId::new(), text)
+            .await
+    }
+
+    /// Admit a user prompt using a pre-captured runtime [`TurnBinding`],
+    /// fenced by `actor_claim` when one is given.
+    pub async fn admit_user_prompt_with_binding(
+        &self,
+        actor_claim: Option<&ActorClaim>,
+        session: SessionId,
+        text: String,
+        binding: &TurnBinding,
+        stable_id: &str,
+    ) -> Result<MessageId, CoreError> {
+        self.admit_user_prompt_with_id_and_binding(
+            actor_claim,
+            session,
+            MessageId::new(),
+            text,
+            binding,
+            stable_id,
+        )
+        .await
+    }
+
+    /// Admit a user prompt with a caller-supplied message id.
+    pub(crate) async fn admit_user_prompt_with_id(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        text: String,
+    ) -> Result<MessageId, CoreError> {
+        self.ensure_external_turn_allowed(session).await?;
+        let (binding, stable_id) = self.admission_binding(session).await?;
+        self.admit_user_prompt_with_id_and_binding(
+            None, session, message, text, &binding, &stable_id,
+        )
+        .await
+    }
+
+    /// `text` after `session`'s `message.user.before` hooks, bound as a turn
+    /// on `session` binds (a member through its parent); nothing is appended.
+    ///
+    /// # Errors
+    /// An unknown session or a binding failure.
+    pub async fn user_text_for(
+        &self,
+        session: SessionId,
+        text: String,
+    ) -> Result<String, CoreError> {
+        let projection = self.read_projection_shared(session).await?;
+        let workdir = projection
+            .session
+            .workdir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| CoreError::Invalid(format!("session not found: {session}")))?;
+        let bound = projection.session.parent.unwrap_or(session);
+        let agent = projection.session.agent.clone();
+        drop(projection);
+        let binding = self.bind_session_runtime(bound, &workdir).await?;
+        let stable_id = agent
+            .as_ref()
+            .map_or(
+                binding.agent_catalog().default_agent_id(),
+                hya_native_v3_wire::domain::AgentName::as_str,
+            )
+            .to_string();
+        Ok(self
+            .user_text_after_hooks(&binding, &stable_id, session, text)
+            .await)
+    }
+
+    /// The user text after the `message.user.before` hooks (global, then
+    /// the agent's bundle hooks).
+    pub(crate) async fn user_text_after_hooks(
+        &self,
+        binding: &TurnBinding,
+        stable_id: &str,
+        session: SessionId,
+        text: String,
+    ) -> String {
+        let text = self
+            .hooks
+            .message_user_before(NativeMessageUserBeforeInput { session, text })
+            .await;
+        self.apply_bundle_message_hook(binding, stable_id, session, text)
+            .await
+    }
+
+    /// Admit a user prompt with image attachments (see [`crate::engine::attachments`])
+    /// under the caller-supplied `message` id.
+    ///
+    /// The images are stored in the session's blob table and the user
+    /// message (`MessageStarted`, its text part, `UserPromptContextRecorded`
+    /// naming the blobs, `MessageFinished`) is appended in the same
+    /// transaction, so the prompt is never visible without its images and a
+    /// failure admits nothing. Without attachments this is
+    /// [`Self::admit_user_prompt_with_id`].
+    ///
+    /// # Errors
+    /// [`CoreError::Invalid`] when the attachments fail
+    /// [`crate::engine::attachments::validate_prompt_attachments`] (callers validate
+    /// first to map the error); store failures.
+    pub async fn admit_user_prompt_with_attachments(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        text: String,
+        mut attachments: Vec<crate::engine::attachments::PromptAttachment>,
+    ) -> Result<MessageId, CoreError> {
+        self.ensure_external_turn_allowed(session).await?;
+        if attachments.is_empty() {
+            return self.admit_user_prompt_with_id(session, message, text).await;
+        }
+        crate::engine::attachments::validate_prompt_attachments(&mut attachments)
+            .map_err(|error| CoreError::Invalid(error.to_string()))?;
+        let (binding, stable_id) = self.admission_binding(session).await?;
+        let text = self
+            .user_text_after_hooks(&binding, &stable_id, session, text)
+            .await;
+        let part = PartId::new();
+        let mut blobs = Vec::with_capacity(attachments.len());
+        let mut files = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
+            let hash = crate::engine::attachments::blob_hash(&attachment.data);
+            files.push(crate::engine::attachments::file_entry(
+                PartId::new(),
+                &attachment,
+                &hash,
+            ));
+            blobs.push((hash, attachment.data));
+        }
+        let events = vec![
+            Event::MessageStarted {
+                session,
+                message,
+                role: Role::User,
+                agent: None,
+                model: None,
+            },
+            Event::TextStart {
+                session,
+                message,
+                part,
+            },
+            Event::TextDelta {
+                session,
+                message,
+                part,
+                delta: text,
+            },
+            Event::TextEnd {
+                session,
+                message,
+                part,
+            },
+            Event::UserPromptContextRecorded {
+                session,
+                message,
+                files,
+                agents: Vec::new(),
+            },
+            Event::MessageFinished {
+                session,
+                message,
+                role: Role::User,
+                finish: FinishReason::Stop,
+                tokens: None,
+                cause: None,
+            },
+        ];
+        let envelopes = self
+            .store
+            .append_events_with_blobs(session, &blobs, events)
+            .await?;
+        self.emit_committed(envelopes).await;
+        Ok(message)
+    }
+
+    pub(crate) async fn admit_user_prompt_with_id_and_binding(
+        &self,
+        actor_claim: Option<&ActorClaim>,
+        session: SessionId,
+        message: MessageId,
+        text: String,
+        binding: &TurnBinding,
+        stable_id: &str,
+    ) -> Result<MessageId, CoreError> {
+        let text = self
+            .user_text_after_hooks(binding, stable_id, session, text)
+            .await;
+        let part = PartId::new();
+        self.emit_batch_for_actor(
+            actor_claim,
+            session,
+            vec![
+                Event::MessageStarted {
+                    session,
+                    message,
+                    role: Role::User,
+                    agent: None,
+                    model: None,
+                },
+                Event::TextStart {
+                    session,
+                    message,
+                    part,
+                },
+                Event::TextDelta {
+                    session,
+                    message,
+                    part,
+                    delta: text,
+                },
+                Event::TextEnd {
+                    session,
+                    message,
+                    part,
+                },
+                Event::MessageFinished {
+                    session,
+                    message,
+                    role: Role::User,
+                    finish: FinishReason::Stop,
+                    tokens: None,
+                    cause: None,
+                },
+            ],
+        )
+        .await?;
+        Ok(message)
+    }
+
+    /// Record attached files/agents context for an admitted prompt.
+    pub async fn record_user_prompt_context(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        files: Vec<serde_json::Value>,
+        agents: Vec<serde_json::Value>,
+    ) -> Result<(), CoreError> {
+        if files.is_empty() && agents.is_empty() {
+            return Ok(());
+        }
+        self.emit(
+            session,
+            Event::UserPromptContextRecorded {
+                session,
+                message,
+                files,
+                agents,
+            },
+        )
+        .await
+    }
+
+    /// Admit a command-triggered prompt.
+    pub async fn admit_command_prompt(
+        &self,
+        session: SessionId,
+        command: String,
+        arguments: String,
+        text: String,
+    ) -> Result<MessageId, CoreError> {
+        self.admit_command_prompt_with_id(session, MessageId::new(), command, arguments, text)
+            .await
+    }
+
+    /// Admit a command-triggered prompt with a fixed message id.
+    pub async fn admit_command_prompt_with_id(
+        &self,
+        session: SessionId,
+        message: MessageId,
+        command: String,
+        arguments: String,
+        text: String,
+    ) -> Result<MessageId, CoreError> {
+        self.ensure_external_turn_allowed(session).await?;
+        let (binding, stable_id) = self.admission_binding(session).await?;
+        let input = NativeCommandBeforeInput {
+            session,
+            command: command.clone(),
+            arguments: arguments.clone(),
+            text,
+        };
+        let text = match self
+            .command_execute_before(&binding, &stable_id, input)
+            .await
+        {
+            NativeCommandBeforeOutcome::Continue { text } => text,
+            NativeCommandBeforeOutcome::ExecuteUserTool { .. } => {
+                return Err(CoreError::Invalid(format!(
+                    "a command.execute.before hook claimed `/{command}`; only the `{SHELL_COMMAND}` command can be claimed"
+                )));
+            }
+        };
+        let message = self
+            .admit_user_prompt_with_id_and_binding(
+                None, session, message, text, &binding, &stable_id,
+            )
+            .await?;
+        self.emit(
+            session,
+            Event::CommandExecuted {
+                session,
+                command,
+                arguments,
+                message,
+            },
+        )
+        .await?;
+        Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use futures::future::BoxFuture;
+    use std::sync::Arc;
+
+    use crate::provider::ProviderRouter;
+    use crate::tool::{PermissionPlane, PermissionRules};
+    use hya_native_v3_wire::domain::{AgentName, ModelRef};
+
+    use super::*;
+    use crate::engine::{CreateSession, EventBus};
+    use crate::tool::host_runtime::{NativeHook, NativeTurnAdmitOutcome};
+
+    struct TestAdmissionHook {
+        outcome: std::sync::Mutex<Option<NativeTurnAdmitOutcome>>,
+        entered: CancellationToken,
+    }
+
+    impl TestAdmissionHook {
+        fn once(outcome: NativeTurnAdmitOutcome) -> Arc<Self> {
+            Arc::new(Self {
+                outcome: std::sync::Mutex::new(Some(outcome)),
+                entered: CancellationToken::new(),
+            })
+        }
+    }
+
+    impl NativeHook for TestAdmissionHook {
+        fn id(&self) -> &str {
+            "test-admission"
+        }
+
+        fn hook_points(&self) -> &[HookPoint] {
+            &[HookPoint::TurnAdmit]
+        }
+
+        fn turn_admit<'a>(
+            &'a self,
+            _input: NativeTurnAdmitInput,
+        ) -> BoxFuture<'a, Result<NativeTurnAdmitOutcome, HostError>> {
+            Box::pin(async move {
+                self.entered.cancel();
+                Ok(self.outcome.lock().unwrap().take().unwrap())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_waits_in_order_and_commits_steering_only_after_acceptance() {
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
+        let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+        let engine = SessionEngine::new(
+            store,
+            Arc::new(ProviderRouter::new()),
+            crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
+            permission,
+            EventBus::default(),
+        );
+        let agent = AgentName::new("build");
+        let session = engine
+            .create(CreateSession {
+                parent: None,
+                agent: agent.clone(),
+                model: ModelRef::new("fake"),
+                workdir: "/tmp".into(),
+                project: None,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        let original_seq = engine
+            .read_projection_shared(session)
+            .await
+            .unwrap()
+            .last_seq;
+        let steer = || {
+            TestAdmissionHook::once(NativeTurnAdmitOutcome::Steer {
+                message: "steering".into(),
+            })
+        };
+        let refused = engine.clone().with_hook_list(vec![
+            steer(),
+            TestAdmissionHook::once(NativeTurnAdmitOutcome::Refuse {
+                reason: "admission refused".into(),
+            }),
+        ]);
+        let cancel = CancellationToken::new();
+        let error = refused
+            .apply_turn_admission_hooks(session, agent.clone(), None, &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CoreError::Invalid(reason) if reason == "admission refused"));
+        assert_eq!(
+            engine
+                .read_projection_shared(session)
+                .await
+                .unwrap()
+                .last_seq,
+            original_seq
+        );
+
+        let (ready, until) = tokio::sync::oneshot::channel();
+        let deferred = TestAdmissionHook::once(NativeTurnAdmitOutcome::Defer { until });
+        let entered = deferred.entered.clone();
+        let accepted = engine.with_hook_list(vec![deferred, steer()]);
+        let admission = accepted.apply_turn_admission_hooks(session, agent, None, &cancel);
+        let mut admission = std::pin::pin!(admission);
+        tokio::select! {
+            outcome = &mut admission => panic!("admitted before readiness: {outcome:?}"),
+            () = entered.cancelled() => {}
+        }
+        assert!(futures::poll!(&mut admission).is_pending());
+        ready.send(()).unwrap();
+        admission.await.unwrap();
+        let events = accepted.replay(session).await.unwrap();
+        assert_eq!(events.last().unwrap().seq.0, original_seq + 5);
+        assert!(events.iter().any(|envelope| {
+            matches!(&envelope.event, Event::TextDelta { delta, .. } if delta == "steering")
+        }));
+    }
+
+    #[tokio::test]
+    async fn ordinary_user_message_commits_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let store = crate::store::SessionStore::connect_memory().await.unwrap();
+        let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
+        let engine = SessionEngine::new(
+            store.clone(),
+            Arc::new(ProviderRouter::new()),
+            crate::engine::test_support::runtime(crate::engine::test_support::stand_in_registry()),
+            permission,
+            EventBus::default(),
+        );
+        let session = engine
+            .create(CreateSession {
+                parent: None,
+                agent: AgentName::new("build"),
+                model: ModelRef::new("fake"),
+                workdir: "/tmp".into(),
+                project: None,
+                kind: hya_native_v3_wire::domain::SessionKind::Project,
+            })
+            .await
+            .unwrap();
+        let commits = Arc::new(AtomicUsize::new(0));
+        let mut tx = store.begin_transaction().await.unwrap();
+        let counter = commits.clone();
+        tx.lock_handle().await.unwrap().set_commit_hook(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        tx.rollback().await.unwrap();
+        engine
+            .admit_user_prompt(session, "hello".into())
+            .await
+            .unwrap();
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+        let events = store.replay(session).await.unwrap();
+        let tail = &events[events.len() - 5..];
+        assert!(matches!(
+            tail[0].event,
+            Event::MessageStarted {
+                role: Role::User,
+                ..
+            }
+        ));
+        assert!(matches!(tail[1].event, Event::TextStart { .. }));
+        assert!(matches!(&tail[2].event, Event::TextDelta { delta, .. } if delta == "hello"));
+        assert!(matches!(tail[3].event, Event::TextEnd { .. }));
+        assert!(matches!(
+            tail[4].event,
+            Event::MessageFinished {
+                role: Role::User,
+                ..
+            }
+        ));
+    }
+}

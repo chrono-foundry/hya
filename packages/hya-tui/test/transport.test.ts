@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createDevHandler, withSession } from "../dev/main"
@@ -7,7 +7,7 @@ import { createController, createDebounce, createReconnector, createSessionKeepe
 import { bridgeArgv, bridgeEnv, connectOrStart, containsRelayLink, databasePaths, findRunningServer, historyEntry, initialSessionId, looksLikeRelayLink, parseBridgeReady, parseConnectRemote, parseDiscovery, probeHealth, redactRelayLinks, resolveHyaBinary, startBridge, takeServerToken, type BridgeProcess } from "../src/cli"
 import { bridgeTokenHeaders, HttpError, HyaClient, parseApiCommand, SseDecoder } from "../src/client"
 import { preferencesPath, tuiConfigPath } from "../src/config/tuiConfig"
-import { GrpcHyaClient, resolveGrpcOperation } from "../src/grpc_client"
+import { GrpcHyaClient, resolveGrpcOperation, resolveProtoRoot } from "../src/grpc_client"
 import { parseReloadRequest, reloadArguments, requestReload, startupMark, supervise, takeReloadState, takeSupervision } from "../src/reload"
 import { createAppStore } from "../src/state/store"
 import { tuiVersion } from "../src/version"
@@ -438,5 +438,22 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     expect(await readSession()).toBeUndefined()
 
     expect(withSession(["--server", "http://127.0.0.1:7680", "--continue", "--session", "old"], "hysec_A")).toEqual(["--server", "http://127.0.0.1:7680", "--session", "hysec_A"])
+  })
+
+  test("resolveProtoRoot prefers repo proto over stale dist/proto in source mode", () => {
+    const repo = tempDir()
+    const pkg = join(repo, "packages", "hya-tui")
+    mkdirSync(join(repo, "proto", "hya", "v2"), { recursive: true })
+    mkdirSync(join(pkg, "dist", "proto", "hya", "v2"), { recursive: true })
+    // Source mode resolves live repo ../../proto even when stale dist/proto exists.
+    expect(resolveProtoRoot(pkg, false)).toBe(join(repo, "proto"))
+    // Bundled dist/ mode resolves adjacent dist/proto.
+    expect(resolveProtoRoot(pkg, true)).toBe(join(pkg, "dist", "proto"))
+    // Staged package without repo root resolves package-local proto/.
+    const staged = tempDir()
+    mkdirSync(join(staged, "proto", "hya", "v2"), { recursive: true })
+    mkdirSync(join(staged, "dist", "proto", "hya", "v2"), { recursive: true })
+    expect(resolveProtoRoot(staged, false)).toBe(join(staged, "proto"))
+    expect(resolveProtoRoot(staged, true)).toBe(join(staged, "dist", "proto"))
   })
 })

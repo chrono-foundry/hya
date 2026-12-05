@@ -11,18 +11,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hya_backend::app::bundle_registry::{
     BundleInstallCandidate, BundleRegistry, NamespaceInstallPolicy,
 };
-use hya_domain::{ModelRef, ProjectId};
-use hya_engine::{
+use hya_backend::engine::{
     CatalogScope, EventBus, RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSourceId, SessionEngine,
     TurnBinding,
 };
-use hya_provider::{
+use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
 };
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::{PermissionPlane, PermissionRules};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{PermissionPlane, PermissionRules};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{ModelRef, ProjectId};
 use sha2::{Digest, Sha256};
 use sqlx::Connection;
 
@@ -100,11 +100,11 @@ fn write_project_process(root: &Path, name: &str, bundle_id: &str) {
     std::fs::write(dir.join("tool.json"), "{}").unwrap();
 }
 
-async fn install(registry_path: &Path, source: hya_bundle::BundleSource, digest: u8) {
+async fn install(registry_path: &Path, source: hya_backend::bundle::BundleSource, digest: u8) {
     let registry = BundleRegistry::connect(registry_path.to_str().unwrap())
         .await
         .unwrap();
-    let prepared = hya_bundle::prepare::prepare_package(source).unwrap();
+    let prepared = hya_backend::bundle::prepare::prepare_package(source).unwrap();
     registry
         .install(
             &[],
@@ -125,10 +125,10 @@ fn installed_agent_source(
     namespace: &str,
     agent: &str,
     prompt: &str,
-) -> hya_bundle::BundleSource {
-    hya_bundle::BundleSource::new(
+) -> hya_backend::bundle::BundleSource {
+    hya_backend::bundle::BundleSource::new(
         "installed",
-        vec![hya_bundle::SourceFile::new(
+        vec![hya_backend::bundle::SourceFile::new(
             "bundle.hya.md",
             format!(
                 "---\nkind: Bundle\nschema_version: 2\nidentity: {{ id: {bundle_id}, version: 1.0.0, publisher: hya }}\nnamespace: {namespace}\nagents: [{{ id: {agent}, role: main }}]\n---\n{prompt}\n"
@@ -146,7 +146,7 @@ struct Harness {
 impl Harness {
     async fn new(state: &Path, roots: &[&Path]) -> Self {
         let runtime = Arc::new(RuntimeRegistry::new(
-            hya_tool::ToolRegistry::default(),
+            hya_backend::tool::ToolRegistry::default(),
             hya_backend::app::builtin_agent_catalog().unwrap(),
         ));
         let config = state.join("config.toml");
@@ -451,12 +451,15 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
     .unwrap();
     install(
         &state.join("registry.db"),
-        hya_bundle::BundleSource::new(
+        hya_backend::bundle::BundleSource::new(
             "installed-process",
             vec![
-                hya_bundle::SourceFile::new("bundle.yaml", process_manifest("acme/shared-proc")),
-                hya_bundle::SourceFile::new("runtime.py", pid_script("shared-proc")),
-                hya_bundle::SourceFile::new("tool.json", "{}"),
+                hya_backend::bundle::SourceFile::new(
+                    "bundle.yaml",
+                    process_manifest("acme/shared-proc"),
+                ),
+                hya_backend::bundle::SourceFile::new("runtime.py", pid_script("shared-proc")),
+                hya_backend::bundle::SourceFile::new("tool.json", "{}"),
             ],
         ),
         0x63,
@@ -510,7 +513,7 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
     // Capacity eviction stops the idle Project child and preserves the
     // installed process it shared with a still-bound Project.
     h.engine
-        .set_catalog_scope_cache_config(hya_engine::CatalogScopeCacheConfig {
+        .set_catalog_scope_cache_config(hya_backend::engine::CatalogScopeCacheConfig {
             max_project_scopes: 1,
             ..Default::default()
         });
@@ -765,8 +768,8 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
         async fn stream(
             &self,
             request: CompletionRequest,
-            session: hya_domain::SessionId,
-            message: hya_domain::MessageId,
+            session: hya_native_v3_wire::domain::SessionId,
+            message: hya_native_v3_wire::domain::MessageId,
         ) -> Result<EventStream, ProviderError> {
             self.0.lock().unwrap().push(request);
             Provider::stream(
@@ -807,7 +810,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
 
     let provider = Arc::new(Recording(Default::default()));
     let store = SessionStore::connect_memory().await.unwrap();
-    let owner = hya_domain::OwnerRunId::new();
+    let owner = hya_native_v3_wire::domain::OwnerRunId::new();
     store.claim_runtime_owner(owner).unwrap();
     let (permission, _rx) = PermissionPlane::new(PermissionRules::default());
     let engine = Arc::new(
@@ -816,7 +819,7 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
             Arc::new(
                 ProviderRouter::new()
                     .with(provider.clone())
-                    .with(Arc::new(hya_provider::DevProvider::new())),
+                    .with(Arc::new(hya_backend::provider::DevProvider::new())),
             ),
             h.runtime.clone(),
             permission,
@@ -851,13 +854,13 @@ async fn agent_model_config_applies_to_bundle_agents_across_projects() {
         .await
         .unwrap();
     let session = engine
-        .create(hya_engine::CreateSession {
+        .create(hya_backend::engine::CreateSession {
             parent: None,
-            agent: hya_domain::AgentName::new("tools-agent"),
+            agent: hya_native_v3_wire::domain::AgentName::new("tools-agent"),
             model: ModelRef::new("p/fallback"),
             workdir: root_a.display().to_string(),
             project: Some(registered.id),
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -933,7 +936,7 @@ fn project_bundles_refuses_symlinks_escaping_dot_hya_bundles() {
         matches!(
             err,
             hya_backend::app::project_bundles::ProjectBundleError::Bundle(
-                hya_bundle::BundleError::InvalidSourcePath { .. }
+                hya_backend::bundle::BundleError::InvalidSourcePath { .. }
             )
         ),
         "unexpected error: {err:?}"
@@ -945,7 +948,7 @@ fn project_bundles_refuses_symlinks_escaping_dot_hya_bundles() {
     assert!(matches!(
         err,
         hya_backend::app::project_bundles::ProjectBundleError::Bundle(
-            hya_bundle::BundleError::InvalidSourcePath { .. }
+            hya_backend::bundle::BundleError::InvalidSourcePath { .. }
         )
     ));
 
@@ -960,7 +963,7 @@ fn project_bundles_refuses_symlinks_escaping_dot_hya_bundles() {
     assert!(matches!(
         err,
         hya_backend::app::project_bundles::ProjectBundleError::Bundle(
-            hya_bundle::BundleError::InvalidSourcePath { .. }
+            hya_backend::bundle::BundleError::InvalidSourcePath { .. }
         )
     ));
     let _ = std::fs::remove_dir_all(&scratch);

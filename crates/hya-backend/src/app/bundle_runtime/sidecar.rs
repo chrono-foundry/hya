@@ -6,11 +6,11 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use hya_core::CoreError;
-use hya_engine::TurnBinding;
-use hya_plugin::PreparedPlugin;
-use hya_plugin::messages::{HookId, HookName, HookRegistration};
-use hya_tool::{ResolvedTool, ToolPermission};
+use crate::core_kernel::CoreError;
+use crate::engine::TurnBinding;
+use crate::plugin::PreparedPlugin;
+use crate::plugin::messages::{HookId, HookName, HookRegistration};
+use crate::tool::{ResolvedTool, ToolPermission};
 
 mod activation;
 pub(crate) mod environment;
@@ -40,17 +40,17 @@ pub(crate) fn materialize_bundle_sidecar_resources(
 
     for (kind, selected_ids) in [
         (
-            hya_bundle::ExportKind::Tool,
+            crate::bundle::ExportKind::Tool,
             policy.selected_bundle_tool_ids(),
         ),
-        (hya_bundle::ExportKind::Hook, policy.canonical_hook_ids()),
+        (crate::bundle::ExportKind::Hook, policy.canonical_hook_ids()),
     ] {
         for stable_id in selected_ids {
             let (owner_bundle_id, resource) = catalog
                 .resolve_resource_entry(bundle_id, kind, stable_id)
                 .map_err(CoreError::bundle)?;
             let extensions = catalog
-                .bundle_resources(owner_bundle_id, hya_bundle::ExportKind::Extension)
+                .bundle_resources(owner_bundle_id, crate::bundle::ExportKind::Extension)
                 .ok_or_else(|| {
                     CoreError::Invalid(format!(
                         "bundle extension catalog missing `{owner_bundle_id}`"
@@ -146,9 +146,9 @@ pub(crate) fn materialize_bundle_sidecar_resources(
 }
 
 fn insert_materialized_resource<'a>(
-    resources: &mut BTreeMap<(String, String), &'a hya_bundle::PreparedResource>,
+    resources: &mut BTreeMap<(String, String), &'a crate::bundle::PreparedResource>,
     owner_bundle_id: &str,
-    resource: &'a hya_bundle::PreparedResource,
+    resource: &'a crate::bundle::PreparedResource,
 ) -> Result<(), CoreError> {
     validate_materialized_resource_path(&resource.source_path)?;
     match resources.entry((owner_bundle_id.to_string(), resource.source_path.clone())) {
@@ -231,13 +231,13 @@ pub(crate) fn bind_bundle_sidecar_tools(
         .map(|stable_id| {
             binding
                 .bundle_catalog()
-                .resolve_resource_entry(bundle_id, hya_bundle::ExportKind::Tool, stable_id)
+                .resolve_resource_entry(bundle_id, crate::bundle::ExportKind::Tool, stable_id)
                 .map(|(_, resource)| resource)
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(CoreError::bundle)?;
     let expected =
-        bundle_sidecar_module_resources(binding, stable_agent_id, hya_bundle::ExportKind::Tool)?;
+        bundle_sidecar_module_resources(binding, stable_agent_id, crate::bundle::ExportKind::Tool)?;
     let declarations = &plugin.contributions().tools;
     if expected.len() != declarations.len() {
         return Err(CoreError::Invalid(format!(
@@ -260,7 +260,7 @@ pub(crate) fn bind_bundle_sidecar_tools(
             })?;
     }
     for resource in selected {
-        let effects = hya_tool_loader::tool_effect_selector(resource)
+        let effects = crate::tool_loader::tool_effect_selector(resource)
             .map_err(CoreError::Invalid)?
             .or_else(|| {
                 declarations
@@ -290,8 +290,8 @@ pub(crate) fn bind_bundle_sidecar_tools(
 fn bundle_sidecar_module_resources<'a>(
     binding: &'a TurnBinding,
     stable_agent_id: &str,
-    kind: hya_bundle::ExportKind,
-) -> Result<Vec<&'a hya_bundle::PreparedResource>, CoreError> {
+    kind: crate::bundle::ExportKind,
+) -> Result<Vec<&'a crate::bundle::PreparedResource>, CoreError> {
     let policy = binding
         .agent_resource_policy(stable_agent_id)
         .map_err(CoreError::bundle)?;
@@ -304,10 +304,10 @@ fn bundle_sidecar_module_resources<'a>(
     let mut paths = BTreeSet::new();
     for (kind, ids) in [
         (
-            hya_bundle::ExportKind::Tool,
+            crate::bundle::ExportKind::Tool,
             policy.selected_bundle_tool_ids(),
         ),
-        (hya_bundle::ExportKind::Hook, policy.canonical_hook_ids()),
+        (crate::bundle::ExportKind::Hook, policy.canonical_hook_ids()),
     ] {
         for id in ids {
             let (_, resource) = binding
@@ -342,13 +342,13 @@ fn declared_bundle_sidecar_hooks(
         };
         seen.insert(name);
     }
-    hya_plugin::messages::PluginContributionSet {
+    crate::plugin::messages::PluginContributionSet {
         hooks: registrations.to_vec(),
         ..Default::default()
     }
     .validate("bundle sidecar")
     .map_err(|error| match error {
-        hya_plugin::PluginError::DuplicateContribution { id, .. } => {
+        crate::plugin::PluginError::DuplicateContribution { id, .. } => {
             CoreError::Invalid(format!("duplicate Bundle sidecar hook declaration `{id}`"))
         }
         error => CoreError::Invalid(error.to_string()),
@@ -365,7 +365,7 @@ pub(crate) fn validate_bundle_sidecar_hooks(
     let actual = declared_bundle_sidecar_hooks(registrations)?;
     let mut expected = BTreeSet::new();
     for resource in
-        bundle_sidecar_module_resources(binding, stable_agent_id, hya_bundle::ExportKind::Hook)?
+        bundle_sidecar_module_resources(binding, stable_agent_id, crate::bundle::ExportKind::Hook)?
     {
         let hook = match resource.local_id.as_str() {
             "event" => HookName::Event,

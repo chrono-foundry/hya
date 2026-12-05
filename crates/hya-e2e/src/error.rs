@@ -28,8 +28,8 @@ pub enum E2eError {
     Other(String),
 }
 
-impl From<hya_sdk::ClientError> for E2eError {
-    fn from(value: hya_sdk::ClientError) -> Self {
+impl From<hya_api::sdk::ClientError> for E2eError {
+    fn from(value: hya_api::sdk::ClientError) -> Self {
         Self::Client(value.to_string())
     }
 }

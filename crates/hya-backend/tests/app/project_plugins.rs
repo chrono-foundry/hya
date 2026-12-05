@@ -10,17 +10,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hya_backend::app::{InvocationPolicy, agent_with_model, build_session_engine, offline_router};
-use hya_domain::{ProjectId, SessionId};
-use hya_engine::hooks::NativeMessageUserBeforeInput;
-use hya_engine::{
+use hya_backend::engine::hooks::NativeMessageUserBeforeInput;
+use hya_backend::engine::{
     CatalogScope, CatalogScopeCacheConfig, CreateSession, EventBus, HookChain, RuntimeRegistry,
     SessionEngine, TurnBinding,
 };
-use hya_plugin::config::PluginSpec;
-use hya_plugin::messages::PluginKindWire;
-use hya_provider::ProviderRouter;
-use hya_store::SessionStore;
-use hya_tool::{Action, Decision, PermissionPlane, PermissionRules, Resource};
+use hya_backend::plugin::config::PluginSpec;
+use hya_backend::plugin::messages::PluginKindWire;
+use hya_backend::provider::ProviderRouter;
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{Action, Decision, PermissionPlane, PermissionRules, Resource};
+use hya_native_v3_wire::domain::{ProjectId, SessionId};
 
 fn temp_path(suffix: &str) -> PathBuf {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -139,7 +139,7 @@ struct Harness {
 impl Harness {
     async fn new(state: &Path, roots: &[&Path]) -> Self {
         let runtime = Arc::new(RuntimeRegistry::new(
-            hya_tool::ToolRegistry::default(),
+            hya_backend::tool::ToolRegistry::default(),
             hya_backend::app::builtin_agent_catalog().unwrap(),
         ));
         let config = state.join("config.toml");
@@ -191,7 +191,7 @@ fn project(roots: &[&Path]) -> CatalogScope {
 }
 
 async fn user_text(binding: &TurnBinding, session: SessionId, text: &str) -> String {
-    HookChain::new(binding.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID))
+    HookChain::new(binding.bundle_hooks_for_agent(hya_backend::engine::BARE_AGENT_ID))
         .message_user_before(NativeMessageUserBeforeInput {
             session,
             text: text.to_string(),
@@ -200,7 +200,7 @@ async fn user_text(binding: &TurnBinding, session: SessionId, text: &str) -> Str
 }
 
 async fn permission(binding: &TurnBinding, session: SessionId) -> Option<Decision> {
-    HookChain::new(binding.bundle_hooks_for_agent(hya_engine::BARE_AGENT_ID))
+    HookChain::new(binding.bundle_hooks_for_agent(hya_backend::engine::BARE_AGENT_ID))
         .permission_ask(Some(session), Action::Bash, &Resource::Command("ls".into()))
         .await
 }
@@ -322,7 +322,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
             model: agent.model.clone(),
             workdir: cfg_root.display().to_string(),
             project: Some(with_p.id),
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -333,7 +333,7 @@ async fn project_plugins_isolation_hooks_first_root_and_config_precedence() {
             model: agent.model.clone(),
             workdir: other_root.display().to_string(),
             project: Some(without_p.id),
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();
@@ -429,11 +429,11 @@ async fn plugin_respawn_session_hooks_invalidation_and_eviction() {
         .engine
         .create(CreateSession {
             parent: None,
-            agent: hya_domain::AgentName::new(hya_engine::BARE_AGENT_ID),
-            model: hya_domain::ModelRef::new("fake"),
+            agent: hya_native_v3_wire::domain::AgentName::new(hya_backend::engine::BARE_AGENT_ID),
+            model: hya_native_v3_wire::domain::ModelRef::new("fake"),
             workdir: root.display().to_string(),
             project: Some(project_id),
-            kind: hya_domain::SessionKind::Project,
+            kind: hya_native_v3_wire::domain::SessionKind::Project,
         })
         .await
         .unwrap();

@@ -165,11 +165,13 @@ fn show_without_session_preserves_legacy_output() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn show_session_grants_from_the_daemon_and_offline_projection() -> crate::common::TestResult {
-    use hya_domain::permission::{
+    use hya_backend::store::SessionStore;
+    use hya_native_v3_wire::domain::permission::{
         PermissionGrant, PermissionGrantBinding, PermissionGrantScope, PermissionSource,
     };
-    use hya_domain::{AgentName, Event, ModelRef, PermissionRequestId, SessionId, SessionKind};
-    use hya_store::SessionStore;
+    use hya_native_v3_wire::domain::{
+        AgentName, Event, ModelRef, PermissionRequestId, SessionId, SessionKind,
+    };
 
     let home = tempfile::tempdir()?;
     let db = home.path().join("hya.db");
@@ -288,7 +290,7 @@ async fn show_session_grants_from_the_daemon_and_offline_projection() -> crate::
             "--bind",
             "127.0.0.1:0",
         ]);
-    let discovery = hya_store::database_paths(db)?
+    let discovery = hya_backend::store::database_paths(db)?
         .ok_or("expected discovery path")?
         .discovery;
     let mut server =
@@ -316,7 +318,7 @@ async fn show_session_grants_from_the_daemon_and_offline_projection() -> crate::
     report["active_grants"] = Value::Array(live);
     assert_eq!(json(home.path(), &explicit)?, report);
     assert!(
-        hya_sdk::Sdk::for_local_daemon(&server.url, "")?
+        hya_api::sdk::Sdk::for_local_daemon(&server.url, "")?
             .revoke_session_grant(&session, &live_id)
             .await?
     );

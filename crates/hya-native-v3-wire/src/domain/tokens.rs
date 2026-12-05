@@ -6,7 +6,6 @@ str_enum! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
     TokenAccountingMode { #[default] Auto => "auto", Provider => "provider", Estimate => "estimate" };
 }
-
 impl TokenAccountingMode {
     /// Parse a configuration or environment value.
     #[must_use]

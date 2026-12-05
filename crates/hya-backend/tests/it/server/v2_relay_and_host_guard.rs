@@ -13,15 +13,15 @@ use std::time::Duration;
 use futures::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full};
 use hya_api::v2 as pb;
+use hya_backend::relay_net::client::{ClientConfig, ClientError, ReconnectPolicy, RelayClient};
+use hya_backend::relay_net::link::RelayLink;
+use hya_backend::relay_net::server::{RelayServer, RelayServerConfig};
+use hya_backend::relay_net::transport::ChunkTransport;
+use hya_backend::relay_net::tunnel::{NoiseStream, TunnelConfig};
 use hya_backend::server::relay_host::RelayState;
 use hya_backend::server::{
     AppState, HostPolicy, RelayHost, RelayHostConfig, RelaySettings, ShutdownReason, build, router,
 };
-use hya_relay::client::{ClientConfig, ClientError, ReconnectPolicy, RelayClient};
-use hya_relay::link::RelayLink;
-use hya_relay::server::{RelayServer, RelayServerConfig};
-use hya_relay::transport::ChunkTransport;
-use hya_relay::tunnel::{NoiseStream, TunnelConfig};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};

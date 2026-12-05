@@ -14,7 +14,7 @@
 //! (`bundle.yaml`)
 //! whose `resources.*[].path` references the translated files; `files` carries
 //! those translated file contents verbatim. The Rust side materializes both
-//! into a [`hya_bundle::BundleSource`] and installs through the normal
+//! into a [`crate::bundle::BundleSource`] and installs through the normal
 //! prepare/package/registry path, so digests are computed by the canonical
 //! preparer rather than duplicated here.
 

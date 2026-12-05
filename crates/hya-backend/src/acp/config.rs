@@ -1,8 +1,8 @@
 //! Session modes and config options over the hya session's permission mode,
 //! model, and the model's reasoning effort (its `#variant` suffix).
 use agent_client_protocol::{Error, Result, v1::schema as acp};
+use hya_api::sdk::Sdk;
 use hya_api::v2 as pb;
-use hya_sdk::Sdk;
 
 use super::api;
 

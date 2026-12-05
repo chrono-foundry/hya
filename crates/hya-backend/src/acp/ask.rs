@@ -179,7 +179,7 @@ pub(super) async fn answer(
     };
     match result {
         Ok(_) => Ok(()),
-        Err(hya_sdk::SdkError::Api { code, .. }) if code == "not_found" => Ok(()),
+        Err(hya_api::sdk::SdkError::Api { code, .. }) if code == "not_found" => Ok(()),
         Err(e) => Err(api(e)),
     }
 }

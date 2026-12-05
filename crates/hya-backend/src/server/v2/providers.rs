@@ -11,10 +11,10 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use super::Json;
+use crate::provider::{ProviderError, valid_provider_id};
 use axum::extract::{Path as AxumPath, Query, State};
 use hya_api::v2 as pb;
-use hya_domain::{FinishReason, ModelRef};
-use hya_provider::{ProviderError, valid_provider_id};
+use hya_native_v3_wire::domain::{FinishReason, ModelRef};
 
 use crate::app::ProviderManager;
 use crate::app::config::ModelEntryOverride;

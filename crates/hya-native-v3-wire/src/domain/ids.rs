@@ -62,36 +62,30 @@ pub const HYSEC_SUFFIX_LEN: usize = 20;
 const HYSEC_CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 impl SessionId {
-    /// Mint a fresh `hysec_` session id backed by OS-provided randomness.
+    /// Mint a fresh `hysec_` session id backed by OS randomness.
     #[must_use]
     pub fn new() -> Self {
-        let (mut out, mut filled, mut entropy, mut idx) =
-            ([0u8; HYSEC_SUFFIX_LEN], 0, [0u8; 32], 32);
-        while filled < HYSEC_SUFFIX_LEN {
-            if idx >= entropy.len() {
-                OsRng.unwrap_err().fill_bytes(&mut entropy);
-                idx = 0;
+        let (mut out, mut n, mut buf, mut i) = ([0u8; HYSEC_SUFFIX_LEN], 0, [0u8; 32], 32);
+        while n < HYSEC_SUFFIX_LEN {
+            if i >= buf.len() {
+                OsRng.unwrap_err().fill_bytes(&mut buf);
+                i = 0;
             }
-            let b = entropy[idx];
-            idx += 1;
+            let b = buf[i];
+            i += 1;
             if b < 248 {
-                out[filled] = HYSEC_CHARSET[(b as usize) % HYSEC_CHARSET.len()];
-                filled += 1;
+                out[n] = HYSEC_CHARSET[(b as usize) % HYSEC_CHARSET.len()];
+                n += 1;
             }
         }
         Self(out)
     }
-
     /// Durable storage key: ASCII display bytes including `hysec_`.
     #[must_use]
     pub fn storage_key(&self) -> Vec<u8> {
-        let mut key = Vec::with_capacity(HYSEC_PREFIX.len() + HYSEC_SUFFIX_LEN);
-        key.extend_from_slice(HYSEC_PREFIX.as_bytes());
-        key.extend_from_slice(&self.0);
-        key
+        [HYSEC_PREFIX.as_bytes(), &self.0].concat()
     }
 }
-
 impl Default for SessionId {
     fn default() -> Self {
         Self::new()
@@ -100,20 +94,15 @@ impl Default for SessionId {
 impl std::fmt::Display for SessionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(HYSEC_PREFIX)?;
-        for &b in &self.0 {
-            write!(f, "{}", char::from(b))?;
-        }
-        Ok(())
+        f.write_str(std::str::from_utf8(&self.0).unwrap_or_default())
     }
 }
 impl std::str::FromStr for SessionId {
     type Err = SessionIdParseError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let Some(suffix) = s.strip_prefix(HYSEC_PREFIX) else {
-            return Err(SessionIdParseError(
-                "session id must start with hysec_".into(),
-            ));
-        };
+        let suffix = s
+            .strip_prefix(HYSEC_PREFIX)
+            .ok_or_else(|| SessionIdParseError("session id must start with hysec_".into()))?;
         if suffix.len() != HYSEC_SUFFIX_LEN {
             return Err(SessionIdParseError(format!(
                 "hysec_ session id suffix must be exactly {HYSEC_SUFFIX_LEN} chars, got {}",
@@ -171,59 +160,31 @@ uuid_id!(
     "Pending user-question request id (`q_` + UUIDv7)."
 );
 
-/// Monotonic identity of one immutable runtime configuration snapshot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ConfigGeneration(u64);
-impl ConfigGeneration {
-    /// First generation value (`1`).
-    pub const INITIAL: Self = Self(1);
-    /// Generation from raw counter.
-    #[must_use]
-    pub const fn from_raw(value: u64) -> Self {
-        Self(value)
-    }
-    /// Raw generation counter.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-    /// Next generation, or `None` on overflow.
-    #[must_use]
-    pub const fn checked_next(self) -> Option<Self> {
-        match self.0.checked_add(1) {
-            Some(n) => Some(Self(n)),
-            None => None,
+macro_rules! counter_id {
+    ($($name:ident, $ctor:ident;)*) => {$(
+        #[doc = concat!("Monotonic counter `", stringify!($name), "`.")]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(u64);
+        impl $name {
+            /// First value (`1`).
+            pub const INITIAL: Self = Self(1);
+            /// Construct from raw counter.
+            #[must_use]
+            pub const fn $ctor(value: u64) -> Self { Self(value) }
+            /// Raw counter value.
+            #[must_use]
+            pub const fn get(self) -> u64 { self.0 }
+            /// Next value, or `None` on overflow.
+            #[must_use]
+            pub const fn checked_next(self) -> Option<Self> {
+                match self.0.checked_add(1) { Some(n) => Some(Self(n)), None => None }
+            }
         }
-    }
+    )*};
 }
 
-/// Monotonic incarnation number for one persisted actor identity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ActorEpoch(u64);
-impl ActorEpoch {
-    /// First epoch (`1`).
-    pub const INITIAL: Self = Self(1);
-    /// Raw epoch counter.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-    /// Next epoch, or `None` on overflow.
-    #[must_use]
-    pub const fn checked_next(self) -> Option<Self> {
-        match self.0.checked_add(1) {
-            Some(n) => Some(Self(n)),
-            None => None,
-        }
-    }
-    /// Rehydrate an epoch from storage.
-    #[must_use]
-    pub const fn from_storage(value: u64) -> Self {
-        Self(value)
-    }
-}
+counter_id!(ConfigGeneration, from_raw; ActorEpoch, from_storage;);
 
 /// Per-process diagnostic identity for runtime ownership and recovery fences.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -266,7 +227,7 @@ pub_struct! {
 pub struct OperationId(Uuid);
 const OPERATION_ID_NAMESPACE: Uuid = Uuid::from_u128(0x8b2f_3e1c_ec18_5a5f_8d8d_95f3_d6e3_c1b7);
 impl OperationId {
-    /// Derive the single durable operation id for a tool call.
+    /// Derive the durable operation id for a tool call.
     #[must_use]
     pub fn from_tool_call(source: ToolCallId) -> Self {
         Self(Uuid::new_v5(

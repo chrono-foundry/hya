@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use hya_provider::Protocol;
+use crate::provider::Protocol;
 
 use super::OAuthError;
 
@@ -18,12 +18,12 @@ pub(crate) async fn fetch_oauth_models(
     access_token: &str,
     account_id: Option<&str>,
     base_url: &str,
-) -> Result<Vec<hya_provider::DiscoveredModel>, OAuthError> {
-    let outcome = hya_provider::discover_models(hya_provider::CatalogDiscoveryRequest::new(
+) -> Result<Vec<crate::provider::DiscoveredModel>, OAuthError> {
+    let outcome = crate::provider::discover_models(crate::provider::CatalogDiscoveryRequest::new(
         "oauth-preview",
         protocol,
         base_url,
-        Some(hya_provider::RouteCredential::new(
+        Some(crate::provider::RouteCredential::new(
             access_token,
             account_id.map(str::to_owned),
         )),
@@ -33,25 +33,27 @@ pub(crate) async fn fetch_oauth_models(
 }
 
 pub(super) fn preview_models_from_outcome(
-    outcome: hya_provider::ProviderDiscoveryOutcome,
-) -> Result<Vec<hya_provider::DiscoveredModel>, OAuthError> {
+    outcome: crate::provider::ProviderDiscoveryOutcome,
+) -> Result<Vec<crate::provider::DiscoveredModel>, OAuthError> {
     match outcome {
-        hya_provider::ProviderDiscoveryOutcome::Discovered { models, .. } => Ok(models),
-        hya_provider::ProviderDiscoveryOutcome::Empty { .. } => Err(OAuthError::Protocol(
+        crate::provider::ProviderDiscoveryOutcome::Discovered { models, .. } => Ok(models),
+        crate::provider::ProviderDiscoveryOutcome::Empty { .. } => Err(OAuthError::Protocol(
             "OAuth model catalog returned no models".into(),
         )),
-        hya_provider::ProviderDiscoveryOutcome::AuthRequired => Err(OAuthError::Protocol(
+        crate::provider::ProviderDiscoveryOutcome::AuthRequired => Err(OAuthError::Protocol(
             "OAuth model catalog requires authentication".into(),
         )),
-        hya_provider::ProviderDiscoveryOutcome::AuthRejected => Err(OAuthError::Protocol(
+        crate::provider::ProviderDiscoveryOutcome::AuthRejected => Err(OAuthError::Protocol(
             "OAuth model catalog rejected the credential".into(),
         )),
-        hya_provider::ProviderDiscoveryOutcome::Failed { error } => {
+        crate::provider::ProviderDiscoveryOutcome::Failed { error } => {
             Err(OAuthError::Protocol(error.to_string()))
         }
-        hya_provider::ProviderDiscoveryOutcome::Unsupported { kind } => Err(OAuthError::Protocol(
-            format!("OAuth model catalog does not support kind `{kind}`"),
-        )),
+        crate::provider::ProviderDiscoveryOutcome::Unsupported { kind } => {
+            Err(OAuthError::Protocol(format!(
+                "OAuth model catalog does not support kind `{kind}`"
+            )))
+        }
     }
 }
 
@@ -62,9 +64,10 @@ mod tests {
 
     #[test]
     fn oauth_preview_keeps_failure_without_a_fallback_model() {
-        let result = preview_models_from_outcome(hya_provider::ProviderDiscoveryOutcome::Failed {
-            error: hya_provider::CatalogFailure::BodyTooLarge,
-        });
+        let result =
+            preview_models_from_outcome(crate::provider::ProviderDiscoveryOutcome::Failed {
+                error: crate::provider::CatalogFailure::BodyTooLarge,
+            });
         assert!(
             matches!(result, Err(OAuthError::Protocol(message)) if message.contains("too large"))
         );

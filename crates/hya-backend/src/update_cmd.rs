@@ -1,5 +1,6 @@
 //! Release preflight, activation and daemon handover.
 use crate::app::bundle_registry::{BundleRegistry, LoadedBundleRegistrySnapshot, StagedNativeAbi};
+use crate::bundle::PreparedRuntimeKind;
 use crate::bundle_tooling::{
     admin,
     registry::{
@@ -8,7 +9,6 @@ use crate::bundle_tooling::{
 };
 use crate::release_install::{ReleaseInstallArgs, ReleaseStage, stage_release_install};
 use anyhow::Context as _;
-use hya_bundle::PreparedRuntimeKind;
 use std::path::Path;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -204,11 +204,12 @@ async fn prepare_native(
             let bundle = &loaded.prepared.bundles()[0];
             bundle.runtime().is_some_and(|runtime| {
                 runtime.kind == PreparedRuntimeKind::Native
-                    && (runtime.abi_version != Some(hya_tool_loader::ABI_VERSION_V3)
+                    && (runtime.abi_version != Some(crate::tool_loader::ABI_VERSION_V3)
                         || runtime.native_artifact.as_ref().is_none_or(|artifact| {
                             artifact.target != target.target
-                                || artifact.abi_version != hya_tool_loader::ABI_VERSION_V3
-                                || hya_tool_loader::check_bundle_v3_compatibility(bundle).is_err()
+                                || artifact.abi_version != crate::tool_loader::ABI_VERSION_V3
+                                || crate::tool_loader::check_bundle_v3_compatibility(bundle)
+                                    .is_err()
                         }))
             })
         })
@@ -218,7 +219,7 @@ async fn prepare_native(
     }
     let options = BuildOptions {
         target: &target,
-        rustc: hya_version::RUSTC,
+        rustc: crate::version::RUSTC,
         yes: args.yes,
         auto_toolchain: args.auto_toolchain,
         abi_sdk_override: None,

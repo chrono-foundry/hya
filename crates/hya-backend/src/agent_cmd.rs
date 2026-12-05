@@ -36,7 +36,7 @@ async fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyh
         .await?;
         let mut ordinary = catalog.selectable();
         if pure {
-            ordinary.retain(|agent| matches!(agent.origin, hya_engine::AgentOrigin::Builtin));
+            ordinary.retain(|agent| matches!(agent.origin, crate::engine::AgentOrigin::Builtin));
         }
         ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
         let rows: Vec<serde_json::Value> = ordinary
@@ -46,8 +46,8 @@ async fn list(bare: bool, bundles: Option<&str>, pure: bool, json: bool) -> anyh
                     "id": agent.stable_id,
                     "mode": agent.selector_mode(),
                     "origin": match agent.origin {
-                        hya_engine::AgentOrigin::Builtin => "builtin",
-                        hya_engine::AgentOrigin::Bundle { .. } => "bundle",
+                        crate::engine::AgentOrigin::Builtin => "builtin",
+                        crate::engine::AgentOrigin::Bundle { .. } => "bundle",
                     },
                     "description": agent.description,
                 })
@@ -79,7 +79,7 @@ async fn list_text(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Res
     .await?;
     let mut ordinary = catalog.selectable();
     if pure {
-        ordinary.retain(|agent| matches!(agent.origin, hya_engine::AgentOrigin::Builtin));
+        ordinary.retain(|agent| matches!(agent.origin, crate::engine::AgentOrigin::Builtin));
     }
     ordinary.sort_by(|left, right| left.stable_id.cmp(right.stable_id));
     let mut text = String::new();
@@ -89,8 +89,8 @@ async fn list_text(bare: bool, bundles: Option<&str>, pure: bool) -> anyhow::Res
         text.push_str(agent.selector_mode());
         text.push(')');
         text.push_str(match agent.origin {
-            hya_engine::AgentOrigin::Builtin => " [builtin]\n",
-            hya_engine::AgentOrigin::Bundle { .. } => " [bundle]\n",
+            crate::engine::AgentOrigin::Builtin => " [builtin]\n",
+            crate::engine::AgentOrigin::Bundle { .. } => " [bundle]\n",
         });
         if let Some(description) = agent.description.filter(|text| !text.is_empty()) {
             text.push_str("  ");

@@ -2,17 +2,17 @@ use crate::app::provider_kinds::ProviderKinds;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use anyhow::Context as _;
-use hya_provider::{
+use crate::provider::{
     AuthPresence, HttpProvider, ModelCatalogSource, Protocol, ProviderAuthFlow, ProviderAuthState,
     ReasoningEffort, RouteCredential,
 };
+use anyhow::Context as _;
 use serde::Deserialize;
 
 use super::models_file::{ModelsFile, matches_glob, preset};
-use hya_provider::http::ModelMetadata;
-use hya_provider::registry::{RegistryModel, embedded_registry};
-use hya_provider::{ModelCompat, ModelCost};
+use crate::provider::http::ModelMetadata;
+use crate::provider::registry::{RegistryModel, embedded_registry};
+use crate::provider::{ModelCompat, ModelCost};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,9 +148,9 @@ pub(super) struct ProviderRetryFile {
 fn resolve_provider_retry(
     global: Option<&ProviderRetryFile>,
     per_provider: Option<&ProviderRetryFile>,
-) -> hya_provider::RetryConfig {
-    let defaults = hya_provider::RetryConfig::default();
-    let mut retry = hya_provider::RetryConfig {
+) -> crate::provider::RetryConfig {
+    let defaults = crate::provider::RetryConfig::default();
+    let mut retry = crate::provider::RetryConfig {
         max_attempts: global
             .and_then(|block| block.max_attempts)
             .unwrap_or(defaults.max_attempts),
@@ -331,7 +331,7 @@ pub(super) struct ParsedModel {
     /// Explicit configured default; absent means no request effort.
     pub(super) reasoning_default: Option<ReasoningEffort>,
     /// Configured token limits (`0` in a field means unspecified).
-    pub(super) limit: Option<hya_provider::ModelLimitOverride>,
+    pub(super) limit: Option<crate::provider::ModelLimitOverride>,
     /// Image input from `modalities.input`; `None` when not declared.
     pub(super) image_input: Option<bool>,
     /// Reasoning support the config declares (`reasoning: true|false` or a
@@ -349,7 +349,7 @@ fn resolve_model_limit(
     provider_id: &str,
     model_id: &str,
     limit: &ModelLimitFile,
-) -> anyhow::Result<hya_provider::ModelLimitOverride> {
+) -> anyhow::Result<crate::provider::ModelLimitOverride> {
     for (key, value) in [("context", limit.context), ("output", limit.output)] {
         if value == Some(0) {
             anyhow::bail!(
@@ -357,7 +357,7 @@ fn resolve_model_limit(
             );
         }
     }
-    let resolved = hya_provider::ModelLimitOverride {
+    let resolved = crate::provider::ModelLimitOverride {
         context: limit.context.unwrap_or_default(),
         output: limit.output.unwrap_or_default(),
     };
@@ -379,13 +379,13 @@ pub(crate) struct ParsedProvider {
     pub(super) base_url: String,
     pub(super) api_key: Option<String>,
     pub(super) models: Vec<ParsedModel>,
-    pub(super) retry: hya_provider::RetryConfig,
+    pub(super) retry: crate::provider::RetryConfig,
     pub(super) prompt_cache: Option<bool>,
     pub(super) headers: BTreeMap<String, String>,
     pub(super) compat: ModelCompat,
     pub(super) include: Vec<String>,
     pub(super) exclude: Vec<String>,
-    pub(super) registry: Option<Arc<hya_provider::registry::ModelRegistry>>,
+    pub(super) registry: Option<Arc<crate::provider::registry::ModelRegistry>>,
     pub(super) authoritative_discovery: bool,
 }
 /// Resolved optional authentication material for one configured provider.
@@ -545,7 +545,7 @@ pub(super) fn resolve_providers_filtered(
             continue;
         }
         anyhow::ensure!(
-            hya_provider::valid_provider_id(id),
+            crate::provider::valid_provider_id(id),
             "invalid provider id: {id}"
         );
         let (kind, base_url) = provider.endpoint(id)?;
@@ -692,8 +692,8 @@ pub(super) fn resolve_providers_filtered(
 /// Map OAuth failures onto provider errors exactly as the bearer-resolver
 /// route already does: re-login/entitlement issues are human actions and stay
 /// non-retryable `ProviderError::AuthExpired` for router/engine failover.
-fn map_oauth_error(err: crate::app::oauth::OAuthError) -> hya_provider::ProviderError {
-    use hya_provider::ProviderError;
+fn map_oauth_error(err: crate::app::oauth::OAuthError) -> crate::provider::ProviderError {
+    use crate::provider::ProviderError;
 
     match err {
         crate::app::oauth::OAuthError::NeedsLogin {
@@ -744,7 +744,7 @@ pub(super) struct EffectiveModel {
     pub(super) display_name: Option<String>,
     pub(super) reasoning_variants: Vec<String>,
     pub(super) reasoning_default: Option<ReasoningEffort>,
-    pub(super) limit: hya_provider::ModelLimitOverride,
+    pub(super) limit: crate::provider::ModelLimitOverride,
     /// Declared image input (config `modalities.input`); `None` unknown.
     pub(super) image_input: Option<bool>,
     /// Declared reasoning support (config `reasoning`, else remote-list
@@ -1019,7 +1019,7 @@ impl ParsedProvider {
 
     fn registry_models(&self, id: &str, kind: &str) -> [Option<&RegistryModel>; 2] {
         fn lookup<'a>(
-            registry: &'a hya_provider::registry::ModelRegistry,
+            registry: &'a crate::provider::registry::ModelRegistry,
             family: &str,
             kind: &str,
             id: &str,
@@ -1084,7 +1084,7 @@ fn effective_model(
             )
         }),
     ];
-    let mut limit = hya_provider::ModelLimitOverride::default();
+    let mut limit = crate::provider::ModelLimitOverride::default();
     let context = limits.iter().position(|(context, _)| *context > 0);
     let output = limits.iter().position(|(_, output)| *output > 0);
     limit.context = context.map_or(0, |index| limits[index].0);
@@ -1295,11 +1295,14 @@ struct LiveAuth {
 }
 
 impl LiveAuth {
-    fn flow(&self, oauth_type: &str) -> Result<&dyn ProviderAuthFlow, hya_provider::ProviderError> {
+    fn flow(
+        &self,
+        oauth_type: &str,
+    ) -> Result<&dyn ProviderAuthFlow, crate::provider::ProviderError> {
         self.flows
             .get(oauth_type)
             .map(AsRef::as_ref)
-            .ok_or_else(|| hya_provider::ProviderError::AuthExpired {
+            .ok_or_else(|| crate::provider::ProviderError::AuthExpired {
                 provider: self.id.clone(),
                 hint: format!("OAuth type `{oauth_type}` is unavailable in this runtime"),
             })
@@ -1307,9 +1310,9 @@ impl LiveAuth {
 
     async fn resolve(
         &self,
-    ) -> Result<(Option<RouteCredential>, bool), hya_provider::ProviderError> {
+    ) -> Result<(Option<RouteCredential>, bool), crate::provider::ProviderError> {
         use crate::app::auth::AuthCredential;
-        use hya_provider::{ExposeSecret as _, ProviderError};
+        use crate::provider::{ExposeSecret as _, ProviderError};
         let saved = self
             .auth
             .credential(&self.id, false)
@@ -1358,8 +1361,8 @@ impl LiveAuth {
         }
     }
 
-    fn credential_error(&self, error: std::io::Error) -> hya_provider::ProviderError {
-        use hya_provider::ProviderError;
+    fn credential_error(&self, error: std::io::Error) -> crate::provider::ProviderError {
+        use crate::provider::ProviderError;
         if error.kind() == std::io::ErrorKind::PermissionDenied {
             ProviderError::AuthExpired {
                 provider: self.id.clone(),
@@ -1372,9 +1375,9 @@ impl LiveAuth {
 
     async fn refresh(
         &self,
-        stale: hya_provider::SecretString,
-    ) -> Result<(), hya_provider::ProviderError> {
-        use hya_provider::ExposeSecret as _;
+        stale: crate::provider::SecretString,
+    ) -> Result<(), crate::provider::ProviderError> {
+        use crate::provider::ExposeSecret as _;
         let current = self
             .auth
             .credential(&self.id, true)

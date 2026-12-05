@@ -9,10 +9,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hya_plugin::config::PluginEntry;
-use hya_plugin::mcp::McpServerConfig;
-use hya_provider::{ProviderCatalogSnapshot, ProviderRouter};
-use hya_tool::PermissionPolicy;
+use crate::plugin::config::PluginEntry;
+use crate::plugin::mcp::McpServerConfig;
+use crate::provider::{ProviderCatalogSnapshot, ProviderRouter};
+use crate::tool::PermissionPolicy;
 
 mod catalog;
 pub(crate) mod edit;

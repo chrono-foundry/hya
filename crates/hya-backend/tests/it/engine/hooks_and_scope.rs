@@ -13,29 +13,29 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use hya_bundle::prepare::prepare_package;
-use hya_bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
-use hya_core::CoreError;
-use hya_domain::{
-    AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
-    SessionKind, ToolName, ToolPartState, ToolSchema,
-};
-use hya_engine::hooks::{
+use hya_backend::bundle::prepare::prepare_package;
+use hya_backend::bundle::{AgentRole, BundleCatalog, BundleSource, SourceFile};
+use hya_backend::core_kernel::CoreError;
+use hya_backend::engine::hooks::{
     NativeChatParamsInput, NativeCommandBeforeInput, NativeCommandBeforeOutcome,
     NativeMessageUserBeforeInput, NativeSessionLifecycleInput, NativeTextCompleteInput,
     NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput, NativeToolBeforeOutcome,
 };
-use hya_engine::{
+use hya_backend::engine::{
     AgentCatalog, CatalogScope, CatalogScopeCacheConfig, CreateSession, EventBus, NativeHook,
     RuntimeCatalogRefresh, RuntimeRegistry, RuntimeSource, RuntimeSourceId, ScopeKey, ScopeOverlay,
     SessionEngine,
 };
-use hya_provider::{DevProvider, ProviderRouter};
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::SessionStore;
-use hya_tool::{
+use hya_backend::provider::{DevProvider, ProviderRouter};
+use hya_backend::store::SessionStore;
+use hya_backend::tool::{
     Action, Decision, ExactSubject, GrantScope, InvocationPolicy, Mode, PermissionPlane,
     PermissionRules, PermissionTarget, RememberScope, Resource, Rule, Tool, ToolCtx, ToolError,
+};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
+    AgentName, Envelope, Event, FinishReason, ModelRef, PartProjection, ProjectId, Role, SessionId,
+    SessionKind, ToolName, ToolPartState, ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -120,17 +120,17 @@ impl NativeHook for ScriptedHook {
     fn id(&self) -> &str {
         "ScriptedHook"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
         &[
-            hya_tool::host_runtime::HookPoint::EventObserve,
-            hya_tool::host_runtime::HookPoint::CommandExecuteBefore,
-            hya_tool::host_runtime::HookPoint::TextComplete,
-            hya_tool::host_runtime::HookPoint::MessageUserBefore,
-            hya_tool::host_runtime::HookPoint::ChatParams,
-            hya_tool::host_runtime::HookPoint::ToolExecuteBefore,
-            hya_tool::host_runtime::HookPoint::ToolExecuteAfter,
-            hya_tool::host_runtime::HookPoint::SessionStart,
-            hya_tool::host_runtime::HookPoint::SessionEnd,
+            hya_backend::tool::host_runtime::HookPoint::EventObserve,
+            hya_backend::tool::host_runtime::HookPoint::CommandExecuteBefore,
+            hya_backend::tool::host_runtime::HookPoint::TextComplete,
+            hya_backend::tool::host_runtime::HookPoint::MessageUserBefore,
+            hya_backend::tool::host_runtime::HookPoint::ChatParams,
+            hya_backend::tool::host_runtime::HookPoint::ToolExecuteBefore,
+            hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter,
+            hya_backend::tool::host_runtime::HookPoint::SessionStart,
+            hya_backend::tool::host_runtime::HookPoint::SessionEnd,
         ]
     }
 
@@ -144,7 +144,8 @@ impl NativeHook for ScriptedHook {
     fn command_execute_before<'a>(
         &'a self,
         mut input: NativeCommandBeforeInput,
-    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<NativeCommandBeforeOutcome, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             if let Some((cmd, args)) = self.command_expect {
                 assert_eq!(input.command, cmd);
@@ -160,7 +161,7 @@ impl NativeHook for ScriptedHook {
     fn text_complete<'a>(
         &'a self,
         input: NativeTextCompleteInput,
-    ) -> BoxFuture<'a, Result<String, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<String, hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             let text = match self.text_replace {
                 Some((from, to)) if input.text == from => to.to_string(),
@@ -173,7 +174,7 @@ impl NativeHook for ScriptedHook {
     fn message_user_before<'a>(
         &'a self,
         mut input: NativeMessageUserBeforeInput,
-    ) -> BoxFuture<'a, Result<String, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<String, hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             self.counts.user_before.fetch_add(1, Ordering::SeqCst);
             if let Some(suffix) = self.user_suffix {
@@ -186,7 +187,7 @@ impl NativeHook for ScriptedHook {
     fn chat_params<'a>(
         &'a self,
         input: NativeChatParamsInput,
-    ) -> BoxFuture<'a, Result<serde_json::Value, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<serde_json::Value, hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             self.counts.chat_params.fetch_add(1, Ordering::SeqCst);
             self.lineage.lock().unwrap().push((
@@ -201,7 +202,8 @@ impl NativeHook for ScriptedHook {
     fn tool_execute_before<'a>(
         &'a self,
         input: NativeToolBeforeInput,
-    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             self.counts.tool_before.fetch_add(1, Ordering::SeqCst);
             let mut value = input.input;
@@ -217,7 +219,8 @@ impl NativeHook for ScriptedHook {
     fn tool_execute_after<'a>(
         &'a self,
         input: NativeToolAfterInput,
-    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             self.counts.tool_after.fetch_add(1, Ordering::SeqCst);
             Ok(NativeToolAfterOutcome::Continue {
@@ -229,7 +232,7 @@ impl NativeHook for ScriptedHook {
     fn session_start<'a>(
         &'a self,
         input: NativeSessionLifecycleInput,
-    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<(), hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             self.counts.starts.fetch_add(1, Ordering::SeqCst);
             if let Some(g) = &self.scope_probe {
@@ -242,7 +245,7 @@ impl NativeHook for ScriptedHook {
     fn session_end<'a>(
         &'a self,
         input: NativeSessionLifecycleInput,
-    ) -> BoxFuture<'a, Result<(), hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<(), hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             self.counts.ends.fetch_add(1, Ordering::SeqCst);
             if let Some(g) = &self.scope_probe {
@@ -733,7 +736,7 @@ async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
     let session = support::create_root_session(&engine, "hya-main", "fake", workdir.path()).await;
     assert_eq!(counts.starts.load(Ordering::SeqCst), 1);
 
-    let text_of = |proj: &hya_domain::Projection, id| -> String {
+    let text_of = |proj: &hya_native_v3_wire::domain::Projection, id| -> String {
         proj.session
             .messages
             .iter()
@@ -802,7 +805,7 @@ async fn removed_plugin_bundle_hooks_stay_live_until_the_session_reloads() {
         "fresh"
     );
 
-    let text = hya_engine::HookChain::new(old_hooks)
+    let text = hya_backend::engine::HookChain::new(old_hooks)
         .message_user_before(NativeMessageUserBeforeInput {
             session: SessionId::new(),
             text: "body".into(),

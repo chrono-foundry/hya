@@ -319,7 +319,7 @@ pub(super) async fn install_inspected(
 ) -> anyhow::Result<()> {
     let tier = provenance
         .as_ref()
-        .map_or(hya_bundle::TrustTier::Local, |proof| proof.trust_tier());
+        .map_or(crate::bundle::TrustTier::Local, |proof| proof.trust_tier());
     let trust_tier = trust_tier_label(tier);
     let [bundle] = public.prepared.bundles() else {
         anyhow::bail!("public package must contain exactly one bundle");
@@ -334,7 +334,7 @@ pub(super) async fn install_inspected(
     };
     let preview = preview_install(&public, policy, scope, registry.as_ref()).await?;
     if preview.action == BundleInstallAction::Unchanged && provenance.is_none() {
-        hya_tool_loader::check_bundle_v3_compatibility(bundle)?;
+        crate::tool_loader::check_bundle_v3_compatibility(bundle)?;
         let trust_tier = match &registry {
             Some(registry) => registry
                 .snapshot_with_catalogs()

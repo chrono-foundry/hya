@@ -26,15 +26,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use futures::{SinkExt as _, StreamExt as _};
-use hya_relay::client::{
+use crate::relay_net::client::{
     Backoff, BindingChoice, ClientConfig, ClientError, HeartbeatConfig, ReconnectPolicy,
     RelayClient, RetryKind, register_host,
 };
-use hya_relay::link::{RelayAddress, RelayLink, RoomId, Transport};
-use hya_relay::proto::{ProxyToHost, proxy_to_host};
-use hya_relay::transport::TransportError;
-use hya_relay::tunnel::{NoiseStream, TunnelConfig};
+use crate::relay_net::link::{RelayAddress, RelayLink, RoomId, Transport};
+use crate::relay_net::proto::{ProxyToHost, proxy_to_host};
+use crate::relay_net::transport::TransportError;
+use crate::relay_net::tunnel::{NoiseStream, TunnelConfig};
+use futures::{SinkExt as _, StreamExt as _};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -146,7 +146,7 @@ impl RelaySettings {
 pub(crate) fn parse_proxy_url(url: &str) -> Result<RelayAddress, RelayHostError> {
     let url = url.trim();
     // Never echo a pasted link's secret fragment.
-    let shown = hya_relay::link::redact_input(url);
+    let shown = crate::relay_net::link::redact_input(url);
     let normalized = if let Some(rest) = url.strip_prefix("hya+insecure://") {
         format!("http://{rest}")
     } else if let Some(rest) = url.strip_prefix("hya://") {

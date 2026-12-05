@@ -1,68 +1,33 @@
 //! Stable error model shared by the HTTP and gRPC v2 bindings.
 
-use std::fmt;
-
 macro_rules! wire_codes {
-    ($($variant:ident => ($wire:literal, $http:literal, $grpc:ident)),+ $(,)?) => {
+    ($($v:ident => ($w:literal, $h:literal, $g:ident)),+ $(,)?) => {
         /// Stable machine-readable error code for the v2 contract.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum Code {
-            $(
-                #[doc = concat!("Wire error code `", $wire, "`.")]
-                $variant,
-            )+
-        }
-
+        pub enum Code { $(#[doc = concat!("Wire error code `", $w, "`.")] $v,)+ }
         impl Code {
+            const fn meta(self) -> (&'static str, u16, tonic::Code) { match self { $(Self::$v => ($w, $h, tonic::Code::$g)),+ } }
             /// Stable wire string for the code.
-            #[must_use]
-            pub const fn as_str(&self) -> &'static str {
-                match self { $(Self::$variant => $wire),+ }
-            }
-
+            #[must_use] pub const fn as_str(&self) -> &'static str { self.meta().0 }
             /// Look up a stable wire code shared by transport adapters.
-            #[must_use]
-            pub fn from_wire(value: &str) -> Option<Self> {
-                match value { $($wire => Some(Self::$variant),)+ _ => None }
-            }
-
+            #[must_use] pub fn from_wire(v: &str) -> Option<Self> { match v { $($w => Some(Self::$v),)+ _ => None } }
             /// Canonical HTTP status for the code.
-            #[must_use]
-            pub fn http_status(&self) -> u16 {
-                match self { $(Self::$variant => $http),+ }
-            }
-
+            #[must_use] pub fn http_status(&self) -> u16 { self.meta().1 }
             /// Canonical gRPC status code for the error code.
-            #[must_use]
-            pub fn grpc_code(&self) -> tonic::Code {
-                match self { $(Self::$variant => tonic::Code::$grpc),+ }
-            }
+            #[must_use] pub fn grpc_code(&self) -> tonic::Code { self.meta().2 }
         }
+        impl std::fmt::Display for Code { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) } }
     };
 }
-
 wire_codes! {
-    InvalidArgument          => ("invalid_argument",              400, InvalidArgument),
-    NotFound                 => ("not_found",                     404, NotFound),
-    SessionNotFound          => ("session_not_found",             404, NotFound),
-    PermissionDenied         => ("permission_denied",             403, PermissionDenied),
-    ProjectUntrusted         => ("project_untrusted",             403, PermissionDenied),
-    SessionBusy              => ("session_busy",                  409, FailedPrecondition),
-    FailedPrecondition       => ("failed_precondition",           409, FailedPrecondition),
-    Conflict                 => ("conflict",                      409, FailedPrecondition),
-    Unavailable              => ("unavailable",                   503, Unavailable),
-    Overloaded               => ("overloaded",                    429, ResourceExhausted),
-    Internal                 => ("internal",                      500, Internal),
-    BundleApiNotFound        => ("bundle_api_not_found",          404, NotFound),
+    InvalidArgument => ("invalid_argument", 400, InvalidArgument), NotFound => ("not_found", 404, NotFound),
+    SessionNotFound => ("session_not_found", 404, NotFound), PermissionDenied => ("permission_denied", 403, PermissionDenied),
+    ProjectUntrusted => ("project_untrusted", 403, PermissionDenied), SessionBusy => ("session_busy", 409, FailedPrecondition),
+    FailedPrecondition => ("failed_precondition", 409, FailedPrecondition), Conflict => ("conflict", 409, FailedPrecondition),
+    Unavailable => ("unavailable", 503, Unavailable), Overloaded => ("overloaded", 429, ResourceExhausted),
+    Internal => ("internal", 500, Internal), BundleApiNotFound => ("bundle_api_not_found", 404, NotFound),
     BundleApiMethodNotAllowed => ("bundle_api_method_not_allowed", 405, Unimplemented),
-    BundleApiBadRequest      => ("bundle_api_bad_request",        400, InvalidArgument),
-    BundleApiFailed          => ("bundle_api_failed",             502, Unavailable),
-}
-
-impl fmt::Display for Code {
-    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt.write_str(self.as_str())
-    }
+    BundleApiBadRequest => ("bundle_api_bad_request", 400, InvalidArgument), BundleApiFailed => ("bundle_api_failed", 502, Unavailable),
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
-use hya_tool::{SkillCatalogEntry, SkillCatalogOrigin, SkillDiagnostic};
+use crate::tool::{SkillCatalogEntry, SkillCatalogOrigin, SkillDiagnostic};
 use std::path::{Path, PathBuf};
 
-use hya_domain::SessionId;
+use hya_native_v3_wire::domain::SessionId;
 use serde::Serialize;
 
 use crate::server::ServerState;

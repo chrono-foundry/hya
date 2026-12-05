@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use hya_store::{SavedPermission, SessionStore, StoreError};
-use hya_tool::{Action, GrantScope, PermissionPlane, RememberScope};
+use crate::store::{SavedPermission, SessionStore, StoreError};
+use crate::tool::{Action, GrantScope, PermissionPlane, RememberScope};
 
 /// `saved_permission.project_id` of rows that apply to every session: the
 /// legacy action-wide and exact invocation grants.
@@ -162,7 +162,7 @@ pub(crate) fn is_group_rule(row: &SavedPermission) -> bool {
 fn selector_scope(row: &SavedPermission) -> Option<GrantScope> {
     let normalized = row.id.starts_with("psv_selector_");
     (normalized || row.id.starts_with("psv_group_"))
-        .then(|| hya_tool::permission_batch::saved_selector_scope(&row.project_id, normalized))
+        .then(|| crate::tool::permission_batch::saved_selector_scope(&row.project_id, normalized))
 }
 
 /// Install one saved row on `plane`: global rows for every session, Project
@@ -224,11 +224,11 @@ pub(crate) fn parse_action(name: &str) -> Option<Action> {
 mod tests {
     use std::time::Duration;
 
-    use hya_domain::SessionId;
-    use hya_store::{SavedPermission, SessionStore};
-    use hya_tool::{
+    use crate::store::{SavedPermission, SessionStore};
+    use crate::tool::{
         Action, AskRequest, GrantScope, PermissionPlane, PermissionRules, RememberScope, Resource,
     };
+    use hya_native_v3_wire::domain::SessionId;
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::super::permission::{PermissionReply, PermissionRequests};
@@ -305,8 +305,10 @@ mod tests {
 
     #[tokio::test]
     async fn normalized_builtins_never_authorize_custom_actions_with_the_same_name() {
-        use hya_store::SavedPermission;
-        use hya_tool::{Invocation, Mode, PermissionModel, PermissionPolicy, PermissionRuleSpec};
+        use crate::store::SavedPermission;
+        use crate::tool::{
+            Invocation, Mode, PermissionModel, PermissionPolicy, PermissionRuleSpec,
+        };
 
         let (plane, _) = PermissionPlane::new(PermissionRules::default());
         let dir = std::env::current_dir().unwrap();
@@ -319,7 +321,7 @@ mod tests {
                 &[],
                 &[],
                 |_| (0, PermissionModel::Default, None),
-                |path| hya_tool::project_scope::resolve_path(path).ok(),
+                |path| crate::tool::project_scope::resolve_path(path).ok(),
             );
         let web = Invocation::tool("webfetch", Mode::Ask).with_resource(
             Action::WebFetch,
@@ -418,7 +420,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_sqlite_rows_keep_their_single_call_decisions_in_compiled_snapshots() {
-        use hya_tool::{Invocation, Mode, PermissionPolicy, PermissionRuleSpec};
+        use crate::tool::{Invocation, Mode, PermissionPolicy, PermissionRuleSpec};
 
         let store = SessionStore::connect_memory().await.unwrap();
         let (plane, requests, _owner) = bridge(&store);

@@ -115,7 +115,7 @@ pub(crate) async fn start_with_relay(
     relay: &RelayFlags,
     wait: Duration,
 ) -> anyhow::Result<Ready> {
-    let Some(paths) = hya_store::database_paths(&spec.db)? else {
+    let Some(paths) = crate::store::database_paths(&spec.db)? else {
         anyhow::bail!(
             "the backend daemon needs a database file; {:?} is in memory (pass --db <path>)",
             spec.db

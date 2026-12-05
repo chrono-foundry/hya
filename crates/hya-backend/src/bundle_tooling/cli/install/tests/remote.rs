@@ -7,14 +7,14 @@ use std::{
     },
 };
 
+use crate::bundle::TrustTier;
+use crate::bundle::{BundleSource, SourceFile};
 use axum::{
     Router,
     http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use clap::Parser;
-use hya_bundle::TrustTier;
-use hya_bundle::{BundleSource, SourceFile};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -67,7 +67,7 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
         manifest.push_str("runtime: { kind: native, abi_version: 3, library: libfixture.so }\n");
         files.push(SourceFile::new(
             "libfixture.so",
-            crate::bundle_tooling::package::native_library_fixture(hya_version::TARGET),
+            crate::bundle_tooling::package::native_library_fixture(crate::version::TARGET),
         ));
         "native"
     } else {
@@ -663,7 +663,7 @@ async fn native_registry_and_git_source_builds_use_the_released_sdk() {
             .env(CHILD, "1")
             .env("RUST_MIN_STACK", "8388608")
             .env("CARGO_NET_OFFLINE", "true")
-            .env("RUSTUP_TOOLCHAIN", hya_version::RUSTC.split_whitespace().nth(1).unwrap())
+            .env("RUSTUP_TOOLCHAIN", crate::version::RUSTC.split_whitespace().nth(1).unwrap())
             .env("HYA_ABI_SDK_ARCHIVE", archive)
             .env_remove("HYA_ABI_SDK_DIR")
             .env("HYA_NATIVE_BUILD_TARGET_DIR", scratch.path().join("target"))
@@ -833,7 +833,7 @@ hya_bundle_sdk::export_native_bundle_v3!(Fixture, id = "acme/source-fixture", ve
             .unwrap();
         assert!(artifact.abi_digest.is_empty());
         assert_eq!(artifact.abi_version, 3);
-        assert_eq!(artifact.target, hya_version::TARGET);
+        assert_eq!(artifact.target, crate::version::TARGET);
     }
     server.abort();
 }

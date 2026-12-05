@@ -24,23 +24,19 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::stream;
-use hya_bundle::prepare::prepare_package;
-use hya_bundle::{
+use hya_backend::bundle::prepare::prepare_package;
+use hya_backend::bundle::{
     AgentRole, Bundle, BundleCatalog, BundleError, BundleIdentity, BundleSource, ExportKind,
     HandoffPolicy, ModelPolicy, PreparedAgent, PreparedCatalog, PreparedResource, ResourceView,
     SourceFile,
 };
-use hya_core::CoreError;
-use hya_domain::{
-    AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
-    PartProjection, ProjectId, Role, SessionId, SessionKind, ToolName, ToolPartState, ToolSchema,
-};
-use hya_engine::hooks::{
+use hya_backend::core_kernel::CoreError;
+use hya_backend::engine::hooks::{
     NativeChatParamsInput, NativeToolAfterInput, NativeToolAfterOutcome, NativeToolBeforeInput,
     NativeToolBeforeOutcome,
 };
-use hya_engine::runtime_registry::RuntimeSourceSkill;
-use hya_engine::{
+use hya_backend::engine::runtime_registry::RuntimeSourceSkill;
+use hya_backend::engine::{
     AgentCatalog, AgentDefinition, AgentEffortSource, AgentModelConfiguration, AgentOrigin,
     AgentSpec, ApiMethod, ApiPathTemplate, ApiScope, BoundSidecarFactory, BundleApiCall,
     BundleApiError, BundleApiProvider, BundleApiReply, BundleApiRequest, CatalogScope,
@@ -52,15 +48,19 @@ use hya_engine::{
     SourceApi, SourceApis, SourceSchema, TurnBinding, apply_agent_model_preference,
     resolve_configured_agent_model,
 };
-use hya_provider::{
+use hya_backend::provider::{
     Capabilities, CompletionRequest, EventStream, Provider, ProviderError, ProviderRouter,
     ReasoningEffort,
 };
-use hya_provider_test_support::{FakeProvider, FakeStep};
-use hya_store::{OwnerRunId, SessionStore, StoreError, StoreHealth};
-use hya_tool::{
+use hya_backend::store::{OwnerRunId, SessionStore, StoreError, StoreHealth};
+use hya_backend::tool::{
     Action, AgentDef, Mode, PermissionPlane, PermissionRules, ResolvedTool, Rule,
     SkillCatalogEntry, SkillCatalogOrigin, Tool, ToolCtx, ToolError, ToolPermission, ToolRegistry,
+};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::{
+    AgentName, ConfigGeneration, Envelope, Event, FinishReason, MessageId, ModelRef, PartId,
+    PartProjection, ProjectId, Role, SessionId, SessionKind, ToolName, ToolPartState, ToolSchema,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -118,7 +118,7 @@ fn make_bundle(bundle_id: &str, agent: PreparedAgent, skills: Vec<PreparedResour
         requires: Vec::new(),
         default_agent: None,
         overrides: None,
-        tool_plane: hya_bundle::BundleToolPlane::InternalPublic,
+        tool_plane: hya_backend::bundle::BundleToolPlane::InternalPublic,
     }
 }
 
@@ -179,7 +179,8 @@ fn local_runtime(tools: ToolRegistry, catalog: Arc<AgentCatalog>) -> RuntimeRegi
                 .resources(ExportKind::Skill)
                 .iter()
                 .map(|r| {
-                    let parsed = hya_engine::skill_catalog::parse_skill(&r.content).unwrap();
+                    let parsed =
+                        hya_backend::engine::skill_catalog::parse_skill(&r.content).unwrap();
                     let path =
                         PathBuf::from(format!("bundle:{}/{}", bundle.identity().id, r.source_path));
                     let dir = path.parent().unwrap().to_path_buf();
@@ -1094,7 +1095,11 @@ async fn agent_resource_view_origin_plane_and_out_of_plane_refusal() {
     .await;
     let base = agent_spec("general", "fake", dir.path());
 
-    for id in ["narrowed-agent", "clamped-agent", hya_engine::BARE_AGENT_ID] {
+    for id in [
+        "narrowed-agent",
+        "clamped-agent",
+        hya_backend::engine::BARE_AGENT_ID,
+    ] {
         let sess = create_root_session(&engine, id, "fake", dir.path()).await;
         prompt_turn(&engine, sess, "exercise", &base).await.unwrap();
     }
@@ -3037,8 +3042,8 @@ fn runtime_registry_plugin_hook_order_and_schema_claims() {
             && Arc::ptr_eq(h_hooks[2].hook(), ow.hook())
     );
     let owner_hooks = HookChain::new(vec![h_hooks[2].clone()]);
-    assert!(owner_hooks.handles(hya_engine::HookPoint::ChatParams));
-    assert!(!owner_hooks.handles(hya_engine::HookPoint::ToolExecuteBefore));
+    assert!(owner_hooks.handles(hya_backend::engine::HookPoint::ChatParams));
+    assert!(!owner_hooks.handles(hya_backend::engine::HookPoint::ToolExecuteBefore));
     let p_hooks = hb.bundle_hooks_for_agent("plain-agent");
     assert!(
         p_hooks.len() == 2
@@ -3902,12 +3907,12 @@ impl NativeHook for HookProbe {
     fn id(&self) -> &str {
         "HookProbe"
     }
-    fn hook_points(&self) -> &[hya_tool::host_runtime::HookPoint] {
+    fn hook_points(&self) -> &[hya_backend::tool::host_runtime::HookPoint] {
         &[
-            hya_tool::host_runtime::HookPoint::EventObserve,
-            hya_tool::host_runtime::HookPoint::ChatParams,
-            hya_tool::host_runtime::HookPoint::ToolExecuteBefore,
-            hya_tool::host_runtime::HookPoint::ToolExecuteAfter,
+            hya_backend::tool::host_runtime::HookPoint::EventObserve,
+            hya_backend::tool::host_runtime::HookPoint::ChatParams,
+            hya_backend::tool::host_runtime::HookPoint::ToolExecuteBefore,
+            hya_backend::tool::host_runtime::HookPoint::ToolExecuteAfter,
         ]
     }
 
@@ -3924,7 +3929,7 @@ impl NativeHook for HookProbe {
     fn chat_params<'a>(
         &'a self,
         mut i: NativeChatParamsInput,
-    ) -> BoxFuture<'a, Result<serde_json::Value, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<serde_json::Value, hya_backend::tool::host_runtime::HostError>> {
         Box::pin(async move {
             if let Some(t) = self.temperature {
                 i.params["temperature"] = json!(t);
@@ -3935,7 +3940,8 @@ impl NativeHook for HookProbe {
     fn tool_execute_before<'a>(
         &'a self,
         i: NativeToolBeforeInput,
-    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<NativeToolBeforeOutcome, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             if let Some(c) = &self.fail_before {
                 c.fetch_add(1, Ordering::SeqCst);
@@ -3947,7 +3953,8 @@ impl NativeHook for HookProbe {
     fn tool_execute_after<'a>(
         &'a self,
         i: NativeToolAfterInput,
-    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_tool::host_runtime::HostError>> {
+    ) -> BoxFuture<'a, Result<NativeToolAfterOutcome, hya_backend::tool::host_runtime::HostError>>
+    {
         Box::pin(async move {
             if let Some(c) = &self.fail_after {
                 c.fetch_add(1, Ordering::SeqCst);
@@ -4046,10 +4053,10 @@ impl SidecarHandle for SpyHandle {
         self.0.tool_bindings.fetch_add(1, Ordering::SeqCst);
         Arc::from([])
     }
-    fn hook_dispatcher(&self) -> Option<hya_engine::HookEntry> {
+    fn hook_dispatcher(&self) -> Option<hya_backend::engine::HookEntry> {
         self.0.hooks.as_ref().map(|h| {
             self.0.hook_accessors.fetch_add(1, Ordering::SeqCst);
-            hya_engine::HookEntry::new(h.clone())
+            hya_backend::engine::HookEntry::new(h.clone())
         })
     }
     fn loss_token(&self) -> Option<CancellationToken> {
@@ -4383,7 +4390,7 @@ async fn root_sidecar_transport_loss_after_ack_in_flight_and_pending_start() {
     let turn_a = eng_a
         .admit_turn(
             s_a,
-            hya_tool::host_runtime::TurnStart::Always,
+            hya_backend::tool::host_runtime::TurnStart::Always,
             &cancel_a,
             async {
                 eng_a

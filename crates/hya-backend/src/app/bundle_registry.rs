@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use hya_bundle::TrustTier;
-use hya_bundle::{
+use crate::bundle::TrustTier;
+use crate::bundle::{
     Bundle, BundleCatalog, CliCommand, PreparedCatalog, inspect_public_package,
     inspect_public_package_prepared_only,
 };
-use hya_bundle_trust::{BundleVerifier, OfficialPolicy, TrustedRoot, verify_artifact_bundle};
+use crate::bundle_trust::{BundleVerifier, OfficialPolicy, TrustedRoot, verify_artifact_bundle};
 use sha2::{Digest, Sha256};
 
 pub use crate::app::bundle_install::BundleInstallAction;
@@ -31,7 +31,7 @@ const FILE_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 const BUNDLE_REGISTRY_SCHEMA_VERSION: i64 = 4;
 const NATIVE_ABI_MAJOR: i64 = 3;
 
-const BUNDLE_MIGRATIONS: hya_store::EmbeddedMigrations = &[
+const BUNDLE_MIGRATIONS: crate::store::EmbeddedMigrations = &[
     (
         1,
         "init",
@@ -65,7 +65,7 @@ pub enum BundleRegistryError {
     Migrate(#[source] Arc<sqlx::migrate::MigrateError>),
     /// Prepared-bundle / catalog validation failure from `hya-bundle`.
     #[error("bundle: {0}")]
-    Bundle(#[from] hya_bundle::BundleError),
+    Bundle(#[from] crate::bundle::BundleError),
     /// Malformed or inconsistent installed-bundle registry row data.
     #[error("bundle registry data: {0}")]
     BundleRegistryData(String),
@@ -219,7 +219,7 @@ impl BundleRegistryRecord {
         ) else {
             return TrustTier::Local;
         };
-        if archive.len() > hya_bundle::PUBLIC_PACKAGE_MAX_BYTES
+        if archive.len() > crate::bundle::PUBLIC_PACKAGE_MAX_BYTES
             || digest != self.source_digest
             || digest != <[u8; 32]>::from(Sha256::digest(archive))
             || verifier
@@ -235,20 +235,20 @@ impl BundleRegistryRecord {
 }
 
 /// Load the root used for offline install and registry verification.
-pub(crate) fn load_bundle_trusted_root() -> Result<TrustedRoot, hya_bundle_trust::TrustError> {
-    let cache = hya_store::user_cache_dir().map(|path| path.join("sigstore"));
-    hya_bundle_trust::load_trusted_root(cache.as_deref())
+pub(crate) fn load_bundle_trusted_root() -> Result<TrustedRoot, crate::bundle_trust::TrustError> {
+    let cache = crate::store::user_cache_dir().map(|path| path.join("sigstore"));
+    crate::bundle_trust::load_trusted_root(cache.as_deref())
 }
 
 fn load_bundle_trusted_root_with_digest()
--> Result<(TrustedRoot, [u8; 32]), hya_bundle_trust::TrustError> {
-    let cache = hya_store::user_cache_dir().map(|path| path.join("sigstore"));
-    hya_bundle_trust::load_trusted_root_with_digest(cache.as_deref())
+-> Result<(TrustedRoot, [u8; 32]), crate::bundle_trust::TrustError> {
+    let cache = crate::store::user_cache_dir().map(|path| path.join("sigstore"));
+    crate::bundle_trust::load_trusted_root_with_digest(cache.as_deref())
 }
 
-fn bundle_trusted_root_digest() -> Result<[u8; 32], hya_bundle_trust::TrustError> {
-    let cache = hya_store::user_cache_dir().map(|path| path.join("sigstore"));
-    hya_bundle_trust::trusted_root_digest(cache.as_deref())
+fn bundle_trusted_root_digest() -> Result<[u8; 32], crate::bundle_trust::TrustError> {
+    let cache = crate::store::user_cache_dir().map(|path| path.join("sigstore"));
+    crate::bundle_trust::trusted_root_digest(cache.as_deref())
 }
 
 /// Exact archive bytes and proof verified under the official bundle policy.
@@ -265,7 +265,7 @@ impl BundleInstallProvenance {
     /// Verify a detached proof against the exact archive, using the configured Sigstore root.
     pub(crate) fn verify(archive: Vec<u8>, sigstore_bundle_json: String) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            archive.len() <= hya_bundle::PUBLIC_PACKAGE_MAX_BYTES,
+            archive.len() <= crate::bundle::PUBLIC_PACKAGE_MAX_BYTES,
             "signed bundle exceeds the archive size limit"
         );
         let archive_sha256 = Sha256::digest(&archive).into();
@@ -471,7 +471,7 @@ impl BundleRegistry {
         }
         let native_cache_dir = resolve_native_cache_dir(path);
         #[cfg(unix)]
-        hya_tool_loader::register_native_cache_dir(native_cache_dir.clone());
+        crate::tool_loader::register_native_cache_dir(native_cache_dir.clone());
         Ok(Self {
             pool,
             native_cache_dir,
@@ -479,7 +479,7 @@ impl BundleRegistry {
     }
 
     /// Directory where this registry stores pre-extracted content-addressed native
-    /// libraries (`<registry_parent>/native`, or [`hya_bundle::default_native_cache_dir`]
+    /// libraries (`<registry_parent>/native`, or [`crate::bundle::default_native_cache_dir`]
     /// for in-memory registries).
     #[must_use]
     pub fn native_cache_dir(&self) -> PathBuf {
@@ -490,11 +490,11 @@ impl BundleRegistry {
     /// native cache directory.
     #[must_use]
     pub fn native_library_path(&self, library_sha256: &str) -> Option<PathBuf> {
-        hya_bundle::native_library_path_in(&self.native_cache_dir, library_sha256)
+        crate::bundle::native_library_path_in(&self.native_cache_dir, library_sha256)
     }
 
     /// Read all valid cached ABI v3 `DescribeResponse` protobuf bytes for the
-    /// current host (`abi_major = 3`, `host_version = hya_version::VERSION`),
+    /// current host (`abi_major = 3`, `host_version = crate::version::VERSION`),
     /// keyed by `prepared_digest`.
     pub async fn cached_native_descriptors(
         &self,
@@ -508,7 +508,7 @@ impl BundleRegistry {
                AND d.host_version = ?",
         )
         .bind(NATIVE_ABI_MAJOR)
-        .bind(hya_version::VERSION)
+        .bind(crate::version::VERSION)
         .fetch_all(&self.pool)
         .await?;
         let mut out = BTreeMap::new();
@@ -521,7 +521,7 @@ impl BundleRegistry {
     }
 
     /// Read one cached ABI v3 `DescribeResponse` protobuf blob for `(bundle_id, prepared_digest)`
-    /// matching the current host (`abi_major = 3`, `host_version = hya_version::VERSION`).
+    /// matching the current host (`abi_major = 3`, `host_version = crate::version::VERSION`).
     pub async fn cached_native_descriptor(
         &self,
         bundle_id: &str,
@@ -541,7 +541,7 @@ impl BundleRegistry {
         .bind(prepared_digest)
         .bind(prepared_digest)
         .bind(NATIVE_ABI_MAJOR)
-        .bind(hya_version::VERSION)
+        .bind(crate::version::VERSION)
         .fetch_optional(&self.pool)
         .await?;
         Ok(match row {
@@ -551,7 +551,7 @@ impl BundleRegistry {
     }
 
     /// Store a cached ABI v3 `DescribeResponse` protobuf blob for `(bundle_id, prepared_digest)`
-    /// under the current host (`abi_major = 3`, `host_version = hya_version::VERSION`).
+    /// under the current host (`abi_major = 3`, `host_version = crate::version::VERSION`).
     ///
     /// Writes only if `installed_bundle` still holds the matching `(bundle_id, prepared_digest)`.
     pub async fn store_native_descriptor(
@@ -595,7 +595,7 @@ impl BundleRegistry {
                     describe_pb = excluded.describe_pb",
             )
             .bind(NATIVE_ABI_MAJOR)
-            .bind(hya_version::VERSION)
+            .bind(crate::version::VERSION)
             .bind(describe_pb)
             .bind(bundle_id)
             .bind(prepared_digest)
@@ -1356,7 +1356,7 @@ impl BundleRegistry {
             transaction.commit().await?;
             return Ok(());
         }
-        hya_store::embedded_migrator(BUNDLE_MIGRATIONS)
+        crate::store::embedded_migrator(BUNDLE_MIGRATIONS)
             .await?
             .run_direct(&mut *transaction)
             .await?;
@@ -1512,7 +1512,7 @@ pub(crate) const fn trust_tier_label(tier: TrustTier) -> &'static str {
 fn is_native(bundle: &Bundle) -> bool {
     bundle
         .runtime()
-        .is_some_and(|runtime| runtime.kind == hya_bundle::PreparedRuntimeKind::Native)
+        .is_some_and(|runtime| runtime.kind == crate::bundle::PreparedRuntimeKind::Native)
 }
 
 fn validate_provenance(
@@ -1532,7 +1532,7 @@ fn validate_provenance(
 
 async fn write_candidate(
     transaction: &mut Transaction<'_, Sqlite>,
-    identity: &hya_domain::bundle::BundleIdentity,
+    identity: &hya_native_v3_wire::domain::bundle::BundleIdentity,
     candidate: BundleInstallCandidate,
     provenance: Option<BundleInstallProvenance>,
 ) -> Result<(), BundleRegistryError> {
@@ -1721,13 +1721,13 @@ fn is_sqlite_busy_or_locked(error: &sqlx::Error) -> bool {
 
 fn resolve_native_cache_dir(path: &str) -> PathBuf {
     if path == ":memory:" || path.starts_with(":memory:") || path.starts_with("file::memory:") {
-        return hya_bundle::default_native_cache_dir();
+        return crate::bundle::default_native_cache_dir();
     }
     Path::new(path)
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| parent.join("native"))
-        .unwrap_or_else(hya_bundle::default_native_cache_dir)
+        .unwrap_or_else(crate::bundle::default_native_cache_dir)
 }
 
 fn parallel_verify_workers() -> usize {
@@ -1794,7 +1794,7 @@ fn validate_fast_cache_common(
     let Some(cache_format_version) = row.try_get::<Option<i64>, _>("cache_format_version")? else {
         return Ok(None);
     };
-    if cache_format_version != i64::from(hya_bundle::validation::PREPARED_FORMAT_VERSION) {
+    if cache_format_version != i64::from(crate::bundle::validation::PREPARED_FORMAT_VERSION) {
         return Ok(None);
     }
 
@@ -2080,7 +2080,7 @@ fn build_fast_cache_entry_for_install(
             return Ok(None);
         }
     };
-    let stripped = hya_bundle::without_native_library_payload(bundle);
+    let stripped = crate::bundle::without_native_library_payload(bundle);
     let Ok(manifest_bytes) = serde_json::to_vec(&stripped) else {
         return Ok(None);
     };
@@ -2142,7 +2142,7 @@ fn build_fast_cache_entry_from_record(
             return None;
         }
     };
-    let stripped = hya_bundle::without_native_library_payload(bundle);
+    let stripped = crate::bundle::without_native_library_payload(bundle);
     let manifest_bytes = serde_json::to_vec(&stripped).ok()?;
     let cli_json = serde_json::to_vec(bundle.cli()).ok()?;
     let requires_json = serde_json::to_vec(bundle.requires()).ok()?;
@@ -2330,7 +2330,7 @@ fn read_extracted_meta(path: &Path, sha256_lower: &str) -> Result<ExtractedNativ
 }
 
 fn verify_extracted_native_fast(cache_dir: &Path, expected: &ExtractedNativeMeta) -> bool {
-    let Some(path) = hya_bundle::native_library_path_in(cache_dir, &expected.sha256) else {
+    let Some(path) = crate::bundle::native_library_path_in(cache_dir, &expected.sha256) else {
         return false;
     };
     let Ok(actual) = read_extracted_meta(&path, &expected.sha256) else {
@@ -2421,10 +2421,10 @@ fn extract_native_library(
     cache_dir: &Path,
     bundle: &Bundle,
 ) -> Result<Option<ExtractedNativeMeta>, String> {
-    let Some((library_path, expected_sha)) = hya_bundle::native_library_identity(bundle) else {
+    let Some((library_path, expected_sha)) = crate::bundle::native_library_identity(bundle) else {
         return Ok(None);
     };
-    let Some(dest_path) = hya_bundle::native_library_path_in(cache_dir, expected_sha) else {
+    let Some(dest_path) = crate::bundle::native_library_path_in(cache_dir, expected_sha) else {
         return Err(format!(
             "bundle `{}` has invalid native library sha256 `{expected_sha}`",
             bundle.identity().id
@@ -2454,7 +2454,7 @@ fn extract_native_library(
     let bytes = resource
         .source_bytes()
         .map_err(|error| format!("decode native library `{library_path}`: {error}"))?;
-    let actual_sha = hya_bundle::validation::digest_bytes(&bytes);
+    let actual_sha = crate::bundle::validation::digest_bytes(&bytes);
     if !actual_sha.eq_ignore_ascii_case(&expected_lower) {
         return Err(format!(
             "native library `{library_path}` digest mismatch: expected {expected_lower}, got {actual_sha}"
@@ -2512,15 +2512,17 @@ mod disabled_tests {
             ("test/original", "1.0.0", 4),
             ("test/replacement", "1.0.0", 3),
         ] {
-            let prepared = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
-                id,
-                vec![hya_bundle::SourceFile::new(
-                    "bundle.yaml",
-                    format!(
-                        "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: {version}, publisher: test }}\nnamespace: shared\n"
-                    ),
-                )],
-            ))?;
+            let prepared = crate::bundle::prepare::prepare_package(
+                crate::bundle::BundleSource::new(
+                    id,
+                    vec![crate::bundle::SourceFile::new(
+                        "bundle.yaml",
+                        format!(
+                            "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: {version}, publisher: test }}\nnamespace: shared\n"
+                        ),
+                    )],
+                ),
+            )?;
             registry
                 .install(
                     &[],
@@ -2615,16 +2617,16 @@ mod fastpath_tests {
         lib_bytes: &[u8],
         source_digest: [u8; 32],
     ) -> (PreparedCatalog, BundleInstallCandidate) {
-        let prepared = hya_bundle::prepare::prepare_package(hya_bundle::BundleSource::new(
+        let prepared = crate::bundle::prepare::prepare_package(crate::bundle::BundleSource::new(
             id,
             vec![
-                hya_bundle::SourceFile::new(
+                crate::bundle::SourceFile::new(
                     "bundle.yaml",
                     format!(
                         "kind: Bundle\nschema_version: 2\nidentity: {{ id: {id}, version: {version}, publisher: test }}\nruntime:\n  kind: native\n  abi_version: 3\n  library: native/libdemo.so\n  capabilities: [apis]\ncli:\n  - name: demo-fast\n    about: Fast CLI entry.\n    api: status\n"
                     ),
                 ),
-                hya_bundle::SourceFile::new("native/libdemo.so", lib_bytes),
+                crate::bundle::SourceFile::new("native/libdemo.so", lib_bytes),
             ],
         ))
         .expect("prepare native cli bundle");
@@ -2649,7 +2651,7 @@ mod fastpath_tests {
         assert_eq!(user_version, BUNDLE_REGISTRY_SCHEMA_VERSION);
 
         let lib_bytes = b"\x7fELF-fastpath-native-fixture-bytes";
-        let lib_sha = hya_bundle::validation::digest_bytes(lib_bytes);
+        let lib_sha = crate::bundle::validation::digest_bytes(lib_bytes);
         let (prepared, candidate) =
             native_cli_candidate("test/native", "1.0.0", lib_bytes, [1; 32]);
         registry
@@ -2685,7 +2687,7 @@ mod fastpath_tests {
                 .is_none()
         );
         assert_eq!(
-            hya_bundle::native_library_identity(&catalogs[0].bundles()[0]),
+            crate::bundle::native_library_identity(&catalogs[0].bundles()[0]),
             Some(("native/libdemo.so", lib_sha.as_str()))
         );
 

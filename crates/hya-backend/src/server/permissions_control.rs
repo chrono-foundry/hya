@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::tool::{Action, ProjectTrust, ProjectTrustStatus};
 use futures::future::BoxFuture;
-use hya_tool::{Action, ProjectTrust, ProjectTrustStatus};
 
 /// Stored trust decision and repository artifacts visible before opening a Project.
 pub struct ProjectTrustView {

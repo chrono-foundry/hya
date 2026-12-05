@@ -14,8 +14,8 @@ use axum::http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hya_api::v2 as pb;
 use hya_backend::server::{AppState, V2Grpc, build, router};
-use hya_domain::FinishReason;
-use hya_provider_test_support::{FakeProvider, FakeStep};
+use hya_e2e::provider_test_support::{FakeProvider, FakeStep};
+use hya_native_v3_wire::domain::FinishReason;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
@@ -455,11 +455,13 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
     use pb::session_client::SessionClient;
 
     let (engine, _) = engine_on(
-        hya_store::SessionStore::connect_memory().await.unwrap(),
+        hya_backend::store::SessionStore::connect_memory()
+            .await
+            .unwrap(),
         parity_provider(),
-        hya_tool::PermissionRules::default(),
+        hya_backend::tool::PermissionRules::default(),
     );
-    let owner = hya_store::OwnerRunId::new();
+    let owner = hya_backend::store::OwnerRunId::new();
     engine.store().claim_runtime_owner(owner).unwrap();
     let agent_models = hya_backend::app::PersistentAgentModelControl::load(
         engine.store().clone(),
@@ -720,7 +722,7 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
 
     // This fixture has no parked calls. The grouped-wire fixture checks
     // successive pages against a live group on both transports.
-    let missing = hya_domain::PermissionRequestId::new().to_string();
+    let missing = hya_native_v3_wire::domain::PermissionRequestId::new().to_string();
     assert_err(
         get_json(
             &app,

@@ -1,9 +1,9 @@
 //! `hya model list|default`: inspect the effective model catalog and read/set
 //! `default_model` in `config.toml`.
 
+use crate::provider::{ProviderCatalogSnapshot, ProviderModel};
 use anyhow::Context as _;
 use clap::Subcommand;
-use hya_provider::{ProviderCatalogSnapshot, ProviderModel};
 
 use crate::app::config;
 
@@ -117,7 +117,7 @@ fn validate_model_ref(value: &str) -> anyhow::Result<()> {
         "default model must be `<provider>/<model>` without whitespace, got `{value}`"
     );
     if let Some(effort) = effort {
-        hya_provider::ReasoningEffort::parse(effort)
+        crate::provider::ReasoningEffort::parse(effort)
             .ok_or_else(|| anyhow::anyhow!("invalid reasoning effort `{effort}` in `{value}`"))?;
     }
     Ok(())
@@ -152,7 +152,7 @@ fn model_json(model: &ProviderModel) -> serde_json::Value {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hya_provider::ModelCatalogSource;
+    use crate::provider::ModelCatalogSource;
 
     fn model(provider: &str, id: &str, source: ModelCatalogSource) -> ProviderModel {
         ProviderModel {

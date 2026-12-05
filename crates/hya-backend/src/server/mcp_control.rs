@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::plugin::mcp::{McpServerConfig, McpStatus};
 use futures::future::BoxFuture;
-use hya_plugin::mcp::{McpServerConfig, McpStatus};
 use serde_json::Value;
 
 /// Process-owned MCP reconciliation API used by `/mcp*` Compat routes.

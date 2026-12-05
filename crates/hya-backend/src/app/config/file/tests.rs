@@ -3,7 +3,7 @@
 use super::*;
 use crate::app::config::{parse, resolve};
 use crate::app::test_env::{EnvGuard, StableEnvGuard};
-use hya_bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
+use crate::bundle::{BuiltinBundleProfile, BuiltinBundleSelection};
 
 #[test]
 fn permission_catalog_scopes_and_v1_rejection() {
@@ -25,7 +25,7 @@ fn permission_catalog_scopes_and_v1_rejection() {
     );
     assert_eq!(
         resolve_catalog_scope_cache(None),
-        hya_engine::CatalogScopeCacheConfig::default()
+        crate::engine::CatalogScopeCacheConfig::default()
     );
 
     let file = parse_config(
@@ -66,7 +66,7 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     let mut env = EnvGuard::new();
     let dir = std::env::temp_dir().join(format!(
         "hya-cfg-v2-bundle-{}",
-        hya_domain::SessionId::new()
+        hya_native_v3_wire::domain::SessionId::new()
     ));
     let cfg_path = dir.join("hya/config.toml");
     std::fs::create_dir_all(dir.join("hya")).unwrap();
@@ -117,11 +117,11 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     assert_eq!(resolve_token_accounting(None), TokenAccountingMode::Auto);
     assert_eq!(
         settings.compact_max_context(),
-        hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT
+        crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT
     );
     assert_eq!(
         resolve_compact_max_context(None),
-        hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT
+        crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT
     );
 
     env.set("HYA_TOKEN_ACCOUNTING", "provider");
@@ -136,7 +136,7 @@ fn per_bundle_configs_and_builtin_profile_resolve_cleanly_with_env_overrides() {
     env.set("HYA_COMPACT_MAX_CONTEXT", "not-a-number");
     assert_eq!(
         settings.compact_max_context(),
-        hya_tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT
+        crate::tool::rewrite::DEFAULT_COMPACT_MAX_CONTEXT
     );
 
     let custom_compact =
@@ -205,7 +205,7 @@ fn tools_categories_and_plugins_sections_parse_and_validate() {
     assert_eq!(f.plugins["off"].enabled, Some(false));
     assert_eq!(
         f.plugins["ext"].kind,
-        hya_plugin::messages::PluginKindWire::Bun
+        crate::plugin::messages::PluginKindWire::Bun
     );
     assert_eq!(
         f.plugins["cc"].plugin_dir,
@@ -321,8 +321,10 @@ async fn mcp_validation_disabled_secret_skip_and_remote_retention() {
         .is_ok()
     );
 
-    let root =
-        std::env::temp_dir().join(format!("hya-disabled-mcp-{}", hya_domain::SessionId::new()));
+    let root = std::env::temp_dir().join(format!(
+        "hya-disabled-mcp-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     std::fs::create_dir_all(root.join("hya")).unwrap();
     std::fs::write(
         root.join("hya/config.toml"),
@@ -352,8 +354,10 @@ fn ensure_config_file_at_creates_parent_dir_and_is_idempotent() {
 #[test]
 fn config_read_and_creation_use_the_same_root() -> anyhow::Result<()> {
     let mut env = EnvGuard::new();
-    let root =
-        std::env::temp_dir().join(format!("hya-config-root-{}", hya_domain::SessionId::new()));
+    let root = std::env::temp_dir().join(format!(
+        "hya-config-root-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     let home = root.join("home");
     let home_config = home.join(".config/hya/config.toml");
     ensure_config_file_at(&home_config)?;
@@ -406,7 +410,7 @@ model = "@deep"
     assert_eq!(
         role.fallback_chain
             .iter()
-            .map(hya_domain::ModelRef::as_str)
+            .map(hya_native_v3_wire::domain::ModelRef::as_str)
             .collect::<Vec<_>>(),
         ["a/m1#high", "b/m2", "c/m3"],
     );
@@ -426,7 +430,10 @@ model = "@deep"
 #[test]
 fn explicit_config_path_takes_precedence_for_bootstrap() -> anyhow::Result<()> {
     let mut env = EnvGuard::new();
-    let root = std::env::temp_dir().join(format!("hya-override-{}", hya_domain::SessionId::new()));
+    let root = std::env::temp_dir().join(format!(
+        "hya-override-{}",
+        hya_native_v3_wire::domain::SessionId::new()
+    ));
     env.set("HYA_HOME", &root);
     let custom = root.join("override.toml");
     env.set("HYA_CONFIG", &custom);

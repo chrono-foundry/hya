@@ -1,6 +1,6 @@
 # Providers, Tool Plane & Scoping
 
-This page covers how Hya talks to different LLM APIs (`crates/hya-provider`), loads and sandboxes tool paths (`crates/hya-tool`, `crates/hya-tool-loader`), and scopes bundles/plugins per Project (`crates/hya-backend/src/app`).
+This page covers how Hya talks to different LLM APIs (`crates/hya-backend/src/provider`), loads and sandboxes tool paths (`crates/hya-backend/src/tool`, `crates/hya-backend/src/tool_loader`), and scopes bundles/plugins per Project (`crates/hya-backend/src/app`).
 
 ---
 

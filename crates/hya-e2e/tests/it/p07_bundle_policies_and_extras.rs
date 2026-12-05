@@ -14,10 +14,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use hya_api::v2 as pb;
+use hya_backend::bundle::BundleSource;
 use hya_backend::bundle_tooling::write_public_package;
-use hya_bundle::BundleSource;
-use hya_domain::SessionId;
 use hya_e2e::{E2eEnv, E2eEnvBuilder, fake_requests_from, text_step, tool_step, unique_temp_dir};
+use hya_native_v3_wire::domain::SessionId;
 use serde_json::{Value, json};
 
 struct TempDir(PathBuf);

@@ -223,18 +223,18 @@ impl ApiError {
     }
 }
 
-impl From<hya_core::CoreError> for V2Error {
-    fn from(error: hya_core::CoreError) -> Self {
-        if let hya_core::CoreError::Store(error) = error {
+impl From<crate::core_kernel::CoreError> for V2Error {
+    fn from(error: crate::core_kernel::CoreError) -> Self {
+        if let crate::core_kernel::CoreError::Store(error) = error {
             return error.into();
         }
         let code = match &error {
-            hya_core::CoreError::TurnAlreadyActive { .. } => Code::SessionBusy,
-            hya_core::CoreError::Invalid(_) => Code::InvalidArgument,
+            crate::core_kernel::CoreError::TurnAlreadyActive { .. } => Code::SessionBusy,
+            crate::core_kernel::CoreError::Invalid(_) => Code::InvalidArgument,
             // A draining engine refuses new work.
-            hya_core::CoreError::Cancelled => Code::Unavailable,
-            hya_core::CoreError::Tool(error)
-                if matches!(&**error, hya_tool::ToolError::Overloaded(_)) =>
+            crate::core_kernel::CoreError::Cancelled => Code::Unavailable,
+            crate::core_kernel::CoreError::Tool(error)
+                if matches!(&**error, crate::tool::ToolError::Overloaded(_)) =>
             {
                 Code::Overloaded
             }
@@ -244,9 +244,9 @@ impl From<hya_core::CoreError> for V2Error {
     }
 }
 
-impl From<hya_store::StoreError> for V2Error {
-    fn from(error: hya_store::StoreError) -> Self {
-        use hya_store::StoreError as E;
+impl From<crate::store::StoreError> for V2Error {
+    fn from(error: crate::store::StoreError) -> Self {
+        use crate::store::StoreError as E;
         let code = match &error {
             E::ProjectNameEmpty
             | E::ProjectRootsEmpty
@@ -323,13 +323,13 @@ pub(crate) async fn catalog_scope(
 pub(crate) async fn scope_session(
     st: &crate::server::ServerState,
     session: &str,
-) -> Result<Option<hya_domain::SessionId>, V2Error> {
+) -> Result<Option<hya_native_v3_wire::domain::SessionId>, V2Error> {
     let session = session.trim();
     if session.is_empty() {
         return Ok(None);
     }
     let id = session
-        .parse::<hya_domain::SessionId>()
+        .parse::<hya_native_v3_wire::domain::SessionId>()
         .map_err(|_| V2Error::invalid_argument(format!("invalid session id: {session}")))?;
     if !st.engine.session_exists(id).await? {
         return Err(V2Error::session_not_found(session));
