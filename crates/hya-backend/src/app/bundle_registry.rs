@@ -201,26 +201,10 @@ pub struct BundleRegistryRecord {
 }
 
 impl BundleRegistryRecord {
-    /// Authenticate the stored archive and bind its signed prepared payload to this row.
+    /// Authenticate the stored archive using a pre-constructed [`BundleVerifier`]
+    /// and bind its signed prepared payload to this row, without re-preparing it.
     #[must_use]
-    pub(crate) fn verify_stored_trust(
-        &self,
-        trusted_root: &TrustedRoot,
-        policy: &OfficialPolicy,
-    ) -> TrustTier {
-        if self.trust_tier != TrustTier::Official {
-            return self.trust_tier;
-        }
-        let Ok(verifier) = BundleVerifier::new(trusted_root) else {
-            return TrustTier::Local;
-        };
-        self.verify_stored_trust_with_verifier(&verifier, policy)
-    }
-
-    /// Authenticate the stored archive using a pre-constructed [`BundleVerifier`],
-    /// without re-preparing the archive from source.
-    #[must_use]
-    pub fn verify_stored_trust_with_verifier(
+    pub(crate) fn verify_stored_trust_with_verifier(
         &self,
         verifier: &BundleVerifier,
         policy: &OfficialPolicy,

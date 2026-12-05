@@ -738,7 +738,7 @@ async fn tui_hydrate_and_tail_before_message_pagination() {
             FakeStep::Finish(FinishReason::Stop),
         ],
     ]);
-    let app = router(state_with_provider(provider).await);
+    let app = router(state_with_provider(provider).await.build());
     let dir = std::env::temp_dir().join(format!("hya-hydrate-{}", hya_domain::SessionId::new()));
     std::fs::create_dir_all(&dir).unwrap();
     let dir_str = dir.to_string_lossy().into_owned();

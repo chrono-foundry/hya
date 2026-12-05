@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn without_marker_criteria_strips_current_and_legacy_kept_results() {
         use super::{LEGACY_KEPT_RESULTS, marker_criteria, render_todos, without_marker_criteria};
-        use crate::{TodoItem, TodoStatus};
+        use crate::domain::{TodoItem, TodoStatus};
 
         let items = vec![TodoItem {
             id: "1".into(),

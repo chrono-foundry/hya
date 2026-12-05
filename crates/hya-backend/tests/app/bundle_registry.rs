@@ -414,7 +414,7 @@ async fn writer_busy_and_concurrent_registry_opens() {
 /// the `_sqlx_migrations` rows the former `sqlx::migrate!("./bundle_migrations")` wrote.
 #[tokio::test]
 async fn migration_rows_match_the_sqlx_macro_checksums() {
-    const MACRO_ROWS: [(i64, &str, &str); 3] = [
+    const MACRO_ROWS: [(i64, &str, &str); 4] = [
         (
             1,
             "init",
@@ -429,6 +429,11 @@ async fn migration_rows_match_the_sqlx_macro_checksums() {
             3,
             "trust",
             "ac8203e9a11925e190c40a0930d8748db901eebb6145ef03ad2aaa28aa964a36e2cf94dcd0b1a7610b0a04b379d73666",
+        ),
+        (
+            4,
+            "fastpath cache",
+            "d2936b89c2c6a5ba0861990ae80a55d1af4054e2944fb284e1adb223978d0ab5299b87342cedf536008c1416878eba20",
         ),
     ];
     let path = temp_db();

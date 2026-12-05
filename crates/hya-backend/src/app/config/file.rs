@@ -438,7 +438,6 @@ struct ContextFile {
     /// it. Defaults to `400000`; set `0` to disable the cap and use each
     /// model's raw `max_context`.
     #[serde(default)]
-    #[schemars(!default)]
     compact_max_context: Option<u32>,
 }
 

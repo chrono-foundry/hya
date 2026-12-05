@@ -35,7 +35,7 @@ pub use conduit::Conduit;
 #[cfg(unix)]
 pub(crate) use conduit::ConduitItem;
 #[cfg(unix)]
-pub use generation::V3Client;
+pub use generation::{ShutdownReport, V3Client};
 pub use host_services::HOST_MESSAGE_BYTES;
 pub use host_services::PreparedApi;
 pub use host_services::PreparedApiReply;
