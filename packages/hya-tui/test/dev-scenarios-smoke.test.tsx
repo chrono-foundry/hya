@@ -6,7 +6,8 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { builtinScenarios, loadScenarios, scenarioFiles } from "../dev/scenarioRunner"
 import { renderApp, type RenderedApp } from "./support/appHarness"
 
-const entries = await loadScenarios(scenarioFiles(builtinScenarios, []))
+// Recordings (dev/scenarios/recorded, git-ignored) are local to whoever made them.
+const entries = (await loadScenarios(scenarioFiles(builtinScenarios, []))).filter((e) => !e.file.includes("/recorded/"))
 
 /** What each scenario shows once open; bundle scenarios also run a bundle command. */
 const checks: Record<string, { shows: string; command?: [string, string] }> = {

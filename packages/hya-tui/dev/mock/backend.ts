@@ -31,6 +31,7 @@ import type {
   TurnInfo,
   VcsStatus,
 } from "../../src/client"
+import { basename } from "node:path"
 import { minimumBackendVersion } from "../../frontend-version"
 import type { PermissionModeInfo } from "../../src/state/modes"
 import { bundleApiRoutes, type BundleApiRoutes } from "./bundleApi"
@@ -199,7 +200,7 @@ export class FakeBackend {
     this.pid = seed.pid ?? 4242
     this.directory = seed.directory ?? "/workspace"
     this.projects = seed.projects ? structuredClone(seed.projects) : [
-      { id: "prj_work", name: "workspace", roots: [this.directory], sessionCount: seed.sessions?.length ?? 0, busy: false },
+      { id: "prj_work", name: basename(this.directory), roots: [this.directory], sessionCount: seed.sessions?.length ?? 0, busy: false },
     ]
     this.sessions = seed.sessions ? structuredClone(seed.sessions) : []
     for (const s of this.sessions) {

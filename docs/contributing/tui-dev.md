@@ -27,6 +27,7 @@ only the panel, and quitting the TUI stops everything.
 | --- | --- | --- |
 | `--terminal` | off | Run the TUI in this terminal instead of on the page. |
 | `--scenario NAME` | `empty` | Start in this scenario. The page switches scenarios while the TUI runs. |
+| `--proxy URL` | off | Send the TUI's requests to the hya server at `URL` instead of the mock, to [record](#recording-a-real-server) what it shows. Cannot be combined with `--scenario`. |
 | `--port N` | `7680` | Port of the page and the mock backend; with `--terminal`, `0` picks a free port. |
 | `--tui-port N` | `--port` + 1 | Port of the terminal page shown in the iframe. |
 | `--bundles DIR` | `hya-bundles/bundles` beside this checkout, if present | Load every bundle under `DIR` whose `bundle.yaml` has a `tui` section. |
@@ -157,6 +158,42 @@ gallery runs the App in memory (`renderApp`), not in a terminal, with every
 loaded bundle TUI. It does not run actions, prompts, or commands, so a pane
 that only a command opens, such as `/subagents`, is not in it. Gallery files
 are never committed.
+
+## Recording a real server
+
+When the mock drifts from what the server really sends, record the real
+thing:
+
+```sh
+hya server run --bind 127.0.0.1:7700        # in the project to record, in another terminal
+bun run dev --proxy http://127.0.0.1:7700 --dir /path/to/that/project
+```
+
+The TUI now talks to that server. Open the sessions you want to keep, type
+a name on the page, and choose **Save as scenario**. The dev tool then reads
+these from the server:
+
+- the sessions the TUI opened, with their parent and subagent sessions, and
+  their messages and todos;
+- pending asks;
+- the model, agent, provider, command, skill, and permission-mode catalogs;
+- the Git branch;
+- the latest answer to every bundle API `GET` the TUI made.
+
+It writes `<name>.json`, and a `<name>.scenario.ts` that loads it, to
+`packages/hya-tui/dev/scenarios/recorded/`. Replay it offline:
+
+```sh
+bun run dev --scenario <name> --dir /path/to/that/project
+```
+
+The recorded sessions move into the mock's one project, which is rooted at
+`--dir` and named after it. A replay therefore shows the same screen as the
+real server when the bundle TUIs and `--dir` match those of the recording.
+Git ignores `recorded/`, because a recording holds real paths and session
+content. To share one, check its content, move both files into
+`dev/scenarios/` or a bundle's `tui/` folder, and fix the import in the
+`.scenario.ts`.
 
 ## In UI tests
 

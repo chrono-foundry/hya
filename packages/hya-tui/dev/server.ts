@@ -8,19 +8,22 @@ import { join } from "node:path"
 import { tuiCatalogEntry, type BundleSource, type TuiCatalogEntry } from "./bundles"
 import type { FakeBackend, FakeBackendSeed } from "./mock/backend"
 import { MockUnreachable } from "./mock/faults"
+import { Recorder } from "./record"
 import { ScenarioRunner, type RunnerEvent, type ScenarioEntry, type ScenarioRunState } from "./scenarioRunner"
 import { watchTrees } from "./watch"
 
 /**
  * One line of the dev log: an HTTP request the TUI made, a bundle TUI
  * rebuilt after its files changed, a scenario started (the TUI restarts),
- * a gallery run, or a scenario action, timeline step, or error.
+ * a gallery run, a saved recording, or a scenario action, timeline step,
+ * or error.
  */
 export type LogEntry =
   | { kind: "request"; at: string; method: string; path: string; status: number; ms: number }
   | ({ kind: "bundle"; at: string } & BundleState)
   | { kind: "scenario"; at: string; id: string }
   | { kind: "gallery"; at: string; state: "started" | "done" | "failed"; ms?: number; error?: string }
+  | { kind: "recorded"; at: string; file: string }
   | ({ at: string } & RunnerEvent)
 
 export interface BundleState {
@@ -34,6 +37,8 @@ export interface BundleState {
 export interface DevState {
   /** The terminal page running the TUI. */
   tui?: string
+  /** The real server the TUI's requests go to instead of the mock (recording mode). */
+  proxy?: string
   /** The session the TUI has open (its latest stream with descendants), which a restarted TUI reopens. */
   session?: string
   bundles: BundleState[]
@@ -58,6 +63,8 @@ export interface DevServerOptions {
   scenario?: string
   /** Where dev/gallery.ts writes the gallery served at `/__dev/gallery`. */
   galleryDir?: string
+  /** Forward `/v2` to this server instead of the mock, and save what the TUI saw as a scenario (dev/record.ts). */
+  proxy?: string
 }
 
 export interface DevServer {
@@ -85,6 +92,7 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
   const runner = new ScenarioRunner(options.scenarios ?? [], { hydrate: true, ...options.seed }, (event) => record({ at: new Date().toISOString(), ...event }), options.scenario)
   let seededRows = runner.backend.tuiExtensions
   let session: string | undefined
+  const recorder = options.proxy ? new Recorder(options.proxy.replace(/\/$/, "")) : undefined
 
   function rebuild(): string[] {
     const changed: string[] = []
@@ -153,6 +161,7 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
     const extensions = runner.backend.sessions.find((s) => s.id === session)?.extensions
     return {
       ...(options.tuiUrl ? { tui: options.tuiUrl } : {}),
+      ...(recorder ? { proxy: recorder.upstream } : {}),
       ...(session ? { session } : {}),
       bundles: [...bundles.values()],
       ...(scenario ? { scenario } : {}),
@@ -164,8 +173,14 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
   /** `POST /__dev/<what>` with a JSON body; a bad request answers 400 with the reason. */
   async function control(what: string, request: Request): Promise<Response> {
     if (request.method !== "POST") return new Response("POST only", { status: 405 })
-    const body = await request.json() as { id?: unknown; label?: unknown; op?: unknown }
+    const body = await request.json() as { id?: unknown; label?: unknown; op?: unknown; name?: unknown }
     try {
+      if (what === "record" && recorder && typeof body.name === "string") {
+        const file = await recorder.save(body.name)
+        record({ kind: "recorded", at: new Date().toISOString(), file })
+        return Response.json({ file })
+      }
+      if (recorder) return new Response(`/__dev/${what} is off while proxying to ${recorder.upstream}`, { status: 400 })
       if (what === "scenario" && typeof body.id === "string") selectScenario(body.id)
       else if (what === "action" && typeof body.label === "string") void runner.action(body.label)
       else if (what === "timeline" && body.op === "step") void runner.step()
@@ -189,12 +204,13 @@ export function startDevServer(options: DevServerOptions = {}): DevServer {
       if (url.pathname === "/__dev/state") return Response.json(state())
       if (url.pathname === "/__dev/log") return logStream(request.signal, url.searchParams.get("replay") !== "0")
       if (url.pathname === "/__dev/gallery" || url.pathname.startsWith("/__dev/gallery/")) return gallery.serve(request, url.pathname.slice("/__dev/gallery".length))
-      const controlPath = /^\/__dev\/(scenario|action|timeline)$/.exec(url.pathname)
+      const controlPath = /^\/__dev\/(scenario|action|timeline|record)$/.exec(url.pathname)
       if (controlPath) return control(controlPath[1]!, request)
       if (!url.pathname.startsWith("/v2/")) return new Response("not found", { status: 404 })
       const started = performance.now()
       const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.text()
-      const response = await runner.backend.fetcher(request.url, { method: request.method, ...(body ? { body } : {}), signal: request.signal })
+      recorder?.saw(request.method, url)
+      const response = recorder ? await forward(recorder.upstream, request, url, body) : await runner.backend.fetcher(request.url, { method: request.method, ...(body ? { body } : {}), signal: request.signal })
         // HTTP cannot refuse a connection it already accepted; the nearest is a gateway error.
         .catch((error: unknown) => {
           if (error instanceof MockUnreachable) return new Response(error.message, { status: 502 })
@@ -294,4 +310,16 @@ function galleryRunner(dir: string | undefined, sources: BundleSource[], record:
       await running?.exited
     },
   }
+}
+
+/** `request` sent on to `upstream` as is; the response streams back. */
+async function forward(upstream: string, request: Request, url: URL, body: string | undefined): Promise<Response> {
+  const headers = new Headers(request.headers)
+  headers.delete("host")
+  const response = await fetch(`${upstream}${url.pathname}${url.search}`, { method: request.method, headers, ...(body ? { body } : {}), signal: request.signal, redirect: "manual" })
+  // fetch already decoded the body.
+  const out = new Headers(response.headers)
+  out.delete("content-encoding")
+  out.delete("content-length")
+  return new Response(response.body, { status: response.status, headers: out })
 }

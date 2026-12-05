@@ -26,7 +26,8 @@ export interface ScenarioFile {
 
 /** `*.scenario.ts` files in `builtinDir`, then under each bundle's `tui/` folder. */
 export function scenarioFiles(builtinDir: string, bundles: BundleSource[]): ScenarioFile[] {
-  const glob = new Bun.Glob("*.scenario.ts")
+  // Includes recorded/, where dev/record.ts saves.
+  const glob = new Bun.Glob("**/*.scenario.ts")
   const nested = new Bun.Glob("tui/**/*.scenario.ts")
   return [
     ...[...glob.scanSync({ cwd: builtinDir, absolute: true })].sort().map((file) => ({ file })),
