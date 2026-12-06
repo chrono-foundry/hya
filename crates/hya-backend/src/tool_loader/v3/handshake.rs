@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_void};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::mem::{offset_of, size_of};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -79,9 +81,49 @@ pub(super) fn load_from_path(
     let handle = match cached_handle(digest) {
         Some(h) => h,
         None => {
-            crate::tool_loader::library::verify_private_library_path(path, None)
-                .map_err(|e| V3Failure::Library(format!("{}: {e}", path.display())))?;
-            dlopen_and_pin(path, digest)?
+            let source_error = |e| V3Failure::Library(format!("{}: {e}", path.display()));
+            let source =
+                crate::tool_loader::library::open_private_library(path).map_err(source_error)?;
+            // Load a private snapshot so changes to the source inode after hashing
+            // cannot affect the bytes seen by the dynamic loader.
+            let stage_error =
+                |e| V3Failure::Library(format!("stage native library {}: {e}", path.display()));
+            let dir = tempfile::Builder::new()
+                .prefix("hya-native-v3-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .map_err(stage_error)?;
+            // A loader can remember a pinned path after the temp directory is removed.
+            let snapshot = dir
+                .path()
+                .join(format!("{expected_sha256}{}", std::env::consts::DLL_SUFFIX));
+            let mut writer = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&snapshot)
+                .map_err(stage_error)?;
+            let mut reader = BufReader::new(&source);
+            let mut hash = Sha256::new();
+            loop {
+                let bytes = reader.fill_buf().map_err(source_error)?;
+                if bytes.is_empty() {
+                    break;
+                }
+                writer.write_all(bytes).map_err(stage_error)?;
+                hash.update(bytes);
+                let len = bytes.len();
+                reader.consume(len);
+            }
+            let actual: [u8; 32] = hash.finalize().into();
+            if actual != digest {
+                return Err(V3Failure::Sha256 {
+                    expected: expected_sha256.to_owned(),
+                    actual: hex::encode(actual),
+                });
+            }
+            drop(writer);
+            dlopen_and_pin(&snapshot, digest)?
         }
     };
     load_from_handle(handle, bundle_id, version, providers, rpc, meta)
@@ -734,6 +776,46 @@ fn exchange<Req: WireMessage + Clone, Rep: WireMessage>(
         .decode(encoding as u32)
         .map(|p| p.message)
         .map_err(|e| manifest(method, e.to_string()))
+}
+
+#[cfg(test)]
+#[test]
+fn cold_load_rejects_same_size_tampering_before_dlopen() -> std::io::Result<()> {
+    use std::io::Seek as _;
+
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let expected = hex::encode(Sha256::digest(b"original"));
+    let actual = hex::encode(Sha256::digest(b"tampered"));
+    let path = dir
+        .path()
+        .join(format!("{expected}{}", std::env::consts::DLL_SUFFIX));
+    let mut file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(b"original")?;
+    file.rewind()?;
+    file.write_all(b"tampered")?;
+    drop(file);
+
+    let result = load_from_path(
+        &path,
+        &expected,
+        "test/tampered",
+        "1.0.0",
+        false,
+        HostRpc::default(),
+        None,
+    );
+    assert!(matches!(
+        result,
+        Err(V3Failure::Sha256 { expected: want, actual: got })
+            if want == expected && got == actual
+    ));
+    Ok(())
 }
 
 #[cfg(test)]

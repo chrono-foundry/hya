@@ -1,6 +1,8 @@
 //! Stage native v3 libraries and resolve their C entry points.
 
 #[cfg(unix)]
+use std::fs::{File, Metadata};
+#[cfg(unix)]
 use std::io::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -75,8 +77,7 @@ fn check_private_dir(dir: &Path) -> io::Result<u32> {
 }
 
 #[cfg(unix)]
-fn check_private_file(path: &Path, euid: u32, expected_len: Option<u64>) -> io::Result<()> {
-    let m = std::fs::symlink_metadata(path)?;
+fn check_private_file(m: &Metadata, euid: u32, expected_len: Option<u64>) -> io::Result<()> {
     if !m.is_file() || m.uid() != euid || m.mode() & 0o022 != 0 {
         return Err(io::Error::other(
             "native library file is not a private regular file",
@@ -92,14 +93,29 @@ fn check_private_file(path: &Path, euid: u32, expected_len: Option<u64>) -> io::
 }
 
 #[cfg(unix)]
-pub(crate) fn verify_private_library_path(
-    path: &Path,
-    expected_len: Option<u64>,
-) -> io::Result<()> {
+fn check_private_parent(path: &Path) -> io::Result<u32> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("native library path has no parent directory"))?;
-    check_private_file(path, check_private_dir(parent)?, expected_len)
+    check_private_dir(parent)
+}
+
+#[cfg(unix)]
+fn verify_private_library_path(path: &Path) -> io::Result<()> {
+    let euid = check_private_parent(path)?;
+    check_private_file(&std::fs::symlink_metadata(path)?, euid, None)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_private_library(path: &Path) -> io::Result<File> {
+    let euid = check_private_parent(path)?;
+    // O_NONBLOCK lets us inspect the descriptor even if the path names a FIFO.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    check_private_file(&file.metadata()?, euid, None)?;
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -145,7 +161,7 @@ pub(crate) fn find_cached_library_path(digest_hex: &str) -> Option<PathBuf> {
         .into_iter()
         .chain(extra.into_iter().rev().map(|d| d.join(&file)))
         .chain(cache)
-        .find(|p| verify_private_library_path(p, None).is_ok())
+        .find(|p| verify_private_library_path(p).is_ok())
 }
 
 #[cfg(unix)]
@@ -163,7 +179,10 @@ pub(crate) fn cache_library_with_digest(
         .create(&dir)?;
     let euid = check_private_dir(&dir)?;
     let path = dir.join(filename);
-    if check_private_file(&path, euid, Some(payload.len() as u64)).is_ok() {
+    if std::fs::symlink_metadata(&path)
+        .and_then(|m| check_private_file(&m, euid, Some(payload.len() as u64)))
+        .is_ok()
+    {
         return Ok(path);
     }
     let pending = dir.join(format!(
@@ -203,6 +222,27 @@ pub(crate) fn symbol(handle: usize, name: &[u8]) -> Result<usize, String> {
 mod tests {
     use sha2::{Digest as _, Sha256};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    #[test]
+    fn open_private_library_rejects_unsafe_files() -> std::io::Result<()> {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let file = dir.path().join("library");
+        let link = dir.path().join("symlink");
+        let subdir = dir.path().join("directory");
+        std::fs::write(&file, b"library bytes")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        std::os::unix::fs::symlink(&file, &link)?;
+        std::fs::create_dir(&subdir)?;
+
+        assert!(super::open_private_library(&file).is_ok());
+        assert!(super::open_private_library(&link).is_err());
+        assert!(super::open_private_library(&subdir).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o620))?;
+        assert!(super::open_private_library(&file).is_err());
+        Ok(())
+    }
 
     #[test]
     fn native_cache_reuses_inode_repairs_corruption_and_rejects_shared_dir() -> std::io::Result<()>
