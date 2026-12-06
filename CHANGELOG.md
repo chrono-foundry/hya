@@ -1,15 +1,12 @@
-# 0.59.0
+# 0.59.1
 
 ## Changes
 
-- **Accelerated official bundle profile installation and hardened verification.**
-  - Rewrote prepared bundle digest and base64 content validation to stream without large temporary allocations, and cached `BundleVerifier` per effective trusted-root digest across multi-bundle installs.
-  - Added single-transaction batch registry planning and commits, per-database durable externalized signed archives (`bundles/archives/<sha256>.hyabundle`) coordinated by a cross-process archive lock, and post-commit WAL truncation while keeping `SqliteSynchronous::Full` and full cryptographic SQL-tamper resistance.
-  - Parallelized registry manifest prefetch, LPT archive + `.sigstore.json` downloads, and verification, added a content-addressed artifact download cache (configurable via `HYA_REGISTRY_NO_CACHE`), deferred native `.so` publication until after commit, and hardened cold native v3 library loads with `O_NOFOLLOW` SHA-256 verification and per-digest cold-init serialization.
-- **~10x smaller release artifacts and runtime provisioning.**
-  - Switched host release archives to `.tar.xz` with hybrid `-Oz` compilation and moved pinned Bun and `@opentui/core` native libraries out of the archive into SHA-256-verified installer provisioning (`scripts/hya-install.sh`) reused offline across `hya update` upgrades.
-- **High-throughput store, transport, runtime, and TUI performance.**
-  - Optimized event store write/read paths, transport streaming, runtime concurrency, and TUI rendering for high-TPS multi-agent workloads (5k TPS and 200+ concurrent subagents).
-- **CI acceleration and brand refresh.**
-  - Accelerated Rust, ABI v3, frontend/TUI, docs, and workflow CI pipelines.
-  - Updated Hya cat branding, Doto wordmark, and social preview assets.
+- **Hardened 0.59.0 throughput and concurrency claims.**
+  - Provably read-only `bash` commands now take shared reservations and skip git snapshots and turn holds, and non-barrier exclusive tool reservations (undeclared MCP network and process tools) are scoped instead of serializing the whole process.
+  - Raised default stream governor tiers so standard multi-core hosts admit 200+ concurrent subagents, and descendant waits at the default timeout keep their queue slot instead of failing with `Overloaded`.
+  - Replaced the process-wide scoped-grant mutation lock with per-session locks, allowed concurrent session folds during durable publication, reused incremental projection deltas, and kept the 75% WAL watermark non-blocking while room remains.
+  - Extended `bench_pipeline`, `bench_e2e_server`, and `scripts/bench-stress.py` to reproduce the 5k TPS, tool-calling, and 200-subagent claims.
+- **Fast `hya bundle list`.**
+  - Bundle listings (`hya bundle list`, `search`, the `remove` confirmation, and `GET /v2/bundles`) read a display-only listing cache (migration 0005) instead of decompressing and re-verifying every signed archive; warm runs drop from ~1.3 s to ~4 ms. Trust verification and install paths never read this cache.
+- **CI actions moved to Node 24 releases.**
