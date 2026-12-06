@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_void};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::mem::{offset_of, size_of};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -21,7 +22,11 @@ use super::generation::{Anchor, Lifecycle, report_panic};
 use super::payload::{bytes, slice};
 use super::rpc::{HostRpc, Reply, lock, next_call_id};
 use super::{LoadedV3, V3Failure, ffi};
+use crate::tool_loader::library;
 
+type LibraryInitLocks = HashMap<[u8; 32], Arc<Mutex<()>>>;
+
+static LIBRARY_INIT_LOCKS: OnceLock<Mutex<LibraryInitLocks>> = OnceLock::new();
 static LIBRARIES_V3: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 use hya_abi_v3_conformance::negotiate::ENCODINGS;
@@ -53,8 +58,7 @@ pub(super) fn load_from_handle(
     rpc: HostRpc,
     meta: Option<&crate::bundle::NativeV3Metadata>,
 ) -> Result<LoadedV3, V3Failure> {
-    let sym = crate::tool_loader::library::symbol(handle, b"hya_v3_entry\0")
-        .map_err(V3Failure::Library)?;
+    let sym = library::symbol(handle, b"hya_v3_entry\0").map_err(V3Failure::Library)?;
     // SAFETY: v3 libraries export hya_v3_entry with the EntryFn signature.
     let entry = unsafe { std::mem::transmute::<usize, ffi::EntryFn>(sym) };
     load_entry(
@@ -69,7 +73,7 @@ pub(super) fn load_from_handle(
 }
 
 pub(super) fn load_from_path(
-    path: &std::path::Path,
+    path: &Path,
     expected_sha256: &str,
     bundle_id: &str,
     version: &str,
@@ -78,54 +82,34 @@ pub(super) fn load_from_path(
     meta: Option<&crate::bundle::NativeV3Metadata>,
 ) -> Result<LoadedV3, V3Failure> {
     let digest = parse_sha256_hex(expected_sha256)?;
-    let handle = match cached_handle(digest) {
-        Some(h) => h,
-        None => {
-            let source_error = |e| V3Failure::Library(format!("{}: {e}", path.display()));
-            let source =
-                crate::tool_loader::library::open_private_library(path).map_err(source_error)?;
-            // Load a private snapshot so changes to the source inode after hashing
-            // cannot affect the bytes seen by the dynamic loader.
-            let stage_error =
-                |e| V3Failure::Library(format!("stage native library {}: {e}", path.display()));
-            let dir = tempfile::Builder::new()
-                .prefix("hya-native-v3-")
-                .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir()
-                .map_err(stage_error)?;
-            // A loader can remember a pinned path after the temp directory is removed.
-            let snapshot = dir
-                .path()
-                .join(format!("{expected_sha256}{}", std::env::consts::DLL_SUFFIX));
-            let mut writer = std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&snapshot)
-                .map_err(stage_error)?;
-            let mut reader = BufReader::new(&source);
-            let mut hash = Sha256::new();
-            loop {
-                let bytes = reader.fill_buf().map_err(source_error)?;
-                if bytes.is_empty() {
-                    break;
-                }
-                writer.write_all(bytes).map_err(stage_error)?;
-                hash.update(bytes);
-                let len = bytes.len();
-                reader.consume(len);
+    let handle = get_or_load_library(digest, || {
+        let source_error = |e| V3Failure::Library(format!("{}: {e}", path.display()));
+        let (source, parent) = library::open_private_library(path).map_err(source_error)?;
+        // Hash the bytes copied to a private snapshot before loading it.
+        let stage_error =
+            |e| V3Failure::Library(format!("stage native library {}: {e}", path.display()));
+        let mut snapshot = library::snapshot_in(parent, expected_sha256).map_err(stage_error)?;
+        let mut reader = BufReader::new(source);
+        let mut hash = Sha256::new();
+        loop {
+            let bytes = reader.fill_buf().map_err(source_error)?;
+            if bytes.is_empty() {
+                break;
             }
-            let actual: [u8; 32] = hash.finalize().into();
-            if actual != digest {
-                return Err(V3Failure::Sha256 {
-                    expected: expected_sha256.to_owned(),
-                    actual: hex::encode(actual),
-                });
-            }
-            drop(writer);
-            dlopen_and_pin(&snapshot, digest)?
+            snapshot.write_all(bytes).map_err(stage_error)?;
+            hash.update(bytes);
+            let len = bytes.len();
+            reader.consume(len);
         }
-    };
+        let actual: [u8; 32] = hash.finalize().into();
+        if actual != digest {
+            return Err(V3Failure::Sha256 {
+                expected: expected_sha256.to_owned(),
+                actual: hex::encode(actual),
+            });
+        }
+        dlopen(&snapshot.into_temp_path())
+    })?;
     load_from_handle(handle, bundle_id, version, providers, rpc, meta)
 }
 
@@ -160,26 +144,64 @@ fn pinned_library_with_hex(
     digest: [u8; 32],
     hex: &str,
 ) -> Result<usize, V3Failure> {
-    if let Some(h) = cached_handle(digest) {
-        return Ok(h);
-    }
-    let staged = crate::tool_loader::library::stage_library_with_digest(
-        payload,
-        hex,
-        &format!("libhya-native-v3.{}", std::env::consts::DLL_EXTENSION),
-    )
-    .map_err(V3Failure::Library)?;
-    let res = dlopen_and_pin(&staged, digest);
-    crate::tool_loader::library::remove_staged_temp(&staged);
-    res
+    get_or_load_library(digest, || {
+        let stage_error = |e| V3Failure::Library(format!("stage native library {hex}: {e}"));
+        let fallback;
+        let mut snapshot = match library::private_cache_dir()
+            .and_then(|dir| library::snapshot_in(&dir, hex).ok())
+        {
+            Some(snapshot) => snapshot,
+            None => {
+                fallback = tempfile::Builder::new()
+                    .prefix("hya-native-v3-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir()
+                    .map_err(stage_error)?;
+                library::snapshot_in(fallback.path(), hex).map_err(stage_error)?
+            }
+        };
+        snapshot.write_all(payload).map_err(stage_error)?;
+        dlopen(&snapshot.into_temp_path())
+    })
 }
 
-fn dlopen_and_pin(staged: &std::path::Path, digest: [u8; 32]) -> Result<usize, V3Failure> {
-    if let Some(h) = cached_handle(digest) {
-        return Ok(h);
+fn get_or_load_library(
+    digest: [u8; 32],
+    cold_load: impl FnOnce() -> Result<usize, V3Failure>,
+) -> Result<usize, V3Failure> {
+    if let Some(handle) = cached_handle(digest) {
+        return Ok(handle);
     }
+    let init_locks = LIBRARY_INIT_LOCKS.get_or_init(Mutex::default);
+    let init = Arc::clone(lock(init_locks).entry(digest).or_default());
+    let result = {
+        let _guard = lock(&init);
+        match cached_handle(digest) {
+            Some(handle) => Ok(handle),
+            None => cold_load().inspect(|&handle| {
+                lock(LIBRARIES_V3.get_or_init(Mutex::default)).insert(digest, handle);
+            }),
+        }
+    };
+    let mut locks = lock(init_locks);
+    // Only retire the lock when no other caller holds a reference to it.
+    if Arc::strong_count(&init) == 2 {
+        locks.remove(&digest);
+    }
+    drop(init);
+    result
+}
+
+#[cfg(test)]
+thread_local! {
+    static DLOPEN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn dlopen(staged: &Path) -> Result<usize, V3Failure> {
     let path = CString::new(staged.as_os_str().as_encoded_bytes())
         .map_err(|e| V3Failure::Library(e.to_string()))?;
+    #[cfg(test)]
+    DLOPEN_CALLS.with(|n| n.set(n.get() + 1));
     let handle = unsafe {
         libc::dlopen(
             path.as_ptr(),
@@ -200,9 +222,7 @@ fn dlopen_and_pin(staged: &std::path::Path, digest: [u8; 32]) -> Result<usize, V
             staged.display()
         )));
     }
-    Ok(*lock(LIBRARIES_V3.get_or_init(Mutex::default))
-        .entry(digest)
-        .or_insert(handle as usize))
+    Ok(handle as usize)
 }
 
 fn load_entry(
@@ -782,6 +802,7 @@ fn exchange<Req: WireMessage + Clone, Rep: WireMessage>(
 #[test]
 fn cold_load_rejects_same_size_tampering_before_dlopen() -> std::io::Result<()> {
     use std::io::Seek as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
 
     let dir = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -821,3 +842,137 @@ fn cold_load_rejects_same_size_tampering_before_dlopen() -> std::io::Result<()> 
 #[cfg(test)]
 #[path = "handshake/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod snapshot_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::fs::{self, DirBuilder, Permissions};
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::Barrier;
+
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/build_v3.rs"
+    ));
+
+    fn with_cold_fixture(test: &str, run: impl FnOnce(&Path, &Path)) {
+        const ROOT_VAR: &str = "HYA_NATIVE_SNAPSHOT_TEST_ROOT";
+        let filename = format!("bundle{}", std::env::consts::DLL_SUFFIX);
+        if let Some(root) = std::env::var_os(ROOT_VAR).map(PathBuf::from) {
+            run(&root, &root.join("registry").join(filename));
+            assert!(!root.join("missing-tmp").exists());
+            return;
+        }
+
+        // Use the test binary's filesystem for the executable registry and cache.
+        let exe = std::env::current_exe().unwrap();
+        let root = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(exe.parent().unwrap())
+            .unwrap();
+        let registry = root.path().join("registry");
+        DirBuilder::new().mode(0o700).create(&registry).unwrap();
+        let payload = compile_v3_fixture(root.path(), 8);
+        let path = registry.join(filename);
+        fs::write(&path, payload).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(0o600)).unwrap();
+        // Isolate path overrides and the pinned handles from the rest of the suite.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = Command::new(exe)
+            .args(["--exact", &format!("{module}::{test}")])
+            .env(ROOT_VAR, root.path())
+            .env("HYA_HOME", root.path())
+            .env("TMPDIR", root.path().join("missing-tmp"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn cold_path_load_succeeds_without_tmpdir() {
+        with_cold_fixture("cold_path_load_succeeds_without_tmpdir", |_, path| {
+            let digest = Sha256::digest(fs::read(path).unwrap());
+            let loaded = load_from_path(
+                path,
+                &hex::encode(digest),
+                "acme/v3-demo",
+                "1.0.0",
+                false,
+                HostRpc::default(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(loaded.encoding, wire::Encoding::Protobuf);
+            assert!(cached_handle(digest.into()).is_some());
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        });
+    }
+
+    #[test]
+    fn cold_inline_load_ignores_same_size_cached_tampering() {
+        with_cold_fixture(
+            "cold_inline_load_ignores_same_size_cached_tampering",
+            |root, path| {
+                let payload = fs::read(path).unwrap();
+                let digest = hex::encode(Sha256::digest(&payload));
+                let cache = root.join("cache/native-tools");
+                let legacy_dir = cache.join(&digest);
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&legacy_dir)
+                    .unwrap();
+                let legacy =
+                    legacy_dir.join(format!("libhya-native-v3{}", std::env::consts::DLL_SUFFIX));
+                let tampered = vec![0; payload.len()];
+                fs::write(&legacy, &tampered).unwrap();
+                fs::set_permissions(&legacy, Permissions::from_mode(0o600)).unwrap();
+
+                let loaded = load(
+                    &payload,
+                    &digest,
+                    "acme/v3-demo",
+                    "1.0.0",
+                    false,
+                    HostRpc::default(),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(loaded.encoding, wire::Encoding::Protobuf);
+                assert_eq!(fs::read(legacy).unwrap(), tampered);
+                assert_eq!(fs::read_dir(cache).unwrap().count(), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn concurrent_cold_loads_dlopen_once() {
+        with_cold_fixture("concurrent_cold_loads_dlopen_once", |_, path| {
+            let payload = fs::read(path).unwrap();
+            let digest = Sha256::digest(&payload).into();
+            assert!(cached_handle(digest).is_none());
+            let start = Barrier::new(2);
+            let (first, second) = std::thread::scope(|scope| {
+                let load = || {
+                    start.wait();
+                    let handle = pinned_library(&payload, digest).unwrap();
+                    (handle, DLOPEN_CALLS.with(std::cell::Cell::get))
+                };
+                let first = scope.spawn(load);
+                let second = scope.spawn(load);
+                (first.join().unwrap(), second.join().unwrap())
+            });
+            assert_eq!(first.0, second.0);
+            assert_eq!(first.1 + second.1, 1);
+        });
+    }
+}
