@@ -622,7 +622,7 @@ impl PreparedCatalog {
             .native_artifact = Some(art);
         set_bundle_digest(&mut b)?;
         let bytes = serde_json::to_vec(&b).map_err(BundleError::enc)?;
-        Self::decode(&bytes, &digest_bytes(&bytes))
+        decode_prepared_catalog_owned(bytes)
     }
     pub fn decode(bytes: &[u8], expected_digest: &str) -> Res<Self> {
         decode_prepared_catalog(bytes, expected_digest)
@@ -1145,6 +1145,9 @@ pub fn inspect_public_package_prepared_only(b: &[u8]) -> Res<PreparedCatalog> {
 }
 pub fn read_public_package(b: &[u8]) -> Res<(PreparedCatalog, Vec<SourceFile>)> {
     read_public_package_inner(b, true)
+}
+pub fn read_public_package_fast(bytes: &[u8]) -> Res<(PreparedCatalog, Vec<SourceFile>)> {
+    read_public_package_inner(bytes, false)
 }
 pub(crate) fn is_safe_rel_path(path: &str, max_len: usize, max_segs: usize) -> bool {
     let b = path.as_bytes();
@@ -1785,14 +1788,137 @@ fn validate_cli_cmd(
     }
     Ok(())
 }
+struct Sha256Writer {
+    hasher: Sha256,
+    buf: [u8; 4096],
+    len: usize,
+}
+impl Sha256Writer {
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            buf: [0u8; 4096],
+            len: 0,
+        }
+    }
+    fn finish(mut self) -> String {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+        }
+        hex::encode(self.hasher.finalize())
+    }
+}
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > self.buf.len() - self.len {
+            if self.len > 0 {
+                self.hasher.update(&self.buf[..self.len]);
+                self.len = 0;
+            }
+            if data.len() >= self.buf.len() {
+                self.hasher.update(data);
+                return Ok(data.len());
+            }
+        }
+        self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+        self.len += data.len();
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        Ok(())
+    }
+}
+struct BundleWithoutDigest<'a>(&'a Bundle);
+impl Serialize for BundleWithoutDigest<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let Bundle {
+            format_version,
+            identity,
+            check,
+            namespace,
+            overrides,
+            requires,
+            default_agent,
+            tool_plane,
+            digest: _,
+            agents,
+            tools,
+            skills,
+            commands,
+            mcp,
+            hooks,
+            extensions,
+            tui,
+            schemas,
+            process,
+            runtime,
+            apis,
+            permission_modes,
+            cli,
+        } = self.0;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("format_version", format_version)?;
+        map.serialize_entry("identity", identity)?;
+        if let Some(v) = check {
+            map.serialize_entry("check", v)?;
+        }
+        if let Some(v) = namespace {
+            map.serialize_entry("namespace", v)?;
+        }
+        if let Some(v) = overrides {
+            map.serialize_entry("overrides", v)?;
+        }
+        if !requires.is_empty() {
+            map.serialize_entry("requires", requires)?;
+        }
+        if let Some(v) = default_agent {
+            map.serialize_entry("default_agent", v)?;
+        }
+        if !tool_plane.is_internal_public() {
+            map.serialize_entry("tool_plane", tool_plane)?;
+        }
+        // `serde_json` uses `preserve_order` (`IndexMap`), where `Map::remove("digest")`
+        // performs `swap_remove`, moving the last serialized top-level field (`cli` if
+        // non-empty, otherwise `permission_modes`) into `"digest"`'s slot.
+        let has_cli = !cli.is_empty();
+        if has_cli {
+            map.serialize_entry("cli", cli)?;
+        } else {
+            map.serialize_entry("permission_modes", permission_modes)?;
+        }
+        map.serialize_entry("agents", agents)?;
+        map.serialize_entry("tools", tools)?;
+        map.serialize_entry("skills", skills)?;
+        if !commands.is_empty() {
+            map.serialize_entry("commands", commands)?;
+        }
+        map.serialize_entry("mcp", mcp)?;
+        map.serialize_entry("hooks", hooks)?;
+        map.serialize_entry("extensions", extensions)?;
+        if let Some(v) = tui {
+            map.serialize_entry("tui", v)?;
+        }
+        map.serialize_entry("schemas", schemas)?;
+        map.serialize_entry("process", process)?;
+        if let Some(v) = runtime {
+            map.serialize_entry("runtime", v)?;
+        }
+        map.serialize_entry("apis", apis)?;
+        if has_cli {
+            map.serialize_entry("permission_modes", permission_modes)?;
+        }
+        map.end()
+    }
+}
 fn prepared_bundle_digest(b: &Bundle) -> Res<String> {
-    let mut val = serde_json::to_value(b).map_err(BundleError::enc)?;
-    val.as_object_mut()
-        .ok_or_else(|| BundleError::enc("prepared bundle is not an object"))?
-        .remove("digest");
-    Ok(digest_bytes(
-        &serde_json::to_vec(&val).map_err(BundleError::enc)?,
-    ))
+    let mut writer = Sha256Writer::new();
+    serde_json::to_writer(&mut writer, &BundleWithoutDigest(b)).map_err(BundleError::enc)?;
+    Ok(writer.finish())
 }
 fn catalog_from_bundle(bundle: Bundle, bytes: Vec<u8>, digest: String) -> PreparedCatalog {
     let id = bundle.identity.id.clone();
@@ -1842,21 +1968,12 @@ fn catalog_from_bundle(bundle: Bundle, bytes: Vec<u8>, digest: String) -> Prepar
         digest,
     }
 }
-fn decode_prepared_catalog(bytes: &[u8], expected_digest: &str) -> Res<PreparedCatalog> {
-    let actual = digest_bytes(bytes);
-    if actual != expected_digest {
-        return Err(BundleError::PreparedDigestMismatch {
-            expected: expected_digest.into(),
-            actual,
-        });
-    }
-    let bundle = match serde_json::from_slice::<Bundle>(bytes) {
-        Ok(b) if b.format_version == PREPARED_FORMAT_VERSION => b,
-        Ok(b) => {
-            return Err(BundleError::UnsupportedPreparedFormat {
-                found: b.format_version,
-            });
-        }
+fn parse_prepared_bundle(bytes: &[u8]) -> Res<Bundle> {
+    match serde_json::from_slice::<Bundle>(bytes) {
+        Ok(b) if b.format_version == PREPARED_FORMAT_VERSION => Ok(b),
+        Ok(b) => Err(BundleError::UnsupportedPreparedFormat {
+            found: b.format_version,
+        }),
         Err(err) => {
             #[derive(Deserialize)]
             struct Named {
@@ -1880,12 +1997,34 @@ fn decode_prepared_catalog(bytes: &[u8], expected_digest: &str) -> Res<PreparedC
                     return Err(BundleError::RemovedManifestKey { source_name: id.id, key: "channels".into(), guidance: "reinstall the bundle from a source that lists each template as an asset `channels/<id>.yaml` under `assets:`".into() });
                 }
             }
-            return Err(BundleError::PreparedDecode {
+            Err(BundleError::PreparedDecode {
                 detail: err.to_string(),
-            });
+            })
         }
-    };
-    let doc = catalog_from_bundle(bundle, bytes.to_vec(), expected_digest.into());
+    }
+}
+fn decode_prepared_catalog(bytes: &[u8], expected_digest: &str) -> Res<PreparedCatalog> {
+    let actual = digest_bytes(bytes);
+    if actual != expected_digest {
+        return Err(BundleError::PreparedDigestMismatch {
+            expected: expected_digest.into(),
+            actual,
+        });
+    }
+    let bundle = parse_prepared_bundle(bytes)?;
+    validate_decoded_catalog(bundle, bytes.to_vec(), actual)
+}
+fn decode_prepared_catalog_owned(bytes: Vec<u8>) -> Res<PreparedCatalog> {
+    let actual = digest_bytes(&bytes);
+    let bundle = parse_prepared_bundle(&bytes)?;
+    validate_decoded_catalog(bundle, bytes, actual)
+}
+fn validate_decoded_catalog(
+    bundle: Bundle,
+    bytes: Vec<u8>,
+    digest: String,
+) -> Res<PreparedCatalog> {
+    let doc = catalog_from_bundle(bundle, bytes, digest);
     let (b, id) = (doc.bundle.as_ref(), doc.bundle.identity.id.as_str());
     if !prepared_bundle_is_canonical(b) {
         return Err(BundleError::NonCanonicalPreparedCatalog);
@@ -2116,6 +2255,29 @@ fn validate_prepared_references(b: &Bundle) -> Res<()> {
     }
     Ok(())
 }
+fn digest_base64_standard(b64: &str) -> Res<String> {
+    use base64::Engine as _;
+    const IN_CHUNK: usize = 32 * 1024;
+    const OUT_CHUNK: usize = (IN_CHUNK / 4) * 3;
+
+    let bytes = b64.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(BundleError::NonCanonicalPreparedCatalog);
+    }
+    let mut hasher = Sha256::new();
+    let mut out = [0u8; OUT_CHUNK];
+    let mut chunks = bytes.chunks(IN_CHUNK).peekable();
+    while let Some(chunk) = chunks.next() {
+        let n = base64::engine::general_purpose::STANDARD
+            .decode_slice(chunk, &mut out)
+            .map_err(|_| BundleError::NonCanonicalPreparedCatalog)?;
+        if chunks.peek().is_some() && n != OUT_CHUNK {
+            return Err(BundleError::NonCanonicalPreparedCatalog);
+        }
+        hasher.update(&out[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
 fn validate_prepared_content_digests(b: &Bundle) -> Res<()> {
     let bid = b.identity.id.as_str();
     for a in &b.agents {
@@ -2136,19 +2298,21 @@ fn validate_prepared_content_digests(b: &Bundle) -> Res<()> {
             _ => return Err(BundleError::NonCanonicalPreparedCatalog),
         }
     }
-    for r in all_resources(b) {
-        if normalize_source_path(bid, &r.source_path).as_deref() != Ok(r.source_path.as_str())
-            || (r.binary_base64.is_some() && (!b.extensions.contains(r) || !r.content.is_empty()))
-        {
-            return Err(BundleError::NonCanonicalPreparedCatalog);
-        }
-        if r.digest
-            != digest_bytes(
-                &r.source_bytes()
-                    .map_err(|_| BundleError::NonCanonicalPreparedCatalog)?,
-            )
-        {
-            return Err(BundleError::content(bid, &r.source_path));
+    for k in ALL_KINDS {
+        for r in b.resources(k) {
+            if normalize_source_path(bid, &r.source_path).as_deref() != Ok(r.source_path.as_str())
+                || (r.binary_base64.is_some()
+                    && (k != ExportKind::Extension || !r.content.is_empty()))
+            {
+                return Err(BundleError::NonCanonicalPreparedCatalog);
+            }
+            let actual = match r.binary_base64.as_deref() {
+                Some(b64) => digest_base64_standard(b64)?,
+                None => digest_bytes(r.content.as_bytes()),
+            };
+            if r.digest != actual {
+                return Err(BundleError::content(bid, &r.source_path));
+            }
         }
     }
     Ok(())
@@ -2246,9 +2410,10 @@ fn read_public_package_inner(
                 return Ok(false);
             }
             let dec = usize::try_from(*es).map_err(|_| std::io::Error::other("size"))?;
+            let prealloc_cap = bytes.len().max(4 * 1024 * 1024);
             let (mut act, mut buf, mut chunk) = (
                 0usize,
-                Vec::with_capacity(dec.min(4 * 1024 * 1024)),
+                Vec::with_capacity(dec.min(prealloc_cap)),
                 [0u8; 64 * 1024],
             );
             loop {
@@ -2303,7 +2468,7 @@ fn read_public_package_inner(
         "bundle.hya.md"
     };
     let prepared = if let Some(pb) = pbytes {
-        let prepared = PreparedCatalog::decode(&pb, &digest_bytes(&pb))?;
+        let prepared = decode_prepared_catalog_owned(pb)?;
         verify_archive_against_prepared(&prepared, manifest, &apaths, &files)?;
         if reprepare {
             let mut rp =
@@ -2642,6 +2807,330 @@ mod tests {
             assert!(
                 validate_cli("acme/demo", &parse_cli(yaml), &BTreeSet::new(), native).is_err(),
                 "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_prepared_bundle_digest_matches_reference_across_variants() {
+        use base64::Engine as _;
+
+        fn reference_digest(b: &Bundle) -> String {
+            let mut val = serde_json::to_value(b).unwrap();
+            val.as_object_mut().unwrap().remove("digest");
+            digest_bytes(&serde_json::to_vec(&val).unwrap())
+        }
+
+        let make_res =
+            |bid: &str, kind: &str, id: &str, path: &str, content: &str| PreparedResource {
+                local_id: id.into(),
+                stable_id: format!("bundle:{bid}/{kind}/{id}"),
+                source_path: path.into(),
+                digest: digest_bytes(content.as_bytes()),
+                content: content.into(),
+                binary_base64: None,
+                aliases: vec![format!("{id}-alias")],
+                overrides: None,
+            };
+
+        // 1. Minimal bundle (no optional fields, no cli)
+        let minimal = Bundle {
+            format_version: PREPARED_FORMAT_VERSION,
+            identity: BundleIdentity {
+                id: "acme/minimal".into(),
+                version: "0.1.0".into(),
+                publisher: "acme".into(),
+            },
+            check: None,
+            namespace: None,
+            overrides: None,
+            requires: vec![],
+            default_agent: None,
+            tool_plane: BundleToolPlane::InternalPublic,
+            digest: "ignored-digest-value".into(),
+            agents: vec![],
+            tools: vec![],
+            skills: vec![],
+            commands: vec![],
+            mcp: vec![],
+            hooks: vec![],
+            extensions: vec![],
+            tui: None,
+            schemas: vec![],
+            process: None,
+            runtime: None,
+            apis: vec![],
+            permission_modes: vec![],
+            cli: vec![],
+        };
+        assert_eq!(
+            prepared_bundle_digest(&minimal).unwrap(),
+            reference_digest(&minimal)
+        );
+
+        // 2. Fully populated complex bundle WITH cli and multi-chunk binary_base64 (> 80 KiB)
+        let raw_bin: Vec<u8> = (0..80_000u32).map(|i| (i % 251) as u8).collect();
+        let bin_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bin);
+        let bin_sha = digest_bytes(&raw_bin);
+        let mut tool = make_res("acme/full", "tool", "query", "tools/query.js", "export {}");
+        tool.overrides = Some("other/pkg".into());
+        let mut aliases = BTreeMap::new();
+        aliases.insert("q".into(), "bundle:acme/full/tool/query".into());
+        aliases.insert("a".into(), "harness:tool/read".into());
+
+        let mut full = Bundle {
+            format_version: PREPARED_FORMAT_VERSION,
+            identity: BundleIdentity {
+                id: "acme/full".into(),
+                version: "2.3.4".into(),
+                publisher: "acme".into(),
+            },
+            check: Some(PreparedCheck {
+                command: vec!["cargo".into(), "test".into()],
+                timeout_secs: 30,
+            }),
+            namespace: Some("full-ns".into()),
+            overrides: Some("other/base".into()),
+            requires: vec!["hya/core-agents".into(), "hya/core-skills".into()],
+            default_agent: Some(AgentName::from("lead")),
+            tool_plane: BundleToolPlane::Full,
+            digest: "stale-digest-1".into(),
+            agents: vec![PreparedAgent {
+                id: AgentName::from("lead"),
+                description: Some("Lead agent with \"quotes\" & \n escapes".into()),
+                role: AgentRole::Main,
+                color: Some("#ff00aa".into()),
+                prompt: Some("You are lead.".into()),
+                prompt_source: Some("prompts/lead.md".into()),
+                prompt_digest: Some(digest_bytes(b"You are lead.")),
+                model_policy: ModelPolicy {
+                    model: Some("opus".into()),
+                    category: Some("reasoning".into()),
+                    reasoning: Some("high".into()),
+                },
+                workdir: Some("sub".into()),
+                resource_view: ResourceView {
+                    allow: vec!["bundle:acme/full/tool/query".into()],
+                    deny: vec!["harness:tool/bash".into()],
+                    aliases,
+                    namespace: Some("ns".into()),
+                },
+                can_spawn: vec![AgentName::from("worker")],
+                private: true,
+                advertise: vec!["planning".into()],
+                handoff: HandoffPolicy::Deterministic,
+                hook_refs: vec!["bundle:acme/full/hook/permission.approve".into()],
+            }],
+            tools: vec![tool],
+            skills: vec![make_res(
+                "acme/full",
+                "skill",
+                "guide",
+                "skills/guide.md",
+                "# Guide",
+            )],
+            commands: vec![make_res(
+                "acme/full",
+                "command",
+                "run",
+                "commands/run.md",
+                "Run it",
+            )],
+            mcp: vec![make_res(
+                "acme/full",
+                "mcp",
+                "db",
+                "mcp/db.json",
+                r#"{"command":["db"]}"#,
+            )],
+            hooks: vec![make_res(
+                "acme/full",
+                "hook",
+                "permission.approve",
+                "hooks/perm.js",
+                "export default {}",
+            )],
+            extensions: vec![
+                PreparedResource {
+                    local_id: "libdemo".into(),
+                    stable_id: "bundle:acme/full/library/libdemo".into(),
+                    source_path: "native/libdemo.so".into(),
+                    digest: bin_sha.clone(),
+                    content: String::new(),
+                    binary_base64: Some(bin_b64),
+                    aliases: vec![],
+                    overrides: None,
+                },
+                make_res(
+                    "acme/full",
+                    "extension",
+                    "ui",
+                    "tui/index.ts",
+                    "export default {}",
+                ),
+            ],
+            tui: Some(PreparedTuiExtension {
+                api_version: 2,
+                entry: "tui/index.ts".into(),
+                sdk: "2.1.0".into(),
+                permissions: vec!["tui.panel".into(), "tui.render".into()],
+            }),
+            schemas: vec![PreparedSchema {
+                scheme: "db".into(),
+                tool: "query".into(),
+                writable: true,
+            }],
+            process: Some(PreparedProcessExtension {
+                kind: PreparedProcessKind::Rust,
+                command: vec!["${BUNDLE_ROOT}/native/libdemo.so".into()],
+                timeout_ms: Some(5000),
+            }),
+            runtime: Some(PreparedRuntime {
+                kind: PreparedRuntimeKind::Native,
+                mode: None,
+                entry: None,
+                abi_version: Some(3),
+                crate_dir: Some("native".into()),
+                library: Some("native/libdemo.so".into()),
+                native_artifact: Some(PreparedNativeArtifact {
+                    target: "x86_64-unknown-linux-gnu".into(),
+                    abi_version: 3,
+                    abi_digest: String::new(),
+                    rustc: "rustc 1.91.0".into(),
+                    library_sha256: bin_sha,
+                }),
+                capabilities: vec![
+                    PreparedNativeCapability::Tools,
+                    PreparedNativeCapability::Hooks,
+                    PreparedNativeCapability::Apis,
+                ],
+            }),
+            apis: vec![PreparedApi {
+                id: "status".into(),
+                method: ApiMethod::Get,
+                scope: ApiScope::Session,
+                path: "/status/{id}".into(),
+                description: "Get status".into(),
+                request_schema: None,
+                response_schema: None,
+            }],
+            permission_modes: vec![PreparedPermissionMode {
+                id: "strict".into(),
+                title: "Strict".into(),
+                description: "Strict mode".into(),
+            }],
+            cli: vec![CliCommand {
+                name: "demo".into(),
+                parent: vec!["session".into()],
+                about: "Demo command".into(),
+                driver: None,
+                api: Some("status".into()),
+                args: vec![CliArg {
+                    id: "count".into(),
+                    long: Some("count".into()),
+                    short: Some('c'),
+                    value: CliValue::Integer,
+                    required: true,
+                    default: Some("3".into()),
+                    help: "Count".into(),
+                    value_name: Some("N".into()),
+                    aliases: vec!["num".into()],
+                    conflicts_with: vec![],
+                }],
+                database: CliDatabase::Read,
+                routed_refuse: vec![CliRoutedRefusal {
+                    arg: None,
+                    flag: Some(CliGlobalFlag::Yolo),
+                    reason: "nope".into(),
+                }],
+                subcommands: vec![],
+            }],
+        };
+
+        // With non-empty cli (swaps `cli` into `digest`'s slot)
+        let d_with_cli = prepared_bundle_digest(&full).unwrap();
+        assert_eq!(d_with_cli, reference_digest(&full));
+
+        // Changing `digest` field itself must not affect the computed digest
+        full.digest = "completely-different-digest".into();
+        assert_eq!(prepared_bundle_digest(&full).unwrap(), d_with_cli);
+
+        // With empty cli (swaps `permission_modes` into `digest`'s slot)
+        full.cli.clear();
+        assert_eq!(
+            prepared_bundle_digest(&full).unwrap(),
+            reference_digest(&full)
+        );
+
+        // With empty permission_modes and empty cli
+        full.permission_modes.clear();
+        assert_eq!(
+            prepared_bundle_digest(&full).unwrap(),
+            reference_digest(&full)
+        );
+
+        // With optional fields selectively toggled
+        full.commands.clear();
+        full.tui = None;
+        full.runtime = None;
+        full.tool_plane = BundleToolPlane::InternalPublic;
+        assert_eq!(
+            prepared_bundle_digest(&full).unwrap(),
+            reference_digest(&full)
+        );
+    }
+
+    #[test]
+    fn streaming_base64_digest_matches_standard_decoder_and_rejects_invalid() {
+        use base64::Engine as _;
+
+        // Test sizes across empty, remainder 0/1/2, exact chunk boundary (24 KiB raw -> 32 KiB b64),
+        // boundary +/- 1/2/3, and multi-chunk payloads.
+        for size in [
+            0usize, 1, 2, 3, 4, 24_575, 24_576, 24_577, 24_578, 24_579, 49_152, 70_000,
+        ] {
+            let raw: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) % 256) as u8).collect();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+            assert_eq!(
+                digest_base64_standard(&b64).unwrap(),
+                digest_bytes(&raw),
+                "size={size}"
+            );
+        }
+
+        // Padding spliced at exact chunk boundary followed by another chunk must be rejected!
+        let boundary_raw = vec![0xABu8; 24_575]; // encodes to 32768 bytes ending in '='
+        let boundary_b64 = base64::engine::general_purpose::STANDARD.encode(&boundary_raw);
+        assert_eq!(boundary_b64.len(), 32 * 1024);
+        assert!(boundary_b64.ends_with('='));
+        let spliced = format!("{boundary_b64}AAAA");
+        assert!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&spliced)
+                .is_err()
+        );
+        assert!(matches!(
+            digest_base64_standard(&spliced),
+            Err(BundleError::NonCanonicalPreparedCatalog)
+        ));
+
+        // Other malformed base64 inputs that STANDARD.decode rejects
+        for bad in [
+            "A", "AA", "AAA", "====", "AA=A", "AB==", // non-zero trailing bits
+            "YWJj\n", "YWJj!", "YQ==YQ==",
+        ] {
+            assert!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(bad)
+                    .is_err(),
+                "expected STANDARD.decode to reject {bad:?}"
+            );
+            assert!(
+                matches!(
+                    digest_base64_standard(bad),
+                    Err(BundleError::NonCanonicalPreparedCatalog)
+                ),
+                "expected digest_base64_standard to reject {bad:?}"
             );
         }
     }

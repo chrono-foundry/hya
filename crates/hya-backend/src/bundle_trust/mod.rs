@@ -1,6 +1,13 @@
 //! Offline verification of official hya bundle provenance and registry advisories.
 
-use std::{env, fmt::Display, path::Path, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    env,
+    fmt::Display,
+    io,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+};
 
 use chrono::{DateTime, FixedOffset};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -261,6 +268,18 @@ impl BundleVerifier {
             rekor_log_index,
         })
     }
+    pub fn verify_advisories(&self, json: &[u8], b: &str, p: &OfficialPolicy) -> Res<AdvisoryList> {
+        self.verify_artifact_bundle(Sha256::digest(json).into(), b, p)?;
+        let list: AdvisoryList = serde_json::from_slice(json)?;
+        if list.schema_version != 1 {
+            return Err(TrustError::AdvisorySchema(list.schema_version));
+        }
+        list.generated_at()?;
+        for e in &list.advisories {
+            validate_digest(&e.sha256)?;
+        }
+        Ok(list)
+    }
 }
 
 impl AdvisoryList {
@@ -285,28 +304,24 @@ impl AdvisoryList {
     }
 }
 
+const MAX_CACHED_ROOTS: usize = 16;
+
+struct CachedRoot {
+    root: TrustedRoot,
+    verifier: Arc<BundleVerifier>,
+    digest: [u8; 32],
+}
+
 pub fn load_trusted_root(cache_dir: Option<&Path>) -> Res<TrustedRoot> {
     load_trusted_root_with_digest(cache_dir).map(|(r, _)| r)
 }
 pub fn load_trusted_root_with_digest(cache_dir: Option<&Path>) -> Res<(TrustedRoot, [u8; 32])> {
-    if let Some(p) = env::var_os("HYA_SIGSTORE_TRUSTED_ROOT").filter(|v| !v.is_empty()) {
-        let p = Path::new(&p);
-        let b = std::fs::read(p).map_err(|e| rerr(p.display(), e))?;
-        return Ok((parse_root(&b, p.display())?, hash_root(b"override", &b)));
-    }
-    if let Some(d) = cache_dir
-        && let Ok(b) = std::fs::read(d.join("trusted_root.json"))
-        && let Ok(r) = parse_root(&b, "cache")
-    {
-        return Ok((r, hash_root(b"cache", &b)));
-    }
-    Ok((
-        parse_root(
-            SIGSTORE_PRODUCTION_TRUSTED_ROOT.as_bytes(),
-            "embedded production root",
-        )?,
-        embedded_digest(),
-    ))
+    let entry = load_cached_root(cache_dir)?;
+    Ok((entry.root.clone(), entry.digest))
+}
+pub fn cached_bundle_verifier(cache_dir: Option<&Path>) -> Res<(Arc<BundleVerifier>, [u8; 32])> {
+    let entry = load_cached_root(cache_dir)?;
+    Ok((Arc::clone(&entry.verifier), entry.digest))
 }
 pub fn trusted_root_digest(cache_dir: Option<&Path>) -> Res<[u8; 32]> {
     if let Some(p) = env::var_os("HYA_SIGSTORE_TRUSTED_ROOT").filter(|v| !v.is_empty()) {
@@ -329,7 +344,7 @@ pub fn verify_artifact_bundle(
     r: &TrustedRoot,
     p: &OfficialPolicy,
 ) -> Res<VerifiedProvenance> {
-    BundleVerifier::new(r)?.verify_artifact_bundle(sha, json, p)
+    cached_verifier_for_root(r)?.verify_artifact_bundle(sha, json, p)
 }
 pub fn verify_advisories(
     json: &[u8],
@@ -337,16 +352,127 @@ pub fn verify_advisories(
     r: &TrustedRoot,
     p: &OfficialPolicy,
 ) -> Res<AdvisoryList> {
-    verify_artifact_bundle(Sha256::digest(json).into(), b, r, p)?;
-    let list: AdvisoryList = serde_json::from_slice(json)?;
-    if list.schema_version != 1 {
-        return Err(TrustError::AdvisorySchema(list.schema_version));
+    cached_verifier_for_root(r)?.verify_advisories(json, b, p)
+}
+fn file_root_cache() -> &'static Mutex<HashMap<[u8; 32], Arc<CachedRoot>>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Arc<CachedRoot>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn struct_verifier_cache() -> &'static Mutex<HashMap<[u8; 32], Arc<BundleVerifier>>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Arc<BundleVerifier>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn embedded_cached() -> Res<Arc<CachedRoot>> {
+    static EMB: OnceLock<Arc<CachedRoot>> = OnceLock::new();
+    if let Some(entry) = EMB.get() {
+        return Ok(Arc::clone(entry));
     }
-    list.generated_at()?;
-    for e in &list.advisories {
-        validate_digest(&e.sha256)?;
+    let built = parse_root_and_verifier(
+        SIGSTORE_PRODUCTION_TRUSTED_ROOT.as_bytes(),
+        "embedded production root",
+        embedded_digest(),
+    )?;
+    Ok(Arc::clone(EMB.get_or_init(|| built)))
+}
+fn load_cached_root(cache_dir: Option<&Path>) -> Res<Arc<CachedRoot>> {
+    if let Some(p) = env::var_os("HYA_SIGSTORE_TRUSTED_ROOT").filter(|v| !v.is_empty()) {
+        let p = Path::new(&p);
+        let b = std::fs::read(p).map_err(|e| rerr(p.display(), e))?;
+        let digest = hash_root(b"override", &b);
+        if let Some(hit) = file_root_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&digest)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let entry = parse_root_and_verifier(&b, p.display(), digest)?;
+        cache_insert(file_root_cache(), digest, Arc::clone(&entry));
+        return Ok(entry);
     }
-    Ok(list)
+    if let Some(d) = cache_dir
+        && let Ok(b) = std::fs::read(d.join("trusted_root.json"))
+    {
+        let digest = hash_root(b"cache", &b);
+        if let Some(hit) = file_root_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&digest)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        if let Ok(entry) = parse_root_and_verifier(&b, "cache", digest) {
+            cache_insert(file_root_cache(), digest, Arc::clone(&entry));
+            return Ok(entry);
+        }
+    }
+    embedded_cached()
+}
+fn cache_insert<V>(cache: &Mutex<HashMap<[u8; 32], V>>, key: [u8; 32], value: V) {
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= MAX_CACHED_ROOTS && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, value);
+}
+fn root_struct_digest(r: &TrustedRoot) -> Option<[u8; 32]> {
+    struct HashWriter {
+        hasher: Sha256,
+        buf: [u8; 2048],
+        len: usize,
+    }
+    impl io::Write for HashWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if data.len() > self.buf.len() - self.len {
+                if self.len > 0 {
+                    self.hasher.update(&self.buf[..self.len]);
+                    self.len = 0;
+                }
+                if data.len() >= self.buf.len() {
+                    self.hasher.update(data);
+                    return Ok(data.len());
+                }
+            }
+            self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+            self.len += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.len > 0 {
+                self.hasher.update(&self.buf[..self.len]);
+                self.len = 0;
+            }
+            Ok(())
+        }
+    }
+    let mut w = HashWriter {
+        hasher: Sha256::new(),
+        buf: [0u8; 2048],
+        len: 0,
+    };
+    serde_json::to_writer(&mut w, r).ok()?;
+    if w.len > 0 {
+        w.hasher.update(&w.buf[..w.len]);
+    }
+    Some(w.hasher.finalize().into())
+}
+fn cached_verifier_for_root(r: &TrustedRoot) -> Res<Arc<BundleVerifier>> {
+    let Some(key) = root_struct_digest(r) else {
+        return BundleVerifier::new(r).map(Arc::new);
+    };
+    if let Some(hit) = struct_verifier_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let verifier = Arc::new(BundleVerifier::new(r)?);
+    cache_insert(struct_verifier_cache(), key, Arc::clone(&verifier));
+    Ok(verifier)
 }
 fn embedded_digest() -> [u8; 32] {
     static EMB: OnceLock<[u8; 32]> = OnceLock::new();
@@ -359,7 +485,11 @@ fn hash_root(kind: &[u8], bytes: &[u8]) -> [u8; 32] {
     }
     h.finalize().into()
 }
-fn parse_root(bytes: &[u8], ctx: impl Display) -> Res<TrustedRoot> {
+fn parse_root_and_verifier(
+    bytes: &[u8],
+    ctx: impl Display,
+    digest: [u8; 32],
+) -> Res<Arc<CachedRoot>> {
     let r = TrustedRoot::from_json(str::from_utf8(bytes).map_err(|e| rerr(&ctx, e))?)
         .map_err(|e| rerr(&ctx, e))?;
     ensure_provider();
@@ -375,8 +505,17 @@ fn parse_root(bytes: &[u8], ctx: impl Display) -> Res<TrustedRoot> {
             ),
         ));
     }
-    Verifier::new(&r).map_err(|e| rerr(&ctx, e))?;
-    Ok(r)
+    let verifier = Arc::new(BundleVerifier(
+        Verifier::new(&r).map_err(|e| rerr(&ctx, e))?,
+    ));
+    if let Some(key) = root_struct_digest(&r) {
+        cache_insert(struct_verifier_cache(), key, Arc::clone(&verifier));
+    }
+    Ok(Arc::new(CachedRoot {
+        root: r,
+        verifier,
+        digest,
+    }))
 }
 fn rerr(ctx: impl Display, src: impl std::error::Error + Send + Sync + 'static) -> TrustError {
     TrustError::TrustedRoot {
@@ -461,5 +600,64 @@ impl CryptoProvider for RustCrypto {
             RsaPssSha512 => rv(k, Pss::new::<Sha512>(), d, sig),
             _ => Err(CError::UnsupportedAlgorithm(format!("{s:?}"))),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_bundle_verifier_reuses_embedded_and_cache_dir_and_tracks_updates() {
+        let (v1, d1) = cached_bundle_verifier(None).unwrap();
+        let (v2, d2) = cached_bundle_verifier(None).unwrap();
+        assert_eq!(d1, d2);
+        assert_eq!(d1, trusted_root_digest(None).unwrap());
+        assert!(Arc::ptr_eq(&v1, &v2));
+
+        let (root, rd) = load_trusted_root_with_digest(None).unwrap();
+        assert_eq!(rd, d1);
+        let v_from_root = cached_verifier_for_root(&root).unwrap();
+        assert!(Arc::ptr_eq(&v1, &v_from_root));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_file = dir.path().join("trusted_root.json");
+        let mut json_root: serde_json::Value =
+            serde_json::from_str(SIGSTORE_PRODUCTION_TRUSTED_ROOT).unwrap();
+        json_root["certificateAuthorities"][0]["uri"] =
+            serde_json::json!("https://cache-1.example");
+        std::fs::write(&cache_file, json_root.to_string()).unwrap();
+
+        let (cv1, cd1) = cached_bundle_verifier(Some(dir.path())).unwrap();
+        let (cv2, cd2) = cached_bundle_verifier(Some(dir.path())).unwrap();
+        assert_eq!(cd1, cd2);
+        assert_ne!(cd1, d1);
+        assert!(Arc::ptr_eq(&cv1, &cv2));
+        assert!(!Arc::ptr_eq(&cv1, &v1));
+        let (croot, crd) = load_trusted_root_with_digest(Some(dir.path())).unwrap();
+        assert_eq!(crd, cd1);
+        assert_eq!(
+            croot.certificate_authorities[0].uri,
+            "https://cache-1.example"
+        );
+        assert!(Arc::ptr_eq(
+            &cv1,
+            &cached_verifier_for_root(&croot).unwrap()
+        ));
+
+        // Updating trusted_root.json content immediately invalidates and produces a new verifier
+        json_root["certificateAuthorities"][0]["uri"] =
+            serde_json::json!("https://cache-2.example");
+        std::fs::write(&cache_file, json_root.to_string()).unwrap();
+        let (cv3, cd3) = cached_bundle_verifier(Some(dir.path())).unwrap();
+        assert_ne!(cd3, cd1);
+        assert!(!Arc::ptr_eq(&cv3, &cv1));
+
+        // Invalid cache file falls back to embedded production root
+        std::fs::write(&cache_file, "not valid json").unwrap();
+        let (fallback, fd) = cached_bundle_verifier(Some(dir.path())).unwrap();
+        assert_eq!(fd, d1);
+        assert!(Arc::ptr_eq(&fallback, &v1));
     }
 }
