@@ -5,7 +5,7 @@ fn main() -> std::process::ExitCode {
     use std::ffi::OsStr;
     use std::path::Path;
 
-    use hya_backend::tool_loader::conformance::{self, HostProfile};
+    use hya_abi_v3_conformance::conformance::{self, HostProfile};
 
     const USAGE: &str = "Usage: hya-abi-v3-conformance [--host-profile full|additive|v3.0-prefix|missing-required] <CDYLIB>";
 

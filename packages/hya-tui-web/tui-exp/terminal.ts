@@ -8,7 +8,7 @@ export type KeyboardModes = { applicationCursor: boolean; shiftEnterLf: boolean 
 export type MousePoint = { col: number; row: number }
 export type MouseModifiers = { shift?: boolean; alt?: boolean; ctrl?: boolean }
 export type MouseAction = "down" | "up" | "move" | "wheel-up" | "wheel-down"
-export type TerminalOptions = { cols?: number; rows?: number; cwd?: string; env?: Record<string, string>; shiftEnterLf?: boolean }
+export type TerminalOptions = { cols?: number; rows?: number; cwd?: string; env?: Record<string, string>; shiftEnterLf?: boolean; recordFrames?: boolean }
 
 const arrows: Record<string, string> = { ArrowUp: "A", Up: "A", ArrowDown: "B", Down: "B", ArrowRight: "C", Right: "C", ArrowLeft: "D", Left: "D", Home: "H", End: "F" }
 const numbered: Record<string, number> = { Insert: 2, Delete: 3, PageUp: 5, PageDown: 6 }
@@ -68,8 +68,8 @@ export class PtyTerminal {
   private settledExitCode: number | null = null
   private pending = Promise.resolve()
   private replies: string[] = []
-  private raw: string[] = []
-  private rawSize = 0
+  private raw: Uint8Array[] = []
+  private rawBytes = 0
   private sgrMouse = false
   private pixelMouse = false
   private focusReporting = false
@@ -77,11 +77,14 @@ export class PtyTerminal {
   private ptyClosed = false
   private finishPty = () => {}
   private readonly ptyEnded = new Promise<void>((r) => { this.finishPty = r })
+  private readonly recordFrames: boolean
   private frames: { ms: number; text: string }[] = []
+  private finalScreen?: string
 
   private constructor(readonly options: TerminalOptions) {
     const cols = options.cols ?? 120, rows = options.rows ?? 36
     checkDims(cols, rows)
+    this.recordFrames = options.recordFrames ?? process.env.HYA_TUI_EXP_RECORD_FRAMES === "1"
     this.screen = new Terminal({ cols, rows, allowProposedApi: true, scrollback: 1000 })
     this.screen.onData((data) => {
       if (!this.proc) this.replies.push(data)
@@ -121,13 +124,15 @@ export class PtyTerminal {
   get exitCode(): number | null { return this.settledExitCode ?? this.proc?.exitCode ?? null }
 
   private receive(bytes: Uint8Array): void {
-    const copy = Uint8Array.from(bytes), encoded = Buffer.from(copy).toString("base64")
-    this.raw.push(encoded); this.rawSize += encoded.length
-    while (this.rawSize > 1_000_000 && this.raw.length > 1) this.rawSize -= this.raw.shift()!.length
+    const copy = Uint8Array.from(bytes)
+    this.raw.push(copy); this.rawBytes += copy.byteLength
+    while (this.rawBytes > 750_000 && this.raw.length > 1) this.rawBytes -= this.raw.shift()!.byteLength
     this.pending = this.pending.then(() => new Promise<void>((resolve) => {
       this.screen.write(copy, () => {
-        this.frames.push({ ms: performance.now() - this.startedAt, text: this.text() })
-        if (this.frames.length > 100) this.frames.shift()
+        if (this.recordFrames) {
+          this.frames.push({ ms: performance.now() - this.startedAt, text: this.text() })
+          if (this.frames.length > 100) this.frames.shift()
+        }
         resolve()
       })
     }))
@@ -135,7 +140,7 @@ export class PtyTerminal {
 
   async flush(): Promise<void> { let observed: Promise<void>; do { observed = this.pending; await observed } while (observed !== this.pending) }
   lines(): string[] { const b = this.screen.buffer.active; return Array.from({ length: this.screen.rows }, (_, row) => b.getLine(b.viewportY + row)?.translateToString(true, 0, this.screen.cols) ?? "") }
-  text(): string { return this.lines().join("\n") }
+  text(): string { return this.closed && this.finalScreen !== undefined ? this.finalScreen : this.lines().join("\n") }
   size(): { cols: number; rows: number } { return { cols: this.screen.cols, rows: this.screen.rows } }
 
   find(needle: string): MousePoint | null {
@@ -225,26 +230,31 @@ export class PtyTerminal {
   }
 
   async save(directory: string): Promise<void> {
-    await this.flush(); await mkdir(directory, { recursive: true })
+    if (!this.closed) await this.flush()
+    await mkdir(directory, { recursive: true })
+    const screenText = this.text()
+    const frames = this.frames.length ? this.frames : [{ ms: performance.now() - this.startedAt, text: screenText }]
+    const encoded = this.raw.map((chunk) => Buffer.from(chunk).toString("base64")).join("\n")
     await Promise.all([
-      writeFile(join(directory, "final-screen.txt"), this.text()),
-      writeFile(join(directory, "frames.json"), JSON.stringify(this.frames)),
-      writeFile(join(directory, "output.base64.txt"), this.raw.join("\n")),
+      writeFile(join(directory, "final-screen.txt"), screenText),
+      writeFile(join(directory, "frames.json"), JSON.stringify(frames)),
+      writeFile(join(directory, "output.base64.txt"), encoded),
     ])
   }
 
-  async close(): Promise<void> {
+  async close(graceMs = 1000): Promise<void> {
     if (this.closed) return
     this.closed = true
     try {
       if (this.proc && !this.ptyClosed) {
         try { process.kill(-this.pid, "SIGTERM") } catch { if (this.proc.exitCode === null) this.proc.kill("SIGTERM") }
-        try { await this.waitForExit(1000) } catch {
+        try { await this.waitForExit(graceMs) } catch {
           try { process.kill(-this.pid, "SIGKILL") } catch { this.proc.kill("SIGKILL") }
           await this.waitForExit(1000)
         }
       }
       await this.flush()
+      this.finalScreen = this.lines().join("\n")
     } finally { this.proc?.terminal?.close(); this.screen.dispose() }
   }
 }

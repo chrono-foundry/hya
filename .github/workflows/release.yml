@@ -135,7 +135,7 @@ jobs:
       - name: Build target ABI v3 conformance runner and Rust fixture
         if: github.ref_type == 'tag'
         shell: bash
-        run: CFLAGS="$RELEASE_CFLAGS" RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo build --release --locked -p hya-backend --bin hya-abi-v3-conformance --example conformance_v3 --target "$TARGET"
+        run: CFLAGS="$RELEASE_CFLAGS" RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo build --release --locked -p hya-abi-v3-conformance --bin hya-abi-v3-conformance --example conformance_v3 --target "$TARGET"
       - name: Package release assets
         if: github.ref_type == 'tag'
         shell: bash

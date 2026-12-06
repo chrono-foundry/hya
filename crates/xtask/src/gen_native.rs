@@ -150,6 +150,9 @@ fn generate(root: &Path, check: bool, baseline: Option<&[u8]>) -> Result<()> {
         &ifaces,
         &policy,
     )?;
+    if check {
+        output_file(&root.join(GENERATED).join(EMBEDDED), &bytes, true)?;
+    }
 
     let plan = crate::protojson_gen::plan(&schema, PACKAGE, "crate::wire", false, true)?;
     let mut cfg = prost_build::Config::new();
@@ -519,8 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_baseline_enums_and_append_only() {
-        // Breaking lock vs prior baseline
+    fn compatibility_breaking_lock_vs_prior_baseline() {
         let t = fixture();
         let r = t.path();
         let baseline = r.join("prior.lock");
@@ -533,7 +535,6 @@ mod tests {
         )
         .unwrap();
         fs::write(r.join(LOCK), compile_descriptor(r, r).unwrap()).unwrap();
-        generate(r, false, None).unwrap();
         assert!(
             format!(
                 "{:#}",
@@ -541,8 +542,10 @@ mod tests {
             )
             .contains("changed or removed field hya.native.v3.host.SessionExistsResponse.exists")
         );
+    }
 
-        // Enum addition rejected
+    #[test]
+    fn compatibility_enum_addition_rejected() {
         let t = fixture();
         let contract = t.path().join(SOURCE).join("contract.proto");
         fs::write(
@@ -559,7 +562,10 @@ mod tests {
                 .to_string()
                 .contains("changed enum values for hya.native.v3.Encoding")
         );
+    }
 
+    #[test]
+    fn compatibility_append_only_staleness_and_mutations() {
         // Append-only method/field accepted, staleness and mutations rejected
         let t = fixture();
         let d = t.path();
@@ -582,8 +588,9 @@ mod tests {
                 .to_string()
                 .contains("descriptor.bin is stale")
         );
-        generate(d, false, None).unwrap();
-        for (changed, diag) in [
+        // Snapshot the updated additive lockfile so each mutation check runs in parallel.
+        let additive_lock = fs::read(d.join(LOCK)).unwrap();
+        let mutations = [
             (with_m, "changed or removed field"),
             (
                 additive.replace("bool exists = 1", "string exists = 1"),
@@ -597,14 +604,29 @@ mod tests {
                 additive.replace("interface_id) = 1;", "interface_id) = 14;"),
                 "removed interface",
             ),
-        ] {
-            fs::write(&host, changed).unwrap();
-            assert!(
-                generate(d, false, None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains(diag)
-            );
-        }
+        ];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = mutations
+                .into_iter()
+                .map(|(changed, diag)| {
+                    let lock_bytes = additive_lock.as_slice();
+                    scope.spawn(move || {
+                        let case = fixture();
+                        let root = case.path();
+                        fs::write(root.join(LOCK), lock_bytes).unwrap();
+                        fs::write(root.join(SOURCE).join("host.proto"), changed).unwrap();
+                        assert!(
+                            generate(root, false, None)
+                                .unwrap_err()
+                                .to_string()
+                                .contains(diag)
+                        );
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
     }
 }

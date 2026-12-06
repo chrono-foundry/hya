@@ -10,10 +10,6 @@ use hya_native_v3_wire::{ffi, wire::handshake::DescribeResponse};
 use thiserror::Error;
 
 #[cfg(unix)]
-mod conduit;
-#[cfg(unix)]
-pub mod conformance;
-#[cfg(unix)]
 mod control;
 #[cfg(unix)]
 mod exports;
@@ -22,12 +18,16 @@ mod generation;
 #[cfg(unix)]
 mod host_services;
 #[cfg(unix)]
-mod payload;
-#[cfg(unix)]
 #[path = "v3/handshake.rs"]
 mod platform;
 #[cfg(unix)]
 mod rpc;
+
+#[cfg(unix)]
+use hya_abi_v3_conformance::conduit;
+#[cfg(unix)]
+pub use hya_abi_v3_conformance::conformance;
+use hya_abi_v3_conformance::payload;
 
 #[cfg(unix)]
 pub use conduit::Conduit;

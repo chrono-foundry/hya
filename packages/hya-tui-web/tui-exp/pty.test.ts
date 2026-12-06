@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { encodeKey, encodeMouse, PtyTerminal } from "./terminal"
 
@@ -22,35 +25,40 @@ test("input encoding: keys follow cursor mode/modifiers and mouse uses 1-based S
   expect(() => encodeMouse("down", { col: -1, row: 2 }, true)).toThrow("nonnegative")
 })
 
-test("real PTY renders overwritten cells, truecolor, wide glyphs, DSR replies, and raw keyboard/paste/mouse/focus input", async () => {
+test.concurrent("real PTY renders overwritten cells, truecolor, wide glyphs, DSR replies, and raw keyboard/paste/mouse/focus input", async () => {
   const render = `process.stdin.setRawMode(true);
     process.stdout.write("\\x1b[2J\\x1b[Hobsolete\\r\\x1b[2K\\x1b[38;2;115;200;232m你好|\\x1b[0m\\x1b[6n");
     process.stdin.on("data", b => process.stdout.write("\\r\\nreply:" + b.toString("hex")));`
-  const t1 = PtyTerminal.launch(["bun", "-e", render], { cols: 80, rows: 24 })
-  try {
-    await t1.waitForText("reply:1b5b313b3652")
-    expect(t1.text()).not.toContain("obsolete")
-    expect(t1.cell(0, 0)).toMatchObject({ char: "你", width: 2, fg: "#73c8e8" })
-    expect(t1.cell(0, 2)).toMatchObject({ char: "好", width: 2 })
-    expect(t1.find("|")).toEqual({ row: 0, col: 4 })
-  } finally { await t1.close() }
-
   const probe = `process.stdin.setRawMode(true); process.stdout.write("\\x1b[?1h\\x1b[?1002h\\x1b[?1006h\\x1b[?2004h\\x1b[?1004hready\\r\\n");
     let rx = ""; process.stdin.on("data", b => { rx += b.toString("hex"); process.stdout.write("\\x1b[2;1H\\x1b[2Kinput:" + rx); if (b.includes(3)) process.exit(0); });`
-  const t2 = PtyTerminal.launch(["bun", "-e", probe], { cols: 200, rows: 24 })
-  try {
-    await t2.waitForText("ready")
-    await t2.press("ArrowUp"); await t2.paste("hello")
-    await t2.click({ col: 4, row: 2 }); await t2.drag({ col: 0, row: 0 }, { col: 1, row: 0 })
-    await t2.mouse("wheel-down", { col: 4, row: 2 }); await t2.focus(false); await t2.focus(true)
-    const wire = "\x1bOA\x1b[200~hello\x1b[201~\x1b[<0;5;3M\x1b[<0;5;3m\x1b[<0;1;1M\x1b[<32;2;1M\x1b[<0;2;1m\x1b[<65;5;3M\x1b[O\x1b[I"
-    await t2.waitForText(`input:${Buffer.from(wire).toString("hex")}`)
-    await t2.press("Control+C")
-    expect(await t2.waitForExit()).toBe(0)
-  } finally { await t2.close() }
+  await Promise.all([
+    (async () => {
+      const t1 = PtyTerminal.launch(["bun", "-e", render], { cols: 80, rows: 24 })
+      try {
+        await t1.waitForText("reply:1b5b313b3652")
+        expect(t1.text()).not.toContain("obsolete")
+        expect(t1.cell(0, 0)).toMatchObject({ char: "你", width: 2, fg: "#73c8e8" })
+        expect(t1.cell(0, 2)).toMatchObject({ char: "好", width: 2 })
+        expect(t1.find("|")).toEqual({ row: 0, col: 4 })
+      } finally { await t1.close() }
+    })(),
+    (async () => {
+      const t2 = PtyTerminal.launch(["bun", "-e", probe], { cols: 200, rows: 24 })
+      try {
+        await t2.waitForText("ready")
+        await t2.press("ArrowUp"); await t2.paste("hello")
+        await t2.click({ col: 4, row: 2 }); await t2.drag({ col: 0, row: 0 }, { col: 1, row: 0 })
+        await t2.mouse("wheel-down", { col: 4, row: 2 }); await t2.focus(false); await t2.focus(true)
+        const wire = "\x1bOA\x1b[200~hello\x1b[201~\x1b[<0;5;3M\x1b[<0;5;3m\x1b[<0;1;1M\x1b[<32;2;1M\x1b[<0;2;1m\x1b[<65;5;3M\x1b[O\x1b[I"
+        await t2.waitForText(`input:${Buffer.from(wire).toString("hex")}`)
+        await t2.press("Control+C")
+        expect(await t2.waitForExit()).toBe(0)
+      } finally { await t2.close() }
+    })(),
+  ])
 })
 
-test("OpenTUI renders at cell dimensions and handles real key input and resize", async () => {
+test.concurrent("OpenTUI renders at cell dimensions and handles real key input and resize", async () => {
   const terminal = PtyTerminal.launch(["bun", fileURLToPath(new URL("../e2e/fixtures/opentui-probe.ts", import.meta.url))], { cols: 100, rows: 30 })
   try {
     await terminal.waitForText("size 100x30")
@@ -64,12 +72,29 @@ test("OpenTUI renders at cell dimensions and handles real key input and resize",
   } finally { await terminal.close() }
 })
 
-test("exit codes come from the real process and a hung child is killed on close", async () => {
-  const exited = PtyTerminal.launch(["sh", "-c", "printf 'done'; exit 3"])
-  try { expect(await exited.waitForExit()).toBe(3); expect(exited.text()).toContain("done") } finally { await exited.close() }
-  const hung = PtyTerminal.launch(["sh", "-c", "trap '' TERM; printf ready; while :; do sleep 1; done"])
-  await hung.waitForText("ready"); await hung.close()
-  expect(hung.exitCode).toBe(128 + 9)
-  expect(await hung.waitForExit()).toBe(128 + 9)
-  expect(() => process.kill(hung.pid, 0)).toThrow()
+test.concurrent("exit codes come from the real process and a hung child is killed on close", async () => {
+  await Promise.all([
+    (async () => {
+      const exited = PtyTerminal.launch(["sh", "-c", "printf 'done'; exit 3"])
+      const dir = mkdtempSync(join(tmpdir(), "hya-pty-save-"))
+      try {
+        expect(await exited.waitForExit()).toBe(3)
+        expect(exited.text()).toContain("done")
+        await exited.close()
+        await exited.save(dir)
+        expect(readFileSync(join(dir, "final-screen.txt"), "utf8")).toContain("done")
+        const frames = JSON.parse(readFileSync(join(dir, "frames.json"), "utf8")) as { text: string }[]
+        expect(frames.some((f) => f.text.includes("done"))).toBe(true)
+        const rawDecoded = readFileSync(join(dir, "output.base64.txt"), "utf8").split("\n").filter(Boolean).map((l) => Buffer.from(l, "base64").toString("utf8")).join("")
+        expect(rawDecoded).toContain("done")
+      } finally { await exited.close(); rmSync(dir, { recursive: true, force: true }) }
+    })(),
+    (async () => {
+      const hung = PtyTerminal.launch(["sh", "-c", "trap '' TERM; printf ready; while :; do sleep 1; done"])
+      await hung.waitForText("ready"); await hung.close(150)
+      expect(hung.exitCode).toBe(128 + 9)
+      expect(await hung.waitForExit()).toBe(128 + 9)
+      expect(() => process.kill(hung.pid, 0)).toThrow()
+    })(),
+  ])
 })

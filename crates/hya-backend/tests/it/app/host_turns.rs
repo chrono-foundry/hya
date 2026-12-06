@@ -175,6 +175,7 @@ async fn if_idle_on_a_busy_session_is_a_conflict_that_admits_nothing() {
         "{refused:?}"
     );
     assert_eq!(log_len(&fx, fx.child).await, before);
+    drop(_active);
     fx.built.shutdown().await.unwrap();
 }
 

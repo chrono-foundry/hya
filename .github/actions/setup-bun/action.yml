@@ -12,6 +12,15 @@ runs:
       env:
         BUN_VERSION: ${{ inputs.version }}
       run: |
+        if command -v bun >/dev/null 2>&1 && [ "$(bun --version)" = "${BUN_VERSION}" ]; then
+          echo "Using preinstalled bun ${BUN_VERSION} ($(command -v bun))"
+          exit 0
+        fi
+        if [ -x "$HOME/.bun/bin/bun" ] && [ "$("$HOME/.bun/bin/bun" --version)" = "${BUN_VERSION}" ]; then
+          echo "Using cached bun ${BUN_VERSION} ($HOME/.bun/bin/bun)"
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          exit 0
+        fi
         for attempt in 1 2 3 4; do
           if curl -fsSL --retry 3 https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"; then
             break

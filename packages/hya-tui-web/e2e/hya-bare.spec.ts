@@ -6,7 +6,7 @@ import { createServer, type Server } from "node:net"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { Tui, terminalDriver } from "./harness"
-import { createSession, daemon, daemonStatus, expect, expectStatus, hyaBin, launchTest as test, tuiInstances, type Workspace } from "./hya"
+import { createSession, daemon, daemonStatus, expect, expectStatus, hyaBin, launchTest as test, pollIntervals, tuiInstances, type Workspace } from "./hya"
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url))
 const externalHyaBin = !hyaBin.startsWith(repoRoot)
@@ -118,11 +118,11 @@ test.describe("bare hya", () => {
       const body = await (await fetch(`${backend}/v2/sessions`)).json() as { sessions?: { id: string; title?: string }[] }
       terminalSession = body.sessions?.find((row) => row.title === "hello from the terminal")?.id ?? ""
       return terminalSession
-    }, { timeout: 30_000 }).not.toBe("")
+    }, { timeout: 30_000, intervals: pollIntervals }).not.toBe("")
 
     const webPage = await page.context().newPage()
     await webPage.goto(`http://127.0.0.1:${port}/`)
-    await expect.poll(() => webPage.evaluate(() => window.hyaTerm?.connected ?? false)).toBe(true)
+    await expect.poll(() => webPage.evaluate(() => window.hyaTerm?.connected ?? false), { intervals: pollIntervals }).toBe(true)
     const web = new Tui(webPage, `http://127.0.0.1:${port}/`)
     await web.waitForText("Message, !shell, or @file · / commands", 30_000)
     await prompt(web, `/resume ${terminalSession}`)
@@ -134,7 +134,7 @@ test.describe("bare hya", () => {
     await web.waitForText("hello from the terminal")
     await web.attach(testInfo, "webui")
     await web.press("Escape")
-    await expect.poll(async () => (await web.text()).includes("Esc closes")).toBe(false)
+    await expect.poll(async () => (await web.text()).includes("Esc closes"), { intervals: pollIntervals }).toBe(false)
 
     await createSession(web, { previousId: terminalSession })
     await prompt(web, "hello from the web tab")
@@ -146,7 +146,7 @@ test.describe("bare hya", () => {
     await term.waitForText("hello from the web tab")
     await term.attach(testInfo, "terminal-sessions")
     await term.press("Escape")
-    await expect.poll(async () => (await term.text()).includes("Esc closes")).toBe(false)
+    await expect.poll(async () => (await term.text()).includes("Esc closes"), { intervals: pollIntervals }).toBe(false)
 
     await term.resize(690, 640)
     await prompt(term, "/status")
@@ -172,10 +172,10 @@ test.describe("bare hya", () => {
 
     await prompt(term, "/exit")
     expect(await term.waitForExit(20_000)).toBe(0)
-    await expect.poll(() => pids(`--port ${port} --cwd`).length, { timeout: 15_000 }).toBe(0)
-    await expect.poll(() => pids(`--server ${backend}`).length, { timeout: 15_000 }).toBe(0)
+    await expect.poll(() => pids(`--port ${port} --cwd`).length, { timeout: 15_000, intervals: pollIntervals }).toBe(0)
+    await expect.poll(() => pids(`--server ${backend}`).length, { timeout: 15_000, intervals: pollIntervals }).toBe(0)
     expect([...host, ...tuis].filter((pid) => { try { process.kill(pid, 0); return true } catch { return false } })).toEqual([])
-    await expect.poll(() => reachable(`http://127.0.0.1:${port}/`), { timeout: 15_000 }).toBe(false)
+    await expect.poll(() => reachable(`http://127.0.0.1:${port}/`), { timeout: 15_000, intervals: pollIntervals }).toBe(false)
     await web.waitForText("process exited")
     expect(await reachable(backend)).toBe(true)
     expect((await daemonStatus(workspace))?.url).toBe(backend)
@@ -208,8 +208,8 @@ test.describe("bare hya", () => {
         await page.goto("about:blank")
       }
       const alive = () => [...hya, ...children].filter((pid) => { try { process.kill(pid, 0); return true } catch { return false } })
-      await expect.poll(alive, { timeout: 20_000 }).toEqual([])
-      await expect.poll(() => reachable(`http://127.0.0.1:${port}/`), { timeout: 15_000 }).toBe(false)
+      await expect.poll(alive, { timeout: 20_000, intervals: pollIntervals }).toEqual([])
+      await expect.poll(() => reachable(`http://127.0.0.1:${port}/`), { timeout: 15_000, intervals: pollIntervals }).toBe(false)
       expect(await reachable(backend)).toBe(true)
     })
   }
@@ -225,12 +225,12 @@ test.describe("bare hya", () => {
     await web.waitForText("Message, !shell, or @file · / commands", 30_000)
 
     expect((await daemon(workspace, ["stop"])).code).toBe(0)
-    await expect.poll(() => daemonStatus(workspace), { timeout: 30_000 }).toBeUndefined()
+    await expect.poll(() => daemonStatus(workspace), { timeout: 30_000, intervals: pollIntervals }).toBeUndefined()
     await web.attach(testInfo, "web-stopped")
 
     await prompt(term, "/reconnect")
     let after = before
-    await expect.poll(async () => { after = (await daemonStatus(workspace))?.pid ?? before; return after }, { timeout: 30_000 }).not.toBe(before)
+    await expect.poll(async () => { after = (await daemonStatus(workspace))?.pid ?? before; return after }, { timeout: 30_000, intervals: pollIntervals }).not.toBe(before)
     expect(after).not.toBe(before)
     await prompt(web, "/status")
     await web.waitForText(new RegExp(`Backend\\s+daemon · pid ${after}`), 30_000)

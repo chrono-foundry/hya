@@ -34,7 +34,7 @@ async function until(check: () => boolean, ms = 5000) {
   const deadline = Date.now() + ms
   while (!check()) {
     if (Date.now() > deadline) throw new Error("timed out")
-    await Bun.sleep(20)
+    await Bun.sleep(5)
   }
 }
 
@@ -134,16 +134,21 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     }
 
     const badProc = Bun.spawn([process.execPath, join(pkgRoot, "src/main.ts"), "--bogus"], { stdout: "pipe", stderr: "pipe" })
-    expect(await badProc.exited).toBe(2)
-    expect(await new Response(badProc.stderr).text()).toContain("Usage:")
-
     const proc = Bun.spawn([process.execPath, join(pkgRoot, "src/main.ts"), "--port", "0", "--", "sh", "-c", "true"], { stdout: "pipe", stderr: "pipe" })
-    const reader = proc.stdout.getReader()
-    const line = new TextDecoder().decode((await reader.read()).value ?? new Uint8Array())
-    reader.releaseLock()
-    expect(line).toMatch(/^hya-tui-web listening on http:\/\/127\.0\.0\.1:\d+\/\n$/)
-    proc.kill("SIGTERM")
-    expect(await proc.exited).toBe(0)
+    await Promise.all([
+      (async () => {
+        expect(await badProc.exited).toBe(2)
+        expect(await new Response(badProc.stderr).text()).toContain("Usage:")
+      })(),
+      (async () => {
+        const reader = proc.stdout.getReader()
+        const line = new TextDecoder().decode((await reader.read()).value ?? new Uint8Array())
+        reader.releaseLock()
+        expect(line).toMatch(/^hya-tui-web listening on http:\/\/127\.0\.0\.1:\d+\/\n$/)
+        proc.kill("SIGTERM")
+        expect(await proc.exited).toBe(0)
+      })(),
+    ])
   })
 
   test("host HTTP routes: page, /input-config shiftEnterLf toggle, 404, and cross-origin 403", async () => {
@@ -230,7 +235,7 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
   })
 
   test("host stop() kills PTY processes that ignore SIGHUP after stopGraceMs", async () => {
-    host = startHost({ command: ["sh", "-c", "trap '' HUP; echo pid:$$; while :; do sleep 1; done"], port: 0, stopGraceMs: 300 })
+    host = startHost({ command: ["sh", "-c", "trap '' HUP; echo pid:$$; while :; do sleep 1; done"], port: 0, stopGraceMs: 100 })
     const ws = new WebSocket(`${host.url.replace("http", "ws")}pty?cols=80&rows=24`)
     const state = collect(ws)
     await until(() => /pid:\d+/.test(state.text))

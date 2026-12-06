@@ -1,0 +1,19 @@
+name: setup-nextest
+description: Ensure cargo-nextest is available on PATH, skipping download when already preinstalled.
+runs:
+  using: composite
+  steps:
+    - id: check
+      name: Check preinstalled cargo-nextest
+      shell: bash
+      run: |
+        if command -v cargo-nextest >/dev/null 2>&1; then
+          echo "installed=true" >> "$GITHUB_OUTPUT"
+          echo "Using preinstalled $(cargo-nextest --version | head -n1)"
+        else
+          echo "installed=false" >> "$GITHUB_OUTPUT"
+        fi
+    - if: steps.check.outputs.installed != 'true'
+      uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      with:
+        tool: nextest

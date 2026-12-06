@@ -1,6 +1,6 @@
 import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { basicTuiComponents, expect, hyaTui, test, textStep, toolStep, toolsStep, wideViewport } from "./hya"
+import { basicTuiComponents, expect, hyaTui, pollIntervals, test, textStep, toolStep, toolsStep, wideViewport } from "./hya"
 
 test.use({ preset: "workspace" })
 
@@ -92,7 +92,7 @@ test.describe("hya TUI golden path and grouped approvals", () => {
     await term.press("d")
     await term.waitForText("Revoked grant")
     await term.press("Escape")
-    await expect.poll(() => term.text()).not.toContain("Saved Rules")
+    await expect.poll(() => term.text(), { intervals: pollIntervals }).not.toContain("Saved Rules")
 
     await term.type("try that batch again")
     await term.press("Enter")
@@ -118,7 +118,7 @@ test.describe("hya TUI in --bare mode (zero built-in bundles)", () => {
     await expect.poll(async () => {
       const text = await term.text()
       return ["Loading…", "Sessions", "Todos", "Projects"].filter((gone) => text.includes(gone))
-    }, { timeout: 5_000 }).toEqual([])
+    }, { timeout: 5_000, intervals: pollIntervals }).toEqual([])
     await term.type("hello in bare mode @workspace")
     await term.waitForText("hello in bare mode @workspace")
     await term.press("Enter")

@@ -9,6 +9,7 @@ const base = resolveDocsBase();
 export default defineConfig({
   site: process.env.DOCS_SITE || 'https://chrono-foundry.github.io',
   base,
+  cacheDir: './.astro/cache',
   trailingSlash: 'always',
   publicDir: '../assets',
   markdown: { processor: unified({ remarkPlugins: [[remarkDocs, { base }]] }) },
@@ -126,6 +127,7 @@ export default defineConfig({
           { label: 'Development & Coding Standards', slug: 'contributing/development' },
           { label: 'Plan Template', slug: 'templates/plan' },
           { label: 'Testing & Verification', slug: 'contributing/testing' },
+          { label: 'CI Performance & Runner Scaling', slug: 'contributing/ci-performance' },
           { label: 'TUI Development Loop', slug: 'contributing/tui-dev' },
           { label: 'Performance Bottleneck Harness', slug: 'contributing/perf-harness' },
           { label: 'Native ABI v3 Prototype Benchmark', slug: 'contributing/perf-baselines/abi-v3-prototype-bench' },

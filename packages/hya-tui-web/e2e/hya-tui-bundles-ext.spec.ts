@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { Tui } from "./harness"
-import { basicTuiComponents, expect, hyaBin, hyaTui, test, textStep, wideViewport } from "./hya"
+import { basicTuiComponents, expect, hyaBin, hyaTui, pollIntervals, test, textStep, wideViewport } from "./hya"
 
 test.use({ preset: "workspace" })
 
@@ -75,7 +75,7 @@ test.describe("project bundle TUI extension sidecar", () => {
     await term.waitForText("E2E_COMPOSER_BANNER")
 
     await term.type("/layout close sessions"); await term.press("Enter")
-    await expect.poll(() => term.find("─Sessions")).toBeNull()
+    await expect.poll(() => term.find("─Sessions"), { intervals: pollIntervals }).toBeNull()
     await term.waitForText(/E2E\s+E2E_STAT/)
 
     await term.type("this is forbidden"); await term.press("Enter")
@@ -89,7 +89,7 @@ test.describe("project bundle TUI extension sidecar", () => {
     await term.mouse.click(point.x, point.y)
     await term.waitForText("CLICKS 1")
     await term.type("/layout focus pane-8"); await term.press("Enter")
-    await expect.poll(() => term.find("Commands")).toBeNull()
+    await expect.poll(() => term.find("Commands"), { intervals: pollIntervals }).toBeNull()
     await term.type("abc")
     await term.waitForText("KEYS 3")
 
@@ -181,7 +181,7 @@ test.describe(".hyabundle package lifecycle and JS process + TUI API pane", () =
       await paneTerm.resize(690, 640); await paneTerm.waitForText("API pane")
       await paneTerm.resize(1100, 640)
       await paneTerm.type("/layout close extension"); await paneTerm.press("Enter")
-      await expect.poll(() => paneTerm.find("API_PANE_READY")).toBeNull()
+      await expect.poll(() => paneTerm.find("API_PANE_READY"), { intervals: pollIntervals }).toBeNull()
     } finally { await rm(directory, { recursive: true, force: true }) }
   })
 })
