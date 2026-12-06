@@ -48,6 +48,7 @@ struct Config {
     subagent_tps: u64,
     timeout_secs: u64,
     json_out: bool,
+    tokens_per_frame: Option<usize>,
 }
 
 impl Default for Config {
@@ -61,6 +62,7 @@ impl Default for Config {
             subagent_tps: 1_000,
             timeout_secs: 45,
             json_out: false,
+            tokens_per_frame: None,
         }
     }
 }
@@ -86,11 +88,18 @@ fn parse_args() -> Result<Config> {
             "--subagents" => cfg.subagents = usize::try_from(next_u64(&mut i, flag)?)?,
             "--subagent-tps" => cfg.subagent_tps = next_u64(&mut i, flag)?,
             "--timeout-secs" => cfg.timeout_secs = next_u64(&mut i, flag)?,
+            "--tokens-per-frame" => {
+                cfg.tokens_per_frame = Some(usize::try_from(next_u64(&mut i, flag)?)?)
+            }
             "--json" => cfg.json_out = true,
             other => anyhow::bail!("unknown flag: {other}"),
         }
         i += 1;
     }
+    anyhow::ensure!(
+        cfg.tokens_per_frame != Some(0),
+        "--tokens-per-frame must be positive"
+    );
     Ok(cfg)
 }
 
@@ -218,6 +227,7 @@ struct StreamProfile {
     tokens_per_round: usize,
     tokens_per_sec: u64,
     tool_calls_per_round: usize,
+    tokens_per_frame: Option<usize>,
 }
 
 /// Paced ultrafast in-process Provider embedding monotonic timestamps in every delta.
@@ -227,6 +237,7 @@ struct UltrafastProvider {
     root_profile: StreamProfile,
     child_profile: StreamProfile,
     emitted_tokens: Arc<AtomicU64>,
+    emitted_text_frames: Arc<AtomicU64>,
     emitted_tool_calls: Arc<AtomicU64>,
 }
 
@@ -261,6 +272,7 @@ impl Provider for UltrafastProvider {
         let epoch = self.epoch;
         let emitted_tokens = Arc::clone(&self.emitted_tokens);
         let emitted_tool_calls = Arc::clone(&self.emitted_tool_calls);
+        let emitted_text_frames = Arc::clone(&self.emitted_text_frames);
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, ProviderError>>(256);
         tokio::spawn(async move {
@@ -293,10 +305,14 @@ impl Provider for UltrafastProvider {
                         cause: None,
                     },
                 ];
-                emitted_tokens.fetch_add(1, Ordering::Relaxed);
                 for ev in events {
+                    let text = matches!(ev, Event::TextDelta { .. });
                     if tx.send(Ok(ev)).await.is_err() {
                         return;
+                    }
+                    if text {
+                        emitted_tokens.fetch_add(1, Ordering::Relaxed);
+                        emitted_text_frames.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 return;
@@ -314,9 +330,11 @@ impl Provider for UltrafastProvider {
                 return;
             }
 
-            // Pace in 1ms ticks so tokio timer resolution achieves accurate 5,000+ TPS.
+            // Absolute frame deadlines avoid accumulating timer wakeup jitter.
             let tps = profile.tokens_per_sec.max(1);
-            let chunk_tokens = ((tps / 500).max(1) as usize).min(profile.tokens_per_round.max(1));
+            let chunk_tokens = profile
+                .tokens_per_frame
+                .unwrap_or((tps / 500).max(1) as usize);
             let tick_ns = (chunk_tokens as u128 * 1_000_000_000u128) / (tps as u128);
             let start = Instant::now();
             let mut sent = 0usize;
@@ -347,6 +365,7 @@ impl Provider for UltrafastProvider {
                     return;
                 }
                 emitted_tokens.fetch_add(n as u64, Ordering::Relaxed);
+                emitted_text_frames.fetch_add(1, Ordering::Relaxed);
                 sent += n;
                 tick_idx += 1;
             }
@@ -766,15 +785,9 @@ async fn run_engine_scenario(
 
     let tool_calls_executed = Arc::new(AtomicU64::new(0));
     let emitted_tokens = Arc::new(AtomicU64::new(0));
+    let emitted_text_frames = Arc::new(AtomicU64::new(0));
     let emitted_tool_calls = Arc::new(AtomicU64::new(0));
 
-    // Create root session id ahead of time via engine after provider setup.
-    // We use a placeholder SessionId slot? Actually we know the root session id right after `engine.create`
-    // only if provider looks it up dynamically — or simpler: use `SessionId::new()`? `engine.create` assigns
-    // a new SessionId, so let's pass a shared `OnceLock<SessionId>` or `Mutex`? Even simpler: store root_id in `Arc<Mutex<Option<SessionId>>>`!
-    // Wait: UltrafastProvider currently takes `root_session: SessionId`. Let's use `SessionStore` or `Atomic`?
-    // Let's check: we can distinguish root vs child by a prompt marker in `req.messages`! Even cleaner and zero lock!
-    // Wait: we already have `UltrafastProvider.root_session` — let's create the root session FIRST using `store.append_event(root, SessionCreated)`!
     let root = SessionId::new();
     let workdir = tmp.path().to_path_buf();
     store
@@ -799,13 +812,16 @@ async fn run_engine_scenario(
             tokens_per_round: root_tokens_per_round,
             tokens_per_sec: cfg.tps,
             tool_calls_per_round: root_tools_per_round,
+            tokens_per_frame: cfg.tokens_per_frame,
         },
         child_profile: StreamProfile {
             tokens_per_round: child_tokens_per_round,
             tokens_per_sec: cfg.subagent_tps,
             tool_calls_per_round: child_tools_per_round,
+            tokens_per_frame: cfg.tokens_per_frame,
         },
         emitted_tokens: Arc::clone(&emitted_tokens),
+        emitted_text_frames: Arc::clone(&emitted_text_frames),
         emitted_tool_calls: Arc::clone(&emitted_tool_calls),
     });
 
@@ -828,6 +844,7 @@ async fn run_engine_scenario(
     let mut bus_rx = bus.subscribe_stream();
     let stop_bus = Arc::new(AtomicBool::new(false));
     let bus_lagged = Arc::new(AtomicU64::new(0));
+    let delivered_tokens = Arc::new(AtomicU64::new(0));
     let bus_events_seen = Arc::new(AtomicU64::new(0));
     let bus_lat_us = Arc::new(Mutex::new(Vec::<u64>::with_capacity(16_384)));
 
@@ -835,6 +852,7 @@ async fn run_engine_scenario(
         let stop_bus = Arc::clone(&stop_bus);
         let bus_lagged = Arc::clone(&bus_lagged);
         let bus_events_seen = Arc::clone(&bus_events_seen);
+        let delivered_tokens = Arc::clone(&delivered_tokens);
         let bus_lat_us = Arc::clone(&bus_lat_us);
         tokio::spawn(async move {
             let mut local = Vec::with_capacity(16_384);
@@ -843,6 +861,9 @@ async fn run_engine_scenario(
                     Ok(Ok(env)) => {
                         bus_events_seen.fetch_add(1, Ordering::Relaxed);
                         if let Event::TextDelta { ref delta, .. } = env.event {
+                            let tokens =
+                                delta.matches(" tok").count() + delta.matches("done ~ts:").count();
+                            delivered_tokens.fetch_add(tokens as u64, Ordering::Relaxed);
                             let now_ns = epoch.elapsed().as_nanos() as u64;
                             for emit_ns in parse_marker_ns(delta) {
                                 let lat_us = now_ns.saturating_sub(emit_ns) / 1_000;
@@ -1049,6 +1070,8 @@ async fn run_engine_scenario(
         "root_turns_completed": root_turns_completed.load(Ordering::Relaxed),
         "turn_errors": turn_errors.load(Ordering::Relaxed),
         "emitted_tokens": tokens,
+        "emitted_text_frames": emitted_text_frames.load(Ordering::Relaxed),
+        "delivered_tokens": delivered_tokens.load(Ordering::Relaxed),
         "achieved_tps": round3(tokens as f64 / elapsed_secs.max(0.001)),
         "emitted_tool_calls": emitted_tool_calls.load(Ordering::Relaxed),
         "executed_tool_calls": tools_exec,
@@ -1101,6 +1124,7 @@ async fn main() -> Result<()> {
             "duration_secs": cfg.duration_secs,
             "warmup_secs": cfg.warmup_secs,
             "tps": cfg.tps,
+            "tokens_per_frame": cfg.tokens_per_frame,
             "tools_per_sec": cfg.tools_per_sec,
             "subagents": cfg.subagents,
             "subagent_tps": cfg.subagent_tps,

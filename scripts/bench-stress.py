@@ -31,8 +31,8 @@ BUILD_ENV = {
 
 def raise_nofile() -> tuple[int, int]:
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = min(4096, hard)
-    if soft < target:
+    target = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
+    if soft != resource.RLIM_INFINITY and soft < target:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     return soft, hard
@@ -85,11 +85,12 @@ def run_json_step(name: str, cmd: list[str], cwd: Path, timeout_s: int) -> dict[
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired as exc:
+        stderr = (exc.stderr or b"").decode(errors="replace")
         return {
             "status": "timeout",
             "error": f"exceeded hard wall-clock timeout {timeout_s}s",
             "wall_secs": round(time.monotonic() - t0, 3),
-            "stderr_tail": (exc.stderr or "")[-1000:],
+            "stderr_tail": stderr[-1000:],
         }
     wall = round(time.monotonic() - t0, 3)
     if proc.returncode != 0:
@@ -130,6 +131,7 @@ def evaluate_sla(
     *,
     target_subagents: int = 200,
     target_tps: int = 5000,
+    target_tools_per_sec: int = 100,
 ) -> list[dict[str, Any]]:
     checks: list[tuple[str, Any, str, bool]] = []
 
@@ -204,15 +206,77 @@ def evaluate_sla(
     add("T2 turn errors", v, "== 0", v == 0)
     v = get_path(t2, "throughput.http_5xx")
     add("T2 HTTP 5xx", v, "== 0", v == 0)
-    v = get_path(t2, "throughput.achieved_tps")
+    received = get_path(t2, "throughput.global_received_tokens")
+    elapsed = get_path(t2, "elapsed_secs")
+    v = round(received / elapsed, 3) if isinstance(received, int) and elapsed else None
     add(
-        "T2 receiver achieved_tps",
+        "T2 global receiver achieved_tps",
         v,
         f">= {target_tps}",
         isinstance(v, (int, float)) and v >= float(target_tps),
     )
     v = get_path(t2, "resources.peak_rss_mib")
     add("T2 peak RSS MiB", v, "< 512 MiB", isinstance(v, (int, float)) and v < 512.0)
+
+    coverage = report.get("p0", {})
+    for size in (50, 1):
+        frame = coverage.get(f"frames_{size}", {})
+        name = f"P0 {size} token/frame"
+        v = get_path(frame, "status")
+        add(f"{name} status", v, "== completed", v == "completed")
+        streamed = get_path(frame, "frame_stream.emitted_tokens")
+        offered = get_path(frame, "frame_stream.offered_tokens")
+        add(f"{name} emitted tokens", streamed, f"== offered ({offered})",
+            isinstance(offered, int) and offered > 0 and streamed == offered)
+        emitted_frames = get_path(frame, "frame_stream.emitted_text_frames")
+        expected_frames = (offered + size - 1) // size if isinstance(offered, int) else None
+        add(f"{name} emitted frames", emitted_frames, f"== {expected_frames}",
+            expected_frames is not None and expected_frames > 0 and emitted_frames == expected_frames)
+        for subscriber in ("foreground", "global"):
+            v = get_path(frame, f"frame_stream.delivered_{subscriber}_tokens")
+            add(f"{name} {subscriber} delivered tokens", v,
+                f"== emitted ({streamed})", isinstance(streamed, int) and streamed > 0 and v == streamed)
+            v = get_path(frame, f"sse.{subscriber}_resyncs")
+            add(f"{name} {subscriber} resyncs", v, "== 0", v == 0)
+            v = get_path(frame, f"sse.{subscriber}_latency.samples")
+            add(f"{name} {subscriber} latency samples", v, f"== emitted frames ({emitted_frames})",
+                isinstance(emitted_frames, int) and emitted_frames > 0 and v == emitted_frames)
+        v = get_path(frame, "frame_stream.delivered_tokens_per_producer_sec")
+        add(f"{name} delivered tokens/producer second", v, f">= {target_tps}",
+            isinstance(v, (int, float)) and v >= target_tps)
+        v = get_path(frame, "throughput.root_turns_completed")
+        add(f"{name} completed turn", v, "== 1", v == 1)
+
+    for profile in ("read", "bash", "mcp"):
+        tools = coverage.get(profile, {})
+        v = get_path(tools, "status")
+        add(f"P0 {profile} status", v, "== completed", v == "completed")
+        for metric in ("durable_completions_per_sec", "min_durable_completions_per_load_second"):
+            v = get_path(tools, f"tools.{metric}")
+            add(f"P0 {profile} {metric}", v, f">= {target_tools_per_sec}",
+                isinstance(v, (int, float)) and v >= target_tools_per_sec)
+        offered = get_path(tools, "throughput.emitted_tool_calls")
+        v = get_path(tools, "tools.durable_completions")
+        add(f"P0 {profile} durable completions", v, f"== offered ({offered})",
+            isinstance(offered, int) and offered > 0 and v == offered)
+        for metric in ("tools.durable_tool_errors", "tools.overloaded_tool_errors",
+                       "tools.requests_without_terminal_result",
+                       "throughput.overloaded_turn_failures", "throughput.turn_errors"):
+            v = get_path(tools, metric)
+            add(f"P0 {profile} {metric}", v, "== 0", v == 0)
+
+    v = get_path(t2, "throughput.peak_simultaneously_active_descendant_sessions")
+    add("P0 peak simultaneously active descendants", v, f">= {target_subagents}",
+        isinstance(v, int) and v >= target_subagents)
+    v = get_path(t2, "throughput.overloaded_turn_failures")
+    add("P0 storm overloaded turns", v, "== 0", v == 0)
+    v = get_path(t2, "sse.global_resyncs")
+    add("P0 storm global resyncs", v, "== 0", v == 0)
+    v = get_path(t2, "resources.max_commit_progress_gap_ms")
+    add("P0 storm max commit progress gap", v, "<= 30000 ms",
+        isinstance(v, (int, float)) and 0 < v <= 30_000)
+    v = get_path(t2, "resources.peak_open_fds")
+    add("P0 storm sampled peak open FDs", v, "> 0", isinstance(v, int) and v > 0)
 
     t3 = report.get("tier3", {})
     v, ok = latency_ok(t3, "latencies.event_loop_lag")
@@ -261,6 +325,8 @@ def main() -> int:
     parser.add_argument("--duration-secs", type=int, default=5)
     parser.add_argument("--subagents", type=int, default=200)
     parser.add_argument("--tps", type=int, default=5000)
+    parser.add_argument("--tools-per-sec", type=int, default=100,
+                        help="Minimum durable completions per second for each P0 tool profile")
     parser.add_argument(
         "--allow-sla-failure",
         action="store_true",
@@ -271,12 +337,16 @@ def main() -> int:
     if args.compare:
         return compare(args.compare[0], args.compare[1])
 
+    if min(args.duration_secs, args.tps, args.tools_per_sec) < 1 or args.subagents < 0:
+        parser.error("duration and rates must be positive, and subagents must be nonnegative")
+
     soft, hard = raise_nofile()
     run_build(args.skip_build)
 
-    t1_bin = ROOT / "target/release/examples/bench_pipeline"
-    t2_bin = ROOT / "target/release/examples/bench_e2e_server"
-    hya_bin = ROOT / "target/release/hya"
+    release = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release"
+    t1_bin = release / "examples/bench_pipeline"
+    t2_bin = release / "examples/bench_e2e_server"
+    hya_bin = release / "hya"
 
     tier1 = run_json_step(
         "Tier 1 (backend pipeline)",
@@ -289,31 +359,40 @@ def main() -> int:
             "--subagents",
             str(args.subagents),
             "--timeout-secs",
-            "50",
+            str(args.duration_secs + 45),
             "--json",
         ],
         ROOT,
-        timeout_s=120,
+        timeout_s=3 * args.duration_secs + 110,
     )
+    e2e_cmd = [
+        str(t2_bin),
+        "--hya-bin", str(hya_bin),
+        "--duration-secs", str(args.duration_secs),
+        "--tps", str(args.tps),
+        "--subagents", str(args.subagents),
+        "--timeout-secs", str(args.duration_secs + 50),
+        "--json",
+    ]
     tier2 = run_json_step(
         "Tier 2 (E2E HTTP/SSE server)",
-        [
-            str(t2_bin),
-            "--hya-bin",
-            str(hya_bin),
-            "--duration-secs",
-            str(args.duration_secs),
-            "--tps",
-            str(args.tps),
-            "--subagents",
-            str(args.subagents),
-            "--timeout-secs",
-            "55",
-            "--json",
-        ],
+        [*e2e_cmd, "--child-stream-secs", str(args.duration_secs)],
         ROOT,
-        timeout_s=90,
+        timeout_s=args.duration_secs + 90,
     )
+    p0 = {}
+    for size in (50, 1):
+        p0[f"frames_{size}"] = run_json_step(
+            f"P0 ({size} token/frame)",
+            [*e2e_cmd, "--profile", "frames", "--tokens-per-frame", str(size)],
+            ROOT,
+            timeout_s=args.duration_secs + 90,
+        )
+    for profile in ("read", "bash", "mcp"):
+        p0[profile] = run_json_step(
+            f"P0 ({profile} tools)", [*e2e_cmd, "--profile", profile],
+            ROOT, timeout_s=args.duration_secs + 90,
+        )
     tier3 = run_json_step(
         "Tier 3 (TUI stress)",
         [
@@ -329,7 +408,7 @@ def main() -> int:
             "--json",
         ],
         TUI_DIR,
-        timeout_s=60,
+        timeout_s=args.duration_secs + 55,
     )
 
     report = {
@@ -341,11 +420,13 @@ def main() -> int:
         "tier1": tier1,
         "tier2": tier2,
         "tier3": tier3,
+        "p0": p0,
     }
     report["sla_checks"] = evaluate_sla(
         report,
         target_subagents=args.subagents,
         target_tps=args.tps,
+        target_tools_per_sec=args.tools_per_sec,
     )
     all_pass = all(row["pass"] for row in report["sla_checks"])
     report["sla_pass"] = all_pass

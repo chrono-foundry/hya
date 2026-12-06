@@ -2,6 +2,7 @@ use super::ToolFileCheckpoint;
 use crate::{
     core_kernel::error::CoreError,
     store::{FileBlob, SessionStore},
+    tool::effects::is_read_only_shell_command,
 };
 use hya_native_v3_wire::domain::{
     Event, FileChange, FileState, MessageId, SessionId, ToolCallId, event::FileStamp,
@@ -33,6 +34,7 @@ enum Prior {
 }
 #[derive(Clone, Debug)]
 struct GitSnap {
+    reservation_root: PathBuf,
     root: PathBuf,
     tree: Option<String>,
     dirty: BTreeMap<String, Prior>,
@@ -81,6 +83,9 @@ impl FileCapture {
                 cap.add_paths(paths).await;
                 cap
             }
+            "bash" if txt(input, "command").is_some_and(is_read_only_shell_command) => {
+                Self::default()
+            }
             "bash" | "shell" if txt(input, "command").is_some() => {
                 let cwd = txt(input, "cwd").map(|c| resolve(wd, c));
                 let snap = GitSnap::before(cwd.as_deref().unwrap_or(wd), wd).await;
@@ -128,7 +133,9 @@ impl FileCapture {
         };
         let canon = cwd.canonicalize().ok();
         let base = canon.as_deref().unwrap_or(cwd);
-        base.ancestors().find(|d| d.join(".git").exists()) == Some(s.root.as_path())
+        // An explicit Bash cwd can reserve only part of the Git worktree.
+        base.starts_with(&s.reservation_root)
+            && base.ancestors().find(|d| d.join(".git").exists()) == Some(s.root.as_path())
     }
     pub async fn finish(
         self,
@@ -446,6 +453,7 @@ impl GitSnap {
             dirty.insert(rel, prior);
         }
         Some(Self {
+            reservation_root: if cwd.starts_with(&wd) { wd } else { cwd },
             root,
             tree,
             dirty,
@@ -678,7 +686,11 @@ mod tests {
                     .success()
             );
         }
-        std::fs::write(root.join("tracked.txt"), "v1").unwrap();
+        let nested = root.join("nested");
+        let other = root.join("other");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(nested.join("tracked.txt"), "v1").unwrap();
         for args in [&["add", "."][..], &["commit", "-q", "-m", "init"]] {
             assert!(
                 std::process::Command::new("git")
@@ -690,11 +702,25 @@ mod tests {
             );
         }
         let watches = super::super::WorkspaceWatches::default();
-        let cap =
-            FileCapture::full_watched("bash", &json!({"command": "echo"}), root, &watches).await;
-        assert!(cap.covers_shell_cwd(&root.canonicalize().unwrap()));
-        std::fs::write(root.join("tracked.txt"), "v2").unwrap();
-        std::fs::write(root.join("new.txt"), "fresh").unwrap();
+        let read = FileCapture::full_watched(
+            "bash",
+            &json!({"command": "cat nested/tracked.txt | head -n 1"}),
+            root,
+            &watches,
+        )
+        .await;
+        assert!(matches!(read.0, Capture::None));
+        let cap = FileCapture::full_watched(
+            "bash",
+            &json!({"cwd": "../nested", "command": "echo v2 > tracked.txt; echo fresh > new.txt"}),
+            &other,
+            &watches,
+        )
+        .await;
+        assert!(cap.covers_shell_cwd(&nested));
+        assert!(!cap.covers_shell_cwd(&other));
+        std::fs::write(nested.join("tracked.txt"), "v2").unwrap();
+        std::fs::write(nested.join("new.txt"), "fresh").unwrap();
         let store = SessionStore::connect_memory().await.unwrap();
         let (blobs, ev, stamps) = cap
             .finish(

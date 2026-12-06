@@ -119,7 +119,32 @@ struct ReducerCalls {
     bundle: String,
     handle: u64,
     encoding: u32,
-    pending_releases: StdMutex<Vec<u64>>,
+    releases: StdMutex<Releases>,
+}
+
+#[derive(Default)]
+struct Releases {
+    pending: Vec<u64>,
+    draining: bool,
+}
+
+impl Releases {
+    fn enqueue(&mut self, handles: &[StateHandle]) -> bool {
+        self.pending.extend(handles.iter().map(|h| h.0));
+        if self.draining || self.pending.is_empty() {
+            return false;
+        }
+        self.draining = true;
+        true
+    }
+
+    fn take_pending(&mut self) -> Option<Vec<u64>> {
+        if self.pending.is_empty() {
+            self.draining = false;
+            return None;
+        }
+        Some(std::mem::take(&mut self.pending))
+    }
 }
 
 impl ReducerCalls {
@@ -129,7 +154,7 @@ impl ReducerCalls {
             bundle: loaded.description.bundle_id.clone(),
             handle,
             encoding: loaded.encoding as u32,
-            pending_releases: StdMutex::default(),
+            releases: StdMutex::default(),
         })
     }
     fn err(&self, e: impl std::fmt::Display) -> StoreError {
@@ -338,14 +363,18 @@ impl StatefulReducer for NativeReducer {
         let Some(Ok(c)) = self.target.cell.get() else {
             return;
         };
-        let mut pending = lock(&c.pending_releases);
-        let start = pending.is_empty();
-        pending.extend(handles.iter().map(|h| h.0));
-        drop(pending);
-        if start && let Ok(rt) = executor() {
-            let c = Arc::clone(c);
-            rt.spawn(async move {
-                let ids = std::mem::take(&mut *lock(&c.pending_releases));
+        let Ok(rt) = executor() else {
+            return;
+        };
+        if !lock(&c.releases).enqueue(handles) {
+            return;
+        }
+        let c = Arc::clone(c);
+        rt.spawn(async move {
+            loop {
+                let Some(ids) = lock(&c.releases).take_pending() else {
+                    break;
+                };
                 for chunk in ids.chunks(1024) {
                     let req = b::ReleaseRequest {
                         handle: c.handle,
@@ -356,8 +385,8 @@ impl StatefulReducer for NativeReducer {
                         tracing::debug!(%error, "native reducer state release failed");
                     }
                 }
-            });
-        }
+            }
+        });
     }
 }
 
@@ -1276,3 +1305,21 @@ metrics_fields!(
     /// Argument attachments encoded from a host JSON value.
     argument_encodes,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::{Releases, StateHandle};
+
+    #[test]
+    fn releases_arriving_during_a_call_stay_with_the_active_drain() {
+        let mut release = Releases::default();
+        assert!(release.enqueue(&[StateHandle(1)]));
+        assert_eq!(release.take_pending(), Some(vec![1]));
+        assert!(!release.enqueue(&[StateHandle(2)]));
+        assert!(!release.enqueue(&[StateHandle(3)]));
+        assert_eq!(release.take_pending(), Some(vec![2, 3]));
+        assert_eq!(release.take_pending(), None);
+        assert!(release.enqueue(&[StateHandle(4)]));
+        assert_eq!(release.take_pending(), Some(vec![4]));
+    }
+}

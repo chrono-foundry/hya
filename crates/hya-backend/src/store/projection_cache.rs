@@ -34,10 +34,11 @@ mod transcript;
 pub use transcript::{TranscriptChange, TranscriptChanges};
 
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _, stream::FuturesUnordered};
 use hashlink::LinkedHashMap;
 use hya_native_v3_wire::domain::{
     Envelope, EventSeq, PROJECTION_REDUCER_VERSION, Projection, SessionId,
@@ -49,6 +50,8 @@ use crate::store::{
     StoreError, projection_size,
     stateful_reducer::{Registry, Sidecar, StatefulReducer, States, replace_tool_outputs},
 };
+
+pub(super) const STATEFUL_PUBLICATION_LIMIT: usize = 8;
 
 /// Newly folded events after which a read persists a durable snapshot.
 pub(crate) const DEFAULT_SNAPSHOT_INTERVAL: u64 = 1_024;
@@ -68,7 +71,29 @@ pub(crate) struct ProjectionCache {
     materialization_pause: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-type TakenBatch<'a> = Option<Result<(Entry, &'a [&'a Envelope], u64), bool>>;
+type TakenBatch<'a, 'cache> = Option<
+    Result<
+        (
+            Entry,
+            &'a [&'a Envelope],
+            u64,
+            Option<transcript::Journal>,
+            PublicationCharge<'cache>,
+        ),
+        bool,
+    >,
+>;
+
+struct PublicationCharge<'a> {
+    cache: &'a ProjectionCache,
+    bytes: usize,
+}
+
+impl Drop for PublicationCharge<'_> {
+    fn drop(&mut self) {
+        self.cache.entries().in_flight_bytes -= self.bytes;
+    }
+}
 
 struct Entry {
     sidecar: Option<Arc<Sidecar>>,
@@ -183,6 +208,7 @@ struct Entries {
     oversized: LinkedHashMap<SessionId, Entry>,
     retained: LinkedHashMap<usize, (Weak<Projection>, usize)>,
     retained_bytes: usize,
+    in_flight_bytes: usize,
 }
 
 impl Entries {
@@ -233,7 +259,7 @@ impl Entries {
     }
 
     fn total_bytes(&self) -> usize {
-        self.bytes + self.retained_bytes
+        self.bytes + self.retained_bytes + self.in_flight_bytes
     }
 
     fn spill_target(&mut self) -> Option<usize> {
@@ -287,6 +313,17 @@ impl Entries {
         if self.spill_target().is_none_or(|old| target <= old) {
             self.spill_target = Some((session, target));
         }
+    }
+
+    fn stage_oversized(&mut self, session: SessionId, entry: Entry) {
+        // A spill is an optimization for durable data. Keep one candidate
+        // even if the snapshot cannot be rendered or persisted.
+        if let Some((_, old)) = self.oversized.pop_front() {
+            self.retire(&old, 1);
+        }
+        self.set_pinned_bytes(session, entry.bytes);
+        self.bytes += entry.bytes;
+        self.oversized.insert(session, entry);
     }
 
     fn insert(&mut self, session: SessionId, entry: Entry) {
@@ -343,7 +380,10 @@ impl Drop for ProjectionPinGuard {
             if let Some(entry) = entries.pinned.remove(&self.session) {
                 entries.idle.insert(self.session, entry);
             }
-            entries.reap_retained(usize::MAX);
+            if let Some(entry) = entries.oversized.remove(&self.session) {
+                entries.retire(&entry, 1);
+            }
+            entries.reap_retained(64);
             entries.spill_target();
         }
     }
@@ -477,6 +517,7 @@ impl ProjectionCache {
                 oversized: LinkedHashMap::new(),
                 retained: LinkedHashMap::new(),
                 retained_bytes: 0,
+                in_flight_bytes: 0,
             }),
             reducers_epoch: AtomicU64::new(0),
             stateful: RwLock::default(),
@@ -660,13 +701,16 @@ impl ProjectionCache {
         };
         let sig = self.signature();
         let payload = match tokio::task::spawn_blocking(move || {
-            rendered
-                .encode_snapshot_with(&sig)
-                .map_err(StoreError::from)
+            encode_snapshot_bounded(
+                &rendered,
+                &sig,
+                crate::store::wal::DEFAULT_CEILING as usize - 1,
+            )
         })
         .await
         {
-            Ok(Ok(payload)) => payload,
+            Ok(Ok(payload)) => Some(payload),
+            Ok(Err(error)) if is_snapshot_too_large(&error) => None,
             Ok(Err(error)) => {
                 tracing::debug!(%session, %error, "projection spill snapshot not encoded");
                 return false;
@@ -676,21 +720,25 @@ impl ProjectionCache {
                 return false;
             }
         };
-        let result =
-            crate::store::write_queue::run_with_timeout("spill_projection", timeout, async {
-                let mut conn = writer.acquire().await?;
-                persist_snapshot(&mut conn, session, last_seq, &payload).await
-            })
-            .await;
-        match result {
-            Ok(true) => {}
-            Ok(false) if oversized => {}
-            Ok(false) => return false,
-            Err(error) => {
-                tracing::debug!(%session, %error, "projection spill snapshot not persisted");
-                return false;
+        let written = if let Some(payload) = payload {
+            let result =
+                crate::store::write_queue::run_with_timeout("spill_projection", timeout, async {
+                    let mut conn = writer.acquire().await?;
+                    persist_snapshot(&mut conn, session, last_seq, &payload).await
+                })
+                .await;
+            match result {
+                Ok(true) => true,
+                Ok(false) if oversized => false,
+                Ok(false) => return false,
+                Err(error) => {
+                    tracing::debug!(%session, %error, "projection spill snapshot not persisted");
+                    return false;
+                }
             }
-        }
+        } else {
+            false
+        };
         let projection = base.projection;
         let mut entries = self.entries();
         if self.reducers_epoch() != epoch {
@@ -710,6 +758,11 @@ impl ProjectionCache {
         } else if let Some(entry) = entries.pinned.get_mut(&session)
             && Arc::ptr_eq(&entry.projection, &projection)
         {
+            if !written {
+                drop(projection);
+                entries.remove(session, 1);
+                return true;
+            }
             entry.persisted_seq = last_seq;
             entry.skipped_snapshot_seq = 0;
             entry.unpersisted = 0;
@@ -911,12 +964,15 @@ impl ProjectionCache {
                 .is_some_and(|current| Arc::ptr_eq(sidecar, current))
         {
             let old_bytes = entry.bytes;
-            entry.projection = Arc::clone(rendered);
+            let old_view = std::mem::replace(&mut entry.projection, Arc::clone(rendered));
+            let old_view_bytes = entry.view_bytes;
             entry.rendered_clean = true;
             entry.view_bytes = view_bytes;
             entry.charged_sidecar_bytes = entry.sidecar_bytes();
             entry.bytes = entry.view_bytes + entry.charged_sidecar_bytes;
             let new_bytes = entry.bytes;
+            entries.retain_view(&old_view, old_view_bytes, 1);
+            entries.reap_retained(1);
             entries.bytes = entries.bytes.saturating_sub(old_bytes) + new_bytes;
             entries.set_pinned_bytes(session, new_bytes);
             let budget = entries.budget;
@@ -1034,27 +1090,18 @@ impl ProjectionCache {
         }
     }
 
-    pub(crate) fn apply_envelopes<'a>(
+    pub(super) fn apply_envelopes_ram<'a>(
         &self,
         events: impl Iterator<Item = (SessionId, &'a Envelope)>,
-        committed: bool,
-    ) -> Vec<SessionId> {
+    ) {
         let registry = self.stateful();
-        let mut sessions = BTreeMap::<SessionId, Vec<&'a Envelope>>::new();
+        let mut sessions = BTreeMap::<_, Vec<_>>::new();
         for (session, event) in events {
             sessions.entry(session).or_default().push(event);
         }
-        let mut due = Vec::new();
-        if registry.is_empty() && committed {
-            self.apply_core_sessions_in_place(&sessions, &mut due);
-            return due;
-        }
         for (session, envelopes) in sessions {
-            if self.apply_session_envelopes_sync(session, &envelopes, committed, &registry) {
-                due.push(session);
-            }
+            self.apply_session_envelopes_sync(session, &envelopes, false, &registry);
         }
-        due
     }
 
     pub(crate) fn apply_envelopes_async<'a>(
@@ -1069,63 +1116,41 @@ impl ProjectionCache {
         }
         async move {
             let mut due = Vec::new();
-            if registry.is_empty() && committed {
-                self.apply_core_sessions_in_place(&sessions, &mut due);
-                return due;
-            }
-            let mut pure_core = Vec::new();
-            let mut stateful_sessions = Vec::new();
-            for (session, envelopes) in sessions {
-                if envelopes.iter().any(|env| registry.route(env).is_some()) {
-                    stateful_sessions.push((session, envelopes));
-                } else {
-                    pure_core.push((session, envelopes));
+            let (pure_core, stateful): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                sessions.into_iter().partition(|(_, events)| {
+                    committed && events.iter().all(|event| registry.route(event).is_none())
+                });
+            self.apply_core_sessions_in_place(&pure_core, &registry, &mut due);
+            let registry = &registry;
+            let mut pending = FuturesUnordered::new();
+            for (session, events) in stateful {
+                pending.push(async move {
+                    self.apply_session_envelopes_async(session, &events, committed, registry)
+                        .await
+                        .then_some(session)
+                });
+                if pending.len() == STATEFUL_PUBLICATION_LIMIT {
+                    due.extend(pending.next().await.flatten());
                 }
             }
-            if !pure_core.is_empty() && committed {
-                self.apply_core_slice_in_place(&pure_core, &mut due);
-            } else {
-                for (session, envelopes) in pure_core {
-                    if self.apply_session_envelopes_sync(session, &envelopes, committed, &registry)
-                    {
-                        due.push(session);
-                    }
-                }
-            }
-            for (session, envelopes) in stateful_sessions {
-                if self
-                    .apply_session_envelopes_async(session, &envelopes, committed, &registry)
-                    .await
-                {
-                    due.push(session);
-                }
+            while let Some(session) = pending.next().await {
+                due.extend(session);
             }
             due
         }
     }
 
-    fn apply_core_sessions_in_place(
+    pub(super) fn apply_core_sessions_in_place(
         &self,
         sessions: &BTreeMap<SessionId, Vec<&Envelope>>,
+        registry: &Arc<Registry>,
         due: &mut Vec<SessionId>,
     ) {
-        let list: Vec<(SessionId, &[&Envelope])> = sessions
+        let list: Vec<_> = sessions
             .iter()
             .map(|(&session, envs)| (session, envs.as_slice()))
             .collect();
-        self.apply_core_refs_in_place(&list, due);
-    }
-
-    fn apply_core_slice_in_place(
-        &self,
-        sessions: &[(SessionId, Vec<&Envelope>)],
-        due: &mut Vec<SessionId>,
-    ) {
-        let list: Vec<(SessionId, &[&Envelope])> = sessions
-            .iter()
-            .map(|(session, envs)| (*session, envs.as_slice()))
-            .collect();
-        self.apply_core_refs_in_place(&list, due);
+        self.apply_core_refs_in_place(&list, registry, due);
     }
 
     /// Mutate cached entries directly in place in small chunks, avoiding per-session
@@ -1133,12 +1158,17 @@ impl ProjectionCache {
     fn apply_core_refs_in_place(
         &self,
         sessions: &[(SessionId, &[&Envelope])],
+        registry: &Arc<Registry>,
         due: &mut Vec<SessionId>,
     ) {
         const CHUNK: usize = 32;
         let interval = self.snapshot_interval();
         for chunk in sessions.chunks(CHUNK) {
             let mut entries = self.entries();
+            if !Arc::ptr_eq(registry, &self.stateful()) {
+                return;
+            }
+            entries.reap_retained(chunk.len());
             let budget = entries.budget;
             let mut grew = false;
             let mut oversized_sessions = Vec::new();
@@ -1218,12 +1248,9 @@ impl ProjectionCache {
                 }
             }
             for session in oversized_sessions {
-                if let Some(entry) = entries.remove(session, 1) {
-                    entries.set_pinned_bytes(session, entry.bytes);
-                    entries.bytes += entry.bytes;
-                    if let Some(old) = entries.oversized.insert(session, entry) {
-                        entries.retire(&old, 1);
-                    }
+                if let Some(entry) = entries.pinned.remove(&session) {
+                    entries.bytes -= entry.bytes;
+                    entries.stage_oversized(session, entry);
                 }
             }
             if grew && entries.total_bytes() > budget {
@@ -1245,12 +1272,12 @@ impl ProjectionCache {
         committed: bool,
         registry: &Arc<Registry>,
         epoch: u64,
-    ) -> TakenBatch<'a> {
+    ) -> TakenBatch<'a, '_> {
         let mut entries = self.entries();
         if self.reducers_epoch() != epoch || !Arc::ptr_eq(registry, &self.stateful()) {
             return None;
         }
-        if let Some(entry) = entries.get(session) {
+        let (entry, tail, base_seq) = if let Some(entry) = entries.get(session) {
             let last = envelopes[envelopes.len() - 1].seq.0;
             if committed && let Some(seq) = &mut entry.committed_seq {
                 *seq = (*seq).max(last);
@@ -1265,7 +1292,7 @@ impl ProjectionCache {
             let entry = entries
                 .remove(session, 1)
                 .unwrap_or_else(|| unreachable!("checked entry exists"));
-            Some(Ok((entry, tail, base_seq)))
+            Some((entry, tail, base_seq))
         } else if !committed
             && envelopes.iter().any(|env| {
                 matches!(
@@ -1289,10 +1316,21 @@ impl ProjectionCache {
                 unpersisted: 0,
                 committed_seq: None,
             };
-            Some(Ok((entry, envelopes, 0)))
+            Some((entry, envelopes, 0))
         } else {
             None
-        }
+        }?;
+        let journal = entries
+            .transcript_journals
+            .contains_key(&session)
+            .then(|| transcript::Journal::at(base_seq));
+        // Concurrent reducers keep their projections after leaving the cache lock.
+        let charge = PublicationCharge {
+            cache: self,
+            bytes: entry.bytes,
+        };
+        entries.in_flight_bytes += charge.bytes;
+        Some(Ok((entry, tail, base_seq, journal, charge)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1301,7 +1339,7 @@ impl ProjectionCache {
         session: SessionId,
         entry: Entry,
         base_seq: u64,
-        changes: transcript::Journal,
+        changes: Option<transcript::Journal>,
         committed: bool,
         registry: &Arc<Registry>,
         epoch: u64,
@@ -1319,7 +1357,9 @@ impl ProjectionCache {
                 return false;
             }
         }
-        if let Some(journal) = entries.transcript_journals.get_mut(&session) {
+        if let Some(changes) = changes
+            && let Some(journal) = entries.transcript_journals.get_mut(&session)
+        {
             journal.extend(changes);
         }
         self.insert_applied(&mut entries, session, entry, committed)
@@ -1336,13 +1376,12 @@ impl ProjectionCache {
             return false;
         }
         let epoch = self.reducers_epoch();
-        let (mut entry, tail, base_seq) =
+        let (mut entry, tail, base_seq, mut changes, charge) =
             match self.take_entry_for_batch(session, envelopes, committed, registry, epoch) {
                 Some(Ok(taken)) => taken,
                 Some(Err(due)) => return due,
                 None => return false,
             };
-        let mut changes = transcript::Journal::at(base_seq);
         let mut start = 0;
         while start < tail.len() {
             if !registry.is_empty()
@@ -1356,8 +1395,13 @@ impl ProjectionCache {
                     .sidecar
                     .take()
                     .map_or_else(Arc::default, |sidecar| sidecar.states.clone());
+                let old = Arc::as_ptr(&entry.projection);
                 let projection = Arc::make_mut(&mut entry.projection);
-                let mut bytes = entry.view_bytes;
+                let mut bytes = if std::ptr::eq(old, projection) {
+                    entry.view_bytes
+                } else {
+                    projection_size::projection_bytes(projection)
+                };
                 let dirty = match apply_stateful_tail(
                     session,
                     projection,
@@ -1365,7 +1409,7 @@ impl ProjectionCache {
                     &mut states,
                     registry,
                     tail[start..end].iter().copied(),
-                    Some(&mut changes),
+                    changes.as_mut(),
                 ) {
                     Ok(dirty) => dirty,
                     Err(error) => {
@@ -1377,7 +1421,7 @@ impl ProjectionCache {
                     entry.rendered_clean = false;
                 }
                 entry.sidecar = Sidecar::new(states);
-                entry.view_bytes = projection_size::projection_bytes(projection);
+                entry.view_bytes = bytes;
                 entry.charged_sidecar_bytes = entry.sidecar_bytes();
                 entry.bytes = entry.view_bytes + entry.charged_sidecar_bytes;
                 entry.unpersisted += (end - start) as u64;
@@ -1386,17 +1430,20 @@ impl ProjectionCache {
                 let env = tail[start];
                 let from = entry.last_seq();
                 entry.apply(env);
-                changes.record(from, entry.last_seq(), &env.event);
+                if let Some(changes) = &mut changes {
+                    changes.record(from, entry.last_seq(), &env.event);
+                }
                 entry.unpersisted += 1;
                 start += 1;
             }
         }
+        drop(charge);
         self.commit_session_batch(
             session, entry, base_seq, changes, committed, registry, epoch,
         )
     }
 
-    async fn apply_session_envelopes_async(
+    pub(super) async fn apply_session_envelopes_async(
         &self,
         session: SessionId,
         envelopes: &[&Envelope],
@@ -1407,13 +1454,12 @@ impl ProjectionCache {
             return false;
         }
         let epoch = self.reducers_epoch();
-        let (mut entry, tail, base_seq) =
+        let (mut entry, tail, base_seq, mut changes, charge) =
             match self.take_entry_for_batch(session, envelopes, committed, registry, epoch) {
                 Some(Ok(taken)) => taken,
                 Some(Err(due)) => return due,
                 None => return false,
             };
-        let mut changes = transcript::Journal::at(base_seq);
         let mut start = 0;
         while start < tail.len() {
             if !registry.is_empty()
@@ -1427,8 +1473,13 @@ impl ProjectionCache {
                     .sidecar
                     .take()
                     .map_or_else(Arc::default, |sidecar| sidecar.states.clone());
+                let old = Arc::as_ptr(&entry.projection);
                 let projection = Arc::make_mut(&mut entry.projection);
-                let mut bytes = entry.view_bytes;
+                let mut bytes = if std::ptr::eq(old, projection) {
+                    entry.view_bytes
+                } else {
+                    projection_size::projection_bytes(projection)
+                };
                 let dirty = match apply_stateful_tail_async(
                     session,
                     projection,
@@ -1436,7 +1487,7 @@ impl ProjectionCache {
                     &mut states,
                     registry,
                     &tail[start..end],
-                    Some(&mut changes),
+                    changes.as_mut(),
                 )
                 .await
                 {
@@ -1450,7 +1501,7 @@ impl ProjectionCache {
                     entry.rendered_clean = false;
                 }
                 entry.sidecar = Sidecar::new(states);
-                entry.view_bytes = projection_size::projection_bytes(projection);
+                entry.view_bytes = bytes;
                 entry.charged_sidecar_bytes = entry.sidecar_bytes();
                 entry.bytes = entry.view_bytes + entry.charged_sidecar_bytes;
                 entry.unpersisted += (end - start) as u64;
@@ -1459,11 +1510,14 @@ impl ProjectionCache {
                 let env = tail[start];
                 let from = entry.last_seq();
                 entry.apply(env);
-                changes.record(from, entry.last_seq(), &env.event);
+                if let Some(changes) = &mut changes {
+                    changes.record(from, entry.last_seq(), &env.event);
+                }
                 entry.unpersisted += 1;
                 start += 1;
             }
         }
+        drop(charge);
         self.commit_session_batch(
             session, entry, base_seq, changes, committed, registry, epoch,
         )
@@ -1491,11 +1545,7 @@ impl ProjectionCache {
     ) -> bool {
         let due = committed && entry.snapshot_due(self.snapshot_interval());
         if committed && entry.bytes > entries.budget && entries.pins.contains_key(&session) {
-            entries.set_pinned_bytes(session, entry.bytes);
-            entries.bytes += entry.bytes;
-            if let Some(old) = entries.oversized.insert(session, entry) {
-                entries.retire(&old, 1);
-            }
+            entries.stage_oversized(session, entry);
             false
         } else {
             entries.insert(session, entry);
@@ -1674,7 +1724,10 @@ impl ProjectionCache {
                 entries.retire(&entry, 1);
             }
             entries.set_pinned_bytes(session, 0);
+            entries.transcript_journals.remove(&session);
         }
+        entries.reap_retained(64);
+        entries.spill_target();
     }
 }
 
@@ -1854,6 +1907,49 @@ pub(crate) async fn fold_with_states(
 
 /// Upsert a pre-encoded durable snapshot for `session` at `last_seq`.
 ///
+struct SnapshotBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for SnapshotBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let needed = self.bytes.len() + buf.len();
+        if needed > self.limit {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        if needed > self.bytes.capacity() {
+            let capacity = needed
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(self.limit);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn encode_snapshot_bounded(
+    projection: &Projection,
+    signature: &str,
+    limit: usize,
+) -> Result<Vec<u8>, StoreError> {
+    let mut buffer = SnapshotBuffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    projection.write_snapshot_with(&mut buffer, signature)?;
+    Ok(buffer.bytes)
+}
+
+pub(super) fn is_snapshot_too_large(error: &StoreError) -> bool {
+    matches!(error, StoreError::Json(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge))
+}
+
 /// Written only while the anchor event still exists, so a snapshot racing a
 /// `delete_session` is a no-op. An older fold cannot replace a newer snapshot.
 pub(crate) async fn persist_snapshot(
@@ -2013,6 +2109,140 @@ mod tests {
             .await
             .unwrap();
         store.read_projection_shared(session).await.unwrap();
+    }
+
+    #[test]
+    fn bounded_snapshot_uses_the_same_encoding_and_rejects_an_extra_byte() {
+        let mut projection = Projection::default();
+        projection.session.title = Some("x".repeat(4096));
+        let encoded = projection.encode_snapshot_with("test").unwrap();
+        let limit = encoded.len();
+        assert_eq!(
+            super::encode_snapshot_bounded(&projection, "test", limit).unwrap(),
+            encoded,
+        );
+        let error = super::encode_snapshot_bounded(&projection, "test", limit - 1).unwrap_err();
+        assert!(super::is_snapshot_too_large(&error));
+        let mut buffer = super::SnapshotBuffer {
+            bytes: Vec::new(),
+            limit: limit / 2,
+        };
+        projection
+            .write_snapshot_with(&mut buffer, "test")
+            .unwrap_err();
+        assert!(buffer.bytes.capacity() <= buffer.limit);
+        assert!(buffer.bytes.len() < buffer.limit);
+    }
+
+    #[tokio::test]
+    async fn core_batches_charge_only_the_current_projection_bytes() {
+        use hya_native_v3_wire::domain::{Envelope, EventSeq, MessageId, PartId, Role};
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let cache = &store.projections;
+        let session = SessionId::new();
+        titled(&store, session).await;
+        let initial_seq = cache.get(session).unwrap().projection.last_seq;
+        let message = MessageId::new();
+        let part = PartId::new();
+        let registry = cache.stateful();
+        for (i, event) in [
+            Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+            Event::TextStart {
+                session,
+                message,
+                part,
+            },
+            Event::TextDelta {
+                session,
+                message,
+                part,
+                delta: "x".repeat(4096),
+            },
+            Event::TextReplace {
+                session,
+                message,
+                part,
+                text: "short".into(),
+            },
+            Event::PartDeleted {
+                session,
+                message,
+                part,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = Envelope {
+                event,
+                seq: EventSeq(initial_seq + 1 + i as u64),
+                ts_millis: 0,
+            };
+            let held = (i == 3).then(|| cache.get(session).unwrap());
+            cache.apply_core_sessions_in_place(
+                &[(session, vec![&event])].into(),
+                &registry,
+                &mut Vec::new(),
+            );
+            let base = cache.get(session).unwrap();
+            let measured = super::projection_size::projection_bytes(&base.projection);
+            assert_eq!(base.bytes, Some(measured));
+            assert_eq!(base.projection.last_seq, event.seq.0);
+            drop(held);
+            assert_eq!(cache.bytes(), measured);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_spill_candidates_are_bounded_and_released_with_their_pins() {
+        use hya_native_v3_wire::domain::{Envelope, EventSeq};
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let cache = &store.projections;
+        cache.set_budget(50_000);
+        let registry = cache.stateful();
+        let sessions: [SessionId; 8] = std::array::from_fn(|_| SessionId::new());
+        let mut pins = Vec::new();
+        for session in sessions {
+            pins.push(cache.pin(session));
+            titled(&store, session).await;
+        }
+        for session in sessions {
+            let base = cache.get(session).unwrap();
+            let event = Envelope {
+                seq: EventSeq(base.projection.last_seq + 1),
+                ts_millis: 0,
+                event: Event::SessionTitled {
+                    session,
+                    title: "x".repeat(75_000),
+                },
+            };
+            drop(base);
+            cache.apply_core_sessions_in_place(
+                &[(session, vec![&event])].into(),
+                &registry,
+                &mut Vec::new(),
+            );
+            let entries = cache.entries();
+            assert_eq!(entries.oversized.len(), 1);
+            assert!(entries.oversized.contains_key(&session));
+        }
+        let mut changes = cache.track_transcript(sessions[0]);
+        cache.remove_all([sessions[0]]);
+        assert!(changes.take(0, 1).is_none());
+        drop(pins);
+        let entries = cache.entries();
+        assert!(entries.oversized.is_empty());
+        assert!(entries.pins.is_empty());
+        assert_eq!(entries.pinned_bytes, 0);
+        assert_eq!(entries.total_bytes(), 0);
     }
 
     #[tokio::test]

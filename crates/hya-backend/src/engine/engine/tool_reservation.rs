@@ -9,7 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::tool_completion::lock;
 use crate::tool::ToolError;
-use crate::tool::effects::{Exclusivity as Ex, ResourceKey as RK, ToolCallEffects};
+use crate::tool::effects::{
+    EffectClass, Exclusivity as Ex, ResourceKey as RK, ToolCallEffects, is_read_only_shell_command,
+};
 use crate::tool::path::absolutize;
 use crate::tool::project_scope::resolve_path;
 
@@ -41,7 +43,7 @@ pub(super) struct Footprint {
     effects: ToolCallEffects,
     bash: bool,
     search_root: Option<RK>,
-    workdir: Option<PathBuf>,
+    workspace: Vec<PathBuf>,
 }
 
 impl From<ToolCallEffects> for Footprint {
@@ -50,7 +52,7 @@ impl From<ToolCallEffects> for Footprint {
             effects,
             bash: false,
             search_root: None,
-            workdir: None,
+            workspace: Vec::new(),
         }
     }
 }
@@ -64,25 +66,42 @@ impl Footprint {
         roots: &[PathBuf],
     ) -> Self {
         let mut fp = Self::from(effects);
-        fp.workdir = Some(normalize_epoch_path(wd));
-        if tool == "bash" {
-            let cwd = input["cwd"]
-                .as_str()
-                .map(|c| crate::tool::path::resolve_file(wd, c));
-            let mut keys = BTreeSet::new();
-            for r in roots
-                .iter()
-                .map(PathBuf::as_path)
-                .chain([wd])
-                .chain(cwd.as_deref())
-            {
-                let Some(k) = r.to_str().and_then(|s| RK::for_path(wd, s)) else {
-                    return fp;
-                };
-                keys.insert(k);
+        fp.workspace.push(normalize_epoch_path(wd));
+        for root in roots.iter().filter(|root| *root != wd) {
+            let path = normalize_epoch_path(&wd.join(root));
+            if !fp.workspace.contains(&path) {
+                fp.workspace.push(path);
             }
-            (fp.bash, fp.effects.exclusivity, fp.effects.barrier) = (true, Ex::Concurrent, false);
-            fp.effects.write_set.extend(keys);
+        }
+        if tool == "bash" && !fp.effects.is_global_barrier() {
+            let read_only = fp.effects.write_set.is_empty()
+                && input["command"]
+                    .as_str()
+                    .is_some_and(is_read_only_shell_command);
+            let mut workspace = fp.workspace.clone();
+            if let Some(cwd) = input["cwd"].as_str() {
+                let cwd = normalize_epoch_path(&crate::tool::path::resolve_file(wd, cwd));
+                workspace.retain(|root| *root != cwd && (read_only || paths_overlap(root, &cwd)));
+                workspace.insert(0, cwd);
+            }
+            let keys: Option<BTreeSet<_>> = workspace
+                .iter()
+                .map(|path| path.to_str().and_then(|s| RK::for_path(wd, s)))
+                .collect();
+            let Some(keys) = keys else {
+                fp.workspace.clear();
+                fp.effects.exclusivity = Ex::Exclusive;
+                return fp;
+            };
+            fp.workspace = workspace;
+            fp.effects.exclusivity = Ex::Concurrent;
+            if read_only {
+                fp.effects.effect_class = EffectClass::ReadOnly;
+                fp.effects.read_set.extend(keys);
+            } else {
+                fp.bash = true;
+                fp.effects.write_set.extend(keys);
+            }
             return fp;
         }
         if fp.effects.read_set.contains(&RK::WorkspaceTree) {
@@ -96,10 +115,14 @@ impl Footprint {
     /// bump the global epoch instead.
     fn write_invalidation_paths(&self) -> Option<Vec<PathBuf>> {
         let ef = &self.effects;
-        if ef.barrier || ef.exclusivity == Ex::Exclusive || ef.write_set.is_empty() {
+        if self.globally_exclusive() {
             return None;
         }
-        let mut paths = Vec::with_capacity(ef.write_set.len() + 1);
+        let mut paths = if ef.exclusivity == Ex::Exclusive {
+            self.workspace.clone()
+        } else {
+            self.workspace.first().cloned().into_iter().collect()
+        };
         for rk in &ef.write_set {
             match rk {
                 RK::Path(pr) => {
@@ -111,19 +134,14 @@ impl Footprint {
                 RK::WorkspaceTree | RK::Uri(_) => return None,
             }
         }
-        if let Some(wd) = &self.workdir
-            && !paths.iter().any(|existing| existing == wd)
-        {
-            paths.push(wd.clone());
-        }
         Some(paths)
     }
 
     fn append_watch_paths(&self, out: &mut Vec<PathBuf>) {
-        if let Some(wd) = &self.workdir
-            && !out.iter().any(|existing| existing == wd)
-        {
-            out.push(wd.clone());
+        for path in &self.workspace {
+            if !out.contains(path) {
+                out.push(path.clone());
+            }
         }
         collect_effects_paths(&self.effects, out);
         if let Some(RK::Path(pr)) = &self.search_root {
@@ -136,28 +154,61 @@ impl Footprint {
 
     fn is_writer(&self) -> bool {
         let ef = &self.effects;
-        ef.barrier || ef.exclusivity == Ex::Exclusive || !ef.write_set.is_empty()
+        ef.is_global_barrier() || ef.exclusivity == Ex::Exclusive || !ef.write_set.is_empty()
     }
 
     fn is_empty(&self) -> bool {
         let ef = &self.effects;
         ef.read_set.is_empty()
             && ef.write_set.is_empty()
-            && !ef.barrier
+            && !ef.is_global_barrier()
             && ef.exclusivity == Ex::Concurrent
     }
 
+    fn globally_exclusive(&self) -> bool {
+        self.effects.is_global_barrier()
+            || (self.effects.exclusivity == Ex::Exclusive && self.workspace.is_empty())
+    }
+
+    fn excludes_in_workspace(&self, other: &Self) -> bool {
+        self.effects.exclusivity == Ex::Exclusive
+            && self.effects.exclusivity_applies_to(&other.effects)
+            && self.workspace.iter().any(|root| {
+                other.workspace.iter().any(|path| paths_overlap(root, path))
+                    || other
+                        .effects
+                        .read_set
+                        .iter()
+                        .chain(&other.effects.write_set)
+                        .any(|key| match key {
+                            RK::Path(path) => paths_overlap(root, path.path()),
+                            RK::WorkspaceTree => match &other.search_root {
+                                Some(RK::Path(path)) => paths_overlap(root, path.path()),
+                                _ => true,
+                            },
+                            RK::Uri(_) => false,
+                        })
+            })
+    }
+
     fn conflicts_with(&self, other: &Self) -> bool {
+        if self.globally_exclusive()
+            || other.globally_exclusive()
+            || self.excludes_in_workspace(other)
+            || other.excludes_in_workspace(self)
+        {
+            return true;
+        }
         let vs = |b: &Self, s: &Self, r: &RK| {
             let mut sc = s.effects.clone();
             sc.read_set.remove(&RK::WorkspaceTree);
             sc.read_set.insert(r.clone());
-            b.effects.conflicts_with(&sc)
+            b.effects.resource_conflicts_with(&sc)
         };
         match (self.bash, &other.search_root, other.bash, &self.search_root) {
             (true, Some(r), _, _) => vs(self, other, r),
             (_, _, true, Some(r)) => vs(other, self, r),
-            _ => self.effects.conflicts_with(&other.effects),
+            _ => self.effects.resource_conflicts_with(&other.effects),
         }
     }
 }
@@ -244,6 +295,7 @@ impl State {
 }
 
 pub(super) struct ToolReservation {
+    registry: &'static ToolReservationRegistry,
     active: Arc<Active>,
     parent: Option<Arc<Self>>,
 }
@@ -265,40 +317,44 @@ impl ToolReservation {
 
 impl Drop for ToolReservation {
     fn drop(&mut self) {
+        let registry = self.registry;
         let to_wake = {
-            let mut st = lock(&WORKSPACE.state);
+            let mut st = lock(&registry.state);
             let mut global_bumped = false;
             let mut scoped_paths: Vec<PathBuf> = Vec::new();
             if self.active.writer {
-                WORKSPACE.active_writers.fetch_sub(1, Ordering::AcqRel);
+                registry.active_writers.fetch_sub(1, Ordering::AcqRel);
                 st.writers.remove(&self.active.id);
+            } else {
+                st.readers.remove(&self.active.id);
+            }
+            let fp = &self.active.footprint;
+            if self.active.writer && (!fp.effects.is_network_only() || fp.globally_exclusive()) {
                 st.next_write_epoch = st.next_write_epoch.wrapping_add(1);
                 let ep = st.next_write_epoch;
-                WORKSPACE.latest_write_seq.store(ep, Ordering::Release);
-                if let Some(paths) = self.active.footprint.write_invalidation_paths() {
+                registry.latest_write_seq.store(ep, Ordering::Release);
+                if let Some(paths) = fp.write_invalidation_paths() {
                     let new_keys = paths
                         .iter()
                         .filter(|p| !st.workdir_epochs.contains_key(p.as_path()))
                         .count();
                     if st.workdir_epochs.len().saturating_add(new_keys) > 256 {
                         st.workdir_epochs.clear();
-                        WORKSPACE.global_epoch.fetch_add(1, Ordering::AcqRel);
+                        registry.global_epoch.fetch_add(1, Ordering::AcqRel);
                         global_bumped = true;
                     } else {
                         for p in &paths {
                             st.workdir_epochs.insert(p.clone(), ep);
                         }
-                        WORKSPACE.has_scoped_writes.store(true, Ordering::Release);
+                        registry.has_scoped_writes.store(true, Ordering::Release);
                         scoped_paths = paths;
                     }
                 } else {
-                    WORKSPACE.global_epoch.fetch_add(1, Ordering::AcqRel);
+                    registry.global_epoch.fetch_add(1, Ordering::AcqRel);
                     global_bumped = true;
                 }
-            } else {
-                st.readers.remove(&self.active.id);
             }
-            if WORKSPACE.active_waiters.load(Ordering::Acquire) == 0 {
+            if registry.active_waiters.load(Ordering::Acquire) == 0 {
                 Vec::new()
             } else {
                 let mut wake = Vec::new();
@@ -322,14 +378,16 @@ impl Drop for ToolReservation {
     }
 }
 
-#[derive(Default)]
-struct Waiting(Option<u64>);
+struct Waiting {
+    id: Option<u64>,
+    registry: &'static ToolReservationRegistry,
+}
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if let Some(id) = self.0
-            && lock(&WORKSPACE.state).blocked.remove(&id).is_some()
+        if let Some(id) = self.id
+            && lock(&self.registry.state).blocked.remove(&id).is_some()
         {
-            WORKSPACE.active_waiters.fetch_sub(1, Ordering::AcqRel);
+            self.registry.active_waiters.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -357,13 +415,17 @@ impl ToolReservationRegistry {
     }
 
     pub(super) async fn reserve(
-        &self,
+        &'static self,
         cancel: &CancellationToken,
         classify: impl Fn() -> Footprint,
         parent: Option<Arc<ToolReservation>>,
         epoch: Option<(&[PathBuf], WorkspaceEpoch)>,
     ) -> Result<Reservation, ToolError> {
-        let (mut waiting, pid) = (Waiting::default(), parent.as_ref().map(|p| p.active.id));
+        let mut waiting = Waiting {
+            id: None,
+            registry: self,
+        };
+        let pid = parent.as_ref().map(|p| p.active.id);
         // Lock-free fast path for tools with no workspace effects when no epoch check fails.
         let mut precomputed = Some(classify());
         if let Some(fp) = &precomputed
@@ -388,7 +450,7 @@ impl ToolReservationRegistry {
             woken.as_mut().enable();
             {
                 let mut st = lock(&self.state);
-                if let Some(id) = waiting.0.take()
+                if let Some(id) = waiting.id.take()
                     && st.blocked.remove(&id).is_some()
                 {
                     self.active_waiters.fetch_sub(1, Ordering::AcqRel);
@@ -453,6 +515,7 @@ impl ToolReservationRegistry {
                         st.readers.insert(active.id, active.clone());
                     }
                     return Ok(Reservation::Held(Some(Arc::new(ToolReservation {
+                        registry: self,
                         active,
                         parent,
                     }))));
@@ -475,7 +538,7 @@ impl ToolReservationRegistry {
                     },
                 );
                 self.active_waiters.fetch_add(1, Ordering::AcqRel);
-                waiting.0 = Some(id);
+                waiting.id = Some(id);
             }
             tokio::select! { biased; () = cancel.cancelled() => return Err(ToolError::Cancelled), () = woken => {} }
         }
@@ -486,8 +549,219 @@ impl ToolReservationRegistry {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::tool::effects::EffectClass;
+    use crate::tool::ToolPermission;
+    use futures::FutureExt as _;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn shell_readers_can_hold_the_same_workspace_without_invalidating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        let bash = |command| {
+            Footprint::new(
+                ToolCallEffects::for_permission(ToolPermission::Command),
+                "bash",
+                &json!({"command": command}),
+                wd,
+                &[],
+            )
+        };
+        static REGISTRY: LazyLock<ToolReservationRegistry> = LazyLock::new(Default::default);
+        let cancel = CancellationToken::new();
+        let paths = [normalize_epoch_path(wd)];
+        let before = REGISTRY.epoch_for_paths(&paths);
+        let network = REGISTRY
+            .reserve(
+                &cancel,
+                || {
+                    Footprint::new(
+                        ToolCallEffects::for_permission(ToolPermission::Mcp),
+                        "mcp",
+                        &Value::Null,
+                        wd,
+                        &[],
+                    )
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut readers = Vec::new();
+        for command in ["ls -la", "cat README.md | head -n 5"] {
+            let Reservation::Held(Some(res)) = REGISTRY
+                .reserve(&cancel, || bash(command), None, None)
+                .now_or_never()
+                .expect("a reader must be ready while another reader holds the workspace")
+                .unwrap()
+            else {
+                panic!("expected a read reservation");
+            };
+            assert!(!res.active.writer);
+            assert!(!res.active.footprint.bash);
+            assert_eq!(
+                res.active.footprint.effects.effect_class,
+                EffectClass::ReadOnly
+            );
+            readers.push(res);
+        }
+        let writer = || bash("echo new > README.md");
+        let path_write = Footprint::new(
+            ToolCallEffects::new(EffectClass::WorkspaceWrite, Ex::Concurrent).with_path(
+                wd,
+                Some("README.md"),
+                false,
+                true,
+            ),
+            "write",
+            &Value::Null,
+            wd,
+            &[],
+        );
+        assert!(writer().conflicts_with(&path_write));
+        assert!(
+            REGISTRY
+                .reserve(&cancel, writer, None, None)
+                .now_or_never()
+                .is_none()
+        );
+        drop(readers);
+        drop(network);
+        assert_eq!(REGISTRY.epoch_for_paths(&paths), before);
+    }
+
+    #[test]
+    fn explicit_shell_write_cwd_locks_only_overlapping_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let subdir = b.join("subdir");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+        let roots = [a.clone(), b.clone()];
+        let bash = Footprint::new(
+            ToolCallEffects::for_permission(ToolPermission::Command),
+            "bash",
+            &json!({"command": "touch file", "cwd": subdir}),
+            &a,
+            &roots,
+        );
+        let paths = bash.write_invalidation_paths().unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&normalize_epoch_path(&b)));
+        assert!(paths.contains(&normalize_epoch_path(&subdir)));
+        for (wd, expected) in [(&a, false), (&b, true)] {
+            let read = Footprint::new(
+                ToolCallEffects::read_only().with_path(wd, Some("sibling.txt"), true, false),
+                "read",
+                &Value::Null,
+                wd,
+                &[],
+            );
+            assert_eq!(bash.conflicts_with(&read), expected);
+        }
+    }
+
+    #[test]
+    fn workspace_and_network_exclusivity_leave_unrelated_reservations_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        for wd in [&a, &b] {
+            std::fs::create_dir(wd).unwrap();
+        }
+        let unreported = |perm, wd: &Path| {
+            Footprint::new(
+                ToolCallEffects::for_permission(perm),
+                "custom",
+                &Value::Null,
+                wd,
+                &[],
+            )
+        };
+        let mcp = unreported(ToolPermission::Mcp, &a);
+        let process = unreported(ToolPermission::Tool, &a);
+        let check = |left: &Footprint, right: &Footprint, expected| {
+            assert_eq!(left.conflicts_with(right), expected);
+            assert_eq!(right.conflicts_with(left), expected);
+        };
+        for wd in [&a, &b] {
+            for (tool, input, effects) in
+                [
+                    (
+                        "read",
+                        Value::Null,
+                        ToolCallEffects::read_only().with_path(wd, Some("file"), true, false),
+                    ),
+                    (
+                        "write",
+                        Value::Null,
+                        ToolCallEffects::new(EffectClass::WorkspaceWrite, Ex::Concurrent)
+                            .with_path(wd, Some("file"), false, true),
+                    ),
+                    (
+                        "bash",
+                        json!({"command": "ls"}),
+                        ToolCallEffects::for_permission(ToolPermission::Command),
+                    ),
+                    (
+                        "bash",
+                        json!({"command": "touch file"}),
+                        ToolCallEffects::for_permission(ToolPermission::Command),
+                    ),
+                    (
+                        "custom",
+                        Value::Null,
+                        ToolCallEffects::new(EffectClass::WorkspaceWrite, Ex::Exclusive),
+                    ),
+                ]
+            {
+                let local = Footprint::new(effects, tool, &input, wd, &[]);
+                check(&mcp, &local, false);
+                check(&process, &local, wd == &a);
+            }
+        }
+        let read_in_a = ToolCallEffects::read_only().with_path(&a, Some("file"), true, false);
+        check(
+            &process,
+            &Footprint::new(read_in_a, "read", &Value::Null, &b, &[]),
+            true,
+        );
+        check(
+            &process,
+            &Footprint::new(
+                ToolCallEffects::read_only(),
+                "read",
+                &Value::Null,
+                &b,
+                std::slice::from_ref(&a),
+            ),
+            true,
+        );
+        check(&mcp, &unreported(ToolPermission::Mcp, &a), true);
+        check(&mcp, &unreported(ToolPermission::Mcp, &b), false);
+        assert_eq!(
+            process.write_invalidation_paths(),
+            Some(vec![normalize_epoch_path(&a)])
+        );
+
+        let mut barrier = ToolCallEffects::read_only();
+        barrier.barrier = true;
+        for effects in [
+            barrier,
+            ToolCallEffects::for_permission(ToolPermission::Task),
+            ToolCallEffects::new(EffectClass::Irreversible, Ex::Concurrent),
+        ] {
+            let fp = Footprint::new(effects, "bash", &json!({"command": "ls"}), &b, &[]);
+            check(&fp, &mcp, true);
+            check(&fp, &process, true);
+        }
+        check(
+            &Footprint::from(ToolCallEffects::for_permission(ToolPermission::Command)),
+            &mcp,
+            true,
+        );
+    }
 
     #[tokio::test]
     async fn cross_cwd_shared_target_write_invalidates_other_cwd_epoch() {

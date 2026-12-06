@@ -1,10 +1,10 @@
 //! Tier 2 stress benchmark: whole-process `hya server run` E2E HTTP/SSE/projection stress
-//! against a lock-free, TCP_NODELAY, paced loopback OpenAI SSE server.
+//! against a TCP_NODELAY, paced loopback OpenAI SSE server.
 //!
 //! Measures:
 //!   - Root ultrafast stream (5,000 tok/s) + parallel builtin `read` tool bursts (100+ calls/s)
 //!   - 200+ concurrent child sessions (subagent storm) streaming + tool calls
-//!   - Foreground SSE (`?includeDescendants=true`) + global SSE latency & lag/resyncs
+//!   - Foreground session SSE + global SSE latency & lag/resyncs
 //!   - Concurrent HTTP projection serving (`GET /v2/sessions/{id}/messages`, `GET /v2/sessions`)
 //!   - Interactive action latency (`PATCH /v2/sessions/{id}`) under full load
 //!   - Peak backend RSS, WAL bytes, and backlog drain
@@ -13,18 +13,21 @@
 //!   CARGO_PROFILE_RELEASE_OPT_LEVEL=2 CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 \
 //!     cargo run --release -p hya-e2e --example bench_e2e_server -- --hya-bin target/release/hya --json
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
 use hya_e2e::{BackendProcess, BackendSpec, default_backend_bin};
 use serde_json::{Value, json};
+use sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 type BoxResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -40,6 +43,9 @@ struct Config {
     child_tools_per_round: usize,
     timeout_secs: u64,
     json_out: bool,
+    profile: Profile,
+    tokens_per_frame: Option<usize>,
+    child_stream_secs: Option<usize>,
 }
 
 impl Default for Config {
@@ -54,9 +60,67 @@ impl Default for Config {
             child_tools_per_round: 2,
             timeout_secs: 55,
             json_out: false,
+            profile: Profile::Storm,
+            tokens_per_frame: None,
+            child_stream_secs: None,
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profile {
+    Storm,
+    Frames,
+    Read,
+    Bash,
+    Mcp,
+}
+
+impl Profile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Storm => "storm",
+            Self::Frames => "frames",
+            Self::Read => "read",
+            Self::Bash => "bash",
+            Self::Mcp => "mcp",
+        }
+    }
+
+    fn tool(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Frames => None,
+            Self::Storm | Self::Read => Some(("read", r#"{"path":"fixture.txt"}"#)),
+            Self::Bash => Some(("bash", r#"{"command":"echo ok"}"#)),
+            Self::Mcp => Some(("mcp__bench__ping", "{}")),
+        }
+    }
+
+    fn tool_only(self) -> bool {
+        matches!(self, Self::Read | Self::Bash | Self::Mcp)
+    }
+}
+
+const TOOL_SESSIONS: usize = 16;
+const MCP_FIXTURE: &str = r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    match req["method"]:
+        case "initialize":
+            result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "bench", "version": "1"}}
+        case "tools/list":
+            result = {"tools": [{"name": "ping", "description": "Benchmark ping",
+                                 "inputSchema": {"type": "object"}}]}
+        case "tools/call":
+            result = {"content": [{"type": "text", "text": "ok"}], "isError": False}
+        case _:
+            result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+"#;
 
 fn parse_args() -> BoxResult<Config> {
     let mut cfg = Config::default();
@@ -79,10 +143,31 @@ fn parse_args() -> BoxResult<Config> {
             "--root-tools" => cfg.root_tools_per_round = next_str(&mut i, flag)?.parse()?,
             "--child-tools" => cfg.child_tools_per_round = next_str(&mut i, flag)?.parse()?,
             "--timeout-secs" => cfg.timeout_secs = next_str(&mut i, flag)?.parse()?,
+            "--tokens-per-frame" => cfg.tokens_per_frame = Some(next_str(&mut i, flag)?.parse()?),
+            "--child-stream-secs" => cfg.child_stream_secs = Some(next_str(&mut i, flag)?.parse()?),
+            "--profile" => {
+                let name = next_str(&mut i, flag)?;
+                cfg.profile = [
+                    Profile::Storm,
+                    Profile::Frames,
+                    Profile::Read,
+                    Profile::Bash,
+                    Profile::Mcp,
+                ]
+                .into_iter()
+                .find(|p| p.name() == name)
+                .ok_or_else(|| {
+                    format!("unknown profile: {name} (use storm, frames, read, bash, or mcp)")
+                })?;
+            }
             "--json" => cfg.json_out = true,
             other => return Err(format!("unknown flag: {other}").into()),
         }
         i += 1;
+    }
+    if cfg.tokens_per_frame == Some(0) || cfg.child_stream_secs == Some(0) || cfg.duration_secs == 0
+    {
+        return Err("frame size, child stream duration, and run duration must be positive".into());
     }
     Ok(cfg)
 }
@@ -179,13 +264,14 @@ fn parse_markers(text: &str) -> Vec<u64> {
     out
 }
 
-/// Lock-free, TCP_NODELAY, paced OpenAI `/v1/chat/completions` SSE mock server.
+/// TCP_NODELAY, paced OpenAI `/v1/chat/completions` SSE mock server.
 struct FastMockLlm {
     base_url: String,
     emitted_tokens: Arc<AtomicU64>,
     emitted_tool_calls: Arc<AtomicU64>,
     observed_tool_results: Arc<AtomicU64>,
     requests_served: Arc<AtomicU64>,
+    load: Arc<MockLoad>,
     join: tokio::task::JoinHandle<()>,
 }
 
@@ -195,9 +281,42 @@ impl Drop for FastMockLlm {
     }
 }
 
+#[derive(Default)]
+struct MockLoad {
+    emitted_text_frames: AtomicU64,
+    active_descendant_streams: std::sync::Mutex<HashMap<String, usize>>,
+    peak_active_descendant_streams: AtomicU64,
+    text_stream_ns: AtomicU64,
+}
+
+struct ActiveDescendant<'a> {
+    load: &'a MockLoad,
+    prompt: &'a str,
+}
+
+#[allow(clippy::expect_used)] // A live guard owns a count for its prompt.
+impl Drop for ActiveDescendant<'_> {
+    fn drop(&mut self) {
+        let mut streams = self
+            .load
+            .active_descendant_streams
+            .lock()
+            .expect("descendant stream tracker poisoned");
+        let count = streams
+            .get_mut(self.prompt)
+            .expect("active descendant missing");
+        *count -= 1;
+        if *count == 0 {
+            streams.remove(self.prompt);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct MockLlmConfig {
     epoch: Instant,
+    profile: Profile,
+    tokens_per_frame: Option<usize>,
     root_tps: u64,
     root_tokens_per_round: usize,
     root_tools_per_round: usize,
@@ -215,6 +334,8 @@ impl FastMockLlm {
         let observed_tool_results = Arc::new(AtomicU64::new(0));
         let requests_served = Arc::new(AtomicU64::new(0));
 
+        let load = Arc::new(MockLoad::default());
+        let mock_load = Arc::clone(&load);
         let et = Arc::clone(&emitted_tokens);
         let etc = Arc::clone(&emitted_tool_calls);
         let otr = Arc::clone(&observed_tool_results);
@@ -231,8 +352,9 @@ impl FastMockLlm {
                 let etc = Arc::clone(&etc);
                 let otr = Arc::clone(&otr);
                 let rs = Arc::clone(&rs);
+                let load = Arc::clone(&mock_load);
                 tokio::spawn(async move {
-                    let _ = handle_conn(socket, cfg, et, etc, otr, rs).await;
+                    let _ = handle_conn(socket, cfg, et, etc, otr, rs, load).await;
                 });
             }
         });
@@ -243,6 +365,7 @@ impl FastMockLlm {
             emitted_tool_calls,
             observed_tool_results,
             requests_served,
+            load,
             join,
         })
     }
@@ -256,6 +379,7 @@ async fn write_chunk(socket: &mut tokio::net::TcpStream, payload: &[u8]) -> std:
     Ok(())
 }
 
+#[allow(clippy::expect_used)] // A poisoned tracker invalidates the benchmark.
 async fn handle_conn(
     socket: tokio::net::TcpStream,
     cfg: MockLlmConfig,
@@ -263,6 +387,7 @@ async fn handle_conn(
     emitted_tool_calls: Arc<AtomicU64>,
     observed_tool_results: Arc<AtomicU64>,
     requests_served: Arc<AtomicU64>,
+    load: Arc<MockLoad>,
 ) -> BoxResult<()> {
     let mut reader = BufReader::new(socket);
     loop {
@@ -307,16 +432,14 @@ async fn handle_conn(
             .and_then(|ms| ms.last())
             .is_some_and(|m| m["role"] == "tool");
         let tool_results_in_req = messages.map_or(0u64, |ms| {
-            ms.iter().filter(|m| m["role"] == "tool").count() as u64
+            ms.iter().rev().take_while(|m| m["role"] == "tool").count() as u64
         });
-        let is_root = messages.is_some_and(|ms| {
-            ms.iter().any(|m| {
-                m["role"] == "user"
-                    && m["content"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("BENCH_ROOT"))
-            })
-        });
+        let prompt = messages
+            .into_iter()
+            .flatten()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .find(|text| text.starts_with("BENCH_ROOT ") || text.starts_with("BENCH_CHILD "));
 
         let stream = reader.get_mut();
         let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
@@ -325,7 +448,7 @@ async fn handle_conn(
         );
         stream.write_all(head.as_bytes()).await?;
 
-        if is_title {
+        let Some(prompt) = prompt.filter(|_| !is_title) else {
             let chunk = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Bench\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
             write_chunk(stream, chunk.as_bytes()).await?;
             stream.write_all(b"0\r\n\r\n").await?;
@@ -334,7 +457,8 @@ async fn handle_conn(
                 return Ok(());
             }
             continue;
-        }
+        };
+        let is_root = prompt.starts_with("BENCH_ROOT ");
 
         requests_served.fetch_add(1, Ordering::Relaxed);
 
@@ -354,7 +478,21 @@ async fn handle_conn(
             continue;
         }
 
-        let (tps, total_tokens, tool_count) = if is_root {
+        let _descendant = (!is_root).then(|| {
+            let mut streams = load
+                .active_descendant_streams
+                .lock()
+                .expect("descendant stream tracker poisoned");
+            *streams.entry(prompt.to_owned()).or_default() += 1;
+            load.peak_active_descendant_streams
+                .fetch_max(streams.len() as u64, Ordering::Relaxed);
+            ActiveDescendant {
+                load: &load,
+                prompt,
+            }
+        });
+
+        let (tps, total_tokens, tool_count) = if is_root || cfg.profile.tool_only() {
             (
                 cfg.root_tps.max(1),
                 cfg.root_tokens_per_round,
@@ -371,8 +509,8 @@ async fn handle_conn(
         let role_chunk = b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
         write_chunk(stream, role_chunk).await?;
 
-        // Pace in ~2ms frames to achieve accurate high TPS without excessive syscall overhead.
-        let chunk_tokens = ((tps / 500).max(1) as usize).min(total_tokens.max(1));
+        // Absolute deadlines keep timer wakeup jitter from accumulating at 200 µs per frame.
+        let chunk_tokens = cfg.tokens_per_frame.unwrap_or((tps / 500).max(1) as usize);
         let tick_ns = (chunk_tokens as u128 * 1_000_000_000u128) / (tps as u128);
         let start = Instant::now();
         let mut sent = 0usize;
@@ -391,11 +529,23 @@ async fn handle_conn(
             );
             write_chunk(stream, line.as_bytes()).await?;
             emitted_tokens.fetch_add(n_tok as u64, Ordering::Relaxed);
+            load.emitted_text_frames.fetch_add(1, Ordering::Relaxed);
             sent += n_tok;
             tick_idx += 1;
         }
 
-        if tool_count > 0 {
+        if cfg.profile == Profile::Frames {
+            // Include the last frame's scheduled slot in the producer interval.
+            let nominal_ns = (total_tokens as u128 * 1_000_000_000 / u128::from(tps)) as u64;
+            load.text_stream_ns.store(
+                (start.elapsed().as_nanos() as u64).max(nominal_ns),
+                Ordering::Relaxed,
+            );
+        }
+
+        if tool_count > 0
+            && let Some((tool_name, arguments)) = cfg.profile.tool()
+        {
             let mut tc_buf = String::with_capacity(tool_count * 260);
             for idx in 0..tool_count {
                 let d1 = json!({
@@ -405,7 +555,7 @@ async fn handle_conn(
                                 "index": idx,
                                 "id": format!("call_{idx}"),
                                 "type": "function",
-                                "function": { "name": "read", "arguments": "" }
+                                "function": { "name": tool_name, "arguments": "" }
                             }]
                         },
                         "finish_reason": Value::Null
@@ -416,17 +566,17 @@ async fn handle_conn(
                         "delta": {
                             "tool_calls": [{
                                 "index": idx,
-                                "function": { "arguments": "{\"path\":\"fixture.txt\"}" }
+                                "function": { "arguments": arguments }
                             }]
                         },
                         "finish_reason": Value::Null
                     }]
                 });
                 tc_buf.push_str(&format!("data: {d1}\n\ndata: {d2}\n\n"));
-                emitted_tool_calls.fetch_add(1, Ordering::Relaxed);
             }
             tc_buf.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
             write_chunk(stream, tc_buf.as_bytes()).await?;
+            emitted_tool_calls.fetch_add(tool_count as u64, Ordering::Relaxed);
         } else {
             let end = b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
             write_chunk(stream, end).await?;
@@ -474,6 +624,8 @@ async fn create_session(
 enum TurnOutcome {
     Finished,
     Failed,
+    Overloaded,
+    Rejected,
     Cancelled,
     Error,
 }
@@ -497,7 +649,7 @@ async fn submit_and_wait_turn(
     let status = resp.status();
     if status.as_u16() == 429 {
         http_429.fetch_add(1, Ordering::Relaxed);
-        return TurnOutcome::Error;
+        return TurnOutcome::Rejected;
     }
     if status.is_server_error() {
         http_5xx.fetch_add(1, Ordering::Relaxed);
@@ -535,6 +687,9 @@ async fn submit_and_wait_turn(
     };
     match wait_body["state"].as_str() {
         Some("TURN_STATE_FINISHED") => TurnOutcome::Finished,
+        Some("TURN_STATE_FAILED") if wait_body["errorCode"] == "overloaded" => {
+            TurnOutcome::Overloaded
+        }
         Some("TURN_STATE_FAILED") => TurnOutcome::Failed,
         Some("TURN_STATE_CANCELLED") => TurnOutcome::Cancelled,
         _ => TurnOutcome::Error,
@@ -557,21 +712,26 @@ async fn run_sse_subscriber(
     resyncs: Arc<AtomicU64>,
     received_tokens: Arc<AtomicU64>,
     root_received_tokens: Arc<AtomicU64>,
-) {
-    let Ok(resp) = http.get(&url).send().await else {
-        return;
-    };
+    ready: oneshot::Sender<()>,
+) -> BoxResult<()> {
+    let resp = http.get(&url).send().await?.error_for_status()?;
+    let _ = ready.send(());
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
+    let mut stopping_since = None;
     let mut local = Vec::with_capacity(8192);
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed)
+            && stopping_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(1)
+        {
             break;
         }
         let next = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
         let chunk = match next {
             Ok(Some(Ok(bytes))) => bytes,
-            Ok(Some(Err(_))) | Ok(None) => break,
+            Ok(Some(Err(err))) => return Err(err.into()),
+            Ok(None) => return Err("SSE stream closed during the run".into()),
+            Err(_) if stop.load(Ordering::Relaxed) => break,
             Err(_) => continue,
         };
         buf.push_str(&String::from_utf8_lossy(&chunk));
@@ -618,30 +778,166 @@ async fn run_sse_subscriber(
         }
     }
     latencies.lock().await.extend(local);
+    Ok(())
+}
+
+#[derive(Default)]
+struct TurnCounts {
+    finished: u64,
+    descendants_finished: u64,
+    failed: u64,
+    cancelled: u64,
+    errors: u64,
+    overloaded: u64,
+    descendants_overloaded: u64,
+}
+
+impl TurnCounts {
+    fn record(&mut self, outcome: &TurnOutcome, descendant: bool) {
+        match outcome {
+            TurnOutcome::Finished if descendant => self.descendants_finished += 1,
+            TurnOutcome::Finished => self.finished += 1,
+            TurnOutcome::Cancelled => self.cancelled += 1,
+            TurnOutcome::Failed | TurnOutcome::Overloaded => self.failed += 1,
+            TurnOutcome::Rejected | TurnOutcome::Error => {}
+        }
+        if !matches!(outcome, TurnOutcome::Finished) {
+            self.errors += 1;
+        }
+        if matches!(outcome, TurnOutcome::Overloaded | TurnOutcome::Rejected) {
+            self.overloaded += 1;
+            self.descendants_overloaded += u64::from(descendant);
+        }
+    }
+}
+
+struct ToolCompletions {
+    requests: HashMap<String, i64>,
+    latencies: Vec<u64>,
+    per_second: Vec<u64>,
+    errors: u64,
+    overloaded: u64,
+    first_error: Option<String>,
+}
+
+impl ToolCompletions {
+    fn new(seconds: usize) -> Self {
+        Self {
+            requests: HashMap::new(),
+            latencies: Vec::new(),
+            per_second: vec![0; seconds],
+            errors: 0,
+            overloaded: 0,
+            first_error: None,
+        }
+    }
+
+    fn record(
+        &mut self,
+        payload: &str,
+        ts: i64,
+        observed: Duration,
+        start_ms: i64,
+    ) -> BoxResult<()> {
+        let event: Value = serde_json::from_str(payload)?;
+        match event["type"].as_str() {
+            Some("tool_call_requested") => {
+                let part = event["part"]
+                    .as_str()
+                    .ok_or("tool request without a part")?;
+                self.requests.insert(part.to_owned(), ts);
+            }
+            Some("tool_result") => {
+                let part = event["part"].as_str().ok_or("tool result without a part")?;
+                let requested = self
+                    .requests
+                    .remove(part)
+                    .ok_or("tool result without a request")?;
+                let observed_us = observed.as_micros() as i64;
+                self.latencies
+                    .push((observed_us + (start_ms - requested) * 1_000).max(0) as u64);
+                if let Some(count) = self.per_second.get_mut(observed.as_secs() as usize) {
+                    *count += 1;
+                }
+            }
+            Some("tool_error") => {
+                let part = event["part"].as_str().ok_or("tool error without a part")?;
+                self.requests.remove(part);
+                self.errors += 1;
+                if self.first_error.is_none() {
+                    self.first_error = event["message_text"].as_str().map(str::to_owned);
+                }
+                self.overloaded += u64::from(
+                    event.pointer("/value/error/type").and_then(Value::as_str)
+                        == Some("overloaded"),
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn into_json(self, elapsed_secs: f64) -> Value {
+        let completed = self.latencies.len();
+        json!({
+            "durable_completions": completed,
+            "elapsed_secs_including_drain": round3(elapsed_secs),
+            "durable_completions_per_sec": round3(completed as f64 / elapsed_secs.max(0.001)),
+            "durable_completions_by_load_second": self.per_second,
+            "min_durable_completions_per_load_second": self.per_second.iter().min(),
+            "durable_tool_errors": self.errors,
+            "first_tool_error": self.first_error,
+            "overloaded_tool_errors": self.overloaded,
+            "requests_without_terminal_result": self.requests.len(),
+            "request_to_durable_observation_latency": LatencyStats::from_micros(self.latencies).to_json(),
+        })
+    }
 }
 
 #[tokio::main]
 async fn main() -> BoxResult<()> {
     let cfg = parse_args()?;
     let epoch = Instant::now();
-
+    let duration = Duration::from_secs(cfg.duration_secs);
+    let root_tokens = match cfg.profile {
+        Profile::Frames => usize::try_from(
+            cfg.tps
+                .max(1)
+                .checked_mul(cfg.duration_secs)
+                .ok_or("frame workload token count overflow")?,
+        )?,
+        Profile::Storm => 1_250,
+        _ => 0,
+    };
+    let child_tokens = match cfg.child_stream_secs {
+        Some(secs) => usize::try_from(cfg.subagent_tps.max(1))?
+            .checked_mul(secs)
+            .ok_or("child workload token count overflow")?,
+        None => 120,
+    };
     let mock = FastMockLlm::start(MockLlmConfig {
         epoch,
         root_tps: cfg.tps,
-        root_tokens_per_round: 1_250,
+        profile: cfg.profile,
+        tokens_per_frame: cfg.tokens_per_frame,
+        root_tokens_per_round: root_tokens,
         root_tools_per_round: cfg.root_tools_per_round,
         child_tps: cfg.subagent_tps,
-        child_tokens_per_round: 120,
+        child_tokens_per_round: child_tokens,
         child_tools_per_round: cfg.child_tools_per_round,
     })
     .await?;
 
     let mut backend = BackendProcess::headless(&BackendSpec {
-        binary: cfg.hya_bin.clone(),
+        binary: cfg.hya_bin.canonicalize()?,
         fake_base_url: mock.base_url.clone(),
         global_args: vec!["--bare".into(), "--yolo".into()],
         serve_args: Vec::new(),
-        env: Vec::new(),
+        env: if cfg.profile == Profile::Mcp {
+            vec![("HYA_DEFER_SIDEPLANES".into(), "0".into())]
+        } else {
+            Vec::new()
+        },
     })?;
 
     // Write fixture file for builtin `read` tool; use production CPU-scaled StreamGovernorPolicy defaults.
@@ -650,6 +946,19 @@ async fn main() -> BoxResult<()> {
         "benchmark fixture line 1\nbenchmark fixture line 2\n",
     )?;
 
+    if cfg.profile == Profile::Mcp {
+        let fixture = backend.root.join("project/bench_mcp.py");
+        std::fs::write(&fixture, MCP_FIXTURE)?;
+        let fixture = serde_json::to_string(&fixture.display().to_string())?;
+        let config = backend.root.join("config/hya/config.toml");
+        let contents = std::fs::read_to_string(&config)?;
+        std::fs::write(
+            config,
+            format!(
+                "{contents}\n[mcp.bench]\ncommand = [\"python3\", {fixture}]\nenabled = true\n"
+            ),
+        )?;
+    }
     backend.reopen()?;
     let base_url = backend.url.clone();
     let workdir = backend.root.join("project").display().to_string();
@@ -659,14 +968,34 @@ async fn main() -> BoxResult<()> {
     let http = reqwest::Client::builder()
         .pool_max_idle_per_host(512)
         .tcp_nodelay(true)
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(cfg.timeout_secs))
         .build()?;
 
-    // Create root + N child sessions up front so setup isn't conflated with active storm timing.
+    // Session setup is outside the measured window.
     let root_id = create_session(&http, &base_url, &workdir, None).await?;
-    let mut child_ids = Vec::with_capacity(cfg.subagents);
-    for _ in 0..cfg.subagents {
-        child_ids.push(create_session(&http, &base_url, &workdir, Some(&root_id)).await?);
+    let descendant_count = if cfg.profile == Profile::Storm {
+        cfg.subagents
+    } else {
+        0
+    };
+    let mut sessions = vec![(root_id.clone(), false)];
+    for _ in 0..descendant_count {
+        sessions.push((
+            create_session(&http, &base_url, &workdir, Some(&root_id)).await?,
+            true,
+        ));
+    }
+    if cfg.profile.tool_only() {
+        for idx in 1..TOOL_SESSIONS {
+            let dir = if cfg.profile == Profile::Mcp {
+                let dir = backend.root.join(format!("mcp-workspace-{idx}"));
+                std::fs::create_dir(&dir)?;
+                dir.display().to_string()
+            } else {
+                workdir.clone()
+            };
+            sessions.push((create_session(&http, &base_url, &dir, None).await?, false));
+        }
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -682,6 +1011,8 @@ async fn main() -> BoxResult<()> {
     let gl_root_received_tokens = Arc::new(AtomicU64::new(0));
 
     let sse_client = reqwest::Client::builder().tcp_nodelay(true).build()?;
+    let (fg_ready, fg_started) = oneshot::channel();
+    let (gl_ready, gl_started) = oneshot::channel();
     let fg_sse_task = tokio::spawn(run_sse_subscriber(
         sse_client.clone(),
         format!("{base_url}/v2/sessions/{root_id}/events/stream?includeDescendants=true"),
@@ -693,6 +1024,7 @@ async fn main() -> BoxResult<()> {
         Arc::clone(&fg_sse_resyncs),
         Arc::clone(&fg_received_tokens),
         Arc::clone(&fg_root_received_tokens),
+        fg_ready,
     ));
     let gl_sse_task = tokio::spawn(run_sse_subscriber(
         sse_client,
@@ -705,18 +1037,15 @@ async fn main() -> BoxResult<()> {
         Arc::clone(&gl_sse_resyncs),
         Arc::clone(&gl_received_tokens),
         Arc::clone(&gl_root_received_tokens),
+        gl_ready,
     ));
 
-    // Give SSE streams a brief moment to register before load starts.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    timeout(Duration::from_secs(5), fg_started).await??;
+    timeout(Duration::from_secs(5), gl_started).await??;
 
     let http_429 = Arc::new(AtomicU64::new(0));
     let http_5xx = Arc::new(AtomicU64::new(0));
-    let turn_errors = Arc::new(AtomicU64::new(0));
-    let turns_failed = Arc::new(AtomicU64::new(0));
-    let turns_cancelled = Arc::new(AtomicU64::new(0));
-    let root_turns = Arc::new(AtomicU64::new(0));
-    let child_turns = Arc::new(AtomicU64::new(0));
+    let counts = Arc::new(Mutex::new(TurnCounts::default()));
 
     // Concurrent projection & interactive HTTP probes (simulating TUI refreshes + user edits under storm).
     let proj_messages_lat = Arc::new(Mutex::new(Vec::<u64>::with_capacity(2048)));
@@ -740,12 +1069,13 @@ async fn main() -> BoxResult<()> {
             let mut i_lat = Vec::with_capacity(256);
             let mut interval = tokio::time::interval(Duration::from_millis(50));
             let mut tick = 0u64;
-            while !stop.load(Ordering::Relaxed) {
+            while !cfg.profile.tool_only() && !stop.load(Ordering::Relaxed) {
                 interval.tick().await;
                 tick += 1;
                 let t0 = Instant::now();
                 if let Ok(r) = http
                     .get(format!("{base_url}/v2/sessions/{root_id}/messages"))
+                    .timeout(Duration::from_secs(2))
                     .send()
                     .await
                 {
@@ -759,7 +1089,12 @@ async fn main() -> BoxResult<()> {
                 }
                 if tick.is_multiple_of(2) {
                     let t1 = Instant::now();
-                    if let Ok(r) = http.get(format!("{base_url}/v2/sessions")).send().await {
+                    if let Ok(r) = http
+                        .get(format!("{base_url}/v2/sessions"))
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                    {
                         if r.status().is_server_error() {
                             http_5xx.fetch_add(1, Ordering::Relaxed);
                         }
@@ -773,6 +1108,7 @@ async fn main() -> BoxResult<()> {
                     if let Ok(r) = http
                         .patch(format!("{base_url}/v2/sessions/{root_id}"))
                         .json(&json!({ "title": format!("bench-{tick}") }))
+                        .timeout(Duration::from_secs(2))
                         .send()
                         .await
                     {
@@ -791,141 +1127,147 @@ async fn main() -> BoxResult<()> {
         })
     };
 
-    // Resource sampler (backend RSS + WAL).
-    let peak_wal = Arc::new(AtomicU64::new(0));
-    let peak_rss_bits = Arc::new(AtomicU64::new(0));
-    let res_task = {
-        let stop = Arc::clone(&stop);
-        let db_path = db_path.clone();
-        let peak_wal = Arc::clone(&peak_wal);
-        let peak_rss_bits = Arc::clone(&peak_rss_bits);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(250));
-            while !stop.load(Ordering::Relaxed) {
-                interval.tick().await;
-                peak_wal.fetch_max(wal_bytes(&db_path), Ordering::Relaxed);
-                let (_rss, hwm) = read_pid_rss_mib(backend_pid);
-                peak_rss_bits.fetch_max((hwm * 1000.0) as u64, Ordering::Relaxed);
-            }
-        })
-    };
-
+    let db_options = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .read_only(true);
+    let mut db = SqliteConnection::connect_with(&db_options).await?;
+    let start_seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM event_log")
+        .fetch_one(&mut db)
+        .await?;
+    db.close().await?;
     let load_start = Instant::now();
-    let root_stop = Arc::new(AtomicBool::new(false));
+    let load_start_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
+    let (end_load, mut end_at) = oneshot::channel();
+    let peak_wal_path = db_path.clone();
+    let res_task = tokio::spawn(async move {
+        let mut db = SqliteConnection::connect_with(&db_options).await?;
+        let mut interval = tokio::time::interval(Duration::from_millis(50));
+        let mut seq = start_seq;
+        let mut tools = cfg
+            .profile
+            .tool_only()
+            .then(|| ToolCompletions::new(cfg.duration_secs as usize));
+        let mut last_progress = load_start;
+        let mut max_gap = Duration::ZERO;
+        let mut peak_wal = 0;
+        let mut peak_open_fds = None;
+        loop {
+            let end = tokio::select! {
+                biased;
+                end = &mut end_at => Some(end?),
+                _ = interval.tick() => None,
+            };
+            let next = if let Some(tools) = &mut tools {
+                let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+                    "SELECT seq, CAST(payload AS TEXT), ts FROM event_log WHERE seq > ? ORDER BY seq",
+                )
+                .bind(seq)
+                .fetch_all(&mut db)
+                .await?;
+                let observed = load_start.elapsed();
+                let next = rows.last().map_or(seq, |row| row.0);
+                for (_, payload, ts) in rows {
+                    tools.record(&payload, ts, observed, load_start_ms)?;
+                }
+                next
+            } else {
+                sqlx::query_scalar(
+                    "SELECT COALESCE(MAX(seq), ?) FROM event_log WHERE seq > ?
+                     AND json_extract(CAST(payload AS TEXT), '$.type') != 'session_titled'",
+                )
+                .bind(seq)
+                .bind(seq)
+                .fetch_one(&mut db)
+                .await?
+            };
+            let sampled_at = end.unwrap_or_else(Instant::now);
+            if next > seq || end.is_some() {
+                max_gap = max_gap.max(sampled_at.saturating_duration_since(last_progress));
+                last_progress = sampled_at;
+                seq = next;
+            }
+            peak_wal = peak_wal.max(wal_bytes(&peak_wal_path));
+            if let Ok(fds) = std::fs::read_dir(format!("/proc/{backend_pid}/fd")) {
+                peak_open_fds = peak_open_fds.max(Some(fds.count()));
+            }
+            if end.is_some() {
+                return Ok::<_, Box<dyn Error + Send + Sync>>((
+                    peak_wal,
+                    peak_open_fds,
+                    max_gap,
+                    tools,
+                ));
+            }
+        }
+    });
 
-    // Root turn driver (5,000 TPS + 40 parallel `read` calls per round).
-    let root_task = {
+    let mut turns = JoinSet::new();
+    for (session, descendant) in sessions {
         let http = http.clone();
         let base_url = base_url.clone();
-        let root_id = root_id.clone();
-        let root_stop = Arc::clone(&root_stop);
         let http_429 = Arc::clone(&http_429);
         let http_5xx = Arc::clone(&http_5xx);
-        let turn_errors = Arc::clone(&turn_errors);
-        let turns_failed = Arc::clone(&turns_failed);
-        let turns_cancelled = Arc::clone(&turns_cancelled);
-        let root_turns = Arc::clone(&root_turns);
-        tokio::spawn(async move {
-            let mut n = 0u64;
-            while !root_stop.load(Ordering::Relaxed) {
-                n += 1;
-                match submit_and_wait_turn(
+        let counts = Arc::clone(&counts);
+        turns.spawn(async move {
+            let mut round = 0;
+            loop {
+                round += 1;
+                let marker = if descendant {
+                    "BENCH_CHILD"
+                } else {
+                    "BENCH_ROOT"
+                };
+                let outcome = submit_and_wait_turn(
                     &http,
                     &base_url,
-                    &root_id,
-                    &format!("BENCH_ROOT round {n}"),
+                    &session,
+                    &format!("{marker} {session} round {round}"),
                     &http_429,
                     &http_5xx,
                 )
-                .await
+                .await;
+                counts.lock().await.record(&outcome, descendant);
+                if descendant || cfg.profile == Profile::Frames || load_start.elapsed() >= duration
                 {
-                    TurnOutcome::Finished => {
-                        root_turns.fetch_add(1, Ordering::Relaxed);
-                    }
-                    TurnOutcome::Failed => {
-                        turns_failed.fetch_add(1, Ordering::Relaxed);
-                        turn_errors.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    TurnOutcome::Cancelled => {
-                        turns_cancelled.fetch_add(1, Ordering::Relaxed);
-                        turn_errors.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    TurnOutcome::Error => {
-                        turn_errors.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
+                    break;
+                }
+                if !matches!(outcome, TurnOutcome::Finished) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
-        })
-    };
-
-    // 200 concurrent child session turn drivers.
-    let mut child_tasks = Vec::with_capacity(child_ids.len());
-    for (idx, cid) in child_ids.into_iter().enumerate() {
-        let http = http.clone();
-        let base_url = base_url.clone();
-        let http_429 = Arc::clone(&http_429);
-        let http_5xx = Arc::clone(&http_5xx);
-        let turn_errors = Arc::clone(&turn_errors);
-        let turns_failed = Arc::clone(&turns_failed);
-        let turns_cancelled = Arc::clone(&turns_cancelled);
-        let child_turns = Arc::clone(&child_turns);
-        child_tasks.push(tokio::spawn(async move {
-            match submit_and_wait_turn(
-                &http,
-                &base_url,
-                &cid,
-                &format!("BENCH_CHILD {idx}"),
-                &http_429,
-                &http_5xx,
-            )
-            .await
-            {
-                TurnOutcome::Finished => {
-                    child_turns.fetch_add(1, Ordering::Relaxed);
-                }
-                TurnOutcome::Failed => {
-                    turns_failed.fetch_add(1, Ordering::Relaxed);
-                    turn_errors.fetch_add(1, Ordering::Relaxed);
-                }
-                TurnOutcome::Cancelled => {
-                    turns_cancelled.fetch_add(1, Ordering::Relaxed);
-                    turn_errors.fetch_add(1, Ordering::Relaxed);
-                }
-                TurnOutcome::Error => {
-                    turn_errors.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }));
+        });
     }
 
     let timed_out = timeout(Duration::from_secs(cfg.timeout_secs), async {
-        tokio::time::sleep(Duration::from_secs(cfg.duration_secs)).await;
-        root_stop.store(true, Ordering::Relaxed);
-        for h in child_tasks {
-            let _ = h.await;
+        while let Some(joined) = turns.join_next().await {
+            joined?;
         }
-        let _ = root_task.await;
+        Ok::<_, tokio::task::JoinError>(())
     })
-    .await
-    .is_err();
-
-    root_stop.store(true, Ordering::Relaxed);
-    let elapsed_secs = load_start.elapsed().as_secs_f64();
-
-    let drain_start = Instant::now();
+    .await;
+    let timed_out = match timed_out {
+        Ok(joined) => {
+            joined?;
+            false
+        }
+        Err(_) => {
+            turns.shutdown().await;
+            true
+        }
+    };
+    let finished_at = Instant::now();
+    let elapsed_secs = finished_at.duration_since(load_start).as_secs_f64();
+    let _ = end_load.send(finished_at);
     stop.store(true, Ordering::Relaxed);
-    let _ = timeout(Duration::from_secs(5), fg_sse_task).await;
-    let _ = timeout(Duration::from_secs(5), gl_sse_task).await;
-    let _ = timeout(Duration::from_secs(5), probe_task).await;
-    let _ = timeout(Duration::from_secs(5), res_task).await;
-    let drain_ms = drain_start.elapsed().as_secs_f64() * 1_000.0;
+    probe_task.await?;
+    fg_sse_task.await??;
+    gl_sse_task.await??;
+    let drain_ms = finished_at.elapsed().as_secs_f64() * 1_000.0;
+    let (peak_wal, peak_open_fds, max_commit_progress_gap, tools) = res_task.await??;
 
-    let (final_rss_mib, final_hwm_mib) = read_pid_rss_mib(backend_pid);
-    let peak_rss_mib = (peak_rss_bits.load(Ordering::Relaxed) as f64 / 1000.0).max(final_hwm_mib);
-    let final_wal = peak_wal.load(Ordering::Relaxed).max(wal_bytes(&db_path));
+    let (final_rss_mib, peak_rss_mib) = read_pid_rss_mib(backend_pid);
+    let tool_report = tools.map(|tools| tools.into_json(elapsed_secs));
+    let counts = std::mem::take(&mut *counts.lock().await);
 
     let _ = backend.shutdown();
 
@@ -944,12 +1286,31 @@ async fn main() -> BoxResult<()> {
     let obs_tool_res = mock.observed_tool_results.load(Ordering::Relaxed);
     let denom = elapsed_secs.max(0.001);
 
+    let stream_secs = mock.load.text_stream_ns.load(Ordering::Relaxed) as f64 / 1e9;
+    let emitted_frames = mock.load.emitted_text_frames.load(Ordering::Relaxed);
+    let frame_stream = (cfg.profile == Profile::Frames).then(|| json!({
+        "tokens_per_frame": cfg.tokens_per_frame.unwrap_or((cfg.tps / 500).max(1) as usize),
+        "offered_tokens": root_tokens,
+        "emitted_tokens": emitted_toks,
+        "emitted_text_frames": emitted_frames,
+        "delivered_foreground_tokens": root_received_toks,
+        "delivered_global_tokens": global_received_toks,
+        "producer_stream_secs": stream_secs,
+        "emitted_frames_per_producer_sec": (stream_secs > 0.0).then(|| emitted_frames as f64 / stream_secs),
+        "delivered_tokens_per_producer_sec": (stream_secs > 0.0).then(|| root_received_toks as f64 / stream_secs),
+    }));
+
     let report = json!({
         "tier": "tier2_e2e_server",
         "status": if timed_out { "timeout" } else { "completed" },
         "config": {
             "hya_bin": cfg.hya_bin.display().to_string(),
+            "profile": cfg.profile.name(),
             "duration_secs": cfg.duration_secs,
+            "tokens_per_frame": cfg.tokens_per_frame,
+            "child_tokens_per_round": child_tokens,
+            "independent_tool_sessions": if cfg.profile.tool_only() { TOOL_SESSIONS } else { 0 },
+            "available_parallelism": std::thread::available_parallelism().ok().map(usize::from),
             "tps": cfg.tps,
             "subagents": cfg.subagents,
             "subagent_tps": cfg.subagent_tps,
@@ -958,13 +1319,20 @@ async fn main() -> BoxResult<()> {
             "timeout_secs": cfg.timeout_secs,
         },
         "elapsed_secs": round3(elapsed_secs),
+        "frame_stream": frame_stream,
+        "tools": tool_report,
         "throughput": {
             "requests_served": mock.requests_served.load(Ordering::Relaxed),
-            "root_turns_completed": root_turns.load(Ordering::Relaxed),
-            "subagents_completed": child_turns.load(Ordering::Relaxed),
-            "turns_failed": turns_failed.load(Ordering::Relaxed),
-            "turns_cancelled": turns_cancelled.load(Ordering::Relaxed),
-            "turn_errors": turn_errors.load(Ordering::Relaxed),
+            "root_turns_completed": counts.finished,
+            "subagents_completed": counts.descendants_finished,
+            "turns_failed": counts.failed,
+            "turns_cancelled": counts.cancelled,
+            "turn_errors": counts.errors,
+            "descendant_sessions_requested": descendant_count,
+            "peak_simultaneously_active_descendant_sessions": mock.load.peak_active_descendant_streams.load(Ordering::Relaxed),
+            "completed_descendant_turns": counts.descendants_finished,
+            "overloaded_turn_failures": counts.overloaded,
+            "overloaded_descendant_turn_failures": counts.descendants_overloaded,
             "http_429": http_429.load(Ordering::Relaxed),
             "http_5xx": http_5xx.load(Ordering::Relaxed),
             "emitted_tokens": emitted_toks,
@@ -996,7 +1364,9 @@ async fn main() -> BoxResult<()> {
             "drain_ms": round3(drain_ms),
             "peak_rss_mib": round3(peak_rss_mib),
             "final_rss_mib": round3(final_rss_mib),
-            "peak_wal_bytes": final_wal,
+            "peak_wal_bytes": peak_wal,
+            "peak_open_fds": peak_open_fds,
+            "max_commit_progress_gap_ms": round3(max_commit_progress_gap.as_secs_f64() * 1_000.0),
         },
     });
 

@@ -11,6 +11,7 @@ use hya_native_v3_wire::domain::{Event, PermissionRequestId, ProjectId, SessionI
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 #[derive(Clone, Debug)]
 pub struct SessionGrantChange {
@@ -29,14 +30,14 @@ pub enum SessionGrantChangeKind {
 
 pub(super) struct ScopedGrants {
     state: Mutex<State>,
-    pub(super) mutation: Arc<tokio::sync::Mutex<()>>,
+    mutations: Mutex<HashMap<SessionId, Weak<AsyncMutex<()>>>>,
     events: tokio::sync::broadcast::Sender<SessionGrantChange>,
 }
 impl Default for ScopedGrants {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
-            mutation: Arc::default(),
+            mutations: Mutex::default(),
             events: tokio::sync::broadcast::channel(4096).0,
         }
     }
@@ -140,6 +141,32 @@ impl State {
 }
 
 impl ScopedGrants {
+    pub(super) fn mutation_for(&self, session: SessionId) -> Arc<AsyncMutex<()>> {
+        let mut locks = super::tool_completion::lock(&self.mutations);
+        if let Some(lock) = locks.get(&session).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(session, Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(super) async fn lock_grant_owners(
+        &self,
+        session: SessionId,
+        root: SessionId,
+    ) -> (OwnedMutexGuard<()>, Option<OwnedMutexGuard<()>>) {
+        // A charge or checkpoint can mutate both owners. Take their locks in ID order.
+        let first = self.mutation_for(session.min(root)).lock_owned().await;
+        let second = if session != root {
+            Some(self.mutation_for(session.max(root)).lock_owned().await)
+        } else {
+            None
+        };
+        (first, second)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -153,8 +180,8 @@ impl ScopedGrants {
     pub(super) fn loaded(&self, s: SessionId) -> bool {
         self.state().loaded.contains(&s)
     }
-    pub(super) fn has_pending_budget(&self, s: SessionId) -> bool {
-        self.state().pending_budget.contains_key(&s)
+    pub(super) fn pending_budget_root(&self, s: SessionId) -> Option<SessionId> {
+        self.state().pending_budget.get(&s).copied()
     }
     pub(super) fn subscribe(&self) -> tokio::sync::broadcast::Receiver<SessionGrantChange> {
         self.events.subscribe()
@@ -337,9 +364,9 @@ impl ScopedGrants {
         }
         (avail == ids.len()).then_some(events)
     }
-    pub(super) fn budget_checkpoint(&self, session: SessionId) -> (SessionId, Vec<Event>) {
+    pub(super) fn budget_checkpoint(&self, session: SessionId) -> Option<(SessionId, Vec<Event>)> {
         let st = self.state();
-        let root = st.pending_budget.get(&session).copied().unwrap_or(session);
+        let root = *st.pending_budget.get(&session)?;
         let events = st
             .owner_entries(session, root)
             .filter_map(|(o, e)| {
@@ -350,7 +377,7 @@ impl ScopedGrants {
                 })
             })
             .collect();
-        (root, events)
+        Some((root, events))
     }
     pub(super) fn finish_budget_checkpoint(&self, session: SessionId, root: SessionId) {
         let mut st = self.state();
@@ -517,5 +544,53 @@ impl ScopedGrants {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mutations_serialize_per_session() {
+        let grants = ScopedGrants::default();
+        let (a, b) = (SessionId::new(), SessionId::new());
+        let first = grants.mutation_for(a).lock_owned().await;
+        let mut same = std::pin::pin!(grants.mutation_for(a).lock_owned());
+        let mut other = std::pin::pin!(grants.mutation_for(b).lock_owned());
+        assert!(futures::poll!(&mut same).is_pending());
+        let std::task::Poll::Ready(_other_guard) = futures::poll!(&mut other) else {
+            panic!("another session was blocked");
+        };
+        drop(first);
+        assert!(futures::poll!(&mut same).is_ready());
+    }
+
+    #[tokio::test]
+    async fn grant_owner_locks_always_start_with_the_lower_id() {
+        let grants = ScopedGrants::default();
+        let mut ids = [SessionId::new(), SessionId::new()];
+        ids.sort_unstable();
+        let [low, high] = ids;
+        let held = grants.mutation_for(high).lock_owned().await;
+        let mut pair = std::pin::pin!(grants.lock_grant_owners(high, low));
+        assert!(futures::poll!(&mut pair).is_pending());
+        assert!(grants.mutation_for(low).try_lock_owned().is_err());
+        drop(held);
+        assert!(futures::poll!(&mut pair).is_ready());
+    }
+
+    #[test]
+    fn mutation_table_prunes_dead_sessions() {
+        let grants = ScopedGrants::default();
+        let (live, dead, next) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let held = grants.mutation_for(live);
+        drop(grants.mutation_for(dead));
+        let _next = grants.mutation_for(next);
+        let table = super::super::tool_completion::lock(&grants.mutations);
+        assert_eq!(table.len(), 2);
+        assert!(!table.contains_key(&dead));
+        assert!(Arc::ptr_eq(&held, &table[&live].upgrade().unwrap()));
     }
 }

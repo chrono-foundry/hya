@@ -1725,7 +1725,7 @@ impl TurnToolGate<'_> {
             .await?;
         let ledger = &ctx.engine.session_permissions.grants;
         let step_end = if last_batch {
-            Some(ledger.mutation.lock().await)
+            Some(ledger.mutation_for(ctx.session).lock_owned().await)
         } else {
             None
         };
@@ -1979,7 +1979,11 @@ impl TurnToolGate<'_> {
                                         .stream_governor
                                         .acquire_leaf(resolved, ctx.session, ctx.depth, &ctx.cancel)
                                         .await?;
-                                    if excl_shell && tname == "bash" {
+                                    let read_only_bash = tname == "bash"
+                                        && run_in["command"].as_str().is_some_and(
+                                            crate::tool::effects::is_read_only_shell_command,
+                                        );
+                                    if excl_shell && tname == "bash" && !read_only_bash {
                                         ran_shell = shell_cwd(ctx.wd(), &call.input);
                                         shared_shell = clean_span;
                                         bcap = Some(BashCapture::new(
@@ -1992,12 +1996,13 @@ impl TurnToolGate<'_> {
                                     } else {
                                         fcap = cap;
                                     }
-                                    ran_mutating = resolved.permission
-                                        != crate::tool::ToolPermission::ReadOnly
-                                        || effects.as_ref().is_some_and(|e| {
-                                            e.effect_class != EffectClass::ReadOnly
-                                                || e.exclusivity == Exclusivity::Exclusive
-                                        });
+                                    ran_mutating = !read_only_bash
+                                        && (resolved.permission
+                                            != crate::tool::ToolPermission::ReadOnly
+                                            || effects.as_ref().is_some_and(|e| {
+                                                e.effect_class != EffectClass::ReadOnly
+                                                    || e.exclusivity == Exclusivity::Exclusive
+                                            }));
                                     if let Some(h) = &res {
                                         *lock(&parent_res) = Arc::downgrade(h);
                                     }
@@ -2491,7 +2496,12 @@ pub(crate) async fn reserve_and_capture(
         }
     };
     let tname = resolved.tool.name();
+    let read_only_bash = tname == "bash"
+        && input["command"]
+            .as_str()
+            .is_some_and(crate::tool::effects::is_read_only_shell_command);
     let excl_shell = matches!(tname, "bash" | "shell")
+        && !read_only_bash
         && effects.map_or_else(
             || tc.effects(resolved, input, reported).exclusivity == Exclusivity::Exclusive,
             |e| e.exclusivity == Exclusivity::Exclusive,
