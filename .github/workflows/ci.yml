@@ -36,9 +36,10 @@ env:
   # (workspace MSRV is 1.91), so leaving the default linker enables fast LLD
   # linking without installing a system linker package.
   RUSTFLAGS: "-D warnings"
-  # Keep incremental off on ephemeral caches to minimize archive size; enable on
-  # persistent NVMe runners or when opt-in workspace caching is configured.
-  CARGO_INCREMENTAL: ${{ (vars.CI_PERSISTENT_CACHE == 'true' || vars.CI_RUST_WORKSPACE_CACHE == 'true') && '1' || '0' }}
+  # Keep incremental off on ephemeral caches and per-run persistent target dirs
+  # (as well as with RUSTC_WRAPPER such as sccache); enable only when opt-in
+  # workspace caching reuses target/ across runs without a compiler wrapper.
+  CARGO_INCREMENTAL: ${{ vars.CI_RUST_WORKSPACE_CACHE == 'true' && vars.CI_RUSTC_WRAPPER == '' && '1' || '0' }}
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
@@ -54,8 +55,10 @@ env:
 # - When `rust=false` (frontend-only PRs), `build-bin` checks the hash-keyed
 #   `ci-bins` cache before checkout; on a hit it finishes in ~3s and standalone
 #   `tui` restores the exact prebuilt binaries directly from cache.
-# - `ci-gate` is the single required status check for `main`, passing iff every
-#   upstream job either succeeded or was intentionally skipped.
+# - `ci-gate` is the single required status check for `main`, validating that
+#   every `changes` boolean output is explicit and consistent and that every
+#   downstream job matches its exact expected outcome (including `build-bin`'s
+#   co-located PTY suite on Rust runs and standalone `tui` on frontend-only runs).
 # - Optional repository variables (`CI_RUNNER`, `CI_GATE_RUNNER`,
 #   `CI_PERSISTENT_CACHE`, `CI_CARGO_TARGET_DIR`, `CI_RUST_WORKSPACE_CACHE`,
 #   `CI_TUI_EXP_WORKERS`, `CI_RUSTC_WRAPPER`) scale to larger or persistent NVMe
@@ -102,7 +105,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     env:
-      CARGO_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/{1}', vars.CI_CARGO_TARGET_DIR, github.job) || format('{0}/target', github.workspace) }}
+      CARGO_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/runs/{1}-{2}/{3}', vars.CI_CARGO_TARGET_DIR, github.run_id, github.run_attempt, github.job) || format('{0}/target', github.workspace) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
@@ -131,6 +134,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/abi-v3-release-matrix.py --target x86_64-unknown-linux-gnu
+      - name: Clean per-run persistent target directory
+        if: ${{ always() && vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' }}
+        shell: bash
+        run: |
+          rm -rf "${CARGO_TARGET_DIR}"
+          rmdir --ignore-fail-on-non-empty "$(dirname "${CARGO_TARGET_DIR}")" 2>/dev/null || true
 
   lint:
     needs: changes
@@ -138,7 +147,7 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
-      CARGO_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/{1}', vars.CI_CARGO_TARGET_DIR, github.job) || format('{0}/target', github.workspace) }}
+      CARGO_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/runs/{1}-{2}/{3}', vars.CI_CARGO_TARGET_DIR, github.run_id, github.run_attempt, github.job) || format('{0}/target', github.workspace) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
@@ -159,6 +168,12 @@ jobs:
       - name: clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --workspace --all-targets --features xtask/codegen -- -D warnings
+      - name: Clean per-run persistent target directory
+        if: ${{ always() && vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' }}
+        shell: bash
+        run: |
+          rm -rf "${CARGO_TARGET_DIR}"
+          rmdir --ignore-fail-on-non-empty "$(dirname "${CARGO_TARGET_DIR}")" 2>/dev/null || true
 
   build-bin:
     needs: changes
@@ -166,9 +181,10 @@ jobs:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     outputs:
-      bins_from_cache: ${{ steps.bins-cache.outputs.cache-hit == 'true' && needs.changes.outputs.rust != 'true' && vars.CI_PERSISTENT_CACHE != 'true' }}
+      bins_from_cache: ${{ steps.bins-cache.outputs.cache-hit == 'true' && needs.changes.outputs.rust == 'false' && vars.CI_PERSISTENT_CACHE != 'true' }}
+      pty_outcome: ${{ steps.tui-parity.outcome }}
     env:
-      CARGO_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/{1}', vars.CI_CARGO_TARGET_DIR, github.job) || format('{0}/target', github.workspace) }}
+      CARGO_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/runs/{1}-{2}/{3}', vars.CI_CARGO_TARGET_DIR, github.run_id, github.run_attempt, github.job) || format('{0}/target', github.workspace) }}
     steps:
       # Check if exact prebuilt `ci-bins` are already cached for this Rust tree.
       # For frontend-only PRs (`rust=false`), a hit skips checkout and Rust
@@ -213,7 +229,7 @@ jobs:
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/msrv-native-v3
-          key: msrv-native-v3-1.91.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/hya-bundle-sdk/**', 'crates/hya-native-v3-wire/**') }}
+          key: msrv-native-v3-1.91.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', '.github/workflows/ci.yml', 'crates/hya-bundle-sdk/**', 'crates/hya-native-v3-wire/**') }}
       - name: build workspace binaries, fixtures, and test targets
         id: build-workspace
         if: ${{ needs.changes.outputs.rust == 'true' }}
@@ -232,7 +248,7 @@ jobs:
       # core binaries and fixtures needed for the standalone `tui` PTY gate.
       - name: build hya and xtask binaries
         id: build-only
-        if: ${{ needs.changes.outputs.rust != 'true' && (steps.bins-cache.outputs.cache-hit != 'true' || vars.CI_PERSISTENT_CACHE == 'true') }}
+        if: ${{ needs.changes.outputs.rust == 'false' && (steps.bins-cache.outputs.cache-hit != 'true' || vars.CI_PERSISTENT_CACHE == 'true') }}
         run: |
           cargo build --locked \
             -p hya-backend -p xtask \
@@ -267,7 +283,7 @@ jobs:
         shell: bash
         env:
           HYA_V3_CONFORMANCE_LIBRARY: ${{ runner.temp }}/msrv-native-v3/libnative_v3.so
-          MSRV_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/msrv-native-v3', vars.CI_CARGO_TARGET_DIR) || format('{0}/msrv-target', runner.temp) }}
+          MSRV_TARGET_DIR: ${{ vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' && format('{0}/runs/{1}-{2}/msrv-native-v3', vars.CI_CARGO_TARGET_DIR, github.run_id, github.run_attempt) || format('{0}/msrv-target', runner.temp) }}
         run: |
           set -euo pipefail
           if [ ! -f "$HYA_V3_CONFORMANCE_LIBRARY" ] || [ "${{ vars.CI_PERSISTENT_CACHE }}" = "true" ]; then
@@ -290,7 +306,7 @@ jobs:
       - name: generated v2 API drift check
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |
-          "${CARGO_TARGET_DIR}/debug/xtask" gen-api
+          "${RUNNER_TEMP}/ci-bins/xtask" gen-api
           git add --intent-to-add .
           git diff HEAD --exit-code
       # Fails if matrix.toml and the real tests disagree in either direction, or
@@ -298,14 +314,14 @@ jobs:
       - name: matrix registry check
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         run: |
-          "${CARGO_TARGET_DIR}/debug/xtask" matrix-check
+          "${RUNNER_TEMP}/ci-bins/xtask" matrix-check
       - name: Native ABI v3 compatibility and generated drift
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         env:
           CARGO_NET_OFFLINE: "true"
         run: |
-          "${CARGO_TARGET_DIR}/debug/xtask" check-abi-v3
-          "${CARGO_TARGET_DIR}/debug/xtask" check-native
+          "${RUNNER_TEMP}/ci-bins/xtask" check-abi-v3
+          "${RUNNER_TEMP}/ci-bins/xtask" check-native
       # Run all workspace unit/integration tests directly from the compiled
       # target directory (no 200+ MB archive upload/download).
       - name: workspace unit and integration tests
@@ -319,7 +335,7 @@ jobs:
       - name: agent process e2e (Track P, including installed bundle fixtures)
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' }}
         env:
-          HYA_E2E_BACKEND_BIN: ${{ env.CARGO_TARGET_DIR }}/debug/hya
+          HYA_E2E_BACKEND_BIN: ${{ runner.temp }}/ci-bins/hya
         run: |
           cargo nextest run --locked \
             --profile ci-e2e \
@@ -358,7 +374,7 @@ jobs:
         if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' && needs.changes.outputs.tui == 'true' }}
         working-directory: packages/hya-tui-web
         env:
-          HYA_BIN: ${{ env.CARGO_TARGET_DIR }}/debug/hya
+          HYA_BIN: ${{ runner.temp }}/ci-bins/hya
           TMPDIR: ${{ runner.temp }}
           HYA_TUI_EXP_WORKERS: ${{ vars.CI_TUI_EXP_WORKERS || 6 }}
           HYA_TUI_EXP_OUTPUT_DIR: ${{ runner.temp }}/tui-exp-results
@@ -370,6 +386,14 @@ jobs:
           name: tui-exp-results
           path: ${{ runner.temp }}/tui-exp-results/
           if-no-files-found: ignore
+      - name: Clean per-run persistent target directories
+        if: ${{ always() && vars.CI_PERSISTENT_CACHE == 'true' && vars.CI_CARGO_TARGET_DIR != '' }}
+        shell: bash
+        env:
+          MSRV_TARGET_DIR: ${{ format('{0}/runs/{1}-{2}/msrv-native-v3', vars.CI_CARGO_TARGET_DIR, github.run_id, github.run_attempt) }}
+        run: |
+          rm -rf "${CARGO_TARGET_DIR}" "${MSRV_TARGET_DIR}"
+          rmdir --ignore-fail-on-non-empty "$(dirname "${CARGO_TARGET_DIR}")" 2>/dev/null || true
 
   # Type checks and unit tests of the Bun packages need no Rust build, so they
   # run beside the terminal suite instead of in front of it.
@@ -420,7 +444,7 @@ jobs:
   # When `rust=true`, the identical PTY suite runs in-place inside `build-bin`.
   tui:
     needs: [changes, build-bin]
-    if: ${{ needs.changes.outputs.tui == 'true' && needs.changes.outputs.rust != 'true' }}
+    if: ${{ needs.changes.outputs.tui == 'true' && needs.changes.outputs.rust == 'false' }}
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
@@ -508,20 +532,21 @@ jobs:
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
         with:
           node-version: "24"
-      - id: docs-nm
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        if: ${{ vars.CI_PERSISTENT_CACHE != 'true' }}
         with:
-          path: docs/site/node_modules
-          key: docs-node-modules-${{ runner.os }}-node24-${{ hashFiles('docs/site/package-lock.json') }}
+          path: ~/.npm
+          key: docs-npm-cache-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('docs/site/package-lock.json') }}
+          restore-keys: |
+            docs-npm-cache-${{ runner.os }}-${{ runner.arch }}-node24-
       - name: Install docs dependencies
-        if: steps.docs-nm.outputs.cache-hit != 'true'
         run: npm ci --no-audit --no-fund --prefer-offline
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: docs/site/.astro
-          key: docs-astro-${{ runner.os }}-${{ hashFiles('docs/site/package-lock.json', 'docs/site/astro.config.mjs', 'docs/site/src/**') }}-${{ github.sha }}
+          key: docs-astro-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('docs/site/package-lock.json', 'docs/site/astro.config.mjs', 'docs/site/src/**') }}-${{ github.sha }}
           restore-keys: |
-            docs-astro-${{ runner.os }}-${{ hashFiles('docs/site/package-lock.json', 'docs/site/astro.config.mjs', 'docs/site/src/**') }}-
+            docs-astro-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('docs/site/package-lock.json', 'docs/site/astro.config.mjs', 'docs/site/src/**') }}-
       - name: Verify landing page, run Astro tests/check/build, and check assembled Pages output
         run: npm run ci-check
 
@@ -552,18 +577,74 @@ jobs:
           for name, info in sorted(needs.items()):
               print(f"{name}: {info.get('result')}")
 
-          if needs.get("changes", {}).get("result") != "success":
+          changes = needs.get("changes", {})
+          if changes.get("result") != "success":
               print("ERROR: `changes` job did not succeed.", file=sys.stderr)
               sys.exit(1)
 
-          bad = {
-              name: info.get("result")
-              for name, info in needs.items()
-              if info.get("result") not in ("success", "skipped")
-          }
-          if bad:
-              print(f"ERROR: required CI job(s) did not succeed: {bad}", file=sys.stderr)
+          raw_outputs = changes.get("outputs")
+          if not isinstance(raw_outputs, dict):
+              print("ERROR: `changes` job did not produce outputs.", file=sys.stderr)
               sys.exit(1)
+
+          required_flags = ("rust", "frontend", "build_bin", "tui", "docs", "abi_v3")
+          flags: dict[str, bool] = {}
+          invalid: dict[str, object] = {}
+          for key in required_flags:
+              val = raw_outputs.get(key)
+              if val == "true":
+                  flags[key] = True
+              elif val == "false":
+                  flags[key] = False
+              else:
+                  invalid[key] = val
+          if invalid:
+              print(
+                  f"ERROR: `changes` emitted missing or non-boolean scope output(s): {invalid}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          expected_code = flags["rust"] or flags["frontend"]
+          if flags["build_bin"] != expected_code or flags["tui"] != expected_code:
+              print(
+                  f"ERROR: inconsistent `changes` outputs (expected build_bin=tui={expected_code}): {flags}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          expected_results = {
+              "changes": "success",
+              "abi-v3-matrix": "success" if flags["abi_v3"] else "skipped",
+              "lint": "success" if flags["rust"] else "skipped",
+              "build-bin": "success" if flags["build_bin"] else "skipped",
+              "frontend": "success" if flags["frontend"] else "skipped",
+              "tui": "success" if (flags["tui"] and not flags["rust"]) else "skipped",
+              "docs": "success" if flags["docs"] else "skipped",
+          }
+
+          mismatches = {}
+          for job, expected in expected_results.items():
+              actual = needs.get(job, {}).get("result")
+              if actual != expected:
+                  mismatches[job] = {"expected": expected, "actual": actual}
+
+          for job, info in sorted(needs.items()):
+              if job not in expected_results and info.get("result") != "success":
+                  mismatches[job] = {"expected": "success", "actual": info.get("result")}
+
+          if mismatches:
+              print(f"ERROR: CI job outcomes did not match selected scopes: {mismatches}", file=sys.stderr)
+              sys.exit(1)
+
+          if flags["rust"] and flags["tui"]:
+              pty_outcome = (needs.get("build-bin", {}).get("outputs") or {}).get("pty_outcome")
+              if pty_outcome != "success":
+                  print(
+                      f"ERROR: Rust path requires co-located PTY suite in `build-bin` to succeed (got {pty_outcome!r}).",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
 
           print("All selected CI checks passed.")
           PY

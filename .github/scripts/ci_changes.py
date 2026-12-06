@@ -143,6 +143,7 @@ KNOWN_FRONTEND_PACKAGE_MANIFESTS = {
 }
 
 ABI_V3_PREFIXES = (
+    ".cargo/",
     "proto/hya/native/v3/",
     "crates/hya-native-v3-wire/",
     "crates/hya-abi-v3-conformance/",
@@ -174,6 +175,7 @@ ABI_V3_FILES = {
 # Pure Rust / backend directories and root files (internal changes still keep
 # `tui` via `rust=True` so implicit backend <-> TUI regressions are caught).
 RUST_ONLY_PREFIXES = (
+    ".cargo/",
     ".config/",
     ".github/actions/setup-nextest/",
     ".github/actions/setup-rust/",
@@ -364,13 +366,16 @@ def collect_changed_files(
     return None, f"unhandled event '{event_name}' (fail-safe: run all)"
 
 
-CI_BINS_CACHE_VERSION = "v1"
+CI_BINS_CACHE_VERSION = "v2"
 RUST_HASH_PATHSPECS = (
+    ".cargo",
+    ".config",
+    ".github/actions/setup-rust",
+    ".github/workflows/ci.yml",
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
     "versions.toml",
-    ".config",
     "proto",
     "vendor",
     "crates",
@@ -379,16 +384,24 @@ RUST_HASH_PATHSPECS = (
     ":!crates/hya-plugin-bun/adapter/**",
     ":!crates/hya-plugin-claude/adapter/**",
 )
+RUST_HASH_ENV_KEYS = (
+    "RUSTFLAGS",
+    "CARGO_PROFILE_DEV_DEBUG",
+    "CARGO_PROFILE_TEST_DEBUG",
+)
 
 
-def compute_rust_inputs_hash() -> str:
-    """Compute a fast deterministic hash of all tracked inputs affecting `ci-bins`."""
+def compute_rust_inputs_hash(env: Mapping[str, str] | None = None) -> str:
+    """Compute a fast deterministic hash of all tracked inputs and build recipe settings affecting `ci-bins`."""
     import hashlib
 
     res = run_git(["ls-files", "-s", "--", *RUST_HASH_PATHSPECS])
     if res.returncode != 0 or not res.stdout.strip():
         return ""
-    digest = hashlib.sha256(f"{CI_BINS_CACHE_VERSION}\n{res.stdout}".encode("utf-8")).hexdigest()
+    src = os.environ if env is None else env
+    recipe_env = "\n".join(f"{key}={src.get(key, '')}" for key in RUST_HASH_ENV_KEYS)
+    payload = f"{CI_BINS_CACHE_VERSION}\n{recipe_env}\n---\n{res.stdout}"
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     return digest[:32]
 
 

@@ -8,7 +8,7 @@ Hya's GitHub Actions workflow (`.github/workflows/ci.yml`) is designed to run cl
 
 Every PR, `main` push, and manual `workflow_dispatch` starts in the lightweight `changes` job (using a blobless clone `filter: blob:none` with full commit history) and ends in the single required `ci-gate` status check:
 
-- **Path classifier (`.github/scripts/ci_changes.py`)**: selects only affected scopes (`rust`, `frontend`, `build_bin`, `tui`, `docs`, `abi_v3`) and computes a deterministic `rust_hash` over tracked Rust build inputs (`git ls-files -s`).
+- **Path classifier (`.github/scripts/ci_changes.py`)**: selects only affected scopes (`rust`, `frontend`, `build_bin`, `tui`, `docs`, `abi_v3`) and computes a deterministic `rust_hash` over tracked Rust build inputs (`git ls-files -s`, including `.cargo/config.toml`, `.github/workflows/ci.yml`, and `.github/actions/setup-rust`) plus build-affecting workflow env flags.
   - Pure `docs/**` and `public/**` changes (excluding embedded `public/schema/**` and generated `docs/protocol/*`) run only `docs`.
   - Pure frontend edits under `packages/**` (including dependency edits to existing `packages/{hya-tui,hya-tui-web,hya-tui-sdk}/package.json`, whose ring boundaries are checked in `changes` by `.github/scripts/check_repo_text.py`) run `frontend`, `build-bin` (cache-hit fast-path), and `tui`, skipping Rust `lint`/`test`/`e2e`.
   - Internal Rust edits under `crates/**` run `lint`, `build-bin`, `test`, `e2e`, and real-binary `tui`, skipping mock-backend `frontend` unit tests unless a cross-boundary contract or adapter seam changed.
@@ -21,7 +21,7 @@ Every PR, `main` push, and manual `workflow_dispatch` starts in the lightweight 
 - **Toolchain reuse (`.github/actions/setup-rust`, `.github/actions/setup-nextest`, and `.github/actions/setup-bun`)**:
   - Reuses preinstalled toolchains whose version and components match `rust-toolchain.toml` (via `RUSTUP_TOOLCHAIN`) and skips downloading `cargo-nextest` or Bun when the expected binaries are already on `PATH` or in `$HOME/.bun/bin`.
 - **Single required gate (`ci-gate`)**:
-  - Passes if and only if `changes` succeeded and every downstream job either succeeded or was intentionally skipped.
+  - Passes if and only if `changes` succeeded with explicit, consistent boolean scope outputs, every downstream job matches its exact expected outcome (`success` vs `skipped`), Rust runs record a passing co-located PTY suite in `build-bin`, and frontend-only runs pass standalone `tui`.
 
 ---
 
@@ -35,8 +35,8 @@ Configure variables under **Settings → Secrets and variables → Actions → V
 | --- | --- | --- |
 | `CI_RUNNER` | `ubuntu-latest` | Runner label used for compute jobs (`lint`, `build-bin`, `abi-v3-matrix`, `frontend`, `tui`, `docs`). Example: `ubuntu-latest-16-cores`, `blacksmith-16vcpu-ubuntu-2404`, or a self-hosted label such as `self-hosted-nvme`. |
 | `CI_GATE_RUNNER` | `ubuntu-latest` | Runner label for lightweight orchestration jobs (`changes`, `ci-gate`). Keep on `ubuntu-latest` or point to a fast warm runner to reduce queue/startup latency. |
-| `CI_PERSISTENT_CACHE` | `false` | Set to `true` on **persistent NVMe self-hosted runners** that keep `CARGO_TARGET_DIR`, `~/.cargo`, `~/.rustup`, and `~/.bun` on local disk across runs. Disables `Swatinem/rust-cache` and `actions/cache` tar restore/save overhead, enables `CARGO_INCREMENTAL=1`, and skips destructive disk-cleanup steps. |
-| `CI_CARGO_TARGET_DIR` | *(workspace `target/`)* | Shared persistent `CARGO_TARGET_DIR` path when `CI_PERSISTENT_CACHE=true` (for example `/var/cache/hya-ci/target`). Each job uses a per-job subdirectory (`<CI_CARGO_TARGET_DIR>/<job>`) to avoid Cargo file-lock contention when parallel jobs share a host. |
+| `CI_PERSISTENT_CACHE` | `false` | Set to `true` on **persistent NVMe self-hosted runners** that keep `~/.cargo`, `~/.rustup`, `~/.bun`, `~/.npm`, and compiler caches (such as `sccache`) on local disk across runs. Disables `Swatinem/rust-cache` and `actions/cache` tar restore/save overhead and skips destructive disk-cleanup steps. |
+| `CI_CARGO_TARGET_DIR` | *(workspace `target/`)* | Base NVMe directory for per-run `CARGO_TARGET_DIR` isolation when `CI_PERSISTENT_CACHE=true` (for example `/var/cache/hya-ci/target`). Each concurrent run/job uses an isolated subdirectory (`<CI_CARGO_TARGET_DIR>/runs/<run_id>-<run_attempt>/<job>`) cleaned at job exit so concurrent PRs never collide or overwrite executables across runs. |
 | `CI_RUST_WORKSPACE_CACHE` | `false` | Optional opt-in (`true`) for ephemeral runners: enables `cache-workspaces: true` in `Swatinem/rust-cache` and `CARGO_INCREMENTAL=1` so incremental workspace crate artifacts are cached across runs at the cost of larger cache archives. |
 | `CI_TUI_EXP_WORKERS` | `6` | Worker count for `packages/hya-tui-web` real-PTY `tui-exp` parity specs (`HYA_TUI_EXP_WORKERS`). Raise to `8`–`12` on 16+ vCPU runners. |
 | `CI_RUSTC_WRAPPER` | *(unset)* | Optional compiler cache wrapper exported as `RUSTC_WRAPPER` (for example `sccache`) when preinstalled on custom or managed runners. |
@@ -68,19 +68,20 @@ Optionally set `CI_RUST_WORKSPACE_CACHE=true` if your runner provider offers hig
 
 ### Profile C: Persistent NVMe Self-Hosted Runner (16–32+ vCPU)
 
-Provision a Linux x86_64 host with fast local NVMe storage, preinstall the pinned Rust toolchain (`rust-toolchain.toml`), MSRV `1.91.0`, `cargo-nextest`, Node `24`, and pinned Bun (`1.4.2`), then set:
+Provision a Linux x86_64 host with fast local NVMe storage, preinstall the pinned Rust toolchain (`rust-toolchain.toml`), MSRV `1.91.0`, `cargo-nextest`, `sccache`, Node `24`, and pinned Bun (`1.4.2`), then set:
 
 ```text
 CI_RUNNER=self-hosted-nvme
 CI_GATE_RUNNER=self-hosted-nvme
 CI_PERSISTENT_CACHE=true
 CI_CARGO_TARGET_DIR=/var/cache/hya-ci/target
+CI_RUSTC_WRAPPER=sccache
 CI_TUI_EXP_WORKERS=12
 ```
 
-Because each job isolates its target directory under `${CI_CARGO_TARGET_DIR}/${GITHUB_JOB}` with `CARGO_INCREMENTAL=1`, parallel jobs (`lint`, `build-bin`, `abi-v3-matrix`) never contend on Cargo locks while enjoying sub-second warm incremental rebuilds and zero `rust-cache` tar extraction overhead.
+Each job isolates its build artifacts under `${CI_CARGO_TARGET_DIR}/runs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${GITHUB_JOB}` (and cleans that directory when the job finishes) while safely sharing `~/.cargo` registry downloads and the content-addressed `sccache` compiler cache across concurrent runs without target collisions.
 
-> **Periodic target pruning on persistent runners:** Run `cargo run -p xtask -- prune-target` on a daily cron against `${CI_CARGO_TARGET_DIR}/*` to keep disk usage bounded while preserving active incremental fingerprints.
+> **Periodic stale-directory pruning on persistent runners:** If a runner crashes mid-job before the cleanup step runs, sweep expired entries under `${CI_CARGO_TARGET_DIR}/runs/*` on a daily cron.
 
 ---
 

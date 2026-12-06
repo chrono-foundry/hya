@@ -36,8 +36,10 @@ test.describe("OSC 52 clipboard, OSC 9 notifications, and OSC 0 title", () => {
   test.use({
     model: {
       steps: [
-        textStep("Alpha bravo charlie delta echo.", { chunkSize: 3, delayMs: 15 }),
-        textStep("Unseen reply.", { chunkSize: 4, delayMs: 25 }),
+        // Keep 40ms slow cadence on the first reply and 15ms fast cadence on the
+        // second (both end on a lone "." chunk) so both streaming cadences stay covered.
+        textStep("Alpha bravo charlie delta echo.", { chunkSize: 3, delayMs: 40 }),
+        textStep("Unseen reply.", { chunkSize: 4, delayMs: 15 }),
         toolStep("bash", { command: "echo notified" }),
         textStep("Ran notified."),
       ],
