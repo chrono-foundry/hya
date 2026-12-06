@@ -22,7 +22,7 @@ use super::{LoadedV3, V3Failure, ffi};
 
 static LIBRARIES_V3: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
-const ENCODINGS: [wire::Encoding; 2] = [wire::Encoding::Protobuf, wire::Encoding::Protojson];
+use hya_abi_v3_conformance::negotiate::ENCODINGS;
 
 pub(super) fn parse_sha256_hex(hex_str: &str) -> Result<[u8; 32], V3Failure> {
     if hex_str.len() != 64 {
@@ -529,65 +529,23 @@ pub(super) fn negotiate(
     desc: &DescribeResponse,
     host_ifaces: &[(&str, u32, u32)],
 ) -> Result<NegotiateRequest, V3Failure> {
-    let encodings: Vec<_> = ENCODINGS
-        .iter()
-        .filter(|e| desc.encodings.contains(&(**e as i32)))
-        .map(|e| *e as i32)
-        .collect();
-    let encoding = *encodings
-        .first()
-        .ok_or_else(|| manifest("Describe", "no shared encoding"))?;
-    let mut req = NegotiateRequest {
-        host_version: crate::version::VERSION.into(),
-        encoding,
-        encodings,
-        ..Default::default()
-    };
-    let mut seen = HashSet::new();
-    for (required, r) in desc
-        .requires
-        .iter()
-        .map(|i| (true, i))
-        .chain(desc.optional.iter().map(|i| (false, i)))
-    {
-        let name = r.interface.as_str();
-        if name.trim().is_empty() || r.min_revision == 0 || !seen.insert(name) {
-            return Err(manifest(
-                "Describe",
-                format!("invalid or repeated requirement for {name:?}"),
-            ));
-        }
-        let offer = host_ifaces
-            .iter()
-            .find_map(|&(i, id, rev)| (i == name).then_some((id, rev)));
-        match offer {
-            Some((id, rev)) if rev >= r.min_revision => req.granted.push(InterfaceGrant {
-                interface: name.into(),
-                interface_id: id,
-                revision: rev,
-            }),
-            _ if required => {
-                return Err(V3Failure::RequiredInterface {
-                    interface: name.into(),
-                    required: r.min_revision,
-                    available: offer.map(|(_, rev)| rev),
-                    min_host_release: r.min_host_release.clone().unwrap_or_else(|| {
-                        "unknown (this host does not offer the required revision)".into()
-                    }),
-                });
+    hya_abi_v3_conformance::negotiate::negotiate(desc, host_ifaces, crate::version::VERSION)
+        .map_err(|err| match err {
+            hya_abi_v3_conformance::negotiate::NegotiateError::Manifest { method, detail } => {
+                V3Failure::Manifest { method, detail }
             }
-            _ => req.unavailable.push(UnavailableInterface {
-                interface: name.into(),
-                reason: if offer.is_some() {
-                    UnavailableReason::RevisionTooLow
-                } else {
-                    UnavailableReason::NotOffered
-                } as i32,
-                host_revision: offer.map_or(0, |(_, rev)| rev),
-            }),
-        }
-    }
-    Ok(req)
+            hya_abi_v3_conformance::negotiate::NegotiateError::RequiredInterface {
+                interface,
+                required,
+                available,
+                min_host_release,
+            } => V3Failure::RequiredInterface {
+                interface,
+                required,
+                available,
+                min_host_release,
+            },
+        })
 }
 
 fn registrations(desc: &DescribeResponse, providers: bool) -> Result<Vec<(u32, u64)>, V3Failure> {

@@ -1,0 +1,117 @@
+name: setup-rust
+description: Ensure the pinned rust-toolchain.toml toolchain (and optional extra toolchains) is available, reusing matching preinstalled toolchains without redundant downloads.
+inputs:
+  components:
+    description: Optional comma- or space-separated rustup components to ensure on the pinned toolchain (e.g. "rustfmt,clippy").
+    required: false
+    default: ""
+  extra-toolchains:
+    description: Optional space-separated extra toolchains to ensure installed (e.g. "1.91.0").
+    required: false
+    default: ""
+  require-pinned-name:
+    description: Set to "true" when downstream scripts invoke `cargo +<pinned>` directly and need the toolchain registered under its exact version name.
+    required: false
+    default: "false"
+  rustc-wrapper:
+    description: Optional RUSTC_WRAPPER binary (e.g. "sccache"); exported only when non-empty.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Ensure pinned Rust toolchain
+      shell: bash
+      env:
+        REQUIRED_COMPONENTS: ${{ inputs.components }}
+        EXTRA_TOOLCHAINS: ${{ inputs.extra-toolchains }}
+        REQUIRE_PINNED_NAME: ${{ inputs.require-pinned-name }}
+        CI_RUSTC_WRAPPER: ${{ inputs.rustc-wrapper }}
+      run: |
+        set -euo pipefail
+
+        if [ -n "${CI_RUSTC_WRAPPER}" ]; then
+          echo "RUSTC_WRAPPER=${CI_RUSTC_WRAPPER}" >> "$GITHUB_ENV"
+          export RUSTC_WRAPPER="${CI_RUSTC_WRAPPER}"
+          echo "Enabled RUSTC_WRAPPER=${CI_RUSTC_WRAPPER}"
+        fi
+
+        pinned="$(awk -F '"' '/^channel =/{print $2; exit}' rust-toolchain.toml)"
+        if [ -z "$pinned" ]; then
+          echo "ERROR: could not read toolchain channel from rust-toolchain.toml" >&2
+          exit 1
+        fi
+
+        # Normalize comma/space separated components into an array.
+        IFS=', ' read -r -a components <<< "${REQUIRED_COMPONENTS}"
+
+        has_components() {
+          local tc="$1"
+          local installed
+          installed="$(rustup component list --installed --toolchain "$tc" 2>/dev/null || true)"
+          for comp in "${components[@]}"; do
+            [ -z "$comp" ] && continue
+            if ! grep -Eq "^${comp}(-|$)" <<< "$installed"; then
+              return 1
+            fi
+          done
+          return 0
+        }
+
+        ensure_components() {
+          local tc="$1"
+          local missing=()
+          local installed
+          installed="$(rustup component list --installed --toolchain "$tc" 2>/dev/null || true)"
+          for comp in "${components[@]}"; do
+            [ -z "$comp" ] && continue
+            if ! grep -Eq "^${comp}(-|$)" <<< "$installed"; then
+              missing+=("$comp")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            rustup component add --toolchain "$tc" "${missing[@]}"
+          fi
+        }
+
+        installed_list="$(rustup toolchain list | awk '{print $1}')"
+        selected=""
+
+        if grep -Eq "^${pinned}(-|$)" <<< "$installed_list"; then
+          selected="$(grep -E "^${pinned}(-|$)" <<< "$installed_list" | head -n1)"
+          ensure_components "$selected"
+          echo "Using installed pinned toolchain ${selected}"
+        elif [ "$REQUIRE_PINNED_NAME" != "true" ]; then
+          while IFS= read -r tc; do
+            [ -z "$tc" ] && continue
+            ver="$(rustc "+${tc}" --version 2>/dev/null || true)"
+            if grep -Fq "rustc ${pinned} " <<< "$ver" && has_components "$tc"; then
+              selected="$tc"
+              echo "RUSTUP_TOOLCHAIN=${tc}" >> "$GITHUB_ENV"
+              export RUSTUP_TOOLCHAIN="$tc"
+              echo "Reusing preinstalled toolchain ${tc} (${ver}) matching rust-toolchain.toml (${pinned})"
+              break
+            fi
+          done <<< "$installed_list"
+        fi
+
+        if [ -z "$selected" ]; then
+          args=(toolchain install "$pinned" --profile minimal --no-self-update)
+          for comp in "${components[@]}"; do
+            [ -z "$comp" ] && continue
+            args+=(--component "$comp")
+          done
+          rustup "${args[@]}"
+          selected="$pinned"
+        fi
+
+        for extra in ${EXTRA_TOOLCHAINS}; do
+          if ! grep -Eq "^${extra}(-|$)" <<< "$installed_list"; then
+            rustup toolchain install "$extra" --profile minimal --no-self-update
+          else
+            echo "Using installed extra toolchain ${extra}"
+          fi
+        done
+
+        rustc --version
+        cargo --version

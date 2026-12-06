@@ -40,7 +40,7 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 toml = { workspace = true }
 heck = { version = "0.5", optional = true }
-hya-native-v3-wire = { path = "../hya-native-v3-wire", optional = true }
+hya-native-v3-wire = { workspace = true, features = ["bundle-runtime"], optional = true }
 prost = { workspace = true, optional = true }
 prost-build = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }

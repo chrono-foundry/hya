@@ -8,10 +8,10 @@ use hya_native_v3_wire::domain::SessionId;
 use tokio::sync::Notify;
 use tokio_util::task::TaskTracker;
 
-use super::ffi::*;
-use super::generation::{Anchor, anchor_fn};
-use super::payload::{EMPTY, Slab};
-use super::rpc::{lock, wait_notify};
+use hya_native_v3_wire::ffi::*;
+
+use crate::payload::{EMPTY, Slab, Slabs};
+use crate::{lock, wait_notify};
 
 /// One record and its host-owned payload. Header extensions are skipped by the transport.
 #[derive(Debug)]
@@ -24,7 +24,7 @@ pub struct ConduitItem {
 
 /// The host endpoint of a generation-scoped ABI v3 conduit.
 pub struct Conduit {
-    pub(super) id: ConduitHandle,
+    pub id: ConduitHandle,
     owner: Arc<Conduits>,
     queue: Arc<ConduitQueue>,
 }
@@ -39,7 +39,7 @@ impl Conduit {
         self.queue.config
     }
 
-    pub(crate) fn push_batch(
+    pub fn push_batch(
         &self,
         items: &mut VecDeque<ConduitItem>,
     ) -> (StatusCode, ConduitPushBatchResult) {
@@ -158,7 +158,7 @@ impl Conduit {
             .await
     }
 
-    pub(crate) fn wait_writable(
+    pub fn wait_writable(
         &self,
         item: &ConduitItem,
     ) -> impl std::future::Future<Output = Result<(), StatusCode>> + Send + use<'_> {
@@ -174,14 +174,14 @@ impl Conduit {
         }
     }
 
-    pub(super) async fn wait_closed(&self) {
+    pub async fn wait_closed(&self) {
         wait_notify(&self.queue.changed, || {
             lock(&self.queue.state).closed.then_some(())
         })
         .await;
     }
 
-    pub(crate) fn close(&self) -> u64 {
+    pub fn close(&self) -> u64 {
         self.owner.close(self.id).unwrap_or(0)
     }
 }
@@ -199,7 +199,7 @@ struct Peer {
 }
 
 #[derive(Default)]
-pub(super) struct Conduits {
+pub struct Conduits {
     state: Mutex<Registry>,
     workers: TaskTracker,
 }
@@ -212,7 +212,11 @@ struct Registry {
 }
 
 impl Conduits {
-    pub(super) fn activate(&self, table: BundleTable, rt: &tokio::runtime::Handle) {
+    pub fn is_closed(&self) -> bool {
+        self.workers.is_closed()
+    }
+
+    pub fn activate(&self, table: BundleTable, rt: &tokio::runtime::Handle) {
         let mut st = lock(&self.state);
         st.peer = table.conduit_notify.map(|notify| Peer {
             ctx: table.ctx as usize,
@@ -226,11 +230,11 @@ impl Conduits {
         }
     }
 
-    pub(super) fn reserve(&self, cfg: ConduitConfig) -> Result<ConduitHandle, StatusCode> {
+    pub fn reserve(&self, cfg: ConduitConfig) -> Result<ConduitHandle, StatusCode> {
         self.insert(cfg, None)
     }
 
-    pub(super) fn open(
+    pub fn open(
         &self,
         cfg: ConduitConfig,
         rt: &tokio::runtime::Handle,
@@ -282,7 +286,7 @@ impl Conduits {
         Ok(id)
     }
 
-    pub(super) fn spawn_host<F, Fut>(
+    pub fn spawn_host<F, Fut>(
         self: &Arc<Self>,
         cfg: ConduitConfig,
         rt: &tokio::runtime::Handle,
@@ -306,7 +310,7 @@ impl Conduits {
             .ok_or(STATUS_CLOSED)
     }
 
-    pub(super) fn take(self: &Arc<Self>, id: ConduitHandle) -> Result<Conduit, StatusCode> {
+    pub fn take(self: &Arc<Self>, id: ConduitHandle) -> Result<Conduit, StatusCode> {
         let queue = self.get(id)?;
         let mut st = lock(&queue.state);
         if st.closed {
@@ -324,7 +328,7 @@ impl Conduits {
         })
     }
 
-    pub(super) fn close(&self, id: ConduitHandle) -> Result<u64, StatusCode> {
+    pub fn close(&self, id: ConduitHandle) -> Result<u64, StatusCode> {
         Ok(lock(&self.state)
             .queues
             .remove(&id)
@@ -332,7 +336,7 @@ impl Conduits {
             .close())
     }
 
-    pub(super) fn close_all(&self) {
+    pub fn close_all(&self) {
         let mut st = lock(&self.state);
         st.peer = None;
         for (_, q) in st.queues.drain() {
@@ -341,7 +345,7 @@ impl Conduits {
         self.workers.close();
     }
 
-    pub(super) async fn drained(&self) {
+    pub async fn drained(&self) {
         self.workers.wait().await;
     }
 }
@@ -650,48 +654,91 @@ impl ConduitQueue {
     }
 }
 
-pub(super) mod abi {
+pub mod raw {
     use super::*;
 
-    anchor_fn!(pub(in crate::tool_loader::v3) open_batch(a, token: Handle, config: *const ConduitConfig, out: *mut ConduitHandle) -> StatusCode = STATUS_INTERNAL; {
-        if out.is_null() || config.is_null() || (unsafe { config.cast::<u32>().read() } as usize) < size_of::<ConduitConfig>() {
+    /// Open a generation-scoped conduit from raw FFI pointers.
+    ///
+    /// # Safety
+    /// `config` and `out` must be valid pointers when non-null.
+    pub unsafe fn open_batch(
+        conduits: &Conduits,
+        runtime: &tokio::runtime::Handle,
+        has_scope: bool,
+        config: *const ConduitConfig,
+        out: *mut ConduitHandle,
+    ) -> StatusCode {
+        if out.is_null()
+            || config.is_null()
+            || (unsafe { config.cast::<u32>().read() } as usize) < size_of::<ConduitConfig>()
+        {
             return STATUS_INVALID_ARGUMENT;
         }
         unsafe { out.write(0) };
-        let Some(inbound) = a.inbound.upgrade().filter(|_| !a.conduits.workers.is_closed()) else {
+        if conduits.is_closed() {
             return STATUS_CLOSED;
-        };
-        if !lock(&inbound.controls.scopes).contains_key(&token) {
+        }
+        if !has_scope {
             return STATUS_PERMISSION_DENIED;
         }
-        match a.conduits.open(unsafe { config.read() }, &a.runtime) {
-            Ok(id) => { unsafe { out.write(id) }; STATUS_OK }
+        match conduits.open(unsafe { config.read() }, runtime) {
+            Ok(id) => {
+                unsafe { out.write(id) };
+                STATUS_OK
+            }
             Err(code) => code,
         }
-    });
+    }
 
-    anchor_fn!(pub(in crate::tool_loader::v3) push_batch(a, id: ConduitHandle, headers: *const c_void, len: usize, stride: usize, out: *mut ConduitPushBatchResult) -> StatusCode = STATUS_INTERNAL; {
-        let Some(out) = (unsafe { out.as_mut() }) else { return STATUS_INVALID_ARGUMENT; };
+    /// Push a batch of conduit records from raw FFI pointers.
+    ///
+    /// # Safety
+    /// `headers` and `out` must be valid for the supplied count and stride.
+    pub unsafe fn push_batch(
+        conduits: &Conduits,
+        slabs: &Slabs,
+        id: ConduitHandle,
+        headers: *const c_void,
+        len: usize,
+        stride: usize,
+        out: *mut ConduitPushBatchResult,
+    ) -> StatusCode {
+        let Some(out) = (unsafe { out.as_mut() }) else {
+            return STATUS_INVALID_ARGUMENT;
+        };
         *out = ConduitPushBatchResult::default();
-        let Ok(queue) = a.conduits.get(id) else { return STATUS_CLOSED; };
+        let Ok(queue) = conduits.get(id) else {
+            return STATUS_CLOSED;
+        };
         let base = size_of::<ConduitRecordHeader>();
         if len != 0 && (headers.is_null() || stride < base || len > isize::MAX as usize / stride) {
             return STATUS_INVALID_ARGUMENT;
         }
         let status = queue.write(BUNDLE_TO_HOST, out, |state| {
-            a.slabs.with_entries(|slabs| {
+            slabs.with_entries(|slabs| {
                 let (mut seen, mut parsed) = (HashSet::new(), Vec::with_capacity(len));
                 for i in 0..len {
-                    let h = unsafe { headers.cast::<u8>().add(i * stride).cast::<ConduitRecordHeader>().read_unaligned() };
+                    let h = unsafe {
+                        headers
+                            .cast::<u8>()
+                            .add(i * stride)
+                            .cast::<ConduitRecordHeader>()
+                            .read_unaligned()
+                    };
                     if !(base..=stride).contains(&(h.header_size as usize)) {
                         return Err(STATUS_INVALID_ARGUMENT);
                     }
                     let backing = if h.slab_id == 0 {
-                        if h.slab_offset != 0 || h.payload_len != 0 { return Err(STATUS_INVALID_ARGUMENT); }
+                        if h.slab_offset != 0 || h.payload_len != 0 {
+                            return Err(STATUS_INVALID_ARGUMENT);
+                        }
                         0
                     } else {
                         let slab = slabs.get(&h.slab_id).ok_or(STATUS_INVALID_ARGUMENT)?;
-                        if !seen.insert(h.slab_id) || h.slab_offset > slab.len() || h.payload_len > slab.len() - h.slab_offset {
+                        if !seen.insert(h.slab_id)
+                            || h.slab_offset > slab.len()
+                            || h.payload_len > slab.len() - h.slab_offset
+                        {
                             return Err(STATUS_INVALID_ARGUMENT);
                         }
                         slab.len()
@@ -709,15 +756,37 @@ pub(super) mod abi {
                 }))
             })
         });
-        if status == STATUS_OK && out.consumed != len { STATUS_TRY_AGAIN } else { status }
-    });
+        if status == STATUS_OK && out.consumed != len {
+            STATUS_TRY_AGAIN
+        } else {
+            status
+        }
+    }
 
-    anchor_fn!(pub(in crate::tool_loader::v3) drain_batch(a, id: ConduitHandle, session_id: u64, out: *mut ConduitRead, cap: usize, out_len: *mut usize) -> StatusCode = STATUS_INTERNAL; {
-        if out_len.is_null() || (cap != 0 && out.is_null()) || cap > isize::MAX as usize / size_of::<ConduitRead>() {
+    /// Drain a batch of conduit records into raw FFI buffers.
+    ///
+    /// # Safety
+    /// `out` and `out_len` must be valid for writes up to `cap` entries.
+    pub unsafe fn drain_batch(
+        conduits: &Conduits,
+        slabs: &Slabs,
+        id: ConduitHandle,
+        session_id: u64,
+        out: *mut ConduitRead,
+        cap: usize,
+        out_len: *mut usize,
+    ) -> StatusCode {
+        if out_len.is_null()
+            || (cap != 0 && out.is_null())
+            || cap > isize::MAX as usize / size_of::<ConduitRead>()
+        {
             return STATUS_INVALID_ARGUMENT;
         }
         unsafe { out_len.write(0) };
-        let items = match a.conduits.get(id).and_then(|q| q.drain(HOST_TO_BUNDLE, session_id, cap)) {
+        let items = match conduits
+            .get(id)
+            .and_then(|q| q.drain(HOST_TO_BUNDLE, session_id, cap))
+        {
             Ok(items) => items,
             Err(code) => return code,
         };
@@ -725,32 +794,58 @@ pub(super) mod abi {
         for ConduitItem { header, payload } in items {
             let has_slab = payload.is_some();
             let payload = payload.map_or(EMPTY, |slab| {
-                let b = Bytes { ptr: slab.data.ptr().wrapping_add(slab.range.start), len: slab.range.len() };
+                let b = Bytes {
+                    ptr: slab.data.ptr().wrapping_add(slab.range.start),
+                    len: slab.range.len(),
+                };
                 allocs.push(slab.data);
                 b
             });
             rows.push((has_slab, ConduitRead { header, payload }));
         }
-        let Some(ids) = a.slabs.insert_batch(allocs) else {
-            a.conduits.close_all();
+        let Some(ids) = slabs.insert_batch(allocs) else {
+            conduits.close_all();
             return STATUS_RESOURCE_EXHAUSTED;
         };
         let (count, mut slab_id) = (rows.len(), ids.start);
         for (i, (has_slab, mut row)) in rows.into_iter().enumerate() {
-            if has_slab { row.header.slab_id = slab_id; slab_id += 1; }
+            if has_slab {
+                row.header.slab_id = slab_id;
+                slab_id += 1;
+            }
             unsafe { out.add(i).write(row) };
         }
         unsafe { out_len.write(count) };
         STATUS_OK
-    });
+    }
 
-    anchor_fn!(pub(in crate::tool_loader::v3) close(a, id: Handle, out: *mut ConduitCloseResult) -> StatusCode = STATUS_INTERNAL; {
-        if out.is_null() { return STATUS_INVALID_ARGUMENT; }
-        match a.conduits.close(id) {
-            Ok(undelivered_lossless) => { unsafe { ptr::write(out, ConduitCloseResult { undelivered_lossless }) }; STATUS_OK }
+    /// Close a conduit handle and report undelivered lossless records.
+    ///
+    /// # Safety
+    /// `out` must be valid for writes when non-null.
+    pub unsafe fn close(
+        conduits: &Conduits,
+        id: Handle,
+        out: *mut ConduitCloseResult,
+    ) -> StatusCode {
+        if out.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        match conduits.close(id) {
+            Ok(undelivered_lossless) => {
+                unsafe {
+                    ptr::write(
+                        out,
+                        ConduitCloseResult {
+                            undelivered_lossless,
+                        },
+                    )
+                };
+                STATUS_OK
+            }
             Err(code) => code,
         }
-    });
+    }
 }
 
 #[cfg(test)]

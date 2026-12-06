@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { terminalDriver, type Tui } from "./harness"
-import { expect, hyaTui, test, textStep, toolStep } from "./hya"
+import { expect, hyaTui, pollIntervals, test, textStep, toolStep } from "./hya"
 
 async function captureOsc52(term: Tui): Promise<void> {
   await term.inspect((terminal, state) => { state.osc52 = []; terminal.parser.registerOscHandler(52, (d: string) => { state.osc52!.push(d); return true }) })
@@ -36,7 +36,7 @@ test.describe("OSC 52 clipboard, OSC 9 notifications, and OSC 0 title", () => {
   test.use({
     model: {
       steps: [
-        textStep("Alpha bravo charlie delta echo.", { chunkSize: 3, delayMs: 40 }),
+        textStep("Alpha bravo charlie delta echo.", { chunkSize: 3, delayMs: 15 }),
         textStep("Unseen reply.", { chunkSize: 4, delayMs: 25 }),
         toolStep("bash", { command: "echo notified" }),
         textStep("Ran notified."),
@@ -52,36 +52,36 @@ test.describe("OSC 52 clipboard, OSC 9 notifications, and OSC 0 title", () => {
 
     // Focused turn: running title ●, cleared when idle, silent OSC 9.
     await prompt(term, "say it")
-    await expect.poll(async () => (await titles(term)).some((t) => t.startsWith("● ")), { timeout: 20_000 }).toBe(true)
+    await expect.poll(async () => (await titles(term)).some((t) => t.startsWith("● ")), { timeout: 20_000, intervals: pollIntervals }).toBe(true)
     await term.waitForText("Alpha bravo charlie delta echo.", 20_000)
     await term.waitForIdle()
-    await expect.poll(() => lastTitle(term)).toMatch(/^[^●?✓✗]/)
+    await expect.poll(() => lastTitle(term), { intervals: pollIntervals }).toMatch(/^[^●?✓✗]/)
     expect(await osc9Payloads(term)).toEqual([])
 
     // `/copy` and mouse drag selection emit OSC 52.
     await prompt(term, "/copy")
-    await expect.poll(() => copied(term)).toEqual(["Alpha bravo charlie delta echo."])
+    await expect.poll(() => copied(term), { intervals: pollIntervals }).toEqual(["Alpha bravo charlie delta echo."])
     await captureOsc52(term)
     const at = (await term.find("bravo charlie"))!
     const start = await cellPoint(term, at.row, at.col), end = await cellPoint(term, at.row, at.col + "bravo charlie".length - 1)
     await term.mouse.move(start.x, start.y); await term.mouse.down()
     await term.mouse.move((start.x + end.x) / 2, end.y, { steps: 3 }); await term.mouse.move(end.x, end.y, { steps: 3 })
-    await expect.poll(async () => (await term.cell(at.row, at.col + 2))?.bg).toBe("#2f4d6b")
+    await expect.poll(async () => (await term.cell(at.row, at.col + 2))?.bg, { intervals: pollIntervals }).toBe("#2f4d6b")
     await term.mouse.up()
-    await expect.poll(() => copied(term)).toEqual(["bravo charlie"])
+    await expect.poll(() => copied(term), { intervals: pollIntervals }).toEqual(["bravo charlie"])
 
     // Unseen outcome while blurred sets ✓ title until focus returns.
     await prompt(term, "say it while away", { blur: true })
     await term.waitForText("Unseen reply.", 20_000)
-    await expect.poll(() => lastTitle(term), { timeout: 20_000 }).toMatch(/^✓ /)
+    await expect.poll(() => lastTitle(term), { timeout: 20_000, intervals: pollIntervals }).toMatch(/^✓ /)
     await term.focus(true)
-    await expect.poll(() => lastTitle(term)).toMatch(/^[^●?✓✗]/)
+    await expect.poll(() => lastTitle(term), { intervals: pollIntervals }).toMatch(/^[^●?✓✗]/)
 
     // Unfocused permission ask emits OSC 9 and sets ? title.
     await captureOsc9(term)
     await prompt(term, "run command", { blur: true })
-    await expect.poll(() => osc9Payloads(term), { timeout: 20_000 }).toEqual(["Permission needed: bash echo notified"])
-    await expect.poll(() => lastTitle(term), { timeout: 20_000 }).toMatch(/^\? /)
+    await expect.poll(() => osc9Payloads(term), { timeout: 20_000, intervals: pollIntervals }).toEqual(["Permission needed: bash echo notified"])
+    await expect.poll(() => lastTitle(term), { timeout: 20_000, intervals: pollIntervals }).toMatch(/^\? /)
     await term.focus(true); await term.press("1")
     await term.waitForText("Ran notified.", 20_000)
   })
@@ -97,7 +97,7 @@ test.describe("COLORFGBG auto theme and PTY bracketed paste", () => {
       const term = await tui(hyaTui(backend), { env: { HYA_TUI_CONFIG: join(prefsDir, "tui.json"), COLORFGBG: "0;15" } })
       await term.waitForText("Message, !shell, or @file · / commands")
       const border = (await term.find("┌"))!
-      await expect.poll(async () => (await term.cell(border.row, border.col))?.fg).toBe("#0b6f94")
+      await expect.poll(async () => (await term.cell(border.row, border.col))?.fg, { intervals: pollIntervals }).toBe("#0b6f94")
 
       const thirty = Array.from({ length: 30 }, (_, i) => `const value${i + 1} = compute(${i + 1})`).join("\n")
       await term.paste(thirty)
@@ -138,9 +138,9 @@ test.describe("WebUI browser Notification and document.title", { tag: "@browser-
     await term.waitForText("Message, !shell, or @file · / commands")
     await page.evaluate(() => Object.defineProperty(document, "hidden", { value: true, configurable: true }))
     await prompt(term, "say it", { blur: true })
-    await expect.poll(() => page.title(), { timeout: 20_000 }).toMatch(/^[●✓] /)
+    await expect.poll(() => page.title(), { timeout: 20_000, intervals: pollIntervals }).toMatch(/^[●✓] /)
     await term.waitForText("Notify me please.", 20_000)
-    await expect.poll(() => page.evaluate(() => (window as unknown as { notifications?: unknown[] }).notifications?.length ?? 0)).toBe(1)
+    await expect.poll(() => page.evaluate(() => (window as unknown as { notifications?: unknown[] }).notifications?.length ?? 0), { intervals: pollIntervals }).toBe(1)
     await page.waitForTimeout(300)
     expect(await page.evaluate(() => (window as unknown as { notifications?: unknown[] }).notifications?.length ?? 0)).toBe(1)
   })

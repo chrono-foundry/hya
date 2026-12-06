@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Tui } from "./harness"
 import { basicTuiComponents, installBundleFixture, workspaceFilesFixture } from "./backend"
-import { api, expect, expectStatus, hyaBin, launchTest, selfLaunch, statusSessionId, type Workspace } from "./hya"
+import { api, expect, expectStatus, hyaBin, launchTest, pollIntervals, selfLaunch, statusSessionId, type Workspace } from "./hya"
 
 type Remote = { url: string; link: string; relay: string; root: string; stopServe: () => Promise<void> }
 
@@ -102,7 +102,7 @@ test("/connect-remote connects through proxy + bridge without leaking secrets, r
   await term.type(remote.root); await term.press("Enter")
   await term.waitForText("Root 2 (Enter empty to finish)"); await term.press("Enter")
   await term.waitForText(/Created remote-project/); await term.press("Enter")
-  await expect.poll(() => term.find("Created remote-project")).toBeNull()
+  await expect.poll(() => term.find("Created remote-project"), { intervals: pollIntervals }).toBeNull()
 
   await prompt(term, "/status")
   await term.waitForText(`remote: ${remote.relay}`)
@@ -121,14 +121,14 @@ test("/connect-remote connects through proxy + bridge without leaking secrets, r
   await term.waitForText("[image] local-only.png · file not found", 10_000)
   await term.press("Enter"); await term.press("Control+c")
   await prompt(term, "after refused")
-  await expect.poll(async () => JSON.stringify(await readMessages())).toContain("after refused")
+  await expect.poll(async () => JSON.stringify(await readMessages()), { intervals: pollIntervals }).toContain("after refused")
   expect(JSON.stringify(await readMessages())).not.toContain("local-only.png")
 
   await remote.stopServe()
   await prompt(term, "/project")
   await term.waitForText("Refresh failed: unavailable: remote backend is offline", 20_000)
   await term.press("Escape")
-  await expect.poll(() => term.find("Refresh failed: unavailable: remote backend is offline")).toBeNull()
+  await expect.poll(() => term.find("Refresh failed: unavailable: remote backend is offline"), { intervals: pollIntervals }).toBeNull()
 
   await prompt(term, "/disconnect-remote")
   await expectStatus(term, "Server", /^http:\/\/127\.0\.0\.1:\d+$/)

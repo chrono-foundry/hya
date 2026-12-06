@@ -29,7 +29,7 @@ pub(crate) fn run_kit(args: Vec<String>) -> Result<()> {
         "expected --out <dir> --runner <path> --rust-fixture <path>"
     );
     let (root, scratch) = (crate::root(), tempfile::tempdir()?);
-    let source = root.join("crates/hya-backend/tests/fixtures/conformance.c");
+    let source = root.join("crates/hya-abi-v3-conformance/tests/fixtures/conformance.c");
     let suf = std::env::consts::DLL_SUFFIX;
     let (c_name, r_name) = (
         format!("conformance-c{suf}"),

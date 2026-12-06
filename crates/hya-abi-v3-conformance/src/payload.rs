@@ -1,33 +1,34 @@
 use std::ptr::{self, NonNull};
 
-use hya_native_v3_wire::handles::HandleTable;
+use hya_native_v3_wire::{ffi, handles::HandleTable};
 
-use super::ffi;
-
-pub(super) type Slabs = HandleTable<SlabAllocation>;
+pub type Slabs = HandleTable<SlabAllocation>;
 
 #[derive(Debug)]
-pub(super) struct SlabAllocation(
+pub struct SlabAllocation(
     NonNull<[u8]>,
-    #[cfg(test)] pub(super) Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    #[cfg(test)] pub(crate) Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 );
 
 // SAFETY: ownership transfers between threads; only the sole owner accesses the data.
 unsafe impl Send for SlabAllocation {}
 
 impl SlabAllocation {
-    pub(super) fn new(data: Box<[u8]>) -> Self {
+    pub fn new(data: Box<[u8]>) -> Self {
         Self(
             NonNull::from(Box::leak(data)),
             #[cfg(test)]
             None,
         )
     }
-    pub(super) fn ptr(&self) -> *mut u8 {
+    pub fn ptr(&self) -> *mut u8 {
         self.0.as_ptr().cast::<u8>()
     }
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.len() == 0
     }
 }
 
@@ -40,6 +41,40 @@ impl Drop for SlabAllocation {
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+/// Allocate a zeroed host-owned slab and register it in `slabs`.
+///
+/// # Safety
+/// `out_id` and `out_ptr` must be valid for writes when non-null.
+pub unsafe fn alloc_slab(
+    slabs: &Slabs,
+    allocating: bool,
+    size: usize,
+    out_id: *mut ffi::Handle,
+    out_ptr: *mut *mut u8,
+) -> ffi::StatusCode {
+    if out_id.is_null() || out_ptr.is_null() || size == 0 {
+        return ffi::STATUS_INVALID_ARGUMENT;
+    }
+    if !allocating {
+        return ffi::STATUS_UNAVAILABLE;
+    }
+    let mut data = Vec::new();
+    if data.try_reserve_exact(size).is_err() {
+        return ffi::STATUS_RESOURCE_EXHAUSTED;
+    }
+    data.resize(size, 0);
+    let slab = SlabAllocation::new(data.into_boxed_slice());
+    let ptr = slab.ptr();
+    let Some(id) = slabs.insert(slab) else {
+        return ffi::STATUS_RESOURCE_EXHAUSTED;
+    };
+    unsafe {
+        out_id.write(id.handle_id);
+        out_ptr.write(ptr);
+    }
+    ffi::STATUS_OK
 }
 
 /// An encoded message and its out-of-band attachments.
@@ -62,9 +97,9 @@ pub enum Attachment {
 /// A transferred slab. Reading its range does not copy the backing buffer.
 #[derive(Debug)]
 pub struct Slab {
-    pub(super) media: u32,
-    pub(super) data: SlabAllocation,
-    pub(super) range: std::ops::Range<usize>,
+    pub(crate) media: u32,
+    pub(crate) data: SlabAllocation,
+    pub(crate) range: std::ops::Range<usize>,
 }
 
 impl Slab {
@@ -94,19 +129,23 @@ impl AsRef<[u8]> for Slab {
     }
 }
 
-pub(super) fn bytes(slice: &[u8]) -> ffi::Bytes {
+pub fn bytes(slice: &[u8]) -> ffi::Bytes {
     ffi::Bytes {
         ptr: slice.as_ptr(),
         len: slice.len(),
     }
 }
 
-pub(super) const EMPTY: ffi::Bytes = ffi::Bytes {
+pub const EMPTY: ffi::Bytes = ffi::Bytes {
     ptr: ptr::null(),
     len: 0,
 };
 
-pub(super) unsafe fn slice<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
+/// Construct a shared slice from a raw FFI pointer and length.
+///
+/// # Safety
+/// When `len > 0`, `ptr` must be valid for reads of `len` elements for `'a`.
+pub unsafe fn slice<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
     if len == 0 {
         Some(&[])
     } else if ptr.is_null() || len > isize::MAX as usize / size_of::<T>() {
@@ -116,17 +155,25 @@ pub(super) unsafe fn slice<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> 
     }
 }
 
-pub(super) struct BorrowedPayload(pub ffi::Bytes, pub ffi::Attachments);
+pub struct BorrowedPayload(pub ffi::Bytes, pub ffi::Attachments);
 // SAFETY: request descriptors and their bytes are immutable while lent.
 unsafe impl Send for BorrowedPayload {}
 
 impl BorrowedPayload {
-    pub(super) unsafe fn receive(self, slabs: &Slabs) -> Option<Payload> {
+    /// Copy borrowed bytes and claim slab attachments into a `Payload`.
+    ///
+    /// # Safety
+    /// Pointers inside the borrowed FFI structs must be valid for the call duration.
+    pub unsafe fn receive(self, slabs: &Slabs) -> Option<Payload> {
         unsafe { receive(self.0, self.1, slabs) }
     }
 }
 
-pub(super) unsafe fn discard(attachments: ffi::Attachments, slabs: &Slabs) {
+/// Release any slab attachments described by `attachments`.
+///
+/// # Safety
+/// `attachments.ptr` must be valid for `attachments.len` reads when non-zero.
+pub unsafe fn discard(attachments: ffi::Attachments, slabs: &Slabs) {
     if let Some(descs) = unsafe { slice(attachments.ptr, attachments.len) } {
         for d in descs.iter().filter(|d| d.kind == ffi::ATTACHMENT_SLAB) {
             slabs.remove(d.slab_id);
@@ -134,7 +181,11 @@ pub(super) unsafe fn discard(attachments: ffi::Attachments, slabs: &Slabs) {
     }
 }
 
-pub(super) unsafe fn receive(
+/// Copy a message and claim any slab attachments from FFI descriptors.
+///
+/// # Safety
+/// Pointers inside `message` and `attachments` must be valid for reads.
+pub unsafe fn receive(
     message: ffi::Bytes,
     attachments: ffi::Attachments,
     slabs: &Slabs,
@@ -173,7 +224,7 @@ pub(super) unsafe fn receive(
     })
 }
 
-pub(super) struct EncodedPayload {
+pub struct EncodedPayload {
     message: Vec<u8>,
     borrowed: Vec<Vec<u8>>,
     descriptors: Vec<ffi::Attachment>,
@@ -184,7 +235,7 @@ unsafe impl Send for EncodedPayload {}
 unsafe impl Sync for EncodedPayload {}
 
 impl EncodedPayload {
-    pub(super) fn new(payload: Payload, slabs: &Slabs) -> Result<Self, ffi::StatusCode> {
+    pub fn new(payload: Payload, slabs: &Slabs) -> Result<Self, ffi::StatusCode> {
         let mut out = Self {
             message: payload.message,
             borrowed: Vec::new(),
@@ -229,10 +280,10 @@ impl EncodedPayload {
         }
         Ok(out)
     }
-    pub(super) fn message(&self) -> ffi::Bytes {
+    pub fn message(&self) -> ffi::Bytes {
         bytes(&self.message)
     }
-    pub(super) fn attachments(&self) -> ffi::Attachments {
+    pub fn attachments(&self) -> ffi::Attachments {
         ffi::Attachments {
             ptr: self.descriptors.as_ptr(),
             len: self.descriptors.len(),
