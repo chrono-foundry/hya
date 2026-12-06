@@ -124,7 +124,7 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
         run: bash .github/scripts/abi-v3-matrix.sh --cross-compiler
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ vars.CI_PERSISTENT_CACHE != 'true' }}
         with:
           path: target/abi-v3-matrix/releases
@@ -192,7 +192,7 @@ jobs:
       - id: bins-cache
         name: Lookup cached prebuilt binaries
         if: ${{ vars.CI_PERSISTENT_CACHE != 'true' && needs.changes.outputs.rust_hash != '' }}
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ci-bins
           key: ci-bins-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.rust_hash }}
@@ -226,7 +226,7 @@ jobs:
       - id: msrv-sdk-cache
         name: Restore cached MSRV 1.91.0 native_v3 example
         if: ${{ needs.changes.outputs.rust == 'true' && vars.CI_PERSISTENT_CACHE != 'true' }}
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/msrv-native-v3
           key: msrv-native-v3-1.91.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**', '.github/workflows/ci.yml', 'crates/hya-bundle-sdk/**', 'crates/hya-native-v3-wire/**') }}
@@ -266,7 +266,7 @@ jobs:
           cp "${CARGO_TARGET_DIR}/debug/libhya_cli_driver_example.so" "${CARGO_TARGET_DIR}/debug/libhya_mini_agents_example.so" "$stage/deps/"
       - name: save prebuilt binaries cache
         if: ${{ (steps.build-workspace.outcome == 'success' || steps.build-only.outcome == 'success') && vars.CI_PERSISTENT_CACHE != 'true' && needs.changes.outputs.rust_hash != '' && steps.bins-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ci-bins
           key: ci-bins-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.rust_hash }}
@@ -452,7 +452,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
       - name: restore cached prebuilt binaries
         if: ${{ needs.build-bin.outputs.bins_from_cache == 'true' }}
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ci-bins
           key: ci-bins-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.rust_hash }}
@@ -532,7 +532,7 @@ jobs:
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
         with:
           node-version: "24"
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ vars.CI_PERSISTENT_CACHE != 'true' }}
         with:
           path: ~/.npm
@@ -541,7 +541,7 @@ jobs:
             docs-npm-cache-${{ runner.os }}-${{ runner.arch }}-node24-
       - name: Install docs dependencies
         run: npm ci --no-audit --no-fund --prefer-offline
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: docs/site/.astro
           key: docs-astro-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('docs/site/package-lock.json', 'docs/site/astro.config.mjs', 'docs/site/src/**') }}-${{ github.sha }}
