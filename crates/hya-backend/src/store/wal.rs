@@ -165,7 +165,7 @@ pub(super) struct WalCheckpointer {
     options: SqliteConnectOptions,
     conn: Mutex<Option<SqliteConnection>>,
     stop: Notify,
-    busy_timeout: Duration,
+    checkpoint_timeout: Duration,
 }
 
 impl WalCheckpointer {
@@ -174,16 +174,16 @@ impl WalCheckpointer {
     pub(super) fn lazy(
         options: SqliteConnectOptions,
         progress: Arc<WalProgress>,
-        busy_timeout: Duration,
+        checkpoint_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             progress,
             options: options
-                .busy_timeout(busy_timeout)
+                .busy_timeout(Duration::ZERO)
                 .pragma("wal_autocheckpoint", "0"),
             conn: Mutex::new(None),
             stop: Notify::new(),
-            busy_timeout,
+            checkpoint_timeout,
         })
     }
 
@@ -217,6 +217,7 @@ impl WalCheckpointer {
         Ok(())
     }
 
+    // Suppress best-effort spill writes while the WAL approaches its cap.
     pub(super) fn needs_truncate(&self) -> bool {
         self.progress.pressure.load(Ordering::Relaxed)
             || self.progress.bytes.load(Ordering::Relaxed) >= self.progress.ceiling * 3 / 4
@@ -228,23 +229,37 @@ impl WalCheckpointer {
 
     // The caller holds the sole writer checkout, with no SQLite write tx active.
     pub(super) async fn prepare_write(&self, force: bool) -> Result<(), StoreError> {
-        if !force && !self.needs_truncate() {
+        // PASSIVE and SQLite's automatic WAL reuse handle the soft limit.
+        // Wait for readers only after a write has hit the physical cap.
+        if !force && !self.progress.pressure.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let mut slot = self.conn.lock().await;
-        let conn = self.connect_if_needed(&mut slot).await?;
-        let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA main.wal_checkpoint(TRUNCATE)")
-            .fetch_one(&mut *conn)
-            .await?;
-        if busy != 0 {
-            return Err(StoreError::StorageTimeout {
-                operation: "wal_checkpoint",
-                timeout: self.busy_timeout,
-            });
+        let deadline = tokio::time::Instant::now() + self.checkpoint_timeout;
+        loop {
+            let busy = {
+                let mut slot = self.conn.lock().await;
+                let conn = self.connect_if_needed(&mut slot).await?;
+                let (busy, _, _): (i64, i64, i64) =
+                    sqlx::query_as("PRAGMA main.wal_checkpoint(TRUNCATE)")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                busy
+            };
+            if busy == 0 {
+                self.progress.bytes.store(0, Ordering::Relaxed);
+                self.progress.pressure.store(false, Ordering::Relaxed);
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(StoreError::StorageTimeout {
+                    operation: "wal_checkpoint",
+                    timeout: self.checkpoint_timeout,
+                });
+            }
+            // Leave SQLite's checkpoint and writer locks free while readers drain.
+            tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
         }
-        self.progress.bytes.store(0, Ordering::Relaxed);
-        self.progress.pressure.store(false, Ordering::Relaxed);
-        Ok(())
     }
 
     pub(super) fn start(self: &Arc<Self>) {
@@ -415,3 +430,25 @@ unsafe extern "C" fn write_wal(
 
 #[cfg(test)]
 pub(super) const TEST_CEILING: u64 = 512 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn soft_pressure_does_not_open_a_writer_side_checkpoint() -> Result<(), StoreError> {
+        let progress = Arc::new(WalProgress::new(TEST_CEILING));
+        progress
+            .bytes
+            .store(TEST_CEILING * 3 / 4, Ordering::Relaxed);
+        let checkpointer = WalCheckpointer::lazy(
+            SqliteConnectOptions::new(),
+            progress,
+            Duration::from_secs(1),
+        );
+        assert!(checkpointer.needs_truncate());
+        checkpointer.prepare_write(false).await?;
+        assert!(checkpointer.conn.lock().await.is_none());
+        Ok(())
+    }
+}

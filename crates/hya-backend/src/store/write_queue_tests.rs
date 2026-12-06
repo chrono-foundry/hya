@@ -796,10 +796,11 @@ async fn ignore_and_rollback_triggers_reject_only_the_submission_and_its_depende
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn degraded_read_folds_disk_while_another_sessions_projection_is_publishing() {
+async fn delayed_reducer_keeps_other_sessions_and_later_groups_publishable() {
     let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
     let first = SessionId::new();
     let second = SessionId::new();
+    let third = SessionId::new();
     let entered = Arc::new(Notify::new());
     let (release, receiver) = std::sync::mpsc::channel();
     let gate = {
@@ -810,9 +811,12 @@ async fn degraded_read_folds_disk_while_another_sessions_projection_is_publishin
         })
     };
     store
-        .set_stateful_reducers(vec![Gated::new("test/pause", 1, Some(gate))])
+        .set_stateful_reducers(vec![
+            Gated::new("test/pause", 1, Some(gate)),
+            Gated::new("test/peer", 1, None),
+        ])
         .unwrap();
-    for session in [first, second] {
+    for session in [first, second, third] {
         store
             .append_events(session, title(session, "old".into()))
             .await
@@ -828,6 +832,7 @@ async fn degraded_read_folds_disk_while_another_sessions_projection_is_publishin
             Some("old")
         );
     }
+    let baseline_bytes = store.projection_cache_bytes();
     let raw = store.begin_transaction().await.unwrap();
     let mut first_write = Box::pin(store.append_interactive_event(
         first,
@@ -838,25 +843,132 @@ async fn degraded_read_folds_disk_while_another_sessions_projection_is_publishin
             payload: serde_json::Value::Null,
         },
     ));
-    let mut second_write =
-        Box::pin(store.append_interactive_event(second, title(second, "new".into()).remove(0)));
+    let mut second_write = Box::pin(store.append_interactive_event(
+        second,
+        Event::Extension {
+            session: second,
+            bundle: "test/peer".into(),
+            kind: "peer".into(),
+            payload: serde_json::Value::Null,
+        },
+    ));
     assert!(poll!(&mut first_write).is_pending());
     assert!(poll!(&mut second_write).is_pending());
-    // Model the recovery interval with synchronous writes restored and health
-    // still degraded while a commit is being published.
-    store.write_queue.as_ref().unwrap().0.0.state().degraded = Some("recovering".into());
     raw.rollback().await.unwrap();
     tokio::time::timeout(WRITE_TIMEOUT, entered.notified())
         .await
         .unwrap();
-    assert!(store.write_queue.as_ref().unwrap().0.0.state().publishing);
-    let observed = store.read_projection_shared(second).await;
+
+    let queue = store.write_queue.as_ref().unwrap();
+    assert!(queue.cached_base(first).is_none());
+    let mut next_first = Box::pin(
+        store.append_interactive_event(first, title(first, "same session".into()).remove(0)),
+    );
+    assert!(poll!(&mut next_first).is_pending());
+    let other_writes = tokio::time::timeout(Duration::from_secs(1), async {
+        let peer = (&mut second_write).await.unwrap();
+        let core = store
+            .append_events(third, title(third, "later group".into()))
+            .await
+            .unwrap();
+        (peer, core)
+    })
+    .await;
+    let while_paused_bytes = store.projection_cache_bytes();
+    let first_still_pending = poll!(&mut first_write).is_pending();
+    let later_still_pending = poll!(&mut next_first).is_pending();
     release.send(()).unwrap();
-    first_write.await.unwrap();
-    let committed = second_write.await.unwrap();
-    let observed = observed.unwrap();
-    assert_eq!(observed.last_seq, committed[0].seq.0);
-    assert_eq!(observed.session.title.as_deref(), Some("new"));
+
+    let (peer, core) =
+        other_writes.expect("independent sessions published while the reducer waited");
+    assert!(first_still_pending && later_still_pending);
+    assert!(while_paused_bytes >= baseline_bytes);
+    for (session, events) in [(second, peer), (third, core)] {
+        let base = queue.cached_base(session).unwrap();
+        assert_eq!(base.projection.last_seq, events[0].seq.0);
+        assert_eq!(
+            base.bytes,
+            Some(crate::store::projection_size::projection_bytes(
+                &base.projection
+            ))
+        );
+    }
+    let first_events = first_write.await.unwrap();
+    let later_events = next_first.await.unwrap();
+    assert!(first_events[0].seq.0 < later_events[0].seq.0);
+    let base = queue.cached_base(first).unwrap();
+    assert_eq!(base.projection.last_seq, later_events[0].seq.0);
+    assert_eq!(
+        base.projection.session.title.as_deref(),
+        Some("same session")
+    );
+}
+
+#[tokio::test]
+async fn degraded_reducer_does_not_block_the_runtime_thread() {
+    let (_db, store, mut external) = Db::open(Duration::from_millis(80)).await;
+    let session = SessionId::new();
+    let entered = Arc::new(Notify::new());
+    let (release, receiver) = std::sync::mpsc::channel();
+    let gate = {
+        let entered = Arc::clone(&entered);
+        Box::new(move || {
+            entered.notify_one();
+            receiver.recv_timeout(WRITE_TIMEOUT).unwrap();
+        })
+    };
+    store
+        .set_stateful_reducers(vec![Gated::new("test/ram", 1, Some(gate))])
+        .unwrap();
+    store
+        .append_events(session, title(session, "base".into()))
+        .await
+        .unwrap();
+    store.read_projection_shared(session).await.unwrap();
+    lock(&mut external).await;
+
+    let write = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store
+                .append_interactive_event(
+                    session,
+                    Event::Extension {
+                        session,
+                        bundle: "test/ram".into(),
+                        kind: "pause".into(),
+                        payload: serde_json::Value::Null,
+                    },
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .expect("RAM reducer entered while SQLite could not write");
+    assert!(store.write_queue.as_ref().unwrap().is_degraded());
+    assert!(!write.is_finished());
+    release.send(()).unwrap();
+    write.await.unwrap().unwrap();
+    unlock(&mut external).await;
+    assert!(matches!(
+        store.drain_for_exit(WRITE_TIMEOUT).await,
+        ExitDrainReport::Recovered { .. }
+    ));
+}
+
+#[test]
+fn stale_snapshot_completion_leaves_the_current_slot_owned() {
+    let session = SessionId::new();
+    let current = (session, 2, 0);
+    let mut state = QueueState {
+        snapshot_in_flight: Some(current),
+        ..QueueState::default()
+    };
+    state.clear_snapshot((session, 1, 0));
+    assert_eq!(state.snapshot_in_flight, Some(current));
+    state.clear_snapshot(current);
+    assert!(state.snapshot_in_flight.is_none());
 }
 
 #[tokio::test]
@@ -943,19 +1055,27 @@ async fn exercise_wal_ceiling(rounds: impl Iterator) {
                 "pinned readers should force checkpoint pressure"
             );
         }
-        let before = wal_bytes();
-        let mut pending = Box::pin(store.append_events(session, title(session, "after".into())));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), &mut pending)
-                .await
-                .is_err()
+        // Crossing the soft watermark still leaves room for a small commit
+        // even while both readers keep their original snapshots.
+        let committed = tokio::time::timeout(
+            Duration::from_secs(1),
+            store.append_events(session, title(session, "after".into())),
+        )
+        .await
+        .expect("soft WAL pressure stalled a write with space remaining")
+        .unwrap();
+        assert_eq!(store.health(), StoreHealth::Healthy);
+        assert_eq!(
+            reader.replay(session).await.unwrap().last(),
+            committed.last()
         );
-        assert_eq!(wal_bytes(), before);
+        assert!(wal_bytes() < wal::TEST_CEILING);
 
         local.rollback().await.unwrap();
         remote.rollback().await.unwrap();
-        pending.await.unwrap();
-        assert!(wal_bytes() < before);
+        let _writer = store.writer_pool.acquire().await.unwrap();
+        inner.wal.prepare_write(true).await.unwrap();
+        assert!(wal_bytes() < wal::TEST_CEILING / 4);
         assert_eq!(store.health(), StoreHealth::Healthy);
     }
 }
@@ -2269,14 +2389,8 @@ mod projection_contention {
             .await
             .unwrap();
         let view = store.read_projection_shared(session).await.unwrap();
-        let mut buffer = SnapshotBuffer {
-            bytes: Vec::new(),
-            limit,
-        };
-        let error = view.write_snapshot_with(&mut buffer, "").unwrap_err();
-        assert_eq!(error.io_error_kind(), Some(io::ErrorKind::FileTooLarge));
-        assert!(buffer.bytes.capacity() <= limit);
-        assert!(buffer.bytes.len() < limit);
+        let error = encode_snapshot_bounded(&view, "", limit).unwrap_err();
+        assert!(is_snapshot_too_large(&error));
         store.projections.set_snapshot_interval(1);
         queue
             .request_snapshot(session, &view, store.projections.reducers_epoch())

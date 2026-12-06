@@ -4,7 +4,7 @@
 //! bounded groups of submissions in `BEGIN IMMEDIATE` transactions, with event
 //! sequence numbers assigned in writer order.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::num::{NonZeroU16, NonZeroU32};
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
 use hya_native_v3_wire::domain::{Envelope, Event, EventSeq, Projection, SessionId, now_millis};
 use sqlx::{Connection as _, Row as _, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
@@ -20,7 +21,10 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use crate::store::StoreError;
 use crate::store::bundle_claim::BundleClaim;
 use crate::store::durable_write::{DurableWrite, MutationKind, WriteResult, insert_blobs};
-use crate::store::projection_cache::{Folded, PreparedFold, ProjectionCache};
+use crate::store::projection_cache::{
+    Folded, PreparedFold, ProjectionCache, STATEFUL_PUBLICATION_LIMIT, encode_snapshot_bounded,
+    is_snapshot_too_large,
+};
 use crate::store::session_index::SessionSummaryIndex;
 use crate::store::session_placement::PlacementFeed;
 use crate::store::wal::{self, WalCheckpointer};
@@ -225,6 +229,7 @@ pub(super) struct QueuedOp {
 }
 
 type Ack = oneshot::Sender<Result<WriteResult, StoreError>>;
+type Published = futures::future::Shared<oneshot::Receiver<()>>;
 
 struct QueueEntry {
     op: Arc<QueuedOp>,
@@ -258,32 +263,6 @@ impl QueueEntry {
 const INTERACTIVE_OPS: usize = 4;
 const INTERACTIVE_BYTES: u32 = 64 * 1024;
 const INTERACTIVE_BURST: usize = INTERACTIVE_OPS;
-
-struct SnapshotBuffer {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl io::Write for SnapshotBuffer {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let needed = self.bytes.len() + buf.len();
-        if needed > self.limit {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
-        if needed > self.bytes.capacity() {
-            let capacity = needed
-                .max(self.bytes.capacity().saturating_mul(2))
-                .min(self.limit);
-            self.bytes.reserve_exact(capacity - self.bytes.len());
-        }
-        self.bytes.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 // An admission can fail or be cancelled before the writer takes ownership.
 // Notify after capacity is returned, without taking QueueState from Drop.
@@ -383,6 +362,8 @@ struct QueueState {
     // Active group and any numbered, RAM-acknowledged tail.
     publishing: bool,
     publishing_sessions: HashSet<SessionId>,
+    // Only sessions with deferred durable cache work have a tail.
+    reducer_tails: HashMap<SessionId, (u64, Published)>,
     acknowledged_tail: Arc<Vec<Arc<QueuedOp>>>,
     acknowledged_seq: HashMap<SessionId, u64>,
     queue: VecDeque<QueueEntry>,
@@ -410,6 +391,12 @@ impl QueueState {
         }
     }
 
+    fn clear_snapshot(&mut self, key: (SessionId, u64, u64)) {
+        if self.snapshot_in_flight == Some(key) {
+            self.snapshot_in_flight = None;
+        }
+    }
+
     fn schedule_snapshots(&mut self, sessions: impl IntoIterator<Item = SessionId>, limit: usize) {
         for session in sessions {
             if self.pending_snapshots.len() == limit {
@@ -431,7 +418,11 @@ impl QueueState {
     }
 
     fn raw_can_start(&self) -> bool {
-        !self.raw_tx_active && self.queue.is_empty() && self.raw_has_priority()
+        !self.raw_tx_active
+            && !self.publishing
+            && self.reducer_tails.is_empty()
+            && self.queue.is_empty()
+            && self.raw_has_priority()
     }
 
     fn raw_has_priority(&self) -> bool {
@@ -497,7 +488,8 @@ struct Inner {
     shutdown: Notify,
     state: Mutex<QueueState>,
     // Serializes RAM and durable cache publication, independently of admission.
-    cache_publish: tokio::sync::Mutex<()>,
+    cache_publish: Arc<tokio::sync::Mutex<()>>,
+    reducer_slots: Semaphore,
     // Striped per-session epochs bumped at both edges of publication and on delete/invalidation.
     session_epochs: Box<[AtomicU64; EPOCH_STRIPES]>,
     #[cfg(test)]
@@ -575,7 +567,10 @@ impl RawTxGuard {
                 if st
                     .snapshot_in_flight
                     .is_some_and(|(id, _, _)| id == *session)
+                    && st.snapshot_ready.is_some()
                 {
+                    // An active encoder owns the slot until it returns. Its
+                    // SQLite upsert will verify the anchor after deletion.
                     st.snapshot_in_flight = None;
                     ready = st.snapshot_ready.take();
                 }
@@ -866,7 +861,8 @@ impl WriteQueue {
                 next_seq,
                 ..Default::default()
             }),
-            cache_publish: tokio::sync::Mutex::new(()),
+            cache_publish: Arc::new(tokio::sync::Mutex::new(())),
+            reducer_slots: Semaphore::new(STATEFUL_PUBLICATION_LIMIT),
             session_epochs: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
             #[cfg(test)]
             snapshot_encodes: AtomicU64::new(0),
@@ -1584,15 +1580,26 @@ fn estimated_wal_footprint(entry: &QueueEntry) -> u64 {
         .saturating_add(rows.saturating_mul(PER_ROW_WAL_OVERHEAD))
 }
 
-fn acknowledge_degraded(inner: &Inner) {
+fn acknowledge_degraded(inner: &Arc<Inner>) {
     // A submitting task can publish RAM acknowledgements while the writer is
     // awaiting SQLite. Other submitters only enqueue while that fold runs.
-    let Ok(publication) = inner.cache_publish.try_lock() else {
+    let Ok(publication) = Arc::clone(&inner.cache_publish).try_lock_owned() else {
         return;
     };
+    let inner = Arc::clone(inner);
+    tokio::task::spawn_blocking(move || {
+        publish_degraded(&inner, publication);
+    });
+}
+
+fn publish_degraded(inner: &Inner, publication: tokio::sync::OwnedMutexGuard<()>) {
     let mut st = inner.state();
     loop {
-        if !st.acknowledge_in_ram || st.dynamic_active || st.raw_tx_active {
+        if !st.acknowledge_in_ram
+            || st.dynamic_active
+            || st.raw_tx_active
+            || !st.reducer_tails.is_empty()
+        {
             break;
         }
         while let Some(mut entry) = st.take_next() {
@@ -1638,10 +1645,9 @@ fn acknowledge_degraded(inner: &Inner) {
         let acks: Vec<_> = ready
             .into_iter()
             .map(|(op, waiter)| {
-                inner.projections.apply_envelopes(
-                    op.events.iter().map(|(session, env, _)| (*session, env)),
-                    false,
-                );
+                inner
+                    .projections
+                    .apply_envelopes_ram(op.events.iter().map(|(session, env, _)| (*session, env)));
                 inner
                     .session_index
                     .record_events(op.events.iter().map(|(session, env, _)| (*session, env)));
@@ -1969,7 +1975,7 @@ async fn encode_snapshot_background(
         .periodic_snapshot(session)
         .filter(|(_, epoch)| *epoch == generation)
     else {
-        inner.state().snapshot_in_flight = None;
+        inner.state().clear_snapshot((session, 0, 0));
         inner.queue_progress.notify_waiters();
         if let Some(waiter) = waiter {
             let _ = waiter.send(Ok(WriteResult::default()));
@@ -1981,6 +1987,9 @@ async fn encode_snapshot_background(
     let superseded = {
         let mut st = inner.state();
         if st.snapshot_in_flight != Some((session, 0, 0)) {
+            if let Some(waiter) = waiter {
+                let _ = waiter.send(Ok(WriteResult::default()));
+            }
             return;
         }
         st.snapshot_in_flight = Some((session, seq, epoch));
@@ -2003,7 +2012,7 @@ async fn encode_snapshot_background(
         Ok(view) => view,
         Err(error) => {
             tracing::debug!(%session, %error, "periodic snapshot not rendered");
-            inner.state().snapshot_in_flight = None;
+            inner.state().clear_snapshot((session, seq, epoch));
             inner.queue_progress.notify_waiters();
             if let Some(waiter) = waiter {
                 let _ = waiter.send(Err(error));
@@ -2014,20 +2023,12 @@ async fn encode_snapshot_background(
     };
     let limit = inner.bulk_budget.max_bytes as usize;
     let sig = inner.projections.signature();
-    let encoded = tokio::task::spawn_blocking(move || {
-        let mut buffer = SnapshotBuffer {
-            bytes: Vec::new(),
-            limit,
-        };
-        view.write_snapshot_with(&mut buffer, &sig)
-            .map_err(StoreError::from)
-            .map(|()| buffer.bytes)
-    })
-    .await;
+    let encoded =
+        tokio::task::spawn_blocking(move || encode_snapshot_bounded(&view, &sig, limit)).await;
     let payload = match encoded {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(error)) => {
-            let oversized = matches!(&error, StoreError::Json(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge));
+            let oversized = is_snapshot_too_large(&error);
             if oversized {
                 inner
                     .projections
@@ -2035,7 +2036,7 @@ async fn encode_snapshot_background(
             } else {
                 tracing::debug!(%session, %error, "periodic snapshot not encoded");
             }
-            inner.state().snapshot_in_flight = None;
+            inner.state().clear_snapshot((session, seq, epoch));
             inner.queue_progress.notify_waiters();
             if let Some(waiter) = waiter {
                 let _ = waiter.send(if oversized {
@@ -2049,7 +2050,7 @@ async fn encode_snapshot_background(
         }
         Err(error) => {
             tracing::debug!(%session, %error, "periodic snapshot encoder task failed");
-            inner.state().snapshot_in_flight = None;
+            inner.state().clear_snapshot((session, seq, epoch));
             inner.queue_progress.notify_waiters();
             if let Some(waiter) = waiter {
                 let _ = waiter.send(Err(StoreError::from(sqlx::Error::WorkerCrashed)));
@@ -2355,45 +2356,63 @@ fn halt_ambiguous_mixed_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, error
 }
 
 async fn publish_batch(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     ops: &mut Vec<Arc<QueuedOp>>,
     mut completion: BatchCompletion,
 ) {
     let split = completion.results.len() < ops.len();
     let publication = inner.cache_publish.lock().await;
-    let mut touched_sessions = HashSet::new();
+    let registry = inner.projections.stateful();
+    let mut core = BTreeMap::<_, Vec<_>>::new();
+    for (op, result) in ops.iter().zip(&completion.results) {
+        if let Ok(result) = result {
+            for (session, envelope) in committed_envelopes(op, result) {
+                core.entry(session).or_default().push(envelope);
+            }
+        }
+    }
+    let mut deferred = HashMap::new();
+    let mut jobs = Vec::new();
     {
         let mut st = inner.state();
         st.publishing = true;
-        for (op, result) in ops.iter().zip(&completion.results) {
-            if let Ok(result) = result {
-                st.acknowledge_in_ram = false;
-                for (session, env) in committed_envelopes(op, result) {
-                    touched_sessions.insert(session);
-                    st.next_seq = st.next_seq.max(env.seq.0);
-                }
-            }
+        if completion.results.iter().any(Result::is_ok) {
+            st.acknowledge_in_ram = false;
         }
-        for &session in &touched_sessions {
+        core.retain(|&session, events| {
+            let seq = events[events.len() - 1].seq.0;
+            st.next_seq = st.next_seq.max(seq);
             inner.fence_session(session);
             st.publishing_sessions.insert(session);
-        }
+            if st.reducer_tails.contains_key(&session)
+                || events.iter().any(|event| registry.route(event).is_some())
+            {
+                let (done, published) = oneshot::channel();
+                let published = published.shared();
+                let previous = st
+                    .reducer_tails
+                    .insert(session, (seq, published.clone()))
+                    .map(|(_, predecessor)| predecessor);
+                deferred.insert(session, published);
+                jobs.push((session, seq, std::mem::take(events), previous, done));
+                false
+            } else {
+                true
+            }
+        });
     }
-    let due = inner
+    let mut due = Vec::new();
+    inner
         .projections
-        .apply_envelopes_async(
-            ops.iter()
-                .zip(&completion.results)
-                .filter_map(|(op, result)| {
-                    result
-                        .as_ref()
-                        .ok()
-                        .map(|result| committed_envelopes(op, result))
-                })
-                .flatten(),
-            true,
-        )
-        .await;
+        .apply_core_sessions_in_place(&core, &registry, &mut due);
+    let core_sessions: Vec<_> = core.into_keys().collect();
+    let jobs: Vec<_> = jobs
+        .into_iter()
+        .map(|(session, seq, events, previous, done)| {
+            let events = events.into_iter().cloned().collect::<Vec<_>>();
+            (session, seq, events, previous, done)
+        })
+        .collect();
     for (op, result) in ops.iter().zip(&completion.results) {
         if let Ok(result) = result
             && result.snapshot_written
@@ -2448,11 +2467,6 @@ async fn publish_batch(
         if removed_acknowledged {
             st.refresh_acknowledged_tail();
         }
-        st.publishing = false;
-        for &session in &touched_sessions {
-            st.publishing_sessions.remove(&session);
-            inner.fence_session(session);
-        }
         st.dynamic_active &= split;
         if let Some(reason) = completion.halt.or_else(|| st.flush_halted.clone()) {
             halt_flusher_locked(inner, &mut st, &reason);
@@ -2481,15 +2495,54 @@ async fn publish_batch(
                 .flatten(),
         );
     }
+    for (entry, result) in &ready_to_ack {
+        if !entry.cache_applied
+            && let Ok(result) = result
+        {
+            for (_, envelope) in committed_envelopes(&entry.op, result) {
+                inner.placements.event(envelope);
+            }
+        }
+    }
+    {
+        let mut st = inner.state();
+        for session in core_sessions {
+            st.publishing_sessions.remove(&session);
+            inner.fence_session(session);
+        }
+        st.publishing = false;
+    }
     for (mut entry, result) in ready_to_ack {
         match result {
             Ok(result) => {
-                if !entry.cache_applied {
-                    for (_, envelope) in committed_envelopes(&entry.op, &result) {
-                        inner.placements.event(envelope);
-                    }
+                let mut sessions = HashSet::new();
+                let dependencies: Vec<_> = if deferred.is_empty() {
+                    Vec::new()
+                } else {
+                    entry
+                        .op
+                        .events
+                        .iter()
+                        .filter_map(|(session, _, _)| {
+                            deferred
+                                .get(session)
+                                .filter(|_| sessions.insert(*session))
+                                .cloned()
+                        })
+                        .collect()
+                };
+                if dependencies.is_empty() {
+                    entry.acknowledge(true, result);
+                } else {
+                    // Keep the admission permits until the cached fold is done.
+                    let inner = Arc::clone(inner);
+                    tokio::spawn(async move {
+                        futures::future::join_all(dependencies).await;
+                        entry.acknowledge(true, result);
+                        drop(entry);
+                        inner.wake.notify_one();
+                    });
                 }
-                entry.acknowledge(true, result);
             }
             Err(error) => {
                 if let Some(tx) = entry.waiter.take() {
@@ -2499,6 +2552,49 @@ async fn publish_batch(
         }
     }
     drop(publication);
+    for (session, seq, events, previous, done) in jobs {
+        let inner = Arc::clone(inner);
+        let registry = Arc::clone(&registry);
+        tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let slot = inner.reducer_slots.acquire().await;
+            let events: Vec<_> = events.iter().collect();
+            let due = inner
+                .projections
+                .apply_session_envelopes_async(session, &events, true, &registry)
+                .await;
+            drop(slot);
+            let acknowledge_in_ram = {
+                let mut st = inner.state();
+                if due {
+                    st.schedule_snapshots([session], inner.bulk_budget.max_ops);
+                }
+                if st
+                    .reducer_tails
+                    .get(&session)
+                    .is_some_and(|(tail, _)| *tail == seq)
+                {
+                    st.reducer_tails.remove(&session);
+                    st.publishing_sessions.remove(&session);
+                    inner.fence_session(session);
+                }
+                st.acknowledge_in_ram && st.reducer_tails.is_empty()
+            };
+            let _ = done.send(());
+            inner.queue_progress.notify_waiters();
+            inner.wake.notify_one();
+            if acknowledge_in_ram {
+                acknowledge_degraded(&inner);
+            }
+            if !inner.wal.needs_truncate() {
+                inner
+                    .projections
+                    .kick_spill(&inner.writer_pool, inner.write_timeout);
+            }
+        });
+    }
     if acknowledge_in_ram {
         acknowledge_degraded(inner);
     }
