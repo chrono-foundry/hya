@@ -104,6 +104,25 @@ name determines whether clients enforce the built-in official policy. The
 manifest trust tier cannot grant installed trust. Verification determines
 the installed tier.
 
+## Artifact download cache
+
+Hya caches verified registry downloads by SHA-256 as `<sha256>.hyabundle`
+and, when supplied, `<sha256>.sigstore.json`. The cache directory is
+`$HYA_HOME/cache/registry/artifacts/` when `HYA_HOME` is nonempty,
+otherwise `$XDG_CACHE_HOME/hya/registry/artifacts/` when `XDG_CACHE_HOME`
+is nonempty, or `$HOME/.cache/hya/registry/artifacts/` by default.
+
+Set `HYA_REGISTRY_NO_CACHE=1` to bypass cache reads and writes. Hya trims
+whitespace and lowercases ASCII letters when reading the value. An unset
+variable, an empty value, `0`, `false`, or `no` leaves caching enabled.
+Every other text value disables it.
+
+`file://` mirrors and `file://` artifact URLs always bypass the download
+cache. On a cache hit Hya still verifies the archive size, SHA-256, and
+applicable Sigstore policy. If the cached files are missing or fail
+verification, Hya fetches the artifact and any declared Sigstore sidecar
+from the registry URLs.
+
 ## Interface definitions
 
 The following object schemas describe the JSON fields. A `?` marks a field
