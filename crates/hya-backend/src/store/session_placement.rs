@@ -116,8 +116,10 @@ impl SessionStore {
                             a.seq AS archive_seq, json_extract(a.payload, '$.type') AS archive_kind
                      FROM session s LEFT JOIN event_log a ON a.seq = (
                         SELECT seq FROM event_log WHERE session_id = s.id
-                          AND (payload GLOB '{\"type\":\"session_archived\",*'
-                               OR payload GLOB '{\"type\":\"session_unarchived\",*')
+                          AND (instr(payload, '\"session_archived\"') > 0
+                               OR instr(payload, '\"session_unarchived\"') > 0)
+                          AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.type') END
+                              IN ('session_archived', 'session_unarchived')
                         ORDER BY seq DESC LIMIT 1
                      )",
                 )
@@ -179,5 +181,142 @@ impl SessionStore {
             }
         }
         Ok(placements)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use hya_native_v3_wire::domain::{MessageId, PartId, SessionKind};
+
+    #[tokio::test]
+    async fn non_canonical_json_archive_and_files_changed_are_indexed() {
+        let store = SessionStore::connect(":memory:").await.unwrap();
+        let project = ProjectId::new();
+        let s_spaced = SessionId::new();
+        let s_reordered = SessionId::new();
+        let s_false_pos = SessionId::new();
+
+        for s in [s_spaced, s_reordered, s_false_pos] {
+            store
+                .append_event(
+                    s,
+                    &Event::SessionCreated {
+                        session: s,
+                        parent: None,
+                        agent: "build".into(),
+                        model: "fake".into(),
+                        workdir: "/tmp".into(),
+                        project: Some(project),
+                        kind: SessionKind::Project,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        // Insert non-canonical valid JSON directly into event_log:
+        // - spaced colon after `"type"`
+        // - `"type"` NOT the first JSON key
+        // - malformed non-JSON row (must not break index/query)
+        // - `text_delta` containing `"session_archived"` and `"files_changed"` as text
+        let msg = MessageId::new();
+        let part = PartId::new();
+        let mut tx = store.begin_transaction().await.unwrap();
+        let spaced_archive =
+            format!(r#"{{ "type" : "session_archived", "session" : "{s_spaced}" }}"#);
+        sqlx::query("INSERT INTO event_log (session_id, payload, ts) VALUES (?, ?, 10)")
+            .bind(s_spaced.storage_key())
+            .bind(&spaced_archive)
+            .execute(&mut **tx.inner_mut())
+            .await
+            .unwrap();
+
+        let reordered_archive =
+            format!(r#"{{"session":"{s_reordered}","type":"session_archived"}}"#);
+        let reordered_unarchive =
+            format!(r#"{{"session" : "{s_reordered}", "type" : "session_unarchived"}}"#);
+        sqlx::query("INSERT INTO event_log (session_id, payload, ts) VALUES (?, ?, 11)")
+            .bind(s_reordered.storage_key())
+            .bind(&reordered_archive)
+            .execute(&mut **tx.inner_mut())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO event_log (session_id, payload, ts) VALUES (?, ?, 12)")
+            .bind(s_reordered.storage_key())
+            .bind(&reordered_unarchive)
+            .execute(&mut **tx.inner_mut())
+            .await
+            .unwrap();
+
+        // Non-canonical `files_changed` (reordered keys + spaced colons) must fire trigger.
+        let non_canonical_files = format!(
+            r#"{{"session": "{s_spaced}", "message": "{msg}", "files": [{{"path": "/noncanon/a.rs", "before": {{"kind": "absent"}}}}], "type": "files_changed"}}"#
+        );
+        sqlx::query("INSERT INTO event_log (session_id, payload, ts) VALUES (?, ?, 15)")
+            .bind(s_spaced.storage_key())
+            .bind(&non_canonical_files)
+            .execute(&mut **tx.inner_mut())
+            .await
+            .unwrap();
+
+        // False-positive text_delta mentioning type names + malformed non-JSON row.
+        let false_pos_text = format!(
+            r#"{{"type":"text_delta","session":"{s_false_pos}","message":"{msg}","part":"{part}","delta":"literal \"session_archived\" and \"files_changed\""}}"#
+        );
+        sqlx::query("INSERT INTO event_log (session_id, payload, ts) VALUES (?, ?, 16)")
+            .bind(s_false_pos.storage_key())
+            .bind(&false_pos_text)
+            .execute(&mut **tx.inner_mut())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO event_log (session_id, payload, ts) VALUES (?, ?, 17)")
+            .bind(s_false_pos.storage_key())
+            .bind("not valid json \"session_archived\" \"files_changed\"")
+            .execute(&mut **tx.inner_mut())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let placements = store.session_placements().await.unwrap();
+        assert!(placements[&s_spaced].archived);
+        assert!(!placements[&s_reordered].archived);
+        assert!(placements[&s_reordered].archive_seq > EventSeq(0));
+        assert!(!placements[&s_false_pos].archived);
+        assert_eq!(placements[&s_false_pos].archive_seq, EventSeq(0));
+
+        // Verify `event_log_file_changed` trigger indexed the non-canonical `files_changed` row.
+        let file_changes = store
+            .project_file_changes(project, 0, 50, None)
+            .await
+            .unwrap();
+        assert_eq!(file_changes.len(), 1);
+        assert_eq!(file_changes[0].path, "/noncanon/a.rs");
+        assert!(file_changes[0].created);
+
+        // Verify SQLite uses the partial covering index `event_log_session_archive`.
+        let plan_rows: Vec<String> = sqlx::query(
+            "EXPLAIN QUERY PLAN \
+             SELECT seq FROM event_log WHERE session_id = ? \
+               AND (instr(payload, '\"session_archived\"') > 0 \
+                    OR instr(payload, '\"session_unarchived\"') > 0) \
+               AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.type') END \
+                   IN ('session_archived', 'session_unarchived') \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(s_spaced.storage_key())
+        .fetch_all(&store.read_pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get::<String, _>("detail").unwrap())
+        .collect();
+        assert!(
+            plan_rows
+                .iter()
+                .any(|line| line.contains("event_log_session_archive")),
+            "expected query plan to use event_log_session_archive, got: {plan_rows:?}"
+        );
     }
 }

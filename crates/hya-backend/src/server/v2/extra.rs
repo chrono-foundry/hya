@@ -24,8 +24,7 @@ use hashlink::LinkedHashMap;
 use hya_api::error::Code;
 use hya_api::v2::{self as pb, pty_client_frame::Frame as CF, pty_server_frame::Frame as SF};
 use hya_native_v3_wire::domain::{
-    FinishReason, MessageId, MessageProjection, PartId, PartProjection, Projection, Role,
-    SessionId, TodoItem, TodoStatus, ToolPartState,
+    MessageId, MessageProjection, PartId, Projection, Role, SessionId, TodoItem, TodoStatus,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -243,6 +242,7 @@ ep!(path_q revoke_session_grant(st, id, "grant" => req: pb::RevokeSessionGrantRe
 
 const MAX_CACHED_MESSAGE_RESPONSES: usize = 64;
 const MAX_CACHED_MESSAGE_JSONS: usize = 1024;
+const MAX_CACHED_SINGLE_MESSAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct MessagesQueryKey {
@@ -253,57 +253,6 @@ struct MessagesQueryKey {
     limit: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct MessageSig {
-    time_updated: Option<i64>,
-    parts_len: usize,
-    files_len: usize,
-    finish: Option<FinishReason>,
-    has_error: bool,
-    parts_hash: u64,
-}
-
-fn message_sig(m: &MessageProjection) -> MessageSig {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for p in &m.parts {
-        p.id().hash(&mut h);
-        match p {
-            PartProjection::Text { text, .. } => {
-                1u8.hash(&mut h);
-                text.len().hash(&mut h);
-            }
-            PartProjection::Reasoning { text, reason, .. } => {
-                2u8.hash(&mut h);
-                text.len().hash(&mut h);
-                reason.as_deref().map(str::len).hash(&mut h);
-            }
-            PartProjection::Tool { state, .. } => {
-                3u8.hash(&mut h);
-                match state {
-                    ToolPartState::Pending { .. } => 1u8.hash(&mut h),
-                    ToolPartState::Running { .. } => 2u8.hash(&mut h),
-                    ToolPartState::Completed { time_ms, .. } => {
-                        3u8.hash(&mut h);
-                        time_ms.hash(&mut h);
-                    }
-                    ToolPartState::Error { message, .. } => {
-                        4u8.hash(&mut h);
-                        message.len().hash(&mut h);
-                    }
-                }
-            }
-        }
-    }
-    MessageSig {
-        time_updated: m.time_updated,
-        parts_len: m.parts.len(),
-        files_len: m.files.len(),
-        finish: m.finish,
-        has_error: m.error.is_some(),
-        parts_hash: h.finish(),
-    }
-}
-
 struct CachedResponse {
     proj: Weak<Projection>,
     last_seq: u64,
@@ -312,7 +261,10 @@ struct CachedResponse {
 }
 
 struct CachedMessage {
-    sig: MessageSig,
+    /// Exact projected message snapshot used to produce `json`. Comparing the
+    /// full `MessageProjection` prevents stale HTTP cache hits on same-ms
+    /// equal-length `TextReplace` or any other in-place part/metadata mutation.
+    message: MessageProjection,
     json: Bytes,
 }
 
@@ -355,16 +307,18 @@ impl MessageResponseCache {
         &self,
         session: SessionId,
         slice: &[MessageProjection],
-        sigs: &[Option<MessageSig>],
+        cacheable: &[bool],
     ) -> Vec<Option<Bytes>> {
         let mut g = lock(&self.inner);
         slice
             .iter()
-            .zip(sigs)
-            .map(|(m, sig)| {
-                let sig = (*sig)?;
+            .zip(cacheable)
+            .map(|(m, &can_cache)| {
+                if !can_cache {
+                    return None;
+                }
                 let entry = g.messages.to_back(&(session, m.id))?;
-                (entry.sig == sig).then(|| entry.json.clone())
+                (entry.message == *m).then(|| entry.json.clone())
             })
             .collect()
     }
@@ -372,16 +326,16 @@ impl MessageResponseCache {
     fn put_response_and_messages(
         &self,
         session: SessionId,
-        new_messages: Vec<(MessageId, MessageSig, Bytes)>,
+        new_messages: Vec<(MessageId, MessageProjection, Bytes)>,
         key: MessagesQueryKey,
         proj: &Arc<Projection>,
         etag: String,
         body: Bytes,
     ) {
         let mut g = lock(&self.inner);
-        for (id, sig, json) in new_messages {
+        for (id, message, json) in new_messages {
             g.messages
-                .insert((session, id), CachedMessage { sig, json });
+                .insert((session, id), CachedMessage { message, json });
         }
         while g.messages.len() > MAX_CACHED_MESSAGE_JSONS {
             g.messages.pop_front();
@@ -532,11 +486,6 @@ pub(super) async fn list_messages(
         return Ok(super::json_etag_response(&headers, &etag, body));
     }
     let (slice, page) = message_slice(&p.session.messages, &req)?;
-    let mut etag_hasher = std::collections::hash_map::DefaultHasher::new();
-    p.last_seq.hash(&mut etag_hasher);
-    slice.len().hash(&mut etag_hasher);
-    page.has_more.hash(&mut etag_hasher);
-    page.next_cursor.hash(&mut etag_hasher);
 
     let mut new_messages = Vec::new();
     let out = if slice.is_empty() {
@@ -547,20 +496,11 @@ pub(super) async fn list_messages(
         buf.push(b'}');
         buf
     } else {
-        let sigs: Vec<Option<MessageSig>> = slice
+        let cacheable: Vec<bool> = slice
             .iter()
-            .map(|m| {
-                let sig = message_sig(m);
-                m.id.hash(&mut etag_hasher);
-                sig.time_updated.hash(&mut etag_hasher);
-                sig.parts_len.hash(&mut etag_hasher);
-                sig.files_len.hash(&mut etag_hasher);
-                sig.has_error.hash(&mut etag_hasher);
-                sig.parts_hash.hash(&mut etag_hasher);
-                (m.finish.is_some() || m.role != Role::Assistant).then_some(sig)
-            })
+            .map(|m| m.finish.is_some() || m.role != Role::Assistant)
             .collect();
-        let cached = st.msg_cache.get_messages_batch(s, slice, &sigs);
+        let cached = st.msg_cache.get_messages_batch(s, slice, &cacheable);
         let mut cap = 64usize;
         for hit in &cached {
             cap = cap.saturating_add(match hit {
@@ -571,20 +511,22 @@ pub(super) async fn list_messages(
         let sid = s.to_string();
         let mut buf = Vec::with_capacity(cap);
         buf.extend_from_slice(b"{\"messages\":[");
-        for (idx, ((m, sig), hit)) in slice.iter().zip(&sigs).zip(cached).enumerate() {
+        for (idx, ((m, &can_cache), hit)) in slice.iter().zip(&cacheable).zip(cached).enumerate() {
             if idx > 0 {
                 buf.push(b',');
             }
             if let Some(bytes) = hit {
                 buf.extend_from_slice(&bytes);
-            } else if let Some(sig) = *sig {
+            } else if can_cache {
                 let info = with_sid(&sid, m);
                 let encoded = Bytes::from(
                     serde_json::to_vec(&info)
                         .map_err(|e| V2Error::internal(format!("encode message: {e}")))?,
                 );
                 buf.extend_from_slice(&encoded);
-                new_messages.push((m.id, sig, encoded));
+                if encoded.len() <= MAX_CACHED_SINGLE_MESSAGE_BYTES {
+                    new_messages.push((m.id, m.clone(), encoded));
+                }
             } else {
                 let info = with_sid(&sid, m);
                 serde_json::to_writer(&mut buf, &info)
@@ -597,6 +539,9 @@ pub(super) async fn list_messages(
         buf.push(b'}');
         buf
     };
+    let mut etag_hasher = std::collections::hash_map::DefaultHasher::new();
+    p.last_seq.hash(&mut etag_hasher);
+    out.hash(&mut etag_hasher);
     let etag = format!("\"m-{}-{:016x}\"", p.last_seq, etag_hasher.finish());
     let body = Bytes::from(out);
     st.msg_cache

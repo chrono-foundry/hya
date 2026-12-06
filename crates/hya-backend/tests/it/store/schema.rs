@@ -558,7 +558,7 @@ async fn migration_rows_match_the_sqlx_macro_checksums() {
         (
             8,
             "perf event log indexes",
-            "98c8e5ca4f29b2b9b2a2e1328989dfc4a1fb90bb3b6af01bf0fdbace5c1c1be1ded5d292fe5557c166c6c75b24a6397e",
+            "3ebb56f05634d179f4dc328d140260705fbe170464af275f4da984d0deeb2152ce4478a8357bb633daa1fe847893aa71",
         ),
     ];
     let db = TempDb::new();

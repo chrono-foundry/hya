@@ -31,6 +31,13 @@ pub struct PathResource {
     inode: Option<(u64, u64)>,
     subtree: bool,
 }
+
+impl PathResource {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolCallEffects {
     pub effect_class: EffectClass,

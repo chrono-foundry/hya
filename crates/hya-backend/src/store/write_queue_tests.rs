@@ -2300,4 +2300,85 @@ mod projection_contention {
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn delete_session_rollback_keeps_session_index_consistent() {
+        let (dir, store, _external) = Db::open(Duration::from_secs(5)).await;
+        let session = SessionId::new();
+        store
+            .append_event(
+                session,
+                &Event::SessionCreated {
+                    session,
+                    parent: None,
+                    agent: "build".into(),
+                    model: "fake".into(),
+                    workdir: "/tmp".into(),
+                    project: None,
+                    kind: hya_native_v3_wire::domain::SessionKind::Project,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store.session_exists(session).await.unwrap());
+        assert_eq!(store.list_sessions().await.unwrap().len(), 1);
+
+        // Install a deferred FK referencing `session(id)` so all DELETE
+        // statements inside `delete_session` succeed and SQLite rolls back
+        // specifically at `COMMIT`.
+        let mut tx = store.begin_transaction().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE test_delete_rollback_guard (\
+                 sid BLOB NOT NULL REFERENCES session(id) DEFERRABLE INITIALLY DEFERRED\
+             )",
+        )
+        .execute(&mut **tx.inner_mut())
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO test_delete_rollback_guard (sid) VALUES (?)")
+            .bind(session.storage_key())
+            .execute(&mut **tx.inner_mut())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let err = store.delete_session(session).await.unwrap_err();
+        assert!(
+            err.to_string().contains("FOREIGN KEY"),
+            "expected deferred FK commit failure, got: {err}"
+        );
+
+        // Rolled-back delete must not purge `session_index`: online lookups
+        // stay consistent with SQLite and cold reopen.
+        assert!(
+            store.session_exists(session).await.unwrap(),
+            "session_exists drifted to false after rolled-back delete"
+        );
+        let listed = store.list_sessions().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].session, session);
+        assert!(store.session_info(session).await.unwrap().is_some());
+
+        // Cold reopen confirms SQLite still holds the session.
+        let path = dir.0.join("test.db");
+        let reopened = SessionStore::connect_read_only(path.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(reopened.session_exists(session).await.unwrap());
+        assert_eq!(reopened.list_sessions().await.unwrap().len(), 1);
+        drop(reopened);
+
+        // Removing the deferred FK blocker allows a subsequent delete to commit
+        // and purge the in-memory index cleanly.
+        let mut tx = store.begin_transaction().await.unwrap();
+        sqlx::query("DROP TABLE test_delete_rollback_guard")
+            .execute(&mut **tx.inner_mut())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        assert!(store.delete_session(session).await.unwrap());
+        assert!(!store.session_exists(session).await.unwrap());
+        assert!(store.list_sessions().await.unwrap().is_empty());
+    }
 }

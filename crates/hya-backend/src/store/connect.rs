@@ -410,7 +410,16 @@ impl SessionStore {
                 .fetch_one(&writer_pool)
                 .await?;
         let pending_resume_nonempty = Arc::new(AtomicBool::new(has_pending_resume != 0));
-        session_index.seed_from_pool(&writer_pool).await?;
+        // Avoid a full-log GROUP BY scan at startup on large existing stores:
+        // empty databases enable the in-memory summary index immediately in O(1),
+        // while non-empty databases seed lazily under the writer barrier on the
+        // first full-listing query.
+        let has_events: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM event_log LIMIT 1)")
+            .fetch_one(&writer_pool)
+            .await?;
+        if has_events == 0 {
+            session_index.enable_empty();
+        }
         let write_queue = write_queue::WriteQueue::start(
             paths.database.clone(),
             writer_pool.clone(),

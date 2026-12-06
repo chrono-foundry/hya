@@ -1074,13 +1074,14 @@ impl SessionStore {
 
     /// Sessions present in the event log, newest-updated first.
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        if self.session_index.is_enabled() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
+        if let Some(queue) = &self.write_queue {
+            queue.check_disk_readable()?;
+            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
+                let _ = queue.ensure_session_index_seeded().await;
             }
-            if let Some(sessions) = self.session_index.list_sessions(None) {
-                return Ok(sessions);
-            }
+        }
+        if let Some(sessions) = self.session_index.list_sessions(None) {
+            return Ok(sessions);
         }
         let rows = self
             .run_read_bounded("list_sessions", async |conn| {
@@ -1105,13 +1106,14 @@ impl SessionStore {
         let Some(project) = project else {
             return self.list_sessions().await;
         };
-        if self.session_index.is_enabled() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
+        if let Some(queue) = &self.write_queue {
+            queue.check_disk_readable()?;
+            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
+                let _ = queue.ensure_session_index_seeded().await;
             }
-            if let Some(sessions) = self.session_index.list_sessions(Some(project)) {
-                return Ok(sessions);
-            }
+        }
+        if let Some(sessions) = self.session_index.list_sessions(Some(project)) {
+            return Ok(sessions);
         }
         let rows = self
             .run_read_bounded("list_sessions_in", async |conn| {
@@ -1139,16 +1141,17 @@ impl SessionStore {
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
-        if self.session_index.is_enabled() {
-            if let Some(queue) = &self.write_queue {
-                queue.check_disk_readable()?;
+        if let Some(queue) = &self.write_queue {
+            queue.check_disk_readable()?;
+            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
+                let _ = queue.ensure_session_index_seeded().await;
             }
-            if let Some(sessions) =
-                self.session_index
-                    .list_sessions_in_since(project, since_millis, limit, exclude)
-            {
-                return Ok(sessions);
-            }
+        }
+        if let Some(sessions) =
+            self.session_index
+                .list_sessions_in_since(project, since_millis, limit, exclude)
+        {
+            return Ok(sessions);
         }
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
         let rows = self
@@ -1550,11 +1553,6 @@ impl<'a> StoreTransaction<'a> {
             let result = tx.commit().await;
             if raw_sql {
                 preferences.invalidate_all();
-            }
-            // Publish deletion before releasing the writer barrier, even if COMMIT
-            // reports an ambiguous error. A rollback can only cause a cache miss.
-            if let Some(guard) = &guard {
-                guard.purge_deleted(&deleted);
             }
             match (result, guard) {
                 (Ok(()), Some(guard)) => {

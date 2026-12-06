@@ -1,6 +1,8 @@
 //! Durable model and reasoning effort preferences.
 
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
 use std::sync::{PoisonError, RwLock};
 
 use hya_native_v3_wire::domain::{AgentName, OwnerRunId};
@@ -9,14 +11,91 @@ use sqlx::Row;
 use crate::store::durable_write::MutationKind;
 use crate::store::{SessionStore, StoreError};
 
+struct CacheSlot<T> {
+    generation: u64,
+    value: Option<T>,
+}
+
+impl<T> Default for CacheSlot<T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            value: None,
+        }
+    }
+}
+
+struct VersionedCache<T> {
+    inner: RwLock<CacheSlot<T>>,
+}
+
+impl<T> Default for VersionedCache<T> {
+    fn default() -> Self {
+        Self {
+            inner: RwLock::new(CacheSlot::default()),
+        }
+    }
+}
+
+impl<T> VersionedCache<T> {
+    fn read_or_generation<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, u64> {
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        match guard.value.as_ref() {
+            Some(value) => Ok(f(value)),
+            None => Err(guard.generation),
+        }
+    }
+
+    fn backfill(&self, expected_generation: u64, value: T) {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.generation == expected_generation {
+            guard.value = Some(value);
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.value = None;
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct BackfillPause {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+impl BackfillPause {
+    pub(crate) fn new() -> Self {
+        Self {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub(crate) async fn wait_until_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
 /// Process-local cache for the three tiny preference tables on file-backed
 /// stores owned by `WriteQueue`. Lazily loaded on first read and invalidated on
-/// every mutation.
+/// every mutation. A monotonic generation per table prevents a stale miss read
+/// from overwriting a concurrent write's invalidation.
 #[derive(Default)]
 pub(crate) struct PreferenceCache {
-    agent_effort: RwLock<Option<HashMap<String, AgentEffortPreference>>>,
-    agent_model: RwLock<Option<Vec<AgentModelPreference>>>,
-    model_effort: RwLock<Option<HashMap<(String, String), ModelEffortPreference>>>,
+    agent_effort: VersionedCache<HashMap<String, AgentEffortPreference>>,
+    agent_model: VersionedCache<Vec<AgentModelPreference>>,
+    model_effort: VersionedCache<HashMap<(String, String), ModelEffortPreference>>,
+    #[cfg(test)]
+    before_backfill: Mutex<Option<BackfillPause>>,
 }
 
 impl PreferenceCache {
@@ -31,24 +110,39 @@ impl PreferenceCache {
     }
 
     fn invalidate_agent_effort(&self) {
-        *self
-            .agent_effort
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.agent_effort.invalidate();
     }
 
     fn invalidate_agent_model(&self) {
-        *self
-            .agent_model
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.agent_model.invalidate();
     }
 
     fn invalidate_model_effort(&self) {
+        self.model_effort.invalidate();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_backfill_pause(&self, pause: BackfillPause) {
         *self
-            .model_effort
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+            .before_backfill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(pause);
+    }
+
+    #[cfg(test)]
+    async fn maybe_pause_before_backfill(&self) {
+        let pause = self
+            .before_backfill
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(pause) = pause {
+            let released = pause.release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            pause.entered.notify_one();
+            released.await;
+        }
     }
 }
 
@@ -74,18 +168,18 @@ impl SessionStore {
         &self,
     ) -> Result<Vec<AgentEffortPreference>, StoreError> {
         let pool = self.read_pool_checked()?;
-        if self.write_queue.is_some()
-            && let Some(map) = self
-                .preferences
-                .agent_effort
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-        {
-            let mut out: Vec<_> = map.values().cloned().collect();
-            out.sort_unstable_by(|a, b| a.agent_id.cmp(&b.agent_id));
-            return Ok(out);
-        }
+        let cache_gen = if self.write_queue.is_some() {
+            match self.preferences.agent_effort.read_or_generation(|map| {
+                let mut out: Vec<_> = map.values().cloned().collect();
+                out.sort_unstable_by(|a, b| a.agent_id.cmp(&b.agent_id));
+                out
+            }) {
+                Ok(out) => return Ok(out),
+                Err(generation) => Some(generation),
+            }
+        } else {
+            None
+        };
         let rows = sqlx::query(
             "SELECT agent_id, effort, updated_at FROM agent_effort_preference ORDER BY agent_id",
         )
@@ -95,16 +189,14 @@ impl SessionStore {
             .into_iter()
             .map(decode_agent_effort_preference)
             .collect::<Result<_, _>>()?;
-        if self.write_queue.is_some() {
+        if let Some(generation) = cache_gen {
+            #[cfg(test)]
+            self.preferences.maybe_pause_before_backfill().await;
             let map = out
                 .iter()
                 .map(|p| (p.agent_id.clone(), p.clone()))
                 .collect();
-            *self
-                .preferences
-                .agent_effort
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = Some(map);
+            self.preferences.agent_effort.backfill(generation, map);
         }
         Ok(out)
     }
@@ -116,15 +208,14 @@ impl SessionStore {
     ) -> Result<Option<AgentEffortPreference>, StoreError> {
         let pool = self.read_pool_checked()?;
         if self.write_queue.is_some() {
-            if let Some(map) = self
+            let generation = match self
                 .preferences
                 .agent_effort
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
+                .read_or_generation(|map| map.get(agent_id).cloned())
             {
-                return Ok(map.get(agent_id).cloned());
-            }
+                Ok(result) => return Ok(result),
+                Err(generation) => generation,
+            };
             let rows = sqlx::query(
                 "SELECT agent_id, effort, updated_at FROM agent_effort_preference ORDER BY agent_id",
             )
@@ -136,11 +227,9 @@ impl SessionStore {
                 map.insert(pref.agent_id.clone(), pref);
             }
             let result = map.get(agent_id).cloned();
-            *self
-                .preferences
-                .agent_effort
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = Some(map);
+            #[cfg(test)]
+            self.preferences.maybe_pause_before_backfill().await;
+            self.preferences.agent_effort.backfill(generation, map);
             return Ok(result);
         }
         let row = sqlx::query(
@@ -184,9 +273,7 @@ impl SessionStore {
                 },
             )
             .await;
-        if res.is_ok() {
-            self.preferences.invalidate_agent_effort();
-        }
+        self.preferences.invalidate_agent_effort();
         res
     }
 
@@ -214,9 +301,7 @@ impl SessionStore {
                 },
             )
             .await;
-        if res.is_ok() {
-            self.preferences.invalidate_agent_effort();
-        }
+        self.preferences.invalidate_agent_effort();
         res
     }
 }
@@ -246,16 +331,18 @@ impl SessionStore {
         &self,
     ) -> Result<Vec<AgentModelPreference>, StoreError> {
         let pool = self.read_pool_checked()?;
-        if self.write_queue.is_some()
-            && let Some(cached) = self
+        let cache_gen = if self.write_queue.is_some() {
+            match self
                 .preferences
                 .agent_model
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-        {
-            return Ok(cached.clone());
-        }
+                .read_or_generation(Clone::clone)
+            {
+                Ok(cached) => return Ok(cached),
+                Err(generation) => Some(generation),
+            }
+        } else {
+            None
+        };
         let rows = sqlx::query(
             "SELECT agent_id, provider_id, model_id \
              FROM agent_model_preference ORDER BY agent_id",
@@ -267,12 +354,12 @@ impl SessionStore {
             .into_iter()
             .map(decode_agent_model_preference)
             .collect::<Result<_, _>>()?;
-        if self.write_queue.is_some() {
-            *self
-                .preferences
+        if let Some(generation) = cache_gen {
+            #[cfg(test)]
+            self.preferences.maybe_pause_before_backfill().await;
+            self.preferences
                 .agent_model
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = Some(out.clone());
+                .backfill(generation, out.clone());
         }
         Ok(out)
     }
@@ -318,9 +405,7 @@ impl SessionStore {
                 },
             )
             .await;
-        if res.is_ok() {
-            self.preferences.invalidate_agent_model();
-        }
+        self.preferences.invalidate_agent_model();
         res
     }
 
@@ -357,9 +442,7 @@ impl SessionStore {
                 },
             )
             .await;
-        if res.is_ok() {
-            self.preferences.invalidate_agent_model();
-        }
+        self.preferences.invalidate_agent_model();
         res
     }
 }
@@ -383,22 +466,22 @@ impl SessionStore {
         &self,
     ) -> Result<Vec<ModelEffortPreference>, StoreError> {
         let pool = self.read_pool_checked()?;
-        if self.write_queue.is_some()
-            && let Some(map) = self
-                .preferences
-                .model_effort
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-        {
-            let mut out: Vec<_> = map.values().cloned().collect();
-            out.sort_unstable_by(|a, b| {
-                a.provider_id
-                    .cmp(&b.provider_id)
-                    .then_with(|| a.model_id.cmp(&b.model_id))
-            });
-            return Ok(out);
-        }
+        let cache_gen = if self.write_queue.is_some() {
+            match self.preferences.model_effort.read_or_generation(|map| {
+                let mut out: Vec<_> = map.values().cloned().collect();
+                out.sort_unstable_by(|a, b| {
+                    a.provider_id
+                        .cmp(&b.provider_id)
+                        .then_with(|| a.model_id.cmp(&b.model_id))
+                });
+                out
+            }) {
+                Ok(out) => return Ok(out),
+                Err(generation) => Some(generation),
+            }
+        } else {
+            None
+        };
         let rows = sqlx::query(
             "SELECT provider_id, model_id, effort, updated_at
              FROM model_effort_preference ORDER BY provider_id, model_id",
@@ -409,16 +492,14 @@ impl SessionStore {
             .into_iter()
             .map(decode_model_effort_preference)
             .collect::<Result<_, _>>()?;
-        if self.write_queue.is_some() {
+        if let Some(generation) = cache_gen {
+            #[cfg(test)]
+            self.preferences.maybe_pause_before_backfill().await;
             let map = out
                 .iter()
                 .map(|p| ((p.provider_id.clone(), p.model_id.clone()), p.clone()))
                 .collect();
-            *self
-                .preferences
-                .model_effort
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = Some(map);
+            self.preferences.model_effort.backfill(generation, map);
         }
         Ok(out)
     }
@@ -431,17 +512,13 @@ impl SessionStore {
     ) -> Result<Option<ModelEffortPreference>, StoreError> {
         let pool = self.read_pool_checked()?;
         if self.write_queue.is_some() {
-            if let Some(map) = self
-                .preferences
-                .model_effort
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-            {
-                return Ok(map
-                    .get(&(provider_id.to_owned(), model_id.to_owned()))
-                    .cloned());
-            }
+            let generation = match self.preferences.model_effort.read_or_generation(|map| {
+                map.get(&(provider_id.to_owned(), model_id.to_owned()))
+                    .cloned()
+            }) {
+                Ok(result) => return Ok(result),
+                Err(generation) => generation,
+            };
             let rows = sqlx::query(
                 "SELECT provider_id, model_id, effort, updated_at
                  FROM model_effort_preference ORDER BY provider_id, model_id",
@@ -456,11 +533,9 @@ impl SessionStore {
             let result = map
                 .get(&(provider_id.to_owned(), model_id.to_owned()))
                 .cloned();
-            *self
-                .preferences
-                .model_effort
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = Some(map);
+            #[cfg(test)]
+            self.preferences.maybe_pause_before_backfill().await;
+            self.preferences.model_effort.backfill(generation, map);
             return Ok(result);
         }
         let row = sqlx::query(
@@ -513,9 +588,7 @@ impl SessionStore {
                 },
             )
             .await;
-        if res.is_ok() {
-            self.preferences.invalidate_model_effort();
-        }
+        self.preferences.invalidate_model_effort();
         res
     }
 
@@ -547,9 +620,7 @@ impl SessionStore {
                 },
             )
             .await;
-        if res.is_ok() {
-            self.preferences.invalidate_model_effort();
-        }
+        self.preferences.invalidate_model_effort();
         res
     }
 }
@@ -643,4 +714,128 @@ fn decode_model_effort_preference(
         effort,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use hya_native_v3_wire::domain::SessionId;
+
+    #[tokio::test]
+    async fn preference_cache_backfill_race_does_not_overwrite_concurrent_write() {
+        let _lock = crate::store::file_store_test_lock().await;
+        let dir = std::env::temp_dir().join(format!("hya-pref-race-{}", SessionId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("prefs.db");
+        let store = Arc::new(SessionStore::connect(db.to_str().unwrap()).await.unwrap());
+        let owner = OwnerRunId::new();
+        store.claim_runtime_owner(owner).unwrap();
+
+        // 1. Agent effort preference cache backfill race
+        store
+            .upsert_agent_effort_preference(owner, "build", "low", 1)
+            .await
+            .unwrap();
+        let pause = BackfillPause::new();
+        store.preferences.arm_backfill_pause(pause.clone());
+        let reader_store = Arc::clone(&store);
+        let reader = tokio::spawn(async move {
+            reader_store
+                .get_agent_effort_preference("build")
+                .await
+                .unwrap()
+        });
+        pause.wait_until_entered().await;
+        store
+            .upsert_agent_effort_preference(owner, "build", "high", 2)
+            .await
+            .unwrap();
+        pause.release();
+        let stale_read = reader.await.unwrap().unwrap();
+        assert_eq!(stale_read.effort, "low");
+        assert_eq!(
+            store
+                .get_agent_effort_preference("build")
+                .await
+                .unwrap()
+                .unwrap()
+                .effort,
+            "high"
+        );
+        assert_eq!(
+            store.list_agent_effort_preferences().await.unwrap()[0].effort,
+            "high"
+        );
+
+        // 2. Agent model preference cache backfill race
+        let old_model = AgentModelPreference {
+            agent: AgentName::new("build"),
+            provider_id: "openai".into(),
+            model_id: "gpt-old".into(),
+        };
+        let new_model = AgentModelPreference {
+            agent: AgentName::new("build"),
+            provider_id: "openai".into(),
+            model_id: "gpt-new".into(),
+        };
+        store
+            .upsert_agent_model_preference(owner, &old_model)
+            .await
+            .unwrap();
+        let pause = BackfillPause::new();
+        store.preferences.arm_backfill_pause(pause.clone());
+        let reader_store = Arc::clone(&store);
+        let reader =
+            tokio::spawn(async move { reader_store.list_agent_model_preferences().await.unwrap() });
+        pause.wait_until_entered().await;
+        store
+            .upsert_agent_model_preference(owner, &new_model)
+            .await
+            .unwrap();
+        pause.release();
+        assert_eq!(reader.await.unwrap(), vec![old_model]);
+        assert_eq!(
+            store.list_agent_model_preferences().await.unwrap(),
+            vec![new_model]
+        );
+
+        // 3. Model effort preference cache backfill race
+        store
+            .upsert_model_effort_preference(owner, "openai", "gpt-new", "low", 1)
+            .await
+            .unwrap();
+        let pause = BackfillPause::new();
+        store.preferences.arm_backfill_pause(pause.clone());
+        let reader_store = Arc::clone(&store);
+        let reader = tokio::spawn(async move {
+            reader_store
+                .get_model_effort_preference("openai", "gpt-new")
+                .await
+                .unwrap()
+        });
+        pause.wait_until_entered().await;
+        store
+            .upsert_model_effort_preference(owner, "openai", "gpt-new", "max", 2)
+            .await
+            .unwrap();
+        pause.release();
+        assert_eq!(reader.await.unwrap().unwrap().effort, "low");
+        assert_eq!(
+            store
+                .get_model_effort_preference("openai", "gpt-new")
+                .await
+                .unwrap()
+                .unwrap()
+                .effort,
+            "max"
+        );
+        assert_eq!(
+            store.list_model_effort_preferences().await.unwrap()[0].effort,
+            "max"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -595,6 +595,9 @@ impl RawTxGuard {
         deleted: &[SessionId],
         raw_sql: bool,
     ) {
+        // Publish deletions only after COMMIT is confirmed, while still
+        // holding the writer barrier so readers cannot observe stale rows.
+        self.purge_deleted(deleted);
         if raw_sql {
             self.inner
                 .pending_resume_nonempty
@@ -648,42 +651,101 @@ impl RawTxGuard {
         deleted: &[SessionId],
         raw_sql: bool,
     ) -> Result<bool, StoreError> {
-        let Some((session, last)) = committed.last() else {
-            return Ok(false);
-        };
-        let result = run_with_timeout("resolve_raw_commit", self.inner.write_timeout, async {
-            let row = sqlx::query("SELECT session_id, payload, ts FROM event_log WHERE seq = ?")
-                .bind(last.seq.0 as i64)
-                .fetch_optional(&self.inner.writer_pool)
-                .await?;
-            let Some(row) = row else {
-                return Ok(false);
+        if let Some((session, last)) = committed.last() {
+            let result = run_with_timeout("resolve_raw_commit", self.inner.write_timeout, async {
+                let row =
+                    sqlx::query("SELECT session_id, payload, ts FROM event_log WHERE seq = ?")
+                        .bind(last.seq.0 as i64)
+                        .fetch_optional(&self.inner.writer_pool)
+                        .await?;
+                let Some(row) = row else {
+                    return Ok(false);
+                };
+                let matches = row.try_get::<Vec<u8>, _>(0)? == session.storage_key()
+                    && row.try_get::<i64, _>(2)? == last.ts_millis
+                    && serde_json::from_str::<Event>(&row.try_get::<String, _>(1)?)? == last.event;
+                if matches {
+                    Ok(true)
+                } else {
+                    Err(StoreError::InvalidEvent(format!(
+                        "conflicting raw commit at sequence {}",
+                        last.seq.0
+                    )))
+                }
+            })
+            .await;
+            return match result {
+                Ok(true) => {
+                    self.finish_commit(committed, deleted, raw_sql).await;
+                    Ok(true)
+                }
+                Ok(false) => Ok(false),
+                Err(error) => {
+                    if !deleted.is_empty() {
+                        self.inner.session_index.disable();
+                        self.inner.projections.remove_all(deleted.iter().copied());
+                    }
+                    let mut st = self.inner.state();
+                    halt_flusher_locked(&self.inner, &mut st, &error.to_string());
+                    Err(error)
+                }
             };
-            let matches = row.try_get::<Vec<u8>, _>(0)? == session.storage_key()
-                && row.try_get::<i64, _>(2)? == last.ts_millis
-                && serde_json::from_str::<Event>(&row.try_get::<String, _>(1)?)? == last.event;
-            if matches {
-                Ok(true)
-            } else {
-                Err(StoreError::InvalidEvent(format!(
-                    "conflicting raw commit at sequence {}",
-                    last.seq.0
-                )))
-            }
-        })
-        .await;
-        match result {
-            Ok(true) => {
-                self.finish_commit(committed, deleted, raw_sql).await;
-                Ok(true)
-            }
-            Ok(false) => Ok(false),
-            Err(error) => {
-                let mut st = self.inner.state();
-                halt_flusher_locked(&self.inner, &mut st, &error.to_string());
-                Err(error)
-            }
         }
+        if !deleted.is_empty() {
+            // Pure-delete transaction with an ambiguous COMMIT error: verify
+            // against SQLite while holding the writer barrier so the in-memory
+            // session index cannot diverge from disk on rollback or partial IO.
+            let was_indexed = self.inner.session_index.contains_any(deleted);
+            let still_exists =
+                run_with_timeout("resolve_delete_commit", self.inner.write_timeout, async {
+                    for session in deleted {
+                        let key = session.storage_key();
+                        let exists: i64 = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM event_log WHERE session_id = ? LIMIT 1) \
+                             OR EXISTS(SELECT 1 FROM session WHERE id = ? LIMIT 1)",
+                        )
+                        .bind(key.as_slice())
+                        .bind(key.as_slice())
+                        .fetch_one(&self.inner.writer_pool)
+                        .await?;
+                        if exists != 0 {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .await;
+            return match still_exists {
+                Ok(true) => {
+                    // Delete rolled back: SQLite still holds the rows, so keep
+                    // session_index intact and propagate the commit error.
+                    Ok(false)
+                }
+                Ok(false) if was_indexed => {
+                    // At least one deleted session existed in session_index and
+                    // is now absent from SQLite: COMMIT succeeded.
+                    self.finish_commit(committed, deleted, raw_sql).await;
+                    Ok(true)
+                }
+                Ok(false) => {
+                    // None of the sessions existed in SQLite (or index was not
+                    // enabled); drop cached projections/snapshots and propagate
+                    // the commit error.
+                    self.purge_deleted(deleted);
+                    Ok(false)
+                }
+                Err(error) => {
+                    // Commit outcome is genuinely ambiguous: disable the
+                    // in-memory index so subsequent reads fall back to SQLite.
+                    self.inner.session_index.disable();
+                    self.inner.projections.remove_all(deleted.iter().copied());
+                    let mut st = self.inner.state();
+                    halt_flusher_locked(&self.inner, &mut st, &error.to_string());
+                    Err(error)
+                }
+            };
+        }
+        Ok(false)
     }
 }
 
@@ -1025,10 +1087,7 @@ impl WriteQueue {
         }
     }
 
-    /// Wait for queued appends ahead to complete, then acquire an exclusive writer tx and guard.
-    pub(crate) async fn acquire_raw_transaction(
-        &self,
-    ) -> Result<(sqlx::Transaction<'static, sqlx::Sqlite>, RawTxGuard), StoreError> {
+    async fn acquire_raw_barrier(&self) -> Result<RawTxGuard, StoreError> {
         let inner = &self.0.0;
         let started = Instant::now();
         let mut guard = {
@@ -1082,6 +1141,29 @@ impl WriteQueue {
             };
             return Err(StoreError::StoreDegraded { reason });
         }
+        Ok(guard)
+    }
+
+    /// Lazily seed the in-memory session summary index under the writer barrier
+    /// so non-empty databases skip the full-log `GROUP BY` scan at `connect()`.
+    pub(crate) async fn ensure_session_index_seeded(&self) -> Result<(), StoreError> {
+        let inner = &self.0.0;
+        if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
+            return Ok(());
+        }
+        let _guard = self.acquire_raw_barrier().await?;
+        if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
+            return Ok(());
+        }
+        inner.session_index.seed_from_pool(&inner.writer_pool).await
+    }
+
+    /// Wait for queued appends ahead to complete, then acquire an exclusive writer tx and guard.
+    pub(crate) async fn acquire_raw_transaction(
+        &self,
+    ) -> Result<(sqlx::Transaction<'static, sqlx::Sqlite>, RawTxGuard), StoreError> {
+        let inner = &self.0.0;
+        let guard = self.acquire_raw_barrier().await?;
         let tx = run_with_timeout("begin_transaction", inner.write_timeout, async {
             let conn = inner.writer_pool.acquire().await?;
             inner.wal.prepare_write(false).await?;

@@ -27,6 +27,7 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct SessionSummaryIndex {
     enabled: AtomicBool,
+    permanently_disabled: AtomicBool,
     entries: RwLock<HashMap<SessionId, Entry>>,
 }
 
@@ -37,6 +38,41 @@ impl SessionSummaryIndex {
 
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_permanently_disabled(&self) -> bool {
+        self.permanently_disabled.load(Ordering::Acquire)
+    }
+
+    /// Fast path for a freshly created/empty database: enable immediately with
+    /// no full-table `GROUP BY` scan.
+    pub(crate) fn enable_empty(&self) {
+        if self.is_permanently_disabled() {
+            return;
+        }
+        let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        guard.clear();
+        drop(guard);
+        self.enabled.store(true, Ordering::Release);
+    }
+
+    /// Permanently disable the in-memory index after an ambiguous commit/delete
+    /// failure so reads fall back to SQLite instead of serving stale state.
+    pub(crate) fn disable(&self) {
+        self.permanently_disabled.store(true, Ordering::Release);
+        self.enabled.store(false, Ordering::Release);
+        self.entries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn contains_any(&self, sessions: &[SessionId]) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let guard = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        sessions.iter().any(|session| guard.contains_key(session))
     }
 
     /// Seed the index once from the sole writer connection before the queue starts.

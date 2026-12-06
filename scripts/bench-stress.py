@@ -125,26 +125,38 @@ def get_path(d: Any, path: str, default: Any = None) -> Any:
     return cur
 
 
-def evaluate_sla(report: dict[str, Any]) -> list[dict[str, Any]]:
+def evaluate_sla(
+    report: dict[str, Any],
+    *,
+    target_subagents: int = 200,
+    target_tps: int = 5000,
+) -> list[dict[str, Any]]:
     checks: list[tuple[str, Any, str, bool]] = []
 
     def add(name: str, val: Any, limit_desc: str, ok: bool) -> None:
         checks.append((name, val, limit_desc, ok))
+
+    def latency_ok(parent: Any, path: str, max_limit: float = 10.0) -> tuple[Any, bool]:
+        val = get_path(parent, f"{path}.max_ms")
+        samples = get_path(parent, f"{path}.samples")
+        has_samples = isinstance(samples, int) and samples > 0
+        ok = has_samples and isinstance(val, (int, float)) and val < max_limit
+        return val, ok
 
     t1 = report.get("tier1", {})
     s1 = get_path(t1, "scenarios.s1_store_projection", {})
     s2 = get_path(t1, "scenarios.s2_engine_single_stream_tools", {})
     s3 = get_path(t1, "scenarios.s3_engine_subagent_storm", {})
 
-    v = get_path(s1, "append_latency.max_ms")
-    add("T1/S1 append_events max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
-    v = get_path(s1, "projection_read_latency.max_ms")
-    add("T1/S1 read_projection max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
+    v, ok = latency_ok(s1, "append_latency")
+    add("T1/S1 append_events max_ms", v, "< 10.0 ms (samples > 0)", ok)
+    v, ok = latency_ok(s1, "projection_read_latency")
+    add("T1/S1 read_projection max_ms", v, "< 10.0 ms (samples > 0)", ok)
     v = get_path(s1, "write_queue.degraded")
     add("T1/S1 write_queue degraded", v, "== False", v is False)
 
-    v = get_path(s2, "event_bus.emit_to_bus_latency.max_ms")
-    add("T1/S2 emit->bus max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
+    v, ok = latency_ok(s2, "event_bus.emit_to_bus_latency")
+    add("T1/S2 emit->bus max_ms", v, "< 10.0 ms (samples > 0)", ok)
     v = get_path(s2, "event_bus.lagged_dropped")
     add("T1/S2 EventBus dropped", v, "== 0", v == 0)
     v = get_path(s2, "achieved_tools_per_sec")
@@ -152,38 +164,63 @@ def evaluate_sla(report: dict[str, Any]) -> list[dict[str, Any]]:
 
     v = get_path(s3, "status")
     add("T1/S3 storm status", v, "== completed", v == "completed")
-    v = get_path(s3, "event_bus.emit_to_bus_latency.max_ms")
-    add("T1/S3 emit->bus max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
+    v, ok = latency_ok(s3, "event_bus.emit_to_bus_latency")
+    add("T1/S3 emit->bus max_ms", v, "< 10.0 ms (samples > 0)", ok)
     v = get_path(s3, "event_bus.lagged_dropped")
     add("T1/S3 EventBus dropped", v, "== 0", v == 0)
     v = get_path(s3, "subagents_completed")
-    add("T1/S3 subagents completed", v, ">= 200", isinstance(v, int) and v >= 200)
+    add(
+        "T1/S3 subagents completed",
+        v,
+        f">= {target_subagents}",
+        isinstance(v, int) and v >= target_subagents,
+    )
 
     t2 = report.get("tier2", {})
     v = get_path(t2, "status")
     add("T2 E2E status", v, "== completed", v == "completed")
-    v = get_path(t2, "sse.foreground_latency.max_ms")
-    add("T2 E2E fg SSE max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
+    v, ok = latency_ok(t2, "sse.foreground_latency")
+    add("T2 E2E fg SSE max_ms", v, "< 10.0 ms (samples > 0)", ok)
     v = get_path(t2, "sse.foreground_resyncs")
     add("T2 E2E fg SSE resyncs", v, "== 0", v == 0)
-    v = get_path(t2, "http_projections.get_messages_latency.max_ms")
-    add("T2 HTTP GET /messages max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
-    v = get_path(t2, "http_projections.get_sessions_latency.max_ms")
-    add("T2 HTTP GET /sessions max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
-    v = get_path(t2, "http_projections.interactive_patch_latency.max_ms")
-    add("T2 HTTP PATCH max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
+    v, ok = latency_ok(t2, "http_projections.get_messages_latency")
+    add("T2 HTTP GET /messages max_ms", v, "< 10.0 ms (samples > 0)", ok)
+    v, ok = latency_ok(t2, "http_projections.get_sessions_latency")
+    add("T2 HTTP GET /sessions max_ms", v, "< 10.0 ms (samples > 0)", ok)
+    v, ok = latency_ok(t2, "http_projections.interactive_patch_latency")
+    add("T2 HTTP PATCH max_ms", v, "< 10.0 ms (samples > 0)", ok)
     v = get_path(t2, "throughput.subagents_completed")
-    add("T2 subagents completed", v, ">= 200", isinstance(v, int) and v >= 200)
+    add(
+        "T2 subagents completed",
+        v,
+        f">= {target_subagents}",
+        isinstance(v, int) and v >= target_subagents,
+    )
+    v = get_path(t2, "throughput.turns_failed")
+    add("T2 turns failed", v, "== 0", v == 0)
+    v = get_path(t2, "throughput.turns_cancelled")
+    add("T2 turns cancelled", v, "== 0", v == 0)
+    v = get_path(t2, "throughput.turn_errors")
+    add("T2 turn errors", v, "== 0", v == 0)
+    v = get_path(t2, "throughput.http_5xx")
+    add("T2 HTTP 5xx", v, "== 0", v == 0)
+    v = get_path(t2, "throughput.achieved_tps")
+    add(
+        "T2 receiver achieved_tps",
+        v,
+        f">= {target_tps}",
+        isinstance(v, (int, float)) and v >= float(target_tps),
+    )
     v = get_path(t2, "resources.peak_rss_mib")
     add("T2 peak RSS MiB", v, "< 512 MiB", isinstance(v, (int, float)) and v < 512.0)
 
     t3 = report.get("tier3", {})
-    v = get_path(t3, "latencies.event_loop_lag.max_ms")
-    add("T3 TUI event_loop_lag max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
-    v = get_path(t3, "latencies.frame_render.max_ms")
-    add("T3 TUI frame_render max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
-    v = get_path(t3, "latencies.input_to_render.max_ms")
-    add("T3 TUI input_to_render max_ms", v, "< 10.0 ms", isinstance(v, (int, float)) and v < 10.0)
+    v, ok = latency_ok(t3, "latencies.event_loop_lag")
+    add("T3 TUI event_loop_lag max_ms", v, "< 10.0 ms (samples > 0)", ok)
+    v, ok = latency_ok(t3, "latencies.frame_render")
+    add("T3 TUI frame_render max_ms", v, "< 10.0 ms (samples > 0)", ok)
+    v, ok = latency_ok(t3, "latencies.input_to_render")
+    add("T3 TUI input_to_render max_ms", v, "< 10.0 ms (samples > 0)", ok)
     v = get_path(t3, "http_fetches.max_inflight_messages")
     add("T3 TUI max inflight /messages", v, "<= 1", isinstance(v, int) and v <= 1)
 
@@ -224,6 +261,11 @@ def main() -> int:
     parser.add_argument("--duration-secs", type=int, default=5)
     parser.add_argument("--subagents", type=int, default=200)
     parser.add_argument("--tps", type=int, default=5000)
+    parser.add_argument(
+        "--allow-sla-failure",
+        action="store_true",
+        help="Exit 0 even when SLA checks fail (for recording baseline snapshots).",
+    )
     args = parser.parse_args()
 
     if args.compare:
@@ -300,7 +342,13 @@ def main() -> int:
         "tier2": tier2,
         "tier3": tier3,
     }
-    report["sla_checks"] = evaluate_sla(report)
+    report["sla_checks"] = evaluate_sla(
+        report,
+        target_subagents=args.subagents,
+        target_tps=args.tps,
+    )
+    all_pass = all(row["pass"] for row in report["sla_checks"])
+    report["sla_pass"] = all_pass
 
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -308,6 +356,8 @@ def main() -> int:
         print(f"[bench] Wrote report to {args.out}", file=sys.stderr)
 
     print_summary(report)
+    if not all_pass and not args.allow_sla_failure:
+        return 1
     return 0
 
 

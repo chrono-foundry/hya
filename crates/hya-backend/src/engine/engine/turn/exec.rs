@@ -28,7 +28,10 @@ use super::super::roots::SessionWorkspace;
 use super::super::stream_governor::StreamGovernor;
 use super::super::tool_completion::{StagedEventsGuard, ToolHookContext, lock};
 use super::super::tool_error::{tool_error_message_value, tool_error_value};
-use super::super::tool_reservation::{self, Footprint, Reservation, ToolReservation};
+use super::super::tool_reservation::{
+    self, Footprint, Reservation, ToolReservation, WorkspaceEpoch, collect_effects_paths,
+    normalize_epoch_path,
+};
 use super::super::turn_gate::TurnHold;
 use super::super::{AgentSpec, SessionEngine, authorize_invocation};
 use super::messages::hidden_behind;
@@ -758,7 +761,38 @@ struct Slot {
     call: ToolCall,
     prepared: Result<PreparedCall, String>,
     consent: Option<Result<CallConsent, PermissionError>>,
-    epoch: Option<u64>,
+    epoch: Option<WorkspaceEpoch>,
+}
+
+fn base_watch_paths(ctx: &TurnContext) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(1 + ctx.workspace.roots.len());
+    let wd = normalize_epoch_path(ctx.wd());
+    paths.push(wd);
+    for r in &ctx.workspace.roots {
+        let p = normalize_epoch_path(r);
+        if !paths.iter().any(|existing| existing == &p) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+fn step_watch_paths(ctx: &TurnContext, slots: &[Option<Slot>]) -> Vec<PathBuf> {
+    let mut paths = base_watch_paths(ctx);
+    for slot in slots.iter().flatten() {
+        if let Ok(p) = &slot.prepared {
+            if let Some(ef) = &p.effects {
+                collect_effects_paths(ef, &mut paths);
+            }
+            if let Some(cwd) = p.input["cwd"].as_str() {
+                let resolved = normalize_epoch_path(&tpath::resolve_file(ctx.wd(), cwd));
+                if !paths.iter().any(|existing| existing == &resolved) {
+                    paths.push(resolved);
+                }
+            }
+        }
+    }
+    paths
 }
 
 impl Slot {
@@ -1301,7 +1335,9 @@ impl TurnToolGate<'_> {
         last_batch: bool,
     ) -> Result<(), CoreError> {
         let ctx = self.ctx;
-        let mut epoch = tool_reservation::WORKSPACE.epoch_for(ctx.wd());
+        let base_paths = base_watch_paths(&ctx);
+        let prepare_seq = tool_reservation::WORKSPACE.latest_write_seq();
+        let mut epoch = tool_reservation::WORKSPACE.epoch_for_paths(&base_paths);
         let (env, mut prepared) = match self.prepare(&calls, &mut before).await {
             Ok(v) => v,
             Err(e) => {
@@ -1329,6 +1365,16 @@ impl TurnToolGate<'_> {
                 })
             })
             .collect();
+        let mut watch_paths = step_watch_paths(&ctx, &slots);
+        let after_prepare = tool_reservation::WORKSPACE.epoch_for_paths(&watch_paths);
+        let mut prepared_dirty =
+            after_prepare.global != epoch.global || after_prepare.scoped > prepare_seq;
+        if !prepared_dirty && after_prepare != epoch {
+            epoch = after_prepare;
+            for slot in slots.iter_mut().flatten() {
+                slot.epoch = (!ctx.own_call).then_some(epoch);
+            }
+        }
         let finished = ctx.cancel.child_token();
         let _finish = finished.clone().drop_guard();
         let (mut parked, mut asks, mut groups) = (FuturesUnordered::new(), Vec::new(), Vec::new());
@@ -1415,9 +1461,11 @@ impl TurnToolGate<'_> {
         let mut r_ef = BTreeMap::<usize, RunningFootprint>::new();
         let mut ready = Vec::with_capacity(cap);
         let (mut failure, mut dirty, mut span): (Option<CoreError>, bool, Option<ShellSpan>) =
-            (None, false, None);
+            (None, prepared_dirty, None);
+        prepared_dirty = false;
+        let _ = prepared_dirty;
         while !pending.is_empty() {
-            let cur = tool_reservation::WORKSPACE.epoch_for(ctx.wd());
+            let cur = tool_reservation::WORKSPACE.epoch_for_paths(&watch_paths);
             if !ctx.own_call && (cur != epoch || dirty) {
                 for slot in slots.iter_mut().flatten() {
                     if let Ok(p) = &mut slot.prepared
@@ -1429,7 +1477,11 @@ impl TurnToolGate<'_> {
                         }
                         p.effects = Some(ef);
                     }
-                    slot.epoch = Some(cur);
+                }
+                watch_paths = step_watch_paths(&ctx, &slots);
+                let refreshed = tool_reservation::WORKSPACE.epoch_for_paths(&watch_paths);
+                for slot in slots.iter_mut().flatten() {
+                    slot.epoch = Some(refreshed);
                 }
                 for fp in r_ef.values_mut() {
                     if let Some((r, i, rep)) = &fp.input {
@@ -1437,7 +1489,7 @@ impl TurnToolGate<'_> {
                         fp.current = (fp.original.as_ref() != Some(&c)).then_some(c);
                     }
                 }
-                (epoch, dirty) = (cur, false);
+                (epoch, dirty) = (refreshed, false);
             }
             span.take_if(|s| {
                 !r_ef.contains_key(&s.next)
@@ -2406,7 +2458,7 @@ pub(crate) async fn reserve_and_capture(
     effects: Option<&ToolCallEffects>,
     reported: Option<&ReportedEffects>,
     parent: Option<Arc<ToolReservation>>,
-    epoch: Option<u64>,
+    epoch: Option<WorkspaceEpoch>,
     span: Option<&(Arc<ToolReservation>, FileCapture)>,
 ) -> Result<Option<ReservedCapture>, ToolError> {
     let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &tctx.cancel).await?;
@@ -2424,8 +2476,14 @@ pub(crate) async fn reserve_and_capture(
                 &tc.workspace.roots,
             )
         };
+        let watch_paths = epoch.map(|_| base_watch_paths(tc));
         match tool_reservation::WORKSPACE
-            .reserve(&tctx.cancel, classify, parent, epoch.map(|e| (tc.wd(), e)))
+            .reserve(
+                &tctx.cancel,
+                classify,
+                parent,
+                epoch.zip(watch_paths.as_deref()).map(|(e, p)| (p, e)),
+            )
             .await?
         {
             Reservation::Held(h) => h,

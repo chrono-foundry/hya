@@ -470,6 +470,14 @@ async fn create_session(
         .ok_or_else(|| format!("missing session.id in {v}").into())
 }
 
+#[derive(Debug)]
+enum TurnOutcome {
+    Finished,
+    Failed,
+    Cancelled,
+    Error,
+}
+
 async fn submit_and_wait_turn(
     http: &reqwest::Client,
     base_url: &str,
@@ -477,51 +485,78 @@ async fn submit_and_wait_turn(
     text: &str,
     http_429: &AtomicU64,
     http_5xx: &AtomicU64,
-) -> BoxResult<()> {
-    let resp = http
+) -> TurnOutcome {
+    let Ok(resp) = http
         .post(format!("{base_url}/v2/sessions/{session_id}/turns"))
         .json(&json!({ "prompt": { "text": text } }))
         .send()
-        .await?;
+        .await
+    else {
+        return TurnOutcome::Error;
+    };
     let status = resp.status();
     if status.as_u16() == 429 {
         http_429.fetch_add(1, Ordering::Relaxed);
-        return Err("429".into());
+        return TurnOutcome::Error;
     }
     if status.is_server_error() {
         http_5xx.fetch_add(1, Ordering::Relaxed);
-        return Err(format!("turn start {status}").into());
+        return TurnOutcome::Error;
     }
-    let v: Value = resp.json().await?;
-    let turn_id = v["turn"]["id"]
-        .as_str()
-        .ok_or_else(|| format!("missing turn.id in {v}"))?;
-    let wait_resp = http
+    if !status.is_success() {
+        return TurnOutcome::Error;
+    }
+    let Ok(v) = resp.json::<Value>().await else {
+        return TurnOutcome::Error;
+    };
+    let Some(turn_id) = v["turn"]["id"].as_str() else {
+        return TurnOutcome::Error;
+    };
+    let Ok(wait_resp) = http
         .post(format!(
             "{base_url}/v2/sessions/{session_id}/turns/{turn_id}/wait"
         ))
         .json(&json!({}))
         .send()
-        .await?;
+        .await
+    else {
+        return TurnOutcome::Error;
+    };
     let wstatus = wait_resp.status();
     if wstatus.is_server_error() {
         http_5xx.fetch_add(1, Ordering::Relaxed);
-        return Err(format!("turn wait {wstatus}").into());
+        return TurnOutcome::Error;
     }
     if !wstatus.is_success() {
-        return Err(format!("turn wait {wstatus}").into());
+        return TurnOutcome::Error;
     }
-    Ok(())
+    let Ok(wait_body) = wait_resp.json::<Value>().await else {
+        return TurnOutcome::Error;
+    };
+    match wait_body["state"].as_str() {
+        Some("TURN_STATE_FINISHED") => TurnOutcome::Finished,
+        Some("TURN_STATE_FAILED") => TurnOutcome::Failed,
+        Some("TURN_STATE_CANCELLED") => TurnOutcome::Cancelled,
+        _ => TurnOutcome::Error,
+    }
 }
 
+fn count_received_tokens(delta: &str) -> u64 {
+    (delta.matches(" tok").count() + delta.matches("done ~ht:").count()) as u64
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_sse_subscriber(
     http: reqwest::Client,
     url: String,
+    root_id: String,
     epoch: Instant,
     stop: Arc<AtomicBool>,
     latencies: Arc<Mutex<Vec<u64>>>,
     frames_seen: Arc<AtomicU64>,
     resyncs: Arc<AtomicU64>,
+    received_tokens: Arc<AtomicU64>,
+    root_received_tokens: Arc<AtomicU64>,
 ) {
     let Ok(resp) = http.get(&url).send().await else {
         return;
@@ -565,6 +600,15 @@ async fn run_sse_subscriber(
                     .pointer("/event/partAppended/textDelta")
                     .and_then(Value::as_str)
                 {
+                    let toks = count_received_tokens(delta);
+                    if toks > 0 {
+                        received_tokens.fetch_add(toks, Ordering::Relaxed);
+                        if v.pointer("/event/session").and_then(Value::as_str)
+                            == Some(root_id.as_str())
+                        {
+                            root_received_tokens.fetch_add(toks, Ordering::Relaxed);
+                        }
+                    }
                     let now_ns = epoch.elapsed().as_nanos() as u64;
                     for emit_ns in parse_markers(delta) {
                         local.push(now_ns.saturating_sub(emit_ns) / 1_000);
@@ -629,28 +673,38 @@ async fn main() -> BoxResult<()> {
     let fg_sse_lat = Arc::new(Mutex::new(Vec::<u64>::with_capacity(16_384)));
     let fg_sse_frames = Arc::new(AtomicU64::new(0));
     let fg_sse_resyncs = Arc::new(AtomicU64::new(0));
+    let fg_received_tokens = Arc::new(AtomicU64::new(0));
+    let fg_root_received_tokens = Arc::new(AtomicU64::new(0));
     let gl_sse_lat = Arc::new(Mutex::new(Vec::<u64>::with_capacity(16_384)));
     let gl_sse_frames = Arc::new(AtomicU64::new(0));
     let gl_sse_resyncs = Arc::new(AtomicU64::new(0));
+    let gl_received_tokens = Arc::new(AtomicU64::new(0));
+    let gl_root_received_tokens = Arc::new(AtomicU64::new(0));
 
     let sse_client = reqwest::Client::builder().tcp_nodelay(true).build()?;
     let fg_sse_task = tokio::spawn(run_sse_subscriber(
         sse_client.clone(),
         format!("{base_url}/v2/sessions/{root_id}/events/stream?includeDescendants=true"),
+        root_id.clone(),
         epoch,
         Arc::clone(&stop),
         Arc::clone(&fg_sse_lat),
         Arc::clone(&fg_sse_frames),
         Arc::clone(&fg_sse_resyncs),
+        Arc::clone(&fg_received_tokens),
+        Arc::clone(&fg_root_received_tokens),
     ));
     let gl_sse_task = tokio::spawn(run_sse_subscriber(
         sse_client,
         format!("{base_url}/v2/events/stream"),
+        root_id.clone(),
         epoch,
         Arc::clone(&stop),
         Arc::clone(&gl_sse_lat),
         Arc::clone(&gl_sse_frames),
         Arc::clone(&gl_sse_resyncs),
+        Arc::clone(&gl_received_tokens),
+        Arc::clone(&gl_root_received_tokens),
     ));
 
     // Give SSE streams a brief moment to register before load starts.
@@ -659,6 +713,8 @@ async fn main() -> BoxResult<()> {
     let http_429 = Arc::new(AtomicU64::new(0));
     let http_5xx = Arc::new(AtomicU64::new(0));
     let turn_errors = Arc::new(AtomicU64::new(0));
+    let turns_failed = Arc::new(AtomicU64::new(0));
+    let turns_cancelled = Arc::new(AtomicU64::new(0));
     let root_turns = Arc::new(AtomicU64::new(0));
     let child_turns = Arc::new(AtomicU64::new(0));
 
@@ -766,6 +822,8 @@ async fn main() -> BoxResult<()> {
         let http_429 = Arc::clone(&http_429);
         let http_5xx = Arc::clone(&http_5xx);
         let turn_errors = Arc::clone(&turn_errors);
+        let turns_failed = Arc::clone(&turns_failed);
+        let turns_cancelled = Arc::clone(&turns_cancelled);
         let root_turns = Arc::clone(&root_turns);
         tokio::spawn(async move {
             let mut n = 0u64;
@@ -781,10 +839,20 @@ async fn main() -> BoxResult<()> {
                 )
                 .await
                 {
-                    Ok(()) => {
+                    TurnOutcome::Finished => {
                         root_turns.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(_) => {
+                    TurnOutcome::Failed => {
+                        turns_failed.fetch_add(1, Ordering::Relaxed);
+                        turn_errors.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    TurnOutcome::Cancelled => {
+                        turns_cancelled.fetch_add(1, Ordering::Relaxed);
+                        turn_errors.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    TurnOutcome::Error => {
                         turn_errors.fetch_add(1, Ordering::Relaxed);
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
@@ -801,6 +869,8 @@ async fn main() -> BoxResult<()> {
         let http_429 = Arc::clone(&http_429);
         let http_5xx = Arc::clone(&http_5xx);
         let turn_errors = Arc::clone(&turn_errors);
+        let turns_failed = Arc::clone(&turns_failed);
+        let turns_cancelled = Arc::clone(&turns_cancelled);
         let child_turns = Arc::clone(&child_turns);
         child_tasks.push(tokio::spawn(async move {
             match submit_and_wait_turn(
@@ -813,10 +883,18 @@ async fn main() -> BoxResult<()> {
             )
             .await
             {
-                Ok(()) => {
+                TurnOutcome::Finished => {
                     child_turns.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(_) => {
+                TurnOutcome::Failed => {
+                    turns_failed.fetch_add(1, Ordering::Relaxed);
+                    turn_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                TurnOutcome::Cancelled => {
+                    turns_cancelled.fetch_add(1, Ordering::Relaxed);
+                    turn_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                TurnOutcome::Error => {
                     turn_errors.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -859,8 +937,12 @@ async fn main() -> BoxResult<()> {
     let int_stats = LatencyStats::from_micros(std::mem::take(&mut *interactive_lat.lock().await));
 
     let emitted_toks = mock.emitted_tokens.load(Ordering::Relaxed);
+    let received_toks = fg_received_tokens.load(Ordering::Relaxed);
+    let root_received_toks = fg_root_received_tokens.load(Ordering::Relaxed);
+    let global_received_toks = gl_received_tokens.load(Ordering::Relaxed);
     let emitted_tools = mock.emitted_tool_calls.load(Ordering::Relaxed);
     let obs_tool_res = mock.observed_tool_results.load(Ordering::Relaxed);
+    let denom = elapsed_secs.max(0.001);
 
     let report = json!({
         "tier": "tier2_e2e_server",
@@ -880,14 +962,21 @@ async fn main() -> BoxResult<()> {
             "requests_served": mock.requests_served.load(Ordering::Relaxed),
             "root_turns_completed": root_turns.load(Ordering::Relaxed),
             "subagents_completed": child_turns.load(Ordering::Relaxed),
+            "turns_failed": turns_failed.load(Ordering::Relaxed),
+            "turns_cancelled": turns_cancelled.load(Ordering::Relaxed),
             "turn_errors": turn_errors.load(Ordering::Relaxed),
             "http_429": http_429.load(Ordering::Relaxed),
             "http_5xx": http_5xx.load(Ordering::Relaxed),
             "emitted_tokens": emitted_toks,
-            "achieved_tps": round3(emitted_toks as f64 / elapsed_secs.max(0.001)),
+            "emitted_tps": round3(emitted_toks as f64 / denom),
+            "received_tokens": received_toks,
+            "root_received_tokens": root_received_toks,
+            "global_received_tokens": global_received_toks,
+            "achieved_tps": round3(received_toks as f64 / denom),
+            "root_achieved_tps": round3(root_received_toks as f64 / denom),
             "emitted_tool_calls": emitted_tools,
             "observed_tool_results": obs_tool_res,
-            "achieved_tools_per_sec": round3(obs_tool_res as f64 / elapsed_secs.max(0.001)),
+            "achieved_tools_per_sec": round3(obs_tool_res as f64 / denom),
         },
         "sse": {
             "foreground_frames": fg_sse_frames.load(Ordering::Relaxed),
