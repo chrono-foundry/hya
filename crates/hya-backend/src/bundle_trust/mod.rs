@@ -324,19 +324,7 @@ pub fn cached_bundle_verifier(cache_dir: Option<&Path>) -> Res<(Arc<BundleVerifi
     Ok((Arc::clone(&entry.verifier), entry.digest))
 }
 pub fn trusted_root_digest(cache_dir: Option<&Path>) -> Res<[u8; 32]> {
-    if let Some(p) = env::var_os("HYA_SIGSTORE_TRUSTED_ROOT").filter(|v| !v.is_empty()) {
-        let p = Path::new(&p);
-        return Ok(hash_root(
-            b"override",
-            &std::fs::read(p).map_err(|e| rerr(p.display(), e))?,
-        ));
-    }
-    if let Some(d) = cache_dir
-        && let Ok(b) = std::fs::read(d.join("trusted_root.json"))
-    {
-        return Ok(hash_root(b"cache", &b));
-    }
-    Ok(embedded_digest())
+    load_cached_root(cache_dir).map(|entry| entry.digest)
 }
 pub fn verify_artifact_bundle(
     sha: [u8; 32],
@@ -659,5 +647,11 @@ mod tests {
         let (fallback, fd) = cached_bundle_verifier(Some(dir.path())).unwrap();
         assert_eq!(fd, d1);
         assert!(Arc::ptr_eq(&fallback, &v1));
+        let (_, loaded_digest) = load_trusted_root_with_digest(Some(dir.path())).unwrap();
+        assert_eq!(
+            trusted_root_digest(Some(dir.path())).unwrap(),
+            loaded_digest
+        );
+        assert_eq!(loaded_digest, embedded_digest());
     }
 }

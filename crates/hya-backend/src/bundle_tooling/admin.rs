@@ -14,6 +14,7 @@ use crate::app::bundle_registry::{
 };
 use crate::app::project_bundles::ProjectBundleError;
 use crate::bundle::{BuiltinBundleSelection, Bundle, PreparedCatalog};
+use crate::bundle_tooling::package::inspect_public_package_bytes_with_digest;
 use crate::bundle_tooling::project_install::{
     ProjectBundle, find_project_bundle, install_project_bundle, project_bundles,
     remove_project_bundle,
@@ -23,7 +24,6 @@ use crate::server::{
     BUNDLE_CONFLICT, BUNDLE_CONTROL_FAILURE, BUNDLE_INVALID_REQUEST, BUNDLE_NOT_FOUND,
     BundleControlError, BundleListing, BundleListingComponents,
 };
-use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 pub(crate) const SCOPE_USER: &str = "user";
@@ -134,25 +134,8 @@ pub(crate) fn stage_and_inspect_with_digest(
     bytes: &[u8],
     known_sha256: Option<[u8; 32]>,
 ) -> anyhow::Result<PublicPackageInspection> {
-    if bytes.len() > crate::bundle::PUBLIC_PACKAGE_MAX_BYTES {
-        return Err(invalid(crate::bundle::BundleError::PackageLimitExceeded {
-            limit: "archive bytes",
-        })
-        .into());
-    }
-    let source_digest = known_sha256.unwrap_or_else(|| Sha256::digest(bytes).into());
-    let (prepared, files) = crate::bundle::read_public_package_fast(bytes)
-        .map_err(|e| invalid(format!("inspect package: {e}")))?;
-    let [bundle] = prepared.bundles() else {
-        return Err(invalid(crate::bundle::BundleError::NonCanonicalPreparedCatalog).into());
-    };
-    crate::bundle_tooling::package::validate_packaged_native(bundle, &files)
-        .map_err(|e| invalid(format!("inspect package: {e}")))?;
-    Ok(PublicPackageInspection {
-        prepared,
-        files,
-        source_digest,
-    })
+    inspect_public_package_bytes_with_digest(bytes, known_sha256)
+        .map_err(|e| invalid(format!("inspect package: {e}")).into())
 }
 fn write_private_file(p: &Path, bytes: &[u8]) -> Result<(), BundleControlError> {
     if let Some(par) = p.parent() {
@@ -661,6 +644,7 @@ impl BundleManager {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
+    use sha2::{Digest as _, Sha256};
     #[tokio::test]
     async fn self_check_bounded_tail_and_private_permissions() {
         let mut payload = vec![b'A'; CHECK_MAX_CAPTURE * 3];
@@ -708,5 +692,44 @@ mod tests {
         assert_eq!(ins2.source_digest, expected);
         assert_eq!(ins2.prepared.digest(), ins.prepared.digest());
         assert!(stage_and_inspect(b"not a 7z archive").is_err());
+    }
+
+    #[test]
+    fn install_inspection_rejects_prepared_check_missing_from_source() {
+        use crate::bundle::{BundleError, BundleSource, SourceFile, prepare, read_public_package};
+        use crate::bundle_tooling::{inspect_public_package_bytes, package::encode_public_package};
+
+        let manifest = "schema_version: 2\nkind: Bundle\nidentity: { id: acme/check, version: 1.0.0, publisher: acme }\n";
+        let with_check = SourceFile::new(
+            "bundle.yaml",
+            format!("{manifest}check: {{ command: [echo, ok] }}\n").into_bytes(),
+        );
+        let prepared =
+            prepare::prepare_package(BundleSource::new("with-check", vec![with_check])).unwrap();
+        let source = SourceFile::new("bundle.yaml", manifest.as_bytes());
+        let bytes = encode_public_package(&prepared, &[source]).unwrap();
+
+        let err = read_public_package(&bytes).unwrap_err();
+        assert!(matches!(err, BundleError::PreparedDigestMismatch { .. }));
+        assert_eq!(
+            inspect_public_package_bytes(&bytes)
+                .unwrap_err()
+                .to_string(),
+            err.to_string()
+        );
+        let digest = Sha256::digest(&bytes).into();
+        let expected = invalid(format!("inspect package: {err}"));
+        for result in [
+            stage_and_inspect(&bytes),
+            stage_and_inspect_with_digest(&bytes, Some(digest)),
+        ] {
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast::<BundleControlError>()
+                    .unwrap(),
+                expected
+            );
+        }
     }
 }

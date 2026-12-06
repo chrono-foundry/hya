@@ -21,7 +21,6 @@ pub(crate) mod package {
     use crate::bundle::{
         Bundle, BundleError, BundleSource, PREPARED_ARCHIVE_ENTRY, PUBLIC_PACKAGE_MAX_BYTES,
         PreparedCatalog, PreparedRuntimeKind, SourceFile, read_public_package,
-        read_public_package_fast,
     };
     use crate::version::{RUSTC, TARGET};
     use hya_native_v3_wire::domain::bundle::PreparedNativeArtifact;
@@ -54,13 +53,20 @@ pub(crate) mod package {
     pub fn inspect_public_package_bytes(
         bytes: &[u8],
     ) -> Result<PublicPackageInspection, BundleError> {
+        inspect_public_package_bytes_with_digest(bytes, None)
+    }
+
+    pub(super) fn inspect_public_package_bytes_with_digest(
+        bytes: &[u8],
+        known_sha256: Option<[u8; 32]>,
+    ) -> Result<PublicPackageInspection, BundleError> {
         if bytes.len() > PUBLIC_PACKAGE_MAX_BYTES {
             return Err(BundleError::PackageLimitExceeded {
                 limit: "archive bytes",
             });
         }
-        let source_digest: [u8; 32] = Sha256::digest(bytes).into();
-        let (prepared, files) = read_public_package_fast(bytes)?;
+        let source_digest = known_sha256.unwrap_or_else(|| Sha256::digest(bytes).into());
+        let (prepared, files) = read_public_package(bytes)?;
         let [bundle] = prepared.bundles() else {
             return Err(BundleError::NonCanonicalPreparedCatalog);
         };
@@ -83,22 +89,7 @@ pub(crate) mod package {
                 f.take(PUBLIC_PACKAGE_MAX_BYTES as u64 + 1)
                     .read_to_end(&mut bytes),
             )?;
-            if bytes.len() > PUBLIC_PACKAGE_MAX_BYTES {
-                return Err(BundleError::PackageLimitExceeded {
-                    limit: "archive bytes",
-                });
-            }
-            let source_digest: [u8; 32] = Sha256::digest(&bytes).into();
-            let (prepared, files) = read_public_package(&bytes)?;
-            let [bundle] = prepared.bundles() else {
-                return Err(BundleError::NonCanonicalPreparedCatalog);
-            };
-            validate_packaged_native(bundle, &files)?;
-            Ok(PublicPackageInspection {
-                prepared,
-                files,
-                source_digest,
-            })
+            inspect_public_package_bytes(&bytes)
         }
         fn file_mut(&mut self) -> Result<&mut File, BundleError> {
             let fp = self.file_path.clone();
@@ -486,7 +477,7 @@ pub(crate) mod package {
                 Err(BundleError::InvalidPackageFormat)
             ));
 
-            // 4. Rejects tampered native bytes inside archive (even in fast mode!)
+            // 4. Rejects tampered native bytes inside archive
             let mut tampered_files = native_ins.files.clone();
             let lib_entry = tampered_files
                 .iter_mut()

@@ -1146,9 +1146,6 @@ pub fn inspect_public_package_prepared_only(b: &[u8]) -> Res<PreparedCatalog> {
 pub fn read_public_package(b: &[u8]) -> Res<(PreparedCatalog, Vec<SourceFile>)> {
     read_public_package_inner(b, true)
 }
-pub fn read_public_package_fast(bytes: &[u8]) -> Res<(PreparedCatalog, Vec<SourceFile>)> {
-    read_public_package_inner(bytes, false)
-}
 pub(crate) fn is_safe_rel_path(path: &str, max_len: usize, max_segs: usize) -> bool {
     let b = path.as_bytes();
     if b.is_empty()
@@ -2471,17 +2468,29 @@ fn read_public_package_inner(
         let prepared = decode_prepared_catalog_owned(pb)?;
         verify_archive_against_prepared(&prepared, manifest, &apaths, &files)?;
         if reprepare {
-            let mut rp =
+            let mut reprepared =
                 prepare::prepare_package(BundleSource::new("public-package", files.clone()))?;
-            if let Some(art) = prepared.bundles()[0]
+            let expected = if let Some(artifact) = prepared.bundles()[0]
                 .runtime()
                 .and_then(|r| r.native_artifact.clone())
             {
-                rp = rp.with_native_artifact(art)?;
-            }
-            if rp.digest() != prepared.digest() || rp.bytes() != prepared.bytes() {
+                let bundle = Arc::make_mut(&mut reprepared.bundle);
+                bundle
+                    .runtime
+                    .as_mut()
+                    .ok_or(BundleError::NonCanonicalPreparedCatalog)?
+                    .native_artifact = Some(artifact);
+                set_bundle_digest(bundle)?;
+                // Hash the complete canonical JSON without allocating another library payload.
+                let mut writer = Sha256Writer::new();
+                serde_json::to_writer(&mut writer, bundle).map_err(BundleError::enc)?;
+                writer.finish()
+            } else {
+                reprepared.digest
+            };
+            if expected != prepared.digest() {
                 return Err(BundleError::PreparedDigestMismatch {
-                    expected: rp.digest().into(),
+                    expected,
                     actual: prepared.digest().into(),
                 });
             }
