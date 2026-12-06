@@ -272,6 +272,9 @@ impl Drop for ToolReservation {
             if self.active.writer {
                 WORKSPACE.active_writers.fetch_sub(1, Ordering::AcqRel);
                 st.writers.remove(&self.active.id);
+                st.next_write_epoch = st.next_write_epoch.wrapping_add(1);
+                let ep = st.next_write_epoch;
+                WORKSPACE.latest_write_seq.store(ep, Ordering::Release);
                 if let Some(paths) = self.active.footprint.write_invalidation_paths() {
                     let new_keys = paths
                         .iter()
@@ -280,21 +283,16 @@ impl Drop for ToolReservation {
                     if st.workdir_epochs.len().saturating_add(new_keys) > 256 {
                         st.workdir_epochs.clear();
                         WORKSPACE.global_epoch.fetch_add(1, Ordering::AcqRel);
-                        WORKSPACE.latest_write_seq.fetch_add(1, Ordering::AcqRel);
                         global_bumped = true;
                     } else {
-                        st.next_write_epoch = st.next_write_epoch.wrapping_add(1);
-                        let ep = st.next_write_epoch;
                         for p in &paths {
                             st.workdir_epochs.insert(p.clone(), ep);
                         }
-                        WORKSPACE.latest_write_seq.store(ep, Ordering::Release);
                         WORKSPACE.has_scoped_writes.store(true, Ordering::Release);
                         scoped_paths = paths;
                     }
                 } else {
                     WORKSPACE.global_epoch.fetch_add(1, Ordering::AcqRel);
-                    WORKSPACE.latest_write_seq.fetch_add(1, Ordering::AcqRel);
                     global_bumped = true;
                 }
             } else {
@@ -655,6 +653,40 @@ mod tests {
             WORKSPACE.epoch_for_paths(&watch_c),
             ep_c_before,
             "unbounded write must bump global epoch"
+        );
+
+        // 4. Scoped write immediately after a global write must advance strictly
+        //    past `latest_write_seq` so `execute_step`'s `after_prepare.scoped > prepare_seq`
+        //    check never misses a scoped write completing during `prepare()`.
+        let seq_before = WORKSPACE.latest_write_seq();
+        let Reservation::Held(Some(res_after_global)) = WORKSPACE
+            .reserve(
+                &cancel,
+                || {
+                    Footprint::new(
+                        write_shared.clone(),
+                        "write",
+                        &json!({ "path": shared_file.to_str().unwrap() }),
+                        &dir_a,
+                        std::slice::from_ref(&dir_a),
+                    )
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected post-global scoped reservation");
+        };
+        drop(res_after_global);
+        assert!(
+            WORKSPACE.latest_write_seq() > seq_before,
+            "latest_write_seq must advance monotonically after global write"
+        );
+        assert!(
+            WORKSPACE.epoch_for_paths(&watch_b_shared).scoped > seq_before,
+            "scoped epoch after global write must exceed pre-write latest_write_seq"
         );
 
         let _ = std::fs::remove_dir_all(&base);
