@@ -41,7 +41,7 @@ export function sessionMembersFromExtensions(sessionId: string, extensions: Reco
         upsert(nonEmptyStr(m.child) ?? nonEmptyStr(m.session) ?? nonEmptyStr(m.sessionId), {
           handle: nonEmptyStr(m.handle),
           description: nonEmptyStr(m.description),
-          agent: nonEmptyStr(m.subagent_type) ?? nonEmptyStr(m.agent),
+          agent: nonEmptyStr(m.agent_type) ?? nonEmptyStr(m["subagent_type"]) ?? nonEmptyStr(m.agent),
         })
       }
     }
