@@ -403,11 +403,23 @@ pub(crate) async fn install_user_batch(
     items: Vec<(VerifiedInstallCandidate, Option<BundleInstallProvenance>)>,
 ) -> Result<Vec<Installed>, BundleControlError> {
     let reserved = reserved_agent_ids();
+    let may_publish_archives =
+        reg.archive_cache_dir().is_some() && items.iter().any(|(_, prov)| prov.is_some());
     let outcomes = reg
-        .install_batch_verified(&reserved, policy, items)
-        .await
-        .map_err(store_error)?;
-    Ok(outcomes.into_iter().map(outcome_to_installed).collect())
+        .install_batch_with_provenance_checked(&reserved, policy, items, true)
+        .await;
+    // A failed transaction can leave archives published by its disk worker.
+    if outcomes.is_err()
+        && may_publish_archives
+        && let Err(error) = reg.reclaim_unreferenced_archives().await
+    {
+        tracing::warn!(%error, "archive reclamation failed after bundle install error");
+    }
+    Ok(outcomes
+        .map_err(store_error)?
+        .into_iter()
+        .map(outcome_to_installed)
+        .collect())
 }
 pub(crate) async fn install_with_provenance(
     public: PublicPackageInspection,

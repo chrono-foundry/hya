@@ -449,9 +449,12 @@ pub(super) async fn preview_install(
     match scope {
         WriteScope::User => {
             let plan = if let Some(r) = reg {
-                r.plan_install(&resv, policy, &bundle_admin::install_candidate(public))
+                let candidate = bundle_admin::verified_install_candidate(public, None)?;
+                r.plan_install_batch_verified(&resv, policy, &[candidate])
                     .await
                     .map_err(bundle_admin::store_error)?
+                    .pop()
+                    .context("install batch returned no plan")?
             } else {
                 let [inc] = public.prepared.bundles() else {
                     bail!("package must contain one bundle");
@@ -922,13 +925,17 @@ struct ReadyProjectBundle {
     public: PublicPackageInspection,
 }
 enum AcquiredBundle {
-    Unchanged { id: String, version: String },
+    Unchanged {
+        id: String,
+        version: String,
+        digest: String,
+    },
     User(Box<ReadyUserBundle>),
     Project(Box<ReadyProjectBundle>),
 }
 
 fn prepare_inspected_bundle(
-    public: PublicPackageInspection,
+    mut public: PublicPackageInspection,
     selected: &SelectedBundle,
     scope: WriteScope,
     provenance: Option<BundleInstallProvenance>,
@@ -957,9 +964,13 @@ fn prepare_inspected_bundle(
     match scope {
         WriteScope::User => {
             let candidate = bundle_admin::verified_install_candidate(&public, native_cache_dir)?;
-            // Drop `public` (including raw `files` and decoded `Arc<Bundle>`) immediately when no
-            // self-check is declared so peak RSS stays bounded across multi-bundle installs.
-            let self_check_pkg = b.check().is_some().then_some(public);
+            let self_check_pkg = if meta.check_cmd.is_some() {
+                // The candidate holds the serialized catalog. The check uses the bundle and files.
+                public.prepared.discard_bytes();
+                Some(public)
+            } else {
+                None
+            };
             Ok(AcquiredBundle::User(Box::new(ReadyUserBundle {
                 meta,
                 candidate,
@@ -1110,27 +1121,20 @@ async fn install_user_ready_list(
     mut ready: Vec<ReadyUserBundle>,
     reg: Option<BundleRegistry>,
     o: &RegOpts<'_>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<BundleRegistry>> {
     if ready.is_empty() {
-        return Ok(());
+        return Ok(reg);
     }
+    let resv = bundle_admin::reserved_agent_ids();
+    let cand_refs: Vec<&VerifiedInstallCandidate> =
+        ready.iter().map(|item| &item.candidate).collect();
+    let plans = if let Some(r) = reg.as_ref() {
+        r.plan_install_batch_refs(&resv, o.policy, &cand_refs).await
+    } else {
+        BundleRegistry::plan_install_batch_empty(&resv, o.policy, &cand_refs)
+    }
+    .map_err(bundle_admin::store_error)?;
     if !o.yes {
-        let resv = bundle_admin::reserved_agent_ids();
-        let plans = if let Some(r) = reg.as_ref() {
-            let cands: Vec<VerifiedInstallCandidate> =
-                ready.iter().map(|item| item.candidate.clone()).collect();
-            r.plan_install_batch_verified(&resv, o.policy, &cands)
-                .await
-                .map_err(bundle_admin::store_error)?
-        } else {
-            ready
-                .iter()
-                .map(|_| BundleInstallPlan {
-                    action: BundleInstallAction::Install,
-                    displaced: Vec::new(),
-                })
-                .collect()
-        };
         let sum = format_user_install_summary(&ready, &plans);
         confirm_from(
             &sum,
@@ -1163,7 +1167,6 @@ async fn install_user_ready_list(
         batch_items.push((item.candidate, item.provenance));
     }
     let installed_outcomes = bundle_admin::install_user_batch(&reg, o.policy, batch_items).await?;
-    let mut activation_items = Vec::with_capacity(metas_and_tiers.len());
     for ((meta, tier), inst) in metas_and_tiers.into_iter().zip(installed_outcomes) {
         let verb = match inst.action {
             BundleInstallAction::Install => "installed",
@@ -1178,9 +1181,8 @@ async fn install_user_ready_list(
         } else {
             println!("{verb} {} {}", meta.id, meta.version);
         }
-        activation_items.push((meta.id, meta.digest));
     }
-    prove_activation_many(o.db, WriteScope::User, &activation_items, Some(&reg), o.fb).await
+    Ok(Some(reg))
 }
 
 async fn install_selected_list(
@@ -1203,7 +1205,7 @@ async fn install_selected_list(
             || b.manifest.trust_tier == "official"
             || installed
                 .get(&b.manifest.id)
-                .is_some_and(|r| r.trust_tier == TrustTier::Official);
+                .is_some_and(|r| r.requires_official_replacement);
         let need_signed = strict || art.sigstore_bundle_url.is_some();
         if let Some((_, existing_signed)) = advisory_regs
             .iter_mut()
@@ -1227,7 +1229,7 @@ async fn install_selected_list(
             || b.registry.is_official()
             || installed
                 .get(&b.manifest.id)
-                .is_some_and(|r| r.trust_tier == TrustTier::Official);
+                .is_some_and(|r| r.requires_official_replacement);
         let strict_eff = strict || b.manifest.trust_tier == "official";
         if o.scope == WriteScope::User
             && let Some(art) = &b.artifact
@@ -1253,6 +1255,7 @@ async fn install_selected_list(
                     AcquiredBundle::Unchanged {
                         id: id.clone(),
                         version: ver.clone(),
+                        digest: ex.bundle.digest().to_owned(),
                     },
                 ));
                 continue;
@@ -1265,10 +1268,10 @@ async fn install_selected_list(
         }
     }
 
-    // When user-scope installation is already confirmed (`-y`), pipeline content-addressed
-    // `archives/<sha256>.hyabundle` and `native/<sha256>.so` disk writes directly inside each
-    // download worker and drop the archive/native buffers immediately to slash peak RSS and
-    // overlap disk I/O with concurrent HTTP/2 downloads.
+    // When user-scope installation is already confirmed (`-y`), pipeline
+    // archive staging and `native/<sha256>.so` writes in each download worker to bound
+    // memory and overlap disk I/O with downloads. Staged archives are removed on drop,
+    // including when a batch fails before commit.
     let (pre_native_dir, pre_archive_dir) = if o.scope == WriteScope::User && o.yes {
         if let Some(r) = reg.as_ref() {
             (
@@ -1390,18 +1393,30 @@ async fn install_selected_list(
 
     let mut ready_user = Vec::new();
     let mut ready_project = Vec::new();
+    let mut activation_items = Vec::new();
     for (_, item) in slots {
         match item {
-            AcquiredBundle::Unchanged { id, version } => {
+            AcquiredBundle::Unchanged {
+                id,
+                version,
+                digest,
+            } => {
                 println!("unchanged {id} {version}");
+                activation_items.push((id, digest));
             }
-            AcquiredBundle::User(u) => ready_user.push(*u),
+            AcquiredBundle::User(u) => {
+                activation_items.push((u.meta.id.clone(), u.meta.digest.clone()));
+                ready_user.push(*u);
+            }
             AcquiredBundle::Project(p) => ready_project.push(*p),
         }
     }
 
     match o.scope {
-        WriteScope::User => install_user_ready_list(ready_user, reg, o).await,
+        WriteScope::User => {
+            let reg = install_user_ready_list(ready_user, reg, o).await?;
+            prove_activation_many(o.db, o.scope, &activation_items, reg.as_ref(), o.fb).await
+        }
         WriteScope::Project => install_project_ready_list(ready_project, o).await,
     }
 }

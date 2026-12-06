@@ -17,9 +17,11 @@ use axum::{
 use clap::Parser;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::Connection as _;
 
 use crate::bundle_tooling::{
-    cli::{BundleCommand, run},
+    admin,
+    cli::{BundleCommand, FindBackend, RunningBackend, run},
     registry::ArtifactTarget,
 };
 
@@ -32,10 +34,14 @@ struct Cli {
 }
 
 async fn cli(args: &[&str]) -> anyhow::Result<()> {
+    cli_with_backend(args, &|_| Box::pin(async { None })).await
+}
+
+async fn cli_with_backend(args: &[&str], backend: &FindBackend) -> anyhow::Result<()> {
     run(
         Cli::try_parse_from(std::iter::once("bundle").chain(args.iter().copied()))?.bundle,
         "remote-test.db".into(),
-        &|_| Box::pin(async { None }),
+        backend,
     )
     .await
 }
@@ -74,15 +80,7 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
         "static"
     };
     files.push(SourceFile::new("bundle.yaml", manifest.into_bytes()));
-    let bytes =
-        crate::bundle_tooling::write_public_package(&BundleSource::new(name, files)).unwrap();
-    let filename = format!("{name}-{version}.hyabundle");
-    let path = format!("v2/artifacts/{filename}");
-    write(&root.join(&path), &bytes);
-    let mut artifact = json!({
-        "target": "any", "filename": filename, "download_url": path,
-        "sha256": hex::encode(Sha256::digest(&bytes)), "size_bytes": bytes.len()
-    });
+    let mut artifact = write_artifact(root, name, version, files);
     if native {
         let target = ArtifactTarget::current().unwrap();
         artifact["target"] = json!(target.target);
@@ -91,6 +89,18 @@ fn release(root: &Path, name: &str, version: &str, requires: &[&str], native: bo
     json!({
         "version": version, "published_at": "2026-01-01T00:00:00Z", "requires": requires,
         "runtime_kind": runtime, "artifacts": [artifact]
+    })
+}
+
+fn write_artifact(root: &Path, name: &str, version: &str, files: Vec<SourceFile>) -> Value {
+    let bytes =
+        crate::bundle_tooling::write_public_package(&BundleSource::new(name, files)).unwrap();
+    let filename = format!("{name}-{version}.hyabundle");
+    let path = format!("v2/artifacts/{filename}");
+    write(&root.join(&path), &bytes);
+    json!({
+        "target": "any", "filename": filename, "download_url": path,
+        "sha256": hex::encode(Sha256::digest(&bytes)), "size_bytes": bytes.len()
     })
 }
 
@@ -114,7 +124,7 @@ fn index_entry(name: &str, version: &str) -> Value {
 }
 
 async fn records() -> Vec<crate::app::bundle_registry::BundleRegistryRecord> {
-    crate::bundle_tooling::admin::existing_registry()
+    admin::existing_registry()
         .await
         .unwrap()
         .unwrap()
@@ -264,6 +274,45 @@ async fn check_native_v3(root: &Path, target: &ArtifactTarget) {
     std::fs::remove_file(discovery_path).unwrap();
 }
 
+async fn check_empty_registry_plan(cwd: &Path) {
+    let root = cwd.join("conflicting-registry");
+    let marker = cwd.join("check-ran.marker");
+    for (name, requires) in [("first", Vec::new()), ("second", vec!["acme/first"])] {
+        let manifest = format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: acme/{name}, publisher: acme, version: 1.0.0 }}\nnamespace: shared\nrequires: {}\ncheck:\n  command: [sh, -c, \"touch '{}'\"]\n",
+            json!(requires),
+            marker.display()
+        );
+        let artifact = write_artifact(
+            &root,
+            name,
+            "1.0.0",
+            vec![SourceFile::new("bundle.yaml", manifest)],
+        );
+        let release = json!({
+            "version": "1.0.0", "published_at": "", "requires": requires,
+            "runtime_kind": "static", "artifacts": [artifact]
+        });
+        bundle(&root, name, &[release], "local");
+    }
+
+    let url = reqwest::Url::from_directory_path(&root).unwrap();
+    let args = ["install", "acme/second", "--registry", url.as_str()];
+    for yes in [true, false] {
+        let mut args = args.to_vec();
+        if yes {
+            args.push("-y");
+        }
+        let error = cli(&args).await.unwrap_err();
+        assert!(
+            error.to_string().contains("NAMESPACE_CONFLICT: shared"),
+            "{error:#}"
+        );
+        assert!(!marker.exists(), "a refused batch executed a self-check");
+        assert!(!crate::app::bundle_registry_path().exists());
+    }
+}
+
 #[tokio::test]
 async fn remote_registry_cli_lifecycle() {
     const CHILD: &str = "HYA_TEST_REMOTE_REGISTRY_CHILD";
@@ -310,6 +359,7 @@ async fn remote_registry_cli_lifecycle() {
     }
 
     let cwd = std::env::current_dir().unwrap();
+    check_empty_registry_plan(&cwd).await;
     let root = cwd.join("registry");
     let leaf = release(&root, "leaf", "1.0.0", &[], false);
     let middle = release(&root, "middle", "1.0.0", &["acme/leaf"], false);
@@ -341,11 +391,39 @@ async fn remote_registry_cli_lifecycle() {
     let conditional = Arc::new(AtomicUsize::new(0));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new().fallback({
-        let root = root.clone();
-        let conditional = conditional.clone();
-        move |uri, headers| serve_file(root.clone(), conditional.clone(), uri, headers)
-    });
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/v2/bundles:refresh",
+            axum::routing::post({
+                let refreshes = refreshes.clone();
+                move || async move {
+                    let attempt = refreshes.fetch_add(1, Ordering::Relaxed);
+                    if attempt == 0 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let installed = admin::existing_registry()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .installed_summaries()
+                        .await
+                        .unwrap()
+                        .1;
+                    let bundles: Vec<_> = installed
+                        .values()
+                        .filter(|row| attempt == 1 || row.bundle_id != "acme/signed")
+                        .map(|row| json!({ "id": row.bundle_id, "preparedDigest": row.bundle.digest() }))
+                        .collect();
+                    axum::Json(json!({ "scope": "global", "bundles": bundles })).into_response()
+                }
+            }),
+        )
+        .fallback({
+            let root = root.clone();
+            let conditional = conditional.clone();
+            move |uri, headers| serve_file(root.clone(), conditional.clone(), uri, headers)
+        });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     assert!(
@@ -502,13 +580,70 @@ async fn remote_registry_cli_lifecycle() {
     write(&root.join("v2/advisories.json.sigstore.json"), proof);
     assert!(cli(&["install", "acme/signed", "-y"]).await.is_err());
     write(&signature, artifact_proof);
-    cli(&["install", "acme/signed", "-y"]).await.unwrap();
+    let reg = admin::open_registry().await.unwrap();
+    let sha = signed["artifacts"][0]["sha256"].as_str().unwrap();
+    let archive_path = reg
+        .archive_cache_dir()
+        .unwrap()
+        .join(format!("{sha}.hyabundle"));
+    let mut db = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(crate::app::bundle_registry_path()),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_signed BEFORE INSERT ON installed_bundle
+         WHEN NEW.bundle_id = 'acme/signed' BEGIN SELECT RAISE(ABORT, 'test write failure'); END",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let signed_install = ["install", "acme/signed", "-y"];
+    let error = cli(&signed_install).await.unwrap_err();
     assert!(
-        records()
-            .await
-            .iter()
-            .any(|r| r.bundle_id == "acme/signed" && r.trust_tier == TrustTier::Official)
+        error.to_string().contains("test write failure"),
+        "{error:#}"
     );
+    assert_eq!(
+        fs::read_dir(archive_path.parent().unwrap())
+            .unwrap()
+            .count(),
+        0
+    );
+    sqlx::query("DROP TRIGGER refuse_signed")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+
+    let backend_url = url.clone();
+    let backend: &FindBackend = &move |_| {
+        let url = backend_url.clone();
+        Box::pin(async move { Some(RunningBackend { url, pid: 1 }) })
+    };
+    let error = cli_with_backend(&signed_install, backend)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("503 Service Unavailable"),
+        "{error:#}"
+    );
+    let generation = reg.snapshot().await.unwrap().generation;
+    cli_with_backend(&signed_install, backend).await.unwrap();
+    assert_eq!(refreshes.load(Ordering::Relaxed), 2);
+    assert_eq!(reg.snapshot().await.unwrap().generation, generation);
+
+    let mixed = release(&root, "mixed", "1.0.0", &["acme/signed"], false);
+    bundle(&root, "mixed", &[mixed], "local");
+    let error = cli_with_backend(&["install", "acme/mixed", "-y"], backend)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("does not publish acme/signed"),
+        "{error:#}"
+    );
+    assert_eq!(refreshes.load(Ordering::Relaxed), 3);
+    assert!(records().await.iter().any(|r| r.bundle_id == "acme/mixed"));
 
     bundle(&root, "leaf", std::slice::from_ref(&leaf), "verified");
     cli(&["registry", "add", "official", &url]).await.unwrap();
@@ -543,13 +678,45 @@ async fn remote_registry_cli_lifecycle() {
     );
 
     let next = release(&root, "signed", "2.0.0", &[], false);
-    bundle(&root, "signed", &[signed, next], "verified");
+    bundle(&root, "signed", &[signed, next.clone()], "verified");
+    fs::remove_file(&archive_path).unwrap();
+    let summaries = reg.installed_summaries().await.unwrap().1;
+    let summary = &summaries["acme/signed"];
+    assert_eq!(summary.trust_tier, TrustTier::Local);
+    assert!(summary.requires_official_replacement);
+
     let error = cli(&["upgrade", "acme/signed", "-y"]).await.unwrap_err();
     assert!(
         error
             .to_string()
             .contains("official artifact acme/signed requires a Sigstore bundle"),
         "{error:#}"
+    );
+    let bytes =
+        fs::read(root.join(next["artifacts"][0]["download_url"].as_str().unwrap())).unwrap();
+    let inspection = admin::stage_and_inspect(&bytes).unwrap();
+    let candidate = admin::verified_install_candidate(&inspection, None).unwrap();
+    let Err(error) = admin::install_user_batch(
+        &reg,
+        crate::app::bundle_registry::NamespaceInstallPolicy::DenyConflicts,
+        vec![(candidate, None)],
+    )
+    .await
+    else {
+        panic!("write transaction accepted an unsigned official replacement");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("replacing official bundle acme/signed requires official provenance"),
+        "{error:#}"
+    );
+
+    cli(&["install", "acme/signed@1.0.0", "-y"]).await.unwrap();
+    assert!(archive_path.is_file());
+    assert_eq!(
+        reg.installed_summaries().await.unwrap().1["acme/signed"].trust_tier,
+        TrustTier::Official
     );
     assert!(
         records()
