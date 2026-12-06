@@ -82,7 +82,7 @@ impl SessionEngine {
         &self,
         session: SessionId,
     ) -> Result<(Arc<Projection>, PathBuf), CoreError> {
-        let proj = self.read_projection_shared(session).await?;
+        let proj = self.store.read_projection_core(session).await?;
         let wd = proj
             .session
             .workdir
@@ -139,8 +139,11 @@ impl SessionEngine {
         }
         let agent = self
             .store
-            .with_projection(session, |p| p.session.agent.clone())
-            .await?;
+            .read_projection_core(session)
+            .await?
+            .session
+            .agent
+            .clone();
         let input = NativeTurnAdmitInput {
             session,
             root,

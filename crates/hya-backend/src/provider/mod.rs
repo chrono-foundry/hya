@@ -2582,19 +2582,205 @@ pub mod openai {
         }
     }
 
-    impl Decoder for OpenAiChatDecoder {
-        fn finish(&mut self) -> Result<Vec<Event>, ProviderError> {
-            self.close()
-        }
+    #[derive(Default)]
+    enum PresentOptStr<'a> {
+        #[default]
+        Absent,
+        Present(Option<std::borrow::Cow<'a, str>>),
+    }
 
-        fn push(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
-            let data = data.trim();
-            if data.is_empty() {
-                return Ok(Vec::new());
+    impl<'de: 'a, 'a> serde::Deserialize<'de> for PresentOptStr<'a> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            <Option<std::borrow::Cow<'a, str>> as serde::Deserialize>::deserialize(d)
+                .map(Self::Present)
+        }
+    }
+
+    struct MapOnly<T>(T);
+
+    impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for MapOnly<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visitor<T>(std::marker::PhantomData<T>);
+            impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+                type Value = MapOnly<T>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(MapOnly)
+                }
             }
-            if data == "[DONE]" {
-                return self.close();
+            d.deserialize_map(Visitor(std::marker::PhantomData))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChatStreamFrame<'a> {
+        #[serde(default, rename = "id", borrow)]
+        _id: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, rename = "object", borrow)]
+        _object: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, rename = "created")]
+        _created: Option<u64>,
+        #[serde(default, rename = "model", borrow)]
+        _model: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, rename = "system_fingerprint", borrow)]
+        _system_fingerprint: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, rename = "service_tier", borrow)]
+        _service_tier: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, rename = "obfuscation", borrow)]
+        _obfuscation: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default)]
+        usage: Option<MapOnly<ChatUsage>>,
+        #[serde(default, borrow)]
+        choices: FirstChoice<'a>,
+    }
+
+    #[derive(Default)]
+    struct FirstChoice<'a>(Option<ChatChoice<'a>>);
+
+    impl<'de: 'a, 'a> serde::Deserialize<'de> for FirstChoice<'a> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visitor<'a>(std::marker::PhantomData<&'a ()>);
+            impl<'de: 'a, 'a> serde::de::Visitor<'de> for Visitor<'a> {
+                type Value = FirstChoice<'a>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("choices array or null")
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(FirstChoice(None))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(FirstChoice(None))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let first = seq.next_element::<MapOnly<ChatChoice<'a>>>()?.map(|m| m.0);
+                    if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom("multiple choices"));
+                    }
+                    Ok(FirstChoice(first))
+                }
             }
+            d.deserialize_any(Visitor(std::marker::PhantomData))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChatUsage {
+        #[serde(default)]
+        prompt_tokens: Option<u64>,
+        #[serde(default)]
+        completion_tokens: Option<u64>,
+        #[serde(default, rename = "total_tokens")]
+        _total_tokens: Option<u64>,
+        #[serde(default)]
+        prompt_tokens_details: Option<MapOnly<ChatPromptTokensDetails>>,
+        #[serde(default)]
+        completion_tokens_details: Option<MapOnly<ChatCompletionTokensDetails>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChatPromptTokensDetails {
+        #[serde(default)]
+        cached_tokens: Option<u64>,
+        #[serde(default)]
+        cache_creation_tokens: Option<u64>,
+        #[serde(default, rename = "audio_tokens")]
+        _audio_tokens: Option<u64>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChatCompletionTokensDetails {
+        #[serde(default)]
+        reasoning_tokens: Option<u64>,
+        #[serde(default, rename = "audio_tokens")]
+        _audio_tokens: Option<u64>,
+        #[serde(default, rename = "accepted_prediction_tokens")]
+        _accepted_prediction_tokens: Option<u64>,
+        #[serde(default, rename = "rejected_prediction_tokens")]
+        _rejected_prediction_tokens: Option<u64>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChatChoice<'a> {
+        #[serde(default, rename = "index")]
+        _index: Option<u64>,
+        #[serde(default, rename = "logprobs")]
+        _logprobs: Option<()>,
+        #[serde(default, borrow)]
+        delta: Option<MapOnly<ChatDelta<'a>>>,
+        #[serde(default, borrow)]
+        finish_reason: Option<std::borrow::Cow<'a, str>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChatDelta<'a> {
+        #[serde(default, rename = "role", borrow)]
+        _role: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, rename = "refusal", borrow)]
+        _refusal: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        reasoning_content: PresentOptStr<'a>,
+        #[serde(default, borrow)]
+        reasoning: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        content: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        tool_calls: Option<Vec<MapOnly<ChatToolCall<'a>>>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChatToolCall<'a> {
+        #[serde(default)]
+        index: Option<u64>,
+        #[serde(default, rename = "type", borrow)]
+        _kind: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        id: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        extra_content: Option<MapOnly<ChatToolExtra<'a>>>,
+        #[serde(default, borrow)]
+        function: Option<MapOnly<ChatToolFunction<'a>>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChatToolExtra<'a> {
+        #[serde(default, borrow)]
+        google: Option<MapOnly<ChatToolGoogle<'a>>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChatToolGoogle<'a> {
+        #[serde(default, borrow)]
+        thought_signature: Option<std::borrow::Cow<'a, str>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ChatToolFunction<'a> {
+        #[serde(default, borrow)]
+        name: Option<std::borrow::Cow<'a, str>>,
+        #[serde(default, borrow)]
+        arguments: Option<std::borrow::Cow<'a, str>>,
+    }
+
+    impl OpenAiChatDecoder {
+        fn push_value(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
             let v: Value = serde_json::from_slice(data.as_bytes())?;
             if let Some(u) = v.get("usage") {
                 let u64_at =
@@ -2711,7 +2897,7 @@ pub mod openai {
                                     name: ToolName::new(n),
                                 }
                             });
-                        let delta = func
+                        let arg_delta = func
                             .and_then(|f| f.get("arguments"))
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
@@ -2721,13 +2907,164 @@ pub mod openai {
                             self.end_t(&mut out);
                             out.push(ev);
                         }
-                        if let Some(ev) = delta {
+                        if let Some(ev) = arg_delta {
                             out.push(ev);
                         }
                     }
                 }
             }
             if let Some(f) = choice.get("finish_reason").and_then(Value::as_str) {
+                self.finish = match f {
+                    "tool_calls" => FinishReason::ToolCalls,
+                    "length" => FinishReason::Length,
+                    "content_filter" => FinishReason::Error,
+                    _ => FinishReason::Stop,
+                };
+            }
+            Ok(out)
+        }
+    }
+
+    impl Decoder for OpenAiChatDecoder {
+        fn finish(&mut self) -> Result<Vec<Event>, ProviderError> {
+            self.close()
+        }
+
+        fn push(&mut self, data: &str) -> Result<Vec<Event>, ProviderError> {
+            let data = data.trim();
+            if data.is_empty() {
+                return Ok(Vec::new());
+            }
+            if data == "[DONE]" {
+                return self.close();
+            }
+            let Ok(MapOnly(frame)) = serde_json::from_str::<MapOnly<ChatStreamFrame<'_>>>(data)
+            else {
+                return self.push_value(data);
+            };
+            if let Some(MapOnly(u)) = frame.usage {
+                let cr = u
+                    .prompt_tokens_details
+                    .as_ref()
+                    .and_then(|d| d.0.cached_tokens)
+                    .unwrap_or(0);
+                let cw = u
+                    .prompt_tokens_details
+                    .as_ref()
+                    .and_then(|d| d.0.cache_creation_tokens)
+                    .unwrap_or(0);
+                let r = u
+                    .completion_tokens_details
+                    .as_ref()
+                    .and_then(|d| d.0.reasoning_tokens);
+                self.usage.merge(TokenUsage {
+                    input: u
+                        .prompt_tokens
+                        .unwrap_or(0)
+                        .saturating_sub(cr)
+                        .saturating_sub(cw),
+                    output: u.completion_tokens.unwrap_or(0),
+                    reasoning: r.unwrap_or(0),
+                    cache_read: cr,
+                    cache_write: cw,
+                    reasoning_unknown: r.is_none(),
+                });
+            }
+            let Some(choice) = frame.choices.0 else {
+                return Ok(Vec::new());
+            };
+            let (session, message, mut out) = (self.session, self.message, Vec::new());
+            if let Some(MapOnly(delta)) = choice.delta {
+                let reasoning = match delta.reasoning_content {
+                    PresentOptStr::Present(r) => r,
+                    PresentOptStr::Absent => delta.reasoning,
+                };
+                if let Some(r) = reasoning.filter(|s| !s.is_empty()) {
+                    self.end_t(&mut out);
+                    let part = *self.reasoning_part.get_or_insert_with(|| {
+                        let p = PartId::new();
+                        out.push(Event::ReasoningStart {
+                            session,
+                            message,
+                            part: p,
+                            reason: None,
+                        });
+                        p
+                    });
+                    out.push(Event::ReasoningDelta {
+                        session,
+                        message,
+                        part,
+                        delta: r.into_owned(),
+                    });
+                }
+                if let Some(c) = delta.content.filter(|s| !s.is_empty()) {
+                    self.end_r(&mut out);
+                    let part = *self.text_part.get_or_insert_with(|| {
+                        let p = PartId::new();
+                        out.push(Event::TextStart {
+                            session,
+                            message,
+                            part: p,
+                        });
+                        p
+                    });
+                    out.push(Event::TextDelta {
+                        session,
+                        message,
+                        part,
+                        delta: c.into_owned(),
+                    });
+                }
+                if let Some(calls) = delta.tool_calls {
+                    for MapOnly(t) in calls {
+                        let idx = t.index.and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
+                        let entry = self.tools.entry(idx).or_insert_with(ToolAsm::new);
+                        if let Some(id) = t.id.filter(|s| !s.is_empty()) {
+                            entry.set_provider_field("call_id", Value::String(id.into_owned()));
+                        }
+                        if let Some(sig) = t
+                            .extra_content
+                            .and_then(|e| e.0.google)
+                            .and_then(|g| g.0.thought_signature)
+                            .filter(|s| !s.is_empty())
+                        {
+                            entry.set_provider_field(
+                                "google_thought_signature",
+                                Value::String(sig.into_owned()),
+                            );
+                        }
+                        let (name, arguments) = match t.function {
+                            Some(MapOnly(f)) => (f.name, f.arguments),
+                            None => (None, None),
+                        };
+                        let start = name.filter(|_| !entry.started).map(|n| {
+                            entry.started = true;
+                            let n = n.into_owned();
+                            entry.name.clone_from(&n);
+                            Event::ToolInputStart {
+                                session,
+                                message,
+                                part: entry.part,
+                                call: entry.call,
+                                name: ToolName::new(n),
+                            }
+                        });
+                        let arg_delta = arguments
+                            .filter(|s| !s.is_empty())
+                            .map(|a| entry.delta(session, message, &a));
+                        if let Some(ev) = start {
+                            self.end_r(&mut out);
+                            self.end_t(&mut out);
+                            out.push(ev);
+                        }
+                        if let Some(ev) = arg_delta {
+                            out.push(ev);
+                        }
+                    }
+                }
+            }
+            if let Some(f) = choice.finish_reason.as_deref() {
                 self.finish = match f {
                     "tool_calls" => FinishReason::ToolCalls,
                     "length" => FinishReason::Length,

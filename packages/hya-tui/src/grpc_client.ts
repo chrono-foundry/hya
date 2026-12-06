@@ -51,12 +51,24 @@ class NativeGrpcWire implements GrpcWire {
     const m = this.method(s, n); if (m.requestStream || !m.responseStream) throw new Error(`${s}.${n} is not a server stream`)
     return new Promise((res, rej) => {
       const call = this.client.makeServerStreamRequest(m.path, m.requestSerialize, m.responseDeserialize, req, new grpc.Metadata())
-      let settled = false, opened = false, pending = Promise.resolve()
+      let settled = false, opened = false, pending: Promise<void> | undefined
       const finish = (e?: unknown) => { if (settled) return; settled = true; sig.removeEventListener("abort", abort); e ? rej(e) : res() }, abort = () => call.cancel()
-      const open = () => { if (!opened) { opened = true; pending = pending.then(() => onOpen?.()); pending.catch((e) => { call.cancel(); finish(e) }) } }
+      const chainAsync = (fn: () => void | Promise<void>) => {
+        call.pause()
+        const next = (pending ?? Promise.resolve()).then(fn).then(() => { if (pending === next) { pending = undefined; if (!sig.aborted && !settled) call.resume() } })
+        pending = next
+        next.catch((e) => { call.cancel(); finish(e) })
+      }
+      const open = () => { if (!opened) { opened = true; if (!onOpen) return; try { const r = onOpen(); if (r && typeof (r as PromiseLike<void>).then === "function") chainAsync(() => r) } catch (e) { call.cancel(); finish(e) } } }
       sig.addEventListener("abort", abort, { once: true }); if (sig.aborted) abort()
-      call.on("metadata", open); call.on("data", (f: StreamFrame) => { call.pause(); open(); pending = pending.then(() => onFrame(f)).then(() => { if (!sig.aborted) call.resume() }); pending.catch((e) => { call.cancel(); finish(e) }) })
-      call.on("error", (e: grpc.ServiceError) => finish(sig.aborted && e.code === grpc.status.CANCELLED ? undefined : e)); call.on("end", () => void pending.then(() => finish(), finish))
+      call.on("metadata", open)
+      call.on("data", (f: StreamFrame) => {
+        open()
+        if (pending) { chainAsync(() => onFrame(f)); return }
+        try { const r = onFrame(f); if (r && typeof (r as PromiseLike<void>).then === "function") chainAsync(() => r) } catch (e) { call.cancel(); finish(e) }
+      })
+      call.on("error", (e: grpc.ServiceError) => finish(sig.aborted && e.code === grpc.status.CANCELLED ? undefined : e))
+      call.on("end", () => { if (pending) void pending.then(() => finish(), finish); else finish() })
     })
   }
   close() { this.client.close() }

@@ -116,8 +116,8 @@ impl SessionStore {
                             a.seq AS archive_seq, json_extract(a.payload, '$.type') AS archive_kind
                      FROM session s LEFT JOIN event_log a ON a.seq = (
                         SELECT seq FROM event_log WHERE session_id = s.id
-                          AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.type') END
-                              IN ('session_archived', 'session_unarchived')
+                          AND (payload GLOB '{\"type\":\"session_archived\",*'
+                               OR payload GLOB '{\"type\":\"session_unarchived\",*')
                         ORDER BY seq DESC LIMIT 1
                      )",
                 )

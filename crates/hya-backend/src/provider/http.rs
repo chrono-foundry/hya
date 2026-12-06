@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
     future::{Future, poll_fn},
-    io,
     pin::{Pin, pin},
     sync::{Arc, Mutex, OnceLock},
     task::Poll,
@@ -10,7 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{Stream, StreamExt as _};
+use futures::{FutureExt as _, Stream, StreamExt as _};
 use hya_native_v3_wire::domain::{Event, Message, MessageId, ModelRef, SessionId};
 use reqwest::header::{
     AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
@@ -134,12 +133,25 @@ impl Default for ClientShard {
 }
 
 impl ClientShard {
+    #[cfg(test)]
     fn builder() -> reqwest::ClientBuilder {
+        Self::builder_with_connect_limit(1)
+    }
+
+    fn builder_for_url(url: &str) -> reqwest::ClientBuilder {
+        let is_plain_http = url
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+        Self::builder_with_connect_limit(if is_plain_http { 4 } else { 1 })
+    }
+
+    fn builder_with_connect_limit(connect_limit: usize) -> reqwest::ClientBuilder {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .connector_layer(tower::limit::ConcurrencyLimitLayer::new(1))
-            .pool_max_idle_per_host(1)
+            .connector_layer(tower::limit::ConcurrencyLimitLayer::new(connect_limit))
+            .pool_max_idle_per_host(32)
+            .tcp_nodelay(true)
             .http2_adaptive_window(true)
     }
 }
@@ -790,7 +802,7 @@ impl HttpProvider {
         let client = shard
             .client
             .get_or_init(|| {
-                ClientShard::builder()
+                ClientShard::builder_for_url(url)
                     .use_preconfigured_tls(shared_tls()?.clone())
                     .build()
                     .map_err(|e| e.to_string())
@@ -1445,15 +1457,46 @@ enum ReadDecoder {
     Host(Box<dyn HostDecoder>),
 }
 
-#[derive(Default)]
-struct ByteCount(usize);
-impl io::Write for ByteCount {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.0 += b.len();
-        Ok(b.len())
+fn estimate_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + 2,
+        Value::Array(items) => 2 + items.iter().map(estimate_json_bytes).sum::<usize>(),
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() + 4 + estimate_json_bytes(v))
+                .sum::<usize>()
+        }
     }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+}
+
+fn estimate_event_bytes(ev: &Event) -> usize {
+    match ev {
+        Event::TextDelta { delta, .. } | Event::ReasoningDelta { delta, .. } => delta.len() + 64,
+        Event::ToolInputDelta { name, delta, .. } => name.as_str().len() + delta.len() + 64,
+        Event::TextReplace { text, .. } | Event::ReasoningReplace { text, .. } => text.len() + 64,
+        Event::ReasoningStart { reason, .. } => reason.as_deref().map_or(0, str::len) + 64,
+        Event::ReasoningEnd { provider_data, .. } => {
+            provider_data.as_ref().map_or(0, estimate_json_bytes) + 64
+        }
+        Event::ToolInputStart { name, .. } => name.as_str().len() + 64,
+        Event::ToolCallRequested {
+            name,
+            input,
+            provider_data,
+            ..
+        } => {
+            name.as_str().len()
+                + estimate_json_bytes(input)
+                + provider_data.as_ref().map_or(0, estimate_json_bytes)
+                + 64
+        }
+        Event::UsageRecorded { model, .. } => model.as_str().len() + 64,
+        Event::Error { code, message, .. } => code.len() + message.len() + 64,
+        _ => 64,
     }
 }
 
@@ -1627,26 +1670,25 @@ async fn enqueue(
     budget: &Arc<Semaphore>,
     max: u32,
     item: Result<Vec<Event>, ProviderError>,
-) -> Result<(), ProviderError> {
-    let mut bytes = ByteCount(size_of::<Queued>());
+) {
+    let mut bytes = size_of::<Queued>();
     match &item {
         Ok(evs) => {
-            bytes.0 += evs.capacity() * size_of::<Event>();
+            bytes += evs.capacity() * size_of::<Event>();
             for ev in evs {
-                serde_json::to_writer(&mut bytes, ev)?;
+                bytes += estimate_event_bytes(ev);
             }
         }
-        Err(e) => bytes.0 += e.to_string().len(),
+        Err(e) => bytes += e.to_string().len(),
     }
     let permit = Arc::clone(budget)
-        .acquire_many_owned(bytes.0.min(max as usize) as u32)
+        .acquire_many_owned(bytes.min(max as usize) as u32)
         .await
         .expect("stream budget is never closed");
     let _ = tx.send(Queued {
         item,
         _bytes: permit,
     });
-    Ok(())
 }
 
 #[allow(
@@ -1661,9 +1703,10 @@ async fn pump_decoder(
     budget: &Arc<Semaphore>,
     max_stream_bytes: u32,
 ) {
+    const MAX_HOST_COALESCE_BYTES: usize = 64 * 1024;
     let (mut framing, mut idle) = (Framing::default(), pin!(sleep(Duration::ZERO)));
     let min_permits = size_of::<Queued>().min(max_stream_bytes as usize) as u32;
-    let res = async {
+    let res: Result<(), ProviderError> = async {
         loop {
             if budget.available_permits() < min_permits as usize {
                 drop(
@@ -1698,22 +1741,83 @@ async fn pump_decoder(
             let read = read
                 .map_err(|e| ProviderError::StreamInterrupted(format!("Transport error: {e}")))?;
             let mut batch = Vec::new();
+            let mut pending_err = None;
+            let mut stream_eof = false;
             let decoded = match &mut decoder {
-                ReadDecoder::Legacy(dec) => framing.frames(read.as_ref(), |data| {
-                    for ev in dec.push(data)? {
-                        push_coalesced(&mut batch, ev);
+                ReadDecoder::Legacy(dec) => {
+                    const MAX_LEGACY_COALESCE_BYTES: usize = 16 * 1024;
+                    let mut drained = read.as_ref().len();
+                    let mut parsed = framing.frames(read.as_ref(), |data| {
+                        for ev in dec.push(data)? {
+                            push_coalesced(&mut batch, ev);
+                        }
+                        Ok(())
+                    });
+                    if max_stream_bytes as usize >= MAX_HOST_COALESCE_BYTES {
+                        while parsed.is_ok() && drained < MAX_LEGACY_COALESCE_BYTES {
+                            match reads.next().now_or_never() {
+                                Some(Some(Ok(more))) => {
+                                    drained += more.as_ref().len();
+                                    parsed = framing.frames(more.as_ref(), |data| {
+                                        for ev in dec.push(data)? {
+                                            push_coalesced(&mut batch, ev);
+                                        }
+                                        Ok(())
+                                    });
+                                }
+                                Some(Some(Err(e))) => {
+                                    pending_err = Some(ProviderError::StreamInterrupted(format!(
+                                        "Transport error: {e}"
+                                    )));
+                                    break;
+                                }
+                                Some(None) => {
+                                    stream_eof = true;
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
                     }
-                    Ok(())
-                }),
+                    parsed
+                }
                 ReadDecoder::Host(dec) => {
+                    let coalesce_cap = MAX_HOST_COALESCE_BYTES.min(max_stream_bytes as usize);
                     let (mut input, mut events) = (SseRead::default(), Vec::new());
-                    let parsed = framing.frames(read.as_ref(), |data| {
+                    let mut parsed = framing.frames(read.as_ref(), |data| {
                         let s = input.data.len();
                         input.data.extend_from_slice(data.as_bytes());
                         input.frames.push(s..input.data.len());
                         Ok(())
                     });
-                    let decoded = dec.read(input, false, &mut events).await;
+                    while parsed.is_ok() && input.data.len() < coalesce_cap {
+                        match reads.next().now_or_never() {
+                            Some(Some(Ok(more))) => {
+                                parsed = framing.frames(more.as_ref(), |data| {
+                                    let s = input.data.len();
+                                    input.data.extend_from_slice(data.as_bytes());
+                                    input.frames.push(s..input.data.len());
+                                    Ok(())
+                                });
+                            }
+                            Some(Some(Err(e))) => {
+                                pending_err = Some(ProviderError::StreamInterrupted(format!(
+                                    "Transport error: {e}"
+                                )));
+                                break;
+                            }
+                            Some(None) => {
+                                stream_eof = true;
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    let decoded = if input.frames.is_empty() {
+                        Ok(())
+                    } else {
+                        dec.read(input, false, &mut events).await
+                    };
                     for ev in events {
                         push_coalesced(&mut batch, ev);
                     }
@@ -1721,9 +1825,15 @@ async fn pump_decoder(
                 }
             };
             if !batch.is_empty() {
-                enqueue(tx, budget, max_stream_bytes, Ok(batch)).await?;
+                enqueue(tx, budget, max_stream_bytes, Ok(batch)).await;
             }
             decoded?;
+            if let Some(err) = pending_err {
+                return Err(err);
+            }
+            if stream_eof {
+                break;
+            }
         }
         let mut events = Vec::new();
         match &mut decoder {
@@ -1735,13 +1845,13 @@ async fn pump_decoder(
             ReadDecoder::Host(dec) => dec.read(SseRead::default(), true, &mut events).await?,
         }
         if !events.is_empty() {
-            enqueue(tx, budget, max_stream_bytes, Ok(events)).await?;
+            enqueue(tx, budget, max_stream_bytes, Ok(events)).await;
         }
         Ok(())
     }
     .await;
     if let Err(err) = res {
-        let _ = enqueue(tx, budget, max_stream_bytes, Err(err)).await;
+        enqueue(tx, budget, max_stream_bytes, Err(err)).await;
     }
 }
 

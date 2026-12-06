@@ -37,7 +37,7 @@ impl Default for ScopedGrants {
         Self {
             state: Mutex::default(),
             mutation: Arc::default(),
-            events: tokio::sync::broadcast::channel(256).0,
+            events: tokio::sync::broadcast::channel(4096).0,
         }
     }
 }

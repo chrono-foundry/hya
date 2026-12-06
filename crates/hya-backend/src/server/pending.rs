@@ -153,7 +153,7 @@ impl PermissionRequests {
             saved_lock: Arc::default(),
             plane: None,
             has_control: Arc::default(),
-            events: broadcast::channel(256).0,
+            events: broadcast::channel(4096).0,
             store,
         }
     }
@@ -1275,7 +1275,7 @@ impl QuestionRequests {
     pub(crate) fn new() -> Self {
         Self {
             inner: Arc::default(),
-            events: broadcast::channel(256).0,
+            events: broadcast::channel(4096).0,
         }
     }
     pub(crate) fn spawn(

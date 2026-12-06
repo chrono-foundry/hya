@@ -28,7 +28,19 @@ unsafe extern "C" fn isolated_entry(
 
 async fn serve(mut request: Request<'_>) -> Response {
     assert_eq!(std::thread::current().name(), Some("hya-v3:acme/isolated"));
-    assert_eq!(tokio::runtime::Handle::current().metrics().num_workers(), 2);
+    let expected_workers = if std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        > 2
+    {
+        2
+    } else {
+        1
+    };
+    assert_eq!(
+        tokio::runtime::Handle::current().metrics().num_workers(),
+        expected_workers
+    );
     match (request.interface, request.method) {
         (dispatch::INTERFACE_HANDSHAKE, dispatch::HANDSHAKE_DESCRIBE) => Response::ok(
             DescribeResponse {

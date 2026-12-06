@@ -69,18 +69,47 @@ export class UploadStore {
 
 export type HostOptions = { command: string[]; cwd?: string; env?: Record<string, string>; hostname?: string; port?: number; stopGraceMs?: number; shiftEnterLf?: boolean; staticDir?: string }
 export type Host = { url: string; stop(): Promise<void> }
-type Conn = { cols: number; rows: number; proc?: Subprocess; uploads?: UploadStore }
+type Conn = { cols: number; rows: number; proc?: Subprocess; uploads?: UploadStore; outChunks?: Uint8Array[]; outBytes?: number; flushTimer?: ReturnType<typeof setTimeout>; flushingExit?: boolean }
 
 const clamp = (v: string | null, fb: number): number => { const n = Number(v); return Number.isInteger(n) && n > 0 && n <= 4096 ? n : fb }
 const sameOrigin = (req: Request): boolean => { const o = req.headers.get("origin"); if (!o) return true; try { return new URL(o).host === req.headers.get("host") } catch { return false } }
 const alive = (p: Subprocess): boolean => p.exitCode === null && p.signalCode === null
+const ptyBatchMs = 4, ptyBatchBytes = 64 * 1024, wsBackpressureBytes = 4 * 1024 * 1024
 
 export function startHost(options: HostOptions): Host {
   const conns = new Set<ServerWebSocket<Conn>>(), procs = new Set<Subprocess>(), uploads = uploadRoot()
   const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", ...options.env }
   const staticAssets = options.staticDir ? loadStaticWeb(options.staticDir) : prebuiltWeb
   let ids = 0
-  const close = (ws: ServerWebSocket<Conn>) => { conns.delete(ws); ws.data.uploads?.clear(); if (ws.data.proc?.exitCode === null) ws.data.proc.kill("SIGHUP") }
+  const flushOutput = (ws: ServerWebSocket<Conn>, force = false) => {
+    if (ws.data.flushTimer) { clearTimeout(ws.data.flushTimer); ws.data.flushTimer = undefined }
+    const chunks = ws.data.outChunks, total = ws.data.outBytes ?? 0
+    if (!chunks?.length || total === 0) return
+    if (ws.readyState !== WebSocket.OPEN) { chunks.length = 0; ws.data.outBytes = 0; return }
+    if (!force && ws.getBufferedAmount() > wsBackpressureBytes) {
+      ws.data.flushTimer = setTimeout(() => flushOutput(ws, false), 16)
+      return
+    }
+    let merged: Uint8Array
+    if (chunks.length === 1) merged = chunks[0]!
+    else {
+      merged = new Uint8Array(total)
+      let off = 0
+      for (let i = 0; i < chunks.length; i++) { const c = chunks[i]!; merged.set(c, off); off += c.byteLength }
+    }
+    chunks.length = 0; ws.data.outBytes = 0
+    ws.send(encodeServerFrame({ output: merged }))
+  }
+  const enqueueOutput = (ws: ServerWebSocket<Conn>, data: Uint8Array) => {
+    if (!data.byteLength || ws.readyState !== WebSocket.OPEN) return
+    const copy = new Uint8Array(data.byteLength); copy.set(data)
+    const chunks = (ws.data.outChunks ??= [])
+    chunks.push(copy)
+    const total = (ws.data.outBytes = (ws.data.outBytes ?? 0) + copy.byteLength)
+    if (total >= ptyBatchBytes) flushOutput(ws, false)
+    else if (!ws.data.flushTimer) ws.data.flushTimer = setTimeout(() => flushOutput(ws, false), ptyBatchMs)
+  }
+  const close = (ws: ServerWebSocket<Conn>) => { if (ws.data.flushTimer) { clearTimeout(ws.data.flushTimer); ws.data.flushTimer = undefined }; if (ws.data.outChunks) ws.data.outChunks.length = 0; ws.data.outBytes = 0; conns.delete(ws); ws.data.uploads?.clear(); if (ws.data.proc?.exitCode === null) ws.data.proc.kill("SIGHUP") }
 
   const server: Server<Conn> = Bun.serve<Conn>({
     hostname: options.hostname ?? "127.0.0.1", port: options.port ?? 7681, development: false,
@@ -107,10 +136,11 @@ export function startHost(options: HostOptions): Host {
       maxPayloadLength: maxFrameBytes, close,
       open(ws) {
         conns.add(ws); ws.data.uploads = new UploadStore(uploads, ++ids)
-        const proc = Bun.spawn(options.command, { cwd: options.cwd, env, terminal: { cols: ws.data.cols, rows: ws.data.rows, data: (_t, b) => ws.send(encodeServerFrame({ output: b })) } })
+        const proc = Bun.spawn(options.command, { cwd: options.cwd, env, terminal: { cols: ws.data.cols, rows: ws.data.rows, data: (_t, b) => enqueueOutput(ws, b) } })
         ws.data.proc = proc; procs.add(proc)
         void proc.exited.then(async (code) => {
           procs.delete(proc); await Bun.sleep(50); proc.terminal?.close()
+          flushOutput(ws, true)
           if (ws.readyState === WebSocket.OPEN) { ws.send(encodeServerFrame({ exit: code })); ws.close(1000, "process exited") }
         })
       },

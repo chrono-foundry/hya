@@ -99,6 +99,59 @@ pub(crate) fn open_message_key(message: MessageId) -> Result<String, StoreError>
     }
 }
 
+/// Update `session.last_event_ts` monotonically for one session inside a transaction.
+pub(crate) async fn update_session_activity(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    session: SessionId,
+    ts_millis: i64,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE session SET last_event_ts = ? \
+         WHERE id = ? AND (last_event_ts IS NULL OR last_event_ts < ?)",
+    )
+    .bind(ts_millis)
+    .bind(session.storage_key())
+    .bind(ts_millis)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Update `session.last_event_ts` once per distinct project session in a single
+/// SQLite statement per committed writer batch (avoiding N sqlx roundtrips).
+pub(crate) async fn update_session_activity_batch(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    updates: &std::collections::HashMap<SessionId, i64>,
+) -> Result<(), StoreError> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    if updates.len() == 1
+        && let Some((&session, &ts_millis)) = updates.iter().next()
+    {
+        return update_session_activity(tx, session, ts_millis).await;
+    }
+    // Chunk to stay well under SQLite's bind parameter limit (32766).
+    let items: Vec<(SessionId, i64)> = updates.iter().map(|(&s, &ts)| (s, ts)).collect();
+    for chunk in items.chunks(256) {
+        let mut sql = String::from("WITH batch(id, ts) AS (VALUES (?, ?)");
+        for _ in 1..chunk.len() {
+            sql.push_str(", (?, ?)");
+        }
+        sql.push_str(
+            ") UPDATE session SET last_event_ts = (SELECT ts FROM batch WHERE batch.id = session.id) \
+             WHERE id IN (SELECT id FROM batch) \
+               AND (last_event_ts IS NULL OR last_event_ts < (SELECT ts FROM batch WHERE batch.id = session.id))",
+        );
+        let mut query = sqlx::query(&sql);
+        for (session, ts_millis) in chunk {
+            query = query.bind(session.storage_key()).bind(*ts_millis);
+        }
+        query.execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

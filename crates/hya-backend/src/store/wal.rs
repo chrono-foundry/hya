@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, Notify};
 use crate::store::StoreError;
 
 pub(super) const DEFAULT_CEILING: u64 = 256 * 1024 * 1024;
-const PASSIVE_BYTES: u64 = 4 * 1024 * 1024;
+const PASSIVE_BYTES: u64 = 32 * 1024 * 1024;
 // A private extended FULL code distinguishes our limit from a full disk.
 const WAL_FULL: c_int = ffi::SQLITE_FULL | (1 << 8);
 

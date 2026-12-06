@@ -18,8 +18,10 @@ use sqlx::{Connection as _, Row as _, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::store::StoreError;
+use crate::store::bundle_claim::BundleClaim;
 use crate::store::durable_write::{DurableWrite, MutationKind, WriteResult, insert_blobs};
 use crate::store::projection_cache::{Folded, PreparedFold, ProjectionCache};
+use crate::store::session_index::SessionSummaryIndex;
 use crate::store::session_placement::PlacementFeed;
 use crate::store::wal::{self, WalCheckpointer};
 
@@ -39,6 +41,19 @@ pub const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 // caller's configured stall limit for a writer group.
 const RAW_BARRIER_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_GROUP_OPS: usize = 256;
+const EPOCH_STRIPES: usize = 256;
+
+static PROCESS_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+pub(crate) fn now_mono_ms() -> u64 {
+    PROCESS_EPOCH.elapsed().as_millis() as u64
+}
+
+fn session_stripe(session: SessionId) -> usize {
+    let bytes = session.storage_key();
+    (bytes[0] as usize) ^ (bytes[15] as usize)
+}
+
 static APPEND_SQL: LazyLock<[String; MAX_GROUP_OPS.ilog2() as usize + 1]> = LazyLock::new(|| {
     std::array::from_fn(|power| {
         let mut sql = String::from(
@@ -154,8 +169,8 @@ pub struct WriteQueueConfig {
 impl Default for WriteQueueConfig {
     fn default() -> Self {
         Self {
-            max_queue_ops: const { NonZeroU16::new(256).unwrap() },
-            max_queue_bytes: const { NonZeroU32::new(8 * 1024 * 1024).unwrap() },
+            max_queue_ops: const { NonZeroU16::new(1024).unwrap() },
+            max_queue_bytes: const { NonZeroU32::new(32 * 1024 * 1024).unwrap() },
         }
     }
 }
@@ -224,7 +239,7 @@ struct QueueEntry {
 impl QueueEntry {
     fn acknowledge(&mut self, committed: bool, mut result: WriteResult) {
         if let Some(tx) = self.waiter.take().filter(|tx| !tx.is_closed()) {
-            if self.op.durable.is_none() && result.envelopes.is_empty() {
+            if result.envelopes.is_empty() && !self.op.events.is_empty() {
                 result.envelopes = if committed && let Some(op) = Arc::get_mut(&mut self.op) {
                     op.events.drain(..).map(|(_, env, _)| env).collect()
                 } else {
@@ -243,19 +258,6 @@ impl QueueEntry {
 const INTERACTIVE_OPS: usize = 4;
 const INTERACTIVE_BYTES: u32 = 64 * 1024;
 const INTERACTIVE_BURST: usize = INTERACTIVE_OPS;
-
-struct ByteCount(usize);
-
-impl io::Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 struct SnapshotBuffer {
     bytes: Vec<u8>,
@@ -380,7 +382,7 @@ struct QueueState {
     dynamic_active: bool,
     // Active group and any numbered, RAM-acknowledged tail.
     publishing: bool,
-    publishing_events: bool,
+    publishing_sessions: HashSet<SessionId>,
     acknowledged_tail: Arc<Vec<Arc<QueuedOp>>>,
     acknowledged_seq: HashMap<SessionId, u64>,
     queue: VecDeque<QueueEntry>,
@@ -487,18 +489,21 @@ struct Inner {
     wal: Arc<WalCheckpointer>,
     projections: Arc<ProjectionCache>,
     placements: Arc<PlacementFeed>,
+    session_index: Arc<SessionSummaryIndex>,
+    pending_resume_nonempty: Arc<AtomicBool>,
     write_timeout: Duration,
     bulk_budget: LaneBudget,
     interactive_budget: LaneBudget,
     shutdown: Notify,
     state: Mutex<QueueState>,
     // Serializes RAM and durable cache publication, independently of admission.
-    cache_publish: Mutex<()>,
-    // Bumped at both edges of publication and before deleting/invalidating entries.
-    projection_epoch: AtomicU64,
+    cache_publish: tokio::sync::Mutex<()>,
+    // Striped per-session epochs bumped at both edges of publication and on delete/invalidation.
+    session_epochs: Box<[AtomicU64; EPOCH_STRIPES]>,
     #[cfg(test)]
     snapshot_encodes: AtomicU64,
     wake: Notify,
+    urgent_wake: Notify,
     queue_progress: Notify,
 }
 
@@ -525,12 +530,18 @@ impl Inner {
         Ok(admission)
     }
 
-    fn projection_epoch(&self) -> u64 {
-        self.projection_epoch.load(Ordering::Acquire)
+    fn session_epoch(&self, session: SessionId) -> u64 {
+        self.session_epochs[session_stripe(session)].load(Ordering::Acquire)
     }
 
-    fn fence_projections(&self) {
-        self.projection_epoch.fetch_add(1, Ordering::AcqRel);
+    fn fence_session(&self, session: SessionId) {
+        self.session_epochs[session_stripe(session)].fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn fence_sessions(&self, sessions: impl IntoIterator<Item = SessionId>) {
+        for session in sessions {
+            self.fence_session(session);
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, QueueState> {
@@ -556,7 +567,7 @@ impl RawTxGuard {
     pub(crate) fn purge_deleted(&self, sessions: &[SessionId]) {
         if !sessions.is_empty() {
             let mut st = self.inner.state();
-            self.inner.fence_projections();
+            self.inner.fence_sessions(sessions.iter().copied());
             let mut requests = Vec::new();
             let mut ready = None;
             for session in sessions {
@@ -572,31 +583,50 @@ impl RawTxGuard {
             drop(st);
             drop((requests, ready));
             self.inner.projections.remove_all(sessions.iter().copied());
+            self.inner
+                .session_index
+                .remove_all(sessions.iter().copied());
         }
     }
 
-    pub(crate) fn finish_commit(
+    pub(crate) async fn finish_commit(
         mut self,
         committed: &[(SessionId, Envelope)],
         deleted: &[SessionId],
+        raw_sql: bool,
     ) {
+        if raw_sql {
+            self.inner
+                .pending_resume_nonempty
+                .store(true, Ordering::Release);
+        }
         if !committed.is_empty() {
+            let mut touched_sessions = HashSet::with_capacity(committed.len());
             {
                 let mut st = self.inner.state();
-                self.inner.fence_projections();
-                st.publishing_events = true;
-                for (_, env) in committed {
+                for (session, env) in committed {
+                    touched_sessions.insert(*session);
                     st.next_seq = st.next_seq.max(env.seq.0);
+                }
+                for &session in &touched_sessions {
+                    self.inner.fence_session(session);
+                    st.publishing_sessions.insert(session);
                 }
             }
             let due = self
                 .inner
                 .projections
-                .apply_envelopes(committed.iter().map(|(session, env)| (*session, env)), true);
+                .apply_envelopes_async(committed.iter().map(|(session, env)| (*session, env)), true)
+                .await;
+            self.inner
+                .session_index
+                .record_events(committed.iter().map(|(session, env)| (*session, env)));
             let mut st = self.inner.state();
             st.schedule_snapshots(due, self.inner.bulk_budget.max_ops);
-            st.publishing_events = false;
-            self.inner.fence_projections();
+            for &session in &touched_sessions {
+                st.publishing_sessions.remove(&session);
+                self.inner.fence_session(session);
+            }
             for (_, envelope) in committed {
                 self.inner.placements.event(envelope);
             }
@@ -616,6 +646,7 @@ impl RawTxGuard {
         self,
         committed: &[(SessionId, Envelope)],
         deleted: &[SessionId],
+        raw_sql: bool,
     ) -> Result<bool, StoreError> {
         let Some((session, last)) = committed.last() else {
             return Ok(false);
@@ -643,7 +674,7 @@ impl RawTxGuard {
         .await;
         match result {
             Ok(true) => {
-                self.finish_commit(committed, deleted);
+                self.finish_commit(committed, deleted, raw_sql).await;
                 Ok(true)
             }
             Ok(false) => Ok(false),
@@ -664,15 +695,20 @@ impl Drop for RawTxGuard {
         }
         if self.active {
             if !self.touched.is_empty() {
-                self.inner.fence_projections();
-                st.publishing_events = true;
+                let touched: Vec<SessionId> = self.touched.drain().collect();
+                for &session in &touched {
+                    self.inner.fence_session(session);
+                    st.publishing_sessions.insert(session);
+                }
                 drop(st);
                 self.inner
                     .projections
-                    .invalidate_watermarks(self.touched.drain());
+                    .invalidate_watermarks(touched.iter().copied());
                 st = self.inner.state();
-                st.publishing_events = false;
-                self.inner.fence_projections();
+                for &session in &touched {
+                    st.publishing_sessions.remove(&session);
+                    self.inner.fence_session(session);
+                }
             }
             st.raw_tx_active = false;
             st.interactive_streak = 0;
@@ -688,7 +724,7 @@ impl Drop for RawTxGuard {
 pub(crate) struct FoldSnapshot {
     pub(crate) was_degraded: bool,
     epoch: u64,
-    publishing_events: bool,
+    publishing_session: bool,
     pre_tail: Arc<Vec<Arc<QueuedOp>>>,
 }
 
@@ -720,11 +756,14 @@ pub(crate) struct WriteQueue(Arc<DropStop>);
 
 impl WriteQueue {
     /// Initialize high-water sequence state and start the single writer task.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start(
         db_path: PathBuf,
         writer_pool: SqlitePool,
         projections: Arc<ProjectionCache>,
         placements: Arc<PlacementFeed>,
+        session_index: Arc<SessionSummaryIndex>,
+        pending_resume_nonempty: Arc<AtomicBool>,
         write_timeout: Duration,
         config: WriteQueueConfig,
         wal: Arc<WalCheckpointer>,
@@ -752,6 +791,8 @@ impl WriteQueue {
             wal,
             projections,
             placements,
+            session_index,
+            pending_resume_nonempty,
             write_timeout,
             bulk_budget: LaneBudget::new(
                 config.max_queue_ops.get().into(),
@@ -763,11 +804,12 @@ impl WriteQueue {
                 next_seq,
                 ..Default::default()
             }),
-            cache_publish: Mutex::new(()),
-            projection_epoch: AtomicU64::new(0),
+            cache_publish: tokio::sync::Mutex::new(()),
+            session_epochs: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
             #[cfg(test)]
             snapshot_encodes: AtomicU64::new(0),
             wake: Notify::new(),
+            urgent_wake: Notify::new(),
             queue_progress: Notify::new(),
         });
         inner.wal.start();
@@ -826,16 +868,43 @@ impl WriteQueue {
         let inner = &self.0.0;
         let st = inner.state();
         if inner.identity_halted.load(Ordering::Acquire)
-            || st.publishing_events
+            || st.publishing_sessions.contains(&session)
             || st.flush_halted.is_some()
         {
             return None;
         }
         let queued_seq = st.acknowledged_seq.get(&session).copied().unwrap_or(0);
-        let epoch = inner.projection_epoch();
+        let epoch = inner.session_epoch(session);
         drop(st);
         let projection = inner.projections.verified_base(session, queued_seq)?;
-        (inner.projection_epoch() == epoch).then_some(projection)
+        (inner.session_epoch(session) == epoch).then_some(projection)
+    }
+
+    /// Like [`Self::cached_base`], but if `session` is momentarily in the middle
+    /// of RAM publication (~tens of microseconds), waits briefly for publication
+    /// to finish rather than triggering an expensive SQLite disk fold.
+    pub(crate) async fn cached_base_async(
+        &self,
+        session: SessionId,
+    ) -> Option<crate::store::projection_cache::Base> {
+        if let Some(base) = self.cached_base(session) {
+            return Some(base);
+        }
+        let inner = &self.0.0;
+        let notified = inner.queue_progress.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let should_wait = {
+            let st = inner.state();
+            !inner.identity_halted.load(Ordering::Acquire)
+                && st.flush_halted.is_none()
+                && st.publishing_sessions.contains(&session)
+        };
+        if !should_wait {
+            return self.cached_base(session);
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(5), notified).await;
+        self.cached_base(session)
     }
 
     // Disk faults retain the degraded-mode fallback to the last cached view.
@@ -845,26 +914,25 @@ impl WriteQueue {
     ) -> Option<crate::store::projection_cache::Base> {
         let inner = &self.0.0;
         let st = inner.state();
-        if st.degraded.is_none() || st.publishing_events {
+        if st.degraded.is_none() || st.publishing_sessions.contains(&session) {
             return None;
         }
-        let epoch = inner.projection_epoch();
+        let epoch = inner.session_epoch(session);
         drop(st);
         let base = inner.projections.get(session)?;
-        (inner.projection_epoch() == epoch).then_some(base)
+        (inner.session_epoch(session) == epoch).then_some(base)
     }
 
     pub(crate) fn is_degraded(&self) -> bool {
         self.0.0.state().degraded.is_some()
     }
 
-    /// Verify the database file still holds its opened identity before allowing a disk read.
-    ///
-    /// Once a file-identity failure has halted disk access, every disk read refuses with
-    /// [`StoreError::StoreDegraded`] instead of reading a replacement file.
-    pub(crate) fn check_disk_readable(&self) -> Result<(), StoreError> {
+    /// Fast O(1) atomic check for RAM-backed index queries (`list_sessions`,
+    /// `session_info`) so they still refuse with `StoreDegraded` once the file
+    /// identity is halted (without running `stat(2)` on healthy hot reads).
+    pub(crate) fn check_identity_not_halted(&self) -> Result<(), StoreError> {
         let inner = &self.0.0;
-        {
+        if inner.identity_halted.load(Ordering::Acquire) {
             let st = inner.state();
             if let Some(reason) = &st.identity_halted {
                 return Err(StoreError::StoreDegraded {
@@ -872,6 +940,16 @@ impl WriteQueue {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Verify the database file still holds its opened identity before allowing a disk read.
+    ///
+    /// Once a file-identity failure has halted disk access, every disk read refuses with
+    /// [`StoreError::StoreDegraded`] instead of reading a replacement file.
+    pub(crate) fn check_disk_readable(&self) -> Result<(), StoreError> {
+        self.check_identity_not_halted()?;
+        let inner = &self.0.0;
         if let Err(fault) = verify_file_identity(&inner.db_path, inner.db_identity) {
             match fault {
                 IdentityFault::Halted(reason) => {
@@ -964,6 +1042,7 @@ impl WriteQueue {
                 touched: HashSet::new(),
             }
         };
+        inner.urgent_wake.notify_one();
         loop {
             let notified = inner.queue_progress.notified();
             tokio::pin!(notified);
@@ -1067,19 +1146,19 @@ impl WriteQueue {
     }
 
     /// Capture queue state and any acknowledged queued tail for `session` before a disk fold.
-    pub(crate) fn begin_fold(&self) -> FoldSnapshot {
+    pub(crate) fn begin_fold(&self, session: SessionId) -> FoldSnapshot {
         let inner = &self.0.0;
         let st = inner.state();
         FoldSnapshot {
             was_degraded: st.degraded.is_some(),
-            epoch: inner.projection_epoch(),
-            publishing_events: st.publishing_events,
+            epoch: inner.session_epoch(session),
+            publishing_session: st.publishing_sessions.contains(&session),
             pre_tail: Arc::clone(&st.acknowledged_tail),
         }
     }
 
     /// Fold a stable disk view and its acknowledged RAM tail before checking publication.
-    pub(crate) fn finish_fold(
+    pub(crate) async fn finish_fold(
         &self,
         session: SessionId,
         snapshot: FoldSnapshot,
@@ -1095,15 +1174,18 @@ impl WriteQueue {
             .flat_map(|op| &op.events)
             .filter(|(id, env, _)| *id == session && env.seq.0 > committed_seq)
             .map(|(_, env, _)| env);
-        let (folded, persisted_seq, unpersisted, published) = inner.projections.advance(
-            session,
-            prepared,
-            persisted_seq,
-            unpersisted,
-            tail,
-            Some(committed_seq),
-            || !snapshot.publishing_events && inner.projection_epoch() == snapshot.epoch,
-        )?;
+        let (folded, persisted_seq, unpersisted, published) = inner
+            .projections
+            .advance_async(
+                session,
+                prepared,
+                persisted_seq,
+                unpersisted,
+                tail,
+                Some(committed_seq),
+                || !snapshot.publishing_session && inner.session_epoch(session) == snapshot.epoch,
+            )
+            .await?;
         Ok(if published {
             FoldOutcome::Cached {
                 folded,
@@ -1266,27 +1348,17 @@ impl WriteQueue {
             &inner.bulk_budget
         };
         let op_budget = inner.reserve_admission(&budget.ops, 1).await?;
-        // Measure before allocating serialized payloads so byte waiters keep
-        // only their input events and blobs.
-        let mut count = ByteCount(
-            auxiliary_bytes
-                + blobs
-                    .iter()
-                    .map(|(_, _, content)| content.len())
-                    .sum::<usize>(),
-        );
-        for (_, event) in &events {
-            crate::store::validate_event_for_append(event)?;
-            serde_json::to_writer(&mut count, event)?;
-        }
-        let bytes = count.0;
-        let hash_bytes: usize = blobs.iter().map(|(_, hash, _)| hash.len()).sum();
-        self.check_payload_bytes(bytes.saturating_add(hash_bytes))?;
-        let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
-        let byte_budget = inner.reserve_admission(&budget.bytes, charge).await?;
+        // Serialize each event once while measuring payload bytes under op admission.
+        let mut bytes = auxiliary_bytes
+            + blobs
+                .iter()
+                .map(|(_, _, content)| content.len())
+                .sum::<usize>();
         let mut serialized = Vec::with_capacity(events.len());
         for (session, event) in events {
+            crate::store::validate_event_for_append(&event)?;
             let payload = serde_json::to_string(&event)?;
+            bytes = bytes.saturating_add(payload.len());
             let env = Envelope {
                 seq: EventSeq(0),
                 ts_millis: 0,
@@ -1294,58 +1366,123 @@ impl WriteQueue {
             };
             serialized.push((session, env, payload));
         }
+        let hash_bytes: usize = blobs.iter().map(|(_, hash, _)| hash.len()).sum();
+        self.check_payload_bytes(bytes.saturating_add(hash_bytes))?;
+        let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
+        let byte_budget = inner.reserve_admission(&budget.bytes, charge).await?;
 
         let (tx, rx) = oneshot::channel();
-        let op = Arc::new(QueuedOp {
+        let mut op = Some(Arc::new(QueuedOp {
             durable,
             blobs,
             events: serialized,
-        });
-        run_with_timeout("write_queue_raw_barrier", RAW_BARRIER_TIMEOUT, async {
-            loop {
-                let notified = inner.queue_progress.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                {
-                    let mut st = inner.state();
-                    if let Some(error) = st.halt_error() {
-                        return Err(error);
-                    }
-                    if let Some(reason) = &st.degraded
-                        && op.durable.is_some()
-                    {
-                        return Err(StoreError::StoreDegraded {
-                            reason: reason.clone(),
-                        });
-                    }
-                    if interactive || (!st.raw_tx_active && st.raw_tx_waiters == 0) {
-                        let entry = QueueEntry {
-                            op,
-                            waiter: Some(tx),
-                            cache_applied: false,
-                            submitted_at,
-                            bytes,
-                            _op_budget: op_budget.enqueue(),
-                            byte_budget: byte_budget.enqueue(),
-                        };
-                        if interactive {
-                            st.interactive.push_back(entry);
-                        } else {
-                            st.bulk.push_back(entry);
-                        }
-                        let acknowledge_in_ram = st.acknowledge_in_ram;
-                        drop(st);
-                        if acknowledge_in_ram {
-                            acknowledge_degraded(inner);
-                        }
-                        return Ok(());
-                    }
-                }
-                notified.await;
+        }));
+        let mut tx_slot = Some(tx);
+        let mut op_budget = Some(op_budget);
+        let mut byte_budget = Some(byte_budget);
+        let mut bulk_hit_batch_target = false;
+        let enqueued_fast = {
+            let mut st = inner.state();
+            if let Some(error) = st.halt_error() {
+                return Err(error);
             }
-        })
-        .await?;
+            if let Some(reason) = &st.degraded
+                && op.as_ref().is_some_and(|op| op.durable.is_some())
+            {
+                return Err(StoreError::StoreDegraded {
+                    reason: reason.clone(),
+                });
+            }
+            if interactive || (!st.raw_tx_active && st.raw_tx_waiters == 0) {
+                let entry = QueueEntry {
+                    op: op.take().unwrap_or_else(|| unreachable!("op present")),
+                    waiter: tx_slot.take(),
+                    cache_applied: false,
+                    submitted_at,
+                    bytes,
+                    _op_budget: op_budget
+                        .take()
+                        .unwrap_or_else(|| unreachable!("op_budget present"))
+                        .enqueue(),
+                    byte_budget: byte_budget
+                        .take()
+                        .unwrap_or_else(|| unreachable!("byte_budget present"))
+                        .enqueue(),
+                };
+                if interactive {
+                    st.interactive.push_back(entry);
+                } else {
+                    st.bulk.push_back(entry);
+                    bulk_hit_batch_target = st.bulk.len() == 128;
+                }
+                let acknowledge_in_ram = st.acknowledge_in_ram;
+                drop(st);
+                if acknowledge_in_ram {
+                    acknowledge_degraded(inner);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if !enqueued_fast {
+            let op = op.take().unwrap_or_else(|| unreachable!("op present"));
+            let tx = tx_slot.take().unwrap_or_else(|| unreachable!("tx present"));
+            let op_budget = op_budget
+                .take()
+                .unwrap_or_else(|| unreachable!("op_budget present"));
+            let byte_budget = byte_budget
+                .take()
+                .unwrap_or_else(|| unreachable!("byte_budget present"));
+            run_with_timeout("write_queue_raw_barrier", RAW_BARRIER_TIMEOUT, async {
+                loop {
+                    let notified = inner.queue_progress.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    {
+                        let mut st = inner.state();
+                        if let Some(error) = st.halt_error() {
+                            return Err(error);
+                        }
+                        if let Some(reason) = &st.degraded
+                            && op.durable.is_some()
+                        {
+                            return Err(StoreError::StoreDegraded {
+                                reason: reason.clone(),
+                            });
+                        }
+                        if interactive || (!st.raw_tx_active && st.raw_tx_waiters == 0) {
+                            let entry = QueueEntry {
+                                op,
+                                waiter: Some(tx),
+                                cache_applied: false,
+                                submitted_at,
+                                bytes,
+                                _op_budget: op_budget.enqueue(),
+                                byte_budget: byte_budget.enqueue(),
+                            };
+                            if interactive {
+                                st.interactive.push_back(entry);
+                            } else {
+                                st.bulk.push_back(entry);
+                            }
+                            let acknowledge_in_ram = st.acknowledge_in_ram;
+                            drop(st);
+                            if acknowledge_in_ram {
+                                acknowledge_degraded(inner);
+                            }
+                            return Ok(());
+                        }
+                    }
+                    notified.await;
+                }
+            })
+            .await?;
+        }
         inner.wake.notify_one();
+        if interactive || bulk_hit_batch_target {
+            inner.urgent_wake.notify_one();
+        }
         rx.await
             .map_err(|_| StoreError::from(sqlx::Error::WorkerCrashed))?
     }
@@ -1404,9 +1541,17 @@ fn acknowledge_degraded(inner: &Inner) {
         if ready.is_empty() {
             break;
         }
+        let mut touched_sessions = HashSet::new();
+        for (op, _) in &ready {
+            for (session, _, _) in &op.events {
+                touched_sessions.insert(*session);
+            }
+        }
         st.publishing = true;
-        st.publishing_events = true;
-        inner.fence_projections();
+        for &session in &touched_sessions {
+            st.publishing_sessions.insert(session);
+            inner.fence_session(session);
+        }
         drop(st);
         let acks: Vec<_> = ready
             .into_iter()
@@ -1415,6 +1560,9 @@ fn acknowledge_degraded(inner: &Inner) {
                     op.events.iter().map(|(session, env, _)| (*session, env)),
                     false,
                 );
+                inner
+                    .session_index
+                    .record_events(op.events.iter().map(|(session, env, _)| (*session, env)));
                 let envelopes = if waiter {
                     op.events.iter().map(|(_, env, _)| env.clone()).collect()
                 } else {
@@ -1443,8 +1591,10 @@ fn acknowledge_degraded(inner: &Inner) {
         }
         st.refresh_acknowledged_tail();
         st.publishing = false;
-        st.publishing_events = false;
-        inner.fence_projections();
+        for &session in &touched_sessions {
+            st.publishing_sessions.remove(&session);
+            inner.fence_session(session);
+        }
     }
     drop(publication);
     drop(st);
@@ -1646,7 +1796,7 @@ fn enqueue_snapshot(
     Some(receiver)
 }
 
-fn submit_pending_snapshot(inner: &Inner) {
+fn submit_pending_snapshot(inner: &Arc<Inner>) {
     let budget = &inner.bulk_budget;
     loop {
         {
@@ -1683,117 +1833,167 @@ fn submit_pending_snapshot(inner: &Inner) {
                 )
             }
         };
-        let (op, waiter) = if let Some(ready) = retry {
-            ready
-        } else {
-            let waiter = request.and_then(|request| request.waiter);
-            let generation = inner.projections.reducers_epoch();
-            let Some((base, epoch)) = inner
-                .projections
-                .periodic_snapshot(session)
-                .filter(|(_, epoch)| *epoch == generation)
+        if let Some((op, waiter)) = retry {
+            let Some(DurableWrite::Snapshot {
+                session,
+                seq,
+                reducers_epoch,
+                payload,
+            }) = &op.durable
             else {
-                inner.state().snapshot_in_flight = None;
-                inner.queue_progress.notify_waiters();
-                if let Some(waiter) = waiter {
-                    let _ = waiter.send(Ok(WriteResult::default()));
-                }
-                continue;
+                unreachable!("snapshot slot contains a snapshot");
             };
-            let seq = base.projection.last_seq;
-            let superseded = {
-                let mut st = inner.state();
-                if st.snapshot_in_flight != Some((session, 0, 0)) {
-                    continue;
-                }
-                st.snapshot_in_flight = Some((session, seq, epoch));
-                if st.pending_snapshots.get(&session).is_some_and(|request| {
-                    request
-                        .as_ref()
-                        .is_none_or(|request| request.reducers_epoch == epoch && request.seq <= seq)
-                }) {
-                    st.pending_snapshots.remove(&session).flatten()
-                } else {
-                    None
-                }
-            };
-            if let Some(waiter) = superseded.and_then(|request| request.waiter) {
-                let _ = waiter.send(Ok(WriteResult::default()));
-            }
-            #[cfg(test)]
-            inner.snapshot_encodes.fetch_add(1, Ordering::Relaxed);
-            let mut buffer = SnapshotBuffer {
-                bytes: Vec::new(),
-                limit: budget.max_bytes as usize,
-            };
-            if let Err(error) = inner.projections.render(session, &base).and_then(|view| {
-                view.write_snapshot_with(&mut buffer, &inner.projections.signature())
-                    .map_err(StoreError::from)
-            }) {
-                let oversized = matches!(&error, StoreError::Json(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge));
-                if oversized {
-                    inner
-                        .projections
-                        .mark_oversized_snapshot(session, seq, epoch);
-                } else {
-                    tracing::debug!(%session, %error, "periodic snapshot not encoded");
-                }
-                inner.state().snapshot_in_flight = None;
-                inner.queue_progress.notify_waiters();
-                if let Some(waiter) = waiter {
-                    let _ = waiter.send(if oversized {
-                        Ok(WriteResult::default())
-                    } else {
-                        Err(error)
-                    });
-                }
+            let bytes = payload.len();
+            let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
+            let mut st = inner.state();
+            if st.snapshot_in_flight != Some((*session, *seq, *reducers_epoch)) {
                 continue;
             }
-            let payload = buffer.bytes;
-            (
-                Arc::new(QueuedOp {
-                    durable: Some(DurableWrite::Snapshot {
-                        session,
-                        seq,
-                        reducers_epoch: epoch,
-                        payload,
-                    }),
-                    events: Vec::new(),
-                    blobs: Vec::new(),
-                }),
+            let Ok(byte_budget) = Arc::clone(&budget.bytes).try_acquire_many_owned(charge) else {
+                // Keep one encoded checkpoint while ordinary writes free capacity.
+                st.snapshot_ready = Some((op, waiter));
+                return;
+            };
+            st.bulk.push_back(QueueEntry {
+                op,
                 waiter,
-            )
-        };
-        let Some(DurableWrite::Snapshot {
-            session,
-            seq,
-            reducers_epoch,
-            payload,
-        }) = &op.durable
-        else {
-            unreachable!("snapshot slot contains a snapshot");
-        };
-        let bytes = payload.len();
-        let charge = bytes.clamp(1, budget.max_bytes as usize) as u32;
-        let mut st = inner.state();
-        if st.snapshot_in_flight != Some((*session, *seq, *reducers_epoch)) {
-            continue;
-        }
-        let Ok(byte_budget) = Arc::clone(&budget.bytes).try_acquire_many_owned(charge) else {
-            // Keep one encoded checkpoint while ordinary writes free capacity.
-            st.snapshot_ready = Some((op, waiter));
+                cache_applied: false,
+                submitted_at: Instant::now(),
+                bytes,
+                _op_budget: op_budget,
+                byte_budget,
+            });
             return;
-        };
-        st.bulk.push_back(QueueEntry {
-            op,
-            waiter,
-            cache_applied: false,
-            submitted_at: Instant::now(),
-            bytes,
-            _op_budget: op_budget,
-            byte_budget,
+        }
+        // Release op_budget while the background task renders and encodes the snapshot.
+        drop(op_budget);
+        let bg = Arc::clone(inner);
+        tokio::spawn(async move {
+            encode_snapshot_background(&bg, session, request).await;
         });
         return;
+    }
+}
+
+async fn encode_snapshot_background(
+    inner: &Inner,
+    session: SessionId,
+    request: Option<SnapshotRequest>,
+) {
+    let waiter = request.and_then(|request| request.waiter);
+    let generation = inner.projections.reducers_epoch();
+    let Some((base, epoch)) = inner
+        .projections
+        .periodic_snapshot(session)
+        .filter(|(_, epoch)| *epoch == generation)
+    else {
+        inner.state().snapshot_in_flight = None;
+        inner.queue_progress.notify_waiters();
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(Ok(WriteResult::default()));
+        }
+        inner.wake.notify_one();
+        return;
+    };
+    let seq = base.projection.last_seq;
+    let superseded = {
+        let mut st = inner.state();
+        if st.snapshot_in_flight != Some((session, 0, 0)) {
+            return;
+        }
+        st.snapshot_in_flight = Some((session, seq, epoch));
+        if st.pending_snapshots.get(&session).is_some_and(|request| {
+            request
+                .as_ref()
+                .is_none_or(|request| request.reducers_epoch == epoch && request.seq <= seq)
+        }) {
+            st.pending_snapshots.remove(&session).flatten()
+        } else {
+            None
+        }
+    };
+    if let Some(waiter) = superseded.and_then(|request| request.waiter) {
+        let _ = waiter.send(Ok(WriteResult::default()));
+    }
+    #[cfg(test)]
+    inner.snapshot_encodes.fetch_add(1, Ordering::Relaxed);
+    let view = match inner.projections.render_async(session, &base).await {
+        Ok(view) => view,
+        Err(error) => {
+            tracing::debug!(%session, %error, "periodic snapshot not rendered");
+            inner.state().snapshot_in_flight = None;
+            inner.queue_progress.notify_waiters();
+            if let Some(waiter) = waiter {
+                let _ = waiter.send(Err(error));
+            }
+            inner.wake.notify_one();
+            return;
+        }
+    };
+    let limit = inner.bulk_budget.max_bytes as usize;
+    let sig = inner.projections.signature();
+    let encoded = tokio::task::spawn_blocking(move || {
+        let mut buffer = SnapshotBuffer {
+            bytes: Vec::new(),
+            limit,
+        };
+        view.write_snapshot_with(&mut buffer, &sig)
+            .map_err(StoreError::from)
+            .map(|()| buffer.bytes)
+    })
+    .await;
+    let payload = match encoded {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => {
+            let oversized = matches!(&error, StoreError::Json(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge));
+            if oversized {
+                inner
+                    .projections
+                    .mark_oversized_snapshot(session, seq, epoch);
+            } else {
+                tracing::debug!(%session, %error, "periodic snapshot not encoded");
+            }
+            inner.state().snapshot_in_flight = None;
+            inner.queue_progress.notify_waiters();
+            if let Some(waiter) = waiter {
+                let _ = waiter.send(if oversized {
+                    Ok(WriteResult::default())
+                } else {
+                    Err(error)
+                });
+            }
+            inner.wake.notify_one();
+            return;
+        }
+        Err(error) => {
+            tracing::debug!(%session, %error, "periodic snapshot encoder task failed");
+            inner.state().snapshot_in_flight = None;
+            inner.queue_progress.notify_waiters();
+            if let Some(waiter) = waiter {
+                let _ = waiter.send(Err(StoreError::from(sqlx::Error::WorkerCrashed)));
+            }
+            inner.wake.notify_one();
+            return;
+        }
+    };
+    let op = Arc::new(QueuedOp {
+        durable: Some(DurableWrite::Snapshot {
+            session,
+            seq,
+            reducers_epoch: epoch,
+            payload,
+        }),
+        events: Vec::new(),
+        blobs: Vec::new(),
+    });
+    let mut st = inner.state();
+    if st.snapshot_in_flight == Some((session, seq, epoch)) {
+        st.snapshot_ready = Some((op, waiter));
+        drop(st);
+        inner.wake.notify_one();
+    } else if let Some(waiter) = waiter {
+        drop(st);
+        let _ = waiter.send(Ok(WriteResult::default()));
     }
 }
 
@@ -1817,15 +2017,46 @@ fn finish_snapshot(st: &mut QueueState, op: &Arc<QueuedOp>, retry: bool) {
     }
 }
 
-async fn run_writer_task(inner: &Inner) {
+async fn run_writer_task(inner: &Arc<Inner>) {
     let mut backoff = RETRY_BASE;
     let mut ops = Vec::with_capacity(MAX_GROUP_OPS);
     let mut high_water = 0;
     let mut dynamic = false;
+    let mut last_commit_at: Option<Instant> = None;
     loop {
         if ops.is_empty() {
             let notified = inner.wake.notified();
             submit_pending_snapshot(inner);
+            let coalesce_wait = {
+                let st = inner.state();
+                if st.flush_halted.is_none()
+                    && !st.raw_tx_active
+                    && !st.publishing
+                    && st.raw_tx_waiters == 0
+                    && st.interactive.is_empty()
+                    && !st.dynamic_active
+                    && !st.bulk.is_empty()
+                    && st.queue.len() + st.bulk.len() < 128
+                    && last_commit_at.is_some_and(|t| t.elapsed() < Duration::from_millis(5))
+                {
+                    st.queue
+                        .front()
+                        .or_else(|| st.bulk.front())
+                        .and_then(|oldest| {
+                            Duration::from_micros(2_000).checked_sub(oldest.submitted_at.elapsed())
+                        })
+                        .filter(|rem| !rem.is_zero())
+                } else {
+                    None
+                }
+            };
+            if let Some(wait) = coalesce_wait {
+                tokio::select! {
+                    biased;
+                    _ = inner.urgent_wake.notified() => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
             {
                 let mut st = inner.state();
                 if st.flush_halted.is_none() && !st.raw_tx_active && !st.publishing {
@@ -1841,11 +2072,12 @@ async fn run_writer_task(inner: &Inner) {
                     // A WAL-limited split leaves a dynamic group's suffix
                     // unnumbered at the head. It is numbered like new entries.
                     let numbered = if st.dynamic_active { 0 } else { numbered };
-                    dynamic = st
+                    let has_guarded_events = st
                         .queue
                         .iter()
                         .skip(numbered)
                         .any(|entry| entry.op.durable.is_some() && !entry.op.events.is_empty());
+                    dynamic = has_guarded_events;
                     st.dynamic_active = dynamic;
                     if !dynamic {
                         let mut next_seq = st.next_seq;
@@ -1905,7 +2137,8 @@ async fn run_writer_task(inner: &Inner) {
         }
         let reason = match executed {
             Ok(BatchOutcome::Complete(completion)) => {
-                publish_batch(inner, &mut ops, completion);
+                publish_batch(inner, &mut ops, completion).await;
+                last_commit_at = Some(Instant::now());
                 if !inner.wal.needs_truncate() {
                     inner
                         .projections
@@ -2039,42 +2272,46 @@ fn halt_ambiguous_mixed_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, error
     ops.clear();
 }
 
-fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: BatchCompletion) {
+async fn publish_batch(
+    inner: &Inner,
+    ops: &mut Vec<Arc<QueuedOp>>,
+    mut completion: BatchCompletion,
+) {
     let split = completion.results.len() < ops.len();
-    let publication = inner
-        .cache_publish
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let publication = inner.cache_publish.lock().await;
+    let mut touched_sessions = HashSet::new();
     {
         let mut st = inner.state();
         st.publishing = true;
-        let mut has_events = false;
         for (op, result) in ops.iter().zip(&completion.results) {
             if let Ok(result) = result {
                 st.acknowledge_in_ram = false;
-                for (_, env) in committed_envelopes(op, result) {
-                    has_events = true;
+                for (session, env) in committed_envelopes(op, result) {
+                    touched_sessions.insert(session);
                     st.next_seq = st.next_seq.max(env.seq.0);
                 }
             }
         }
-        if has_events {
-            inner.fence_projections();
-            st.publishing_events = true;
+        for &session in &touched_sessions {
+            inner.fence_session(session);
+            st.publishing_sessions.insert(session);
         }
     }
-    let due = inner.projections.apply_envelopes(
-        ops.iter()
-            .zip(&completion.results)
-            .filter_map(|(op, result)| {
-                result
-                    .as_ref()
-                    .ok()
-                    .map(|result| committed_envelopes(op, result))
-            })
-            .flatten(),
-        true,
-    );
+    let due = inner
+        .projections
+        .apply_envelopes_async(
+            ops.iter()
+                .zip(&completion.results)
+                .filter_map(|(op, result)| {
+                    result
+                        .as_ref()
+                        .ok()
+                        .map(|result| committed_envelopes(op, result))
+                })
+                .flatten(),
+            true,
+        )
+        .await;
     for (op, result) in ops.iter().zip(&completion.results) {
         if let Ok(result) = result
             && result.snapshot_written
@@ -2093,19 +2330,76 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
     // Return ownership to the queue before moving envelopes to the waiters.
     ops.clear();
 
-    let mut st = inner.state();
-    st.schedule_snapshots(due, inner.bulk_budget.max_ops);
-    let mut retained = Vec::new();
-    let mut removed_acknowledged = false;
-    for result in completion.results {
-        let Some(mut entry) = st.queue.pop_front() else {
-            unreachable!("only the writer removes the active group");
-        };
-        finish_snapshot(
-            &mut st,
-            &entry.op,
-            result.as_ref().is_err_and(StoreError::is_storage_fault),
+    let mut ready_to_ack: Vec<(QueueEntry, Result<WriteResult, StoreError>)> =
+        Vec::with_capacity(completion.results.len());
+    let acknowledge_in_ram = {
+        let mut st = inner.state();
+        st.schedule_snapshots(due, inner.bulk_budget.max_ops);
+        let mut retained = Vec::new();
+        let mut removed_acknowledged = false;
+        for result in completion.results {
+            let Some(entry) = st.queue.pop_front() else {
+                unreachable!("only the writer removes the active group");
+            };
+            finish_snapshot(
+                &mut st,
+                &entry.op,
+                result.as_ref().is_err_and(StoreError::is_storage_fault),
+            );
+            match result {
+                Ok(result) => {
+                    removed_acknowledged |= entry.cache_applied;
+                    ready_to_ack.push((entry, Ok(result)));
+                }
+                Err(error) if entry.cache_applied => {
+                    completion.halt.get_or_insert_with(|| error.to_string());
+                    retained.push(entry);
+                }
+                Err(error) => {
+                    ready_to_ack.push((entry, Err(error)));
+                }
+            }
+        }
+        for entry in retained.into_iter().rev() {
+            st.queue.push_front(entry);
+        }
+        if removed_acknowledged {
+            st.refresh_acknowledged_tail();
+        }
+        st.publishing = false;
+        for &session in &touched_sessions {
+            st.publishing_sessions.remove(&session);
+            inner.fence_session(session);
+        }
+        st.dynamic_active &= split;
+        if let Some(reason) = completion.halt.or_else(|| st.flush_halted.clone()) {
+            halt_flusher_locked(inner, &mut st, &reason);
+        } else if st.is_empty() && st.flush_halted.is_none() {
+            st.acknowledge_in_ram = false;
+            st.degraded = None;
+        } else if !st.acknowledge_in_ram && st.queue.is_empty() {
+            st.degraded = None;
+        }
+        if st.is_empty() {
+            st.interactive_streak = 0;
+        }
+        st.acknowledge_in_ram
+    };
+    // Perform session_index, placements, and waiter wakeups completely outside `inner.state()`.
+    if inner.session_index.is_enabled() {
+        inner.session_index.record_events(
+            ready_to_ack
+                .iter()
+                .filter_map(|(entry, result)| {
+                    (!entry.cache_applied)
+                        .then_some(result.as_ref().ok())
+                        .flatten()
+                        .map(|wr| committed_envelopes(&entry.op, wr))
+                })
+                .flatten(),
         );
+    }
+    for (mut entry, result) in ready_to_ack {
         match result {
             Ok(result) => {
                 if !entry.cache_applied {
@@ -2113,12 +2407,7 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
                         inner.placements.event(envelope);
                     }
                 }
-                removed_acknowledged |= entry.cache_applied;
                 entry.acknowledge(true, result);
-            }
-            Err(error) if entry.cache_applied => {
-                completion.halt.get_or_insert_with(|| error.to_string());
-                retained.push(entry);
             }
             Err(error) => {
                 if let Some(tx) = entry.waiter.take() {
@@ -2127,32 +2416,7 @@ fn publish_batch(inner: &Inner, ops: &mut Vec<Arc<QueuedOp>>, mut completion: Ba
             }
         }
     }
-    for entry in retained.into_iter().rev() {
-        st.queue.push_front(entry);
-    }
-    if removed_acknowledged {
-        st.refresh_acknowledged_tail();
-    }
-    st.publishing = false;
-    if st.publishing_events {
-        st.publishing_events = false;
-        inner.fence_projections();
-    }
-    st.dynamic_active &= split;
-    if let Some(reason) = completion.halt.or_else(|| st.flush_halted.clone()) {
-        halt_flusher_locked(inner, &mut st, &reason);
-    } else if st.is_empty() && st.flush_halted.is_none() {
-        st.acknowledge_in_ram = false;
-        st.degraded = None;
-    } else if !st.acknowledge_in_ram && st.queue.is_empty() {
-        st.degraded = None;
-    }
-    if st.is_empty() {
-        st.interactive_streak = 0;
-    }
-    let acknowledge_in_ram = st.acknowledge_in_ram;
     drop(publication);
-    drop(st);
     if acknowledge_in_ram {
         acknowledge_degraded(inner);
     }
@@ -2305,6 +2569,11 @@ async fn execute_mixed_batch(
     }
 
     let mut aborted = HashMap::new();
+    let mut allow_fast_fence = ops.iter().all(|op| match &op.durable {
+        None => true,
+        Some(DurableWrite::Guarded(g)) => g.is_unconditional() || g.fence_only(),
+        Some(_) => false,
+    });
     'retry: loop {
         let mut conn = inner.writer_pool.acquire().await?;
         inner.wal.prepare_write(force).await?;
@@ -2314,123 +2583,157 @@ async fn execute_mixed_batch(
         let acquired = Instant::now();
         let mut work = WriteQueueMetrics::default();
 
-        let mut results = Vec::with_capacity(ops.len());
-        let mut next_seq = high_water.unwrap_or_default();
-        let mut failures = FailedSessions::default();
-        for (index, op) in ops.iter().enumerate() {
-            let kind = op.durable.as_ref();
-            if let Some(error) = aborted
-                .get(&index)
-                .cloned()
-                .or_else(|| failures.dependency_error(op))
+        let mut results = Vec::new();
+        if allow_fast_fence && aborted.is_empty() {
+            match try_fast_fenced_mixed_batch(
+                &mut tx,
+                ops,
+                high_water,
+                &inner.pending_resume_nonempty,
+                &mut work,
+            )
+            .await?
             {
-                if kind.is_none() {
-                    failures.record(op);
+                FastFencedOutcome::Written(fast_results) => {
+                    results = fast_results;
                 }
-                results.push(Err(error));
-                continue;
+                FastFencedOutcome::Fallback => {
+                    allow_fast_fence = false;
+                }
+                FastFencedOutcome::AutocommitAborted => {
+                    allow_fast_fence = false;
+                    drop(tx);
+                    conn.close_on_drop();
+                    continue 'retry;
+                }
             }
-            if let Some(DurableWrite::Snapshot { session, .. }) = kind
-                && snapshots[session].1 != index
-            {
-                results.push(Ok(WriteResult::default()));
-                continue;
-            }
-            let started = Instant::now();
-            sqlx::query("SAVEPOINT append_op").execute(&mut *tx).await?;
-            let mut event_time = Duration::ZERO;
-            let mut blob_time = Duration::ZERO;
-            let result = match kind {
-                Some(kind) => {
-                    write_durable_submission(
-                        &mut tx,
-                        op,
-                        kind,
-                        next_seq,
-                        &mut event_time,
-                        &mut blob_time,
-                    )
-                    .await
-                }
-                None if high_water.is_some() => {
-                    async {
-                        insert_blobs(&mut tx, &op.blobs).await?;
-                        let envelopes = write_numbered_events(&mut tx, op, next_seq).await?;
-                        Ok(WriteResult {
-                            envelopes,
-                            ..WriteResult::default()
-                        })
-                    }
-                    .await
-                }
-                None => write_submission(&mut tx, op, false)
-                    .await
-                    .map(|()| WriteResult::default()),
-            };
-            match &result {
-                Ok(result) => {
-                    sqlx::query("RELEASE SAVEPOINT append_op")
-                        .execute(&mut *tx)
-                        .await?;
-                    if let Some(env) = result.envelopes.last() {
-                        next_seq = env.seq.0;
-                    }
-                }
-                Err(error)
-                    if error.is_storage_fault()
-                        || is_event_log_pk_conflict(error)
-                        || wal::hit_ceiling(error) =>
+        }
+        if results.is_empty() {
+            results.reserve(ops.len());
+            let mut next_seq = high_water.unwrap_or_default();
+            let mut failures = FailedSessions::default();
+            for (index, op) in ops.iter().enumerate() {
+                let kind = op.durable.as_ref();
+                if let Some(error) = aborted
+                    .get(&index)
+                    .cloned()
+                    .or_else(|| failures.dependency_error(op))
                 {
-                    return Err(error.clone());
+                    if kind.is_none() {
+                        failures.record(op);
+                    }
+                    results.push(Err(error));
+                    continue;
                 }
-                Err(error) => {
-                    if let Err(rollback) = sqlx::query("ROLLBACK TO SAVEPOINT append_op")
-                        .execute(&mut *tx)
+                if let Some(DurableWrite::Snapshot { session, .. }) = kind
+                    && snapshots[session].1 != index
+                {
+                    results.push(Ok(WriteResult::default()));
+                    continue;
+                }
+                let started = Instant::now();
+                sqlx::query("SAVEPOINT append_op").execute(&mut *tx).await?;
+                let mut event_time = Duration::ZERO;
+                let mut blob_time = Duration::ZERO;
+                let result = match kind {
+                    Some(kind) => {
+                        write_durable_submission(
+                            &mut tx,
+                            op,
+                            kind,
+                            next_seq,
+                            &inner.pending_resume_nonempty,
+                            &mut event_time,
+                            &mut blob_time,
+                        )
                         .await
-                    {
-                        if sqlite_autocommit(&mut tx).await? {
-                            aborted.insert(index, error.clone());
-                            drop(tx);
-                            conn.close_on_drop();
-                            continue 'retry;
+                    }
+                    None if high_water.is_some() => {
+                        async {
+                            insert_blobs(&mut tx, &op.blobs).await?;
+                            let envelopes = write_numbered_events(
+                                &mut tx,
+                                op,
+                                next_seq,
+                                &inner.pending_resume_nonempty,
+                            )
+                            .await?;
+                            Ok(WriteResult {
+                                envelopes,
+                                ..WriteResult::default()
+                            })
                         }
-                        return Err(rollback.into());
+                        .await
                     }
-                    sqlx::query("RELEASE SAVEPOINT append_op")
-                        .execute(&mut *tx)
-                        .await?;
-                }
-            }
-            let elapsed = started.elapsed();
-            if kind.is_some() {
-                work.auxiliary_time += elapsed - event_time;
-            }
-            match kind {
-                Some(DurableWrite::Guarded(guards)) => {
-                    work.guarded_time += elapsed;
-                    work.guarded_blob_time += blob_time;
-                    let guard_time = elapsed - event_time - blob_time;
-                    if guards.fence_only() {
-                        work.fence_time += guard_time;
-                    } else {
-                        work.batch_guard_time += guard_time;
+                    None => write_submission(&mut tx, op, false, &inner.pending_resume_nonempty)
+                        .await
+                        .map(|()| WriteResult::default()),
+                };
+                match &result {
+                    Ok(result) => {
+                        sqlx::query("RELEASE SAVEPOINT append_op")
+                            .execute(&mut *tx)
+                            .await?;
+                        if let Some(env) = result.envelopes.last() {
+                            next_seq = env.seq.0;
+                        }
+                    }
+                    Err(error)
+                        if error.is_storage_fault()
+                            || is_event_log_pk_conflict(error)
+                            || wal::hit_ceiling(error) =>
+                    {
+                        return Err(error.clone());
+                    }
+                    Err(error) => {
+                        if let Err(rollback) = sqlx::query("ROLLBACK TO SAVEPOINT append_op")
+                            .execute(&mut *tx)
+                            .await
+                        {
+                            if sqlite_autocommit(&mut tx).await? {
+                                aborted.insert(index, error.clone());
+                                drop(tx);
+                                conn.close_on_drop();
+                                continue 'retry;
+                            }
+                            return Err(rollback.into());
+                        }
+                        sqlx::query("RELEASE SAVEPOINT append_op")
+                            .execute(&mut *tx)
+                            .await?;
                     }
                 }
-                Some(DurableWrite::Mutation(MutationKind::BundleClaim, _)) => {
-                    work.bundle_claim_time += elapsed
+                let elapsed = started.elapsed();
+                if kind.is_some() {
+                    work.auxiliary_time += elapsed - event_time;
                 }
-                Some(DurableWrite::Mutation(MutationKind::BundleState, _)) => {
-                    work.bundle_state_time += elapsed
+                match kind {
+                    Some(DurableWrite::Guarded(guards)) => {
+                        work.guarded_time += elapsed;
+                        work.guarded_blob_time += blob_time;
+                        let guard_time = elapsed - event_time - blob_time;
+                        if guards.fence_only() {
+                            work.fence_time += guard_time;
+                        } else {
+                            work.batch_guard_time += guard_time;
+                        }
+                    }
+                    Some(DurableWrite::Mutation(MutationKind::BundleClaim, _)) => {
+                        work.bundle_claim_time += elapsed
+                    }
+                    Some(DurableWrite::Mutation(MutationKind::BundleState, _)) => {
+                        work.bundle_state_time += elapsed
+                    }
+                    Some(DurableWrite::Mutation(MutationKind::Other, _)) => {}
+                    Some(DurableWrite::Snapshot { .. }) => {
+                        work.snapshot_time += elapsed;
+                        work.snapshot_upserts += 1;
+                    }
+                    None if result.is_err() => failures.record(op),
+                    None => {}
                 }
-                Some(DurableWrite::Mutation(MutationKind::Other, _)) => {}
-                Some(DurableWrite::Snapshot { .. }) => {
-                    work.snapshot_time += elapsed;
-                    work.snapshot_upserts += 1;
-                }
-                None if result.is_err() => failures.record(op),
-                None => {}
+                results.push(result);
             }
-            results.push(result);
         }
 
         for (index, op) in ops.iter().enumerate() {
@@ -2440,6 +2743,30 @@ async fn execute_mixed_batch(
             {
                 results[index] = Err(error.clone());
             }
+        }
+        let mut activity: HashMap<SessionId, i64> = HashMap::new();
+        for (op, result) in ops.iter().zip(&results) {
+            if let Ok(result) = result {
+                for (session, env) in committed_envelopes(op, result) {
+                    if inner.session_index.has_project(session)
+                        || matches!(
+                            env.event,
+                            Event::SessionCreated {
+                                project: Some(_),
+                                ..
+                            }
+                        )
+                    {
+                        activity
+                            .entry(session)
+                            .and_modify(|ts| *ts = (*ts).max(env.ts_millis))
+                            .or_insert(env.ts_millis);
+                    }
+                }
+            }
+        }
+        if !activity.is_empty() {
+            crate::store::materialize::update_session_activity_batch(&mut tx, &activity).await?;
         }
         #[cfg(test)]
         let commit_start = Instant::now();
@@ -2471,11 +2798,214 @@ async fn execute_mixed_batch(
     }
 }
 
+type MixedResults = Vec<Result<WriteResult, StoreError>>;
+
+enum FastFencedOutcome {
+    Written(MixedResults),
+    Fallback,
+    AutocommitAborted,
+}
+
+async fn try_fast_fenced_mixed_batch(
+    tx: &mut Transaction<'_, Sqlite>,
+    ops: &[Arc<QueuedOp>],
+    high_water: Option<u64>,
+    pending_resume_nonempty: &AtomicBool,
+    work: &mut WriteQueueMetrics,
+) -> Result<FastFencedOutcome, StoreError> {
+    let mut unique_claims: Vec<&BundleClaim> = Vec::new();
+    for op in ops {
+        if let Some(DurableWrite::Guarded(guards)) = &op.durable
+            && let Some(claim) = guards.fence_only_claim()
+            && !unique_claims.iter().any(|c| {
+                c.bundle == claim.bundle
+                    && c.claim_key == claim.claim_key
+                    && c.owner == claim.owner
+                    && c.epoch == claim.epoch
+            })
+        {
+            unique_claims.push(claim);
+        }
+    }
+
+    let started = Instant::now();
+    let now = now_millis();
+    for claim in &unique_claims {
+        match crate::store::SessionStore::fence_bundle_claim_on(&mut *tx, claim, now).await {
+            Ok(()) => {}
+            Err(err) if err.is_storage_fault() || wal::hit_ceiling(&err) => return Err(err),
+            Err(_) => return Ok(FastFencedOutcome::Fallback),
+        }
+    }
+    let fence_elapsed = started.elapsed();
+
+    sqlx::query("SAVEPOINT fast_fenced")
+        .execute(&mut **tx)
+        .await?;
+    let mut blob_time = Duration::ZERO;
+    let write_res = write_fast_fenced_ops(
+        tx,
+        ops,
+        high_water,
+        now,
+        pending_resume_nonempty,
+        &mut blob_time,
+    )
+    .await;
+    match write_res {
+        Ok(results) => {
+            sqlx::query("RELEASE SAVEPOINT fast_fenced")
+                .execute(&mut **tx)
+                .await?;
+            let total_elapsed = started.elapsed();
+            work.fence_time += fence_elapsed;
+            work.guarded_blob_time += blob_time;
+            work.auxiliary_time += fence_elapsed + blob_time;
+            work.guarded_time += total_elapsed;
+            Ok(FastFencedOutcome::Written(results))
+        }
+        Err(error)
+            if error.is_storage_fault()
+                || is_event_log_pk_conflict(&error)
+                || wal::hit_ceiling(&error) =>
+        {
+            Err(error)
+        }
+        Err(_) => {
+            if let Err(rollback) = sqlx::query("ROLLBACK TO SAVEPOINT fast_fenced")
+                .execute(&mut **tx)
+                .await
+            {
+                if sqlite_autocommit(tx).await? {
+                    return Ok(FastFencedOutcome::AutocommitAborted);
+                }
+                return Err(rollback.into());
+            }
+            sqlx::query("RELEASE SAVEPOINT fast_fenced")
+                .execute(&mut **tx)
+                .await?;
+            Ok(FastFencedOutcome::Fallback)
+        }
+    }
+}
+
+async fn write_fast_fenced_ops(
+    tx: &mut Transaction<'_, Sqlite>,
+    ops: &[Arc<QueuedOp>],
+    high_water: Option<u64>,
+    now: i64,
+    pending_resume_nonempty: &AtomicBool,
+    blob_time: &mut Duration,
+) -> Result<MixedResults, StoreError> {
+    let mut results = Vec::with_capacity(ops.len());
+    let mut next_seq = high_water.unwrap_or_default();
+    let mut flat: Vec<(SessionId, u64, i64, &str)> = Vec::new();
+    let mut slice = ops;
+    while let Some((first, rest)) = slice.split_first() {
+        let ready = slice.iter().take_while(|op| is_append_only_op(op)).count();
+        if ready == 0 {
+            if !first.blobs.is_empty() {
+                let bstart = Instant::now();
+                let res = insert_blobs(tx, &first.blobs).await;
+                *blob_time += bstart.elapsed();
+                res?;
+            }
+            let wr = if first.durable.is_some() || high_water.is_some() {
+                let envelopes =
+                    write_numbered_events(tx, first, next_seq, pending_resume_nonempty).await?;
+                if let Some(last) = envelopes.last() {
+                    next_seq = last.seq.0;
+                }
+                WriteResult {
+                    envelopes,
+                    value: if first.durable.is_some() {
+                        Some(Box::new(Vec::<BundleClaim>::new()))
+                    } else {
+                        None
+                    },
+                    ..WriteResult::default()
+                }
+            } else {
+                for (session, envelope, payload) in &first.events {
+                    crate::store::insert_event_in_tx_opts(
+                        tx,
+                        *session,
+                        &envelope.event,
+                        Some((envelope.seq.0, envelope.ts_millis, payload)),
+                        false,
+                        Some(pending_resume_nonempty),
+                    )
+                    .await?;
+                    next_seq = next_seq.max(envelope.seq.0);
+                }
+                WriteResult::default()
+            };
+            results.push(Ok(wr));
+            slice = rest;
+            continue;
+        }
+        let (run_ops, rest) = slice.split_at(ready);
+        slice = rest;
+        flat.clear();
+        for op in run_ops {
+            let need_envelopes = op.durable.is_some() || high_water.is_some();
+            let mut envelopes = if need_envelopes {
+                Vec::with_capacity(op.events.len())
+            } else {
+                Vec::new()
+            };
+            for (session, env, payload) in &op.events {
+                let (assigned, ts) = if env.seq.0 != 0 {
+                    next_seq = next_seq.max(env.seq.0);
+                    (env.seq.0, env.ts_millis)
+                } else {
+                    next_seq += 1;
+                    (next_seq, now)
+                };
+                flat.push((*session, assigned, ts, payload.as_str()));
+                if need_envelopes {
+                    envelopes.push(Envelope {
+                        seq: EventSeq(assigned),
+                        ts_millis: ts,
+                        event: env.event.clone(),
+                    });
+                }
+            }
+            results.push(Ok(WriteResult {
+                envelopes,
+                value: if op.durable.is_some() {
+                    Some(Box::new(Vec::<BundleClaim>::new()))
+                } else {
+                    None
+                },
+                ..WriteResult::default()
+            }));
+        }
+        let mut run = flat.as_slice();
+        while !run.is_empty() {
+            let cap = run.len().min(MAX_GROUP_OPS);
+            let power = cap.ilog2();
+            let (chunk, rest) = run.split_at(1 << power);
+            run = rest;
+            let rows = chunk.len();
+            let mut query = sqlx::query(&APPEND_SQL[power as usize]);
+            for &(session, seq, ts, payload) in chunk {
+                query = crate::store::bind_event_insert(query, session, Some(seq), ts, payload)?;
+            }
+            if query.execute(&mut **tx).await?.rows_affected() != rows as u64 {
+                return Err(sqlx::Error::RowNotFound.into());
+            }
+        }
+    }
+    Ok(results)
+}
+
 async fn write_durable_submission(
     tx: &mut Transaction<'_, Sqlite>,
     op: &QueuedOp,
     kind: &DurableWrite,
     seq: u64,
+    pending_resume_nonempty: &AtomicBool,
     event_time: &mut Duration,
     blob_time: &mut Duration,
 ) -> Result<WriteResult, StoreError> {
@@ -2490,7 +3020,7 @@ async fn write_durable_submission(
                 result?;
             }
             let started = Instant::now();
-            let envelopes = write_numbered_events(tx, op, seq).await;
+            let envelopes = write_numbered_events(tx, op, seq, pending_resume_nonempty).await;
             *event_time = started.elapsed();
             let envelopes = envelopes?;
             guards.release(tx, now).await?;
@@ -2528,15 +3058,24 @@ async fn write_numbered_events(
     tx: &mut Transaction<'_, Sqlite>,
     op: &QueuedOp,
     mut seq: u64,
+    pending_resume_nonempty: &AtomicBool,
 ) -> Result<Vec<Envelope>, StoreError> {
     let mut envelopes = Vec::with_capacity(op.events.len());
     for (session, env, payload) in &op.events {
-        seq += 1;
-        let (seq, ts_millis) = crate::store::insert_event_in_tx(
+        let (assigned, ts) = if env.seq.0 != 0 {
+            seq = seq.max(env.seq.0);
+            (env.seq.0, env.ts_millis)
+        } else {
+            seq += 1;
+            (seq, now_millis())
+        };
+        let (seq, ts_millis) = crate::store::insert_event_in_tx_opts(
             tx,
             *session,
             &env.event,
-            Some((seq, now_millis(), payload)),
+            Some((assigned, ts, payload)),
+            false,
+            Some(pending_resume_nonempty),
         )
         .await?;
         envelopes.push(Envelope {
@@ -2558,7 +3097,7 @@ async fn execute_batch_on_disk(
     let mut conn = pool.acquire().await?;
     wal.prepare_write(force).await?;
     let mut verify = false;
-    let mut optimistic = ops.len() > 1;
+    let mut optimistic = ops.len() > 1 || ops.first().is_some_and(|op| op.events.len() > 1);
     let mut aborted = HashMap::new();
     loop {
         #[cfg(test)]
@@ -2567,7 +3106,7 @@ async fn execute_batch_on_disk(
         let acquired = Instant::now();
 
         let attempt = if optimistic {
-            match write_optimistic_batch(&mut tx, ops).await {
+            match write_optimistic_batch(&mut tx, ops, &inner.pending_resume_nonempty).await {
                 Ok(()) => Ok(BatchAttempt::Written(
                     (0..ops.len()).map(|_| Ok(())).collect(),
                 )),
@@ -2576,9 +3115,41 @@ async fn execute_batch_on_disk(
                 Err(_) => Ok(BatchAttempt::Isolate),
             }
         } else {
-            write_batch(&mut tx, ops, verify, &aborted).await
+            write_batch(
+                &mut tx,
+                ops,
+                verify,
+                &aborted,
+                &inner.pending_resume_nonempty,
+            )
+            .await
         };
         if let Ok(BatchAttempt::Written(results)) = attempt {
+            let mut activity: HashMap<SessionId, i64> = HashMap::new();
+            for (op, result) in ops.iter().zip(&results) {
+                if result.is_ok() {
+                    for (session, env, _) in &op.events {
+                        if inner.session_index.has_project(*session)
+                            || matches!(
+                                env.event,
+                                Event::SessionCreated {
+                                    project: Some(_),
+                                    ..
+                                }
+                            )
+                        {
+                            activity
+                                .entry(*session)
+                                .and_modify(|ts| *ts = (*ts).max(env.ts_millis))
+                                .or_insert(env.ts_millis);
+                        }
+                    }
+                }
+            }
+            if !activity.is_empty() {
+                crate::store::materialize::update_session_activity_batch(&mut tx, &activity)
+                    .await?;
+            }
             #[cfg(test)]
             let commit_start = Instant::now();
             if let Err(error) = tx.commit().await {
@@ -2695,6 +3266,7 @@ async fn write_batch(
     ops: &[Arc<QueuedOp>],
     verify: bool,
     aborted: &HashMap<usize, StoreError>,
+    pending_resume_nonempty: &AtomicBool,
 ) -> Result<BatchAttempt, StoreError> {
     let mut results = Vec::with_capacity(ops.len());
     let mut failures = FailedSessions::default();
@@ -2728,7 +3300,7 @@ async fn write_batch(
         } else if let Some(error) = failures.dependency_error(op) {
             Err(error)
         } else {
-            match write_submission(tx, op, savepoint).await {
+            match write_submission(tx, op, savepoint, pending_resume_nonempty).await {
                 Err(error) if !verify && is_event_log_pk_conflict(&error) => {
                     return Ok(BatchAttempt::Verify);
                 }
@@ -2762,15 +3334,13 @@ async fn write_batch(
     Ok(BatchAttempt::Written(results))
 }
 
-fn append_only_event(op: &QueuedOp) -> Option<&(SessionId, Envelope, String)> {
-    if op.blobs.is_empty()
-        && let [event] = op.events.as_slice()
-        && !crate::store::materialize::updates_side_tables(&event.1.event)
-    {
-        Some(event)
-    } else {
-        None
-    }
+fn is_append_only_op(op: &QueuedOp) -> bool {
+    op.blobs.is_empty()
+        && !op.events.is_empty()
+        && op
+            .events
+            .iter()
+            .all(|(_, env, _)| !crate::store::materialize::updates_side_tables(&env.event))
 }
 
 // A failed optimistic attempt is rolled back in full. The isolated pass
@@ -2778,29 +3348,31 @@ fn append_only_event(op: &QueuedOp) -> Option<&(SessionId, Envelope, String)> {
 async fn write_optimistic_batch(
     tx: &mut Transaction<'_, Sqlite>,
     mut ops: &[Arc<QueuedOp>],
+    pending_resume_nonempty: &AtomicBool,
 ) -> SubmissionResult {
+    let mut flat: Vec<&(SessionId, Envelope, String)> = Vec::new();
     while let Some((first, rest)) = ops.split_first() {
-        let ready = ops
-            .iter()
-            .take_while(|op| append_only_event(op).is_some())
-            .count();
+        let ready = ops.iter().take_while(|op| is_append_only_op(op)).count();
         if ready == 0 {
-            write_submission(tx, first, false).await?;
+            write_submission(tx, first, false, pending_resume_nonempty).await?;
             ops = rest;
             continue;
         }
-        let (mut run, rest) = ops.split_at(ready);
+        let (run_ops, rest) = ops.split_at(ready);
         ops = rest;
+        flat.clear();
+        for op in run_ops {
+            flat.extend(op.events.iter());
+        }
+        let mut run = flat.as_slice();
         while !run.is_empty() {
-            let power = run.len().ilog2();
+            let cap = run.len().min(MAX_GROUP_OPS);
+            let power = cap.ilog2();
             let (chunk, rest) = run.split_at(1 << power);
             run = rest;
             let rows = chunk.len();
             let mut query = sqlx::query(&APPEND_SQL[power as usize]);
-            for op in chunk {
-                let Some((session, env, payload)) = append_only_event(op) else {
-                    unreachable!("only append-only submissions were selected");
-                };
+            for (session, env, payload) in chunk {
                 query = crate::store::bind_event_insert(
                     query,
                     *session,
@@ -2821,6 +3393,7 @@ async fn write_submission(
     tx: &mut Transaction<'_, Sqlite>,
     op: &QueuedOp,
     savepoint: bool,
+    pending_resume_nonempty: &AtomicBool,
 ) -> SubmissionResult {
     if savepoint {
         sqlx::query("SAVEPOINT append_op")
@@ -2829,11 +3402,13 @@ async fn write_submission(
     }
     insert_blobs(tx, &op.blobs).await?;
     for (session, envelope, payload) in &op.events {
-        crate::store::insert_event_in_tx(
+        crate::store::insert_event_in_tx_opts(
             tx,
             *session,
             &envelope.event,
             Some((envelope.seq.0, envelope.ts_millis, payload)),
+            false,
+            Some(pending_resume_nonempty),
         )
         .await?;
     }

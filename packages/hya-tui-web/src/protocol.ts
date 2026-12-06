@@ -4,7 +4,7 @@ export type ClientFrame = { input: Uint8Array } | { resize: { cols: number; rows
 export type ServerFrame = { output: Uint8Array } | { exit: number } | { pong: true } | { uploaded: { id: string; path: string } } | { uploadFailed: { id: string; reason: string } }
 export type NotificationRequest = { title: string; body: string }
 
-const toB64 = (b: Uint8Array): string => { let s = ""; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(s) }
+const toB64 = (b: Uint8Array): string => typeof Buffer === "function" ? Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("base64") : (() => { let s = ""; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(s) })()
 const tryB64 = (t: string): Uint8Array | null => { try { return Uint8Array.from(atob(t), (c) => c.charCodeAt(0)) } catch { return null } }
 const obj = (v: unknown): Record<string, unknown> | null => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : null
 const parseObj = (t: string): Record<string, unknown> | null => { try { return obj(JSON.parse(t)) } catch { return null } }

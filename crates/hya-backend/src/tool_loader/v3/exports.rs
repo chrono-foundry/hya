@@ -155,7 +155,7 @@ impl ReducerCalls {
             retained_bytes: s.retained_bytes.try_into().map_err(|e| self.err(e))?,
         })
     }
-    fn init(
+    async fn init_async(
         &self,
         session: SessionId,
         seq: u64,
@@ -176,8 +176,26 @@ impl ReducerCalls {
                 .map_err(|e| self.err(e))?,
             );
         }
-        let rep = futures::executor::block_on(self.call(reducer::INIT, pkt))?;
+        let rep = self.call(reducer::INIT, pkt).await?;
         self.state(rep.message.state, seq)
+    }
+    async fn snapshot_async(&self, handle: StateHandle) -> Result<Arc<RawValue>, StoreError> {
+        let req = Packet::new(b::ReducerReadRequest {
+            handle: self.handle,
+            state_id: handle.0,
+            field_mask: None,
+        });
+        let rep = self.call(reducer::READ, req).await?;
+        let r = rep
+            .message
+            .view
+            .as_ref()
+            .ok_or_else(|| self.err("missing reducer view"))?;
+        let (media, bytes) = attachment(&rep, r).map_err(|e| self.err(e))?;
+        if media != MEDIA_JSON {
+            return Err(self.err("reducer view must be JSON"));
+        }
+        Ok(Arc::from(serde_json::from_slice::<Box<RawValue>>(bytes)?))
     }
 }
 
@@ -187,35 +205,34 @@ impl NativeReducer {
             .resolve_sync(|l| ReducerCalls::new(l, self.handle))
             .map_err(|e| StoreError::Reducer(format!("{}: {e}", self.descriptor.owner_bundle)))
     }
-}
-
-impl StatefulReducer for NativeReducer {
-    fn bundle_id(&self) -> &str {
-        &self.descriptor.owner_bundle
+    async fn calls_async(&self) -> Result<Arc<ReducerCalls>, StoreError> {
+        if let Some(res) = self.target.cell.get() {
+            return res.as_ref().map(Arc::clone).map_err(|e| {
+                StoreError::Reducer(format!("{}: {e}", self.descriptor.owner_bundle))
+            });
+        }
+        let Some(loader) = self.target.loader.clone() else {
+            unreachable!("eager target is pre-populated");
+        };
+        let handle = self.handle;
+        let loaded = tokio::task::spawn_blocking(move || loader.load_v3())
+            .await
+            .map_err(|e| StoreError::Reducer(format!("{}: {e}", self.descriptor.owner_bundle)))?
+            .map_err(|e| StoreError::Reducer(format!("{}: {e}", self.descriptor.owner_bundle)))?;
+        let res = self
+            .target
+            .cell
+            .get_or_init(|| Ok(ReducerCalls::new(&loaded, handle)));
+        res.as_ref()
+            .map(Arc::clone)
+            .map_err(|e| StoreError::Reducer(format!("{}: {e}", self.descriptor.owner_bundle)))
     }
-    fn schema_version(&self) -> u32 {
-        self.descriptor.schema_version
-    }
-    fn observed_bundles(&self) -> &[String] {
-        &self.descriptor.observed_bundles
-    }
-    fn create_initial(&self, s: SessionId) -> Result<ReducerState, StoreError> {
-        self.calls()?.init(s, 0, None)
-    }
-    fn restore_snapshot(
+    async fn run_apply_batch(
         &self,
-        s: SessionId,
-        seq: u64,
-        j: &[u8],
-    ) -> Result<ReducerState, StoreError> {
-        self.calls()?.init(s, seq, Some(j))
-    }
-    fn apply_batch(
-        &self,
+        c: &ReducerCalls,
         base: StateHandle,
         events: &[&Envelope],
     ) -> Result<ReducerBatch, StoreError> {
-        let c = self.calls()?;
         let through_seq = events[events.len() - 1].seq.0;
         let mut pkt = Packet::new(b::ApplyRequest {
             handle: c.handle,
@@ -224,10 +241,10 @@ impl StatefulReducer for NativeReducer {
             through_seq,
         });
         for ev in events {
-            let env = bounded_envelope(&mut pkt, ev).map_err(|e| c.err(e))?;
+            let env = bounded_envelope(&mut pkt, ev, c.encoding).map_err(|e| c.err(e))?;
             pkt.message.events.push(env);
         }
-        let rep = futures::executor::block_on(c.call(reducer::APPLY, pkt))?.message;
+        let rep = c.call(reducer::APPLY, pkt).await?.message;
         let state = c.state(rep.state, through_seq)?;
         let ov: Result<Vec<_>, _> = rep
             .tool_output_overrides
@@ -248,24 +265,74 @@ impl StatefulReducer for NativeReducer {
             }
         }
     }
-    fn snapshot(&self, handle: StateHandle) -> Result<Arc<RawValue>, StoreError> {
+}
+
+impl StatefulReducer for NativeReducer {
+    fn bundle_id(&self) -> &str {
+        &self.descriptor.owner_bundle
+    }
+    fn schema_version(&self) -> u32 {
+        self.descriptor.schema_version
+    }
+    fn observed_bundles(&self) -> &[String] {
+        &self.descriptor.observed_bundles
+    }
+    fn create_initial(&self, s: SessionId) -> Result<ReducerState, StoreError> {
+        futures::executor::block_on(self.calls()?.init_async(s, 0, None))
+    }
+    fn create_initial_async<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<ReducerState, StoreError>> {
+        Box::pin(async move { self.calls_async().await?.init_async(session, 0, None).await })
+    }
+    fn restore_snapshot(
+        &self,
+        s: SessionId,
+        seq: u64,
+        j: &[u8],
+    ) -> Result<ReducerState, StoreError> {
+        futures::executor::block_on(self.calls()?.init_async(s, seq, Some(j)))
+    }
+    fn restore_snapshot_async<'a>(
+        &'a self,
+        session: SessionId,
+        seq: u64,
+        json: &'a [u8],
+    ) -> BoxFuture<'a, Result<ReducerState, StoreError>> {
+        Box::pin(async move {
+            self.calls_async()
+                .await?
+                .init_async(session, seq, Some(json))
+                .await
+        })
+    }
+    fn apply_batch(
+        &self,
+        base: StateHandle,
+        events: &[&Envelope],
+    ) -> Result<ReducerBatch, StoreError> {
         let c = self.calls()?;
-        let req = Packet::new(b::ReducerReadRequest {
-            handle: c.handle,
-            state_id: handle.0,
-            field_mask: None,
-        });
-        let rep = futures::executor::block_on(c.call(reducer::READ, req))?;
-        let r = rep
-            .message
-            .view
-            .as_ref()
-            .ok_or_else(|| c.err("missing reducer view"))?;
-        let (media, bytes) = attachment(&rep, r).map_err(|e| c.err(e))?;
-        if media != MEDIA_JSON {
-            return Err(c.err("reducer view must be JSON"));
-        }
-        Ok(Arc::from(serde_json::from_slice::<Box<RawValue>>(bytes)?))
+        futures::executor::block_on(self.run_apply_batch(c, base, events))
+    }
+    fn apply_batch_async<'a>(
+        &'a self,
+        base: StateHandle,
+        events: &'a [&'a Envelope],
+    ) -> BoxFuture<'a, Result<ReducerBatch, StoreError>> {
+        Box::pin(async move {
+            let c = self.calls_async().await?;
+            self.run_apply_batch(&c, base, events).await
+        })
+    }
+    fn snapshot(&self, handle: StateHandle) -> Result<Arc<RawValue>, StoreError> {
+        futures::executor::block_on(self.calls()?.snapshot_async(handle))
+    }
+    fn snapshot_async<'a>(
+        &'a self,
+        handle: StateHandle,
+    ) -> BoxFuture<'a, Result<Arc<RawValue>, StoreError>> {
+        Box::pin(async move { self.calls_async().await?.snapshot_async(handle).await })
     }
     fn release_states(&self, handles: &[StateHandle]) {
         let Some(Ok(c)) = self.target.cell.get() else {
@@ -930,6 +997,117 @@ fn dispatch_batch(calls: Vec<Pending>) {
     }
 }
 
+#[derive(Default)]
+pub(in crate::tool_loader::v3) struct CompletionHub {
+    active: StdMutex<Option<Arc<SharedCompletionConduit>>>,
+}
+
+struct SharedCompletionConduit {
+    id: u64,
+    waiters: StdMutex<HashMap<u64, oneshot::Sender<Result<ConduitItem, StatusCode>>>>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+struct WaiterGuard {
+    conduit: Arc<SharedCompletionConduit>,
+    tokens: Vec<u64>,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if !self.tokens.is_empty() {
+            let mut waiters = lock(&self.conduit.waiters);
+            for tok in &self.tokens {
+                waiters.remove(tok);
+            }
+        }
+    }
+}
+
+impl CompletionHub {
+    fn acquire(&self, client: &V3Client) -> Result<Arc<SharedCompletionConduit>, CallError> {
+        let mut slot = lock(&self.active);
+        if let Some(existing) = slot.as_ref()
+            && !existing.closed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let cfg = ConduitConfig {
+            struct_size: size_of::<ConduitConfig>() as u32,
+            direction: BUNDLE_TO_HOST,
+            delivery_class: DELIVERY_LOSSLESS_ORDERED,
+            record_kind: TERMINAL,
+            session_byte_cap: COMPLETION_BYTES * 2,
+            global_byte_cap: COMPLETION_BYTES * 4,
+            session_record_cap: MAX_CALLS * 8,
+            global_record_cap: MAX_CALLS * 16,
+        };
+        let conduit: Conduit = client.take_conduit(
+            client
+                .outbound
+                .conduits
+                .open(cfg, &client.outbound.runtime)?,
+        )?;
+        let shared = Arc::new(SharedCompletionConduit {
+            id: conduit.id,
+            waiters: StdMutex::default(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        });
+        *slot = Some(Arc::clone(&shared));
+        drop(slot);
+        let outbound = Arc::clone(&client.outbound);
+        let pump_shared = Arc::clone(&shared);
+        client.outbound.runtime.spawn(async move {
+            let err_code = loop {
+                if let Err(code) = conduit.wait_readable(0).await {
+                    break code;
+                }
+                let recs = match conduit.drain_batch(0, MAX_CALLS) {
+                    Ok(r) => r,
+                    Err(code) => break code,
+                };
+                if !recs.is_empty() {
+                    outbound.tool_metrics.drains.fetch_add(1, Relaxed);
+                }
+                let mut invalid = false;
+                for rec in recs {
+                    if rec.header.kind != TERMINAL || rec.header.session_id != 1 {
+                        invalid = true;
+                        break;
+                    }
+                    let waiter = lock(&pump_shared.waiters).remove(&rec.header.stream_id);
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(Ok(rec));
+                    } else {
+                        invalid = true;
+                        break;
+                    }
+                }
+                if invalid {
+                    break STATUS_INVALID_ARGUMENT;
+                }
+            };
+            pump_shared
+                .closed
+                .store(true, std::sync::atomic::Ordering::Release);
+            {
+                let mut active = lock(&outbound.tool_completions.active);
+                if active
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &pump_shared))
+                {
+                    *active = None;
+                }
+            }
+            for (_, tx) in std::mem::take(&mut *lock(&pump_shared.waiters)) {
+                let _ = tx.send(Err(err_code));
+            }
+            drop(conduit);
+        });
+        Ok(shared)
+    }
+}
+
 async fn transport(
     client: &V3Client,
     opts: CallOptions,
@@ -943,6 +1121,7 @@ async fn transport(
         completion_conduit: 0,
     });
     let mut cancelled = FuturesUnordered::new();
+    let mut batch_tokens = Vec::with_capacity(pending.len());
     {
         let mut scopes = lock(&calls.controls.scopes);
         for mut p in pending {
@@ -965,28 +1144,38 @@ async fn transport(
             pkt.message.calls.push(p.item);
             scopes.insert(token, p.context);
             calls.calls.insert(token, p.active);
+            batch_tokens.push(token);
         }
     }
     if calls.calls.is_empty() {
         return Ok(());
     }
-    let cfg = ConduitConfig {
-        struct_size: size_of::<ConduitConfig>() as u32,
-        direction: BUNDLE_TO_HOST,
-        delivery_class: DELIVERY_LOSSLESS_ORDERED,
-        record_kind: TERMINAL,
-        session_byte_cap: COMPLETION_BYTES,
-        global_byte_cap: COMPLETION_BYTES * 2,
-        session_record_cap: MAX_CALLS,
-        global_record_cap: MAX_CALLS * 2,
+    let mut completions = FuturesUnordered::new();
+    let shared = loop {
+        let shared = client.outbound.tool_completions.acquire(client)?;
+        let mut waiters = lock(&shared.waiters);
+        if shared.closed.load(std::sync::atomic::Ordering::Acquire) {
+            continue;
+        }
+        for &tok in &batch_tokens {
+            let (tx, rx) = oneshot::channel();
+            waiters.insert(tok, tx);
+            completions.push(async move {
+                let res = rx
+                    .await
+                    .unwrap_or(Err(STATUS_CLOSED))
+                    .map_err(CallError::from);
+                (tok, res)
+            });
+        }
+        drop(waiters);
+        break shared;
     };
-    let conduit: Conduit = client.take_conduit(
-        client
-            .outbound
-            .conduits
-            .open(cfg, &client.outbound.runtime)?,
-    )?;
-    pkt.message.completion_conduit = conduit.id;
+    let _waiter_guard = WaiterGuard {
+        conduit: Arc::clone(&shared),
+        tokens: batch_tokens,
+    };
+    pkt.message.completion_conduit = shared.id;
     let _: Packet<b::SubmitBatchResponse, _> = client.call(tool::SUBMIT_BATCH, opts, pkt).await?;
     client.outbound.tool_metrics.submits.fetch_add(1, Relaxed);
     let (mut cancel_reqs, mut cleanup) = (FuturesUnordered::new(), FuturesUnordered::new());
@@ -994,17 +1183,12 @@ async fn transport(
         while !calls.calls.is_empty() {
             tokio::select! {
                 biased;
-                r = conduit.wait_readable(0) => {
-                    r?;
-                    let recs = conduit.drain_batch(0, MAX_CALLS)?;
-                    if !recs.is_empty() { client.outbound.tool_metrics.drains.fetch_add(1, Relaxed); }
-                    for rec in recs {
-                        if rec.header.kind != TERMINAL || rec.header.session_id != 1 { return Err(STATUS_INVALID_ARGUMENT.into()); }
-                        let call = calls.calls.remove(&rec.header.stream_id).ok_or(STATUS_INVALID_ARGUMENT)?;
-                        call.scope.expired.cancel();
-                        lock(&calls.controls.scopes).remove(&rec.header.stream_id);
-                        cleanup.push(async move { let r = batch_output(&call, rec).await; call.complete(r).await; });
-                    }
+                Some((tok, rec_res)) = completions.next() => {
+                    let rec = rec_res?;
+                    let call = calls.calls.remove(&tok).ok_or(STATUS_INVALID_ARGUMENT)?;
+                    call.scope.expired.cancel();
+                    lock(&calls.controls.scopes).remove(&tok);
+                    cleanup.push(async move { let r = batch_output(&call, rec).await; call.complete(r).await; });
                 }
                 Some(tok) = cancelled.next() => {
                     let mut toks = vec![tok];
@@ -1015,7 +1199,7 @@ async fn transport(
                         Some(b::CancelledCall { call_id: c.source.clone(), context_token: t })
                     }).collect();
                     if !items.is_empty() {
-                        let req = Packet::new(b::CancelBatchRequest { handle, completion_conduit: conduit.id, calls: items });
+                        let req = Packet::new(b::CancelBatchRequest { handle, completion_conduit: shared.id, calls: items });
                         cancel_reqs.push(client.call(tool::CANCEL_BATCH, opts, req));
                     }
                 }

@@ -1,6 +1,9 @@
 use std::{
+    collections::HashMap,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
+    sync::{LazyLock, PoisonError, RwLock},
+    time::{Duration, Instant},
 };
 
 use crate::tool::{
@@ -8,6 +11,31 @@ use crate::tool::{
     permission::{Action, PermissionError, PermissionPlane, Resource},
     tool::ToolCtx,
 };
+
+const ROOT_CACHE_TTL: Duration = Duration::from_millis(250);
+static ROOT_CANON_CACHE: LazyLock<RwLock<HashMap<PathBuf, (Instant, PathBuf)>>> =
+    LazyLock::new(RwLock::default);
+
+fn resolve_root_cached(root: &Path) -> PathBuf {
+    let now = Instant::now();
+    if let Some((at, resolved)) = ROOT_CANON_CACHE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(root)
+        && now.saturating_duration_since(*at) < ROOT_CACHE_TTL
+    {
+        return resolved.clone();
+    }
+    let resolved = resolve_path(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut cache = ROOT_CANON_CACHE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(root.to_path_buf(), (now, resolved.clone()));
+    resolved
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectScope {
@@ -33,7 +61,7 @@ impl ProjectScope {
         let lexical_roots: Vec<_> = slice.iter().map(|r| normalize(&workdir.join(r))).collect();
         let roots = lexical_roots
             .iter()
-            .map(|r| resolve_path(r).unwrap_or_else(|_| r.clone()))
+            .map(|r| resolve_root_cached(r))
             .collect();
         Self {
             workdir,

@@ -1,8 +1,37 @@
+use arc_swap::ArcSwap;
+use bytes::Bytes;
 use hya_native_v3_wire::domain::{Envelope, Event, SessionId};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use tokio::sync::broadcast;
 
-pub const DEFAULT_BUS_CAPACITY: usize = 8192;
+pub const DEFAULT_BUS_CAPACITY: usize = 32_768;
+const MAX_SESSION_BUS_CAPACITY: usize = 16_384;
+
+pub(crate) struct BusEvent {
+    pub(crate) envelope: Envelope,
+    sse_frame: OnceLock<Option<Bytes>>,
+}
+
+impl BusEvent {
+    pub(crate) fn new(envelope: Envelope) -> Self {
+        Self {
+            envelope,
+            sse_frame: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn sse_bytes(
+        &self,
+        encode: impl FnOnce(&Envelope) -> Option<Bytes>,
+    ) -> Option<&Bytes> {
+        self.sse_frame
+            .get_or_init(|| encode(&self.envelope))
+            .as_ref()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum SessionActivity {
     Turn(SessionId, bool),
@@ -16,6 +45,29 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn is_live_delta(env: &Envelope) -> bool {
+    env.seq.0 == 0
+        && matches!(
+            env.event,
+            Event::TextDelta { .. } | Event::ReasoningDelta { .. } | Event::ToolInputDelta { .. }
+        )
+}
+
+fn is_root_list_candidate(env: &Envelope) -> bool {
+    env.seq.0 > 0
+        && matches!(
+            env.event,
+            Event::SessionCreated { parent: None, .. }
+                | Event::Extension { .. }
+                | Event::SessionTitled { .. }
+                | Event::AgentSwitched { .. }
+                | Event::ModelSwitched { .. }
+                | Event::SessionPermissionModeSet { .. }
+                | Event::SessionArchived { .. }
+                | Event::SessionUnarchived { .. }
+        )
+}
+
 #[derive(Clone)]
 pub struct EventBus {
     inner: Arc<EventBusInner>,
@@ -24,8 +76,13 @@ pub struct EventBus {
 struct EventBusInner {
     tx: OnceLock<broadcast::Sender<Envelope>>,
     stream: OnceLock<broadcast::Sender<Envelope>>,
+    stream_arc: OnceLock<broadcast::Sender<Arc<BusEvent>>>,
+    root_list_arc: OnceLock<broadcast::Sender<Arc<BusEvent>>>,
+    sessions: RwLock<HashMap<SessionId, broadcast::Sender<Arc<BusEvent>>>>,
+    has_sessions: AtomicBool,
     activities: OnceLock<Mutex<Vec<Weak<SessionActivityObserver>>>>,
-    filtered: OnceLock<Mutex<Vec<FilteredFeed>>>,
+    filtered: OnceLock<ArcSwap<Vec<FilteredFeed>>>,
+    filtered_write: Mutex<()>,
     capacity: usize,
 }
 impl EventBus {
@@ -40,33 +97,73 @@ impl EventBus {
     pub fn capacity(&self) -> usize {
         self.inner.capacity
     }
-    fn sub(&self, slot: &OnceLock<broadcast::Sender<Envelope>>) -> broadcast::Receiver<Envelope> {
+    fn sub<T: Clone>(&self, slot: &OnceLock<broadcast::Sender<T>>) -> broadcast::Receiver<T> {
         slot.get_or_init(|| broadcast::channel(self.inner.capacity).0)
             .subscribe()
     }
     pub fn publish(&self, env: Envelope) {
-        let live_delta = env.seq.0 == 0
-            && matches!(
-                env.event,
-                Event::TextDelta { .. }
-                    | Event::ReasoningDelta { .. }
-                    | Event::ToolInputDelta { .. }
-            );
         if let Some(subs) = self.inner.filtered.get() {
-            lock(subs).retain(|(interest, tx)| {
-                if tx.receiver_count() == 0 {
-                    return false;
-                }
-                if interest(&env) {
+            let list = subs.load();
+            for (interest, tx) in list.iter() {
+                if tx.receiver_count() > 0 && interest(&env) {
                     let _ = tx.send(env.clone());
                 }
-                true
-            });
+            }
         }
-        match (
-            self.inner.tx.get().filter(|_| !live_delta),
-            self.inner.stream.get(),
-        ) {
+        let want_stream_arc = self
+            .inner
+            .stream_arc
+            .get()
+            .filter(|tx| tx.receiver_count() > 0);
+        let want_root_list = is_root_list_candidate(&env)
+            .then(|| {
+                self.inner
+                    .root_list_arc
+                    .get()
+                    .filter(|tx| tx.receiver_count() > 0)
+            })
+            .flatten();
+        let session_tx = if self.inner.has_sessions.load(Ordering::Acquire) {
+            env.event.session().and_then(|sid| {
+                self.inner
+                    .sessions
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&sid)
+                    .filter(|tx| tx.receiver_count() > 0)
+                    .cloned()
+            })
+        } else {
+            None
+        };
+        let live_delta = is_live_delta(&env);
+        let want_tx = (!live_delta)
+            .then(|| self.inner.tx.get().filter(|tx| tx.receiver_count() > 0))
+            .flatten();
+        let want_stream = self.inner.stream.get().filter(|tx| tx.receiver_count() > 0);
+
+        let need_arc =
+            want_stream_arc.is_some() || want_root_list.is_some() || session_tx.is_some();
+        let need_val = want_tx.is_some() || want_stream.is_some();
+        if need_arc {
+            let send_arc = |arc: Arc<BusEvent>| {
+                if let Some(tx) = want_stream_arc {
+                    let _ = tx.send(Arc::clone(&arc));
+                }
+                if let Some(tx) = want_root_list {
+                    let _ = tx.send(Arc::clone(&arc));
+                }
+                if let Some(tx) = session_tx {
+                    let _ = tx.send(arc);
+                }
+            };
+            if !need_val {
+                send_arc(Arc::new(BusEvent::new(env)));
+                return;
+            }
+            send_arc(Arc::new(BusEvent::new(env.clone())));
+        }
+        match (want_tx, want_stream) {
             (Some(a), Some(b)) => {
                 let _ = a.send(env.clone());
                 let _ = b.send(env);
@@ -98,13 +195,47 @@ impl EventBus {
         interest: Arc<EventInterest>,
     ) -> broadcast::Receiver<Envelope> {
         let (tx, rx) = broadcast::channel(self.inner.capacity);
-        let mut subs = lock(self.inner.filtered.get_or_init(Mutex::default));
-        subs.retain(|(_, s)| s.receiver_count() != 0);
-        subs.push((interest, tx));
+        let _guard = lock(&self.inner.filtered_write);
+        let slot = self
+            .inner
+            .filtered
+            .get_or_init(|| ArcSwap::from_pointee(Vec::new()));
+        let mut next: Vec<FilteredFeed> = slot
+            .load()
+            .iter()
+            .filter(|(_, s)| s.receiver_count() != 0)
+            .cloned()
+            .collect();
+        next.push((interest, tx));
+        slot.store(Arc::new(next));
         rx
     }
     pub fn subscribe_stream(&self) -> broadcast::Receiver<Envelope> {
         self.sub(&self.inner.stream)
+    }
+    pub(crate) fn subscribe_stream_arc(&self) -> broadcast::Receiver<Arc<BusEvent>> {
+        self.sub(&self.inner.stream_arc)
+    }
+    pub(crate) fn subscribe_root_list_arc(&self) -> broadcast::Receiver<Arc<BusEvent>> {
+        self.sub(&self.inner.root_list_arc)
+    }
+    pub(crate) fn subscribe_session_arc(
+        &self,
+        session: SessionId,
+    ) -> broadcast::Receiver<Arc<BusEvent>> {
+        let mut map = self
+            .inner
+            .sessions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, tx| tx.receiver_count() > 0);
+        let cap = self.inner.capacity.clamp(1, MAX_SESSION_BUS_CAPACITY);
+        let rx = map
+            .entry(session)
+            .or_insert_with(|| broadcast::channel(cap).0)
+            .subscribe();
+        self.inner.has_sessions.store(true, Ordering::Release);
+        rx
     }
     #[cfg(test)]
     pub(crate) fn receiver_count(&self) -> usize {
@@ -123,7 +254,7 @@ impl Default for EventBus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hya_native_v3_wire::domain::EventSeq;
+    use hya_native_v3_wire::domain::{EventSeq, MessageId, PartId};
 
     #[test]
     fn bus_capacity_clamping_and_post_subscribe_delivery() {
@@ -134,7 +265,7 @@ mod tests {
                 DEFAULT_BUS_CAPACITY,
                 EventBus::new(0).capacity()
             ),
-            (4096, 8192, 8192, 1)
+            (4096, 32_768, 32_768, 1)
         );
         let (bus, mut env) = (
             EventBus::new(2),
@@ -161,5 +292,48 @@ mod tests {
         env.seq = EventSeq(2);
         pub_bus.publish(env.clone());
         assert_eq!(rx.try_recv().ok(), Some(env));
+    }
+
+    #[test]
+    fn session_and_root_list_channels_isolate_traffic() {
+        let bus = EventBus::new(16);
+        let (s1, s2) = (SessionId::new(), SessionId::new());
+        let mut rx_s1 = bus.subscribe_session_arc(s1);
+        let mut rx_root = bus.subscribe_root_list_arc();
+        let mut rx_all = bus.subscribe_stream_arc();
+
+        // Live delta on s2 should reach global stream only, not s1 or root_list.
+        bus.publish(Envelope {
+            seq: EventSeq(0),
+            ts_millis: 1,
+            event: Event::TextDelta {
+                session: s2,
+                message: MessageId::new(),
+                part: PartId::new(),
+                delta: "tok".into(),
+            },
+        });
+        assert!(matches!(
+            rx_s1.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            rx_root.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(rx_all.try_recv().is_ok());
+
+        // Durable title on s1 reaches s1, root_list, and global stream.
+        bus.publish(Envelope {
+            seq: EventSeq(1),
+            ts_millis: 2,
+            event: Event::SessionTitled {
+                session: s1,
+                title: "hi".into(),
+            },
+        });
+        assert!(rx_s1.try_recv().is_ok());
+        assert!(rx_root.try_recv().is_ok());
+        assert!(rx_all.try_recv().is_ok());
     }
 }

@@ -19,7 +19,7 @@ macro_rules! emit_events {
     ($(pub async fn $fn:ident(&$self:ident, $s:ident: SessionId $(, $a:ident: $t:ty)*) $([$check:ident])? => $ev:expr;)*) => {
         $(pub async fn $fn(&$self, $s: SessionId $(, $a: $t)*) -> Result<(), CoreError> {
             $($self.$check($s).await?;)?
-            $self.emit($s, $ev).await
+            $self.emit_interactive($s, $ev).await
         })*
     };
 }
@@ -36,7 +36,7 @@ impl SessionEngine {
         self.workspace_watches.sweep_idle_readers().await;
     }
     pub async fn refresh_initial_context(&self, session: SessionId) -> Result<bool, CoreError> {
-        let proj = self.read_projection_shared(session).await?;
+        let proj = self.store.read_projection_core(session).await?;
         if proj.session.id.is_none() {
             return Err(CoreError::Invalid("session not found".to_owned()));
         }
@@ -46,7 +46,7 @@ impl SessionEngine {
         if proj.session.initial_context.is_none() {
             return Ok(false);
         }
-        self.emit(session, Event::InitialContextInvalidated { session })
+        self.emit_interactive(session, Event::InitialContextInvalidated { session })
             .await?;
         Ok(true)
     }
@@ -76,7 +76,7 @@ impl SessionEngine {
         session: SessionId,
         ephemeral: bool,
     ) -> Result<bool, CoreError> {
-        let proj = self.read_projection_shared(session).await?;
+        let proj = self.store.read_projection_core(session).await?;
         if proj.session.id.is_none() {
             return Err(CoreError::Invalid("session not found".to_owned()));
         }
@@ -88,7 +88,7 @@ impl SessionEngine {
         if s.ephemeral == ephemeral || (ephemeral && (used || s.parent.is_some())) {
             return Ok(false);
         }
-        self.emit(session, Event::SessionEphemeralSet { session, ephemeral })
+        self.emit_interactive(session, Event::SessionEphemeralSet { session, ephemeral })
             .await?;
         Ok(true)
     }
@@ -97,7 +97,7 @@ impl SessionEngine {
         session: SessionId,
         archived: bool,
     ) -> Result<bool, CoreError> {
-        let proj = self.read_projection_shared(session).await?;
+        let proj = self.store.read_projection_core(session).await?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -106,7 +106,7 @@ impl SessionEngine {
         else {
             return Ok(false);
         };
-        self.emit(session, ev).await?;
+        self.emit_interactive(session, ev).await?;
         Ok(true)
     }
     pub(crate) async fn session_lineage(
@@ -115,11 +115,11 @@ impl SessionEngine {
     ) -> Result<(SessionId, u32), CoreError> {
         let (mut cur, mut depth) = (session, 0u32);
         for _ in 0..1024 {
-            let Some(p) = self
-                .store
-                .with_projection(cur, |p| p.session.parent)
-                .await?
-            else {
+            let parent = match self.store.cached_parent_fast(cur) {
+                Some(p) => p,
+                None => self.store.read_projection_core(cur).await?.session.parent,
+            };
+            let Some(p) = parent else {
                 break;
             };
             cur = p;
@@ -139,10 +139,8 @@ impl SessionEngine {
             }
             return Ok((spec.project, spec.kind));
         };
-        Ok(self
-            .store
-            .with_projection(parent, |p| (p.session.project, p.session.kind))
-            .await?)
+        let proj = self.store.read_projection_core(parent).await?;
+        Ok((proj.session.project, proj.session.kind))
     }
     pub async fn create(&self, spec: CreateSession) -> Result<SessionId, CoreError> {
         self.create_with_options(None, spec, None, false).await
@@ -155,7 +153,7 @@ impl SessionEngine {
         ephemeral: bool,
     ) -> Result<SessionId, CoreError> {
         let id = id.unwrap_or_default();
-        if !self.replay(id).await?.is_empty() {
+        if self.store.session_exists(id).await? {
             return Ok(id);
         }
         let is_root = spec.parent.is_none();

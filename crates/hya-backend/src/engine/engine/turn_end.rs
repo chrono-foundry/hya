@@ -167,7 +167,11 @@ impl SessionEngine {
         for _ in 0..1024 {
             let parent = match self.store.cached_parent(cur) {
                 Some(p) => Ok(p),
-                None => self.store.with_projection(cur, |p| p.session.parent).await,
+                None => self
+                    .store
+                    .read_projection_core(cur)
+                    .await
+                    .map(|p| p.session.parent),
             };
             match parent {
                 Ok(Some(p)) if p == ancestor => return true,
@@ -279,7 +283,7 @@ impl SessionEngine {
             .active
             .get(&s)
             .is_some_and(|t| t.message == Some(m) && t.answers_prompt);
-        let proj = self.store.read_projection_shared(s).await?;
+        let proj = self.store.read_projection_core(s).await?;
         let err_ev = error.map(|e| Event::Error {
             session: Some(s),
             code: error_code(e).to_string(),

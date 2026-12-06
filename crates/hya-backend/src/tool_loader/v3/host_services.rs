@@ -49,8 +49,10 @@ pub use shared::{
 
 /// Maximum encoded control message or counted frame, excluding attachments.
 pub const HOST_MESSAGE_BYTES: usize = 64 * 1024;
+const BATCH_MESSAGE_BYTES: usize = 1024 * 1024;
 const INLINE_TEXT_BYTES: usize = 1024;
 const PAGE_ITEMS: usize = 32;
+const MAX_BATCH_WRITES: usize = 2048;
 const FENCE_NAMESPACE: &str = "hya.session.turn_fence";
 
 type Request<T> = Packet<T, Attachment>;
@@ -165,13 +167,22 @@ pub fn runtime_host_rpc_with_events(
                     let svc = Arc::clone(&svc);
                     Box::pin(async move {
                         let o = call.options;
-                        let r = if pkt.message.len() > HOST_MESSAGE_BYTES {
+                        let max_msg = if (o.interface_id == session_store::ID
+                            && o.method_id == session_store::APPEND_BATCH.id.method)
+                            || (o.interface_id == extension_registry::ID
+                                && o.method_id == extension_registry::INVOKE_BUNDLE_API.id.method)
+                        {
+                            BATCH_MESSAGE_BYTES
+                        } else {
+                            HOST_MESSAGE_BYTES
+                        };
+                        let r = if pkt.message.len() > max_msg {
                             Err(STATUS_RESOURCE_EXHAUSTED.into())
                         } else {
                             match o.interface_id {
                                 $($m::ID => $m::dispatch(&*svc, &call, $m::REVISION, o.method_id, o.encoding, pkt).await,)+
                                 _ => Err(STATUS_UNIMPLEMENTED.into()),
-                            }.and_then(bounded)
+                            }.and_then(|p| bounded_with(p, max_msg))
                         };
                         Reply::from(r)
                     })
@@ -197,13 +208,14 @@ macro_rules! helpers {
     };
 }
 helpers! {
-    bounded(p: Encoded<Attachment>) -> Result<Encoded<Attachment>> => if p.message.len() > HOST_MESSAGE_BYTES { Err(STATUS_RESOURCE_EXHAUSTED.into()) } else { Ok(p) };
+    bounded(p: Encoded<Attachment>) -> Result<Encoded<Attachment>> => bounded_with(p, HOST_MESSAGE_BYTES);
+    bounded_with(p: Encoded<Attachment>, max: usize) -> Result<Encoded<Attachment>> => if p.message.len() > max { Err(STATUS_RESOURCE_EXHAUSTED.into()) } else { Ok(p) };
     error(code: StatusCode, msg: String) -> CallError => CallError { code, message: msg, detail: vec![] };
     path(b: Vec<u8>) -> PathBuf => std::ffi::OsString::from_vec(b).into();
     path_bytes(p: &Path) -> Vec<u8> => p.as_os_str().as_bytes().to_vec();
     claim_ns(b: &str) -> &str => if b == FENCE_NAMESPACE { SESSION_FENCE_CLAIMS } else { b };
     limit(v: u32) -> usize => if v == 0 { PAGE_ITEMS } else { (v as usize).min(PAGE_ITEMS) };
-    check_writes(n: usize) -> Result<()> => if n > PAGE_ITEMS { Err(err(STATUS_RESOURCE_EXHAUSTED, "too many append operations")) } else { Ok(()) };
+    check_writes(n: usize) -> Result<()> => if n > MAX_BATCH_WRITES { Err(err(STATUS_RESOURCE_EXHAUSTED, "too many append operations")) } else { Ok(()) };
     next_cursor(key: [u8; 32], next: usize, end: usize) -> Vec<u8> => if next >= end { vec![] } else { [key.as_slice(), &(next as u64).to_be_bytes()].concat() };
     decode_owner(v: &str) -> Result<p::OwnerRunId> => serde_json::from_value(Value::String(v.to_owned())).map_err(|e| invalid(e.to_string()));
     host_error(e: abi::HostError) -> CallError => {
@@ -427,14 +439,19 @@ pub(crate) fn event_kind(event: &p::Event) -> &'static str {
 pub(in crate::tool_loader::v3) fn bounded_envelope<M>(
     pkt: &mut Request<M>,
     item: &p::Envelope,
+    encoding: u32,
 ) -> Result<w::Envelope> {
     let cp = pkt.attachments.len();
     let mut res = encode_envelope(pkt, item)?;
-    let over = res.encoded_len() > INLINE_TEXT_BYTES
-        || serde_json::to_vec(&res)
-            .map_err(|e| error(STATUS_INTERNAL, e.to_string()))?
-            .len()
-            > INLINE_TEXT_BYTES;
+    let over = if encoding == ENCODING_PROTOBUF {
+        res.encoded_len() > INLINE_TEXT_BYTES
+    } else {
+        res.encoded_len() > INLINE_TEXT_BYTES
+            || serde_json::to_vec(&res)
+                .map_err(|e| error(STATUS_INTERNAL, e.to_string()))?
+                .len()
+                > INLINE_TEXT_BYTES
+    };
     if over {
         pkt.attachments.truncate(cp);
         res.event = Some(attached_event(pkt, event_kind(&item.event), &item.event)?);
@@ -815,7 +832,7 @@ impl Observations {
                     message,
                     attachments,
                 } = ok_with(|r: &mut Request<stream::ObserverEvent>| {
-                    r.message.envelope = Some(bounded_envelope(r, &ev)?);
+                    r.message.envelope = Some(bounded_envelope(r, &ev, enc)?);
                     Ok(())
                 })?;
                 let atts = attachments
@@ -1157,7 +1174,7 @@ rpc_impl! { session_store {
         for item in entries.iter().take_while(|e| e.seq.0 <= through) {
             if resp.message.envelopes.len() == max { resp.message.next_after = resp.message.envelopes.last().map(|e| e.seq); break; }
             let cp = resp.attachments.len();
-            let wire = bounded_envelope(&mut resp, item)?;
+            let wire = bounded_envelope(&mut resp, item, c.options.encoding)?;
             resp.message.envelopes.push(wire);
             resp.message.next_after = Some(item.seq.0);
             if !fits(c.options.encoding, &resp.message, resp.message.encoded_len())? {
@@ -1169,20 +1186,20 @@ rpc_impl! { session_store {
         }
         Ok(resp)
     },
-    append_events(self, _c, r: h::AppendEventsRequest) -> h::AppendEventsResponse => {
+    append_events(self, c, r: h::AppendEventsRequest) -> h::AppendEventsResponse => {
         let (sess, fence) = (parse(&r.message.session)?, self.fence(r.message.fence.as_ref()).await?);
         check_writes(r.message.events.len())?;
         let evs: Vec<_> = r.message.events.iter().cloned().map(|e| decode_v3_event(&r, sess, e)).collect::<Result<_>>()?;
         for e in &evs { if let p::Event::Extension { bundle, .. } = e { self.own(bundle, "append_events")?; } }
         let res = self.host.append_events(sess, fence, evs).await.he()?;
-        ok_with(|out| { for e in &res { let w = bounded_envelope(out, e)?; out.message.envelopes.push(w); } Ok(()) })
+        ok_with(|out| { for e in &res { let w = bounded_envelope(out, e, c.options.encoding)?; out.message.envelopes.push(w); } Ok(()) })
     },
-    append_extension_event(self, _c, r: h::AppendExtensionEventRequest) -> h::AppendExtensionEventResponse => {
+    append_extension_event(self, c, r: h::AppendExtensionEventRequest) -> h::AppendExtensionEventResponse => {
         let m = &r.message;
         let (fence, sess, payload) = (self.fence(m.fence.as_ref()).await?, parse(&m.session)?, body(&r, &m.payload)?);
         self.own(&m.bundle, "append_extension_event")?;
         let entry = self.host.append_extension_event(sess, &m.bundle, &m.kind, payload, fence).await.he()?;
-        ok_with(|out| { out.message.envelope = Some(bounded_envelope(out, &entry)?); Ok(()) })
+        ok_with(|out| { out.message.envelope = Some(bounded_envelope(out, &entry, c.options.encoding)?); Ok(()) })
     },
     read_projection(self, c, r: h::ReadProjectionRequest) -> h::ReadProjectionResponse => {
         let h::ReadProjectionRequest { session, field_mask, range, page, observe_bundles } = r.message;
@@ -1293,7 +1310,7 @@ rpc_impl! { session_store {
         self.consume_prepared(c, &grants)?;
         let res = self.host.append_batch(batch).await.he()?;
         ok_with(|out| {
-            for e in &res.envelopes { let w = bounded_envelope(out, e)?; out.message.envelopes.push(w); }
+            for e in &res.envelopes { let w = bounded_envelope(out, e, c.options.encoding)?; out.message.envelopes.push(w); }
             for l in res.acquired { let w = encode_lease(out, l)?; out.message.acquired.push(w); }
             Ok(())
         })
@@ -1504,7 +1521,7 @@ rpc_impl! { event_bus {
             loop {
                 let items = tokio::select! { _ = c.cancelled() => return Err(STATUS_CANCELLED.into()), res = obs.next() => res? };
                 if items.is_empty() { return Ok(Packet::default()); }
-                for e in items { frame(c, self::ok_with(|out: &mut Request<stream::ObserverEvent>| { out.message.envelope = Some(bounded_envelope(out, &e)?); Ok(()) })?).await?; }
+                for e in items { frame(c, self::ok_with(|out: &mut Request<stream::ObserverEvent>| { out.message.envelope = Some(bounded_envelope(out, &e, c.options.encoding)?); Ok(()) })?).await?; }
             }
         }
         let cap = match r.message.session_byte_cap { 0 => 1024 * 1024, cap if (4096..=16 * 1024 * 1024).contains(&cap) => cap, _ => return Err(invalid("event conduit session_byte_cap must be 4096..=16777216")) };
@@ -1594,7 +1611,7 @@ rpc_impl! { extension_registry {
         ok_with(|out| {
             out.message.result = Some(w::BundleApiResult { status: res.status.into(), body: Some(json(out, &res.body)?), prepared_event_offers: vec![] });
             if !(200..300).contains(&res.status) { return Ok(()); }
-            if offered.len() > PAGE_ITEMS { return Err(err(STATUS_RESOURCE_EXHAUSTED, "too many prepared events")); }
+            if offered.len() > MAX_BATCH_WRITES { return Err(err(STATUS_RESOURCE_EXHAUSTED, "too many prepared events")); }
             for ev in offered {
                 let p::Event::Extension { bundle, session, .. } = &ev else { return Err(invalid("only extension events may be offered")); };
                 if bundle != target { return Err(err(STATUS_PERMISSION_DENIED, "peer offered an event outside its namespace")); }

@@ -1,5 +1,5 @@
 import { bundleExtension } from "./host";
-import { encodeFrame, JSONRPC_VERSION, MAX_FRAME_BYTES, parseFrame, VM_DEADLINE_MS, VM_STOPPED_ERROR_CODE, type JsonValue, type RpcEnvelope, type RpcId } from "./wire";
+import { encodeFrame, JSONRPC_VERSION, MAX_FRAME_BYTES, parseFrame, validateEnvelopeObject, VM_DEADLINE_MS, VM_STOPPED_ERROR_CODE, type JsonValue, type RpcEnvelope, type RpcId } from "./wire";
 import type { FromWorker, ToWorker } from "./worker";
 
 class JitThread {
@@ -35,7 +35,8 @@ async function serve(method: string, p: Params): Promise<JsonValue> {
   if (method === "host/unload") { const ext = field(p, "ext"); await loading.get(ext)?.catch(() => undefined); await unload(ext); return null; }
   if (method === "ext/call") {
     const ext = field(p, "ext"); await loading.get(ext); const jit = jits.get(ext); if (!jit && !loaded.has(ext)) throw new Error(`extension not loaded: ${ext}`);
-    const text = JSON.stringify(p.request ?? null), req = parseFrame(text); if (!req.ok || !("method" in req.frame)) throw new Error(`request required${req.ok ? "" : `: ${req.message}`}`);
+    const req = validateEnvelopeObject(p.request); if (!req.ok || !("method" in req.frame)) throw new Error(`request required${req.ok ? "" : `: ${req.message}`}`);
+    const text = JSON.stringify(p.request); if (Buffer.byteLength(text, "utf8") > MAX_FRAME_BYTES) throw new Error(`request required: frame exceeds ${MAX_FRAME_BYTES} bytes`);
     const id = req.frame.id, res = jit ? await jit.call(id, text) : (await ask((seq) => ({ type: "call", seq, ext, id, request: text }))).response, checked = parseFrame(res ?? "");
     if (!checked.ok || "method" in checked.frame) throw new Error(`invalid extension response: ${checked.ok ? "not a response" : checked.message}`);
     return { response: checked.frame as JsonValue };
@@ -44,14 +45,18 @@ async function serve(method: string, p: Params): Promise<JsonValue> {
 }
 const dec = new TextDecoder(); let buf = "";
 for await (const chunk of Bun.stdin.stream()) {
-  buf += dec.decode(chunk, { stream: true });
-  for (let nl: number; (nl = buf.indexOf("\n")) >= 0; ) {
-    const line = buf.slice(0, nl).replace(/\r$/, ""); buf = buf.slice(nl + 1); if (!line) continue;
+  const next = dec.decode(chunk, { stream: true });
+  buf = buf ? buf + next : next;
+  let pos = 0;
+  for (let nl = buf.indexOf("\n", pos); nl >= 0; nl = buf.indexOf("\n", pos)) {
+    const end = nl > pos && buf.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const line = buf.slice(pos, end); pos = nl + 1; if (!line) continue;
     const parsed = parseFrame(line); if (!parsed.ok) { log(undefined, `host: dropped a frame: ${parsed.message}`); continue; }
     const f = parsed.frame;
     if (!("method" in f)) { if (f.id === null) continue; const t = asked.get(f.id); asked.delete(f.id); if (!t) continue; const r = "error" in f ? { error: f.error.message } : { value: f.result }; if (t.jit) t.jit.hostResult(t.call, r); else worker?.postMessage({ type: "hostResult", call: t.call, ...r } satisfies ToWorker); }
     else { const done = serve(f.method, typeof f.params === "object" && f.params !== null && !Array.isArray(f.params) ? f.params as Params : {}).then((result) => send({ jsonrpc: JSONRPC_VERSION, id: f.id, result }), (e: unknown) => send({ jsonrpc: JSONRPC_VERSION, id: f.id, error: { code: -32000, message: e instanceof Error ? e.message : String(e) } })); inflight.add(done); void done.finally(() => inflight.delete(done)); }
   }
+  buf = pos === 0 ? buf : pos >= buf.length ? "" : buf.slice(pos);
   if (buf.length > MAX_FRAME_BYTES) { log(undefined, `host: frame exceeds ${MAX_FRAME_BYTES} bytes`); process.exit(1); }
 }
 await Promise.all(inflight); process.exit(0);
