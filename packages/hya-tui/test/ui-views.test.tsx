@@ -113,6 +113,17 @@ describe("UI ListDetail views (all 7 views)", () => {
       expect(trusted(app)[id]).toBe(next)
       expect(extensionManager.list().find((e) => e.id === id)?.jit).toBe(next)
     }
+    await app.dispose()
+
+    // A trusted loaded extension can still be revoked even if its sole listing row reports `shadowed`.
+    app = await renderApp({ loadExtensions: true, preferences: { extensionTrusted: { [id]: true } }, seed: { bundles: [{ id, version: "1.0.0", scope: "user", state: "shadowed", enabled: true }], tuiExtensions: [builtinTuiCatalogEntry("basic-tui-components")], sessions: [session] } })
+    await app.waitFor(() => extensionManager.list().find((e) => e.id === id)?.jit === true, "trusted extension loaded")
+    await runCmd(app, "/bundles")
+    await app.waitForText(id)
+    await app.press("t")
+    await app.waitForText(`${id} untrusted: its TUI extension runs in the VM`)
+    expect(trusted(app)[id]).toBe(false)
+    expect(extensionManager.list().find((e) => e.id === id)?.jit).toBe(false)
   })
 
   test("Agents view (/agent): lists agents and highlights current session agent", async () => {

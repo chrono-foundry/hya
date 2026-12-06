@@ -54,6 +54,9 @@ const INSTALLED_ROWS: &str = "SELECT bundle_id, version, publisher, source_diges
 // cache hits never traverse the multi-megabyte overflow pages of the row.
 const LISTING_ROWS: &str = "SELECT ib.bundle_id, ib.version, ib.publisher, ib.prepared_digest, c.bundle_json FROM installed_bundle ib LEFT JOIN bundle_listing_cache c ON c.bundle_id = ib.bundle_id AND c.version = ib.version AND c.publisher = ib.publisher AND c.source_digest = ib.source_digest AND c.prepared_digest = ib.prepared_digest AND c.prepared_len = length(ib.prepared_bytes) AND c.host_version = ? AND typeof(c.bundle_json) = 'blob' ORDER BY ib.bundle_id COLLATE BINARY";
 const LISTING_MISS_ROW: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json FROM installed_bundle WHERE bundle_id = ?";
+// Unconditional upsert used inside `write_registry_record` right after writing
+// `installed_bundle` in the same transaction, avoiding a redundant BLOB compare.
+const UPSERT_LISTING: &str = "INSERT INTO bundle_listing_cache (bundle_id, version, publisher, source_digest, prepared_digest, prepared_len, host_version, bundle_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_len = excluded.prepared_len, host_version = excluded.host_version, bundle_json = excluded.bundle_json";
 // Writes only while the `installed_bundle` row still matches the snapshot the
 // metadata was decoded from, so a stale reader cannot cache over a newer row.
 const STORE_LISTING: &str = "INSERT INTO bundle_listing_cache (bundle_id, version, publisher, source_digest, prepared_digest, prepared_len, host_version, bundle_json) SELECT bundle_id, version, publisher, source_digest, prepared_digest, length(prepared_bytes), ?, ? FROM installed_bundle WHERE bundle_id = ? AND version = ? AND publisher = ? AND source_digest = ? AND prepared_digest = ? AND prepared_bytes = ? ON CONFLICT(bundle_id) DO UPDATE SET version = excluded.version, publisher = excluded.publisher, source_digest = excluded.source_digest, prepared_digest = excluded.prepared_digest, prepared_len = excluded.prepared_len, host_version = excluded.host_version, bundle_json = excluded.bundle_json";
@@ -2770,7 +2773,19 @@ async fn write_registry_record(
         .bind(r.signed_archive.as_deref())
         .execute(&mut **tx)
         .await?;
-    store_listing(tx, &r, &listing_json(bundle)?).await?;
+    let prepared_len = i64::try_from(r.prepared_bytes.len())
+        .map_err(|_| data_err("prepared bundle exceeds SQLite size range"))?;
+    sqlx::query(UPSERT_LISTING)
+        .bind(&r.bundle_id)
+        .bind(&r.version)
+        .bind(&r.publisher)
+        .bind(r.source_digest.as_slice())
+        .bind(&r.prepared_digest)
+        .bind(prepared_len)
+        .bind(crate::version::VERSION)
+        .bind(&listing_json(bundle)?)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 

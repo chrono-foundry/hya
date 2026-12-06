@@ -229,9 +229,8 @@ export function createViewsController({ store, client, directory, ui, refresh, o
       if (!"xet".includes(ch) || ch.length !== 1) return; const row = bRows().find((x) => x.key === v.selected); if (!row) { info("No bundle selected"); return }; const b = row.bundle
       if (ch === "x") { if (!b.removable) info(`${b.id} ships with hya and cannot be uninstalled; e disables it`); else r.set({ ...v, notice: undefined, popup: { kind: "uninstall", key: row.key, bundleId: b.id, project: b.scope === "project" } }) }
       else if (ch === "e") { const en = b.enabled !== true; runBundle(`${en ? "Enabling" : "Disabling"} ${b.id}`, `${b.id} ${en ? "enabled" : "disabled"}`, async (s) => { await client.setBundleEnabled(b.id, en, s); if (b.components?.tui) savePreferences({ extensionEnabled: { ...(loadPreferences(preferencesPath(process.env)).preferences.extensionEnabled ?? {}), [b.id]: en } }) }) }
-      // Trust follows the loaded extension catalog; `b` is display-only listing metadata.
-      else if (!row.ext) info(`${b.id} has no loaded TUI extension to trust`)
-      else { const tr = !row.ext.jit; runBundle(`${tr ? "Trusting" : "Untrusting"} ${b.id}`, tr ? `${b.id} trusted: its TUI extension runs on the JIT (no VM memory cap)` : `${b.id} untrusted: its TUI extension runs in the VM`, () => setExtensionTrust(b.id, tr, savePreferences)) }
+      // Trust follows the loaded extension catalog by bundle ID; `b` is display-only listing metadata.
+      else { const ext = extensionManager.list().find((e) => e.id === b.id); if (!ext) info(`${b.id} has no loaded TUI extension to trust`); else { const tr = !ext.jit; runBundle(`${tr ? "Trusting" : "Untrusting"} ${b.id}`, tr ? `${b.id} trusted: its TUI extension runs on the JIT (no VM memory cap)` : `${b.id} untrusted: its TUI extension runs in the VM`, () => setExtensionTrust(b.id, tr, savePreferences)) } }
     } else if (v.kind === "agents") {
       if (ch === "r") { act("Refreshing", () => client.listAgentModels(store.state.selected?.id), (val) => { store.set("agentModelRows", val); r.patch((c) => ({ ...settle(c), notice: { tone: "ok", text: "Refreshed" } })) }, { errPfx: "Refresh failed: " }); return }
       const row = store.state.agentModelRows.find((x) => x.agentId === v.selected); if (!row) { if (isEnter(k) || "mtc".includes(ch)) info("No agent selected"); return }
