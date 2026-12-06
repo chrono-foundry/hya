@@ -7,7 +7,63 @@ import { tuiVersion } from "../version"
 import { defined, isJson, type ExtensionContext, type ExtensionPermission, type JsonValue } from "./wire"
 
 export interface ExtensionStatusFeed { readonly server: string; readonly items: readonly { readonly label: string; readonly text: string; readonly priority: number }[] }
+type SessionMemberItem = NonNullable<NonNullable<ExtensionContext["sessions"]>["items"][number]["members"]>[number]
 const hostOf = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/$/, ""), todoStatuses: readonly string[] = ["pending", "in_progress", "blocked", "completed"]
+const memberCache = new WeakMap<Record<string, unknown>, { readonly sessionId: string; readonly members: readonly SessionMemberItem[] | undefined }>()
+const nonEmptyStr = (v: unknown): string | undefined => typeof v === "string" && v.trim() ? v.trim() : undefined
+
+export function sessionMembersFromExtensions(sessionId: string, extensions: Record<string, unknown> | undefined): readonly SessionMemberItem[] | undefined {
+  if (!extensions || typeof extensions !== "object" || Array.isArray(extensions)) return undefined
+  const cached = memberCache.get(extensions)
+  if (cached && cached.sessionId === sessionId) return cached.members
+  const byChild = new Map<string, SessionMemberItem>()
+  const upsert = (child: string | undefined, patch: { readonly handle?: string; readonly description?: string; readonly agent?: string }) => {
+    if (!child || child === sessionId) return
+    const prev = byChild.get(child)
+    if (!prev) {
+      byChild.set(child, defined({ child, handle: patch.handle, description: patch.description, agent: patch.agent }))
+      return
+    }
+    byChild.set(child, defined({
+      child,
+      handle: prev.handle || patch.handle,
+      description: prev.description || patch.description,
+      agent: prev.agent || patch.agent,
+    }))
+  }
+  for (const slice of Object.values(extensions)) {
+    if (!slice || typeof slice !== "object" || Array.isArray(slice)) continue
+    const st = slice as Record<string, unknown>
+    if (Array.isArray(st.members)) {
+      for (const raw of st.members) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue
+        const m = raw as Record<string, unknown>
+        upsert(nonEmptyStr(m.child) ?? nonEmptyStr(m.session) ?? nonEmptyStr(m.sessionId), {
+          handle: nonEmptyStr(m.handle),
+          description: nonEmptyStr(m.description),
+          agent: nonEmptyStr(m.subagent_type) ?? nonEmptyStr(m.agent),
+        })
+      }
+    }
+    for (const tableKey of ["roster", "archived"] as const) {
+      const table = st[tableKey]
+      if (!table || typeof table !== "object" || Array.isArray(table)) continue
+      for (const [handleKey, raw] of Object.entries(table as Record<string, unknown>)) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue
+        const e = raw as Record<string, unknown>
+        upsert(nonEmptyStr(e.session) ?? nonEmptyStr(e.sessionId) ?? nonEmptyStr(e.child), {
+          handle: nonEmptyStr(e.handle) ?? nonEmptyStr(handleKey),
+          description: nonEmptyStr(e.description) ?? nonEmptyStr(e.current_task),
+          agent: nonEmptyStr(e.agent_type) ?? nonEmptyStr(e.agent),
+        })
+      }
+    }
+  }
+  const result = byChild.size ? [...byChild.values()] : undefined
+  memberCache.set(extensions, { sessionId, members: result })
+  return result
+}
+
 export function extensionContext(state: AppState, terminal: { width: number; height: number }, feed: ExtensionStatusFeed, perms?: ReadonlySet<ExtensionPermission>): ExtensionContext {
   const want = (p: ExtensionPermission) => !perms || perms.has(p)
   const s = state.selected, proj = want("tui.workspace.read") ? state.projects.find((r) => r.id === state.activeProjectId) : undefined, dir = s?.workdir || proj?.roots[0] || ""
@@ -21,7 +77,8 @@ export function extensionContext(state: AppState, terminal: { width: number; hei
       selected: s?.id,
       items: sessionsInScope(state.sessions, state.activeProjectId, false).map((r) => {
         const ts = r.timeCreated ? Date.parse(r.timeCreated) : NaN
-        return defined({ id: r.id, title: r.title || undefined, agent: r.agent, temporary: r.kind === "SESSION_KIND_TEMPORARY", archived: r.archived === true, busy: r.busy === true, waiting: waitingIds ? waitingIds.has(r.id) : false, parent: r.parent || undefined, created: Number.isFinite(ts) ? ts : undefined })
+        const members = sessionMembersFromExtensions(r.id, r.id === s?.id ? (s.extensions ?? r.extensions) : r.extensions)
+        return defined({ id: r.id, title: r.title || undefined, agent: r.agent, temporary: r.kind === "SESSION_KIND_TEMPORARY", archived: r.archived === true, busy: r.busy === true, waiting: waitingIds ? waitingIds.has(r.id) : false, parent: r.parent || undefined, created: Number.isFinite(ts) ? ts : undefined, members })
       }),
     })
   }

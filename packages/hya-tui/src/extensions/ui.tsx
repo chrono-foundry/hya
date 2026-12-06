@@ -2,6 +2,7 @@ import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, Index, Match, onCleanup, Show, Switch, untrack, type JSX } from "solid-js"
 import { AppContext, useApp } from "../app/context"
+import type { TranscriptScroller } from "../app/controller"
 import type { SessionView } from "../app/sessionViews"
 import { Transcript } from "../components/Transcript"
 import { colors } from "../theme"
@@ -86,13 +87,13 @@ export function hooked(trees: HookTrees, base: () => JSX.Element): JSX.Element {
   const tree = (h: HookTree, slot?: () => JSX.Element) => <RenderTree node={h.node} host={{ ...(slot ? { slot } : {}), onAction: (a, p) => void extensionManager.action(h.extension, { kind: "renderer", id: h.renderer }, a, p) }} />
   let content = trees.replace ? () => tree(trees.replace!) : base; for (const d of trees.decorators) { const slot = content; content = () => tree(d, slot) }; return content()
 }
-export function EmbeddedTranscript(props: { node: TranscriptRenderNode }) {
+export function EmbeddedTranscript(props: { node: TranscriptRenderNode; scrollRef?: (el: ScrollBoxRenderable) => void; scroller?: (scroller: TranscriptScroller, mounted: boolean) => void }) {
   const app = useApp(), [view, setView] = createSignal<SessionView>(), isCur = () => app.store.state.selected?.id === props.node.sessionId, target = createMemo(() => !props.node.sessionId || isCur() ? undefined : JSON.stringify([app.store.state.serverUrl, app.store.state.selected?.id ?? "root", props.node.sessionId]))
   createEffect(() => { const k = target(); if (!k) { setView(undefined); return } const [srv, root, sid] = JSON.parse(k) as [string, string, string], next = untrack(() => app.controller.sessionViews.acquire(JSON.stringify([srv, root]), sid)); setView(next); onCleanup(next.release) })
-  return <Show when={!isCur()} fallback={<Transcript secondary />}><Show when={view()} keyed fallback={<text wrapMode="word" fg={colors.muted}>{`Loading transcript for ${props.node.sessionId}…`}</text>}>{(cur) => <AppContext.Provider value={{ ...app, store: cur.store, ui: {} }}><box width="100%" flexGrow={1} flexDirection="column"><Transcript secondary /></box></AppContext.Provider>}</Show></Show>
+  return <Show when={!isCur()} fallback={<Transcript secondary loadOlderMessages={app.controller.loadOlderMessages} {...(props.scrollRef ? { scrollRef: props.scrollRef } : {})} {...(props.scroller ? { scroller: props.scroller } : {})} />}><Show when={view()} keyed fallback={<text wrapMode="word" fg={colors.muted}>{`Loading transcript for ${props.node.sessionId}…`}</text>}>{(cur) => <AppContext.Provider value={{ ...app, store: cur.store, ui: {} }}><box width="100%" flexGrow={1} flexDirection="column"><Transcript secondary loadOlderMessages={cur.loadOlderMessages} {...(props.scrollRef ? { scrollRef: props.scrollRef } : {})} {...(props.scroller ? { scroller: props.scroller } : {})} /></box></AppContext.Provider>}</Show></Show>
 }
 function ExtensionSurface(props: { kind: "panel" | "pane"; keyId: string; instance?: string; view: () => SurfaceView; paddingX?: number; scrollRef?: (el: ScrollBoxRenderable) => void; transcript?: (n: TranscriptRenderNode) => JSX.Element }) {
-  const at = props.keyId.lastIndexOf("#"), [ext, id] = [props.keyId.slice(0, at), props.keyId.slice(at + 1)], host: TreeHost = { onAction: (a, pt) => void extensionManager.action(ext, { kind: props.kind, id, ...(props.instance ? { instance: props.instance } : {}) }, a, pt), transcript: props.transcript ?? ((n) => <EmbeddedTranscript node={n} />) }
+  const at = props.keyId.lastIndexOf("#"), [ext, id] = [props.keyId.slice(0, at), props.keyId.slice(at + 1)], host: TreeHost = { onAction: (a, pt) => void extensionManager.action(ext, { kind: props.kind, id, ...(props.instance ? { instance: props.instance } : {}) }, a, pt), transcript: props.transcript ?? ((n) => <EmbeddedTranscript node={n} {...(props.scrollRef ? { scrollRef: props.scrollRef } : {})} />) }
   const hasTr = createMemo(() => containsTranscript(props.view().node))
   return <Show when={!hasTr()} fallback={<box width="100%" height="100%" flexGrow={1} flexDirection="column" paddingX={props.paddingX ?? 1}><Show when={props.view().node}>{(n) => <RenderTree node={n()} host={host} />}</Show></box>}><scrollbox {...(props.scrollRef ? { ref: props.scrollRef } : {})} width="100%" flexGrow={1} paddingX={props.paddingX ?? 1}><Show when={props.view().node} fallback={<text wrapMode="word" fg={props.view().error ? colors.error : colors.muted}>{props.view().error ?? "Loading…"}</text>}>{(n) => <RenderTree node={n()} host={host} />}</Show></scrollbox></Show>
 }

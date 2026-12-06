@@ -116,12 +116,26 @@ function RichMarkdown(props: { text: string; streaming: boolean; tone?: "muted" 
     const wasStreaming = isStreaming
     isStreaming = streaming
     if (view.content !== text) {
-      if (!streaming && wasStreaming && text.includes("```")) view._parseState = null
-      ;(view as unknown as { _streaming: boolean })._streaming = streaming
-      view.content = text
+      // OpenTUI's parseMarkdownIncremental uses trailingUnstable=0 when !streaming, which treats
+      // the previous final token as frozen and lexes appended text (like a trailing ".") as a new
+      // block. Always clear _parseState on non-streaming updates so full-block lexing runs.
+      if (!streaming) view._parseState = null
+      if (!streaming && wasStreaming && text.includes("```")) {
+        ;(view as unknown as { _streaming: boolean })._streaming = false
+        ;(view as unknown as { _content: string })._content = text
+        view.clearCache()
+      } else {
+        ;(view as unknown as { _streaming: boolean })._streaming = streaming
+        view.content = text
+      }
     } else if (view.streaming !== streaming) {
-      if (!streaming && text.includes("```")) view._parseState = null
-      view.streaming = streaming
+      if (!streaming) view._parseState = null
+      if (!streaming && wasStreaming && text.includes("```")) {
+        ;(view as unknown as { _streaming: boolean })._streaming = false
+        view.clearCache()
+      } else {
+        view.streaming = streaming
+      }
     }
   })
   createEffect(on(themeName, () => { highlightCache.clear(); if (!view) return; view.syntaxStyle = markdownSyntaxStyle(); view.fg = base().fg; view.tableOptions = tableOptions(); view.clearCache() }, { defer: true }))
@@ -278,29 +292,38 @@ export function StartupBlock() {
   const lines = createMemo(() => { const s = store.state.structure.startup; return !s.enabled ? startupLines({ notices: store.state.startupNotices }, { ...s, sections: [] }, width()) : startupLines(startupInput(store.state, controller.registry.names()), s, width()) })
   return <Show when={lines().length > 0}><box ref={(el: BoxRenderable) => (box = el)} width="100%" flexDirection="column" flexShrink={0} paddingBottom={1} onSizeChange={() => { if (box && box.width > 0) setWidth(box.width) }}><For each={lines()}>{(l) => <text width="100%" wrapMode="word" fg={startupTone(l.tone)}><Show when={l.label && l.text.startsWith(l.label)} fallback={l.text}><span style={{ fg: colors.heading }}>{l.label}</span>{l.text.slice(l.label!.length)}</Show></text>}</For></box></Show>
 }
-export function Transcript(props: { secondary?: boolean; scroller?: (scroller: TranscriptScroller, mounted: boolean) => void } = {}) {
+export function Transcript(props: { secondary?: boolean; scroller?: (scroller: TranscriptScroller, mounted: boolean) => void; loadOlderMessages?: () => Promise<void> | void; scrollRef?: (el: ScrollBoxRenderable) => void } = {}) {
   const { store, controller, ui } = useApp(), renderer = useRenderer(), allViews = createMemo(() => transcriptViews(store.state)), empty = createMemo(() => mainContent(store.state))
   const [windowSize, setWindowSize] = createSignal(maxMountedMessagesWindow)
   const views = createMemo(() => { const all = allViews(), cap = windowSize(); return all.length <= cap ? all : all.slice(all.length - cap) })
   const hiddenMessages = createMemo(() => Math.max(0, allViews().length - views().length))
+  const canLoadOlder = () => store.state.hasOlderMessages && (!props.secondary || Boolean(props.loadOlderMessages))
+  const loadOlder = () => props.loadOlderMessages ? props.loadOlderMessages() : (!props.secondary ? controller.loadOlderMessages() : undefined)
   const [unseen, setUnseen] = createSignal(false), follow = new ScrollFollow(); let scroll: ScrollBoxRenderable | undefined
   const revealEarlier = () => {
     if (hiddenMessages() > 0) setWindowSize((n) => Math.min(allViews().length, n + maxMountedMessagesWindow))
-    else if (!props.secondary && store.state.hasOlderMessages) void controller.loadOlderMessages()
+    else if (canLoadOlder()) {
+      const sid = store.state.selected?.id, before = allViews().length
+      void Promise.resolve(loadOlder()).then(() => {
+        if (store.state.selected?.id !== sid) return
+        const added = allViews().length - before
+        if (added > 0) setWindowSize((n) => Math.max(n, Math.min(allViews().length, n + added)))
+      })
+    }
   }
   const scroller: TranscriptScroller = { page(dir) { if (!scroll) return; scroll.scrollBy(dir * pageStep(scroll.viewport.height)); if (dir < 0 && scroll.scrollTop <= 2) revealEarlier() }, top() { if (scroll) scroll.scrollTop = 0; revealEarlier() }, bottom() { if (scroll) scroll.scrollTop = scroll.scrollHeight } }
   if (!props.secondary) ui.transcript = scroller; props.scroller?.(scroller, true)
-  const onFrame = async () => { if (!scroll || scroll.isDestroyed) return; const st = follow.observe({ scrollTop: scroll.scrollTop, scrollHeight: scroll.scrollHeight, viewportHeight: scroll.viewport.height }); if (st.unseen !== unseen()) setUnseen(st.unseen); if (scroll.scrollHeight > scroll.viewport.height && scroll.scrollTop <= 2 && (hiddenMessages() > 0 || (!props.secondary && store.state.hasOlderMessages))) revealEarlier() }
+  const onFrame = async () => { if (!scroll || scroll.isDestroyed) return; const st = follow.observe({ scrollTop: scroll.scrollTop, scrollHeight: scroll.scrollHeight, viewportHeight: scroll.viewport.height }); if (st.unseen !== unseen()) setUnseen(st.unseen); if (scroll.scrollHeight > scroll.viewport.height && scroll.scrollTop <= 2 && (hiddenMessages() > 0 || canLoadOlder())) revealEarlier() }
   renderer.setFrameCallback(onFrame); onCleanup(() => { renderer.removeFrameCallback(onFrame); if (ui.transcript === scroller) ui.transcript = undefined; props.scroller?.(scroller, false) })
   createEffect(on(() => store.state.followTick, () => scroller.bottom(), { defer: true }))
   createEffect(on(createMemo(() => store.state.selected?.id), () => { follow.reset(); setUnseen(false); setWindowSize(maxMountedMessagesWindow); scroller.bottom() }, { defer: true }))
   return (
     <box width="100%" flexGrow={1} flexBasis={0} flexDirection="column" backgroundColor={colors.bg}>
       <Show when={!props.secondary && store.state.selected?.parent}><box width="100%" height={1} flexShrink={0} backgroundColor={colors.panel} paddingX={1}><text height={1} wrapMode="none"><span style={{ fg: colors.warning }}>Viewing child session</span><span style={{ fg: colors.muted }}> · Esc returns · read-only</span></text></box></Show>
-      <scrollbox ref={(el: ScrollBoxRenderable) => (scroll = el)} width="100%" flexGrow={1} stickyScroll stickyStart="bottom" paddingLeft={1} paddingRight={1} paddingTop={1} verticalScrollbarOptions={{ trackOptions: { backgroundColor: colors.bg, foregroundColor: colors.border } }}>
+      <scrollbox ref={(el: ScrollBoxRenderable) => { scroll = el; props.scrollRef?.(el) }} width="100%" flexGrow={1} stickyScroll stickyStart="bottom" paddingLeft={1} paddingRight={1} paddingTop={1} verticalScrollbarOptions={{ trackOptions: { backgroundColor: colors.bg, foregroundColor: colors.border } }}>
         <Show when={!props.secondary}><StartupBlock /></Show>
         <Show when={empty()}><text width="100%" fg={colors.muted}>{empty()}</text></Show>
-        <Show when={hiddenMessages() > 0 || (!props.secondary && store.state.hasOlderMessages)}><text width="100%" fg={colors.muted}>{hiddenMessages() > 0 ? `↑ Scroll up for ${hiddenMessages()} earlier message${hiddenMessages() === 1 ? "" : "s"}` : "↑ Scroll up for earlier messages"}</text></Show>
+        <Show when={hiddenMessages() > 0 || canLoadOlder()}><text width="100%" fg={colors.muted}>{hiddenMessages() > 0 ? `↑ Scroll up for ${hiddenMessages()} earlier message${hiddenMessages() === 1 ? "" : "s"}` : "↑ Scroll up for earlier messages"}</text></Show>
         <KeyedFor each={views()}>{(view, index) => <MessageItem view={view()} gap={index() > 0 && !sameRun(views()[index() - 1]!, view())} footer={!views()[index() + 1] || !sameRun(view(), views()[index() + 1]!)} />}</KeyedFor>
       </scrollbox>
       <Show when={unseen()}><box position="absolute" bottom={0} right={2} height={1} backgroundColor={colors.panel} paddingX={1}><text fg={colors.muted} wrapMode="none">↓ New messages below · End jumps</text></box></Show>

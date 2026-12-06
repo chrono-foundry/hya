@@ -34,19 +34,43 @@ export function createSessionKeeper({ client }: { client: { getSession(id: strin
   return { rootOf, created: (id: string) => { fresh.add(id) }, used: (id: string) => { fresh.delete(id) }, isFresh: (id: string) => fresh.has(id), async leave(id: string, mode: ExitMode): Promise<LeaveOutcome> { if (fresh.has(id)) return "unused"; if (mode !== "archive") return "kept"; try { const s = await client.getSession(id); if (s.ephemeral) return "unused"; await client.archiveSession(await rootOf(s)); return "archived" } catch { return "kept" } } }
 }
 
-export interface SessionView { store: AppStore; release(): void }
-interface Watch { store: AppStore; refs: number; abort: AbortController; dispose(): void }
+export interface SessionView { store: AppStore; loadOlderMessages(): Promise<void>; release(): void }
+interface Watch { store: AppStore; refs: number; abort: AbortController; dispose(): void; loadOlderMessages(): Promise<void> }
 export class SessionViews {
   private watches = new Map<string, Watch>()
   constructor(private client: Pick<HyaClient, "request" | "listMessages" | "listEventsSince" | "streamSession"> & Partial<Pick<HyaClient, "listMessagesTail">>) {}
   acquire(scope: string, id: string): SessionView {
     const key = JSON.stringify([scope, id]); let w = this.watches.get(key)
-    if (!w) { let dispose = () => {}; const store = createRoot((c) => { dispose = c; return createAppStore() }); store.set("connected", false); store.set("status", "Loading subagent transcript…"); w = { store, refs: 0, abort: new AbortController(), dispose }; this.watches.set(key, w); void this.run(w, id) }
+    if (!w) {
+      let dispose = () => {}
+      const store = createRoot((c) => { dispose = c; return createAppStore() })
+      store.set("connected", false); store.set("status", "Loading subagent transcript…")
+      const abort = new AbortController()
+      let olderLoading = false, readEpoch = 0
+      const loadOlderMessages = async () => {
+        const sel = store.state.selected, cur = store.state.olderMessagesCursor
+        if (abort.signal.aborted || !sel || sel.id !== id || !store.state.hasOlderMessages || !cur || olderLoading || typeof this.client.listMessagesTail !== "function") return
+        olderLoading = true
+        try {
+          const p = await this.client.listMessagesTail(id, { before: cur, limit: 50 })
+          if (abort.signal.aborted || store.state.selected?.id !== id) return
+          readEpoch++
+          store.prependMessages(id, p.messages, { hasOlder: p.hasMore, olderCursor: p.nextCursor })
+        } catch {} finally { olderLoading = false }
+      }
+      w = { store, refs: 0, abort, dispose, loadOlderMessages }
+      this.watches.set(key, w)
+      void this.run(w, id, () => ++readEpoch, () => readEpoch)
+    }
     w.refs++; const cur = w; let released = false
-    return { store: cur.store, release: () => { if (released) return; released = true; if (--cur.refs === 0) { cur.abort.abort(); cur.dispose(); if (this.watches.get(key) === cur) this.watches.delete(key) } } }
+    return {
+      store: cur.store,
+      loadOlderMessages: cur.loadOlderMessages,
+      release: () => { if (released) return; released = true; if (--cur.refs === 0) { cur.abort.abort(); cur.dispose(); if (this.watches.get(key) === cur) this.watches.delete(key) } },
+    }
   }
   dispose() { for (const w of this.watches.values()) { w.abort.abort(); w.dispose() }; this.watches.clear() }
-  private async run({ store, abort }: Watch, id: string) {
+  private async run({ store, abort }: Watch, id: string, nextEpoch: () => number, currentEpoch: () => number) {
     let refresh: ReturnType<typeof setTimeout> | undefined, flush: ReturnType<typeof setTimeout> | undefined, reading = false, again = false
     const alive = () => !abort.signal.aborted
     const read = async () => {
@@ -54,6 +78,7 @@ export class SessionViews {
       try {
         do {
           again = false
+          const ticket = nextEpoch()
           const [session, msgRes] = await Promise.all([
             this.client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(id)}`),
             typeof this.client.listMessagesTail === "function"
@@ -62,7 +87,9 @@ export class SessionViews {
           ])
           if (!alive()) return
           store.set("selected", session)
-          store.setMessages(id, msgRes.messages, { hasOlder: msgRes.hasMore, olderCursor: msgRes.nextCursor })
+          if (ticket === currentEpoch()) {
+            store.setMessages(id, msgRes.messages, { hasOlder: msgRes.hasMore, olderCursor: msgRes.nextCursor })
+          }
           store.set("status", "")
         } while (again && alive())
       } finally { reading = false }
@@ -276,7 +303,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
           sessionDirty = false
           const sel = store.state.selected; if (!sel) return
           const row = await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sel.id)}`)
-          if (store.state.selected?.id === row.id) store.set("selected", sessionRow(store.state.selected, row))
+          if (store.state.selected?.id === row.id) store.syncSession(row)
         } while (sessionDirty && !closing)
       } finally { sessionInFlight = undefined }
     })()

@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
+import { createConnection } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
-  maxUploadBytes, maxUploadsPerConnection, parseArgs, sanitizeUploadName,
-  startHost, uploadRoot, UploadStore, type Host,
+  maxUploadBytes, maxUploadsPerConnection, parseArgs, PtyOutputQueue, sanitizeUploadName,
+  startHost, uploadRoot, UploadStore, type Host, type OutputSocket,
 } from "../src/main"
 import {
   createNotificationDeduper, decodeClientFrame, decodeServerFrame, encodeClientFrame,
@@ -240,6 +242,123 @@ describe("hya-tui-web protocol, host, uploads, and CLI", () => {
     await host.stop()
     host = undefined
     expect(alive()).toBe(false)
+  })
+
+  test("PtyOutputQueue enforces pending byte cap, flushes in bounded slices, and closes saturated slow clients", () => {
+    const sentSlices: Uint8Array[] = []
+    let buffered = 0
+    let closedWith: { code?: number; reason?: string } | undefined
+    let overflows = 0
+    const socket: OutputSocket = {
+      get readyState() { return closedWith ? WebSocket.CLOSED : WebSocket.OPEN },
+      getBufferedAmount: () => buffered,
+      send(frame) {
+        const parsed = decodeServerFrame(String(frame))
+        if (parsed && "output" in parsed) sentSlices.push(parsed.output)
+        return String(frame).length
+      },
+      close(code, reason) { closedWith = { code, reason } },
+    }
+
+    const q = new PtyOutputQueue(socket, {
+      maxPendingBytes: 16 * 1024,
+      maxSliceBytes: 4 * 1024,
+      backpressureBytes: 8 * 1024,
+      batchMs: 50,
+      onOverflow: () => { overflows += 1 },
+    })
+
+    // 1. Backpressure defers flushing while staying under maxPendingBytes, then drain() flushes in <= 4 KiB slices.
+    buffered = 16 * 1024
+    const input = new Uint8Array(10 * 1024)
+    for (let i = 0; i < input.length; i++) input[i] = i & 0xff
+    expect(q.enqueue(input.subarray(0, 5 * 1024))).toBe(true)
+    expect(q.enqueue(input.subarray(5 * 1024))).toBe(true)
+    expect(sentSlices.length).toBe(0)
+    expect(q.pendingBytes).toBe(10 * 1024)
+
+    buffered = 0
+    q.drain()
+    expect(q.pendingBytes).toBe(0)
+    expect(sentSlices.length).toBe(3)
+    expect(sentSlices.every((s) => s.byteLength <= 4 * 1024)).toBe(true)
+    const reassembled = Buffer.concat(sentSlices)
+    expect(reassembled.equals(Buffer.from(input))).toBe(true)
+    expect(closedWith).toBeUndefined()
+
+    // 2. Sustained backpressure past maxPendingBytes closes slow client, frees queue, and invokes onOverflow.
+    buffered = 16 * 1024
+    expect(q.enqueue(new Uint8Array(8 * 1024))).toBe(true)
+    expect(q.enqueue(new Uint8Array(8 * 1024))).toBe(true)
+    expect(q.pendingBytes).toBe(16 * 1024)
+    expect(q.enqueue(new Uint8Array(1))).toBe(false)
+    expect(q.isClosed).toBe(true)
+    expect(q.pendingBytes).toBe(0)
+    expect(overflows).toBe(1)
+    expect(closedWith?.code).toBe(1008)
+    expect(q.enqueue(new Uint8Array(16))).toBe(false)
+  })
+
+  test("host closes slow WebSocket client and terminates PTY when output queue saturates", async () => {
+    const pidFile = join(tmpdir(), `hya-slow-pty-${Date.now()}-${Math.random().toString(16).slice(2)}.pid`)
+    host = startHost({
+      command: ["sh", "-c", `echo $$ > "${pidFile}"; exec yes "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`],
+      port: 0,
+      wsBackpressureBytes: 16 * 1024,
+      maxPendingOutputBytes: 64 * 1024,
+      maxFlushSliceBytes: 16 * 1024,
+    })
+    const url = new URL(host.url)
+    const key = Buffer.from("0123456789abcdef").toString("base64")
+    const expectedAccept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64")
+
+    const sock = createConnection({ host: url.hostname, port: Number(url.port) })
+    let closed = false
+    let pid = 0
+    try {
+      await new Promise<void>((resolveConn, rejectConn) => {
+        let headerBuf = ""
+        const onData = (chunk: Buffer) => {
+          headerBuf += chunk.toString("latin1")
+          if (!headerBuf.includes("\r\n\r\n")) return
+          sock.off("data", onData)
+          if (!headerBuf.includes("101") || !headerBuf.includes(expectedAccept)) {
+            rejectConn(new Error(`unexpected handshake: ${headerBuf}`))
+            return
+          }
+          // Stop reading from the TCP socket so server send buffer + output queue saturate.
+          sock.pause()
+          resolveConn()
+        }
+        sock.on("data", onData)
+        sock.once("error", rejectConn)
+        sock.write(
+          `GET /pty?cols=80&rows=24 HTTP/1.1\r\n` +
+          `Host: ${url.host}\r\n` +
+          `Upgrade: websocket\r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n\r\n`,
+        )
+      })
+      sock.on("close", () => { closed = true })
+      sock.on("end", () => { closed = true })
+
+      await until(() => existsSync(pidFile) && Number(readFileSync(pidFile, "utf8").trim()) > 0, 5000)
+      pid = Number(readFileSync(pidFile, "utf8").trim())
+
+      const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+      // Server must kill the PTY once pending output exceeds maxPendingOutputBytes instead of buffering unboundedly.
+      await until(() => !alive(), 10_000)
+      expect(alive()).toBe(false)
+      // Resuming the paused socket observes the server-initiated close.
+      sock.resume()
+      await until(() => closed, 5000)
+      expect(closed).toBe(true)
+    } finally {
+      sock.destroy()
+      rmSync(pidFile, { force: true })
+    }
   })
 
   test("self-contained: no src/ or web/ file imports outside packages/hya-tui-web", () => {
