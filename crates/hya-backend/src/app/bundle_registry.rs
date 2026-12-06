@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -43,12 +45,7 @@ const BUNDLE_MIGRATIONS: crate::store::EmbeddedMigrations = &[
 ];
 
 const INSTALLED_ROWS: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive FROM installed_bundle ORDER BY bundle_id COLLATE BINARY";
-const INSTALLED_ROW_BY_ID: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, signed_archive FROM installed_bundle WHERE bundle_id = ?";
-const INSTALLED_ROW_NO_ARCHIVE_BY_ID: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, length(signed_archive) AS archive_len FROM installed_bundle WHERE bundle_id = ?";
-const SNAPSHOT_ROWS: &str = "SELECT ib.bundle_id, ib.version, ib.publisher, ib.source_digest, ib.prepared_digest, ib.prepared_bytes, ib.installed_at, ib.trust_tier, ib.archive_sha256, ib.sigstore_bundle_json, length(ib.prepared_bytes) AS prepared_len, c.version AS cache_version, c.publisher AS cache_publisher, c.source_digest AS cache_source_digest, c.prepared_digest AS cache_prepared_digest, c.prepared_len AS cache_prepared_len, c.format_version AS cache_format_version FROM installed_bundle ib LEFT JOIN bundle_fast_cache c ON c.bundle_id = ib.bundle_id ORDER BY ib.bundle_id COLLATE BINARY";
-const FAST_CATALOG_ROWS: &str = "SELECT ib.bundle_id, ib.version, ib.publisher, ib.source_digest, ib.prepared_digest, length(ib.prepared_bytes) AS prepared_len, length(ib.signed_archive) AS archive_len, c.version AS cache_version, c.publisher AS cache_publisher, c.source_digest AS cache_source_digest, c.prepared_digest AS cache_prepared_digest, c.prepared_len AS cache_prepared_len, c.archive_len AS cache_archive_len, c.claimed_trust_tier AS cache_claimed_trust_tier, c.verified_trust_tier AS cache_verified_trust_tier, c.archive_sha256 AS cache_archive_sha256, c.policy_digest AS cache_policy_digest, c.root_digest AS cache_root_digest, c.format_version AS cache_format_version, c.manifest_bytes AS cache_manifest_bytes, c.native_sha256 AS cache_native_sha256, c.native_size AS cache_native_size, c.native_mtime_secs AS cache_native_mtime_secs, c.native_mtime_nanos AS cache_native_mtime_nanos, c.native_ino AS cache_native_ino FROM installed_bundle ib LEFT JOIN bundle_fast_cache c ON c.bundle_id = ib.bundle_id ORDER BY ib.bundle_id COLLATE BINARY";
-const FAST_CLI_ROWS: &str = "SELECT ib.bundle_id, ib.version, ib.publisher, ib.source_digest, ib.prepared_digest, length(ib.prepared_bytes) AS prepared_len, length(ib.signed_archive) AS archive_len, c.version AS cache_version, c.publisher AS cache_publisher, c.source_digest AS cache_source_digest, c.prepared_digest AS cache_prepared_digest, c.prepared_len AS cache_prepared_len, c.archive_len AS cache_archive_len, c.claimed_trust_tier AS cache_claimed_trust_tier, c.verified_trust_tier AS cache_verified_trust_tier, c.archive_sha256 AS cache_archive_sha256, c.policy_digest AS cache_policy_digest, c.root_digest AS cache_root_digest, c.format_version AS cache_format_version, c.cli_json AS cache_cli_json, c.requires_json AS cache_requires_json, c.overrides AS cache_overrides FROM installed_bundle ib LEFT JOIN bundle_fast_cache c ON c.bundle_id = ib.bundle_id ORDER BY ib.bundle_id COLLATE BINARY";
-const PLAN_STATE_ROWS: &str = "SELECT ib.bundle_id, ib.version, ib.publisher, ib.source_digest, ib.prepared_digest, length(ib.prepared_bytes) AS prepared_len, length(ib.signed_archive) AS archive_len, c.version AS cache_version, c.publisher AS cache_publisher, c.source_digest AS cache_source_digest, c.prepared_digest AS cache_prepared_digest, c.prepared_len AS cache_prepared_len, c.archive_len AS cache_archive_len, c.claimed_trust_tier AS cache_claimed_trust_tier, c.archive_sha256 AS cache_archive_sha256, c.sigstore_sha256 AS cache_sigstore_sha256, c.format_version AS cache_format_version, c.manifest_bytes AS cache_manifest_bytes FROM installed_bundle ib LEFT JOIN bundle_fast_cache c ON c.bundle_id = ib.bundle_id ORDER BY ib.bundle_id COLLATE BINARY";
+const PLAN_STATE_ROWS: &str = "SELECT bundle_id, version, publisher, source_digest, prepared_digest, prepared_bytes, installed_at, trust_tier, archive_sha256, sigstore_bundle_json, length(signed_archive) AS archive_len FROM installed_bundle ORDER BY bundle_id COLLATE BINARY";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NamespaceInstallPolicy {
@@ -133,15 +130,17 @@ macro_rules! reg_structs {
     };
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 enum ProvenanceArchive {
     Inline(Vec<u8>),
-    Externalized { dir: PathBuf, len: usize },
+    Staged {
+        file: Arc<tempfile::NamedTempFile>,
+        len: usize,
+    },
 }
 
 reg_structs! {
     #[derive(Clone, Eq, PartialEq)] pub struct BundleInstallPlan { pub action: BundleInstallAction, pub displaced: Vec<String> }
-    #[derive(Clone)] pub struct BundleRegistry { pool: sqlx::SqlitePool, native_cache_dir: PathBuf, archive_cache_dir: Option<PathBuf> }
     #[derive(Clone, Eq, PartialEq)] pub struct BundleRegistrySnapshot { pub generation: u64, pub bundles: Vec<BundleRegistryRecord>, pub unreadable: Vec<UnreadableBundleRegistryRecord> }
     #[derive(Clone, Eq, PartialEq)] pub struct UnreadableBundleRegistryRecord { pub bundle_id: String, pub version: String, pub publisher: String, pub error: String }
     #[derive(Clone, Eq, PartialEq)] pub struct BundleRegistryRecord {
@@ -149,14 +148,14 @@ reg_structs! {
         pub trust_tier: TrustTier, pub archive_sha256: Option<[u8; 32]>, pub sigstore_bundle_json: Option<String>,
         signed_archive: Option<Vec<u8>>, pub prepared_digest: String, pub prepared_bytes: Vec<u8>, pub installed_at: i64,
     }
-    #[derive(Clone, Eq, PartialEq)] pub(crate) struct BundleInstallProvenance {
+    #[derive(Clone)] pub struct BundleInstallProvenance {
         archive: ProvenanceArchive, archive_sha256: [u8; 32], sigstore_bundle_json: String,
-        trust_tier: TrustTier, root_digest: [u8; 32], verified_prepared_digest: Option<String>,
+        trust_tier: TrustTier, verified_prepared_digest: Option<String>,
     }
     pub struct LoadedBundleRegistrySnapshot { pub generation: u64, pub bundles: Vec<LoadedBundleRegistryRecord>, pub unreadable: Vec<UnreadableBundleRegistryRecord> }
     pub struct LoadedBundleRegistryRecord { pub record: BundleRegistryRecord, pub trust_tier: TrustTier, pub prepared: PreparedCatalog }
     #[derive(Clone, Eq, PartialEq)] pub struct BundleInstallCandidate { pub source_digest: [u8; 32], pub prepared_digest: String, pub prepared_bytes: Vec<u8>, pub installed_at: i64 }
-    #[derive(Clone)] pub(crate) struct VerifiedInstallCandidate {
+    #[derive(Clone)] pub struct VerifiedInstallCandidate {
         pub(crate) candidate: BundleInstallCandidate,
         stripped_bundle: Bundle,
         pre_extracted_native: Option<(PathBuf, ExtractedNativeMeta)>,
@@ -165,9 +164,18 @@ reg_structs! {
     #[derive(Clone, Eq, PartialEq)] pub(crate) struct InstalledBundleSummary {
         pub(crate) bundle_id: String, pub(crate) version: String, pub(crate) publisher: String,
         pub(crate) source_digest: [u8; 32], pub(crate) prepared_digest: String,
-        pub(crate) trust_tier: TrustTier, pub(crate) archive_sha256: Option<[u8; 32]>,
+        pub(crate) trust_tier: TrustTier, pub requires_official_replacement: bool, pub(crate) archive_sha256: Option<[u8; 32]>,
         pub(crate) native_abi_major: Option<u32>, pub(crate) bundle: Bundle,
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct BundleRegistry {
+    pool: sqlx::SqlitePool,
+    native_cache_dir: PathBuf,
+    archive_cache_dir: Option<PathBuf>,
+    #[cfg(test)]
+    trusted_root_dir: Option<PathBuf>,
 }
 
 pub(crate) struct StagedNativeAbi {
@@ -179,10 +187,10 @@ pub(crate) struct StagedNativeAbi {
 pub(crate) struct NativeAbiRollback {
     generation: u64,
     previous: Vec<BundleRegistryRecord>,
+    _archive_lock: Option<File>,
 }
 
 struct ValidatedInstallItem {
-    full_bundle: Option<Bundle>,
     stripped: Bundle,
     pre_extracted_native: Option<(PathBuf, ExtractedNativeMeta)>,
     cand: BundleInstallCandidate,
@@ -198,57 +206,17 @@ struct ExtractedNativeMeta {
     ino: i64,
 }
 
-#[derive(Clone, Debug)]
-struct FastCacheEntry {
-    bundle_id: String,
-    version: String,
-    publisher: String,
-    source_digest: [u8; 32],
-    prepared_digest: String,
-    prepared_len: i64,
-    archive_len: Option<i64>,
-    claimed_trust_tier: TrustTier,
-    verified_trust_tier: TrustTier,
-    archive_sha256: Option<[u8; 32]>,
-    sigstore_sha256: Option<[u8; 32]>,
-    policy_digest: Option<[u8; 32]>,
-    root_digest: Option<[u8; 32]>,
-    format_version: i64,
-    manifest_bytes: Vec<u8>,
-    cli_json: Vec<u8>,
-    requires_json: Vec<u8>,
-    overrides: Option<String>,
-    native: Option<ExtractedNativeMeta>,
-}
-
-enum VerifiedRowOutcome {
-    Readable {
-        bundle_id: String,
-        catalog: PreparedCatalog,
-        source_digest: [u8; 32],
-        verified_tier: TrustTier,
-        archive_sha256: Option<[u8; 32]>,
-        cache_entry: Option<Box<FastCacheEntry>>,
-    },
-    Unreadable(UnreadableBundleRegistryRecord),
-}
-
 struct PlanStateRow {
-    bundle_id: String,
-    #[allow(dead_code)]
-    version: String,
-    #[allow(dead_code)]
-    publisher: String,
     source_digest: [u8; 32],
     prepared_digest: String,
-    prepared_len: i64,
     archive_len: Option<i64>,
     trust_tier: TrustTier,
     archive_sha256: Option<[u8; 32]>,
-    sigstore_sha256: Option<[u8; 32]>,
+    sigstore_bundle_json: Option<String>,
     bundle: Bundle,
 }
 
+#[derive(Default)]
 struct LightweightPlanState {
     generation: u64,
     bundles: BTreeMap<String, PlanStateRow>,
@@ -263,26 +231,28 @@ pub(crate) const fn trust_tier_label(t: TrustTier) -> &'static str {
     }
 }
 
-fn parse_trust_tier_label(label: &str) -> Option<TrustTier> {
-    match label {
-        "official" => Some(TrustTier::Official),
-        "verified" => Some(TrustTier::Verified),
-        "local" => Some(TrustTier::Local),
-        _ => None,
-    }
-}
-
 impl BundleRegistryRecord {
     #[allow(dead_code)]
     pub(crate) fn verify_stored_trust(&self, v: &BundleVerifier, p: &OfficialPolicy) -> TrustTier {
         self.verify_stored_trust_in(None, v, p)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn verify_stored_trust_in(
         &self,
         archive_cache_dir: Option<&Path>,
         v: &BundleVerifier,
         p: &OfficialPolicy,
+    ) -> TrustTier {
+        self.verify_archive_in(archive_cache_dir, |digest, sig| {
+            v.verify_artifact_bundle(digest, sig, p).is_ok()
+        })
+    }
+
+    fn verify_archive_in(
+        &self,
+        archive_cache_dir: Option<&Path>,
+        verify_signature: impl FnOnce([u8; 32], &str) -> bool,
     ) -> TrustTier {
         if self.trust_tier != TrustTier::Official {
             return self.trust_tier;
@@ -295,6 +265,11 @@ impl BundleRegistryRecord {
             return TrustTier::Local;
         }
         let arch: Cow<'_, [u8]> = if let Some(inline) = self.signed_archive.as_deref() {
+            if inline.len() > crate::bundle::PUBLIC_PACKAGE_MAX_BYTES
+                || Sha256::digest(inline)[..] != dig
+            {
+                return TrustTier::Local;
+            }
             Cow::Borrowed(inline)
         } else if let Some(dir) = archive_cache_dir {
             match load_signed_archive(dir, &dig) {
@@ -304,9 +279,7 @@ impl BundleRegistryRecord {
         } else {
             return TrustTier::Local;
         };
-        if arch.len() <= crate::bundle::PUBLIC_PACKAGE_MAX_BYTES
-            && dig == <[u8; 32]>::from(Sha256::digest(&arch))
-            && v.verify_artifact_bundle(dig, sig, p).is_ok()
+        if verify_signature(dig, sig)
             && inspect_public_package_prepared_only(&arch)
                 .is_ok_and(|p| p.bytes() == self.prepared_bytes)
         {
@@ -343,14 +316,13 @@ impl BundleInstallProvenance {
         if let Some(expected) = expected_sha256 {
             anyhow::ensure!(sha == expected, "archive SHA-256 mismatch");
         }
-        let (verifier, root_digest) = cached_bundle_verifier()?;
+        let (verifier, _) = cached_bundle_verifier()?;
         verifier.verify_artifact_bundle(sha, &sig, &OfficialPolicy::hya_official_bundles())?;
         Ok(Self {
             archive: ProvenanceArchive::Inline(archive),
             archive_sha256: sha,
             sigstore_bundle_json: sig,
             trust_tier: TrustTier::Official,
-            root_digest,
             verified_prepared_digest: None,
         })
     }
@@ -374,47 +346,39 @@ impl BundleInstallProvenance {
     pub(crate) fn archive_bytes(&self) -> Option<&[u8]> {
         match &self.archive {
             ProvenanceArchive::Inline(bytes) => Some(bytes),
-            ProvenanceArchive::Externalized { .. } => None,
+            ProvenanceArchive::Staged { .. } => None,
         }
     }
 
     pub(crate) fn archive_len(&self) -> usize {
         match &self.archive {
             ProvenanceArchive::Inline(bytes) => bytes.len(),
-            ProvenanceArchive::Externalized { len, .. } => *len,
+            ProvenanceArchive::Staged { len, .. } => *len,
         }
     }
 
-    /// Writes the verified signed archive content-addressed to `dir/<sha256>.hyabundle` and drops
-    /// the in-memory `Vec<u8>` immediately so multi-bundle installs stay within bounded peak RSS.
+    /// Stages verified bytes on disk to bound batch memory. Commit publishes the archive
+    /// under its digest while holding the lock that excludes reclamation.
     pub(crate) fn externalize_into(&mut self, dir: &Path) -> bool {
-        match &self.archive {
-            ProvenanceArchive::Externalized { dir: existing, len }
-                if existing == dir
-                    && verify_external_archive_len(dir, &self.archive_sha256, *len) =>
-            {
+        let bytes = match &self.archive {
+            ProvenanceArchive::Inline(bytes) => bytes,
+            ProvenanceArchive::Staged { file, .. } => return file.path().parent() == Some(dir),
+        };
+        match write_archive_temp(dir, bytes) {
+            Ok(file) => {
+                self.archive = ProvenanceArchive::Staged {
+                    file: Arc::new(file),
+                    len: bytes.len(),
+                };
                 true
             }
-            ProvenanceArchive::Externalized { .. } => false,
-            ProvenanceArchive::Inline(bytes) => {
-                match store_signed_archive(dir, &self.archive_sha256, bytes) {
-                    Ok(()) => {
-                        let len = bytes.len();
-                        self.archive = ProvenanceArchive::Externalized {
-                            dir: dir.to_path_buf(),
-                            len,
-                        };
-                        true
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            dir = %dir.display(),
-                            error = %error,
-                            "failed to pre-externalize signed archive; keeping in memory until commit"
-                        );
-                        false
-                    }
-                }
+            Err(error) => {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    %error,
+                    "failed to stage signed archive; keeping in memory until commit"
+                );
+                false
             }
         }
     }
@@ -423,29 +387,17 @@ impl BundleInstallProvenance {
         self,
         archive_cache_dir: Option<&Path>,
     ) -> Result<Option<Vec<u8>>, String> {
-        match self.archive {
-            ProvenanceArchive::Inline(bytes) => Ok(externalize_or_keep_archive(
-                archive_cache_dir,
-                &self.archive_sha256,
-                bytes,
-            )),
-            ProvenanceArchive::Externalized { dir, len } => {
-                if archive_cache_dir == Some(dir.as_path())
-                    && verify_external_archive_len(&dir, &self.archive_sha256, len)
-                {
-                    return Ok(None);
-                }
-                let bytes = load_signed_archive(&dir, &self.archive_sha256)?;
-                if bytes.len() != len || Sha256::digest(&bytes)[..] != self.archive_sha256 {
-                    return Err("pre-externalized signed archive changed before commit".into());
-                }
-                Ok(externalize_or_keep_archive(
-                    archive_cache_dir,
-                    &self.archive_sha256,
-                    bytes,
-                ))
+        let bytes = match self.archive {
+            ProvenanceArchive::Inline(bytes) => bytes,
+            ProvenanceArchive::Staged { file, .. } => {
+                load_archive(file.path(), &self.archive_sha256)?
             }
-        }
+        };
+        Ok(externalize_or_keep_archive(
+            archive_cache_dir,
+            &self.archive_sha256,
+            bytes,
+        ))
     }
 
     pub(crate) fn archive_sha256(&self) -> [u8; 32] {
@@ -555,7 +507,7 @@ impl BundleRegistry {
         let opts = SqliteConnectOptions::from_str(&format!("sqlite://{path}"))?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
+            .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true)
             .busy_timeout(Duration::ZERO);
         let pool = SqlitePoolOptions::new()
@@ -577,6 +529,8 @@ impl BundleRegistry {
             pool,
             native_cache_dir,
             archive_cache_dir,
+            #[cfg(test)]
+            trusted_root_dir: None,
         })
     }
     pub async fn cached_native_descriptors(
@@ -667,111 +621,45 @@ impl BundleRegistry {
     pub(crate) async fn installed_summaries(
         &self,
     ) -> Result<(u64, BTreeMap<String, InstalledBundleSummary>), BundleRegistryError> {
-        let mut tx = self.pool.begin().await?;
-        let generation = Self::generation_in(&mut tx).await?;
-        let policy = OfficialPolicy::hya_official_bundles();
-        let policy_digest = policy.digest();
-        let current_root_digest = bundle_trusted_root_digest().ok();
-        let rows = sqlx::query(FAST_CATALOG_ROWS).fetch_all(&mut *tx).await?;
-
-        let mut summaries = BTreeMap::new();
-        let mut missed_ids = Vec::new();
-        for row in rows {
-            let bundle_id: String = row.try_get("bundle_id")?;
-            if let Some(summary) = try_decode_fast_summary_row(
-                &row,
-                &bundle_id,
-                self.archive_cache_dir.as_deref(),
-                &policy_digest,
-                current_root_digest.as_ref(),
-            )? {
-                summaries.insert(bundle_id, summary);
-            } else {
-                missed_ids.push(bundle_id);
-            }
-        }
-
-        let mut missed_records = Vec::with_capacity(missed_ids.len());
-        for bundle_id in &missed_ids {
-            if let Some(row) = sqlx::query(INSTALLED_ROW_BY_ID)
-                .bind(bundle_id)
-                .fetch_optional(&mut *tx)
-                .await?
-            {
-                missed_records.push(record_from_row(&row)?);
-            }
-        }
-        tx.commit().await?;
-
-        if missed_records.is_empty() {
-            return Ok((generation, summaries));
-        }
-
-        let verified = verify_records_parallel(
-            missed_records,
-            self.native_cache_dir.clone(),
-            self.archive_cache_dir.clone(),
-            policy,
-        )
-        .await?;
-
-        let mut backfill = Vec::new();
-        for item in verified {
-            if let VerifiedRowOutcome::Readable {
-                bundle_id,
-                catalog,
-                source_digest,
-                verified_tier,
-                archive_sha256,
-                cache_entry,
-            } = item
-            {
-                if let Some(entry) = cache_entry {
-                    backfill.push(*entry);
-                }
-                let bundle = catalog.bundles()[0].clone();
-                let id = bundle.identity();
-                let abi = native_abi_major(&bundle);
-                summaries.insert(
-                    bundle_id.clone(),
+        let snap = self.snapshot_with_catalogs().await?;
+        let summaries = snap
+            .bundles
+            .into_iter()
+            .map(|loaded| {
+                let record = loaded.record;
+                let bundle =
+                    crate::bundle::without_native_library_payload(&loaded.prepared.bundles()[0]);
+                (
+                    record.bundle_id.clone(),
                     InstalledBundleSummary {
-                        bundle_id,
-                        version: id.version.clone(),
-                        publisher: id.publisher.clone(),
-                        source_digest,
-                        prepared_digest: catalog.digest().to_owned(),
-                        trust_tier: verified_tier,
-                        archive_sha256,
-                        native_abi_major: abi,
+                        bundle_id: record.bundle_id,
+                        version: record.version,
+                        publisher: record.publisher,
+                        source_digest: record.source_digest,
+                        prepared_digest: record.prepared_digest,
+                        trust_tier: loaded.trust_tier,
+                        requires_official_replacement: record.trust_tier == TrustTier::Official,
+                        archive_sha256: record.archive_sha256,
+                        native_abi_major: native_abi_major(&bundle),
                         bundle,
                     },
-                );
-            }
-        }
-
-        if !backfill.is_empty() {
-            self.persist_fast_cache_entries_best_effort(&backfill).await;
-        }
-
-        Ok((generation, summaries))
+                )
+            })
+            .collect();
+        Ok((snap.generation, summaries))
     }
 
     pub async fn snapshot(&self) -> Result<BundleRegistrySnapshot, BundleRegistryError> {
         let mut tx = self.pool.begin().await?;
         let generation = Self::generation_in(&mut tx).await?;
-        let rows = sqlx::query(SNAPSHOT_ROWS).fetch_all(&mut *tx).await?;
+        let rows = sqlx::query(PLAN_STATE_ROWS).fetch_all(&mut *tx).await?;
         tx.commit().await?;
         let (mut bundles, mut unreadable) = (Vec::with_capacity(rows.len()), Vec::new());
         for row in rows {
             let record = record_from_row_without_archive(&row)?;
-            let cache_valid = snapshot_cache_matches(&row, &record)?;
-            if cache_valid {
-                bundles.push(record);
-            } else {
-                match decode_record(&record) {
-                    Ok(_) => bundles.push(record),
-                    Err(e) => unreadable.push(unreadable_record_ref(&record, &e)),
-                }
+            match decode_record(&record) {
+                Ok(_) => bundles.push(record),
+                Err(error) => unreadable.push(unreadable_record_ref(&record, &error)),
             }
         }
         Ok(BundleRegistrySnapshot {
@@ -784,91 +672,43 @@ impl BundleRegistry {
     pub async fn snapshot_with_catalogs(
         &self,
     ) -> Result<LoadedBundleRegistrySnapshot, BundleRegistryError> {
+        self.verified_snapshot(None).await
+    }
+
+    async fn verified_snapshot(
+        &self,
+        native_cache_dir: Option<PathBuf>,
+    ) -> Result<LoadedBundleRegistrySnapshot, BundleRegistryError> {
         let mut tx = self.pool.begin().await?;
-        let mut snap = Self::snapshot_from_transaction(&mut tx).await?;
-        tx.commit().await?;
-        let off: Vec<usize> = snap
-            .bundles
+        let generation = Self::generation_in(&mut tx).await?;
+        let records = sqlx::query(INSTALLED_ROWS)
+            .fetch_all(&mut *tx)
+            .await?
             .iter()
-            .enumerate()
-            .filter_map(|(i, b)| (b.record.trust_tier == TrustTier::Official).then_some(i))
-            .collect();
-        if !off.is_empty() {
-            let (pol, ver) = (
-                OfficialPolicy::hya_official_bundles(),
-                cached_bundle_verifier().ok().map(|(v, _)| v),
-            );
-            match ver {
-                None => {
-                    for i in off {
-                        snap.bundles[i].trust_tier = TrustTier::Local;
-                        snap.bundles[i]
-                            .prepared
-                            .set_verified_trust(TrustTier::Local);
-                    }
-                }
-                Some(v) => {
-                    let archive_dir = self.archive_cache_dir.clone();
-                    snap = tokio::task::spawn_blocking(move || {
-                        let workers = off.len().min(parallel_verify_workers());
-                        if workers <= 1 {
-                            for i in off {
-                                let t = snap.bundles[i].record.verify_stored_trust_in(
-                                    archive_dir.as_deref(),
-                                    &v,
-                                    &pol,
-                                );
-                                snap.bundles[i].trust_tier = t;
-                                snap.bundles[i].prepared.set_verified_trust(t);
-                            }
-                        } else {
-                            let next = AtomicUsize::new(0);
-                            let tiers: Vec<std::sync::Mutex<TrustTier>> = (0..off.len())
-                                .map(|_| std::sync::Mutex::new(TrustTier::Local))
-                                .collect();
-                            std::thread::scope(|scope| {
-                                for _ in 0..workers {
-                                    let next = &next;
-                                    let off = &off;
-                                    let tiers = &tiers;
-                                    let bundles = &snap.bundles;
-                                    let v = &v;
-                                    let pol = &pol;
-                                    let archive_dir = archive_dir.as_deref();
-                                    scope.spawn(move || {
-                                        loop {
-                                            let pos = next.fetch_add(1, Ordering::Relaxed);
-                                            let Some(&idx) = off.get(pos) else {
-                                                break;
-                                            };
-                                            let t = bundles[idx].record.verify_stored_trust_in(
-                                                archive_dir,
-                                                v,
-                                                pol,
-                                            );
-                                            *tiers[pos].lock().unwrap_or_else(
-                                                std::sync::PoisonError::into_inner,
-                                            ) = t;
-                                        }
-                                    });
-                                }
-                            });
-                            for (pos, &idx) in off.iter().enumerate() {
-                                let t = *tiers[pos]
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                snap.bundles[idx].trust_tier = t;
-                                snap.bundles[idx].prepared.set_verified_trust(t);
-                            }
-                        }
-                        snap
-                    })
-                    .await
-                    .map_err(|e| data_err(format!("bundle verification worker failed: {e}")))?
-                }
+            .map(record_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        tx.commit().await?;
+
+        let verified = verify_records_parallel(
+            records,
+            self.archive_cache_dir.clone(),
+            native_cache_dir,
+            #[cfg(test)]
+            self.trusted_root_dir.clone(),
+        )
+        .await?;
+        let (mut bundles, mut unreadable) = (Vec::with_capacity(verified.len()), Vec::new());
+        for item in verified {
+            match item {
+                Ok(loaded) => bundles.push(loaded),
+                Err(row) => unreadable.push(row),
             }
         }
-        Ok(snap)
+        Ok(LoadedBundleRegistrySnapshot {
+            generation,
+            bundles,
+            unreadable,
+        })
     }
 
     pub async fn install(
@@ -904,43 +744,15 @@ impl BundleRegistry {
         if cands.is_empty() {
             return Ok(Vec::new());
         }
-        let mut decoded = Vec::with_capacity(cands.len());
-        for cand in cands {
-            decoded.push(decode_candidate(resv, cand)?);
-        }
-        let mut tx = self.pool.begin().await?;
-        let mut state = Self::load_plan_state_in_tx(&mut tx).await?;
-        tx.commit().await?;
-        let mut plans = Vec::with_capacity(cands.len());
-        for (cand, inc) in cands.iter().zip(decoded) {
-            let plan = plan_registry_step(&mut state, pol, &inc, &cand.source_digest)?;
-            for loser in &plan.displaced {
-                state.bundles.remove(loser);
-            }
-            if plan.action != BundleInstallAction::Unchanged {
-                let id = inc.identity();
-                let stripped = crate::bundle::without_native_library_payload(&inc);
-                state.bundles.insert(
-                    id.id.clone(),
-                    PlanStateRow {
-                        bundle_id: id.id.clone(),
-                        version: id.version.clone(),
-                        publisher: id.publisher.clone(),
-                        source_digest: cand.source_digest,
-                        prepared_digest: cand.prepared_digest.clone(),
-                        prepared_len: i64::try_from(cand.prepared_bytes.len()).unwrap_or(0),
-                        archive_len: None,
-                        trust_tier: TrustTier::Local,
-                        archive_sha256: None,
-                        sigstore_sha256: None,
-                        bundle: stripped,
-                    },
-                );
-            }
-            plans.push(plan);
-        }
-        validate_install_catalog(state.bundles.values().map(|r| &r.bundle), None, &[], None)?;
-        Ok(plans)
+        let decoded = cands
+            .iter()
+            .map(|cand| decode_candidate(resv, cand))
+            .collect::<Result<Vec<_>, _>>()?;
+        plan_registry_batch(
+            self.read_plan_state().await?,
+            pol,
+            decoded.iter().zip(cands),
+        )
     }
 
     pub(crate) async fn plan_install_batch_verified(
@@ -949,46 +761,60 @@ impl BundleRegistry {
         pol: NamespaceInstallPolicy,
         items: &[VerifiedInstallCandidate],
     ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
-        if items.is_empty() {
+        let refs: Vec<_> = items.iter().collect();
+        self.plan_install_batch_refs(resv, pol, &refs).await
+    }
+
+    pub async fn plan_install_batch_refs(
+        &self,
+        reserved_agents: &[&str],
+        policy: NamespaceInstallPolicy,
+        candidates: &[&VerifiedInstallCandidate],
+    ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
+        if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        for item in items {
-            check_reserved_agents(&item.stripped_bundle, resv)?;
+        let state = self.read_plan_state().await?;
+        if state.bundles.is_empty() && state.unreadable.is_empty() {
+            return Self::plan_install_batch_empty(reserved_agents, policy, candidates);
         }
-        let mut tx = self.pool.begin().await?;
-        let mut state = Self::load_plan_state_in_tx(&mut tx).await?;
-        tx.commit().await?;
-        let mut plans = Vec::with_capacity(items.len());
-        for item in items {
-            let inc = &item.stripped_bundle;
-            let cand = &item.candidate;
-            let plan = plan_registry_step(&mut state, pol, inc, &cand.source_digest)?;
-            for loser in &plan.displaced {
-                state.bundles.remove(loser);
-            }
-            if plan.action != BundleInstallAction::Unchanged {
-                let id = inc.identity();
-                state.bundles.insert(
-                    id.id.clone(),
-                    PlanStateRow {
-                        bundle_id: id.id.clone(),
-                        version: id.version.clone(),
-                        publisher: id.publisher.clone(),
-                        source_digest: cand.source_digest,
-                        prepared_digest: cand.prepared_digest.clone(),
-                        prepared_len: i64::try_from(cand.prepared_bytes.len()).unwrap_or(0),
-                        archive_len: None,
-                        trust_tier: TrustTier::Local,
-                        archive_sha256: None,
-                        sigstore_sha256: None,
-                        bundle: inc.clone(),
-                    },
-                );
-            }
-            plans.push(plan);
-        }
-        validate_install_catalog(state.bundles.values().map(|r| &r.bundle), None, &[], None)?;
-        Ok(plans)
+        plan_verified_batch(state, reserved_agents, policy, candidates)
+    }
+
+    pub fn plan_install_batch_empty(
+        reserved_agents: &[&str],
+        policy: NamespaceInstallPolicy,
+        candidates: &[&VerifiedInstallCandidate],
+    ) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
+        plan_verified_batch(
+            LightweightPlanState::default(),
+            reserved_agents,
+            policy,
+            candidates,
+        )
+    }
+
+    async fn read_plan_state(&self) -> Result<LightweightPlanState, BundleRegistryError> {
+        let snap = self.snapshot_with_catalogs().await?;
+        Ok(LightweightPlanState {
+            generation: snap.generation,
+            bundles: snap
+                .bundles
+                .into_iter()
+                .map(|loaded| {
+                    let record = &loaded.record;
+                    (
+                        record.bundle_id.clone(),
+                        plan_state_row(record, &loaded.prepared, None),
+                    )
+                })
+                .collect(),
+            unreadable: snap
+                .unreadable
+                .into_iter()
+                .map(|row| (row.bundle_id.clone(), row))
+                .collect(),
+        })
     }
 
     pub(crate) async fn install_batch_verified(
@@ -997,22 +823,33 @@ impl BundleRegistry {
         pol: NamespaceInstallPolicy,
         items: Vec<(VerifiedInstallCandidate, Option<BundleInstallProvenance>)>,
     ) -> Result<Vec<BundleInstallOutcome>, BundleRegistryError> {
+        self.install_batch_with_provenance_checked(resv, pol, items, false)
+            .await
+    }
+
+    pub async fn install_batch_with_provenance_checked(
+        &self,
+        reserved_agents: &[&str],
+        policy: NamespaceInstallPolicy,
+        items: Vec<(VerifiedInstallCandidate, Option<BundleInstallProvenance>)>,
+        enforce_official_replacement: bool,
+    ) -> Result<Vec<BundleInstallOutcome>, BundleRegistryError> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
         let mut validated = Vec::with_capacity(items.len());
         for (verified, prov) in items {
-            check_reserved_agents(&verified.stripped_bundle, resv)?;
+            check_reserved_agents(&verified.stripped_bundle, reserved_agents)?;
             validate_provenance(&verified.candidate, prov.as_ref())?;
             validated.push(ValidatedInstallItem {
-                full_bundle: None,
                 stripped: verified.stripped_bundle,
                 pre_extracted_native: verified.pre_extracted_native,
                 cand: verified.candidate,
                 prov,
             });
         }
-        self.commit_validated_install_batch(pol, validated).await
+        self.commit_validated_install_batch(policy, validated, enforce_official_replacement)
+            .await
     }
 
     pub(crate) async fn install_batch_with_provenance(
@@ -1025,24 +862,24 @@ impl BundleRegistry {
             return Ok(Vec::new());
         }
         let resv_owned: Vec<String> = resv.iter().map(|s| (*s).to_owned()).collect();
-        let validated: Vec<ValidatedInstallItem> = tokio::task::spawn_blocking(
-            move || -> Result<Vec<ValidatedInstallItem>, BundleRegistryError> {
+        let verified =
+            tokio::task::spawn_blocking(move || -> Result<Vec<_>, BundleRegistryError> {
                 let resv_refs: Vec<&str> = resv_owned.iter().map(String::as_str).collect();
                 let validate_one = |(cand, prov): (
                     BundleInstallCandidate,
                     Option<BundleInstallProvenance>,
                 )|
-                 -> Result<ValidatedInstallItem, BundleRegistryError> {
+                 -> Result<_, BundleRegistryError> {
                     let inc = decode_candidate(&resv_refs, &cand)?;
-                    validate_provenance(&cand, prov.as_ref())?;
                     let stripped = crate::bundle::without_native_library_payload(&inc);
-                    Ok(ValidatedInstallItem {
-                        full_bundle: Some(inc),
-                        stripped,
-                        pre_extracted_native: None,
-                        cand,
+                    Ok((
+                        VerifiedInstallCandidate {
+                            stripped_bundle: stripped,
+                            pre_extracted_native: None,
+                            candidate: cand,
+                        },
                         prov,
-                    })
+                    ))
                 };
                 let workers = items.len().min(parallel_verify_workers());
                 if workers <= 1 {
@@ -1092,28 +929,40 @@ impl BundleRegistry {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                     })
                     .collect()
-            },
-        )
-        .await
-        .map_err(|e| data_err(format!("bundle validation worker failed: {e}")))??;
+            })
+            .await
+            .map_err(|e| data_err(format!("bundle validation worker failed: {e}")))??;
 
-        self.commit_validated_install_batch(pol, validated).await
+        self.install_batch_with_provenance_checked(resv, pol, verified, false)
+            .await
     }
 
     async fn commit_validated_install_batch(
         &self,
         pol: NamespaceInstallPolicy,
         validated: Vec<ValidatedInstallItem>,
+        enforce_official_replacement: bool,
     ) -> Result<Vec<BundleInstallOutcome>, BundleRegistryError> {
+        let archive_lock = self.lock_archives(false).await?.map(Arc::new);
         let mut tx = begin_immediate(&self.pool).await?;
         let mut state = match Self::load_plan_state_in_tx(&mut tx).await {
             Ok(s) => s,
             Err(e) => return refuse(tx, e).await,
         };
         let initial_generation = state.generation;
+        let official_ids: BTreeSet<String> = if enforce_official_replacement {
+            sqlx::query_scalar(
+                "SELECT bundle_id FROM installed_bundle WHERE trust_tier = 'official'",
+            )
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect()
+        } else {
+            BTreeSet::new()
+        };
 
         struct PlannedItem {
-            full_bundle: Option<Bundle>,
             stripped: Bundle,
             pre_extracted_native: Option<(PathBuf, ExtractedNativeMeta)>,
             cand: BundleInstallCandidate,
@@ -1124,6 +973,8 @@ impl BundleRegistry {
 
         let mut planned = Vec::with_capacity(validated.len());
         let mut write_count = 0usize;
+        let mut requested = BTreeMap::new();
+        let mut removed_or_replaced = false;
         for item in validated {
             let plan =
                 match plan_registry_step(&mut state, pol, &item.stripped, &item.cand.source_digest)
@@ -1132,6 +983,11 @@ impl BundleRegistry {
                     Err(e) => return refuse(tx, e).await,
                 };
             let bid = &item.stripped.identity().id;
+            if let Err(e) =
+                record_batch_member(&mut requested, bid, &item.cand.prepared_digest, &plan)
+            {
+                return refuse(tx, e).await;
+            }
             let unchanged_and_same_prov = plan.action == BundleInstallAction::Unchanged
                 && plan.displaced.is_empty()
                 && item.prov.as_ref().is_none_or(|p| {
@@ -1145,44 +1001,59 @@ impl BundleRegistry {
                     })
                 });
             let needs_write = !unchanged_and_same_prov;
+            if needs_write
+                && item
+                    .prov
+                    .as_ref()
+                    .is_none_or(|p| p.trust_tier() != TrustTier::Official)
+                && let Some(id) = std::iter::once(bid)
+                    .chain(&plan.displaced)
+                    .find(|id| official_ids.contains(*id))
+            {
+                return refuse(
+                    tx,
+                    data_err(format!(
+                        "replacing official bundle {id} requires official provenance"
+                    )),
+                )
+                .await;
+            }
+            removed_or_replaced |= needs_write
+                && (plan.action != BundleInstallAction::Install || !plan.displaced.is_empty());
             for loser in &plan.displaced {
                 state.bundles.remove(loser);
             }
             if needs_write {
                 write_count += 1;
                 let id = item.stripped.identity();
-                let (trust_tier, archive_sha256, sigstore_sha256, archive_len) = match &item.prov {
-                    Some(p) => (
-                        p.trust_tier,
-                        Some(p.archive_sha256),
-                        Some(Sha256::digest(p.sigstore_bundle_json.as_bytes()).into()),
-                        if self.archive_cache_dir.is_some() {
-                            None
-                        } else {
-                            i64::try_from(p.archive_len()).ok()
-                        },
-                    ),
-                    None => (TrustTier::Local, None, None, None),
-                };
+                let (trust_tier, archive_sha256, sigstore_bundle_json, archive_len) =
+                    match &item.prov {
+                        Some(p) => (
+                            p.trust_tier,
+                            Some(p.archive_sha256),
+                            Some(p.sigstore_bundle_json.clone()),
+                            if self.archive_cache_dir.is_some() {
+                                None
+                            } else {
+                                i64::try_from(p.archive_len()).ok()
+                            },
+                        ),
+                        None => (TrustTier::Local, None, None, None),
+                    };
                 state.bundles.insert(
                     id.id.clone(),
                     PlanStateRow {
-                        bundle_id: id.id.clone(),
-                        version: id.version.clone(),
-                        publisher: id.publisher.clone(),
                         source_digest: item.cand.source_digest,
                         prepared_digest: item.cand.prepared_digest.clone(),
-                        prepared_len: i64::try_from(item.cand.prepared_bytes.len()).unwrap_or(0),
                         archive_len,
                         trust_tier,
                         archive_sha256,
-                        sigstore_sha256,
+                        sigstore_bundle_json,
                         bundle: item.stripped.clone(),
                     },
                 );
             }
             planned.push(PlannedItem {
-                full_bundle: item.full_bundle,
                 stripped: item.stripped,
                 pre_extracted_native: item.pre_extracted_native,
                 cand: item.cand,
@@ -1192,9 +1063,7 @@ impl BundleRegistry {
             });
         }
 
-        if let Err(e) =
-            validate_install_catalog(state.bundles.values().map(|r| &r.bundle), None, &[], None)
-        {
+        if let Err(e) = validate_batch_state(&state, &requested) {
             return refuse(tx, e).await;
         }
 
@@ -1210,71 +1079,48 @@ impl BundleRegistry {
 
         let native_cache_dir = self.native_cache_dir.clone();
         let archive_cache_dir = self.archive_cache_dir.clone();
+        let disk_worker_lock = archive_lock.clone();
         let prepared_writes: Result<Vec<_>, BundleRegistryError> = tokio::task::spawn_blocking(
             move || {
-                let policy_digest = OfficialPolicy::hya_official_bundles().digest();
-                let _ = ensure_private_dir(&native_cache_dir);
-                if let Some(dir) = archive_cache_dir.as_deref() {
-                    let _ = ensure_private_dir(dir);
-                }
+                let _archive_lock = disk_worker_lock;
                 let prepare_one = |item: PlannedItem| -> Result<_, BundleRegistryError> {
                     if !item.needs_write {
-                        return Ok((item.plan, false, None, None));
+                        return Ok((item.plan, None));
                     }
-                    let native_meta = match item.pre_extracted_native {
-                        Some((dir, meta))
-                            if dir == native_cache_dir
-                                && verify_extracted_native_fast(&native_cache_dir, &meta) =>
-                        {
-                            Some(Some(meta))
+                    if crate::bundle::native_library_identity(&item.stripped).is_some()
+                        && !item.pre_extracted_native.is_some_and(|(dir, meta)| {
+                            dir == native_cache_dir && verify_extracted_native_fast(&native_cache_dir, &meta)
+                        })
+                    {
+                        let extracted = PreparedCatalog::decode(
+                            &item.cand.prepared_bytes, &item.cand.prepared_digest,
+                        ).map_err(|e| e.to_string()).and_then(|prep| {
+                            extract_native_library(&native_cache_dir, &prep.bundles()[0])
+                        });
+                        if let Err(error) = extracted {
+                            tracing::warn!(
+                                bundle_id = %item.stripped.identity().id,
+                                %error,
+                                "failed to pre-extract native library at install; will retry on load"
+                            );
                         }
-                        _ if crate::bundle::native_library_identity(&item.stripped).is_none() => {
-                            Some(None)
-                        }
-                        _ => {
-                            let extracted = if let Some(full) = item.full_bundle.as_ref() {
-                                extract_native_library(&native_cache_dir, full)
-                            } else {
-                                PreparedCatalog::decode(
-                                    &item.cand.prepared_bytes,
-                                    &item.cand.prepared_digest,
-                                )
-                                .map_err(|e| e.to_string())
-                                .and_then(|prep| {
-                                    extract_native_library(&native_cache_dir, &prep.bundles()[0])
-                                })
-                            };
-                            match extracted {
-                                Ok(meta) => Some(meta),
-                                Err(err) => {
-                                    tracing::warn!(
-                                        bundle_id = %item.stripped.identity().id,
-                                        error = %err,
-                                        "failed to pre-extract native library at install; will retry on load"
-                                    );
-                                    None
-                                }
-                            }
-                        }
-                    };
+                    }
                     let (
                         archive_sha256,
                         sigstore_bundle_json,
                         signed_archive,
                         trust_tier,
-                        root_digest,
                     ) = match item.prov {
                         Some(p) => {
                             let sha = p.archive_sha256;
                             let sig = p.sigstore_bundle_json.clone();
                             let tier = p.trust_tier;
-                            let root = p.root_digest;
                             let inline = p
                                 .into_archive_for_storage(archive_cache_dir.as_deref())
                                 .map_err(data_err)?;
-                            (Some(sha), Some(sig), inline, tier, Some(root))
+                            (Some(sha), Some(sig), inline, tier)
                         }
-                        None => (None, None, None, TrustTier::Local, None),
+                        None => (None, None, None, TrustTier::Local),
                     };
                     let id = item.stripped.identity();
                     let record = BundleRegistryRecord {
@@ -1290,18 +1136,7 @@ impl BundleRegistry {
                         sigstore_bundle_json,
                         signed_archive,
                     };
-                    let cache_entry = native_meta.and_then(|native| {
-                        build_fast_cache_entry_for_record(
-                            &record,
-                            &item.stripped,
-                            Some(&item.stripped),
-                            trust_tier,
-                            policy_digest,
-                            root_digest,
-                            native,
-                        )
-                    });
-                    Ok((item.plan, true, Some(record), cache_entry))
+                    Ok((item.plan, Some(record)))
                 };
                 let workers = write_count.min(parallel_verify_workers());
                 if workers <= 1 {
@@ -1360,24 +1195,24 @@ impl BundleRegistry {
         };
 
         let mut actions = Vec::with_capacity(prepared_writes.len());
-        for (plan, needs_write, record, cache_entry) in prepared_writes {
-            if needs_write {
+        for (plan, record) in prepared_writes {
+            let needs_write = record.is_some();
+            if let Some(record) = record {
                 for loser in &plan.displaced {
                     delete_bundle_rows(&mut tx, loser).await?;
                 }
-                if let Some(rec) = record {
-                    write_registry_record(&mut tx, rec).await?;
-                }
-                if let Some(entry) = cache_entry {
-                    write_fast_cache_entry(&mut tx, &entry).await?;
-                }
+                write_registry_record(&mut tx, record).await?;
             }
             actions.push((plan.action, needs_write));
         }
 
         let generation = advance_generation(&mut tx, initial_generation).await?;
         tx.commit().await?;
+        drop(archive_lock);
         checkpoint_wal_truncate(&self.pool).await;
+        if removed_or_replaced {
+            self.reclaim_after_commit().await;
+        }
         Ok(actions
             .into_iter()
             .map(|(action, needs_write)| {
@@ -1398,6 +1233,7 @@ impl BundleRegistry {
         resv: &[&str],
         reps: Vec<(BundleInstallCandidate, Option<BundleInstallProvenance>)>,
     ) -> Result<StagedNativeAbi, BundleRegistryError> {
+        let archive_lock = self.lock_archives(false).await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let snap = Self::snapshot_from_transaction(&mut tx).await?;
         if snap.generation != exp_gen {
@@ -1446,25 +1282,22 @@ impl BundleRegistry {
             staged.push((inc, cand, prov));
         }
         validate_install_catalog(cat.values(), None, &[], None)?;
-        let policy_digest = OfficialPolicy::hya_official_bundles().digest();
         for (inc, cand, prov) in staged {
-            let native = extract_native_library(&self.native_cache_dir, &inc).ok();
-            let (archive_sha256, sigstore_bundle_json, signed_archive, trust_tier, root_digest) =
-                match prov {
-                    Some(p) => {
-                        let sha = p.archive_sha256;
-                        let sig = p.sigstore_bundle_json.clone();
-                        let tier = p.trust_tier;
-                        let root = p.root_digest;
-                        let inline =
-                            match p.into_archive_for_storage(self.archive_cache_dir.as_deref()) {
-                                Ok(inline) => inline,
-                                Err(e) => return refuse(tx, data_err(e)).await,
-                            };
-                        (Some(sha), Some(sig), inline, tier, Some(root))
-                    }
-                    None => (None, None, None, TrustTier::Local, None),
-                };
+            let _ = extract_native_library(&self.native_cache_dir, &inc);
+            let (archive_sha256, sigstore_bundle_json, signed_archive, trust_tier) = match prov {
+                Some(p) => {
+                    let sha = p.archive_sha256;
+                    let sig = p.sigstore_bundle_json.clone();
+                    let tier = p.trust_tier;
+                    let inline = match p.into_archive_for_storage(self.archive_cache_dir.as_deref())
+                    {
+                        Ok(inline) => inline,
+                        Err(e) => return refuse(tx, data_err(e)).await,
+                    };
+                    (Some(sha), Some(sig), inline, tier)
+                }
+                None => (None, None, None, TrustTier::Local),
+            };
             let id = inc.identity();
             let record = BundleRegistryRecord {
                 bundle_id: id.id.clone(),
@@ -1479,21 +1312,7 @@ impl BundleRegistry {
                 sigstore_bundle_json,
                 signed_archive,
             };
-            let cache_entry = native.and_then(|meta| {
-                build_fast_cache_entry_for_record(
-                    &record,
-                    &inc,
-                    None,
-                    trust_tier,
-                    policy_digest,
-                    root_digest,
-                    meta,
-                )
-            });
             write_registry_record(&mut tx, record).await?;
-            if let Some(entry) = cache_entry {
-                write_fast_cache_entry(&mut tx, &entry).await?;
-            }
         }
         let generation = advance_generation(&mut tx, snap.generation).await?;
         Ok(StagedNativeAbi {
@@ -1502,6 +1321,7 @@ impl BundleRegistry {
             rollback: NativeAbiRollback {
                 generation,
                 previous,
+                _archive_lock: archive_lock,
             },
         })
     }
@@ -1537,35 +1357,96 @@ impl BundleRegistry {
         }
         let rem: Vec<_> = state
             .bundles
-            .values()
-            .filter(|r| r.bundle_id != id)
-            .map(|r| r.bundle.clone())
+            .iter()
+            .filter(|(bundle_id, _)| bundle_id.as_str() != id)
+            .map(|(_, r)| r.bundle.clone())
             .collect();
         if !rem.is_empty()
             && let Err(e) = BundleCatalog::from_prepared(&rem)
         {
             return refuse(tx, e.into()).await;
         }
-        let removed_archive_sha = state.bundles.get(id).and_then(|r| r.archive_sha256);
-        let still_referenced = removed_archive_sha.is_some_and(|sha| {
-            !state.unreadable.is_empty()
-                || state
-                    .bundles
-                    .values()
-                    .any(|r| r.bundle_id != id && r.archive_sha256 == Some(sha))
-        });
         if delete_bundle_rows(&mut tx, id).await? != 1 {
             return Err(data_err("bundle registry uninstall row is missing"));
         }
         let generation = advance_generation(&mut tx, state.generation).await?;
         tx.commit().await?;
         checkpoint_wal_truncate(&self.pool).await;
-        if let (Some(dir), Some(sha)) = (self.archive_cache_dir.as_deref(), removed_archive_sha)
-            && !still_referenced
-        {
-            let _ = std::fs::remove_file(archive_path_in(dir, &sha));
-        }
+        self.reclaim_after_commit().await;
         Ok(BundleUninstallOutcome::Removed { generation })
+    }
+
+    async fn lock_archives(&self, exclusive: bool) -> Result<Option<File>, BundleRegistryError> {
+        let Some(dir) = self.archive_cache_dir.as_deref() else {
+            return Ok(None);
+        };
+        let path = dir.with_file_name(".archives.lock");
+        tokio::task::spawn_blocking(move || {
+            let mut options = File::options();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let file = options
+                .open(&path)
+                .and_then(|file| {
+                    if exclusive {
+                        file.lock()?;
+                    } else {
+                        file.lock_shared()?;
+                    }
+                    Ok(file)
+                })
+                .map_err(|e| data_err(format!("lock archive store {}: {e}", path.display())))?;
+            Ok(Some(file))
+        })
+        .await
+        .map_err(|e| data_err(format!("archive lock worker failed: {e}")))?
+    }
+
+    pub(crate) async fn reclaim_unreferenced_archives(&self) -> Result<(), BundleRegistryError> {
+        let Some(dir) = self.archive_cache_dir.clone() else {
+            return Ok(());
+        };
+        let lock = self.lock_archives(true).await?;
+        let referenced: BTreeSet<_> = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT DISTINCT archive_sha256 FROM installed_bundle WHERE archive_sha256 IS NOT NULL AND signed_archive IS NULL"
+        ).fetch_all(&self.pool).await?.into_iter()
+            .map(|sha| format!("{}.hyabundle", hex::encode(sha))).collect();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let reclaim = || -> std::io::Result<()> {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                for entry in entries {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    if let Some(name) = name.to_str()
+                        && name.ends_with(".hyabundle")
+                        && !name.starts_with(".archive-")
+                        && !referenced.contains(name)
+                        && !entry.file_type()?.is_dir()
+                    {
+                        std::fs::remove_file(entry.path())?;
+                    }
+                }
+                Ok(())
+            };
+            reclaim().map_err(|e| data_err(format!("reclaim archives in {}: {e}", dir.display())))
+        })
+        .await
+        .map_err(|e| data_err(format!("archive cleanup worker failed: {e}")))?
+    }
+
+    async fn reclaim_after_commit(&self) {
+        if let Err(error) = self.reclaim_unreferenced_archives().await {
+            tracing::warn!(%error, "archive reclamation failed after registry commit");
+        }
     }
 
     pub async fn verified_catalogs(
@@ -1578,309 +1459,62 @@ impl BundleRegistry {
         ),
         BundleRegistryError,
     > {
-        let mut tx = self.pool.begin().await?;
-        let generation = Self::generation_in(&mut tx).await?;
-        let policy = OfficialPolicy::hya_official_bundles();
-        let policy_digest = policy.digest();
-        let current_root_digest = bundle_trusted_root_digest().ok();
-        let rows = sqlx::query(FAST_CATALOG_ROWS).fetch_all(&mut *tx).await?;
-
-        enum SlotResult {
-            Catalog(PreparedCatalog),
-            Missed(String),
-        }
-
-        let mut slots = Vec::with_capacity(rows.len());
-        let mut missed_ids = Vec::new();
-        for row in rows {
-            let bundle_id: String = row.try_get("bundle_id")?;
-            if let Some(catalog) = try_decode_fast_catalog_row(
-                &row,
-                &bundle_id,
-                &self.native_cache_dir,
-                self.archive_cache_dir.as_deref(),
-                &policy_digest,
-                current_root_digest.as_ref(),
-            )? {
-                slots.push(SlotResult::Catalog(catalog));
-            } else {
-                missed_ids.push(bundle_id.clone());
-                slots.push(SlotResult::Missed(bundle_id));
-            }
-        }
-
-        let mut missed_records = Vec::with_capacity(missed_ids.len());
-        for bundle_id in &missed_ids {
-            if let Some(row) = sqlx::query(INSTALLED_ROW_BY_ID)
-                .bind(bundle_id)
-                .fetch_optional(&mut *tx)
-                .await?
-            {
-                missed_records.push(record_from_row(&row)?);
-            }
-        }
-        tx.commit().await?;
-
-        if missed_records.is_empty() {
-            let catalogs = slots
-                .into_iter()
-                .filter_map(|slot| match slot {
-                    SlotResult::Catalog(catalog) => Some(catalog),
-                    SlotResult::Missed(_) => None,
-                })
-                .collect();
-            return Ok((generation, catalogs, Vec::new()));
-        }
-
-        let verified = verify_records_parallel(
-            missed_records,
-            self.native_cache_dir.clone(),
-            self.archive_cache_dir.clone(),
-            policy,
-        )
-        .await?;
-
-        let mut backfill = Vec::new();
-        let mut verified_by_id: BTreeMap<
-            String,
-            Result<PreparedCatalog, UnreadableBundleRegistryRecord>,
-        > = BTreeMap::new();
-        for item in verified {
-            match item {
-                VerifiedRowOutcome::Readable {
-                    bundle_id,
-                    catalog,
-                    cache_entry,
-                    ..
-                } => {
-                    if let Some(entry) = cache_entry {
-                        backfill.push(*entry);
-                    }
-                    verified_by_id.insert(bundle_id, Ok(catalog));
-                }
-                VerifiedRowOutcome::Unreadable(unreadable) => {
-                    verified_by_id.insert(unreadable.bundle_id.clone(), Err(unreadable));
-                }
-            }
-        }
-
-        if !backfill.is_empty() {
-            self.persist_fast_cache_entries_best_effort(&backfill).await;
-        }
-
-        let mut catalogs = Vec::with_capacity(slots.len());
-        let mut unreadable = Vec::new();
-        for slot in slots {
-            match slot {
-                SlotResult::Catalog(catalog) => catalogs.push(catalog),
-                SlotResult::Missed(bundle_id) => {
-                    if let Some(outcome) = verified_by_id.remove(&bundle_id) {
-                        match outcome {
-                            Ok(catalog) => catalogs.push(catalog),
-                            Err(row) => unreadable.push(row),
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok((generation, catalogs, unreadable))
+        let snap = self
+            .verified_snapshot(Some(self.native_cache_dir.clone()))
+            .await?;
+        let catalogs = snap
+            .bundles
+            .into_iter()
+            .map(|loaded| loaded.prepared)
+            .collect();
+        Ok((snap.generation, catalogs, snap.unreadable))
     }
 
     pub(crate) async fn verified_cli_entries(
         &self,
     ) -> Result<Vec<BundleCliCacheEntry>, BundleRegistryError> {
-        let mut tx = self.pool.begin().await?;
-        let policy = OfficialPolicy::hya_official_bundles();
-        let policy_digest = policy.digest();
-        let current_root_digest = bundle_trusted_root_digest().ok();
-        let rows = sqlx::query(FAST_CLI_ROWS).fetch_all(&mut *tx).await?;
-
-        enum CliSlot {
-            Hit(BundleCliCacheEntry),
-            Missed(String),
-        }
-
-        let mut slots = Vec::with_capacity(rows.len());
-        let mut missed_ids = Vec::new();
-        for row in rows {
-            let bundle_id: String = row.try_get("bundle_id")?;
-            if let Some(entry) = try_decode_fast_cli_row(
-                &row,
-                &bundle_id,
-                self.archive_cache_dir.as_deref(),
-                &policy_digest,
-                current_root_digest.as_ref(),
-            )? {
-                slots.push(CliSlot::Hit(entry));
-            } else {
-                missed_ids.push(bundle_id.clone());
-                slots.push(CliSlot::Missed(bundle_id));
-            }
-        }
-
-        let mut missed_records = Vec::with_capacity(missed_ids.len());
-        for bundle_id in &missed_ids {
-            if let Some(row) = sqlx::query(INSTALLED_ROW_BY_ID)
-                .bind(bundle_id)
-                .fetch_optional(&mut *tx)
-                .await?
-            {
-                missed_records.push(record_from_row(&row)?);
-            }
-        }
-        tx.commit().await?;
-
-        if missed_records.is_empty() {
-            let entries = slots
-                .into_iter()
-                .filter_map(|slot| match slot {
-                    CliSlot::Hit(entry) => Some(entry),
-                    CliSlot::Missed(_) => None,
-                })
-                .collect();
-            return Ok(entries);
-        }
-
-        let verified = verify_records_parallel(
-            missed_records,
-            self.native_cache_dir.clone(),
-            self.archive_cache_dir.clone(),
-            policy,
-        )
-        .await?;
-        let mut backfill = Vec::new();
-        let mut by_id = BTreeMap::new();
-        for item in verified {
-            if let VerifiedRowOutcome::Readable {
-                bundle_id,
-                catalog,
-                cache_entry,
-                ..
-            } = item
-            {
-                if let Some(entry) = cache_entry {
-                    backfill.push(*entry);
+        Ok(self
+            .snapshot_with_catalogs()
+            .await?
+            .bundles
+            .into_iter()
+            .map(|loaded| {
+                let bundle = &loaded.prepared.bundles()[0];
+                BundleCliCacheEntry {
+                    bundle_id: loaded.record.bundle_id,
+                    overrides: bundle.overrides().map(ToOwned::to_owned),
+                    requires: bundle.requires().to_vec(),
+                    cli: bundle.cli().to_vec(),
                 }
-                let bundle = &catalog.bundles()[0];
-                by_id.insert(
-                    bundle_id,
-                    BundleCliCacheEntry {
-                        bundle_id: bundle.identity().id.clone(),
-                        overrides: bundle.overrides().map(ToOwned::to_owned),
-                        requires: bundle.requires().to_vec(),
-                        cli: bundle.cli().to_vec(),
-                    },
-                );
-            }
-        }
-        if !backfill.is_empty() {
-            self.persist_fast_cache_entries_best_effort(&backfill).await;
-        }
-
-        let mut entries = Vec::with_capacity(slots.len());
-        for slot in slots {
-            match slot {
-                CliSlot::Hit(entry) => entries.push(entry),
-                CliSlot::Missed(bundle_id) => {
-                    if let Some(entry) = by_id.remove(&bundle_id) {
-                        entries.push(entry);
-                    }
-                }
-            }
-        }
-        Ok(entries)
-    }
-
-    async fn persist_fast_cache_entries_best_effort(&self, entries: &[FastCacheEntry]) {
-        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
-            Ok(tx) => tx,
-            Err(error) => {
-                tracing::debug!(error = %error, "skipping bundle fast-cache backfill");
-                return;
-            }
-        };
-        for entry in entries {
-            if let Err(error) = write_fast_cache_entry_guarded(&mut tx, entry).await {
-                tracing::debug!(
-                    bundle_id = %entry.bundle_id,
-                    error = %error,
-                    "skipping bundle fast-cache entry backfill"
-                );
-                let _ = tx.rollback().await;
-                return;
-            }
-        }
-        if let Err(error) = tx.commit().await {
-            tracing::debug!(error = %error, "skipping bundle fast-cache backfill commit");
-        } else {
-            checkpoint_wal_truncate(&self.pool).await;
-        }
+            })
+            .collect())
     }
 
     async fn load_plan_state_in_tx(
         tx: &mut Transaction<'_, Sqlite>,
     ) -> Result<LightweightPlanState, BundleRegistryError> {
         let generation = Self::generation_in(tx).await?;
-        let rows = sqlx::query(PLAN_STATE_ROWS).fetch_all(&mut **tx).await?;
-        let mut bundles = BTreeMap::new();
-        let mut unreadable = BTreeMap::new();
-        let mut missed_ids = Vec::new();
-        for row in rows {
-            let bundle_id: String = row.try_get("bundle_id")?;
-            if let Some(plan_row) = try_decode_plan_state_row(&row, &bundle_id)? {
-                bundles.insert(bundle_id, plan_row);
-            } else {
-                missed_ids.push(bundle_id);
-            }
-        }
-        for bundle_id in missed_ids {
-            let Some(row) = sqlx::query(INSTALLED_ROW_NO_ARCHIVE_BY_ID)
-                .bind(&bundle_id)
-                .fetch_optional(&mut **tx)
-                .await?
-            else {
-                continue;
-            };
-            let archive_len: Option<i64> = row.try_get("archive_len")?;
+        let mut state = LightweightPlanState {
+            generation,
+            ..Default::default()
+        };
+        for row in sqlx::query(PLAN_STATE_ROWS).fetch_all(&mut **tx).await? {
             let rec = record_from_row_without_archive(&row)?;
             match decode_record(&rec) {
                 Ok(prepared) => {
-                    let stripped =
-                        crate::bundle::without_native_library_payload(&prepared.bundles()[0]);
-                    let sigstore_sha256 = rec
-                        .sigstore_bundle_json
-                        .as_deref()
-                        .map(|s| Sha256::digest(s.as_bytes()).into());
-                    let prepared_len = i64::try_from(rec.prepared_bytes.len()).unwrap_or(0);
-                    bundles.insert(
+                    let archive_len = row.try_get("archive_len")?;
+                    state.bundles.insert(
                         rec.bundle_id.clone(),
-                        PlanStateRow {
-                            bundle_id: rec.bundle_id,
-                            version: rec.version,
-                            publisher: rec.publisher,
-                            source_digest: rec.source_digest,
-                            prepared_digest: rec.prepared_digest,
-                            prepared_len,
-                            archive_len,
-                            trust_tier: rec.trust_tier,
-                            archive_sha256: rec.archive_sha256,
-                            sigstore_sha256,
-                            bundle: stripped,
-                        },
+                        plan_state_row(&rec, &prepared, archive_len),
                     );
                 }
                 Err(e) => {
                     let unread = unreadable_record_ref(&rec, &e);
-                    unreadable.insert(unread.bundle_id.clone(), unread);
+                    state.unreadable.insert(unread.bundle_id.clone(), unread);
                 }
             }
         }
-        Ok(LightweightPlanState {
-            generation,
-            bundles,
-            unreadable,
-        })
+        Ok(state)
     }
 
     async fn snapshot_from_transaction(
@@ -1967,10 +1601,6 @@ fn bundle_sigstore_cache_dir() -> Option<PathBuf> {
 pub(crate) fn cached_bundle_verifier()
 -> Result<(Arc<BundleVerifier>, [u8; 32]), crate::bundle_trust::TrustError> {
     crate::bundle_trust::cached_bundle_verifier(bundle_sigstore_cache_dir().as_deref())
-}
-
-fn bundle_trusted_root_digest() -> Result<[u8; 32], crate::bundle_trust::TrustError> {
-    crate::bundle_trust::trusted_root_digest(bundle_sigstore_cache_dir().as_deref())
 }
 
 fn parallel_verify_workers() -> usize {
@@ -2107,6 +1737,98 @@ pub(crate) fn plan_install<'a, D: PartialEq + ?Sized + 'a>(
     Ok(plan)
 }
 
+fn plan_verified_batch(
+    state: LightweightPlanState,
+    reserved_agents: &[&str],
+    policy: NamespaceInstallPolicy,
+    candidates: &[&VerifiedInstallCandidate],
+) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
+    for item in candidates {
+        check_reserved_agents(&item.stripped_bundle, reserved_agents)?;
+    }
+    plan_registry_batch(
+        state,
+        policy,
+        candidates
+            .iter()
+            .map(|item| (&item.stripped_bundle, &item.candidate)),
+    )
+}
+
+fn plan_registry_batch<'a>(
+    mut state: LightweightPlanState,
+    policy: NamespaceInstallPolicy,
+    candidates: impl Iterator<Item = (&'a Bundle, &'a BundleInstallCandidate)>,
+) -> Result<Vec<BundleInstallPlan>, BundleRegistryError> {
+    let mut plans = Vec::new();
+    let mut requested = BTreeMap::new();
+    for (bundle, cand) in candidates {
+        let id = &bundle.identity().id;
+        let plan = plan_registry_step(&mut state, policy, bundle, &cand.source_digest)?;
+        record_batch_member(&mut requested, id, &cand.prepared_digest, &plan)?;
+        for loser in &plan.displaced {
+            state.bundles.remove(loser);
+        }
+        if plan.action != BundleInstallAction::Unchanged {
+            state.bundles.insert(
+                id.clone(),
+                PlanStateRow {
+                    source_digest: cand.source_digest,
+                    prepared_digest: cand.prepared_digest.clone(),
+                    archive_len: None,
+                    trust_tier: TrustTier::Local,
+                    archive_sha256: None,
+                    sigstore_bundle_json: None,
+                    bundle: crate::bundle::without_native_library_payload(bundle),
+                },
+            );
+        }
+        plans.push(plan);
+    }
+    validate_batch_state(&state, &requested)?;
+    Ok(plans)
+}
+
+fn record_batch_member(
+    requested: &mut BTreeMap<String, String>,
+    id: &str,
+    digest: &str,
+    plan: &BundleInstallPlan,
+) -> Result<(), BundleRegistryError> {
+    if let Some(displaced) = plan.displaced.iter().find(|id| requested.contains_key(*id)) {
+        return Err(data_err(format!(
+            "bundle {id} would displace requested bundle {displaced}"
+        )));
+    }
+    if requested
+        .insert(id.into(), digest.into())
+        .is_some_and(|old| old != digest)
+    {
+        return Err(data_err(format!(
+            "batch requests conflicting content for bundle {id}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_batch_state(
+    state: &LightweightPlanState,
+    requested: &BTreeMap<String, String>,
+) -> Result<(), BundleRegistryError> {
+    for (id, digest) in requested {
+        if state
+            .bundles
+            .get(id)
+            .is_none_or(|row| &row.prepared_digest != digest)
+        {
+            return Err(data_err(format!(
+                "requested content for bundle {id} would not survive batch install"
+            )));
+        }
+    }
+    validate_install_catalog(state.bundles.values().map(|r| &r.bundle), None, &[], None)
+}
+
 fn plan_registry_step(
     state: &mut LightweightPlanState,
     pol: NamespaceInstallPolicy,
@@ -2139,21 +1861,17 @@ fn provenance_already_recorded(
     prov: &BundleInstallProvenance,
     archive_cache_dir: Option<&Path>,
 ) -> bool {
-    let expected_sig_sha: [u8; 32] = Sha256::digest(prov.sigstore_bundle_json.as_bytes()).into();
-    let expected_prepared_len = i64::try_from(cand.prepared_bytes.len()).ok();
     if existing.trust_tier != prov.trust_tier
         || existing.archive_sha256 != Some(prov.archive_sha256)
-        || existing.sigstore_sha256 != Some(expected_sig_sha)
+        || existing.sigstore_bundle_json.as_deref() != Some(prov.sigstore_bundle_json.as_str())
         || existing.prepared_digest != cand.prepared_digest
-        || Some(existing.prepared_len) != expected_prepared_len
     {
         return false;
     }
     match existing.archive_len {
         Some(inline_len) => i64::try_from(prov.archive_len()).ok() == Some(inline_len),
-        None => archive_cache_dir.is_some_and(|dir| {
-            verify_external_archive_len(dir, &prov.archive_sha256, prov.archive_len())
-        }),
+        None => archive_cache_dir
+            .is_some_and(|dir| load_signed_archive(dir, &prov.archive_sha256).is_ok()),
     }
 }
 
@@ -2200,587 +1918,110 @@ fn record_from_row_without_archive(
     })
 }
 
-fn snapshot_cache_matches(
-    row: &sqlx::sqlite::SqliteRow,
-    record: &BundleRegistryRecord,
-) -> Result<bool, BundleRegistryError> {
-    let Some(cache_format_version) = row.try_get::<Option<i64>, _>("cache_format_version")? else {
-        return Ok(false);
-    };
-    if cache_format_version != i64::from(crate::bundle::validation::PREPARED_FORMAT_VERSION) {
-        return Ok(false);
-    }
-    let prepared_len: i64 = row.try_get("prepared_len")?;
-    let cache_version: Option<String> = row.try_get("cache_version")?;
-    let cache_publisher: Option<String> = row.try_get("cache_publisher")?;
-    let cache_source_digest: Option<Vec<u8>> = row.try_get("cache_source_digest")?;
-    let cache_prepared_digest: Option<String> = row.try_get("cache_prepared_digest")?;
-    let cache_prepared_len: Option<i64> = row.try_get("cache_prepared_len")?;
-    Ok(cache_version.as_deref() == Some(record.version.as_str())
-        && cache_publisher.as_deref() == Some(record.publisher.as_str())
-        && cache_source_digest.as_deref() == Some(record.source_digest.as_slice())
-        && cache_prepared_digest.as_deref() == Some(record.prepared_digest.as_str())
-        && cache_prepared_len == Some(prepared_len))
-}
-
-fn try_decode_plan_state_row(
-    row: &sqlx::sqlite::SqliteRow,
-    bundle_id: &str,
-) -> Result<Option<PlanStateRow>, BundleRegistryError> {
-    let Some(cache_format_version) = row.try_get::<Option<i64>, _>("cache_format_version")? else {
-        return Ok(None);
-    };
-    if cache_format_version != i64::from(crate::bundle::validation::PREPARED_FORMAT_VERSION) {
-        return Ok(None);
-    }
-    let version: String = row.try_get("version")?;
-    let publisher: String = row.try_get("publisher")?;
-    let source_digest_vec: Vec<u8> = row.try_get("source_digest")?;
-    let prepared_digest: String = row.try_get("prepared_digest")?;
-    let prepared_len: i64 = row.try_get("prepared_len")?;
-    let archive_len: Option<i64> = row.try_get("archive_len")?;
-
-    let cache_version: Option<String> = row.try_get("cache_version")?;
-    let cache_publisher: Option<String> = row.try_get("cache_publisher")?;
-    let cache_source_digest: Option<Vec<u8>> = row.try_get("cache_source_digest")?;
-    let cache_prepared_digest: Option<String> = row.try_get("cache_prepared_digest")?;
-    let cache_prepared_len: Option<i64> = row.try_get("cache_prepared_len")?;
-    let cache_archive_len: Option<i64> = row.try_get("cache_archive_len")?;
-    if cache_version.as_deref() != Some(version.as_str())
-        || cache_publisher.as_deref() != Some(publisher.as_str())
-        || cache_source_digest.as_deref() != Some(source_digest_vec.as_slice())
-        || cache_prepared_digest.as_deref() != Some(prepared_digest.as_str())
-        || cache_prepared_len != Some(prepared_len)
-        || cache_archive_len != archive_len
-    {
-        return Ok(None);
-    }
-    let Ok(source_digest) = <[u8; 32]>::try_from(source_digest_vec) else {
-        return Ok(None);
-    };
-    let Some(claimed_label) = row.try_get::<Option<String>, _>("cache_claimed_trust_tier")? else {
-        return Ok(None);
-    };
-    let Some(trust_tier) = parse_trust_tier_label(&claimed_label) else {
-        return Ok(None);
-    };
-    let Some(manifest_bytes) = row.try_get::<Option<Vec<u8>>, _>("cache_manifest_bytes")? else {
-        return Ok(None);
-    };
-    let Ok(bundle) = serde_json::from_slice::<Bundle>(&manifest_bytes) else {
-        return Ok(None);
-    };
-    let id = bundle.identity();
-    if id.id != bundle_id || id.version != version || id.publisher != publisher {
-        return Ok(None);
-    }
-    let archive_sha256 = row
-        .try_get::<Option<Vec<u8>>, _>("cache_archive_sha256")?
-        .and_then(|b| <[u8; 32]>::try_from(b).ok());
-    let sigstore_sha256 = row
-        .try_get::<Option<Vec<u8>>, _>("cache_sigstore_sha256")?
-        .and_then(|b| <[u8; 32]>::try_from(b).ok());
-    Ok(Some(PlanStateRow {
-        bundle_id: bundle_id.to_owned(),
-        version,
-        publisher,
-        source_digest,
-        prepared_digest,
-        prepared_len,
+fn plan_state_row(
+    rec: &BundleRegistryRecord,
+    prepared: &PreparedCatalog,
+    archive_len: Option<i64>,
+) -> PlanStateRow {
+    PlanStateRow {
+        source_digest: rec.source_digest,
+        prepared_digest: rec.prepared_digest.clone(),
         archive_len,
-        trust_tier,
-        archive_sha256,
-        sigstore_sha256,
-        bundle,
-    }))
-}
-
-fn validate_fast_cache_common(
-    row: &sqlx::sqlite::SqliteRow,
-    archive_cache_dir: Option<&Path>,
-    policy_digest: &[u8; 32],
-    current_root_digest: Option<&[u8; 32]>,
-) -> Result<Option<TrustTier>, BundleRegistryError> {
-    let Some(cache_format_version) = row.try_get::<Option<i64>, _>("cache_format_version")? else {
-        return Ok(None);
-    };
-    if cache_format_version != i64::from(crate::bundle::validation::PREPARED_FORMAT_VERSION) {
-        return Ok(None);
+        trust_tier: rec.trust_tier,
+        archive_sha256: rec.archive_sha256,
+        sigstore_bundle_json: rec.sigstore_bundle_json.clone(),
+        bundle: crate::bundle::without_native_library_payload(&prepared.bundles()[0]),
     }
-
-    let version: String = row.try_get("version")?;
-    let publisher: String = row.try_get("publisher")?;
-    let source_digest: Vec<u8> = row.try_get("source_digest")?;
-    let prepared_digest: String = row.try_get("prepared_digest")?;
-    let prepared_len: i64 = row.try_get("prepared_len")?;
-    let archive_len: Option<i64> = row.try_get("archive_len")?;
-
-    let cache_version: Option<String> = row.try_get("cache_version")?;
-    let cache_publisher: Option<String> = row.try_get("cache_publisher")?;
-    let cache_source_digest: Option<Vec<u8>> = row.try_get("cache_source_digest")?;
-    let cache_prepared_digest: Option<String> = row.try_get("cache_prepared_digest")?;
-    let cache_prepared_len: Option<i64> = row.try_get("cache_prepared_len")?;
-    let cache_archive_len: Option<i64> = row.try_get("cache_archive_len")?;
-
-    if cache_version.as_deref() != Some(version.as_str())
-        || cache_publisher.as_deref() != Some(publisher.as_str())
-        || cache_source_digest.as_deref() != Some(source_digest.as_slice())
-        || cache_prepared_digest.as_deref() != Some(prepared_digest.as_str())
-        || cache_prepared_len != Some(prepared_len)
-        || cache_archive_len != archive_len
-    {
-        return Ok(None);
-    }
-
-    let Some(claimed_label) = row.try_get::<Option<String>, _>("cache_claimed_trust_tier")? else {
-        return Ok(None);
-    };
-    let Some(verified_label) = row.try_get::<Option<String>, _>("cache_verified_trust_tier")?
-    else {
-        return Ok(None);
-    };
-    let (Some(claimed_tier), Some(verified_tier)) = (
-        parse_trust_tier_label(&claimed_label),
-        parse_trust_tier_label(&verified_label),
-    ) else {
-        return Ok(None);
-    };
-
-    if claimed_tier == TrustTier::Official {
-        let Some(root_digest) = current_root_digest else {
-            return Ok(None);
-        };
-        let cache_policy: Option<Vec<u8>> = row.try_get("cache_policy_digest")?;
-        let cache_root: Option<Vec<u8>> = row.try_get("cache_root_digest")?;
-        if cache_policy.as_deref() != Some(policy_digest.as_slice())
-            || cache_root.as_deref() != Some(root_digest.as_slice())
-        {
-            return Ok(None);
-        }
-        if verified_tier == TrustTier::Official && archive_len.is_none() {
-            let Some(sha_vec) = row.try_get::<Option<Vec<u8>>, _>("cache_archive_sha256")? else {
-                return Ok(None);
-            };
-            let Ok(sha) = <[u8; 32]>::try_from(sha_vec) else {
-                return Ok(None);
-            };
-            let Some(dir) = archive_cache_dir else {
-                return Ok(None);
-            };
-            if !verify_external_archive_stat(dir, &sha) {
-                return Ok(None);
-            }
-        }
-    }
-
-    Ok(Some(verified_tier))
-}
-
-fn try_decode_fast_catalog_row(
-    row: &sqlx::sqlite::SqliteRow,
-    bundle_id: &str,
-    native_cache_dir: &Path,
-    archive_cache_dir: Option<&Path>,
-    policy_digest: &[u8; 32],
-    current_root_digest: Option<&[u8; 32]>,
-) -> Result<Option<PreparedCatalog>, BundleRegistryError> {
-    let Some(verified_tier) =
-        validate_fast_cache_common(row, archive_cache_dir, policy_digest, current_root_digest)?
-    else {
-        return Ok(None);
-    };
-    let Some(manifest_bytes) = row.try_get::<Option<Vec<u8>>, _>("cache_manifest_bytes")? else {
-        return Ok(None);
-    };
-    let native_sha256: Option<String> = row.try_get("cache_native_sha256")?;
-    if let Some(sha256) = native_sha256 {
-        let (Some(size), Some(mtime_secs), Some(mtime_nanos), Some(ino)) = (
-            row.try_get::<Option<i64>, _>("cache_native_size")?,
-            row.try_get::<Option<i64>, _>("cache_native_mtime_secs")?,
-            row.try_get::<Option<i64>, _>("cache_native_mtime_nanos")?,
-            row.try_get::<Option<i64>, _>("cache_native_ino")?,
-        ) else {
-            return Ok(None);
-        };
-        let meta = ExtractedNativeMeta {
-            sha256,
-            size,
-            mtime_secs,
-            mtime_nanos,
-            ino,
-        };
-        if !verify_extracted_native_fast(native_cache_dir, &meta) {
-            return Ok(None);
-        }
-    }
-
-    let Ok(bundle) = serde_json::from_slice::<Bundle>(&manifest_bytes) else {
-        return Ok(None);
-    };
-    if bundle.identity().id != bundle_id {
-        return Ok(None);
-    }
-    let prepared_digest: String = row.try_get("prepared_digest")?;
-    let Ok(catalog) =
-        PreparedCatalog::from_verified_manifest_bundle(bundle, prepared_digest, verified_tier)
-    else {
-        return Ok(None);
-    };
-    Ok(Some(catalog))
-}
-
-fn try_decode_fast_summary_row(
-    row: &sqlx::sqlite::SqliteRow,
-    bundle_id: &str,
-    archive_cache_dir: Option<&Path>,
-    policy_digest: &[u8; 32],
-    current_root_digest: Option<&[u8; 32]>,
-) -> Result<Option<InstalledBundleSummary>, BundleRegistryError> {
-    let Some(verified_tier) =
-        validate_fast_cache_common(row, archive_cache_dir, policy_digest, current_root_digest)?
-    else {
-        return Ok(None);
-    };
-    let Some(manifest_bytes) = row.try_get::<Option<Vec<u8>>, _>("cache_manifest_bytes")? else {
-        return Ok(None);
-    };
-    let version: String = row.try_get("version")?;
-    let publisher: String = row.try_get("publisher")?;
-    let source_digest_vec: Vec<u8> = row.try_get("source_digest")?;
-    let Ok(source_digest) = <[u8; 32]>::try_from(source_digest_vec) else {
-        return Ok(None);
-    };
-    let prepared_digest: String = row.try_get("prepared_digest")?;
-    let Ok(bundle) = serde_json::from_slice::<Bundle>(&manifest_bytes) else {
-        return Ok(None);
-    };
-    let id = bundle.identity();
-    if id.id != bundle_id || id.version != version || id.publisher != publisher {
-        return Ok(None);
-    }
-    let archive_sha256 = row
-        .try_get::<Option<Vec<u8>>, _>("cache_archive_sha256")?
-        .and_then(|b| <[u8; 32]>::try_from(b).ok());
-    let abi = native_abi_major(&bundle);
-    Ok(Some(InstalledBundleSummary {
-        bundle_id: bundle_id.to_owned(),
-        version,
-        publisher,
-        source_digest,
-        prepared_digest,
-        trust_tier: verified_tier,
-        archive_sha256,
-        native_abi_major: abi,
-        bundle,
-    }))
-}
-
-fn try_decode_fast_cli_row(
-    row: &sqlx::sqlite::SqliteRow,
-    bundle_id: &str,
-    archive_cache_dir: Option<&Path>,
-    policy_digest: &[u8; 32],
-    current_root_digest: Option<&[u8; 32]>,
-) -> Result<Option<BundleCliCacheEntry>, BundleRegistryError> {
-    if validate_fast_cache_common(row, archive_cache_dir, policy_digest, current_root_digest)?
-        .is_none()
-    {
-        return Ok(None);
-    }
-    let Some(cli_json) = row.try_get::<Option<Vec<u8>>, _>("cache_cli_json")? else {
-        return Ok(None);
-    };
-    let Some(requires_json) = row.try_get::<Option<Vec<u8>>, _>("cache_requires_json")? else {
-        return Ok(None);
-    };
-    let overrides: Option<String> = row.try_get("cache_overrides")?;
-    let Ok(cli) = serde_json::from_slice::<Vec<CliCommand>>(&cli_json) else {
-        return Ok(None);
-    };
-    let Ok(requires) = serde_json::from_slice::<Vec<String>>(&requires_json) else {
-        return Ok(None);
-    };
-    Ok(Some(BundleCliCacheEntry {
-        bundle_id: bundle_id.to_owned(),
-        overrides,
-        requires,
-        cli,
-    }))
 }
 
 async fn verify_records_parallel(
     records: Vec<BundleRegistryRecord>,
-    native_cache_dir: PathBuf,
     archive_cache_dir: Option<PathBuf>,
-    policy: OfficialPolicy,
-) -> Result<Vec<VerifiedRowOutcome>, BundleRegistryError> {
+    native_cache_dir: Option<PathBuf>,
+    #[cfg(test)] trusted_root_dir: Option<PathBuf>,
+) -> Result<
+    Vec<Result<LoadedBundleRegistryRecord, UnreadableBundleRegistryRecord>>,
+    BundleRegistryError,
+> {
     tokio::task::spawn_blocking(move || {
-        let needs_root = records
-            .iter()
-            .any(|record| record.trust_tier == TrustTier::Official);
-        let root_bundle = if needs_root {
-            cached_bundle_verifier().ok()
-        } else {
-            None
-        };
-        let policy_digest = policy.digest();
-
-        let verify_one = |record: &BundleRegistryRecord| -> VerifiedRowOutcome {
-            match decode_record(record) {
-                Ok(mut prepared) => {
-                    let verified_tier = if record.trust_tier == TrustTier::Official {
-                        root_bundle
-                            .as_ref()
-                            .map_or(TrustTier::Local, |(verifier, _)| {
-                                record.verify_stored_trust_in(
-                                    archive_cache_dir.as_deref(),
-                                    verifier,
-                                    &policy,
-                                )
-                            })
-                    } else {
-                        record.trust_tier
-                    };
-                    prepared.set_verified_trust(verified_tier);
-
-                    let root_digest = root_bundle.as_ref().map(|(_, digest)| *digest);
-                    let native = extract_native_library(&native_cache_dir, &prepared.bundles()[0]);
-                    let stripped =
-                        crate::bundle::without_native_library_payload(&prepared.bundles()[0]);
-                    let cache_entry = match native {
-                        Ok(meta) => build_fast_cache_entry_for_record(
-                            record,
-                            &prepared.bundles()[0],
-                            Some(&stripped),
-                            verified_tier,
-                            policy_digest,
-                            root_digest,
-                            meta,
-                        )
-                        .map(Box::new),
-                        Err(error) => {
-                            tracing::warn!(
-                                bundle_id = %record.bundle_id,
-                                error = %error,
-                                "failed to extract native library during fast-cache backfill"
-                            );
-                            None
-                        }
-                    };
-                    let lightweight = if cache_entry.is_some()
-                        || crate::bundle::native_library_identity(&prepared.bundles()[0]).is_none()
-                    {
-                        PreparedCatalog::from_verified_manifest_bundle(
-                            stripped,
-                            prepared.digest().to_owned(),
-                            verified_tier,
-                        )
-                        .unwrap_or_else(|_| prepared.without_native_library_payload())
-                    } else {
-                        prepared
-                    };
-                    VerifiedRowOutcome::Readable {
-                        bundle_id: record.bundle_id.clone(),
-                        catalog: lightweight,
-                        source_digest: record.source_digest,
-                        verified_tier,
-                        archive_sha256: record.archive_sha256,
-                        cache_entry,
-                    }
-                }
-                Err(error) => VerifiedRowOutcome::Unreadable(unreadable_record_ref(record, &error)),
+        let policy = OfficialPolicy::hya_official_bundles();
+        let load_verifier = || {
+            #[cfg(test)]
+            if let Some(dir) = trusted_root_dir.as_deref() {
+                return crate::bundle_trust::cached_bundle_verifier(Some(dir)).ok();
             }
+            cached_bundle_verifier().ok()
         };
-
+        let verifier = records
+            .iter()
+            .any(|record| record.trust_tier == TrustTier::Official)
+            .then(load_verifier)
+            .flatten();
+        let verify_one = |record: BundleRegistryRecord| {
+            let mut prepared =
+                decode_record(&record).map_err(|error| unreadable_record_ref(&record, &error))?;
+            let trust_tier =
+                record.verify_archive_in(archive_cache_dir.as_deref(), |digest, sig| {
+                    verifier.as_ref().is_some_and(|(verifier, _)| {
+                        verifier
+                            .verify_artifact_bundle(digest, sig, &policy)
+                            .is_ok()
+                    })
+                });
+            prepared.set_verified_trust(trust_tier);
+            if let Some(dir) = native_cache_dir.as_deref() {
+                match extract_native_library(dir, &prepared.bundles()[0]) {
+                    Ok(_) => prepared = prepared.without_native_library_payload(),
+                    Err(error) => tracing::warn!(
+                        bundle_id = %record.bundle_id,
+                        %error,
+                        "failed to extract native library while loading bundle"
+                    ),
+                }
+            }
+            Ok(LoadedBundleRegistryRecord {
+                record,
+                trust_tier,
+                prepared,
+            })
+        };
         let workers = records.len().min(parallel_verify_workers());
         if workers <= 1 {
-            return records.iter().map(verify_one).collect();
+            return records.into_iter().map(verify_one).collect();
         }
 
-        let next = AtomicUsize::new(0);
-        let slots: Vec<std::sync::Mutex<Option<VerifiedRowOutcome>>> = (0..records.len())
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let next = &next;
-                let slots = &slots;
-                let records = &records;
-                let verify_one = &verify_one;
-                scope.spawn(move || {
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(record) = records.get(idx) else {
-                            break;
-                        };
-                        let outcome = verify_one(record);
-                        *slots[idx]
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
-                    }
-                });
-            }
+        let records = std::sync::Mutex::new(records.into_iter().enumerate());
+        let mut results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut results = Vec::new();
+                        loop {
+                            let next = records
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .next();
+                            let Some((idx, record)) = next else { break };
+                            results.push((idx, verify_one(record)));
+                        }
+                        results
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Vec<_>>()
         });
-        slots
-            .into_iter()
-            .filter_map(|cell| {
-                cell.into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            })
-            .collect()
+        results.sort_unstable_by_key(|(idx, _)| *idx);
+        results.into_iter().map(|(_, result)| result).collect()
     })
     .await
     .map_err(|error| data_err(format!("bundle verification worker failed: {error}")))
-}
-
-fn build_fast_cache_entry_for_record(
-    record: &BundleRegistryRecord,
-    bundle: &Bundle,
-    stripped_bundle: Option<&Bundle>,
-    verified_tier: TrustTier,
-    policy_digest: [u8; 32],
-    root_digest: Option<[u8; 32]>,
-    native: Option<ExtractedNativeMeta>,
-) -> Option<FastCacheEntry> {
-    if record.trust_tier == TrustTier::Official && root_digest.is_none() {
-        return None;
-    }
-    let prepared_len = i64::try_from(record.prepared_bytes.len()).ok()?;
-    let archive_len = match &record.signed_archive {
-        Some(archive) => Some(i64::try_from(archive.len()).ok()?),
-        None => None,
-    };
-    let owned_stripped;
-    let stripped = match stripped_bundle {
-        Some(s) => s,
-        None => {
-            owned_stripped = crate::bundle::without_native_library_payload(bundle);
-            &owned_stripped
-        }
-    };
-    let manifest_bytes = serde_json::to_vec(stripped).ok()?;
-    let cli_json = serde_json::to_vec(bundle.cli()).ok()?;
-    let requires_json = serde_json::to_vec(bundle.requires()).ok()?;
-    let sigstore_sha256 = record
-        .sigstore_bundle_json
-        .as_deref()
-        .map(|json| Sha256::digest(json.as_bytes()).into());
-    Some(FastCacheEntry {
-        bundle_id: record.bundle_id.clone(),
-        version: record.version.clone(),
-        publisher: record.publisher.clone(),
-        source_digest: record.source_digest,
-        prepared_digest: record.prepared_digest.clone(),
-        prepared_len,
-        archive_len,
-        claimed_trust_tier: record.trust_tier,
-        verified_trust_tier: verified_tier,
-        archive_sha256: record.archive_sha256,
-        sigstore_sha256,
-        policy_digest: (record.trust_tier == TrustTier::Official).then_some(policy_digest),
-        root_digest: (record.trust_tier == TrustTier::Official)
-            .then_some(root_digest)
-            .flatten(),
-        format_version: i64::from(bundle.format_version),
-        manifest_bytes,
-        cli_json,
-        requires_json,
-        overrides: bundle.overrides().map(ToOwned::to_owned),
-        native,
-    })
-}
-
-async fn write_fast_cache_entry(
-    tx: &mut Transaction<'_, Sqlite>,
-    entry: &FastCacheEntry,
-) -> Result<(), BundleRegistryError> {
-    sqlx::query(
-        "INSERT INTO bundle_fast_cache
-            (bundle_id, version, publisher, source_digest, prepared_digest,
-             prepared_len, archive_len, claimed_trust_tier, verified_trust_tier,
-             archive_sha256, sigstore_sha256, policy_digest, root_digest,
-             format_version, manifest_bytes, cli_json, requires_json, overrides,
-             native_sha256, native_size, native_mtime_secs, native_mtime_nanos, native_ino)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(bundle_id) DO UPDATE SET
-            version = excluded.version,
-            publisher = excluded.publisher,
-            source_digest = excluded.source_digest,
-            prepared_digest = excluded.prepared_digest,
-            prepared_len = excluded.prepared_len,
-            archive_len = excluded.archive_len,
-            claimed_trust_tier = excluded.claimed_trust_tier,
-            verified_trust_tier = excluded.verified_trust_tier,
-            archive_sha256 = excluded.archive_sha256,
-            sigstore_sha256 = excluded.sigstore_sha256,
-            policy_digest = excluded.policy_digest,
-            root_digest = excluded.root_digest,
-            format_version = excluded.format_version,
-            manifest_bytes = excluded.manifest_bytes,
-            cli_json = excluded.cli_json,
-            requires_json = excluded.requires_json,
-            overrides = excluded.overrides,
-            native_sha256 = excluded.native_sha256,
-            native_size = excluded.native_size,
-            native_mtime_secs = excluded.native_mtime_secs,
-            native_mtime_nanos = excluded.native_mtime_nanos,
-            native_ino = excluded.native_ino",
-    )
-    .bind(&entry.bundle_id)
-    .bind(&entry.version)
-    .bind(&entry.publisher)
-    .bind(entry.source_digest.as_slice())
-    .bind(&entry.prepared_digest)
-    .bind(entry.prepared_len)
-    .bind(entry.archive_len)
-    .bind(trust_tier_label(entry.claimed_trust_tier))
-    .bind(trust_tier_label(entry.verified_trust_tier))
-    .bind(entry.archive_sha256.as_ref().map(<[u8; 32]>::as_slice))
-    .bind(entry.sigstore_sha256.as_ref().map(<[u8; 32]>::as_slice))
-    .bind(entry.policy_digest.as_ref().map(<[u8; 32]>::as_slice))
-    .bind(entry.root_digest.as_ref().map(<[u8; 32]>::as_slice))
-    .bind(entry.format_version)
-    .bind(&entry.manifest_bytes)
-    .bind(&entry.cli_json)
-    .bind(&entry.requires_json)
-    .bind(&entry.overrides)
-    .bind(entry.native.as_ref().map(|meta| meta.sha256.as_str()))
-    .bind(entry.native.as_ref().map(|meta| meta.size))
-    .bind(entry.native.as_ref().map(|meta| meta.mtime_secs))
-    .bind(entry.native.as_ref().map(|meta| meta.mtime_nanos))
-    .bind(entry.native.as_ref().map(|meta| meta.ino))
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-async fn write_fast_cache_entry_guarded(
-    tx: &mut Transaction<'_, Sqlite>,
-    entry: &FastCacheEntry,
-) -> Result<(), BundleRegistryError> {
-    let matches: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM installed_bundle
-         WHERE bundle_id = ?
-           AND version = ?
-           AND publisher = ?
-           AND source_digest = ?
-           AND prepared_digest = ?
-           AND length(prepared_bytes) = ?
-           AND length(signed_archive) IS ?",
-    )
-    .bind(&entry.bundle_id)
-    .bind(&entry.version)
-    .bind(&entry.publisher)
-    .bind(entry.source_digest.as_slice())
-    .bind(&entry.prepared_digest)
-    .bind(entry.prepared_len)
-    .bind(entry.archive_len)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if matches.is_some() {
-        write_fast_cache_entry(tx, entry).await?;
-    }
-    Ok(())
 }
 
 fn unreadable_record_ref(
@@ -2831,15 +2072,8 @@ fn validate_provenance(
     let loaded_archive;
     let archive_bytes: &[u8] = match &p.archive {
         ProvenanceArchive::Inline(bytes) => bytes,
-        ProvenanceArchive::Externalized { dir, len } => {
-            loaded_archive = load_signed_archive(dir, &p.archive_sha256).map_err(data_err)?;
-            if loaded_archive.len() != *len
-                || Sha256::digest(&loaded_archive)[..] != p.archive_sha256
-            {
-                return Err(data_err(
-                    "signed archive does not match the install candidate",
-                ));
-            }
+        ProvenanceArchive::Staged { file, .. } => {
+            loaded_archive = load_archive(file.path(), &p.archive_sha256).map_err(data_err)?;
             &loaded_archive
         }
     };
@@ -2917,10 +2151,7 @@ fn resolve_archive_cache_dir(path: &str) -> Option<PathBuf> {
     if is_memory_db(path) {
         None
     } else {
-        Path::new(path)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join("archives"))
+        Path::new(path).parent().map(|p| p.join("archives"))
     }
 }
 
@@ -2983,97 +2214,85 @@ fn externalize_or_keep_archive(
     }
 }
 
+// The caller holds the shared archive lock through publication and registry commit.
 fn store_signed_archive(dir: &Path, sha: &[u8; 32], bytes: &[u8]) -> Result<(), String> {
-    ensure_private_dir(dir)?;
     let dest = archive_path_in(dir, sha);
-    if verify_external_archive_len(dir, sha, bytes.len())
-        && sha256_file_bytes(&dest).is_ok_and(|d| d == *sha)
-    {
-        return Ok(());
+    if load_signed_archive(dir, sha).is_ok() {
+        File::open(&dest)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| e.to_string())?;
+    } else {
+        let tmp = write_archive_temp(dir, bytes)?;
+        tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+        tmp.persist(&dest).map_err(|e| e.error.to_string())?;
     }
+    #[cfg(unix)]
+    {
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())?;
+        // The archive directory may have just been created.
+        let parent = dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn write_archive_temp(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
+    ensure_private_dir(dir)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".archive-")
         .tempfile_in(dir)
         .map_err(|e| e.to_string())?;
-    std::io::Write::write_all(&mut tmp, bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
-    }
-    tmp.persist(&dest).map_err(|e| e.error.to_string())?;
-    Ok(())
-}
-
-fn verify_external_archive_stat(dir: &Path, sha: &[u8; 32]) -> bool {
-    let dest = archive_path_in(dir, sha);
-    let Ok(meta) = std::fs::symlink_metadata(&dest) else {
-        return false;
-    };
-    if !meta.file_type().is_file()
-        || meta.len() == 0
-        || meta.len() > crate::bundle::PUBLIC_PACKAGE_MAX_BYTES as u64
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.uid() != current_euid() || (meta.mode() & 0o077) != 0 {
-            return false;
-        }
-    }
-    true
-}
-
-fn verify_external_archive_len(dir: &Path, sha: &[u8; 32], expected_len: usize) -> bool {
-    let dest = archive_path_in(dir, sha);
-    let Ok(meta) = std::fs::symlink_metadata(&dest) else {
-        return false;
-    };
-    if !meta.file_type().is_file() || meta.len() != expected_len as u64 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.uid() != current_euid() || (meta.mode() & 0o077) != 0 {
-            return false;
-        }
-    }
-    true
+    tmp.write_all(bytes).map_err(|e| e.to_string())?;
+    Ok(tmp)
 }
 
 fn load_signed_archive(dir: &Path, sha: &[u8; 32]) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let dest = archive_path_in(dir, sha);
-    let meta = std::fs::symlink_metadata(&dest).map_err(|e| e.to_string())?;
-    if !meta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", dest.display()));
+    load_archive(&archive_path_in(dir, sha), sha)
+}
+
+fn load_archive(path: &Path, sha: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        if meta.uid() != current_euid() {
-            return Err(format!("{} is not owned by current user", dest.display()));
-        }
-        if (meta.mode() & 0o077) != 0 {
-            return Err(format!("{} has unsafe permissions", dest.display()));
+        if meta.uid() != current_euid() || (meta.mode() & 0o077) != 0 {
+            return Err(format!(
+                "{} is not a private file owned by the current user",
+                path.display()
+            ));
         }
     }
-    let max = crate::bundle::PUBLIC_PACKAGE_MAX_BYTES as u64;
-    if meta.len() > max {
-        return Err(format!("{} exceeds archive size limit", dest.display()));
+    let max = crate::bundle::PUBLIC_PACKAGE_MAX_BYTES;
+    if meta.len() > max as u64 {
+        return Err(format!("{} exceeds archive size limit", path.display()));
     }
-    let mut out = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    std::fs::File::open(&dest)
-        .map_err(|e| e.to_string())?
-        .take(max + 1)
+    let mut out = Vec::with_capacity(meta.len() as usize);
+    file.take(max as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| e.to_string())?;
-    if out.len() > crate::bundle::PUBLIC_PACKAGE_MAX_BYTES {
-        return Err(format!("{} exceeds archive size limit", dest.display()));
+    if out.len() > max {
+        return Err(format!("{} exceeds archive size limit", path.display()));
+    }
+    if Sha256::digest(&out)[..] != *sha {
+        return Err(format!("{} does not match archive SHA-256", path.display()));
     }
     Ok(out)
 }
@@ -3146,7 +2365,6 @@ fn verify_extracted_native_fast(cache_dir: &Path, expected: &ExtractedNativeMeta
 }
 
 fn sha256_file_bytes(path: &Path) -> Result<[u8; 32], String> {
-    use std::io::Read as _;
     let mut file = std::fs::File::open(path)
         .map_err(|error| format!("open {} for sha256: {error}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -3329,6 +2547,200 @@ async fn refuse<T>(
 mod tests {
     use super::*;
 
+    mod signing_fixture {
+        use super::{Digest, Sha256};
+        use base64::{Engine, engine::general_purpose::STANDARD as B64};
+        use rcgen::{
+            BasicConstraints, CertificateParams, CustomExtension, ExtendedKeyUsagePurpose, IsCa,
+            KeyPair, KeyUsagePurpose, date_time_ymd,
+        };
+        use ring::{
+            rand::SystemRandom,
+            signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+        };
+        use serde_json::json;
+        use x509_cert::{
+            Certificate,
+            der::{
+                Decode, Encode,
+                asn1::{OctetString, Utf8StringRef},
+            },
+        };
+
+        const BUNDLE_CLAIMS: [(u64, &str); 6] = [
+            (8, "https://token.actions.githubusercontent.com"),
+            (17, "338064108"),
+            (12, "https://github.com/chrono-foundry/hya-bundles"),
+            (
+                9,
+                "https://github.com/chrono-foundry/hya-bundles/.github/workflows/release-official-bundle.yml@refs/tags/v1",
+            ),
+            (14, "refs/tags/v1"),
+            (11, "github-hosted"),
+        ];
+
+        fn extension(suffix: u64, der: Vec<u8>) -> CustomExtension {
+            CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 57264, 1, suffix], der)
+        }
+
+        fn leaf_params(claims: impl IntoIterator<Item = (u64, &'static str)>) -> CertificateParams {
+            let mut params = CertificateParams::new(vec!["fixture.example".to_owned()]).unwrap();
+            params.not_before = date_time_ymd(2025, 1, 1);
+            params.not_after = date_time_ymd(2025, 1, 2);
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::CodeSigning];
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            for (oid, value) in claims {
+                params.custom_extensions.push(extension(
+                    oid,
+                    Utf8StringRef::new(value).unwrap().to_der().unwrap(),
+                ));
+            }
+            params
+                .custom_extensions
+                .push(extension(1, BUNDLE_CLAIMS[0].1.as_bytes().to_vec()));
+            params
+        }
+
+        fn sign(key: &KeyPair, message: &[u8]) -> Vec<u8> {
+            let rng = SystemRandom::new();
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, key.serialized_der(), &rng)
+                .unwrap()
+                .sign(&rng, message)
+                .unwrap()
+                .as_ref()
+                .to_vec()
+        }
+
+        // Build an RFC 6962 precertificate SCT. The fixture log shares a key with Rekor.
+        fn sct_extension(
+            spki: &[u8],
+            log_key: &KeyPair,
+            precert: &[u8],
+            time: u64,
+        ) -> CustomExtension {
+            let tbs = Certificate::from_der(precert)
+                .unwrap()
+                .tbs_certificate
+                .to_der()
+                .unwrap();
+            let mut message = vec![0, 0]; // SCT version and certificate-timestamp signature type.
+            message.extend(time.to_be_bytes());
+            message.extend([0, 1]); // Precertificate entry.
+            message.extend(Sha256::digest(spki));
+            message.extend(&u32::try_from(tbs.len()).unwrap().to_be_bytes()[1..]);
+            message.extend(tbs);
+            message.extend([0, 0]); // Empty extensions.
+            let sig = sign(log_key, &message);
+
+            let mut sct = vec![0];
+            sct.extend(Sha256::digest(log_key.public_key_der()));
+            sct.extend(time.to_be_bytes());
+            sct.extend([0, 0, 4, 3]); // Empty extensions, ECDSA/SHA-256.
+            sct.extend(u16::try_from(sig.len()).unwrap().to_be_bytes());
+            sct.extend(sig);
+
+            let len = u16::try_from(sct.len()).unwrap();
+            let mut list = (len + 2).to_be_bytes().to_vec();
+            list.extend(len.to_be_bytes());
+            list.extend(sct);
+            CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 4, 1, 11129, 2, 4, 2],
+                OctetString::new(list).unwrap().to_der().unwrap(),
+            )
+        }
+
+        pub(super) fn sign_archive_fixture(artifact: &[u8]) -> (String, String) {
+            const INTEGRATED_TIME: u64 = 1_735_689_601;
+            let ca_key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+            let ca = params.self_signed(&ca_key).unwrap();
+            let log_key = KeyPair::generate().unwrap();
+            let leaf_key = KeyPair::generate().unwrap();
+            let mut params = leaf_params(BUNDLE_CLAIMS);
+            // The serial stays identical when the precertificate is reissued with the SCT.
+            params.serial_number = Some(42u64.into());
+            let precert = params.clone().signed_by(&leaf_key, &ca, &ca_key).unwrap();
+            params.custom_extensions.push(sct_extension(
+                &ca_key.public_key_der(),
+                &log_key,
+                precert.der(),
+                INTEGRATED_TIME * 1000,
+            ));
+            let leaf = params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+
+            let log_id = Sha256::digest(log_key.public_key_der());
+            let log = json!({
+                "baseUrl": "https://log.example",
+                "hashAlgorithm": "SHA2_256",
+                "publicKey": {
+                    "rawBytes": B64.encode(log_key.public_key_der()),
+                    "keyDetails": "PKIX_ECDSA_P256_SHA_256"
+                },
+                "logId": {"keyId": B64.encode(log_id)}
+            });
+            let root = json!({
+                "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+                "tlogs": [log.clone()], "ctlogs": [log],
+                "certificateAuthorities": [{
+                    "subject": {}, "uri": "https://fulcio.example",
+                    "certChain": {"certificates": [{"rawBytes": B64.encode(ca.der())}]}
+                }]
+            });
+            let artifact_hash = Sha256::digest(artifact);
+            let verifier = B64.encode(leaf.pem());
+            let kind = "hashedrekord";
+            let sig = B64.encode(sign(&leaf_key, artifact));
+            let spec = json!({
+                "data": {"hash": {"algorithm": "sha256", "value": hex::encode(artifact_hash)}},
+                "signature": {"content": sig, "publicKey": {"content": verifier}}
+            });
+            let body = json!({"apiVersion": "0.0.1", "kind": kind, "spec": spec}).to_string();
+            let leaf_hash = Sha256::new()
+                .chain_update([0])
+                .chain_update(&body)
+                .finalize();
+            let checkpoint = format!("log.example\n1\n{}\n", B64.encode(leaf_hash));
+            let mut checkpoint_sig = log_id[..4].to_vec();
+            checkpoint_sig.extend(sign(&log_key, checkpoint.as_bytes()));
+            let checkpoint = format!(
+                "{checkpoint}\n— log.example {}\n",
+                B64.encode(checkpoint_sig)
+            );
+            let body = B64.encode(body);
+            let set = serde_json_canonicalizer::to_vec(&json!({
+                "body": body, "integratedTime": INTEGRATED_TIME, "logIndex": 0,
+                "logID": hex::encode(log_id)
+            }))
+            .unwrap();
+            let bundle = json!({
+                "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                "messageSignature": {
+                    "messageDigest": {"algorithm": "SHA2_256", "digest": B64.encode(artifact_hash)},
+                    "signature": sig
+                },
+                "verificationMaterial": {
+                    "certificate": {"rawBytes": B64.encode(leaf.der())},
+                    "tlogEntries": [{
+                        "logIndex": "0", "logId": {"keyId": B64.encode(log_id)},
+                        "kindVersion": {"kind": kind, "version": "0.0.1"},
+                        "integratedTime": INTEGRATED_TIME.to_string(),
+                        "inclusionPromise": {"signedEntryTimestamp": B64.encode(sign(&log_key, &set))},
+                        "inclusionProof": {
+                            "logIndex": "0", "treeSize": "1", "rootHash": B64.encode(leaf_hash),
+                            "hashes": [], "checkpoint": {"envelope": checkpoint}
+                        },
+                        "canonicalizedBody": body
+                    }]
+                }
+            });
+            (root.to_string(), bundle.to_string())
+        }
+    }
+
+    use signing_fixture::sign_archive_fixture;
+
     fn native_cli_candidate(
         id: &str,
         ver: &str,
@@ -3386,6 +2798,216 @@ mod tests {
         }
     }
 
+    async fn insert_legacy_cache(
+        reg: &BundleRegistry,
+        bundle: &Bundle,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        sqlx::query(
+            "INSERT INTO bundle_fast_cache
+               (bundle_id, version, publisher, source_digest, prepared_digest, prepared_len,
+                claimed_trust_tier, verified_trust_tier, format_version, manifest_bytes,
+                cli_json, requires_json, overrides)
+             SELECT bundle_id, version, publisher, source_digest, prepared_digest,
+                    length(prepared_bytes), 'local', 'local', ?, ?, ?, ?, ?
+             FROM installed_bundle WHERE bundle_id = ?",
+        )
+        .bind(i64::from(bundle.format_version))
+        .bind(serde_json::to_vec(bundle)?)
+        .bind(serde_json::to_vec(bundle.cli())?)
+        .bind(serde_json::to_vec(bundle.requires())?)
+        .bind(bundle.overrides())
+        .bind(&bundle.identity().id)
+        .execute(&reg.pool)
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forged_cache_cannot_change_trust_manifest_cli_or_plans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let id = "test/authentic";
+        let (authentic, cand) =
+            native_cli_candidate(id, "1.0.0", "authentic-cli", b"authentic-native", [3; 32]);
+        let (forged, _) =
+            native_cli_candidate(id, "1.0.0", "injected-cli", b"injected-native", [4; 32]);
+        reg.install(&[], NamespaceInstallPolicy::DenyConflicts, cand)
+            .await?;
+        insert_legacy_cache(&reg, &authentic.bundles()[0]).await?;
+        let mut manifest = serde_json::to_value(&forged.bundles()[0])?;
+        manifest["overrides"] = serde_json::json!("test/forged");
+        manifest["namespace"] = serde_json::json!("forged");
+        let (verifier, root_digest) = cached_bundle_verifier()?;
+        let policy_digest = OfficialPolicy::hya_official_bundles().digest();
+        drop(verifier);
+        let fake_archive = b"forged archive";
+        let sha = Sha256::digest(fake_archive).into();
+        let archive_dir = reg.archive_cache_dir().unwrap();
+        {
+            let _lock = reg.lock_archives(false).await?;
+            store_signed_archive(archive_dir, &sha, fake_archive)?;
+        }
+        for claimed in ["local", "official"] {
+            sqlx::query(
+                "UPDATE bundle_fast_cache SET claimed_trust_tier = ?, verified_trust_tier = 'official',
+                 manifest_bytes = ?, cli_json = ?, overrides = 'test/forged', archive_sha256 = ?,
+                 root_digest = ?, policy_digest = ? WHERE bundle_id = ?",
+            )
+            .bind(claimed)
+            .bind(serde_json::to_vec(&manifest)?)
+            .bind(serde_json::to_vec(forged.bundles()[0].cli())?)
+            .bind(sha.as_slice())
+            .bind(root_digest.as_slice())
+            .bind(policy_digest.as_slice())
+            .bind(id)
+            .execute(&reg.pool)
+            .await?;
+
+            let (_, catalogs, unreadable) = reg.verified_catalogs().await?;
+            assert!(unreadable.is_empty());
+            assert!(!BundleCatalog::from_verified_catalogs(&[&catalogs[0]])?.is_official(id));
+            let (_, summaries) = reg.installed_summaries().await?;
+            let summary = &summaries[id];
+            assert_eq!(summary.trust_tier, TrustTier::Local);
+            assert!(!summary.requires_official_replacement);
+            let entries = reg.verified_cli_entries().await?;
+            assert_eq!(entries[0].cli[0].name, "authentic-cli");
+            assert_eq!(entries[0].overrides, None);
+            for bundle in [&catalogs[0].bundles()[0], &summary.bundle] {
+                assert_eq!(bundle.cli()[0].name, "authentic-cli");
+                assert_eq!(bundle.overrides(), None);
+                assert_eq!(
+                    crate::bundle::native_library_identity(bundle),
+                    crate::bundle::native_library_identity(&authentic.bundles()[0])
+                );
+            }
+
+            let collision = agent_candidate(
+                "test/other",
+                "1.0.0",
+                authentic.bundles()[0].namespace(),
+                "other-agent",
+                None,
+                [5; 32],
+            );
+            let prepared =
+                PreparedCatalog::decode(&collision.prepared_bytes, &collision.prepared_digest)?;
+            let verified = VerifiedInstallCandidate::from_prepared(
+                collision.source_digest,
+                &prepared,
+                &[],
+                2,
+                None,
+            )?;
+            assert!(matches!(
+                reg.plan_install_batch_verified(
+                    &[],
+                    NamespaceInstallPolicy::DenyConflicts,
+                    &[verified]
+                )
+                .await,
+                Err(BundleRegistryError::NamespaceConflict { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verification_of_an_older_snapshot_cannot_backfill_after_update()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.sqlite3");
+        let reader = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let writer = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let id = "test/race";
+        let (old, cand) = native_cli_candidate(id, "1.0.0", "old-cli", b"old-native", [1; 32]);
+        reader
+            .install(&[], NamespaceInstallPolicy::DenyConflicts, cand)
+            .await?;
+        insert_legacy_cache(&reader, &old.bundles()[0]).await?;
+        let record = record_from_row(&sqlx::query(INSTALLED_ROWS).fetch_one(&reader.pool).await?)?;
+
+        // Verification can still be holding the old row after the update trigger runs.
+        let (_, cand) = native_cli_candidate(id, "1.1.0", "new-cli", b"new-native", [2; 32]);
+        writer
+            .install(&[], NamespaceInstallPolicy::DenyConflicts, cand)
+            .await?;
+        let mut old_result =
+            verify_records_parallel(vec![record], reader.archive_cache_dir.clone(), None, None)
+                .await?;
+        assert_eq!(
+            old_result.remove(0).unwrap().prepared.bundles()[0].cli()[0].name,
+            "old-cli"
+        );
+
+        let (generation, cats, _) = reader.verified_catalogs().await?;
+        assert_eq!(generation, 2);
+        assert_eq!(cats[0].bundles()[0].cli()[0].name, "new-cli");
+        assert_eq!(
+            reader.installed_summaries().await?.1[id].bundle.cli()[0].name,
+            "new-cli"
+        );
+        assert_eq!(
+            reader.verified_cli_entries().await?[0].cli[0].name,
+            "new-cli"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM bundle_fast_cache")
+            .fetch_one(&reader.pool)
+            .await?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overwrite_batch_rejects_displacement_and_conflicting_duplicate_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reg = BundleRegistry::connect(":memory:").await?;
+        let pol = NamespaceInstallPolicy::OverwriteConflicts;
+        let verify = |cand: BundleInstallCandidate| {
+            let prepared =
+                PreparedCatalog::decode(&cand.prepared_bytes, &cand.prepared_digest).unwrap();
+            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prepared, &[], 1, None)
+                .unwrap()
+        };
+        for (id, version, ns) in [
+            ("test/second", "1.0.0", "shared"),
+            ("test/first", "2.0.0", "different"),
+        ] {
+            let first = verify(agent_candidate(
+                "test/first",
+                "1.0.0",
+                "shared",
+                "first",
+                None,
+                [1; 32],
+            ));
+            let second = verify(agent_candidate(id, version, ns, "second", None, [2; 32]));
+            assert!(
+                BundleRegistry::plan_install_batch_empty(&[], pol, &[&first, &second]).is_err()
+            );
+            assert!(
+                reg.plan_install_batch_refs(&[], pol, &[&first, &second])
+                    .await
+                    .is_err()
+            );
+            assert!(
+                reg.install_batch_with_provenance_checked(
+                    &[],
+                    pol,
+                    vec![(first, None), (second, None)],
+                    true,
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(reg.generation().await?, 0);
+            assert!(reg.snapshot().await?.bundles.is_empty());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn registry_disabled_native_extract_and_descriptors()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3403,12 +3025,6 @@ mod tests {
         let extracted = reg.native_library_path(&lib_sha).unwrap();
         assert_eq!(std::fs::read(&extracted)?, lib_bytes);
 
-        // Install populated bundle_fast_cache immediately.
-        let cached_count: i64 = sqlx::query_scalar("SELECT count(*) FROM bundle_fast_cache")
-            .fetch_one(&reg.pool)
-            .await?;
-        assert_eq!(cached_count, 1);
-
         let (g, cats, unrd) = reg.verified_catalogs().await?;
         assert_eq!((g, cats.len(), unrd.len()), (1, 1, 0));
         assert!(
@@ -3425,19 +3041,12 @@ mod tests {
             "demo-fast"
         );
 
-        // Clearing bundle_fast_cache and deleting extracted .so lazily backfills both.
-        sqlx::query("DELETE FROM bundle_fast_cache")
-            .execute(&reg.pool)
-            .await?;
+        // A missing native library is recovered from the installed prepared bytes.
         std::fs::remove_file(&extracted)?;
         assert!(!extracted.exists());
-        let (_, backfilled, unrd) = reg.verified_catalogs().await?;
-        assert_eq!((backfilled.len(), unrd.len()), (1, 0));
+        let (_, recovered, unrd) = reg.verified_catalogs().await?;
+        assert_eq!((recovered.len(), unrd.len()), (1, 0));
         assert_eq!(std::fs::read(&extracted)?, lib_bytes);
-        let cached_after: i64 = sqlx::query_scalar("SELECT count(*) FROM bundle_fast_cache")
-            .fetch_one(&reg.pool)
-            .await?;
-        assert_eq!(cached_after, 1);
 
         // Tampering with extracted .so invalidates fast check and re-extracts original bytes.
         std::fs::write(&extracted, b"tampered-native-bytes")?;
@@ -3456,11 +3065,6 @@ mod tests {
         assert!(reg.disabled_bundle_ids().await?.contains("test/native"));
         reg.uninstall("test/native").await?;
         assert!(reg.disabled_bundle_ids().await?.is_empty());
-        let cached_after_uninstall: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM bundle_fast_cache")
-                .fetch_one(&reg.pool)
-                .await?;
-        assert_eq!(cached_after_uninstall, 0);
         Ok(())
     }
 
@@ -3518,8 +3122,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_install_is_atomic_idempotent_and_populates_fast_cache()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn batch_install_is_atomic_and_idempotent() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let reg =
             BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
@@ -3573,10 +3176,6 @@ mod tests {
                 BundleInstallOutcome::Installed { generation: 1 },
             ]
         );
-        let cached: i64 = sqlx::query_scalar("SELECT count(*) FROM bundle_fast_cache")
-            .fetch_one(&reg.pool)
-            .await?;
-        assert_eq!(cached, 3);
         let wal_path = dir.path().join("registry.sqlite3-wal");
         let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         assert_eq!(
@@ -3624,22 +3223,27 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn external_archive_storage_and_memory_fallback() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let dir = tempfile::tempdir()?;
-        let reg =
-            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+    fn archive_fixture(
+        version: &str,
+    ) -> (
+        Vec<u8>,
+        PreparedCatalog,
+        BundleInstallCandidate,
+        BundleInstallProvenance,
+    ) {
+        let manifest = format!(
+            "kind: Bundle\nschema_version: 2\nidentity: {{ id: test/arch, version: {version}, publisher: test }}\n"
+        );
         let source = crate::bundle::BundleSource::new(
             "test/arch",
             vec![crate::bundle::SourceFile::new(
                 "bundle.yaml",
-                b"kind: Bundle\nschema_version: 2\nidentity: { id: test/arch, version: 1.0.0, publisher: test }\n".as_slice(),
+                manifest.into_bytes(),
             )],
         );
-        let archive = crate::bundle_tooling::write_public_package(&source)?;
-        let sha: [u8; 32] = Sha256::digest(&archive).into();
-        let prep = inspect_public_package_prepared_only(&archive)?;
+        let archive = crate::bundle_tooling::write_public_package(&source).unwrap();
+        let sha = Sha256::digest(&archive).into();
+        let prep = inspect_public_package_prepared_only(&archive).unwrap();
         let cand = BundleInstallCandidate {
             source_digest: sha,
             prepared_digest: prep.digest().into(),
@@ -3651,9 +3255,226 @@ mod tests {
             archive_sha256: sha,
             sigstore_bundle_json: "{}".into(),
             trust_tier: TrustTier::Official,
-            root_digest: [0xaa; 32],
             verified_prepared_digest: Some(prep.digest().into()),
         };
+        (archive, prep, cand, prov)
+    }
+
+    async fn assert_archive_tier(
+        reg: &BundleRegistry,
+        tier: TrustTier,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_, cats, unreadable) = reg.verified_catalogs().await?;
+        assert!(unreadable.is_empty());
+        assert_eq!(cats.len(), 1);
+        assert_eq!(
+            BundleCatalog::from_verified_catalogs(&[&cats[0]])?.is_official("test/arch"),
+            tier == TrustTier::Official
+        );
+        let snap = reg.snapshot_with_catalogs().await?;
+        assert!(snap.unreadable.is_empty());
+        assert_eq!(snap.bundles[0].trust_tier, tier);
+        assert_eq!(
+            BundleCatalog::from_verified_catalogs(&[&snap.bundles[0].prepared])?
+                .is_official("test/arch"),
+            tier == TrustTier::Official
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_removal_truncation_and_restoration_reverify_on_both_read_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mut reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let (archive, _, cand, mut prov) = archive_fixture("1.0.0");
+        let (root, sig) = sign_archive_fixture(&archive);
+        let root_path = dir.path().join("trusted_root.json");
+        std::fs::write(&root_path, &root)?;
+        reg.trusted_root_dir = Some(dir.path().to_path_buf());
+        prov.sigstore_bundle_json = sig;
+        let arch_path = archive_path_in(reg.archive_cache_dir().unwrap(), &cand.source_digest);
+        reg.install_with_provenance(&[], NamespaceInstallPolicy::DenyConflicts, cand, Some(prov))
+            .await?;
+        assert_archive_tier(&reg, TrustTier::Official).await?;
+
+        let backup = arch_path.with_extension("backup");
+        std::fs::rename(&arch_path, &backup)?;
+        assert_archive_tier(&reg, TrustTier::Local).await?;
+        std::fs::rename(&backup, &arch_path)?;
+        assert_archive_tier(&reg, TrustTier::Official).await?;
+
+        std::fs::write(&arch_path, &archive[..archive.len() / 2])?;
+        assert_archive_tier(&reg, TrustTier::Local).await?;
+        std::fs::write(&arch_path, &archive)?;
+        assert_archive_tier(&reg, TrustTier::Official).await?;
+
+        let mut same_size = archive.clone();
+        same_size[0] ^= 1;
+        std::fs::write(&arch_path, &same_size)?;
+        assert_archive_tier(&reg, TrustTier::Local).await?;
+        std::fs::write(&arch_path, &archive)?;
+        assert_archive_tier(&reg, TrustTier::Official).await?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&arch_path, std::fs::Permissions::from_mode(0o644))?;
+            assert_archive_tier(&reg, TrustTier::Local).await?;
+            std::fs::set_permissions(&arch_path, std::fs::Permissions::from_mode(0o600))?;
+            assert_archive_tier(&reg, TrustTier::Official).await?;
+        }
+
+        std::fs::remove_file(&root_path)?;
+        assert_archive_tier(&reg, TrustTier::Local).await?;
+        std::fs::write(&root_path, &root)?;
+        assert_archive_tier(&reg, TrustTier::Official).await?;
+
+        // A valid signature and archive must also authorize the exact installed manifest.
+        let (_, _, different, _) = archive_fixture("1.1.0");
+        sqlx::query("UPDATE installed_bundle SET version = '1.1.0', prepared_bytes = ?, prepared_digest = ?")
+            .bind(different.prepared_bytes).bind(different.prepared_digest).execute(&reg.pool).await?;
+        assert_archive_tier(&reg, TrustTier::Local).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checked_replacement_requires_official_provenance_even_if_archive_is_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let (_, _, cand, prov) = archive_fixture("1.0.0");
+        let arch_path = archive_path_in(reg.archive_cache_dir().unwrap(), &cand.source_digest);
+        let (_, prep, next, next_prov) = archive_fixture("1.1.0");
+        let verified =
+            VerifiedInstallCandidate::from_prepared(next.source_digest, &prep, &[], 2, None)?;
+        let policy = NamespaceInstallPolicy::DenyConflicts;
+        assert_eq!(
+            reg.plan_install_batch_refs(&[], policy, &[&verified])
+                .await?[0]
+                .action,
+            BundleInstallAction::Install
+        );
+        reg.install_with_provenance(&[], policy, cand, Some(prov))
+            .await?;
+        std::fs::remove_file(&arch_path)?;
+
+        let summary = &reg.installed_summaries().await?.1["test/arch"];
+        assert_eq!(summary.trust_tier, TrustTier::Local);
+        assert!(summary.requires_official_replacement);
+        let err = reg
+            .install_batch_with_provenance_checked(
+                &[],
+                policy,
+                vec![(verified.clone(), None)],
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BundleRegistryError::BundleRegistryData(msg) if msg.contains("requires official provenance"))
+        );
+        assert_eq!(reg.generation().await?, 1);
+        reg.install_batch_with_provenance_checked(
+            &[],
+            policy,
+            vec![(verified, Some(next_prov))],
+            true,
+        )
+        .await?;
+        assert_eq!(reg.generation().await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_reclamation_preserves_a_concurrent_reinstall_and_removes_orphans()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.sqlite3");
+        let remover = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let installer = BundleRegistry::connect(&path.to_string_lossy()).await?;
+        let (_, prep, cand, mut prov) = archive_fixture("1.0.0");
+        let policy = NamespaceInstallPolicy::DenyConflicts;
+        remover
+            .install_with_provenance(&[], policy, cand.clone(), Some(prov.clone()))
+            .await?;
+        let arch_dir = installer.archive_cache_dir().unwrap();
+        let arch_path = archive_path_in(arch_dir, &cand.source_digest);
+        assert!(prov.externalize_into(arch_dir));
+        let verified =
+            VerifiedInstallCandidate::from_prepared(cand.source_digest, &prep, &[], 2, None)?;
+
+        // Hold the shared lock across uninstall's SQL commit to interleave a second install.
+        let lock = installer.lock_archives(false).await?.unwrap();
+        let exclusive = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(".archives.lock"))?;
+        assert!(matches!(
+            exclusive.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let uninstall = tokio::spawn(async move { remover.uninstall("test/arch").await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while installer.generation().await.unwrap() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        drop(lock);
+
+        // Either the reclaimer or the installer can acquire the lock first.
+        let reinstall = installer
+            .install_batch_with_provenance_checked(
+                &[],
+                policy,
+                vec![(verified.clone(), Some(prov.clone()))],
+                true,
+            )
+            .await;
+        uninstall.await??;
+        if matches!(reinstall, Err(BundleRegistryError::BundleRegistryBusy)) {
+            // The uninstall's post-commit checkpoint can briefly hold the SQLite writer lock.
+            installer
+                .install_batch_with_provenance_checked(
+                    &[],
+                    policy,
+                    vec![(verified, Some(prov))],
+                    true,
+                )
+                .await?;
+        } else {
+            reinstall?;
+        }
+        assert!(arch_path.is_file());
+        let (_, _, replacement, proof) = archive_fixture("1.1.0");
+        let replacement_path = archive_path_in(arch_dir, &replacement.source_digest);
+        let orphan_path = arch_dir.join("abandoned.hyabundle");
+        let staging_path = arch_dir.join(".archive-active.hyabundle");
+        std::fs::write(&orphan_path, b"abandoned")?;
+        std::fs::write(&staging_path, b"staged")?;
+        installer
+            .install_with_provenance(&[], policy, replacement, Some(proof))
+            .await?;
+        assert!(!arch_path.exists());
+        assert!(!orphan_path.exists());
+        assert!(staging_path.exists());
+        assert!(replacement_path.is_file());
+        installer.uninstall("test/arch").await?;
+        assert!(!replacement_path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_archive_storage_and_memory_fallback() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let reg =
+            BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
+        let (archive, prep, cand, prov) = archive_fixture("1.0.0");
+        let sha = cand.source_digest;
         // Fast provenance validation succeeds when verified_prepared_digest matches.
         validate_provenance(&cand, Some(&prov))?;
         // Mismatched source_digest is rejected even if verified_prepared_digest matches.
@@ -3685,30 +3506,14 @@ mod tests {
             .join(format!("{}.hyabundle", hex::encode(sha)));
         assert_eq!(std::fs::read(&arch_path)?, archive);
 
-        // Deleting the external archive invalidates even a populated fast cache and demotes to Local.
-        let (_, cats_before, _) = reg.verified_catalogs().await?;
-        assert_eq!(cats_before.len(), 1);
-        std::fs::remove_file(&arch_path)?;
-        assert!(!verify_external_archive_stat(
-            &dir.path().join("archives"),
-            &sha
-        ));
-        let (_, cats_missing, _) = reg.verified_catalogs().await?;
-        assert_eq!(cats_missing.len(), 1);
-        assert!(
-            !BundleCatalog::from_verified_catalogs(&[&cats_missing[0]])?.is_official("test/arch")
-        );
+        // A valid archive with invalid signature data remains Local.
+        assert_archive_tier(&reg, TrustTier::Local).await?;
 
         // Corrupting inline signed_archive via SQL triggers cache invalidation and demotes to Local.
-        std::fs::write(&arch_path, &archive)?;
         sqlx::query("UPDATE installed_bundle SET signed_archive = ? WHERE bundle_id = 'test/arch'")
             .bind(b"tampered-inline-archive".as_slice())
             .execute(&reg.pool)
             .await?;
-        let cache_after_tamper: i64 = sqlx::query_scalar("SELECT count(*) FROM bundle_fast_cache")
-            .fetch_one(&reg.pool)
-            .await?;
-        assert_eq!(cache_after_tamper, 0);
         let snap_tampered = reg.snapshot_with_catalogs().await?;
         assert_eq!(snap_tampered.bundles[0].trust_tier, TrustTier::Local);
 
