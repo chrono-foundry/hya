@@ -257,26 +257,26 @@ impl ToolPermission {
             return Ok(self.dispatch(generation, execution).await);
         }
         let ledger = &self.approver.modes.grants;
-        let lock = ledger.mutation.clone().lock_owned().await;
+        let (session, root) = (self.approver.session, self.approver.root);
+        let locks = ledger.lock_grant_owners(session, root).await;
         if self.live_parent_roots().await.as_ref() != parent_roots
             || self.generation() != generation
         {
             return Ok(None);
         }
-        let (session, root) = (self.approver.session, self.approver.root);
         let Some(staged) = ledger.charge_plan(grants, session, root) else {
             return Ok(None);
         };
         let charged = if staged.is_empty() {
             let ok = ledger.charge(grants, session, root);
-            drop(lock);
+            drop(locks);
             ok
         } else {
             let (ids, modes) = (grants.to_vec(), self.approver.modes.clone());
             engine
                 .commit_grant_tx(claim, session, staged, move || {
                     let ok = modes.grants.charge(&ids, session, root);
-                    drop(lock);
+                    drop(locks);
                     ok
                 })
                 .await?
@@ -725,7 +725,7 @@ impl SessionEngine {
         };
         self.load_session_grants(session).await?;
         let ledger = &self.session_permissions.grants;
-        let lock = ledger.mutation.clone().lock_owned().await;
+        let lock = ledger.mutation_for(session).lock_owned().await;
         let entry = {
             let sessions = mlock(&self.session_permissions.sessions);
             let Some(cell) = sessions.get(&session) else {
@@ -771,7 +771,7 @@ impl SessionEngine {
     ) -> Result<bool, CoreError> {
         self.load_session_grants(session).await?;
         let ledger = &self.session_permissions.grants;
-        let lock = ledger.mutation.clone().lock_owned().await;
+        let lock = ledger.mutation_for(session).lock_owned().await;
         let Some(grant) = ledger.revocation(session, id, false) else {
             return Ok(false);
         };
@@ -810,11 +810,9 @@ impl SessionEngine {
         session: SessionId,
     ) -> Option<PermissionBudgetCheckpoint> {
         let modes = self.session_permissions.clone();
-        if !modes.grants.has_pending_budget(session) {
-            return None;
-        }
-        let lock = modes.grants.mutation.clone().lock_owned().await;
-        let (root, events) = modes.grants.budget_checkpoint(session);
+        let root = modes.grants.pending_budget_root(session)?;
+        let locks = modes.grants.lock_grant_owners(session, root).await;
+        let (root, events) = modes.grants.budget_checkpoint(session)?;
         if events.is_empty() {
             modes.grants.finish_budget_checkpoint(session, root);
             return None;
@@ -823,7 +821,7 @@ impl SessionEngine {
             events,
             on_commit: Box::new(move || {
                 modes.grants.finish_budget_checkpoint(session, root);
-                drop(lock);
+                drop(locks);
             }),
         })
     }
@@ -841,7 +839,7 @@ impl SessionEngine {
     async fn load_session_grants(&self, session: SessionId) -> Result<(), CoreError> {
         let ledger = &self.session_permissions.grants;
         if !ledger.loaded(session) {
-            let _lock = ledger.mutation.lock().await;
+            let _lock = ledger.mutation_for(session).lock_owned().await;
             if !ledger.loaded(session) {
                 ledger.restore(
                     session,

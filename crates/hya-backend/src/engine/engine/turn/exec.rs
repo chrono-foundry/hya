@@ -1725,7 +1725,7 @@ impl TurnToolGate<'_> {
             .await?;
         let ledger = &ctx.engine.session_permissions.grants;
         let step_end = if last_batch {
-            Some(ledger.mutation.lock().await)
+            Some(ledger.mutation_for(ctx.session).lock_owned().await)
         } else {
             None
         };
