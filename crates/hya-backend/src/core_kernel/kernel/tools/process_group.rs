@@ -4,7 +4,7 @@ use crate::tool::ToolError;
 use crate::tool::deadline::{self, RunDeadline};
 use std::io;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -247,7 +247,7 @@ fn peek_exit(pgid: u32) -> io::Result<Option<ExitStatus>> {
 }
 
 #[cfg(target_os = "linux")]
-fn proc_live(p: &Path) -> Option<(bool, u32)> {
+fn proc_live(p: &std::path::Path) -> Option<(bool, u32)> {
     let b = std::fs::read(p.join("stat")).ok()?;
     let mut f = std::str::from_utf8(&b[b.iter().rposition(|&c| c == b')')? + 1..])
         .ok()?

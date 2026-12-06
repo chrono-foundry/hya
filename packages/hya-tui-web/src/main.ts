@@ -114,9 +114,10 @@ if (import.meta.main) {
     const opts = parseArgs(process.argv.slice(2))
     if (!opts) process.stdout.write(usage)
     else {
-      const host = startHost(opts); process.stdout.write(`hya-tui-web listening on ${host.url}\n`)
+      const host = startHost(opts)
       let stopping = false; const stop = () => { if (!stopping) { stopping = true; void host.stop().finally(() => process.exit(0)) } }
       for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, stop)
+      process.stdout.write(`hya-tui-web listening on ${host.url}\n`)
     }
   } catch (e) { process.stderr.write(`${e instanceof Error ? e.message : String(e)}\n${usage}`); process.exit(2) }
 }

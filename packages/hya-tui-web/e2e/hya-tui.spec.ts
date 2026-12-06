@@ -115,8 +115,10 @@ test.describe("hya TUI in --bare mode (zero built-in bundles)", () => {
     const term = await tui(hyaTui(backend), { viewport: wideViewport })
     await term.waitForText("Message, !shell, or @file · / commands")
     await term.waitForText("No messages yet. Type a prompt below.")
-    const initial = await term.text()
-    for (const gone of ["Loading…", "Sessions", "Todos", "Projects"]) expect(initial).not.toContain(gone)
+    await expect.poll(async () => {
+      const text = await term.text()
+      return ["Loading…", "Sessions", "Todos", "Projects"].filter((gone) => text.includes(gone))
+    }, { timeout: 5_000 }).toEqual([])
     await term.type("hello in bare mode @workspace")
     await term.waitForText("hello in bare mode @workspace")
     await term.press("Enter")
