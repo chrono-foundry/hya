@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
   <defs>
-    <linearGradient id="hya-fav-g" x1="8" y1="2" x2="24" y2="30" gradientUnits="userSpaceOnUse">
+    <linearGradient id="hya-fav-g" x1="64" y1="36" x2="192" y2="211" gradientUnits="userSpaceOnUse">
       <stop class="gt" offset="0%" stop-color="#0B6F94"/>
       <stop class="gb" offset="100%" stop-color="#102030"/>
     </linearGradient>
@@ -9,16 +9,18 @@
     .gt { stop-color: #0B6F94; }
     .gb { stop-color: #102030; }
     .m1 { fill: #FFFFFF; }
-    .m2 { fill: #73C8E8; }
+    .m2 { stroke: #73C8E8; }
     @media (prefers-color-scheme: dark) {
       .gt { stop-color: #8CD6F2; }
       .gb { stop-color: #2589B5; }
       .m1 { fill: #0B111B; }
-      .m2 { fill: #FFFFFF; }
+      .m2 { stroke: #FFFFFF; }
     }
   </style>
-  <path d="M 6.86 2.00 L 13.07 9.29 L 18.93 9.29 L 25.14 2.00 L 28.21 14.43 L 29.57 16.86 L 16.00 30.00 L 2.43 16.86 L 3.79 14.43 Z" fill="url(#hya-fav-g)"/>
-  <path class="m1" d="M 7.30 13.40 L 9.30 11.40 L 14.20 16.30 L 9.30 21.20 L 7.30 19.20 L 10.20 16.30 Z"/>
-  <path class="m1" d="M 11.90 21.20 L 14.70 18.40 L 19.30 18.40 L 16.50 21.20 Z"/>
-  <path class="m2" d="M 18.30 21.20 L 21.10 18.40 L 24.30 18.40 L 21.50 21.20 Z"/>
+  <g transform="translate(-4.48 -3.76) scale(0.16)">
+    <path d="M 128 64 C 143 64 157 68 168 75 L 199 42 Q 206 36 207 45 L 213 130 C 214 174 177 211 128 211 C 79 211 42 174 43 130 L 49 45 Q 50 36 57 42 L 88 75 C 99 68 113 64 128 64 Z" fill="url(#hya-fav-g)"/>
+    <path class="m1" d="M 66 125 L 75.5 115.5 L 100 140 L 75.5 164.5 L 66 155 L 81 140 Z"/>
+    <path class="m1" d="M 97 164.5 L 108.5 153 L 140.5 153 L 129 164.5 Z"/>
+    <ellipse class="m2" cx="167" cy="140" rx="16.5" ry="19" fill="none" stroke-width="11.5"/>
+  </g>
 </svg>
