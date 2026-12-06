@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
-const LIVE_INTERVAL: Duration = Duration::from_millis(17);
+const LIVE_INTERVAL: Duration = Duration::from_millis(3);
 pub struct ToolCall {
     pub part: PartId,
     pub call: ToolCallId,
@@ -243,6 +243,7 @@ struct Live {
     next_at: Option<Instant>,
     pending: VecDeque<(PartId, E)>,
     sleep: Option<Pin<Box<Sleep>>>,
+    sleep_armed: bool,
 }
 impl Live {
     fn fields(ev: &mut E) -> (PartId, &mut String) {
@@ -251,6 +252,11 @@ impl Live {
             | E::ReasoningDelta { part, delta, .. }
             | E::ToolInputDelta { part, delta, .. } => (*part, delta),
             _ => unreachable!("expected live delta"),
+        }
+    }
+    fn on_part_start(&mut self) {
+        if self.pending.is_empty() {
+            self.next_at = None;
         }
     }
     fn push(&mut self, emit: &dyn Emit, mut ev: E) {
@@ -273,12 +279,16 @@ impl Live {
     fn emit_next(&mut self, emit: &dyn Emit) {
         if let Some((_, ev)) = self.pending.pop_front() {
             self.publish(emit, ev);
+        } else {
+            self.sleep_armed = false;
         }
     }
     fn flush_part(&mut self, emit: &dyn Emit, part: PartId) {
         let pos = self.pending.iter().position(|(id, _)| *id == part);
         match pos.and_then(|i| self.pending.remove(i)) {
-            Some((_, E::ToolInputDelta { .. })) if self.pending.is_empty() => self.sleep = None,
+            Some((_, E::ToolInputDelta { .. })) if self.pending.is_empty() => {
+                self.sleep_armed = false;
+            }
             Some((_, E::ToolInputDelta { .. })) | None => {}
             Some((_, ev)) => self.publish(emit, ev),
         }
@@ -294,19 +304,20 @@ impl Live {
         if pubbed {
             self.next_at = Some(Instant::now() + LIVE_INTERVAL);
         }
-        self.sleep = None;
+        self.sleep_armed = false;
     }
     fn publish(&mut self, emit: &dyn Emit, ev: E) {
         emit.live(ev);
         let at = Instant::now() + LIVE_INTERVAL;
         self.next_at = Some(at);
         if self.pending.is_empty() {
-            self.sleep = None;
+            self.sleep_armed = false;
         } else {
             self.arm(at);
         }
     }
     fn arm(&mut self, at: Instant) {
+        self.sleep_armed = true;
         match &mut self.sleep {
             Some(s) => s.as_mut().reset(at),
             None => self.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
@@ -341,7 +352,7 @@ async fn drain(
                 expired = Some((stage, 16usize));
                 continue;
             }
-            Some(()) = async { live.sleep.as_mut()?.await; Some(()) }, if live.sleep.is_some() => {
+            Some(()) = async { live.sleep.as_mut()?.await; Some(()) }, if live.sleep_armed => {
                 live.emit_next(emit);
                 continue;
             }
@@ -390,6 +401,7 @@ async fn drain(
                     }
                 }
                 E::TextStart { part, .. } => {
+                    live.on_part_start();
                     b.saw_text_part = true;
                     b.text.push((part, String::new()));
                     emit.live(event.clone());
@@ -427,6 +439,7 @@ async fn drain(
                     let ready = |sl: &mut Pin<Box<Sleep>>| sl.as_mut().now_or_never().is_some();
                     if complete.is_some()
                         && !cancel.is_cancelled()
+                        && live.sleep_armed
                         && live.sleep.as_mut().is_some_and(ready)
                     {
                         live.emit_next(emit);
@@ -434,6 +447,7 @@ async fn drain(
                 }
                 E::ToolInputStart { .. } => {
                     live.flush_all(emit);
+                    live.on_part_start();
                     b.saw_tool = true;
                     emit.live(event.clone());
                     batch.push(event);
@@ -446,6 +460,7 @@ async fn drain(
                 }
                 E::ReasoningStart { part, .. } => {
                     live.flush_all(emit);
+                    live.on_part_start();
                     b.reasoning.push((part, String::new()));
                     emit.live(event.clone());
                     batch.push(event);

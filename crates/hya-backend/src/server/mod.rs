@@ -209,7 +209,9 @@ pub(crate) fn spawn_background_drivers(
     runtime::spawn_busy_tracker(state, busy_updates);
     let mut inv = state.engine.subscribe_catalog_scope_invalidations();
     let notices = state.catalog_updates.clone();
+    let meta_epoch = state.metadata_epoch.clone();
     state.spawn_background(async move {
+        use std::sync::atomic::Ordering;
         use tokio::sync::broadcast::error::RecvError;
         loop {
             let project = match inv.recv().await {
@@ -217,6 +219,7 @@ pub(crate) fn spawn_background_drivers(
                 Ok(_) | Err(RecvError::Lagged(_)) => None,
                 Err(RecvError::Closed) => break,
             };
+            meta_epoch.fetch_add(1, Ordering::AcqRel);
             runtime::publish_catalog_updated(&notices, project);
         }
     });

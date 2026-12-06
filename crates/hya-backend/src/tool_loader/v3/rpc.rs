@@ -265,6 +265,46 @@ impl InboundCall {
 }
 
 impl Incoming {
+    #[cfg(test)]
+    pub(super) fn for_test(options: CallOptions) -> Self {
+        unsafe extern "C" fn noop_complete(
+            _: *mut c_void,
+            _: u64,
+            _: *const ffi::Status,
+            _: ffi::Bytes,
+            _: *const ffi::Attachments,
+        ) {
+        }
+        let slabs = Arc::new(Slabs::new(1));
+        let handles = Arc::new(HandleTable::new(1));
+        let conduits = Arc::new(Conduits::default());
+        let endpoint = Arc::new(Inbound::new(
+            Arc::from("test/bundle"),
+            tokio::runtime::Handle::current(),
+            Arc::clone(&slabs),
+            Arc::clone(&handles),
+            conduits,
+        ));
+        let inner = Arc::new(InboundCall {
+            id: 1,
+            callback: Callback {
+                complete: noop_complete,
+                frame: None,
+                user: ptr::null_mut(),
+            },
+            state: Mutex::default(),
+            changed: Notify::new(),
+            delivery: tokio::sync::Mutex::new(()),
+            slabs,
+            handles,
+        });
+        Self {
+            options,
+            inner,
+            endpoint,
+        }
+    }
+
     pub(crate) fn call_id(&self) -> u64 {
         self.inner.id
     }
@@ -703,6 +743,7 @@ struct OutboundState {
 
 pub(super) struct Outbound {
     pub(super) tool_metrics: super::exports::Metrics,
+    pub(super) tool_completions: super::exports::CompletionHub,
     pub(super) conduits: Arc<Conduits>,
     table: ffi::BundleTable,
     call: ffi::CallFn,
@@ -790,6 +831,7 @@ impl Outbound {
     pub(super) fn new(table: ffi::BundleTable, call: ffi::CallFn, inbound: &Inbound) -> Self {
         Self {
             tool_metrics: Default::default(),
+            tool_completions: Default::default(),
             conduits: Arc::clone(&inbound.conduits),
             table,
             call,

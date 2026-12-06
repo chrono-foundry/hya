@@ -263,7 +263,7 @@ impl SessionEngine {
         }
     }
     pub async fn catalog_place_for_session(&self, s: Sid) -> R<(CatalogScope, PathBuf)> {
-        let p = self.read_projection_shared(s).await?;
+        let p = self.store.read_projection_core(s).await?;
         let w = session_workdir(s, &p)?;
         Ok((self.scope_for_projection(&p, &w).await?, w))
     }
@@ -303,7 +303,7 @@ impl SessionEngine {
             .await
     }
     async fn require_proj(&self, s: Sid, lbl: &str) -> R<Arc<Projection>> {
-        let p = self.read_projection_shared(s).await?;
+        let p = self.store.read_projection_core(s).await?;
         (p.session.id == Some(s))
             .then_some(p)
             .ok_or_else(|| E::Invalid(format!("{lbl} not found: {s}")))
@@ -382,7 +382,7 @@ impl SessionEngine {
         s: Sid,
         b: &TurnBinding,
     ) -> R<Vec<crate::tool::SkillCatalogEntry>> {
-        let p = self.read_projection_shared(s).await?;
+        let p = self.store.read_projection_core(s).await?;
         if p.session.id.is_none() {
             return Err(E::Invalid("session not found".into()));
         }
@@ -485,7 +485,7 @@ impl SessionEngine {
         if let Some(b) = self.active_turn_binding(s) {
             return Ok(b);
         }
-        let p = self.read_projection_shared(s).await?;
+        let p = self.store.read_projection_core(s).await?;
         let w = session_workdir(s, &p)?;
         let opts = BindOpts::new(BundleBind::Turn, true, true);
         let b = self
@@ -503,7 +503,7 @@ impl SessionEngine {
         let b = match self.active_turn_binding(parent) {
             Some(b) => b,
             None => {
-                let p = self.read_projection_shared(parent).await?;
+                let p = self.store.read_projection_core(parent).await?;
                 let opts = BindOpts::new(BundleBind::Work, true, true);
                 self.bind_projected(parent, &p, w, &self.provider_router(), opts)
                     .await?

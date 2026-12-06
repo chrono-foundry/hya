@@ -1063,6 +1063,7 @@ pub(super) async fn set_agent_model(
     let r = am_ctrl(&st)?
         .set_state(&b, &id, pref, &st.agent.model)
         .await?;
+    st.bump_metadata_epoch();
     Ok(Json(with_agent_effort(&st, &b, r).await?))
 }
 pub(super) async fn save_agent_model_configuration(

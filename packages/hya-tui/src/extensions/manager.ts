@@ -16,9 +16,23 @@ interface Running { readonly catalog: CatalogExtension; state: ExtensionState; r
 
 const emptyCtx: ExtensionContext = { terminal: { columns: 0, rows: 0 } }, basicBundle = "hya/basic-tui-components", splitKey = (k: string): [string, string] => { const i = k.lastIndexOf("#"); return i < 0 ? [k, ""] : [k.slice(0, i), k.slice(i + 1)] }, sig = (): [Accessor<number>, () => void] => { const [r, w]: [Accessor<number>, Setter<number>] = createSignal(0); return [r, () => w((v) => v + 1)] }
 const lruGet = <K, V>(m: Map<K, V>, k: K) => { const v = m.get(k); if (v !== undefined) { m.delete(k); m.set(k, v) } return v }, lruSet = <K, V>(m: Map<K, V>, k: K, v: V, cap: number, onEvict?: (e: K) => void) => { if (m.has(k)) m.delete(k); else while (m.size >= cap) { const o = m.keys().next().value; if (o === undefined) break; m.delete(o); onEvict?.(o) } m.set(k, v) }
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false
+    return true
+  }
+  if (Array.isArray(b)) return false
+  const ra = a as Record<string, unknown>, rb = b as Record<string, unknown>, ka = Object.keys(ra), kb = Object.keys(rb)
+  if (ka.length !== kb.length) return false
+  for (let i = 0; i < ka.length; i++) { const k = ka[i]!; if (!Object.hasOwn(rb, k) || !deepEqual(ra[k], rb[k])) return false }
+  return true
+}
 
 export class ExtensionManager {
-  private paneSettings: Readonly<Record<string, { enabled?: boolean }>> = {}; private options: ManagerOptions; private readonly running = new Map<string, Running>(); private context: ExtensionContext = emptyCtx; private contextTimer?: Timer; private host?: HostChannel; private hostStart?: Promise<HostChannel>; private hostIsolated = false; private hostWarning?: string; private requestId = 0; private loadSeq = 0; private lifecycle: Promise<void> = Promise.resolve(); private loaded = false; private catalogError?: string; private settledWaiters: (() => void)[] = []
+  private paneSettings: Readonly<Record<string, { enabled?: boolean }>> = {}; private options: ManagerOptions; private readonly running = new Map<string, Running>(); private context: ExtensionContext = emptyCtx; private contextBuilder?: (perms: ReadonlySet<ExtensionPermission>) => ExtensionContext; private contextTimer?: Timer; private host?: HostChannel; private hostStart?: Promise<HostChannel>; private hostIsolated = false; private hostWarning?: string; private requestId = 0; private loadSeq = 0; private lifecycle: Promise<void> = Promise.resolve(); private loaded = false; private catalogError?: string; private settledWaiters: (() => void)[] = []
   private readonly files = new ExtensionFiles((ext, w, evs) => void this.fsEvent(ext, w, evs)); private readonly formatCache = new Map<string, string>(); private readonly formatInflight = new Set<string>(); private readonly keyQueues = new Map<string, Promise<void>>(); private readonly toolSlots = new Map<string, { read: Accessor<number>; bump: () => void; refs: number }>()
   readonly listVersion: Accessor<number>; private readonly bumpList: () => void; readonly surfaceVersion: Accessor<number>; private readonly bumpSurfaces: () => void; readonly hookVersion: Accessor<number>; private readonly bumpHooks: () => void; readonly toolRegistryVersion: Accessor<number>; private readonly bumpToolRegistry: () => void; readonly formatVersion: Accessor<number>; private readonly bumpFormat: () => void
 
@@ -32,6 +46,15 @@ export class ExtensionManager {
   retainToolSlot(id: string) { this.ensureSlot(id).refs += 1 }; releaseToolSlot(id: string) { const s = this.toolSlots.get(id); if (s && (s.refs = Math.max(0, s.refs - 1)) === 0) this.toolSlots.delete(id) }
   settled() { if (this.isSettled()) return Promise.resolve(); const { promise, resolve } = Promise.withResolvers<void>(); this.settledWaiters.push(resolve); return promise }
   bare() { this.listVersion(); return this.loaded && !this.running.size }; hasSurface(s: ReplaceableSurface) { this.listVersion(); return !this.loaded || Boolean(this.replacement(s)) || this.running.get(basicBundle)?.state === "starting" }
+  hasActiveExtensions(): boolean { this.listVersion(); for (const e of this.running.values()) if (e.state === "running" || e.state === "starting") return true; return false }
+  activePermissions(): ReadonlySet<ExtensionPermission> { const out = new Set<ExtensionPermission>(); for (const e of this.running.values()) if (e.state === "running" || e.state === "starting") for (const p of e.catalog.permissions) out.add(p); return out }
+  hasToolRenderer(tool: string): boolean {
+    this.toolRegistryVersion()
+    for (const e of this.running.values()) if (e.state === "running" && e.contributions) {
+      for (const r of e.contributions.renderers) if (r.target === "tool_call" && (!r.tools || r.tools.includes(tool))) return true
+    }
+    return false
+  }
   visiblePaneOptions() { this.listVersion(); return { hasSurface: (k: "projects" | "sessions" | "todos" | "context" | "jobs") => this.hasSurface(k), hasExtensionPanel: (key: string) => { if (!this.paneEnabled(key)) return false; if (!this.loaded) return true; if (!this.running.size) return false; const [ext, id] = splitKey(key), e = this.running.get(ext); return Boolean(e && (e.state === "starting" || (e.state === "running" && (e.contributions?.panels.some((p) => p.id === id) || e.contributions?.panes.some((p) => p.id === id))))) } } }
   setPaneSettings(s: Readonly<Record<string, { enabled?: boolean }>>) { this.paneSettings = s; this.bumpList() }; paneEnabled = (k: string) => this.paneSettings[k]?.enabled !== false; configure(o: Partial<ManagerOptions>) { this.options = { ...this.options, ...o } }
   sdkVersion = () => this.options.sdk?.version; sandboxPolicy = (): SandboxPolicy => this.options.sandbox ?? "best-effort"; catalogStatus() { this.listVersion(); return defined({ loaded: this.loaded, error: this.catalogError }) }
@@ -58,11 +81,19 @@ export class ExtensionManager {
     })
   }
   async prewarm() { if (this.options.sdk) await this.ensureHost(this.options.sdk).catch(() => undefined) }
-  setContext(ctx: ExtensionContext) { this.context = ctx; if (!this.contextTimer) this.contextTimer = setTimeout(() => { this.contextTimer = undefined; const s = new Map<string, { context: ExtensionContext; json: string }>(); for (const e of this.running.values()) void this.pushContext(e, s) }, this.options.contextIntervalMs ?? 200) }
+  private flushScheduledContext() {
+    this.contextTimer = undefined
+    if (!this.running.size) return
+    if (this.contextBuilder) this.context = this.contextBuilder(this.activePermissions())
+    const s = new Map<string, { context: ExtensionContext; json: string }>()
+    for (const e of this.running.values()) void this.pushContext(e, s)
+  }
+  setContext(ctx: ExtensionContext) { this.contextBuilder = undefined; this.context = ctx; if (!this.running.size) return; if (!this.contextTimer) this.contextTimer = setTimeout(() => this.flushScheduledContext(), this.options.contextIntervalMs ?? 200) }
+  scheduleContext(build: (perms: ReadonlySet<ExtensionPermission>) => ExtensionContext) { this.contextBuilder = build; if (!this.running.size) return; if (!this.contextTimer) this.contextTimer = setTimeout(() => this.flushScheduledContext(), this.options.contextIntervalMs ?? 200) }
   setRoots(roots: readonly string[]) { this.files.setRoots(roots) }
   private async stopAllLocked() { this.loadSeq += 1; clearTimeout(this.contextTimer); this.contextTimer = undefined; const all = [...this.running.values()]; this.running.clear(); this.toolSlots.clear(); this.bumpAll(); await Promise.all(all.map((e) => this.shutdown(e))); await this.stopHost() }
   stopAll() { return this.runLifecycle(() => this.stopAllLocked()) }
-  reset() { return this.runLifecycle(async () => { await this.stopAllLocked(); this.loaded = false; this.catalogError = undefined; this.paneSettings = {}; this.settledWaiters = []; this.context = emptyCtx; this.formatCache.clear(); this.formatInflight.clear(); this.bumpAll() }) }
+  reset() { return this.runLifecycle(async () => { await this.stopAllLocked(); this.loaded = false; this.catalogError = undefined; this.paneSettings = {}; this.settledWaiters = []; this.context = emptyCtx; this.contextBuilder = undefined; this.formatCache.clear(); this.formatInflight.clear(); this.bumpAll() }) }
   private async reloadLocked(id: string) { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); await this.shutdown(e); if (this.running.get(id) !== e) return; e.starts = []; await this.start(e) }
   reload(id: string) { return this.runLifecycle(() => this.reloadLocked(id)) }
   setEnabled(id: string, enabled: boolean) { return this.runLifecycle(async () => { const e = this.running.get(id); if (!e) throw new Error(`No extension ${id}`); if (!enabled) { await this.shutdown(e); e.state = "disabled"; e.reason = "disabled by preference"; this.bumpAll() } else if (e.state === "disabled" || e.state === "blocked" || e.state === "failed") { e.starts = []; await this.start(e) } }) }
@@ -78,7 +109,7 @@ export class ExtensionManager {
     this.surfaceVersion(); const [ext, id] = splitKey(key), e = this.running.get(ext), list = kind === "panel" ? e?.contributions?.panels : e?.contributions?.panes
     if (!e || e.state !== "running" || !list?.some((x) => x.id === id)) return { error: `Extension ${kind} ${key} is not available` }
     const inst = opts?.instance, hash = opts?.input === undefined ? "" : `:${Bun.hash(JSON.stringify(opts.input))}`, cacheKey = `${e.generation}:${w}x${h}${hash}`, slot = `${kind}:${id}${inst ? `@${inst}` : ""}`, cached = e.surfaces.get(slot)
-    if (cached?.key !== cacheKey && !e.inflight.has(slot)) { e.inflight.add(slot); void this.renderSurface(e, defined({ kind, id, instance: inst }), w, h, opts?.input, "forbid").then((view) => { e.inflight.delete(slot); const prev = e.surfaces.get(slot)?.view, same = prev !== undefined && JSON.stringify(prev) === JSON.stringify(view); e.surfaces.set(slot, { key: cacheKey, view: same ? prev : view }); if (!same || cacheKey !== `${e.generation}:${w}x${h}${hash}`) this.bumpSurfaces() }) }
+    if (cached?.key !== cacheKey && !e.inflight.has(slot)) { e.inflight.add(slot); void this.renderSurface(e, defined({ kind, id, instance: inst }), w, h, opts?.input, "forbid").then((view) => { e.inflight.delete(slot); const prev = e.surfaces.get(slot)?.view, same = prev !== undefined && deepEqual(prev, view); e.surfaces.set(slot, { key: cacheKey, view: same ? prev : view }); if (!same || cacheKey !== `${e.generation}:${w}x${h}${hash}`) this.bumpSurfaces() }) }
     return cached?.view ?? {}
   }
   panelView = (key: string, w: number, h: number) => this.cachedSurface("panel", key, w, h); paneView = (key: string, w: number, h: number, opts?: { readonly instance?: string; readonly input?: JsonValue }) => this.cachedSurface("pane", key, w, h, opts)
@@ -95,7 +126,11 @@ export class ExtensionManager {
   toolCall(input: ToolCallInput, resultJson?: string) { this.toolRegistryVersion(); this.ensureSlot(input.id).read(); return this.hookTrees("tool_call", 0, input, resultJson) }
   composer(width: number) { this.hookVersion(); return this.hookTrees("composer", width) }
   format(value: unknown, base: string): string {
-    this.formatVersion(); const fmts = this.ordered((c) => c.formatters); if (!fmts.length || base.length > 64 * 1024) return base
+    if (!this.running.size || base.length > 64 * 1024) return base
+    let any = false
+    for (const e of this.running.values()) if (e.state === "running" && e.contributions?.formatters.length) { any = true; break }
+    if (!any) return base
+    this.formatVersion(); const fmts = this.ordered((c) => c.formatters); if (!fmts.length) return base
     const key = `${fmts.map(({ entry }) => `${entry.catalog.bundleId}@${entry.generation}`).join(",")}:${Bun.hash(JSON.stringify(value) ?? "")}`, cached = lruGet(this.formatCache, key); if (cached !== undefined) return cached
     if (!this.formatInflight.has(key)) { this.formatInflight.add(key); void (async () => { let text = base; for (const { entry, item } of fmts) { const r = await this.call(entry, "tui/format", { formatter: item.id, input: { value: (value ?? null) as JsonValue, text }, width: this.context.terminal.columns }), next = r && r.text !== null ? safeText(r.text) : undefined; if (next !== undefined) text = next } this.formatInflight.delete(key); lruSet(this.formatCache, key, text, this.maxCached()); this.bumpFormat() })() }
     return base
@@ -121,7 +156,7 @@ export class ExtensionManager {
       else value = cmd.command.startsWith("pane.") && this.options.paneCommand ? await this.options.paneCommand(cmd as PaneHostCommand, origin) : await this.options.executeCommand?.(cmd, origin)
       if (!result && "token" in cmd && cmd.token) result = defined({ token: cmd.token, ok: true, value })
     } catch (err) { const msg = errorLine(err); if ("token" in cmd && cmd.token) result = { token: cmd.token, ok: false, error: msg }; else this.options.notice?.(msg) }
-    if (result && e.state === "running") { await this.pushContext(e, new Map()); await this.handled(e, "tui/command_result", await this.call(e, "tui/command_result", { surface: origin.surface, result }), origin) }
+    if (result && e.state === "running") { if (this.contextBuilder) this.context = this.contextBuilder(this.activePermissions()); await this.pushContext(e, new Map()); await this.handled(e, "tui/command_result", await this.call(e, "tui/command_result", { surface: origin.surface, result }), origin) }
   }
   private allowed = (id: string, o: LoadOptions) => { const p = o.enabled(id); return o.remote ? this.running.get(id)?.catalog.firstParty === true || p === true : p !== false }
   private bumpAll = () => { this.bumpList(); this.bumpSurfaces(); this.bumpHooks(); this.bumpToolRegistry(); this.bumpFormat() }
@@ -138,7 +173,7 @@ export class ExtensionManager {
         void this.renderSurface(e, { kind: "renderer", id: item.id }, width, 0, scoped as JsonValue | undefined, item.mode === "decorate" ? "require" : "forbid").then((ren) => {
           e.inflight.delete(slot); if (e.state !== "running") return
           const okShape = target !== "composer" || !ren.node || (ren.node.kind === "column" && ren.node.children.some((c) => c.kind === "slot")), view = okShape ? ren : { error: `${e.catalog.bundleId}: a composer decoration must be a column with { kind: "slot" } as a direct child` }; if (view.error) this.warn(e, view.error)
-          const prev = cache.get(slot)?.view, same = prev !== undefined && JSON.stringify(prev) === JSON.stringify(view), stored = same ? prev : view
+          const prev = cache.get(slot)?.view, same = prev !== undefined && deepEqual(prev, view), stored = same ? prev : view
           if (isTool) { lruSet(cache, slot, { key: cacheKey, view: stored }, this.maxCached(), (ev) => e.latestKeys.delete(ev)); if (!same || e.latestKeys.get(slot) !== cacheKey) this.toolSlots.get(input.id)?.bump() } else { cache.set(slot, { key: cacheKey, view: stored }); if (!same || e.latestKeys.get(slot) !== cacheKey) this.bumpHooks() }
         })
       }
@@ -170,7 +205,9 @@ export class ExtensionManager {
     if (e.state !== "running") return
     const hasExt = e.catalog.permissions.includes("tui.extension_state.read"), key = `${[...e.catalog.permissions].sort().join(" ")}${hasExt ? `::${e.catalog.bundleId}` : ""}`; let view = scoped.get(key)
     if (!view) { const auth = hasExt ? this.authFor(e.catalog.bundleId) : [], ctx = scopeContext(this.context, e.catalog.permissions, defined({ bundleId: e.catalog.bundleId, authorizedBundles: auth.length ? auth : undefined })); view = { context: ctx, json: JSON.stringify(ctx) }; scoped.set(key, view) }
-    if (view.json === e.sentContext) return; e.sentContext = view.json; const ctx = view.context, changed = [...new Set(e.contributions?.renderers.flatMap((r) => r.watch ?? []))].map((f) => [f, JSON.stringify(ctx[f])] as const).filter(([f, json]) => json !== e.sentWatched[f])
+    if (view.json === e.sentContext) return; e.sentContext = view.json; const ctx = view.context
+    const watchFields = e.contributions?.renderers.length ? [...new Set(e.contributions.renderers.flatMap((r) => r.watch ?? []))] : []
+    const changed = watchFields.length ? watchFields.map((f) => [f, JSON.stringify(ctx[f])] as const).filter(([f, json]) => json !== e.sentWatched[f]) : []
     if ((await this.call(e, "tui/context", { context: ctx }))?.invalidate !== false) this.invalidate(e)
     // Once the extension holds the context its watching renderers read, the cards of those watching a changed field render again.
     if (changed.length) { for (const [f, json] of changed) { e.sentWatched[f] = json; e.watchGenerations[f] = (e.watchGenerations[f] ?? 0) + 1 }; this.bumpToolRegistry() }
@@ -201,6 +238,7 @@ export class ExtensionManager {
       const cachedBundle = bundledScriptPath(dir, sdk), hasBundle = await access(cachedBundle).then(() => true, () => false), loaded = await host.request<{ bundled?: string } | null>("host/load", defined({ ext, entry: join(dir, catalog.entry), permissions: catalog.permissions, jit: e.jit, bundledPath: hasBundle ? cachedBundle : undefined, returnBundled: hasBundle ? undefined : true, deadlineMs: this.options.vmDeadlineMs }))
       if (!hasBundle && typeof loaded?.bundled === "string" && loaded.bundled) void writeBundledScript(cachedBundle, loaded.bundled)
       const auth = this.authFor(ext); await this.extReq(host, ext, "tui/initialize", defined({ api_version: extensionApiVersion, sdk_version: sdk.version, extension_id: ext, permissions: catalog.permissions, authorized_bundles: auth.length ? auth : undefined }))
+      if (this.contextBuilder) this.context = this.contextBuilder(this.activePermissions())
       const ctx = scopeContext(this.context, catalog.permissions, defined({ bundleId: ext, authorizedBundles: auth.length ? auth : undefined })); e.sentContext = JSON.stringify(ctx)
       const checked = validateContributions((await this.extReq(host, ext, "tui/activate", { context: ctx }))?.contributions, catalog.permissions); if (typeof checked === "string") throw new Error(checked); if (superseded()) return
       e.contributions = checked.contributions; for (const f of new Set(checked.contributions.renderers.flatMap((r) => r.watch ?? []))) e.sentWatched[f] = JSON.stringify(ctx[f]); e.warnings.push(...checked.warnings); e.state = "running"; e.generation += 1; e.toolGeneration += 1

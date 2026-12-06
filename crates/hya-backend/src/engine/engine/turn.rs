@@ -36,7 +36,7 @@ use crate::engine::hooks::{
     scope_activation_hooks, scope_optional_activation_hooks,
 };
 use crate::engine::prompt::{
-    PromptEnv, discover_context_files, render_environment_and_context, today,
+    PromptEnv, discover_context_files_async, render_environment_and_context, today,
 };
 use crate::engine::runtime_registry::{BundleSourceIdentity, CompiledResourceView};
 use crate::engine::sidecar::{SidecarEnvironment, SidecarHandle, SidecarStart};
@@ -1701,18 +1701,27 @@ impl SessionEngine {
                     (a, agents, res)
                 }
                 None => {
-                    let (a, res) = effective_agent_for_binding_with_sidecar_tools(
-                        agent,
-                        bound_agent.as_str(),
-                        &binding,
-                        g_text,
-                        &root_sc_tools,
-                    )?;
-                    (a, agent_roster(&binding, bound_agent.as_str())?, res)
+                    if g_text.is_none() && root_sc_tools.is_empty() {
+                        cached_bound_agent_resources(
+                            &self.runtime,
+                            agent,
+                            bound_agent.as_str(),
+                            &binding,
+                        )?
+                    } else {
+                        let (a, res) = effective_agent_for_binding_with_sidecar_tools(
+                            agent,
+                            bound_agent.as_str(),
+                            &binding,
+                            g_text,
+                            &root_sc_tools,
+                        )?;
+                        (a, agent_roster(&binding, bound_agent.as_str())?, res)
+                    }
                 }
             };
             let mut effort_fb = TurnEffortFallback::default();
-            let agents = if is_uc {
+            let agents = if is_uc || agents.is_empty() {
                 agents
             } else {
                 self.annotate_agent_efforts_with(
@@ -1756,7 +1765,7 @@ impl SessionEngine {
                 .await?;
             drop(guard);
             self.emit_committed(started).await;
-            let proj = self.store.read_projection_shared(session).await?;
+            let proj = self.store.read_projection_core(session).await?;
             let parent_session = proj.session.parent;
             let depth = match parent_session {
                 Some(p) => self.session_lineage(p).await?.1 + 1,
@@ -1802,7 +1811,7 @@ impl SessionEngine {
                         let files = if self.pure_context {
                             Vec::new()
                         } else {
-                            discover_context_files(&workdir)
+                            discover_context_files_async(workdir.clone()).await
                         };
                         let mut text = render_environment_and_context(&env, &files);
                         if let Some(sk) = tc.resources.directory_skills_prompt_section() {
@@ -2022,11 +2031,49 @@ impl SessionEngine {
         &self,
         s: SessionId,
         agent: Option<&AgentName>,
-        res: &CompiledResourceView,
+        res: &Arc<CompiledResourceView>,
         d: u32,
         m: &ModelRef,
     ) -> Vec<ToolSchema> {
         let vis = self.tool_visibility_outcome(s, agent, res, d).await;
+        if matches!(vis, ToolVisibilityOutcome::Preserve) {
+            let key = (
+                Arc::as_ptr(res) as usize,
+                m.as_str().to_owned(),
+                self.code_tool
+                    .as_ref()
+                    .map(|c| (c.name.to_string(), c.exclusive)),
+            );
+            let res_weak = Arc::downgrade(res);
+            if let Some(hit) = OFFERED_TOOLS_CACHE
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .filter(|e| e.res.ptr_eq(&res_weak) && e.res.strong_count() > 0)
+                .map(|e| e.tools.clone())
+            {
+                return hit;
+            }
+            let mut tools = messages::filtered_tool_schemas(res, &vis, self.code_tool.as_ref(), m);
+            tools.extend([
+                kernel::tools::rewrite_schema(),
+                kernel::tools::todo_schema(),
+            ]);
+            let mut cache = OFFERED_TOOLS_CACHE
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                CachedOfferedTools {
+                    res: res_weak,
+                    tools: tools.clone(),
+                },
+            );
+            return tools;
+        }
         let mut tools = messages::filtered_tool_schemas(res, &vis, self.code_tool.as_ref(), m);
         tools.extend([
             kernel::tools::rewrite_schema(),
@@ -2034,6 +2081,108 @@ impl SessionEngine {
         ]);
         tools
     }
+}
+
+struct CachedOfferedTools {
+    res: std::sync::Weak<CompiledResourceView>,
+    tools: Vec<ToolSchema>,
+}
+
+type OfferedToolsKey = (usize, String, Option<(String, bool)>);
+
+static OFFERED_TOOLS_CACHE: std::sync::LazyLock<
+    std::sync::RwLock<HashMap<OfferedToolsKey, CachedOfferedTools>>,
+> = std::sync::LazyLock::new(std::sync::RwLock::default);
+
+struct CachedBoundAgent {
+    runtime: std::sync::Weak<crate::engine::RuntimeRegistry>,
+    input: AgentSpec,
+    effective: AgentSpec,
+    roster: Arc<[crate::tool::AgentDef]>,
+    resources: Arc<CompiledResourceView>,
+}
+
+type BoundAgentKey = (
+    usize,
+    u64,
+    u64,
+    PathBuf,
+    crate::engine::catalog_scope::ScopeKey,
+    String,
+);
+
+static BOUND_AGENT_CACHE: std::sync::LazyLock<
+    std::sync::RwLock<HashMap<BoundAgentKey, CachedBoundAgent>>,
+> = std::sync::LazyLock::new(std::sync::RwLock::default);
+
+fn same_agent_spec(a: &AgentSpec, b: &AgentSpec) -> bool {
+    a.name == b.name
+        && a.model == b.model
+        && a.system_prompt == b.system_prompt
+        && a.workdir == b.workdir
+        && a.reasoning == b.reasoning
+}
+
+type BoundAgentResources = (
+    AgentSpec,
+    Arc<[crate::tool::AgentDef]>,
+    Arc<CompiledResourceView>,
+);
+
+fn cached_bound_agent_resources(
+    runtime: &Arc<crate::engine::RuntimeRegistry>,
+    agent: &AgentSpec,
+    bound_agent: &str,
+    binding: &TurnBinding,
+) -> Result<BoundAgentResources, CoreError> {
+    let key = (
+        Arc::as_ptr(runtime) as usize,
+        binding.binding_revision(),
+        binding.generation().get(),
+        binding.workdir().to_path_buf(),
+        binding.scope().key().clone(),
+        bound_agent.to_owned(),
+    );
+    let rt_weak = Arc::downgrade(runtime);
+    if let Some(hit) = BOUND_AGENT_CACHE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .filter(|e| {
+            e.runtime.ptr_eq(&rt_weak)
+                && e.runtime.strong_count() > 0
+                && same_agent_spec(&e.input, agent)
+        })
+        .map(|e| {
+            (
+                e.effective.clone(),
+                Arc::clone(&e.roster),
+                Arc::clone(&e.resources),
+            )
+        })
+    {
+        return Ok(hit);
+    }
+    let (eff, res) =
+        effective_agent_for_binding_with_sidecar_tools(agent, bound_agent, binding, None, &[])?;
+    let roster = agent_roster(binding, bound_agent)?;
+    let mut cache = BOUND_AGENT_CACHE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        CachedBoundAgent {
+            runtime: rt_weak,
+            input: agent.clone(),
+            effective: eff.clone(),
+            roster: Arc::clone(&roster),
+            resources: Arc::clone(&res),
+        },
+    );
+    Ok((eff, roster, res))
 }
 
 struct RoundPrompt {
@@ -2047,6 +2196,37 @@ struct RoundPrompt {
     overhead_tokens: usize,
 }
 
+struct CachedPromptMeta {
+    generation: ConfigGeneration,
+    tokenizer: String,
+    system: String,
+    tools: Vec<ToolSchema>,
+    digests: (String, String),
+    overhead_tokens: usize,
+}
+
+static PROMPT_META_CACHE: std::sync::LazyLock<std::sync::RwLock<HashMap<u64, CachedPromptMeta>>> =
+    std::sync::LazyLock::new(std::sync::RwLock::default);
+
+fn prompt_meta_key(
+    generation: ConfigGeneration,
+    tokenizer: &str,
+    system: &str,
+    tools: &[ToolSchema],
+) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    generation.get().hash(&mut h);
+    tokenizer.hash(&mut h);
+    system.hash(&mut h);
+    tools.len().hash(&mut h);
+    for t in tools {
+        t.name.as_str().hash(&mut h);
+        t.description.len().hash(&mut h);
+    }
+    h.finish()
+}
+
 impl RoundPrompt {
     fn new(
         generation: ConfigGeneration,
@@ -2057,9 +2237,45 @@ impl RoundPrompt {
         tools: Vec<ToolSchema>,
         acc: &TokenAccounting,
     ) -> Result<Self, CoreError> {
-        let digests = messages::prompt_digests(&system, &tools)?;
-        let overhead_tokens =
-            acc.estimate_request(&[], Some(&system), &tools, ReasoningReplayPolicy::None);
+        let tokenizer = acc.tokenizer().name();
+        let key = prompt_meta_key(generation, tokenizer, &system, &tools);
+        let cached = PROMPT_META_CACHE
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .filter(|e| {
+                e.generation == generation
+                    && e.tokenizer == tokenizer
+                    && e.system == system
+                    && e.tools == tools
+            })
+            .map(|e| (e.digests.clone(), e.overhead_tokens));
+        let (digests, overhead_tokens) = match cached {
+            Some(hit) => hit,
+            None => {
+                let digests = messages::prompt_digests(&system, &tools)?;
+                let overhead_tokens =
+                    acc.estimate_request(&[], Some(&system), &tools, ReasoningReplayPolicy::None);
+                let mut cache = PROMPT_META_CACHE
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+                cache.insert(
+                    key,
+                    CachedPromptMeta {
+                        generation,
+                        tokenizer: tokenizer.to_owned(),
+                        system: system.clone(),
+                        tools: tools.clone(),
+                        digests: digests.clone(),
+                        overhead_tokens,
+                    },
+                );
+                (digests, overhead_tokens)
+            }
+        };
         Ok(Self {
             generation,
             model,
@@ -2848,11 +3064,7 @@ impl Harness for EngineHarness<'_> {
 
     fn before_end<'a>(&'a mut self) -> BoxFuture<'a, Result<bool, CoreError>> {
         Box::pin(async move {
-            let proj = self
-                .engine
-                .store
-                .read_projection_shared(self.session)
-                .await?;
+            let proj = self.engine.store.read_projection_core(self.session).await?;
             let parts = proj
                 .session
                 .messages

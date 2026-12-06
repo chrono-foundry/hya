@@ -131,6 +131,21 @@ impl Guards {
                 .sum::<usize>()
     }
 
+    pub(super) fn is_unconditional(&self) -> bool {
+        self.fence.is_none()
+            && self.expect.is_empty()
+            && self.acquire.is_empty()
+            && self.release.is_empty()
+    }
+
+    pub(super) fn fence_only_claim(&self) -> Option<&BundleClaim> {
+        if self.expect.is_empty() && self.acquire.is_empty() && self.release.is_empty() {
+            self.fence.as_ref()
+        } else {
+            None
+        }
+    }
+
     pub(super) async fn check_and_acquire(
         &self,
         conn: &mut SqliteConnection,

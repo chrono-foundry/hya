@@ -12,7 +12,7 @@ import { extensionManager, type CommandOrigin } from "../extensions/manager"
 import { isJson, resolveBundleApiRequest, type HostCommand, type JsonValue, type PaneHostCommand, type ResolvedBundleApiRequest } from "../extensions/wire"
 import { customKeybindings, setCustomKeybindings, type KeyLike } from "../keys"
 import { chatPaneLayout, closeExtensionPane, defaultPaneLayout, focusExtensionPane, openExtensionPane, paneLeaves, pinExtensionPane, projectsSidebarVisible, type PaneLayout, type Rect } from "../state/panes"
-import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, globalAskRoute, hasBusyDescendant, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptViews, treeSessionIds, truncate, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type StartupInput } from "../state/store"
+import { activeProject, askFrameRoute, askSessionLabel, assistantRole, canonicalMode, confirmKey, createAppStore, createPicker, currentModel, defaultMode, effectiveMode, errorLine, forkHeadId, forkRows, globalAskRoute, hasBusyDescendant, modeCycle, modeDisplay, modelReference, newestTopLevelSession, nextMode, noProjectStatus, otherAskNotice, pickerHighlighted, pickerKey as pickerKeyOutcome, projectScope, promptQueue, requestMode, respondBody, resumeRows, revertSummary, sessionPlacement, sessionRow, stripTerminalControls, toolCallsFinish, transcriptLimit, transcriptViews, treeSessionIds, truncate, webNotice, type AppState, type AppStore, type FinishedInfo, type OverlayEffect, type PickerRow, type PickerSpec, type PromptChoice, type QueuedPrompt, type ReloadOutcome, type ReloadTarget, type SessionMetaPatch, type StartupInput } from "../state/store"
 import { autoThemeSetting, resolveThemeSetting, setThemeSetting, themeSetting } from "../theme"
 import { backendVersionError } from "../version"
 import { createViewsController, errorText, serverStateText } from "../views/views"
@@ -34,29 +34,73 @@ export function createSessionKeeper({ client }: { client: { getSession(id: strin
   return { rootOf, created: (id: string) => { fresh.add(id) }, used: (id: string) => { fresh.delete(id) }, isFresh: (id: string) => fresh.has(id), async leave(id: string, mode: ExitMode): Promise<LeaveOutcome> { if (fresh.has(id)) return "unused"; if (mode !== "archive") return "kept"; try { const s = await client.getSession(id); if (s.ephemeral) return "unused"; await client.archiveSession(await rootOf(s)); return "archived" } catch { return "kept" } } }
 }
 
-export interface SessionView { store: AppStore; release(): void }
-interface Watch { store: AppStore; refs: number; abort: AbortController; dispose(): void }
+export interface SessionView { store: AppStore; loadOlderMessages(): Promise<void>; release(): void }
+interface Watch { store: AppStore; refs: number; abort: AbortController; dispose(): void; loadOlderMessages(): Promise<void> }
 export class SessionViews {
   private watches = new Map<string, Watch>()
-  constructor(private client: Pick<HyaClient, "request" | "listMessages" | "listEventsSince" | "streamSession">) {}
+  constructor(private client: Pick<HyaClient, "request" | "listMessages" | "listEventsSince" | "streamSession"> & Partial<Pick<HyaClient, "listMessagesTail">>) {}
   acquire(scope: string, id: string): SessionView {
     const key = JSON.stringify([scope, id]); let w = this.watches.get(key)
-    if (!w) { let dispose = () => {}; const store = createRoot((c) => { dispose = c; return createAppStore() }); store.set("connected", false); store.set("status", "Loading subagent transcript…"); w = { store, refs: 0, abort: new AbortController(), dispose }; this.watches.set(key, w); void this.run(w, id) }
+    if (!w) {
+      let dispose = () => {}
+      const store = createRoot((c) => { dispose = c; return createAppStore() })
+      store.set("connected", false); store.set("status", "Loading subagent transcript…")
+      const abort = new AbortController()
+      let olderLoading = false, readEpoch = 0
+      const loadOlderMessages = async () => {
+        const sel = store.state.selected, cur = store.state.olderMessagesCursor
+        if (abort.signal.aborted || !sel || sel.id !== id || !store.state.hasOlderMessages || !cur || olderLoading || typeof this.client.listMessagesTail !== "function") return
+        olderLoading = true
+        try {
+          const p = await this.client.listMessagesTail(id, { before: cur, limit: 50 })
+          if (abort.signal.aborted || store.state.selected?.id !== id) return
+          readEpoch++
+          store.prependMessages(id, p.messages, { hasOlder: p.hasMore, olderCursor: p.nextCursor })
+        } catch {} finally { olderLoading = false }
+      }
+      w = { store, refs: 0, abort, dispose, loadOlderMessages }
+      this.watches.set(key, w)
+      void this.run(w, id, () => ++readEpoch, () => readEpoch)
+    }
     w.refs++; const cur = w; let released = false
-    return { store: cur.store, release: () => { if (released) return; released = true; if (--cur.refs === 0) { cur.abort.abort(); cur.dispose(); if (this.watches.get(key) === cur) this.watches.delete(key) } } }
+    return {
+      store: cur.store,
+      loadOlderMessages: cur.loadOlderMessages,
+      release: () => { if (released) return; released = true; if (--cur.refs === 0) { cur.abort.abort(); cur.dispose(); if (this.watches.get(key) === cur) this.watches.delete(key) } },
+    }
   }
   dispose() { for (const w of this.watches.values()) { w.abort.abort(); w.dispose() }; this.watches.clear() }
-  private async run({ store, abort }: Watch, id: string) {
+  private async run({ store, abort }: Watch, id: string, nextEpoch: () => number, currentEpoch: () => number) {
     let refresh: ReturnType<typeof setTimeout> | undefined, flush: ReturnType<typeof setTimeout> | undefined, reading = false, again = false
     const alive = () => !abort.signal.aborted
-    const read = async () => { if (!alive()) return; if (reading) { again = true; return }; reading = true; try { do { again = false; const [session, messages] = await Promise.all([this.client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(id)}`), this.client.listMessages(id)]); if (!alive()) return; store.set("selected", session); store.setMessages(id, messages); store.set("status", "") } while (again && alive()) } finally { reading = false } }
-    const scheduleFlush = () => { if (!flush && alive()) flush = setTimeout(() => { flush = undefined; if (alive()) store.flushOverlay() }, 16) }
-    const schedule = () => { if (!refresh && alive()) refresh = setTimeout(() => { refresh = undefined; void read().catch((e: unknown) => { if (alive()) store.set("status", `Transcript refresh failed: ${String(e)}`) }) }, 80) }
+    const read = async () => {
+      if (!alive()) return; if (reading) { again = true; return }; reading = true
+      try {
+        do {
+          again = false
+          const ticket = nextEpoch()
+          const [session, msgRes] = await Promise.all([
+            this.client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(id)}`),
+            typeof this.client.listMessagesTail === "function"
+              ? this.client.listMessagesTail(id, { tail: Math.max(50, Math.min(transcriptLimit, store.state.messages.length + 16)) })
+              : this.client.listMessages(id).then((messages) => ({ messages, hasMore: false as boolean, nextCursor: undefined as string | undefined })),
+          ])
+          if (!alive()) return
+          store.set("selected", session)
+          if (ticket === currentEpoch()) {
+            store.setMessages(id, msgRes.messages, { hasOlder: msgRes.hasMore, olderCursor: msgRes.nextCursor })
+          }
+          store.set("status", "")
+        } while (again && alive())
+      } finally { reading = false }
+    }
+    const scheduleFlush = () => { if (!flush && alive()) flush = setTimeout(() => { flush = undefined; if (alive()) store.flushOverlay() }, 33) }
+    const schedule = () => { if (!refresh && alive()) refresh = setTimeout(() => { refresh = undefined; void read().catch((e: unknown) => { if (alive()) store.set("status", `Transcript refresh failed: ${String(e)}`) }) }, 250) }
     abort.signal.addEventListener("abort", () => { if (refresh) clearTimeout(refresh); if (flush) clearTimeout(flush) }, { once: true })
     while (alive()) {
       try {
         if (!store.state.selected) { const s = await this.client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(id)}`); if (!alive()) return; store.openSession(s) }
-        await this.client.streamSession(id, store.fold.lastSeq, (f) => { if (!alive()) return; if (f.resync) { store.markLiveLost(); throw new Error("Transcript resync requested") }; if (!f.event) return; const eff = store.applyEvent(f.event); if (eff.changed) scheduleFlush(); if (eff.durable || eff.finished) schedule() }, abort.signal, async () => { const evs = await this.client.listEventsSince(id, store.fold.lastSeq); if (!alive()) return; for (const ev of evs) store.applyEvent(ev); store.flushOverlay(); await read(); if (alive()) store.set("connected", true) })
+        await this.client.streamSession(id, store.fold.lastSeq, (f) => { if (!alive()) return; if (f.resync) { store.markLiveLost(); throw new Error("Transcript resync requested") }; if (!f.event) return; const eff = store.applyEvent(f.event, { deferCursor: true }); if (eff.changed) scheduleFlush(); if (eff.durable || eff.finished) schedule() }, abort.signal, async () => { const evs = await this.client.listEventsSince(id, store.fold.lastSeq); if (!alive()) return; for (const ev of evs) store.applyEvent(ev, { deferCursor: true }); store.flushOverlay(); await read(); if (alive()) store.set("connected", true) })
         if (alive()) throw new Error("Transcript stream disconnected")
       } catch (e) { if (!alive()) return; store.set("connected", false); store.markLiveLost(); store.set("status", `Reconnecting: ${String(e)}`); await abortSleep(abort.signal, 800) }
     }
@@ -228,27 +272,88 @@ export function createBackendLifecycle(opts: { client: HyaClient; store: AppStor
 }
 
 export function createSubscriptions({ client, store, backend, turns, status, notifyAsk, refreshProjects, refreshVcs, newSession, grantsChanged, refreshExtensions }: { client: HyaClient; store: AppStore; backend: Pick<ReturnType<typeof createBackendLifecycle>, "onStopping" | "serverLost" | "reconnectBusy" | "reconnectStopped" | "bridgeDown" | "refreshStaleCatalog">; turns: Pick<TurnRunner, "observe">; status: (t: string) => void; notifyAsk: (id: string, kind: "permission" | "question", detail: string) => void; refreshProjects: () => Promise<void>; refreshVcs: () => Promise<void>; newSession: () => Promise<void>; grantsChanged: (s?: string) => void; refreshExtensions: () => Promise<void> }) {
-  let streamAbort: AbortController | undefined, globalAbort: AbortController | undefined, flushTimer: ReturnType<typeof setTimeout> | undefined, streamReady: Promise<void> = Promise.resolve(), closing = false, readsStarted = 0, readApplied = 0, olderLoading = false, sessionDue = false, quietRefreshDue = false
-  const activeTools = new Map<string, string>(), selfDeleting = new Set<string>(), dbOpts = { wait: 120, maxWait: 400 }
-  async function refreshMessages() {
+  let streamAbort: AbortController | undefined, globalAbort: AbortController | undefined, flushTimer: ReturnType<typeof setTimeout> | undefined, streamReady: Promise<void> = Promise.resolve(), closing = false, readsStarted = 0, readApplied = 0, olderLoading = false, sessionDue = false, quietRefreshDue = false, overlayDirty = false
+  let messagesInFlight: Promise<void> | undefined, messagesDirty = false, sessionInFlight: Promise<void> | undefined, sessionDirty = false, sessionsListInFlight: Promise<void> | undefined, sessionsListDirty = false
+  const activeTools = new Map<string, string>(), selfDeleting = new Set<string>(), pendingSessionPatches = new Map<string, SessionMetaPatch>(), dbOpts = { wait: 120, maxWait: 400 }, treeDbOpts = { wait: 250, maxWait: 1500 }
+  async function fetchMessagesOnce() {
     const sel = store.state.selected; if (!sel) return; const ticket = ++readsStarted
     let rows: Awaited<ReturnType<HyaClient["listMessages"]>>, pagination: { hasOlder?: boolean; olderCursor?: string } | undefined
-    if (typeof client.listMessagesTail === "function") { const keep = store.state.hasOlderMessages ? Math.max(50, store.state.messages.length) : store.state.messages.length === 0 ? 50 : 0; if (keep > 0) { const p = await client.listMessagesTail(sel.id, { tail: keep }); rows = p.messages; pagination = { hasOlder: p.hasMore, olderCursor: p.nextCursor } } else rows = await client.listMessages(sel.id) } else rows = await client.listMessages(sel.id)
+    if (typeof client.listMessagesTail === "function") {
+      const keep = Math.max(50, Math.min(transcriptLimit, store.state.messages.length + 16))
+      const p = await client.listMessagesTail(sel.id, { tail: keep })
+      rows = p.messages; pagination = { hasOlder: p.hasMore, olderCursor: p.nextCursor }
+    } else rows = await client.listMessages(sel.id)
     if (ticket < readApplied) return; readApplied = ticket
     if (store.setMessages(sel.id, rows, pagination)) for (const [part, mid] of activeTools) if (store.isProjectedFinished(mid)) activeTools.delete(part)
     if (store.state.status === "Error · turn failed") { const failed = [...store.state.messages].reverse().find((m) => m.error); if (failed) status(turnEndStatus({ message: failed.id, role: failed.role, finish: failed.finish }, failed.error)) }
   }
+  function refreshMessages(): Promise<void> {
+    if (messagesInFlight) { messagesDirty = true; return messagesInFlight }
+    messagesInFlight = (async () => {
+      try { do { messagesDirty = false; await fetchMessagesOnce() } while (messagesDirty && !closing) }
+      finally { messagesInFlight = undefined }
+    })()
+    return messagesInFlight
+  }
   async function loadOlderMessages() { const sel = store.state.selected, cur = store.state.olderMessagesCursor; if (!sel || !store.state.hasOlderMessages || !cur || olderLoading || typeof client.listMessagesTail !== "function") return; olderLoading = true; try { const p = await client.listMessagesTail(sel.id, { before: cur, limit: 50 }); store.prependMessages(sel.id, p.messages, { hasOlder: p.hasMore, olderCursor: p.nextCursor }) } catch {} finally { olderLoading = false } }
-  async function refreshSession() { const sel = store.state.selected; if (!sel) return; const row = await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sel.id)}`); if (store.state.selected?.id === row.id) store.set("selected", sessionRow(store.state.selected, row)) }
+  function refreshSession(): Promise<void> {
+    if (sessionInFlight) { sessionDirty = true; return sessionInFlight }
+    sessionInFlight = (async () => {
+      try {
+        do {
+          sessionDirty = false
+          const sel = store.state.selected; if (!sel) return
+          const row = await client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(sel.id)}`)
+          if (store.state.selected?.id === row.id) store.syncSession(row)
+        } while (sessionDirty && !closing)
+      } finally { sessionInFlight = undefined }
+    })()
+    return sessionInFlight
+  }
+  function refreshSessionList(): Promise<void> {
+    if (sessionsListInFlight) { sessionsListDirty = true; return sessionsListInFlight }
+    sessionsListInFlight = (async () => {
+      try {
+        do {
+          sessionsListDirty = false
+          const rows = await client.listSessions()
+          if (!closing) store.setSessions(rows)
+        } while (sessionsListDirty && !closing)
+      } finally { sessionsListInFlight = undefined }
+    })()
+    return sessionsListInFlight
+  }
   const refreshInteractions = async () => { store.setInteractions(await client.listInteractions()) }
   const readProjection = () => { quietRefreshDue = false; quietRefresh.cancel(); const ses = sessionDue; sessionDue = false; void Promise.all([refreshMessages(), ses ? refreshSession() : undefined]).catch((e: unknown) => status(`Refresh failed: ${String(e)}`)) }
   const refreshLater = createDebounce(readProjection, dbOpts), quietRefresh = createDebounce(() => { refreshLater.cancel(); readProjection() }, { wait: 120 }), projectsRefreshLater = createDebounce(() => { void refreshProjects().catch(() => undefined) }, dbOpts)
   const catalogRefreshLater = createDebounce(() => { void Promise.all([client.listModels(), client.listProviders(), refreshSession()]).then(([m, p]) => store.setProviderCatalog(p, m)).catch(() => undefined); void refreshExtensions() }, dbOpts)
-  const sessionListRefreshLater = createDebounce(() => { void client.listSessions().then((r) => store.setSessions(r)).catch(() => undefined) }, dbOpts)
-  const scheduleFlush = () => { if (!flushTimer) flushTimer = setTimeout(() => { flushTimer = undefined; store.flushOverlay() }, 16) }
+  const sessionListRefreshLater = createDebounce(() => { void refreshSessionList().catch(() => undefined) }, treeDbOpts)
+  const extensionRefreshLater = createDebounce(() => { void refreshSession().catch(() => undefined) }, treeDbOpts)
+  const flushNow = () => {
+    flushTimer = undefined
+    const hasPatches = pendingSessionPatches.size > 0, hasOverlay = overlayDirty
+    overlayDirty = false
+    if (!hasPatches && !hasOverlay) return
+    let unknownSession = false
+    batch(() => {
+      if (hasOverlay) store.flushOverlay()
+      if (hasPatches) {
+        const res = store.patchSessionRows(pendingSessionPatches)
+        pendingSessionPatches.clear()
+        unknownSession = res.unknown
+      }
+    })
+    if (unknownSession) sessionListRefreshLater.schedule()
+  }
+  const scheduleFlush = (overlay = true) => {
+    if (overlay) overlayDirty = true
+    if (!flushTimer) flushTimer = setTimeout(flushNow, 40)
+  }
   function applyEvent(ev: StreamEvent) {
     if (ev.catalogUpdated) { catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged) return
-    const eff = store.applyEvent(ev); if (ev.extensionEvent && (eff.durable || !ev.seq)) { sessionDue = true; sessionListRefreshLater.schedule() }; if (eff.changed) scheduleFlush()
+    const eff = store.applyEvent(ev, { deferCursor: true })
+    if (ev.extensionEvent) { if (eff.durable || !ev.seq) extensionRefreshLater.schedule(); if (eff.changed) scheduleFlush(true); turns.observe(eff); return }
+    if (eff.changed) scheduleFlush(true)
     const fp = eff.foldedPartMessage, folded = fp !== undefined && !store.isProjectedFinished(fp), delta = ev.partAppended || ev.partReplaced || (!eff.durable && (ev.partStarted || ev.partCompleted)) || folded, ask = ev.permissionRequested || ev.questionRequested || ev.interactionResolved || ev.todoUpdated, asked = ev.permissionRequested?.interaction ?? ev.questionRequested?.interaction
     if (asked) notifyAsk(asked.id, ev.permissionRequested ? "permission" : "question", asked.title ?? "")
     if (eff.durable && (ev.tokensRecorded || (eff.finished && store.state.selected?.bundlesOutdated))) sessionDue = true
@@ -266,31 +371,56 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   const stopSessionStream = () => { streamAbort?.abort(); streamAbort = undefined; quietRefresh.cancel(); quietRefreshDue = false; activeTools.clear() }
   function startStream(sid: string) {
     stopSessionStream(); const ac = new AbortController(); streamAbort = ac; let conns = 0, ready!: () => void; streamReady = new Promise((r) => (ready = r))
+    const onSessionFrame = (frame: StreamFrame): void | Promise<void> => {
+      if (backend.onStopping(frame.event) || store.state.selected?.id !== sid) return
+      if (frame.resync) return (async () => { store.markLiveLost(); await gapFill(sid); await refreshInteractions().catch(() => undefined); refreshLater.schedule() })()
+      if (!frame.event) return
+      const route = askFrameRoute(frame.event, sid)
+      if (route === "own") applyEvent(frame.event)
+      else if (route === "descendantAsk") store.applyAsk(frame.event, { descendantOf: sid })
+    }
     void (async () => {
       while (!closing && !ac.signal.aborted) {
-        try { await client.streamSession(sid, store.fold.lastSeq, async (frame) => { if (backend.onStopping(frame.event) || store.state.selected?.id !== sid) return; if (frame.resync) { store.markLiveLost(); await gapFill(sid); await refreshInteractions().catch(() => undefined); refreshLater.schedule(); return }; if (!frame.event) return; const route = askFrameRoute(frame.event, sid); if (route === "own") applyEvent(frame.event); else if (route === "descendantAsk") store.applyAsk(frame.event, { descendantOf: sid }) }, ac.signal, async () => { await gapFill(sid); await refreshInteractions().catch(() => undefined); store.set("connected", true); if (conns++ > 0) refreshLater.schedule(); ready() }, true) }
+        try { await client.streamSession(sid, store.fold.lastSeq, onSessionFrame, ac.signal, async () => { await gapFill(sid); await refreshInteractions().catch(() => undefined); store.set("connected", true); if (conns++ > 0) refreshLater.schedule(); ready() }, true) }
         catch (e) { if (!ac.signal.aborted && !backend.reconnectBusy()) store.set("connected", false); if (!ac.signal.aborted && !backend.reconnectBusy() && !backend.reconnectStopped() && !backend.bridgeDown) status(`Stream reconnecting: ${String(e)}`) }
         ready(); if (!ac.signal.aborted && !closing) { if (store.state.selected?.id === sid) store.markLiveLost(); backend.serverLost() }
         if (!ac.signal.aborted) await Bun.sleep(800)
       }
     })()
   }
-  async function onGlobalFrame(frame: StreamFrame) {
+  function onGlobalFrame(frame: StreamFrame): void | Promise<void> {
     if (backend.onStopping(frame.event)) return
-    if (frame.resync) { grantsChanged(); await Promise.allSettled([client.listSessions().then((r) => store.setSessions(r)), refreshInteractions(), refreshSession()]); return }
+    if (frame.resync) return (async () => { grantsChanged(); await Promise.allSettled([refreshSessionList(), refreshInteractions(), refreshSession()]) })()
     const ev = frame.event; if (!ev) return
     if (ev.catalogUpdated) { catalogRefreshLater.schedule(); return }; if (ev.projectsUpdated) { projectsRefreshLater.schedule(); return }; if (ev.sessionGrantChanged?.grant) { grantsChanged(ev.sessionGrantChanged.grant.session); return }
     const sid = ev.session
-    if (ev.extensionEvent) { const sel = store.state.selected; if (sel && (!sid || sid === sel.id || sid === sel.parent || treeSessionIds(sel.id, store.state.sessions).has(sid))) { sessionDue = true; refreshLater.schedule(); sessionListRefreshLater.schedule() }; return }
+    if (ev.extensionEvent) { const sel = store.state.selected; if (sel && (!sid || sid === sel.id || sid === sel.parent || store.inSelectedTree(sid))) extensionRefreshLater.schedule(); return }
     if (sid && ev.sessionStarted) { if (!store.state.sessions.some((r) => r.id === sid)) sessionListRefreshLater.schedule(); return }
-    if (sid && ev.sessionDeleted) { const own = selfDeleting.delete(sid), wasOpen = store.state.selected?.id === sid; store.dropSessionRow(sid); if (wasOpen && !own) { await newSession().catch((e: unknown) => status(`Session ${sid} was deleted elsewhere · new session failed: ${String(e)}`)); if (store.state.selected?.id !== sid) status(`Session ${sid} was deleted elsewhere; opened a new session`) }; return }
-    if (sid && ev.sessionUpdated) { if (ev.sessionUpdated.archived !== undefined) { store.applyArchived(sid, ev.sessionUpdated.archived); if (!ev.sessionUpdated.archived && !store.state.sessions.some((r) => r.id === sid)) sessionListRefreshLater.schedule(); return }; if (!store.patchSessionRow(sid, ev.sessionUpdated)) sessionListRefreshLater.schedule(); return }
+    if (sid && ev.sessionDeleted) {
+      const own = selfDeleting.delete(sid), wasOpen = store.state.selected?.id === sid
+      pendingSessionPatches.delete(sid); store.dropSessionRow(sid)
+      if (wasOpen && !own) return (async () => { await newSession().catch((e: unknown) => status(`Session ${sid} was deleted elsewhere · new session failed: ${String(e)}`)); if (store.state.selected?.id !== sid) status(`Session ${sid} was deleted elsewhere; opened a new session`) })()
+      return
+    }
+    if (sid && ev.sessionUpdated) {
+      if (ev.sessionUpdated.archived !== undefined) {
+        pendingSessionPatches.delete(sid); store.applyArchived(sid, ev.sessionUpdated.archived)
+        if (!ev.sessionUpdated.archived && !store.state.sessions.some((r) => r.id === sid)) sessionListRefreshLater.schedule()
+        return
+      }
+      const prev = pendingSessionPatches.get(sid)
+      pendingSessionPatches.set(sid, prev ? { ...prev, ...ev.sessionUpdated } : ev.sessionUpdated)
+      scheduleFlush(false)
+      return
+    }
     const route = globalAskRoute(ev, store.state); if (route === "ignore") return
     const raw = ev.permissionRequested?.interaction ?? ev.questionRequested?.interaction, asked = raw && { ...raw, session: raw.session || ev.session }, fresh = asked !== undefined && !store.state.interactions.some((r) => r.id === asked.id)
     store.applyAsk(ev); if (route !== "other" || !asked || !fresh || !store.state.interactions.some((r) => r.id === asked.id)) return
-    if (asked.session && !store.state.sessions.some((r) => r.id === asked.session)) await client.listSessions().then((r) => store.setSessions(r)).catch(() => undefined)
-    if (globalAskRoute(ev, store.state) === "tree") return
-    status(otherAskNotice(asked, store.state.sessions, store.state.activeProjectId)); notifyAsk(asked.id, ev.permissionRequested ? "permission" : "question", `${asked.title ?? ""}${asked.session ? ` · in ${askSessionLabel(asked.session, store.state.sessions, store.state.activeProjectId)}` : ""}`)
+    return (async () => {
+      if (asked.session && !store.state.sessions.some((r) => r.id === asked.session)) await refreshSessionList().catch(() => undefined)
+      if (globalAskRoute(ev, store.state) === "tree") return
+      status(otherAskNotice(asked, store.state.sessions, store.state.activeProjectId)); notifyAsk(asked.id, ev.permissionRequested ? "permission" : "question", `${asked.title ?? ""}${asked.session ? ` · in ${askSessionLabel(asked.session, store.state.sessions, store.state.activeProjectId)}` : ""}`)
+    })()
   }
   function startGlobalStream(o?: { skipInitialSync?: boolean }) {
     globalAbort?.abort(); const ac = new AbortController(); globalAbort = ac; let delay = 800, skip = o?.skipInitialSync === true
@@ -301,7 +431,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       }
     })()
   }
-  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); if (flushTimer) clearTimeout(flushTimer) }, get closing() { return closing }, get streamReady() { return streamReady } }
+  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); extensionRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`

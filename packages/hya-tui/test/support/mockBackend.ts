@@ -423,7 +423,30 @@ export class FakeBackend {
         }
         if (method === "DELETE") { this.sessions = this.sessions.filter((r) => r.id !== id); this.messages.delete(id); return jsonResponse({}) }
       }
-      if (tail === "messages" && method === "GET") return jsonResponse({ messages: this.messages.get(id) ?? [] })
+      if (tail === "messages" && method === "GET") {
+        const all = this.messages.get(id) ?? []
+        const tailParam = Number(url.searchParams.get("tail") ?? "")
+        const before = url.searchParams.get("before")
+        const limit = Number(url.searchParams.get("page.limit") ?? "") || 50
+        if (before) {
+          const idx = Number(before)
+          const end = Number.isInteger(idx) && idx >= 0 ? Math.min(all.length, idx) : all.findIndex((msg) => msg.id === before)
+          const safeEnd = end >= 0 ? end : 0
+          const start = Math.max(0, safeEnd - limit)
+          return jsonResponse({
+            messages: all.slice(start, safeEnd),
+            page: { hasMore: start > 0, ...(start > 0 ? { nextCursor: String(start) } : {}) },
+          })
+        }
+        if (Number.isInteger(tailParam) && tailParam > 0) {
+          const start = Math.max(0, all.length - tailParam)
+          return jsonResponse({
+            messages: all.slice(start),
+            page: { hasMore: start > 0, ...(start > 0 ? { nextCursor: String(start) } : {}) },
+          })
+        }
+        return jsonResponse({ messages: all })
+      }
       if (tail === "events" && method === "GET") return jsonResponse({ events: [], nextSeq: s.lastSeq ?? "0" })
       if (tail === "todo" && method === "GET") return jsonResponse({ items: this.todos.get(id) ?? [] })
       if (tail === "turns" && method === "POST") {

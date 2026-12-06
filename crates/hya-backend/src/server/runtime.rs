@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwap;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
@@ -29,7 +30,7 @@ use hyper_util::server::conn::auto;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tower::{Layer as _, ServiceExt as _};
@@ -654,7 +655,7 @@ pub(crate) fn spawn_reaper(state: ServerState) {
                         h.iter().any(|e| matches!(&e.event, Event::SessionMetadataSet { metadata, .. } if is_temp_chat(Some(metadata))))
                     })
                 } else {
-                    st.engine.read_projection_shared(r.session).await.is_ok_and(|p| is_temp_chat(p.session.metadata.as_ref()) || p.session.ephemeral)
+                    st.store().read_projection_core(r.session).await.is_ok_and(|p| is_temp_chat(p.session.metadata.as_ref()) || p.session.ephemeral)
                 };
                 if due { st.watchers.schedule(r.session, Wait::Startup); }
             }
@@ -678,7 +679,7 @@ async fn reap(st: &ServerState, c: Check) {
     if !st.watchers.current(&c) {
         return;
     }
-    let Ok(p) = st.engine.read_projection_shared(c.session).await else {
+    let Ok(p) = st.store().read_projection_core(c.session).await else {
         st.watchers.forget(&c);
         return;
     };
@@ -697,7 +698,7 @@ async fn reap(st: &ServerState, c: Check) {
             st.watchers.schedule(c.session, Wait::Unwatched);
             return;
         };
-        let Ok(p) = st.engine.read_projection_shared(c.session).await else {
+        let Ok(p) = st.store().read_projection_core(c.session).await else {
             return;
         };
         if !p.session.ephemeral {
@@ -715,6 +716,8 @@ async fn reap(st: &ServerState, c: Check) {
                 r.2 = true;
                 st.engine.forget_deleted_session_scopes(&rem);
                 st.frames.forget_sessions(&rem);
+                st.msg_cache.forget_sessions(&rem);
+                st.session_cache.forget_sessions(&rem);
             }
             Ok((false, _)) => {
                 drop(r);
@@ -953,13 +956,6 @@ pub(crate) enum BusyUpdate {
     Engine(SessionActivity),
     Placement(SessionPlacementChange),
     Run(SessionId, bool),
-    ProjectBusy(ProjectId, oneshot::Sender<bool>),
-}
-pub(crate) async fn project_busy(st: &ServerState, p: ProjectId) -> Result<bool, ApiError> {
-    let (tx, rx) = oneshot::channel();
-    let _ = st.busy_updates.send(BusyUpdate::ProjectBusy(p, tx));
-    rx.await
-        .map_err(|_| ApiError::unavailable("session busy tracker unavailable"))
 }
 #[derive(Default)]
 struct Tracked {
@@ -986,6 +982,10 @@ struct BusyIndex {
     projects: HashMap<ProjectId, usize>,
 }
 impl BusyIndex {
+    fn publish_projects(&self, st: &ServerState) {
+        st.busy_projects
+            .store(Arc::new(self.projects.keys().copied().collect()));
+    }
     fn dec_project(&mut self, p: ProjectId) -> bool {
         if let Some(c) = self.projects.get_mut(&p) {
             *c -= 1;
@@ -1010,6 +1010,7 @@ impl BusyIndex {
                 *c == 1
             });
             if rem || add {
+                self.publish_projects(st);
                 st.notify_projects_updated();
             }
         }
@@ -1030,7 +1031,13 @@ pub(crate) fn spawn_busy_tracker(
     mut updates: mpsc::UnboundedReceiver<BusyUpdate>,
 ) {
     let tx = state.busy_updates.clone();
+    let frames = state.frames.clone();
     let placement: Arc<SessionPlacementObserver> = Arc::new(move |c| {
+        match c {
+            SessionPlacementChange::Created(s, par, _) => frames.record_parent(s, par),
+            SessionPlacementChange::Deleted(s) => frames.forget_session(s),
+            SessionPlacementChange::Archived(_, _, _) => {}
+        }
         let _ = tx.send(BusyUpdate::Placement(c));
     });
     state.store().observe_session_placements(&placement);
@@ -1083,9 +1090,11 @@ pub(crate) fn spawn_busy_tracker(
                 }
                 BusyUpdate::Placement(SessionPlacementChange::Deleted(s)) => {
                     if let Some(e) = idx.sessions.remove(&s) {
-                        if e.busy_project().is_some_and(|p| idx.dec_project(p))
-                            || (e.is_root && e.project.is_some())
-                        {
+                        let dec = e.busy_project().is_some_and(|p| idx.dec_project(p));
+                        if dec {
+                            idx.publish_projects(&st);
+                        }
+                        if dec || (e.is_root && e.project.is_some()) {
                             st.notify_projects_updated();
                         }
                         if e.is_root {
@@ -1094,9 +1103,6 @@ pub(crate) fn spawn_busy_tracker(
                                 .send(SessionListNotice::Deleted { session: s });
                         }
                     }
-                }
-                BusyUpdate::ProjectBusy(p, tx) => {
-                    let _ = tx.send(idx.projects.contains_key(&p));
                 }
             }
         }
@@ -1137,6 +1143,9 @@ pub struct ServerState {
     pub(crate) tasks: TaskTracker,
     pub(crate) stop: CancellationToken,
     pub(crate) frames: v2::convert::FrameHub,
+    pub(crate) msg_cache: v2::extra::MessageResponseCache,
+    pub(crate) session_cache: v2::core::SessionMetadataCache,
+    pub(crate) metadata_epoch: Arc<AtomicU64>,
     pub engine: Arc<SessionEngine>,
     pub agent: Arc<AgentSpec>,
     pub(crate) runs: RunRegistry,
@@ -1158,6 +1167,7 @@ pub struct ServerState {
     pub(crate) pure_guidance: bool,
     pub(crate) session_list: broadcast::Sender<SessionListNotice>,
     pub(crate) busy_updates: mpsc::UnboundedSender<BusyUpdate>,
+    pub(crate) busy_projects: Arc<ArcSwap<HashSet<ProjectId>>>,
     pub(crate) relay: RelayHost,
     pub(crate) hosts: Arc<HostPolicy>,
     pub(crate) ephemeral_grace: EphemeralGrace,
@@ -1205,8 +1215,11 @@ impl AppState {
                 tasks: handlers.tasks.clone(),
                 stop: handlers.stop.clone(),
                 frames: v2::convert::FrameHub::default(),
+                msg_cache: v2::extra::MessageResponseCache::default(),
+                session_cache: v2::core::SessionMetadataCache::default(),
+                metadata_epoch: Arc::new(AtomicU64::new(0)),
                 runs: RunRegistry::default(),
-                interactive: Arc::new(Semaphore::new(32)),
+                interactive: Arc::new(Semaphore::new(128)),
                 permission_requests: pending::PermissionRequests::new(store),
                 question_requests: pending::QuestionRequests::new(),
                 config: Arc::new(RwLock::new(json!({}))),
@@ -1217,13 +1230,14 @@ impl AppState {
                 bundle_control: None,
                 pty: v2::extra::PtyState::default(),
                 default_agent: None,
-                catalog_updates: broadcast::channel(16).0,
-                projects_updates: broadcast::channel(16).0,
+                catalog_updates: broadcast::channel(64).0,
+                projects_updates: broadcast::channel(64).0,
                 scratch_root: crate::store::user_cache_dir().map(|d| d.join("scratch")),
                 streams: StreamShutdown::default(),
                 pure_guidance: false,
-                session_list: broadcast::channel(256).0,
+                session_list: broadcast::channel(4096).0,
                 busy_updates,
+                busy_projects: Arc::new(ArcSwap::from_pointee(HashSet::new())),
                 relay: RelayHost::default(),
                 hosts: Arc::new(HostPolicy::loopback()),
                 ephemeral_grace: EphemeralGrace::default(),
@@ -1311,6 +1325,9 @@ impl ServerState {
     pub(crate) async fn proj(&self, s: SessionId) -> Result<Arc<Projection>, V2Error> {
         Ok(self.engine.read_projection_shared(s).await?)
     }
+    pub(crate) async fn proj_core(&self, s: SessionId) -> Result<Arc<Projection>, V2Error> {
+        Ok(self.store().read_projection_core(s).await?)
+    }
     pub(crate) async fn require_session(&self, s: SessionId) -> Result<(), V2Error> {
         if self.engine.session_exists(s).await? {
             Ok(())
@@ -1324,6 +1341,25 @@ impl ServerState {
             return Err(V2Error::session_not_found(&s.to_string()));
         }
         Ok(p)
+    }
+    pub(crate) async fn require_proj_core(&self, s: SessionId) -> Result<Arc<Projection>, V2Error> {
+        let p = self.proj_core(s).await?;
+        if p.session.id.is_none() {
+            return Err(V2Error::session_not_found(&s.to_string()));
+        }
+        Ok(p)
+    }
+    pub(crate) fn is_project_busy(&self, p: ProjectId) -> bool {
+        self.busy_projects.load().contains(&p)
+    }
+    pub(crate) fn metadata_epoch(&self) -> (u64, u64) {
+        (
+            self.metadata_epoch.load(Ordering::Acquire),
+            self.engine.runtime_registry().binding_revision(),
+        )
+    }
+    pub(crate) fn bump_metadata_epoch(&self) {
+        self.metadata_epoch.fetch_add(1, Ordering::AcqRel);
     }
     pub(crate) async fn interactive<T>(
         &self,
@@ -1339,6 +1375,7 @@ impl ServerState {
         spawn_cancellable(&self.tasks, &self.stop, fut);
     }
     pub fn notify_catalog_updated(&self) {
+        self.bump_metadata_epoch();
         publish_catalog_updated(&self.catalog_updates, None);
     }
     pub(crate) fn notify_projects_updated(&self) {
@@ -1409,6 +1446,8 @@ impl ServerState {
         if deleted {
             deleting.deleted();
             self.frames.forget_sessions(&sessions);
+            self.msg_cache.forget_sessions(&sessions);
+            self.session_cache.forget_sessions(&sessions);
         }
         Ok(deleted)
     }

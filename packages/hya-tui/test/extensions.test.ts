@@ -4,12 +4,14 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, s
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { HttpError } from "../src/client"
+import { extensionContext } from "../src/extensions/context"
 import type { ChildProcess, Spawn } from "../src/extensions/hostChannel"
 import { locateSdk, materialize, parseCatalogEntry, sdkCompatible, type CatalogExtension } from "../src/extensions/install"
 import { ExtensionManager, type ManagerOptions } from "../src/extensions/manager"
 import { confineScript, planSandbox, SandboxUnavailableError } from "../src/extensions/sandbox"
 import { encodeFrame, parseFrame, scopeContext, validateContributions, validateHostCommand, validateRenderNode, type JsonValue, type RpcEnvelope } from "../src/extensions/wire"
 import { defaultPaneLayout, parsePaneLayout, setPaneKind, splitPane } from "../src/state/panes"
+import { createAppStore } from "../src/state/store"
 
 const temp = mkdtempSync(join(tmpdir(), "hya-tui-ext-"))
 afterAll(() => rmSync(temp, { recursive: true, force: true }))
@@ -374,6 +376,97 @@ export default defineTuiExtension({ activate(api) {
     await extensions.key("hya/basic-tui-components#projects", { name: "return", sequence: "\r", ctrl: false, shift: false, meta: false })
     expect(commands).toEqual(["released", "project.switch:p2"])
     await extensions.stopAll()
+  }, 20_000)
+
+  test.concurrent("non-mocked host extensionContext populates sessions.items[].members from server projection extensions", async () => {
+    const store = createAppStore()
+    store.set("activeProjectId", "prj_1")
+    const rootSession = {
+      id: "s1",
+      title: "Team Root",
+      agent: "hya-main",
+      workdir: "/workspace",
+      projectId: "prj_1",
+      kind: "SESSION_KIND_PROJECT" as const,
+      timeCreated: "2026-12-06T17:00:00Z",
+      lastSeq: "10",
+      extensions: {
+        "hya/multi-agent": {
+          members: [
+            { member: "m1", child: "s1_a", subagent_type: "hya-scout", description: "Inspect auth" },
+            { member: "m2", child: "s1_b", subagent_type: "hya-scout", description: "Inspect store" },
+          ],
+          roster: {
+            main: { handle: "main", session: "s1", agent_type: "hya-main", status: "busy" },
+            "main/scout-alpha": { handle: "main/scout-alpha", session: "s1_a", agent_type: "hya-scout", status: "busy" },
+            "main/scout-beta": { handle: "main/scout-beta", session: "s1_b", agent_type: "hya-scout", status: "idle" },
+          },
+          archived: {
+            "main/scout-old": { handle: "main/scout-old", session: "s1_c", agent_type: "hya-scout", reason: "reported" },
+          },
+        },
+      },
+    }
+    const childA = { id: "s1_a", parent: "s1", agent: "hya-scout", workdir: "/workspace", projectId: "prj_1", kind: "SESSION_KIND_PROJECT" as const, busy: true, timeCreated: "2026-12-06T17:00:01Z" }
+    const childB = { id: "s1_b", parent: "s1", agent: "hya-scout", workdir: "/workspace", projectId: "prj_1", kind: "SESSION_KIND_PROJECT" as const, busy: false, timeCreated: "2026-12-06T17:00:02Z" }
+    const childC = { id: "s1_c", parent: "s1", agent: "hya-scout", workdir: "/workspace", projectId: "prj_1", kind: "SESSION_KIND_PROJECT" as const, busy: false, timeCreated: "2026-12-06T17:00:03Z" }
+    store.setSessions([rootSession, childA, childB, childC])
+    store.openSession(rootSession)
+    store.set("ready", true)
+
+    const hostCtx = extensionContext(store.state, { width: 100, height: 30 }, { server: "http://127.0.0.1:4096", items: [] })
+    const rootItem = hostCtx.sessions?.items.find((it) => it.id === "s1")
+    expect(rootItem?.members).toEqual([
+      { child: "s1_a", handle: "main/scout-alpha", description: "Inspect auth", agent: "hya-scout" },
+      { child: "s1_b", handle: "main/scout-beta", description: "Inspect store", agent: "hya-scout" },
+      { child: "s1_c", handle: "main/scout-old", agent: "hya-scout" },
+    ])
+    // Self entry ("main" -> "s1") must not appear in its own members list.
+    expect(rootItem?.members?.some((m) => m.child === "s1")).toBe(false)
+
+    // Verify syncSession updates extensions on both selected and sessions list so context updates live.
+    store.syncSession({
+      ...rootSession,
+      lastSeq: "12",
+      extensions: {
+        "hya/multi-agent": {
+          members: [
+            { member: "m1", child: "s1_a", subagent_type: "hya-scout", description: "Inspect auth" },
+            { member: "m2", child: "s1_b", subagent_type: "hya-scout", description: "Inspect store" },
+          ],
+          roster: {
+            main: { handle: "main", session: "s1", agent_type: "hya-main", status: "busy" },
+            "main/scout-alpha": { handle: "main/scout-alpha", session: "s1_a", agent_type: "hya-scout", status: "busy" },
+            "main/scout-beta": { handle: "main/scout-beta", session: "s1_b", agent_type: "hya-scout", status: "idle" },
+            "main/scout-gamma": { handle: "main/scout-gamma", session: "s1_c", agent_type: "hya-scout", status: "busy" },
+          },
+        },
+      },
+    })
+    const refreshedCtx = extensionContext(store.state, { width: 100, height: 30 }, { server: "http://127.0.0.1:4096", items: [] })
+    expect(refreshedCtx.sessions?.items.find((it) => it.id === "s1")?.members?.find((m) => m.child === "s1_c")?.handle).toBe("main/scout-gamma")
+
+    // Feed the non-mocked host context into the real basic-tui-components extension and check distinct handles render.
+    const bundleDir = join(import.meta.dir, "fixtures/registry-bundles/basic-tui-components")
+    const yaml = readFileSync(join(bundleDir, "bundle.yaml"), "utf8")
+    const files = [...yaml.matchAll(/path: (tui\/[^ }]+)/g)].map((m) => m[1]!)
+    const permissions = [...yaml.slice(yaml.indexOf("\ntui:")).matchAll(/^    - (.+)$/gm)].map((m) => m[1]!)
+    const entry = { ...catalogRow("hya/basic-tui-components", Object.fromEntries(files.map((f) => [f, readFileSync(join(bundleDir, f), "utf8")])), permissions), firstParty: true }
+    const extensions = manager()
+    extensions.setContext(hostCtx)
+    await extensions.load([entry], local)
+    try {
+      const rendered = await until(() => extensions.panelView("hya/basic-tui-components#sessions", 80, 20).node, "sessions with handles")
+      const renderedText = JSON.stringify(rendered)
+      expect(renderedText).toContain("main/scout-alpha")
+      expect(renderedText).toContain("main/scout-beta")
+      expect(renderedText).toContain("main/scout-old")
+      // Should render handles rather than falling back to duplicate agent names.
+      expect(renderedText).not.toContain("↳ 1.1 hya-scout")
+      expect(renderedText).not.toContain("↳ 1.2 hya-scout")
+    } finally {
+      await extensions.stopAll()
+    }
   }, 20_000)
 
   test.concurrent("api.fs enforces Project root confinement (.., abs, symlinks), permissions, and watch batching/limits/root-change", async () => {

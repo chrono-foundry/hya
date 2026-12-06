@@ -24,10 +24,12 @@ mod projection_cache;
 mod projection_size;
 mod recovery;
 mod runtime_owner;
+mod session_index;
 mod session_placement;
 mod wal;
 mod write_queue;
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,7 +46,9 @@ pub use stateful_reducer::{
 use connect::MemoryFallbackInfo;
 pub(crate) use connect::run_on_detached_thread;
 pub use connect::{EmbeddedMigrations, embedded_migrator};
+use preferences::PreferenceCache;
 use runtime_owner::RuntimeOwnerState;
+use session_index::SessionSummaryIndex;
 
 pub use bundle_claim::BundleClaim;
 pub use bundle_state::BundleStateEntry;
@@ -84,6 +88,10 @@ pub struct SessionStore {
     runtime_owner: Arc<RuntimeOwnerState>,
     projections: Arc<ProjectionCache>,
     placements: Arc<session_placement::PlacementFeed>,
+    session_index: Arc<SessionSummaryIndex>,
+    preferences: Arc<PreferenceCache>,
+    pending_resume_nonempty: Arc<AtomicBool>,
+    read_interrupt_until: Arc<AtomicU64>,
     read_only: bool,
     project_changes_indexed: bool,
     memory_fallback: Option<Arc<MemoryFallbackInfo>>,
@@ -167,8 +175,18 @@ impl SessionStore {
         INTERACTIVE_READ.scope((), future).await
     }
 
+    /// Read the immutable parent link from the in-memory session summary index
+    /// without touching `ProjectionCache` or triggering COW materialization.
+    #[must_use]
+    pub fn cached_parent_fast(&self, session: SessionId) -> Option<Option<SessionId>> {
+        self.session_index.cached_parent(session)
+    }
+
     /// Read the immutable parent link from an already folded session.
     pub fn cached_parent(&self, session: SessionId) -> Option<Option<SessionId>> {
+        if let Some(parent) = self.cached_parent_fast(session) {
+            return Some(parent);
+        }
         self.projections.get(session).and_then(|base| {
             base.projection
                 .session
@@ -210,6 +228,8 @@ impl SessionStore {
             guard,
             memory_guard,
             placements: Arc::clone(&self.placements),
+            preferences: Arc::clone(&self.preferences),
+            pending_resume_nonempty: Arc::clone(&self.pending_resume_nonempty),
             _marker: std::marker::PhantomData,
         })
     }
@@ -437,6 +457,18 @@ impl SessionStore {
             && cached_exists()
         {
             return Ok(true);
+        }
+        if self.session_index.is_enabled() {
+            if let Some(queue) = &self.write_queue {
+                match queue.check_disk_readable() {
+                    Ok(()) => {}
+                    Err(StoreError::StoreDegraded { .. }) if cached_exists() => return Ok(true),
+                    Err(err) => return Err(err),
+                }
+            }
+            if let Some(exists) = self.session_index.contains(session) {
+                return Ok(exists);
+            }
         }
         let result = self
             .run_read_bounded("session_exists", async |conn| {
@@ -725,13 +757,15 @@ impl SessionStore {
             .as_ref()
             .map_or((0, 0), |base| (base.persisted_seq, base.unpersisted));
         let bytes = base.as_ref().and_then(|base| base.bytes);
-        let (base_projection, sidecar) =
-            base.map_or((None, None), |base| (Some(base.projection), base.sidecar));
+        let (base_projection, sidecar, rendered_clean) = base.map_or((None, None, true), |base| {
+            (Some(base.projection), base.sidecar, base.rendered_clean)
+        });
         let prepared = projection_cache::fold_with_states(
             conn,
             session,
             base_projection,
             sidecar,
+            rendered_clean,
             Some((registry, epoch)),
         )
         .await?;
@@ -794,27 +828,39 @@ impl SessionStore {
         let result = tokio::time::timeout_at(deadline, async {
             let pool = self.read_pool_checked()?;
             let mut conn = pool.acquire().await?;
-            if self.write_queue.is_some() || self.read_only {
-                // Cancelling an async wait does not stop SQLite's worker in
-                // the middle of a long step. Interrupt VM work at the same deadline.
-                conn.lock_handle()
-                    .await?
-                    .set_progress_handler(1_000, move || tokio::time::Instant::now() < deadline);
-            }
             read(&mut conn).await
         })
         .await;
         match result {
-            Err(_) => Err(StoreError::StorageTimeout { operation, timeout }),
+            Err(_) => {
+                self.preferences.invalidate_all();
+                if self.write_queue.is_some() || self.read_only {
+                    // Signal the persistent reader progress handler to abort any
+                    // runaway SQLite VM step so its WAL read mark is released.
+                    self.read_interrupt_until.store(
+                        write_queue::now_mono_ms().saturating_add(15),
+                        Ordering::Release,
+                    );
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Err(StoreError::StorageTimeout { operation, timeout })
+            }
             Ok(Err(StoreError::Sqlite(error)))
                 if error
                     .as_database_error()
                     .and_then(|db| db.code())
                     .is_some_and(|code| code.parse() == Ok(libsqlite3_sys::SQLITE_INTERRUPT)) =>
             {
+                self.preferences.invalidate_all();
                 Err(StoreError::StorageTimeout { operation, timeout })
             }
-            Ok(result) => result,
+            Ok(Err(error)) => {
+                if error.is_storage_fault() {
+                    self.preferences.invalidate_all();
+                }
+                Err(error)
+            }
+            Ok(Ok(value)) => Ok(value),
         }
     }
 
@@ -825,7 +871,7 @@ impl SessionStore {
         base_override: Option<(projection_cache::Base, u64)>,
         timeout: Option<Duration>,
     ) -> Result<write_queue::FoldOutcome, StoreError> {
-        let snapshot = queue.begin_fold();
+        let snapshot = queue.begin_fold(session);
         let limit = timeout.unwrap_or_else(|| {
             if snapshot.was_degraded {
                 self.read_timeout.min(queue.write_timeout())
@@ -839,7 +885,7 @@ impl SessionStore {
                     .await
             })
             .await?;
-        queue.finish_fold(session, snapshot, prepared, p, u)
+        queue.finish_fold(session, snapshot, prepared, p, u).await
     }
 
     /// Fold through the cache: cached base (in-process, else the durable
@@ -847,7 +893,8 @@ impl SessionStore {
     /// enough events were folded since the last one.
     async fn cached_projection(&self, session: SessionId) -> Result<Arc<Projection>, StoreError> {
         self.projections
-            .render(session, &self.cached_base(session).await?)
+            .render_async(session, &self.cached_base(session).await?)
+            .await
     }
 
     async fn cached_base(&self, session: SessionId) -> Result<projection_cache::Base, StoreError> {
@@ -873,10 +920,8 @@ impl SessionStore {
         session: SessionId,
         reducers_epoch: u64,
     ) -> Result<projection_cache::Base, StoreError> {
-        if let Some(projection) = self
-            .write_queue
-            .as_ref()
-            .and_then(|queue| queue.cached_base(session))
+        if let Some(queue) = &self.write_queue
+            && let Some(projection) = queue.cached_base_async(session).await
         {
             return Ok(projection);
         }
@@ -887,15 +932,10 @@ impl SessionStore {
                         self.load_prepared_projection(conn, session, None).await
                     })
                     .await?;
-                let (folded, p, u, _) = self.projections.advance(
-                    session,
-                    prepared,
-                    p,
-                    u,
-                    std::iter::empty(),
-                    None,
-                    || true,
-                )?;
+                let (folded, p, u, _) = self
+                    .projections
+                    .advance_async(session, prepared, p, u, std::iter::empty(), None, || true)
+                    .await?;
                 (folded.into_base(p, u), p, u, true)
             }
             Some(queue) => {
@@ -915,6 +955,7 @@ impl SessionStore {
                                     projection_cache::Base {
                                         projection: Arc::clone(&first.projection),
                                         sidecar: first.sidecar.clone(),
+                                        rendered_clean: first.rendered_clean,
                                         persisted_seq,
                                         unpersisted,
                                         bytes: None,
@@ -994,7 +1035,8 @@ impl SessionStore {
                     if self.projections.reducers_epoch() == reducers_epoch {
                         let payload = self
                             .projections
-                            .render(session, &projection)?
+                            .render_async(session, &projection)
+                            .await?
                             .encode_snapshot_with(&self.projections.signature())?;
                         let mut conn = self.writer_pool.acquire().await?;
                         if projection_cache::persist_snapshot(
@@ -1032,6 +1074,15 @@ impl SessionStore {
 
     /// Sessions present in the event log, newest-updated first.
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
+        if let Some(queue) = &self.write_queue {
+            queue.check_disk_readable()?;
+            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
+                let _ = queue.ensure_session_index_seeded().await;
+            }
+        }
+        if let Some(sessions) = self.session_index.list_sessions(None) {
+            return Ok(sessions);
+        }
         let rows = self
             .run_read_bounded("list_sessions", async |conn| {
                 Ok(sqlx::query(
@@ -1055,6 +1106,15 @@ impl SessionStore {
         let Some(project) = project else {
             return self.list_sessions().await;
         };
+        if let Some(queue) = &self.write_queue {
+            queue.check_disk_readable()?;
+            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
+                let _ = queue.ensure_session_index_seeded().await;
+            }
+        }
+        if let Some(sessions) = self.session_index.list_sessions(Some(project)) {
+            return Ok(sessions);
+        }
         let rows = self
             .run_read_bounded("list_sessions_in", async |conn| {
                 Ok(sqlx::query(
@@ -1081,6 +1141,18 @@ impl SessionStore {
         limit: usize,
         exclude: Option<SessionId>,
     ) -> Result<Vec<SessionInfo>, StoreError> {
+        if let Some(queue) = &self.write_queue {
+            queue.check_disk_readable()?;
+            if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
+                let _ = queue.ensure_session_index_seeded().await;
+            }
+        }
+        if let Some(sessions) =
+            self.session_index
+                .list_sessions_in_since(project, since_millis, limit, exclude)
+        {
+            return Ok(sessions);
+        }
         let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
         let rows = self
             .run_read_bounded("list_sessions_in_since", async |conn| {
@@ -1213,6 +1285,14 @@ impl SessionStore {
         &self,
         session: SessionId,
     ) -> Result<Option<SessionInfo>, StoreError> {
+        if self.session_index.is_enabled() {
+            if let Some(queue) = &self.write_queue {
+                queue.check_disk_readable()?;
+            }
+            if let Some(info) = self.session_index.session_info(session) {
+                return Ok(info);
+            }
+        }
         let row = self
             .run_read_bounded("session_info", async |conn| {
                 Ok(sqlx::query(
@@ -1271,6 +1351,17 @@ pub(crate) async fn insert_event_in_tx(
     event: &Event,
     fixed: Option<(u64, i64, &str)>,
 ) -> Result<(EventSeq, i64), StoreError> {
+    insert_event_in_tx_opts(tx, session, event, fixed, true, None).await
+}
+
+pub(crate) async fn insert_event_in_tx_opts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: SessionId,
+    event: &Event,
+    fixed: Option<(u64, i64, &str)>,
+    update_activity: bool,
+    pending_resume_nonempty: Option<&AtomicBool>,
+) -> Result<(EventSeq, i64), StoreError> {
     let owned_payload;
     let (expected, ts_millis, payload) = match fixed {
         Some((seq, ts, payload)) => (Some(seq), ts, payload),
@@ -1291,15 +1382,20 @@ pub(crate) async fn insert_event_in_tx(
     .await?
     .try_get(0)?;
     materialize::materialize_event_side_tables(tx, session, event, ts_millis).await?;
+    if update_activity {
+        materialize::update_session_activity(tx, session, ts_millis).await?;
+    }
     match event {
         Event::MessageStarted {
             role: hya_native_v3_wire::domain::Role::Assistant,
             ..
         } => {
-            sqlx::query("DELETE FROM pending_resume WHERE session_id = ?")
-                .bind(session.storage_key())
-                .execute(&mut **tx)
-                .await?;
+            if pending_resume_nonempty.is_none_or(|flag| flag.load(Ordering::Acquire)) {
+                sqlx::query("DELETE FROM pending_resume WHERE session_id = ?")
+                    .bind(session.storage_key())
+                    .execute(&mut **tx)
+                    .await?;
+            }
         }
         Event::MessageFinished {
             message,
@@ -1329,6 +1425,9 @@ pub(crate) async fn insert_event_in_tx(
                 .bind(ts_millis)
                 .execute(&mut **tx)
                 .await?;
+                if let Some(flag) = pending_resume_nonempty {
+                    flag.store(true, Ordering::Release);
+                }
             }
         }
         _ => {}
@@ -1344,6 +1443,8 @@ pub struct StoreTransaction<'a> {
     guard: Option<write_queue::RawTxGuard>,
     memory_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     placements: Arc<session_placement::PlacementFeed>,
+    preferences: Arc<PreferenceCache>,
+    pending_resume_nonempty: Arc<AtomicBool>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -1424,6 +1525,7 @@ impl<'a> StoreTransaction<'a> {
             mut guard,
             memory_guard,
             placements,
+            preferences,
             ..
         } = self;
         let handle = tokio::spawn(async move {
@@ -1449,13 +1551,15 @@ impl<'a> StoreTransaction<'a> {
                 committed_events = surviving;
             }
             let result = tx.commit().await;
-            // Publish deletion before releasing the writer barrier, even if COMMIT
-            // reports an ambiguous error. A rollback can only cause a cache miss.
-            if let Some(guard) = &guard {
-                guard.purge_deleted(&deleted);
+            if raw_sql {
+                preferences.invalidate_all();
             }
             match (result, guard) {
-                (Ok(()), Some(guard)) => guard.finish_commit(&committed_events, &deleted),
+                (Ok(()), Some(guard)) => {
+                    guard
+                        .finish_commit(&committed_events, &deleted, raw_sql)
+                        .await;
+                }
                 (Ok(()), None) => {
                     for (_, envelope) in &committed_events {
                         placements.event(envelope);
@@ -1463,7 +1567,10 @@ impl<'a> StoreTransaction<'a> {
                     placements.deleted(&deleted);
                 }
                 (Err(error), Some(guard)) => {
-                    if !guard.resolve_commit(&committed_events, &deleted).await? {
+                    if !guard
+                        .resolve_commit(&committed_events, &deleted, raw_sql)
+                        .await?
+                    {
                         return Err(StoreError::from(error));
                     }
                 }
@@ -1491,7 +1598,9 @@ pub async fn append_event_in_transaction(
     session: SessionId,
     event: Event,
 ) -> Result<Envelope, StoreError> {
-    let (seq, ts_millis) = insert_event_in_tx(tx.inner_mut(), session, &event, None).await?;
+    let flag = Arc::clone(&tx.pending_resume_nonempty);
+    let (seq, ts_millis) =
+        insert_event_in_tx_opts(tx.inner_mut(), session, &event, None, true, Some(&flag)).await?;
     let envelope = Envelope {
         seq,
         ts_millis,
@@ -1540,11 +1649,20 @@ pub(crate) async fn replay_projection(
         Some(base) => Some(base),
         None => projection_cache::load_base(tx, session, &signature, &registry).await?,
     };
-    let (projection, sidecar) =
-        base.map_or((None, None), |base| (Some(base.projection), base.sidecar));
-    projection_cache::fold_with_states(tx, session, projection, sidecar, Some((registry, epoch)))
-        .await?
-        .finish_isolated(session)
+    let (projection, sidecar, rendered_clean) = base.map_or((None, None, true), |base| {
+        (Some(base.projection), base.sidecar, base.rendered_clean)
+    });
+    projection_cache::fold_with_states(
+        tx,
+        session,
+        projection,
+        sidecar,
+        rendered_clean,
+        Some((registry, epoch)),
+    )
+    .await?
+    .finish_isolated_async(session)
+    .await
 }
 
 /// Decode `list_sessions`-shaped rows (`session_id`, `started`, `updated`,

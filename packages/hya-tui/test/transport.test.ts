@@ -51,6 +51,25 @@ describe("HyaClient, SSE, and API parsing", () => {
     const frames = dec.push('"type":"B"}}\n\n')
     expect(frames).toHaveLength(1)
     expect(frames[0]?.event?.seq).toBe("2")
+    const batch = dec.push('data: {"event":{"seq":"3"}}\r\n\r\ndata: {"event":{"seq":"4"}}\r\n\r\n')
+    expect(batch.map((f) => f.event?.seq)).toEqual(["3", "4"])
+  })
+
+  test("HyaClient caches GET responses by ETag and reuses them on 304 Not Modified", async () => {
+    const seenIfNoneMatch: (string | null)[] = []
+    let calls = 0
+    const client = new HyaClient("http://127.0.0.1:4096", "/work", async (_input, init) => {
+      calls++
+      const inm = new Headers(init?.headers).get("if-none-match")
+      seenIfNoneMatch.push(inm)
+      if (inm === '"v1"') return new Response(null, { status: 304, headers: { etag: '"v1"' } })
+      return Response.json({ messages: [{ id: "m1", role: "ROLE_USER", parts: [] }] }, { headers: { etag: '"v1"' } })
+    })
+    const first = await client.request<{ messages: { id: string }[] }>("GET", "/v2/sessions/s1/messages")
+    const second = await client.request<{ messages: { id: string }[] }>("GET", "/v2/sessions/s1/messages")
+    expect(calls).toBe(2)
+    expect(seenIfNoneMatch).toEqual([null, '"v1"'])
+    expect(second).toBe(first)
   })
 
   test("HyaClient streams SSE session events and respects AbortSignal", async () => {

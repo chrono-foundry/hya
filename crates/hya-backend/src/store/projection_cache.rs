@@ -68,9 +68,12 @@ pub(crate) struct ProjectionCache {
     materialization_pause: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+type TakenBatch<'a> = Option<Result<(Entry, &'a [&'a Envelope], u64), bool>>;
+
 struct Entry {
     sidecar: Option<Arc<Sidecar>>,
     charged_sidecar_bytes: usize,
+    rendered_clean: bool,
     projection: Arc<Projection>,
     overlay: Option<Arc<cow::Overlay>>,
     view_bytes: usize,
@@ -90,6 +93,7 @@ impl Entry {
     fn base(&self) -> Base {
         Base {
             sidecar: self.sidecar.clone(),
+            rendered_clean: self.rendered_clean,
             projection: Arc::clone(&self.projection),
             persisted_seq: self.persisted_seq,
             unpersisted: self.unpersisted,
@@ -137,7 +141,7 @@ impl Entry {
                 .overlay
                 .get_or_insert_with(|| Arc::new(cow::Overlay::new(&self.projection)));
             if Arc::make_mut(overlay).apply(&self.projection, env) {
-                self.bytes = self.view_bytes + overlay.bytes();
+                self.bytes = self.view_bytes + overlay.bytes() + self.charged_sidecar_bytes;
                 return;
             }
         }
@@ -148,15 +152,15 @@ impl Entry {
             && self.projection.session.revert.is_none()
         {
             self.projection = Arc::new(cow::metadata(&self.projection));
-            self.bytes = projection_size::projection_bytes(&self.projection);
+            self.view_bytes = projection_size::projection_bytes(&self.projection);
         }
         let old = Arc::as_ptr(&self.projection);
         let projection = Arc::make_mut(&mut self.projection);
         if !std::ptr::eq(old, projection) {
-            self.bytes = projection_size::projection_bytes(projection);
+            self.view_bytes = projection_size::projection_bytes(projection);
         }
-        projection_size::apply(projection, &mut self.bytes, env);
-        self.view_bytes = self.bytes;
+        projection_size::apply(projection, &mut self.view_bytes, env);
+        self.bytes = self.view_bytes + self.charged_sidecar_bytes;
     }
 }
 
@@ -200,13 +204,6 @@ impl Entries {
     fn retire(&mut self, entry: &Entry, owned_refs: usize) {
         self.bytes -= entry.bytes;
         self.retain_view(&entry.projection, entry.view_bytes, owned_refs);
-        if let Some((view, bytes)) = entry
-            .sidecar
-            .as_ref()
-            .and_then(|sidecar| sidecar.rendered())
-        {
-            self.retain_view(view, *bytes, 1);
-        }
     }
 
     fn retain_view(&mut self, view: &Arc<Projection>, bytes: usize, owned_refs: usize) {
@@ -355,6 +352,7 @@ impl Drop for ProjectionPinGuard {
 /// Starting point for one fold.
 pub(crate) struct Base {
     pub(crate) sidecar: Option<Arc<Sidecar>>,
+    pub(crate) rendered_clean: bool,
     pub(crate) projection: Arc<Projection>,
     pub(crate) persisted_seq: u64,
     pub(crate) unpersisted: u64,
@@ -370,12 +368,13 @@ pub(crate) struct PreparedFold {
     bytes: Option<usize>,
     missing_anchor: Option<Arc<Projection>>,
     sidecar: Option<Arc<Sidecar>>,
+    rendered_clean: bool,
     stateful: Option<Arc<Registry>>,
     generation: Option<u64>,
 }
 
 impl PreparedFold {
-    pub(crate) fn finish_isolated(
+    pub(crate) async fn finish_isolated_async(
         mut self,
         session: SessionId,
     ) -> Result<Arc<Projection>, StoreError> {
@@ -386,20 +385,27 @@ impl PreparedFold {
             .sidecar
             .as_ref()
             .map_or_else(Arc::default, |sidecar| sidecar.states.clone());
+        let mut dirty = !self.rendered_clean;
         if !self.tail.is_empty() {
             let projection = Arc::make_mut(&mut self.projection);
             let mut bytes = projection_size::projection_bytes(projection);
-            apply_stateful_tail(
+            let refs: Vec<&Envelope> = self.tail.iter().collect();
+            let tail_dirty = apply_stateful_tail_async(
                 session,
                 projection,
                 &mut bytes,
                 &mut states,
                 &registry,
-                self.tail.iter(),
+                &refs,
                 None,
-            )?;
+            )
+            .await?;
+            dirty |= tail_dirty;
         }
-        states.view(&self.projection)
+        if !dirty {
+            return Ok(self.projection);
+        }
+        states.view_async(&self.projection).await
     }
 
     pub(crate) fn with_base_bytes(mut self, bytes: Option<usize>) -> Self {
@@ -424,6 +430,7 @@ impl PreparedFold {
         }
         Folded {
             sidecar: None,
+            rendered_clean: true,
             projection: self.projection,
             applied: self.applied,
             rebuilt: self.rebuilt,
@@ -434,6 +441,7 @@ impl PreparedFold {
 /// Result of folding a session log onto a base.
 pub(crate) struct Folded {
     pub(crate) sidecar: Option<Arc<Sidecar>>,
+    pub(crate) rendered_clean: bool,
     pub(crate) projection: Arc<Projection>,
     /// Events applied on top of the base (the whole log when `rebuilt`).
     pub(crate) applied: u64,
@@ -446,6 +454,7 @@ impl Folded {
         Base {
             projection: self.projection,
             sidecar: self.sidecar,
+            rendered_clean: self.rendered_clean,
             persisted_seq,
             unpersisted,
             bytes: None,
@@ -642,13 +651,28 @@ impl ProjectionCache {
         };
         let base = self.finish_materialization(session, view, oversized);
         let last_seq = base.projection.last_seq;
-        let payload = match self
-            .render(session, &base)
-            .and_then(|view| Ok(view.encode_snapshot_with(&self.signature())?))
-        {
-            Ok(payload) => payload,
+        let rendered = match self.render_async(session, &base).await {
+            Ok(view) => view,
             Err(error) => {
+                tracing::debug!(%session, %error, "projection spill snapshot not rendered");
+                return false;
+            }
+        };
+        let sig = self.signature();
+        let payload = match tokio::task::spawn_blocking(move || {
+            rendered
+                .encode_snapshot_with(&sig)
+                .map_err(StoreError::from)
+        })
+        .await
+        {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(error)) => {
                 tracing::debug!(%session, %error, "projection spill snapshot not encoded");
+                return false;
+            }
+            Err(error) => {
+                tracing::debug!(%session, %error, "projection spill snapshot task failed");
                 return false;
             }
         };
@@ -827,38 +851,80 @@ impl ProjectionCache {
         base
     }
 
+    #[cfg(test)]
     pub(crate) fn render(
         &self,
         session: SessionId,
         base: &Base,
     ) -> Result<Arc<Projection>, StoreError> {
+        if base.rendered_clean {
+            return Ok(Arc::clone(&base.projection));
+        }
         let Some(sidecar) = &base.sidecar else {
-            return Ok(base.projection.clone());
+            return Ok(Arc::clone(&base.projection));
         };
-        let (view, initialized) = sidecar.view(&base.projection);
-        if initialized {
-            let mut entries = self.entries();
-            if let Some(entry) = entries.get(session)
-                && entry
-                    .sidecar
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(sidecar, current))
-            {
-                let charged = sidecar.bytes();
-                let delta = charged - entry.charged_sidecar_bytes;
-                entry.charged_sidecar_bytes = charged;
-                entry.bytes += delta;
-                let bytes = entry.bytes;
-                entries.bytes += delta;
-                entries.set_pinned_bytes(session, bytes);
-                let budget = entries.budget;
-                entries.trim_idle(budget);
-                if entries.total_bytes() > budget {
-                    entries.request_spill(session, budget);
-                }
+        let mut view_proj = Projection::clone(&base.projection);
+        sidecar.states.populate_extensions(&mut view_proj)?;
+        let view_bytes = projection_size::projection_bytes(&view_proj);
+        let rendered = Arc::new(view_proj);
+        self.install_rendered(session, base, sidecar, &rendered, view_bytes);
+        Ok(rendered)
+    }
+
+    pub(crate) async fn render_async(
+        &self,
+        session: SessionId,
+        base: &Base,
+    ) -> Result<Arc<Projection>, StoreError> {
+        if base.rendered_clean {
+            return Ok(Arc::clone(&base.projection));
+        }
+        let Some(sidecar) = &base.sidecar else {
+            return Ok(Arc::clone(&base.projection));
+        };
+        let values = sidecar.states.snapshot_values_async().await?;
+        let mut view_proj = Projection::clone(&base.projection);
+        for (owner, value) in values {
+            view_proj.extensions.insert(owner, value);
+        }
+        let view_bytes = projection_size::projection_bytes(&view_proj);
+        let rendered = Arc::new(view_proj);
+        self.install_rendered(session, base, sidecar, &rendered, view_bytes);
+        Ok(rendered)
+    }
+
+    fn install_rendered(
+        &self,
+        session: SessionId,
+        base: &Base,
+        sidecar: &Arc<Sidecar>,
+        rendered: &Arc<Projection>,
+        view_bytes: usize,
+    ) {
+        let mut entries = self.entries();
+        if let Some(entry) = entries.get(session)
+            && entry.overlay.is_none()
+            && Arc::ptr_eq(&entry.projection, &base.projection)
+            && entry
+                .sidecar
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(sidecar, current))
+        {
+            let old_bytes = entry.bytes;
+            entry.projection = Arc::clone(rendered);
+            entry.rendered_clean = true;
+            entry.view_bytes = view_bytes;
+            entry.charged_sidecar_bytes = entry.sidecar_bytes();
+            entry.bytes = entry.view_bytes + entry.charged_sidecar_bytes;
+            let new_bytes = entry.bytes;
+            entries.bytes = entries.bytes.saturating_sub(old_bytes) + new_bytes;
+            entries.set_pinned_bytes(session, new_bytes);
+            let budget = entries.budget;
+            entries.trim_idle(budget);
+            if entries.total_bytes() > budget {
+                entries.request_spill(session, budget);
             }
         }
-        view
     }
 
     /// The cached base for `session`, if any.
@@ -974,64 +1040,217 @@ impl ProjectionCache {
         committed: bool,
     ) -> Vec<SessionId> {
         let registry = self.stateful();
-        if registry.is_empty() {
-            return events
-                .filter_map(|(session, env)| {
-                    self.apply_envelope(session, env, committed)
-                        .then_some(session)
-                })
-                .collect();
-        }
-        let mut sessions = BTreeMap::<_, Vec<_>>::new();
+        let mut sessions = BTreeMap::<SessionId, Vec<&'a Envelope>>::new();
         for (session, event) in events {
             sessions.entry(session).or_default().push(event);
         }
         let mut due = Vec::new();
+        if registry.is_empty() && committed {
+            self.apply_core_sessions_in_place(&sessions, &mut due);
+            return due;
+        }
         for (session, envelopes) in sessions {
-            let mut start = 0;
-            while start < envelopes.len() {
-                if let Some((owner, _)) = registry.route(envelopes[start]) {
-                    let end = (start + 1..envelopes.len())
-                        .find(|&i| {
-                            registry.route(envelopes[i]).map(|(owner, _)| owner) != Some(owner)
-                        })
-                        .unwrap_or(envelopes.len());
-                    if self.apply_envelope_batch(
-                        session,
-                        &envelopes[start..end],
-                        committed,
-                        &registry,
-                    ) {
-                        due.push(session);
-                    }
-                    start = end;
-                } else {
-                    if self.apply_envelope(session, envelopes[start], committed) {
-                        due.push(session);
-                    }
-                    start += 1;
-                }
+            if self.apply_session_envelopes_sync(session, &envelopes, committed, &registry) {
+                due.push(session);
             }
         }
         due
     }
 
-    fn apply_envelope_batch(
+    pub(crate) fn apply_envelopes_async<'a>(
+        &'a self,
+        events: impl Iterator<Item = (SessionId, &'a Envelope)>,
+        committed: bool,
+    ) -> impl std::future::Future<Output = Vec<SessionId>> + Send + 'a {
+        let registry = self.stateful();
+        let mut sessions = BTreeMap::<SessionId, Vec<&'a Envelope>>::new();
+        for (session, event) in events {
+            sessions.entry(session).or_default().push(event);
+        }
+        async move {
+            let mut due = Vec::new();
+            if registry.is_empty() && committed {
+                self.apply_core_sessions_in_place(&sessions, &mut due);
+                return due;
+            }
+            let mut pure_core = Vec::new();
+            let mut stateful_sessions = Vec::new();
+            for (session, envelopes) in sessions {
+                if envelopes.iter().any(|env| registry.route(env).is_some()) {
+                    stateful_sessions.push((session, envelopes));
+                } else {
+                    pure_core.push((session, envelopes));
+                }
+            }
+            if !pure_core.is_empty() && committed {
+                self.apply_core_slice_in_place(&pure_core, &mut due);
+            } else {
+                for (session, envelopes) in pure_core {
+                    if self.apply_session_envelopes_sync(session, &envelopes, committed, &registry)
+                    {
+                        due.push(session);
+                    }
+                }
+            }
+            for (session, envelopes) in stateful_sessions {
+                if self
+                    .apply_session_envelopes_async(session, &envelopes, committed, &registry)
+                    .await
+                {
+                    due.push(session);
+                }
+            }
+            due
+        }
+    }
+
+    fn apply_core_sessions_in_place(
+        &self,
+        sessions: &BTreeMap<SessionId, Vec<&Envelope>>,
+        due: &mut Vec<SessionId>,
+    ) {
+        let list: Vec<(SessionId, &[&Envelope])> = sessions
+            .iter()
+            .map(|(&session, envs)| (session, envs.as_slice()))
+            .collect();
+        self.apply_core_refs_in_place(&list, due);
+    }
+
+    fn apply_core_slice_in_place(
+        &self,
+        sessions: &[(SessionId, Vec<&Envelope>)],
+        due: &mut Vec<SessionId>,
+    ) {
+        let list: Vec<(SessionId, &[&Envelope])> = sessions
+            .iter()
+            .map(|(session, envs)| (*session, envs.as_slice()))
+            .collect();
+        self.apply_core_refs_in_place(&list, due);
+    }
+
+    /// Mutate cached entries directly in place in small chunks, avoiding per-session
+    /// LinkedHashMap remove/reinsert, retire, and repeated trim_idle scans.
+    fn apply_core_refs_in_place(
+        &self,
+        sessions: &[(SessionId, &[&Envelope])],
+        due: &mut Vec<SessionId>,
+    ) {
+        const CHUNK: usize = 32;
+        let interval = self.snapshot_interval();
+        for chunk in sessions.chunks(CHUNK) {
+            let mut entries = self.entries();
+            let budget = entries.budget;
+            let mut grew = false;
+            let mut oversized_sessions = Vec::new();
+            for &(session, envelopes) in chunk {
+                if envelopes.is_empty() {
+                    continue;
+                }
+                let last = envelopes[envelopes.len() - 1].seq.0;
+                let (old_bytes, new_bytes, is_due, is_oversized, changes, retired_view) = {
+                    let Entries {
+                        idle,
+                        pinned,
+                        transcript_journals,
+                        pins,
+                        ..
+                    } = &mut *entries;
+                    let Some(entry) = idle.get_mut(&session).or_else(|| pinned.get_mut(&session))
+                    else {
+                        continue;
+                    };
+                    if let Some(seq) = &mut entry.committed_seq {
+                        *seq = (*seq).max(last);
+                    }
+                    let base_seq = entry.last_seq();
+                    let tail = &envelopes[envelopes.partition_point(|env| env.seq.0 <= base_seq)..];
+                    if tail.is_empty() {
+                        if entry.snapshot_due(interval) {
+                            due.push(session);
+                        }
+                        continue;
+                    }
+                    let old_bytes = entry.bytes;
+                    let old_shared = (Arc::strong_count(&entry.projection) > 1)
+                        .then(|| (Arc::clone(&entry.projection), entry.view_bytes));
+                    let track_journal = transcript_journals.contains_key(&session);
+                    let mut changes = track_journal.then(|| transcript::Journal::at(base_seq));
+                    for &env in tail {
+                        let from = entry.last_seq();
+                        entry.apply(env);
+                        if let Some(journal) = &mut changes {
+                            journal.record(from, entry.last_seq(), &env.event);
+                        }
+                        entry.unpersisted += 1;
+                    }
+                    let retired_view =
+                        old_shared.filter(|(old, _)| !Arc::ptr_eq(old, &entry.projection));
+                    let new_bytes = entry.bytes;
+                    let is_due = entry.snapshot_due(interval);
+                    let is_oversized = new_bytes > budget && pins.contains_key(&session);
+                    (
+                        old_bytes,
+                        new_bytes,
+                        is_due,
+                        is_oversized,
+                        changes,
+                        retired_view,
+                    )
+                };
+                if let Some((old, old_view_bytes)) = retired_view {
+                    entries.retain_view(&old, old_view_bytes, 1);
+                    grew = true;
+                }
+                if let Some(changes) = changes
+                    && let Some(journal) = entries.transcript_journals.get_mut(&session)
+                {
+                    journal.extend(changes);
+                }
+                entries.bytes = entries.bytes.saturating_sub(old_bytes) + new_bytes;
+                entries.set_pinned_bytes(session, new_bytes);
+                if new_bytes > old_bytes {
+                    grew = true;
+                }
+                if is_oversized {
+                    oversized_sessions.push(session);
+                } else if is_due {
+                    due.push(session);
+                }
+            }
+            for session in oversized_sessions {
+                if let Some(entry) = entries.remove(session, 1) {
+                    entries.set_pinned_bytes(session, entry.bytes);
+                    entries.bytes += entry.bytes;
+                    if let Some(old) = entries.oversized.insert(session, entry) {
+                        entries.retire(&old, 1);
+                    }
+                }
+            }
+            if grew && entries.total_bytes() > budget {
+                entries.reap_retained(64);
+                entries.trim_idle(budget);
+                if entries.total_bytes() > budget
+                    && let Some(&(last_session, _)) = chunk.last()
+                {
+                    entries.request_spill(last_session, budget);
+                }
+            }
+        }
+    }
+
+    fn take_entry_for_batch<'a>(
         &self,
         session: SessionId,
-        envelopes: &[&Envelope],
+        envelopes: &'a [&'a Envelope],
         committed: bool,
         registry: &Arc<Registry>,
-    ) -> bool {
-        let epoch = self.reducers_epoch();
-        let (mut entry, envelopes) = {
-            let mut entries = self.entries();
-            if self.reducers_epoch() != epoch || !Arc::ptr_eq(registry, &self.stateful()) {
-                return false;
-            }
-            let Some(entry) = entries.get(session) else {
-                return false;
-            };
+        epoch: u64,
+    ) -> TakenBatch<'a> {
+        let mut entries = self.entries();
+        if self.reducers_epoch() != epoch || !Arc::ptr_eq(registry, &self.stateful()) {
+            return None;
+        }
+        if let Some(entry) = entries.get(session) {
             let last = envelopes[envelopes.len() - 1].seq.0;
             if committed && let Some(seq) = &mut entry.committed_seq {
                 *seq = (*seq).max(last);
@@ -1039,41 +1258,54 @@ impl ProjectionCache {
             let base_seq = entry.last_seq();
             let tail = &envelopes[envelopes.partition_point(|env| env.seq.0 <= base_seq)..];
             if tail.is_empty() {
-                return committed && entry.snapshot_due(self.snapshot_interval());
+                return Some(Err(
+                    committed && entry.snapshot_due(self.snapshot_interval())
+                ));
             }
-            (
-                entries
-                    .remove(session, 1)
-                    .unwrap_or_else(|| unreachable!("checked entry exists")),
-                tail,
-            )
-        };
-        let base_seq = entry.last_seq();
-        entry.materialize();
-        let mut states = entry
-            .sidecar
-            .take()
-            .map_or_else(Arc::default, |sidecar| sidecar.states.clone());
-        let mut changes = transcript::Journal::at(base_seq);
-        let projection = Arc::make_mut(&mut entry.projection);
-        let mut bytes = entry.view_bytes;
-        if let Err(error) = apply_stateful_tail(
-            session,
-            projection,
-            &mut bytes,
-            &mut states,
-            registry,
-            envelopes.iter().copied(),
-            Some(&mut changes),
-        ) {
-            tracing::warn!(%session, %error, "cached reducer batch failed");
-            return false;
+            let entry = entries
+                .remove(session, 1)
+                .unwrap_or_else(|| unreachable!("checked entry exists"));
+            Some(Ok((entry, tail, base_seq)))
+        } else if !committed
+            && envelopes.iter().any(|env| {
+                matches!(
+                    env.event,
+                    hya_native_v3_wire::domain::Event::SessionCreated { .. }
+                )
+            })
+        {
+            let projection = Arc::new(Projection::default());
+            let bytes = projection_size::projection_bytes(&projection);
+            let entry = Entry {
+                sidecar: None,
+                charged_sidecar_bytes: 0,
+                rendered_clean: true,
+                projection,
+                overlay: None,
+                view_bytes: bytes,
+                bytes,
+                persisted_seq: 0,
+                skipped_snapshot_seq: 0,
+                unpersisted: 0,
+                committed_seq: None,
+            };
+            Some(Ok((entry, envelopes, 0)))
+        } else {
+            None
         }
-        entry.sidecar = Sidecar::new(states);
-        entry.view_bytes = projection_size::projection_bytes(projection);
-        entry.charged_sidecar_bytes = entry.sidecar_bytes();
-        entry.bytes = entry.view_bytes + entry.charged_sidecar_bytes;
-        entry.unpersisted += envelopes.len() as u64;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_session_batch(
+        &self,
+        session: SessionId,
+        entry: Entry,
+        base_seq: u64,
+        changes: transcript::Journal,
+        committed: bool,
+        registry: &Arc<Registry>,
+        epoch: u64,
+    ) -> bool {
         let mut entries = self.entries();
         if self.reducers_epoch() != epoch || !Arc::ptr_eq(registry, &self.stateful()) {
             return false;
@@ -1093,93 +1325,161 @@ impl ProjectionCache {
         self.insert_applied(&mut entries, session, entry, committed)
     }
 
+    fn apply_session_envelopes_sync(
+        &self,
+        session: SessionId,
+        envelopes: &[&Envelope],
+        committed: bool,
+        registry: &Arc<Registry>,
+    ) -> bool {
+        if envelopes.is_empty() {
+            return false;
+        }
+        let epoch = self.reducers_epoch();
+        let (mut entry, tail, base_seq) =
+            match self.take_entry_for_batch(session, envelopes, committed, registry, epoch) {
+                Some(Ok(taken)) => taken,
+                Some(Err(due)) => return due,
+                None => return false,
+            };
+        let mut changes = transcript::Journal::at(base_seq);
+        let mut start = 0;
+        while start < tail.len() {
+            if !registry.is_empty()
+                && let Some((owner, _)) = registry.route(tail[start])
+            {
+                let end = (start + 1..tail.len())
+                    .find(|&i| registry.route(tail[i]).map(|(owner, _)| owner) != Some(owner))
+                    .unwrap_or(tail.len());
+                entry.materialize();
+                let mut states = entry
+                    .sidecar
+                    .take()
+                    .map_or_else(Arc::default, |sidecar| sidecar.states.clone());
+                let projection = Arc::make_mut(&mut entry.projection);
+                let mut bytes = entry.view_bytes;
+                let dirty = match apply_stateful_tail(
+                    session,
+                    projection,
+                    &mut bytes,
+                    &mut states,
+                    registry,
+                    tail[start..end].iter().copied(),
+                    Some(&mut changes),
+                ) {
+                    Ok(dirty) => dirty,
+                    Err(error) => {
+                        tracing::warn!(%session, %error, "cached reducer batch failed");
+                        return false;
+                    }
+                };
+                if dirty {
+                    entry.rendered_clean = false;
+                }
+                entry.sidecar = Sidecar::new(states);
+                entry.view_bytes = projection_size::projection_bytes(projection);
+                entry.charged_sidecar_bytes = entry.sidecar_bytes();
+                entry.bytes = entry.view_bytes + entry.charged_sidecar_bytes;
+                entry.unpersisted += (end - start) as u64;
+                start = end;
+            } else {
+                let env = tail[start];
+                let from = entry.last_seq();
+                entry.apply(env);
+                changes.record(from, entry.last_seq(), &env.event);
+                entry.unpersisted += 1;
+                start += 1;
+            }
+        }
+        self.commit_session_batch(
+            session, entry, base_seq, changes, committed, registry, epoch,
+        )
+    }
+
+    async fn apply_session_envelopes_async(
+        &self,
+        session: SessionId,
+        envelopes: &[&Envelope],
+        committed: bool,
+        registry: &Arc<Registry>,
+    ) -> bool {
+        if envelopes.is_empty() {
+            return false;
+        }
+        let epoch = self.reducers_epoch();
+        let (mut entry, tail, base_seq) =
+            match self.take_entry_for_batch(session, envelopes, committed, registry, epoch) {
+                Some(Ok(taken)) => taken,
+                Some(Err(due)) => return due,
+                None => return false,
+            };
+        let mut changes = transcript::Journal::at(base_seq);
+        let mut start = 0;
+        while start < tail.len() {
+            if !registry.is_empty()
+                && let Some((owner, _)) = registry.route(tail[start])
+            {
+                let end = (start + 1..tail.len())
+                    .find(|&i| registry.route(tail[i]).map(|(owner, _)| owner) != Some(owner))
+                    .unwrap_or(tail.len());
+                entry.materialize();
+                let mut states = entry
+                    .sidecar
+                    .take()
+                    .map_or_else(Arc::default, |sidecar| sidecar.states.clone());
+                let projection = Arc::make_mut(&mut entry.projection);
+                let mut bytes = entry.view_bytes;
+                let dirty = match apply_stateful_tail_async(
+                    session,
+                    projection,
+                    &mut bytes,
+                    &mut states,
+                    registry,
+                    &tail[start..end],
+                    Some(&mut changes),
+                )
+                .await
+                {
+                    Ok(dirty) => dirty,
+                    Err(error) => {
+                        tracing::warn!(%session, %error, "cached reducer batch failed");
+                        return false;
+                    }
+                };
+                if dirty {
+                    entry.rendered_clean = false;
+                }
+                entry.sidecar = Sidecar::new(states);
+                entry.view_bytes = projection_size::projection_bytes(projection);
+                entry.charged_sidecar_bytes = entry.sidecar_bytes();
+                entry.bytes = entry.view_bytes + entry.charged_sidecar_bytes;
+                entry.unpersisted += (end - start) as u64;
+                start = end;
+            } else {
+                let env = tail[start];
+                let from = entry.last_seq();
+                entry.apply(env);
+                changes.record(from, entry.last_seq(), &env.event);
+                entry.unpersisted += 1;
+                start += 1;
+            }
+        }
+        self.commit_session_batch(
+            session, entry, base_seq, changes, committed, registry, epoch,
+        )
+    }
+
     /// Advance an active cached fold without holding the cache mutex while running reducers.
     /// RAM acknowledgements may also initialize a provisional fold from `SessionCreated`.
+    #[cfg(test)]
     pub(crate) fn apply_envelope(
         &self,
         session: SessionId,
         env: &Envelope,
         committed: bool,
     ) -> bool {
-        let epoch = self.reducers_epoch();
-        let base = {
-            let mut entries = self.entries();
-            if let Some(entry) = entries.get(session) {
-                if committed && let Some(seq) = &mut entry.committed_seq {
-                    *seq = (*seq).max(env.seq.0);
-                }
-                if env.seq.0 <= entry.last_seq() {
-                    return committed && entry.snapshot_due(self.snapshot_interval());
-                }
-                // Temporarily take ownership so `Arc::make_mut` avoids cloning when
-                // no external reader holds an `Arc<Projection>`.
-                entries.remove(session, 1)
-            } else if !committed
-                && matches!(
-                    env.event,
-                    hya_native_v3_wire::domain::Event::SessionCreated { .. }
-                )
-            {
-                None
-            } else {
-                return false;
-            }
-        };
-        let (mut entry, base_seq) = match base {
-            Some(entry) => {
-                let base_seq = entry.last_seq();
-                (entry, base_seq)
-            }
-            None => {
-                let projection = Arc::new(Projection::default());
-                let bytes = projection_size::projection_bytes(&projection);
-                (
-                    Entry {
-                        sidecar: None,
-                        charged_sidecar_bytes: 0,
-                        projection,
-                        overlay: None,
-                        view_bytes: bytes,
-                        bytes,
-                        persisted_seq: 0,
-                        skipped_snapshot_seq: 0,
-                        unpersisted: 0,
-                        committed_seq: None,
-                    },
-                    0,
-                )
-            }
-        };
-        if let Some(sidecar) = entry.sidecar.take() {
-            entry.bytes -= entry.charged_sidecar_bytes;
-            entry.charged_sidecar_bytes = 0;
-            entry.apply(env);
-            entry.sidecar = Sidecar::new(sidecar.states.clone());
-            entry.charged_sidecar_bytes = entry.sidecar_bytes();
-            entry.bytes += entry.charged_sidecar_bytes;
-        } else {
-            entry.apply(env);
-        }
-        entry.unpersisted += 1;
-        let mut entries = self.entries();
-        if self.reducers_epoch() != epoch {
-            return false;
-        }
-        if let Some(existing) = entries.get(session) {
-            if existing.last_seq() >= entry.last_seq() {
-                return false;
-            }
-            // If another thread raced and advanced the cache past `base_seq`
-            // (but below `env.seq`), drop the entry so the next read folds from SQLite.
-            if existing.last_seq() > base_seq {
-                entries.remove(session, 1);
-                return false;
-            }
-        }
-        if let Some(journal) = entries.transcript_journals.get_mut(&session) {
-            journal.record(base_seq, entry.last_seq(), &env.event);
-        }
-        self.insert_applied(&mut entries, session, entry, committed)
+        let registry = self.stateful();
+        self.apply_session_envelopes_sync(session, &[env], committed, &registry)
     }
 
     fn insert_applied(
@@ -1205,150 +1505,163 @@ impl ProjectionCache {
 
     /// Fold off-lock, then check the writer epoch while holding the cache mutex.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn advance<'a>(
-        &self,
+    pub(crate) fn advance_async<'a>(
+        &'a self,
         session: SessionId,
         prepared: PreparedFold,
         mut persisted_seq: u64,
         mut unpersisted: u64,
         tail: impl Iterator<Item = &'a Envelope>,
         committed_seq: Option<u64>,
-        can_publish: impl Fn() -> bool,
-    ) -> Result<(Folded, u64, u64, bool), StoreError> {
-        let generation = prepared.generation;
-        let mut sidecar = prepared.sidecar;
-        let mut bytes = prepared
-            .bytes
-            .unwrap_or_else(|| projection_size::projection_bytes(&prepared.projection));
-        let mut projection = prepared.projection;
-        if prepared.rebuilt {
-            persisted_seq = 0;
-            unpersisted = prepared.applied - prepared.tail.len() as u64;
-        }
-        let mut tail = tail.peekable();
-        let mut transcript_changes = None;
-        if !prepared.tail.is_empty() || tail.peek().is_some() {
-            {
-                let mut entries = self.entries();
-                if !prepared.rebuilt && entries.transcript_journals.contains_key(&session) {
-                    transcript_changes = Some(transcript::Journal::at(projection.last_seq));
-                }
-                if Arc::strong_count(&projection) == 2
-                    && generation.is_none_or(|epoch| self.reducers_epoch() == epoch)
-                    && can_publish()
-                    && entries.get(session).is_some_and(|entry| {
-                        entry.overlay.is_none() && Arc::ptr_eq(&entry.projection, &projection)
-                    })
-                    && Arc::strong_count(&projection) == 2
+        can_publish: impl Fn() -> bool + Send + 'a,
+    ) -> impl std::future::Future<Output = Result<(Folded, u64, u64, bool), StoreError>> + Send + 'a
+    {
+        let extra_tail: Vec<&'a Envelope> = tail.collect();
+        async move {
+            let generation = prepared.generation;
+            let mut sidecar = prepared.sidecar;
+            let mut rendered_clean = prepared.rendered_clean;
+            let mut bytes = prepared
+                .bytes
+                .unwrap_or_else(|| projection_size::projection_bytes(&prepared.projection));
+            let mut projection = prepared.projection;
+            if prepared.rebuilt {
+                persisted_seq = 0;
+                unpersisted = prepared.applied - prepared.tail.len() as u64;
+                rendered_clean = true;
+            }
+            let mut transcript_changes = None;
+            if !prepared.tail.is_empty() || !extra_tail.is_empty() {
                 {
-                    // The cache and this fold own the two references. Move the
-                    // cache's reference out before mutating the unique view.
-                    entries.remove(session, 2);
-                }
-            }
-            let old = Arc::as_ptr(&projection);
-            let current = Arc::make_mut(&mut projection);
-            if !std::ptr::eq(old, current) {
-                bytes = projection_size::projection_bytes(current);
-            }
-            if let Some(registry) = prepared.stateful {
-                let mut states = sidecar
-                    .as_ref()
-                    .map_or_else(Arc::default, |sidecar| sidecar.states.clone());
-                let mut events: Vec<&Envelope> = prepared.tail.iter().collect();
-                for envelope in tail {
-                    events.push(envelope);
-                }
-                unpersisted += events.len() as u64;
-                apply_stateful_tail(
-                    session,
-                    current,
-                    &mut bytes,
-                    &mut states,
-                    &registry,
-                    events.into_iter(),
-                    transcript_changes.as_mut(),
-                )?;
-                sidecar = Sidecar::new(states);
-            } else {
-                let mut apply = |env: &Envelope| {
-                    let from = current.last_seq;
-                    projection_size::apply(current, &mut bytes, env);
-                    if let Some(changes) = &mut transcript_changes
-                        && current.last_seq > from
-                    {
-                        changes.record(from, current.last_seq, &env.event);
+                    let mut entries = self.entries();
+                    if !prepared.rebuilt && entries.transcript_journals.contains_key(&session) {
+                        transcript_changes = Some(transcript::Journal::at(projection.last_seq));
                     }
-                    unpersisted += 1;
-                };
-                prepared.tail.iter().for_each(&mut apply);
-                tail.for_each(apply);
+                    if Arc::strong_count(&projection) == 2
+                        && generation.is_none_or(|epoch| self.reducers_epoch() == epoch)
+                        && can_publish()
+                        && entries.get(session).is_some_and(|entry| {
+                            entry.overlay.is_none() && Arc::ptr_eq(&entry.projection, &projection)
+                        })
+                        && Arc::strong_count(&projection) == 2
+                    {
+                        // The cache and this fold own the two references. Move the
+                        // cache's reference out before mutating the unique view.
+                        entries.remove(session, 2);
+                    }
+                }
+                let old = Arc::as_ptr(&projection);
+                let current = Arc::make_mut(&mut projection);
+                if !std::ptr::eq(old, current) {
+                    bytes = projection_size::projection_bytes(current);
+                }
+                if let Some(registry) = prepared.stateful {
+                    let mut states = sidecar
+                        .as_ref()
+                        .map_or_else(Arc::default, |sidecar| sidecar.states.clone());
+                    let mut events: Vec<&Envelope> =
+                        Vec::with_capacity(prepared.tail.len() + extra_tail.len());
+                    events.extend(prepared.tail.iter());
+                    events.extend(extra_tail.iter().copied());
+                    unpersisted += events.len() as u64;
+                    let dirty = apply_stateful_tail_async(
+                        session,
+                        current,
+                        &mut bytes,
+                        &mut states,
+                        &registry,
+                        &events,
+                        transcript_changes.as_mut(),
+                    )
+                    .await?;
+                    if dirty {
+                        rendered_clean = false;
+                    }
+                    sidecar = Sidecar::new(states);
+                } else {
+                    let mut apply = |env: &Envelope| {
+                        let from = current.last_seq;
+                        projection_size::apply(current, &mut bytes, env);
+                        if let Some(changes) = &mut transcript_changes
+                            && current.last_seq > from
+                        {
+                            changes.record(from, current.last_seq, &env.event);
+                        }
+                        unpersisted += 1;
+                    };
+                    prepared.tail.iter().for_each(&mut apply);
+                    extra_tail.iter().copied().for_each(apply);
+                }
             }
-        }
-        let mut folded = Folded {
-            projection,
-            sidecar,
-            applied: prepared.applied,
-            rebuilt: prepared.rebuilt,
-        };
-        let mut entries = self.entries();
-        if generation.is_some_and(|epoch| self.reducers_epoch() != epoch) || !can_publish() {
-            return Ok((folded, persisted_seq, unpersisted, false));
-        }
-        if let Some(anchor) = prepared.missing_anchor
-            && entries
-                .get(session)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.projection, &anchor))
-        {
-            drop(anchor);
-            entries.remove(session, 1);
-            entries.set_pinned_bytes(session, 0);
-        }
-        if folded.projection.last_seq == 0 {
-            if entries.get(session).is_none() {
+            let mut folded = Folded {
+                projection,
+                sidecar,
+                rendered_clean,
+                applied: prepared.applied,
+                rebuilt: prepared.rebuilt,
+            };
+            let mut entries = self.entries();
+            if generation.is_some_and(|epoch| self.reducers_epoch() != epoch) || !can_publish() {
+                return Ok((folded, persisted_seq, unpersisted, false));
+            }
+            if let Some(anchor) = prepared.missing_anchor
+                && entries
+                    .get(session)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.projection, &anchor))
+            {
+                drop(anchor);
+                entries.remove(session, 1);
                 entries.set_pinned_bytes(session, 0);
             }
-            return Ok((folded, persisted_seq, unpersisted, true));
-        }
-        if let Some(existing) = entries.get(session)
-            && existing.last_seq() >= folded.projection.last_seq
-        {
-            if existing.last_seq() == folded.projection.last_seq {
-                existing.committed_seq = committed_seq;
+            if folded.projection.last_seq == 0 {
+                if entries.get(session).is_none() {
+                    entries.set_pinned_bytes(session, 0);
+                }
+                return Ok((folded, persisted_seq, unpersisted, true));
             }
-            let view = self.materialized(existing);
-            drop(entries);
-            let base = self.finish_materialization(session, view, false);
-            folded.projection = base.projection;
-            folded.sidecar = base.sidecar;
-            folded.applied = 0;
-            folded.rebuilt = false;
-            return Ok((folded, base.persisted_seq, base.unpersisted, true));
-        }
-        if let Some(journal) = entries.transcript_journals.get_mut(&session) {
-            if let Some(changes) = transcript_changes {
-                journal.extend(changes);
-            } else if folded.rebuilt {
-                *journal = transcript::Journal::at(folded.projection.last_seq);
+            if let Some(existing) = entries.get(session)
+                && existing.last_seq() >= folded.projection.last_seq
+            {
+                if existing.last_seq() == folded.projection.last_seq {
+                    existing.committed_seq = committed_seq;
+                }
+                let view = self.materialized(existing);
+                drop(entries);
+                let base = self.finish_materialization(session, view, false);
+                folded.projection = base.projection;
+                folded.sidecar = base.sidecar;
+                folded.rendered_clean = base.rendered_clean;
+                folded.applied = 0;
+                folded.rebuilt = false;
+                return Ok((folded, base.persisted_seq, base.unpersisted, true));
             }
+            if let Some(journal) = entries.transcript_journals.get_mut(&session) {
+                if let Some(changes) = transcript_changes {
+                    journal.extend(changes);
+                } else if folded.rebuilt {
+                    *journal = transcript::Journal::at(folded.projection.last_seq);
+                }
+            }
+            let charged_sidecar_bytes =
+                folded.sidecar.as_ref().map_or(0, |sidecar| sidecar.bytes());
+            entries.insert(
+                session,
+                Entry {
+                    charged_sidecar_bytes,
+                    rendered_clean: folded.rendered_clean,
+                    projection: Arc::clone(&folded.projection),
+                    sidecar: folded.sidecar.clone(),
+                    overlay: None,
+                    view_bytes: bytes,
+                    persisted_seq,
+                    skipped_snapshot_seq: 0,
+                    unpersisted,
+                    committed_seq,
+                    bytes: bytes + charged_sidecar_bytes,
+                },
+            );
+            Ok((folded, persisted_seq, unpersisted, true))
         }
-        let charged_sidecar_bytes = folded.sidecar.as_ref().map_or(0, |sidecar| sidecar.bytes());
-        entries.insert(
-            session,
-            Entry {
-                charged_sidecar_bytes,
-                projection: Arc::clone(&folded.projection),
-                sidecar: folded.sidecar.clone(),
-                overlay: None,
-                view_bytes: bytes,
-                persisted_seq,
-                skipped_snapshot_seq: 0,
-                unpersisted,
-                committed_seq,
-                bytes: bytes + charged_sidecar_bytes,
-            },
-        );
-        Ok((folded, persisted_seq, unpersisted, true))
     }
 
     /// Drop every entry for `sessions` (e.g. a deleted session and its
@@ -1429,10 +1742,11 @@ pub(crate) async fn load_base(
     let sidecar = if registry.is_empty() {
         None
     } else {
-        Sidecar::new(States::restore(registry, session, &mut projection)?)
+        Sidecar::new(States::restore_async(registry, session, &mut projection).await?)
     };
     Ok(Some(Base {
         sidecar,
+        rendered_clean: true,
         persisted_seq: projection.last_seq,
         unpersisted: 0,
         projection: Arc::new(projection),
@@ -1447,7 +1761,7 @@ pub(crate) async fn fold(
     session: SessionId,
     base: Option<Arc<Projection>>,
 ) -> Result<PreparedFold, StoreError> {
-    fold_with_states(conn, session, base, None, None).await
+    fold_with_states(conn, session, base, None, true, None).await
 }
 
 pub(crate) async fn fold_with_states(
@@ -1455,6 +1769,7 @@ pub(crate) async fn fold_with_states(
     session: SessionId,
     base: Option<Arc<Projection>>,
     sidecar: Option<Arc<Sidecar>>,
+    rendered_clean: bool,
     stateful: Option<(Arc<Registry>, u64)>,
 ) -> Result<PreparedFold, StoreError> {
     let generation = stateful.as_ref().map(|(_, epoch)| *epoch);
@@ -1498,6 +1813,7 @@ pub(crate) async fn fold_with_states(
                 bytes: None,
                 missing_anchor: None,
                 sidecar,
+                rendered_clean,
                 stateful,
                 generation,
             });
@@ -1530,6 +1846,7 @@ pub(crate) async fn fold_with_states(
         bytes: None,
         missing_anchor: base,
         sidecar: None,
+        rendered_clean: true,
         stateful,
         generation,
     })
@@ -1575,9 +1892,10 @@ fn apply_stateful_tail<'a>(
     stateful: &Registry,
     events: impl Iterator<Item = &'a Envelope>,
     mut journal: Option<&mut transcript::Journal>,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let mut events = events.peekable();
     let mut batch = Vec::new();
+    let mut any_dirty = false;
     while let Some(event) = events.next() {
         let from = projection.last_seq;
         if event.seq.0 <= from {
@@ -1608,14 +1926,72 @@ fn apply_stateful_tail<'a>(
                 journal.record(from, projection.last_seq, &event.event);
             }
         }
-        let overrides = States::apply(states, session, route, &batch)?;
+        let (overrides, dirty) = States::apply(states, session, route, &batch)?;
+        any_dirty |= dirty;
         batch.clear();
         if !overrides.is_empty() {
             replace_tool_outputs(projection, overrides);
             *bytes = projection_size::projection_bytes(projection);
         }
     }
-    Ok(())
+    Ok(any_dirty)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_stateful_tail_async<'a>(
+    session: SessionId,
+    projection: &mut Projection,
+    bytes: &mut usize,
+    states: &mut Arc<States>,
+    stateful: &'a Registry,
+    events: &'a [&'a Envelope],
+    mut journal: Option<&mut transcript::Journal>,
+) -> Result<bool, StoreError> {
+    let mut i = 0;
+    let mut any_dirty = false;
+    while i < events.len() {
+        let event = events[i];
+        let from = projection.last_seq;
+        if event.seq.0 <= from {
+            i += 1;
+            continue;
+        }
+        let Some((owner, route)) = stateful.route(event) else {
+            projection_size::apply(projection, bytes, event);
+            if let Some(journal) = &mut journal {
+                journal.record(from, projection.last_seq, &event.event);
+            }
+            i += 1;
+            continue;
+        };
+        let mut end = i + 1;
+        while end < events.len()
+            && end - i < crate::store::STATEFUL_REDUCER_BATCH_EVENTS
+            && stateful.route(events[end]).map(|(owner, _)| owner) == Some(owner)
+        {
+            end += 1;
+        }
+        let batch = &events[i..end];
+        for event in batch {
+            let from = projection.last_seq;
+            if stateful.owns(owner) {
+                projection.last_seq = event.seq.0;
+            } else {
+                projection_size::apply(projection, bytes, event);
+            }
+            if let Some(journal) = &mut journal {
+                journal.record(from, projection.last_seq, &event.event);
+            }
+        }
+        let (overrides, dirty) = States::apply_async(states, session, route, batch).await?;
+        any_dirty |= dirty;
+        if !overrides.is_empty() {
+            replace_tool_outputs(projection, overrides);
+            *bytes = projection_size::projection_bytes(projection);
+        }
+        i = end;
+    }
+    Ok(any_dirty)
 }
 
 #[cfg(test)]
@@ -1976,6 +2352,7 @@ mod tests {
                     projection: Arc::clone(&base),
                     sidecar: None,
                     charged_sidecar_bytes: 0,
+                    rendered_clean: true,
                     overlay: None,
                     view_bytes: bytes,
                     persisted_seq: 0,

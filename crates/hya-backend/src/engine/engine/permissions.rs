@@ -435,8 +435,11 @@ impl SessionEngine {
         Ok((
             root,
             self.store
-                .with_projection(root, |p| p.session.permission_mode.clone())
-                .await?,
+                .read_projection_core(root)
+                .await?
+                .session
+                .permission_mode
+                .clone(),
         ))
     }
     pub async fn permission_mode(&self, s: SessionId) -> Result<String, CoreError> {
@@ -500,7 +503,7 @@ impl SessionEngine {
             && let Resource::Path(path) = resource
             && !path.contains("://")
         {
-            let proj = self.store.read_projection_shared(session).await?;
+            let proj = self.store.read_projection_core(session).await?;
             let wd = binding.workdir();
             let ws = self.session_workspace(session, &proj, wd).await;
             if !ProjectScope::new(wd, &ws.roots)
@@ -619,10 +622,8 @@ impl SessionEngine {
             .into_iter()
             .take(if root == session { 1 } else { 2 })
         {
-            let (seq, mode) = self
-                .store
-                .with_projection(id, |p| (p.last_seq, p.session.permission_mode.clone()))
-                .await?;
+            let p = self.store.read_projection_core(id).await?;
+            let (seq, mode) = (p.last_seq, p.session.permission_mode.clone());
             self.session_permissions
                 .record_mode(id, seq, mode.as_deref());
         }
@@ -709,15 +710,12 @@ impl SessionEngine {
             else {
                 return Ok(None);
             };
-            if !self
-                .store
-                .with_projection(session, |p| {
-                    p.session
-                        .messages
-                        .iter()
-                        .any(|r| r.id == msg && r.role == Role::Assistant && r.finish.is_none())
-                })
-                .await?
+            let p = self.store.read_projection_core(session).await?;
+            if !p
+                .session
+                .messages
+                .iter()
+                .any(|r| r.id == msg && r.role == Role::Assistant && r.finish.is_none())
             {
                 return Ok(None);
             }
@@ -848,9 +846,12 @@ impl SessionEngine {
                 ledger.restore(
                     session,
                     self.store
-                        .with_projection(session, |p| p.session.active_grants.clone())
+                        .read_projection_core(session)
                         .await?
-                        .into_values(),
+                        .session
+                        .active_grants
+                        .values()
+                        .cloned(),
                 )?;
             }
         }

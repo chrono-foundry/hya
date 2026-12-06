@@ -251,6 +251,70 @@ impl<T: Serialize> IntoResponse for Json<T> {
     }
 }
 
+fn strip_weak_etag(tag: &str) -> &str {
+    let t = tag.trim();
+    t.strip_prefix("W/")
+        .or_else(|| t.strip_prefix("w/"))
+        .unwrap_or(t)
+}
+
+pub(crate) fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = strip_weak_etag(etag);
+    headers
+        .get_all(axum::http::header::IF_NONE_MATCH)
+        .iter()
+        .any(|val| {
+            val.to_str().is_ok_and(|raw| {
+                raw.split(',').any(|part| {
+                    let p = part.trim();
+                    p == "*" || strip_weak_etag(p) == target
+                })
+            })
+        })
+}
+
+pub(crate) fn json_etag_response(
+    headers: &HeaderMap,
+    etag: &str,
+    body: axum::body::Bytes,
+) -> Response {
+    let etag_hdr = axum::http::HeaderValue::from_str(etag).ok();
+    if etag_matches(headers, etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Some(val) = etag_hdr {
+            resp.headers_mut().insert(axum::http::header::ETAG, val);
+        }
+        return resp;
+    }
+    let mut resp = (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response();
+    if let Some(val) = etag_hdr {
+        resp.headers_mut().insert(axum::http::header::ETAG, val);
+    }
+    resp
+}
+
+pub(crate) fn json_bytes_etag<T: Serialize>(
+    value: &T,
+    prefix: &str,
+    rev: u64,
+) -> Result<(axum::body::Bytes, String), V2Error> {
+    use std::hash::{Hash as _, Hasher as _};
+    let bytes = serde_json::to_vec(value)
+        .map_err(|e| V2Error::internal(format!("encode response: {e}")))?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    let etag = format!("\"{prefix}-{rev}-{:016x}\"", h.finish());
+    Ok((axum::body::Bytes::from(bytes), etag))
+}
+
 /// Shared HTTP and gRPC error using the stable v2 code table.
 #[derive(Debug)]
 pub struct ApiError {
@@ -510,5 +574,26 @@ mod tests {
             let (rows, page) = paginate((0..5).collect(), &req).unwrap_or_else(|e| panic!("{e:?}"));
             assert_eq!((rows, page.has_more), (exp, more));
         }
+    }
+
+    #[test]
+    fn etag_matching_and_304_response() {
+        let mut h = HeaderMap::new();
+        assert!(!etag_matches(&h, "\"m-1-abc\""));
+        if let Ok(v) = axum::http::HeaderValue::from_str("\"other\", W/\"m-1-abc\"") {
+            h.insert(axum::http::header::IF_NONE_MATCH, v);
+        }
+        assert!(etag_matches(&h, "\"m-1-abc\""));
+        assert!(!etag_matches(&h, "\"m-2-def\""));
+        let resp = json_etag_response(&h, "\"m-1-abc\"", axum::body::Bytes::from_static(b"{}"));
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some("\"m-1-abc\"")
+        );
+        let resp2 = json_etag_response(&h, "\"m-2-def\"", axum::body::Bytes::from_static(b"{}"));
+        assert_eq!(resp2.status(), StatusCode::OK);
     }
 }

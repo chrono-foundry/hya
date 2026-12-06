@@ -1,6 +1,6 @@
 import { TextAttributes, type BoxRenderable, type ColorInput, type InputRenderable, type KeyEvent, type MouseEvent, type PasteEvent, type ScrollBoxRenderable, type TextareaRenderable } from "@opentui/core"
 import { useKeyboard, usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid"
-import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type Component, type JSX } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, type Component, type JSX } from "solid-js"
 import { readOnlyStatus, useApp, type CommandPaneHandle, type DiffScroller, type PaneInputHandle } from "../app/controller"
 import { historyEntry } from "../cli"
 import { commandSuggestionLimit, suggestCommandInput, type CommandSuggestion } from "../commands"
@@ -18,9 +18,12 @@ import { toneColor, Transcript, useClick, useSpinner } from "./Transcript"
 
 export const composerMaxRows = 8, quitHint = "Press Ctrl+C again to quit", chordHint = "Ctrl+X · / opens commands"
 const segColor = (t: SegmentTone) => t === "fg" ? colors.fg : t === "accent" ? colors.focus : t === "warning" ? colors.warning : t === "error" ? colors.error : colors.muted
+const sameSeg = (a: { text: string; tone: SegmentTone } | undefined, b: { text: string; tone: SegmentTone } | undefined) => a === b || (Boolean(a && b) && a!.text === b!.text && a!.tone === b!.tone)
+const sameLine = (a: ReturnType<typeof statusLine>, b: ReturnType<typeof statusLine>) => a.left.length === b.left.length && sameSeg(a.right, b.right) && a.left.every((s, i) => sameSeg(s, b.left[i]))
 export function StatusLine(props: { width: number }) {
-  const { store } = useApp(), inner = () => Math.max(1, Math.floor(props.width) - 2), line = () => statusLine(store.state, store.state.structure.statusline.segments, inner())
-  const gap = () => { const f = line(); if (!f.right) return 0; const l = f.left.reduce((s, p, i) => s + Bun.stringWidth(p.text) + (i ? separator.length : 0), 0); return Math.max(2, inner() - l - Bun.stringWidth(f.right.text)) }
+  const { store } = useApp(), inner = () => Math.max(1, Math.floor(props.width) - 2)
+  const line = createMemo(() => statusLine(store.state, store.state.structure.statusline.segments, inner()), undefined, { equals: sameLine })
+  const gap = createMemo(() => { const f = line(); if (!f.right) return 0; const l = f.left.reduce((s, p, i) => s + Bun.stringWidth(p.text) + (i ? separator.length : 0), 0); return Math.max(2, inner() - l - Bun.stringWidth(f.right.text)) })
   return <box width="100%" height={1} flexShrink={0} paddingX={1}><text height={1} wrapMode="none"><For each={line().left}>{(p, i) => <><Show when={i() > 0}><span style={{ fg: colors.border }}>{separator}</span></Show><span style={{ fg: segColor(p.tone) }}>{p.text}</span></>}</For><Show when={line().right}>{(r) => <span style={{ fg: segColor(r().tone) }}>{" ".repeat(gap()) + r().text}</span>}</Show></text></box>
 }
 
@@ -35,7 +38,10 @@ function GroupDetails(props: { view: PromptView; group: NonNullable<PromptView["
 const dockTone = (t: DockRow["tone"]) => t === "activity" ? colors.activity : t === "warning" ? colors.warning : t === "success" ? colors.success : colors.muted
 export function Dock(props: { width: number }) {
   const { store, controller } = useApp(), size = useTerminalDimensions()
-  const pLines = () => pendingLines(store.state, Math.max(10, (props.width ?? size().width) - 2)), children = () => childDockRows(store.state), todos = () => todoDockRows(store.state, store.state.columns), prompt = () => currentPrompt(store.state)
+  const pLines = createMemo(() => pendingLines(store.state, Math.max(10, (props.width ?? size().width) - 2)))
+  const children = createMemo(() => childDockRows(store.state))
+  const todos = createMemo(() => todoDockRows(store.state, store.state.columns))
+  const prompt = createMemo(() => currentPrompt(store.state))
   const renderRows = (rows: DockRow[]) => <For each={rows}>{(r) => <text height={1} wrapMode="none"><span style={{ fg: dockTone(r.tone) }}>{` ${r.glyph}`}</span><span style={{ fg: r.tone === "muted" ? colors.muted : colors.fg }}>{` ${r.text}`}</span></text>}</For>
   return (
     <>
@@ -66,33 +72,42 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
   let editor: TextareaRenderable | undefined, pendingPaste: Promise<void> | undefined, replaced: string | undefined, dismissed: string | undefined, vim = initialVimState(), chord: "ctrl+x" | undefined, beforeChord = "", beforeHint = "", lookupTimer: ReturnType<typeof setTimeout> | undefined, lookupTicket = 0, attachTimer: ReturnType<typeof setTimeout> | undefined, attachTicket = 0, hintTimer: ReturnType<typeof setTimeout> | undefined, editorPaneId: string | undefined
   const [value, setValue] = createSignal(""), [rows, setRows] = createSignal(1), [menu, setMenu] = createSignal<{ token: MentionToken; items: string[]; index: number } | undefined>()
   const [attachments, setAttachments] = createSignal<AttachmentPreview[]>([]), [pasteNotice, setPasteNotice] = createSignal<string | undefined>()
-  const rowsAbove = createMemo((): ChipRow[] => chipRows(controller.chips.present(value()), attachments(), maxAttachmentRows))
+  const rowsAbove = createMemo((): ChipRow[] => chipRows(controller.chips.present(value()), attachments(), maxAttachmentRows), [], { equals: (a, b) => a.length === 0 && b.length === 0 })
+  const rowsAboveCount = createMemo(() => rowsAbove().length)
+  const menuHeight = createMemo(() => { const m = menu(); return m ? m.items.length + 3 : 0 })
   const history = ui.composerHistory ??= new InputHistory(), quitGuard = createQuitGuard()
   const overlayOpen = () => Boolean(store.state.activeView || store.state.extensionOverlay), readOnly = () => Boolean(store.state.selected?.parent), shell = () => isShellInput(value())
   createEffect(on(() => store.state.vim, () => { vim = initialVimState() }, { defer: true }))
   onCleanup(controller.attachComposer({ text: () => editor?.plainText ?? "", setText: (t) => replace(t) }))
   onCleanup(() => { if (editor) ui.composerInput = { text: editor.plainText, cursor: editor.cursorOffset }; for (const t of [lookupTimer, attachTimer, hintTimer]) if (t) clearTimeout(t) })
-  const measure = () => { if (!editor || editor.isDestroyed) return; const w = Math.max(1, Math.floor(props.width) - 4); setRows(Math.max(1, Math.min(composerMaxRows, editor.plainText.split("\n").reduce((t, l) => t + Math.max(1, Math.ceil((Bun.stringWidth(l) + 1) / w)), 0)))) }
-  createEffect(() => { props.width; queueMicrotask(measure) })
-  const closeMenu = () => { if (lookupTimer) clearTimeout(lookupTimer); lookupTimer = undefined; lookupTicket++; setMenu(undefined) }
+  const measure = (knownText?: string) => { if (!editor || editor.isDestroyed) return; const text = knownText ?? editor.plainText; const w = Math.max(1, Math.floor(props.width) - 4); const next = text.length < w && !text.includes("\n") ? 1 : Math.max(1, Math.min(composerMaxRows, text.split("\n").reduce((t, l) => t + Math.max(1, Math.ceil((Bun.stringWidth(l) + 1) / w)), 0))); if (next !== rows()) setRows(next) }
+  createEffect(() => { props.width; queueMicrotask(() => measure()) })
+  const closeMenu = () => { if (lookupTimer) { clearTimeout(lookupTimer); lookupTimer = undefined }; lookupTicket++; if (menu() !== undefined) setMenu(undefined) }
   const replace = (text: string, cursor = text.length) => { if (!editor) return; replaced = text; editor.setText(text); editor.cursorOffset = cursor; sync() }
   const clearChord = () => { if (chord && store.state.status === chordHint) store.set("status", beforeChord); chord = undefined }
-  function updateMention() {
+  function updateMention(knownText?: string, knownCursor?: number) {
     if (!editor || overlayOpen()) return closeMenu()
-    const tok = mentionAt(editor.plainText, editor.cursorOffset); if (!tok) { dismissed = undefined; return closeMenu() }
+    const text = knownText ?? editor.plainText
+    if (!text.includes("@")) { dismissed = undefined; return closeMenu() }
+    const tok = mentionAt(text, knownCursor ?? editor.cursorOffset); if (!tok) { dismissed = undefined; return closeMenu() }
     const k = `${tok.start}:${tok.query}`; if (dismissed === k) return closeMenu(); dismissed = undefined
     const open = menu(); if (open && open.token.query === tok.query && open.token.start === tok.start) { setMenu({ ...open, token: tok }); return }
     if (open) setMenu({ ...open, token: tok }); if (lookupTimer) clearTimeout(lookupTimer); const ticket = ++lookupTicket
     lookupTimer = setTimeout(() => { lookupTimer = undefined; void controller.findFiles(tok.query).then((items) => { if (ticket === lookupTicket) setMenu(items.length ? { token: tok, items, index: 0 } : undefined) }).catch((e: unknown) => { if (ticket === lookupTicket) store.set("status", `File lookup failed: ${String(e)}`) }) }, 120)
   }
   function sync() {
-    if (!editor) return; const text = editor.plainText
-    if (pasteNotice() && !pendingPaste && text !== value()) setPasteNotice(undefined)
-    setValue(text); store.set("draft", text.length > 0); ui.composerInput = { text, cursor: editor.cursorOffset }; measure()
-    if (text !== replaced) { replaced = undefined; history.reset() }
-    updateMention(); if (attachTimer) clearTimeout(attachTimer)
-    if (!imageMentionPaths(text).length && !spacedImageMentions(text).length) { attachTicket++; setAttachments([]); return }
-    const ticket = ++attachTicket; attachTimer = setTimeout(() => { attachTimer = undefined; void controller.previewAttachments(text).then((items) => { if (ticket === attachTicket) setAttachments(items) }) }, 120)
+    if (!editor) return
+    const text = editor.plainText, cursor = editor.cursorOffset
+    batch(() => {
+      if (pasteNotice() && !pendingPaste && text !== value()) setPasteNotice(undefined)
+      setValue(text); store.set("draft", text.length > 0); ui.composerInput = { text, cursor }; measure(text)
+      if (text !== replaced) { replaced = undefined; history.reset() }
+      updateMention(text, cursor)
+      if (attachTimer) { clearTimeout(attachTimer); attachTimer = undefined }
+      if (!text.includes("@") && !text.includes("/") && !text.includes("\\")) { attachTicket++; if (attachments().length) setAttachments([]); return }
+      if (!imageMentionPaths(text).length && !spacedImageMentions(text).length) { attachTicket++; if (attachments().length) setAttachments([]); return }
+      const ticket = ++attachTicket; attachTimer = setTimeout(() => { attachTimer = undefined; void controller.previewAttachments(text).then((items) => { if (ticket === attachTicket) setAttachments(items) }) }, 120)
+    })
   }
   function submit() {
     if (!editor || overlayOpen()) return; if (pendingPaste) { void pendingPaste.then(submit); return }
@@ -184,12 +199,12 @@ function BaseComposer(props: { width: number; decorationRows?: () => number }) {
 
   ui.pasteClipboard = pasteClipboard; ui.expandChip = (i) => { const exp = controller.chips.present(editor?.plainText ?? "").filter((c) => c.kind !== "image"), c = i === undefined ? exp[0] : exp[i - 1]; return c ? expandChip(c.id) : false }
   const workspaceInput = { onKey: onWorkspaceKey, onPaste: onWorkspacePaste }, editorInput = { onKey: onEditorKey, onPaste: onEditorPaste }; ui.workspaceInput = workspaceInput
-  const composerHeight = () => (store.state.secretEntry ? 4 : band() ? rows() + 1 : rows() + 2) + (menu() ? menu()!.items.length + 3 : 0) + rowsAbove().length + (pasteNotice() ? 1 : 0) + (props.decorationRows?.() ?? 0)
+  const composerHeight = () => (store.state.secretEntry ? 4 : band() ? rows() + 1 : rows() + 2) + menuHeight() + rowsAboveCount() + (pasteNotice() ? 1 : 0) + (props.decorationRows?.() ?? 0)
   ui.composerHeight = composerHeight; queueMicrotask(() => ui.invalidateLayout?.())
   createEffect(() => { if (editorPaneId && ui.paneInputs?.get(editorPaneId) === editorInput) ui.paneInputs.delete(editorPaneId); editorPaneId = paneLeaves(store.state.paneLayout.root).find((p) => p.kind === "composer")?.id; ui.paneInputs ??= new Map(); if (editorPaneId) ui.paneInputs.set(editorPaneId, editorInput) })
   onCleanup(() => { if (ui.pasteClipboard === pasteClipboard) ui.pasteClipboard = undefined; ui.expandChip = undefined; if (ui.workspaceInput === workspaceInput) ui.workspaceInput = undefined; if (ui.composerHeight === composerHeight) ui.composerHeight = undefined; if (editorPaneId && ui.paneInputs?.get(editorPaneId) === editorInput) ui.paneInputs.delete(editorPaneId) })
 
-  const input = () => <textarea ref={(el: TextareaRenderable) => { editor = el; const saved = ui.composerInput; if (saved?.text) { replaced = saved.text; el.setText(saved.text); el.cursorOffset = Math.min(saved.cursor, saved.text.length); setValue(saved.text); measure() } }} width={band() ? undefined : "100%"} flexGrow={1} height={rows()} placeholder={readOnly() ? "Read-only subagent view · / opens commands · Esc returns" : "Message, !shell, or @file · / commands"} textColor={colors.fg} focusedTextColor={colors.fg} cursorColor={colors.focus} cursorStyle={store.state.vim ? { style: store.state.vimMode === "normal" ? "block" : "line", blinking: store.state.vimMode !== "normal" } : { style: "line", blinking: true }} wrapMode="word" keyBindings={[...composerKeyBindings]} focused={composerFocused()} onSubmit={submit} onContentChange={sync} onCursorChange={() => { if (editor) ui.composerInput = { text: editor.plainText, cursor: editor.cursorOffset }; updateMention() }} />
+  const input = () => <textarea ref={(el: TextareaRenderable) => { editor = el; const saved = ui.composerInput; if (saved?.text) { replaced = saved.text; el.setText(saved.text); el.cursorOffset = Math.min(saved.cursor, saved.text.length); setValue(saved.text); measure(saved.text) } }} width={band() ? undefined : "100%"} flexGrow={1} height={rows()} placeholder={readOnly() ? "Read-only subagent view · / opens commands · Esc returns" : "Message, !shell, or @file · / commands"} textColor={colors.fg} focusedTextColor={colors.fg} cursorColor={colors.focus} cursorStyle={store.state.vim ? { style: store.state.vimMode === "normal" ? "block" : "line", blinking: store.state.vimMode !== "normal" } : { style: "line", blinking: true }} wrapMode="word" keyBindings={[...composerKeyBindings]} focused={composerFocused()} onSubmit={submit} onContentChange={sync} onCursorChange={() => { if (!editor) return; const text = editor.plainText, cursor = editor.cursorOffset; ui.composerInput = { text, cursor }; updateMention(text, cursor) }} />
   return (
     <box width="100%" flexShrink={0} flexDirection="column">
       <Show when={menu()}>{(open) => <box width="100%" flexShrink={0} border borderColor={colors.border} titleColor={colors.heading} title="Files" backgroundColor={colors.panel} flexDirection="column" paddingX={1}><For each={open().items}>{(p, r) => <text height={1} wrapMode="none" fg={r() === open().index ? colors.focus : colors.fg}>{`${r() === open().index ? "▸" : " "} ${p}`}</text>}</For><text height={1} wrapMode="none" fg={colors.muted}>Up/Down select · Tab/Enter insert · Esc closes</text></box>}</Show>
@@ -343,13 +358,17 @@ export function PaneWorkspace() {
   const [rev, setRev] = createSignal(0), invalidate = () => setRev((v) => v + 1); ui.invalidateLayout = invalidate; onCleanup(() => { if (ui.invalidateLayout === invalidate) ui.invalidateLayout = undefined })
   const [live, setLive] = createSignal<{ id: string; index: number; secondIndex: number; ratio: number }>(), displayed = createMemo(() => { const e = live(); return e ? setContainerBoundary(store.state.paneLayout, e.id, e.index, e.ratio, e.secondIndex) : store.state.paneLayout })
   const displayedRoot = createMemo(() => displayed().root), visibleRoot = createMemo(() => visiblePaneRoot(displayedRoot(), size().width, store.state.sidebar, store.state.projectsSidebar, extensionManager.visiblePaneOptions()))
+  const composerPromptRows = createMemo(() => { const p = currentPrompt(store.state)?.view; return p ? 4 + p.body.length + p.options.length + (p.group ? 2 : 0) : 0 })
+  const composerPendingRows = createMemo(() => { const n = pendingLines(store.state, size().width).length; return n ? Math.min(3, n) + 2 : 0 })
+  const composerDockRows = createMemo(() => dockRowCount(store.state, size().width))
+  const composerStatusRows = createMemo(() => statusLineShown(store.state, size().width) ? 1 : 0)
   const minimum = (node: PaneNode, dir: LayoutDirection): number => {
     if (node.type === "split") { const vals = node.children.map((c) => minimum(c.node, dir)), n = node.direction === dir ? vals.reduce((a, b) => a + b, 0) : Math.max(...vals); return dir === "row" && paneLeaves(node).every((p) => ["sessions", "todos", "context"].includes(p.kind)) ? Math.max(sidebarMinColumns, n) : n }
     if (dir === "row") return ["sessions", "todos", "context"].includes(node.kind) ? sidebarMinColumns : paneDefinitions[node.kind].minColumns
-    if (node.kind === "activity") return workingLineText(store.state, Date.now()) ? 1 : 0
+    if (node.kind === "activity") return store.state.running && (Boolean(store.state.selected) || store.state.interactions.length > 0) ? 1 : 0
     if (node.kind !== "composer") return paneDefinitions[node.kind].minRows
-    void store.state.draft; void store.state.secretEntry; const prompt = currentPrompt(store.state)?.view, pend = pendingLines(store.state, size().width).length
-    return (ui.composerHeight?.() ?? 3) + (prompt ? 4 + prompt.body.length + prompt.options.length + (prompt.group ? 2 : 0) : 0) + (pend ? Math.min(3, pend) + 2 : 0) + (store.state.modeConfirm ? 1 : 0) + (statusLineShown(store.state, size().width) ? 1 : 0) + dockRowCount(store.state, size().width)
+    void store.state.secretEntry
+    return (ui.composerHeight?.() ?? 3) + composerPromptRows() + composerPendingRows() + (store.state.modeConfirm ? 1 : 0) + composerStatusRows() + composerDockRows()
   }
   const rects = createMemo(() => { rev(); return layoutRects(visibleRoot(), { left: 0, top: 0, right: size().width, bottom: size().height }, minimum) })
   createEffect(() => { const elig = paneLeaves(visibleRoot()).filter((p) => { const b = rects().get(p.id); return isSelectablePane(p) && Boolean(b && b.right > b.left && b.bottom > b.top) }); if (elig.length && !elig.some((p) => p.id === store.state.paneLayout.active)) store.setPaneLayout({ ...store.state.paneLayout, active: elig.find((p) => p.kind === "composer")?.id ?? elig[0]!.id }) })

@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { TextAttributes } from "@opentui/core"
-import type { MessagePart } from "../src/client"
+import { testRender } from "@opentui/solid"
+import { batch, createSignal } from "solid-js"
+import { AppContext } from "../src/app/context"
+import type { TranscriptScroller } from "../src/app/controller"
+import type { MessageInfo, MessagePart } from "../src/client"
+import { Markdown } from "../src/components/Transcript"
+import { EmbeddedTranscript } from "../src/extensions/ui"
 import { syntaxColors } from "../src/theme"
 import { renderApp, type RenderedApp } from "./support/appHarness"
 
@@ -194,5 +200,162 @@ describe("UI Transcript, Markdown, Tool Cards, and Startup", () => {
     await app.render()
     expect(app.setup.renderer.getSelection()?.getSelectedText()).toBe("out 2")
     expect(app.find("out 3")).not.toBeNull()
+  })
+
+  test("streaming Markdown keeps trailing punctuation in one paragraph across all finish orderings", async () => {
+    const sentence = "Alpha bravo charlie delta echo."
+    const prefix = sentence.slice(0, -1)
+
+    for (const ordering of ["chunk-before-finish", "chunk-with-finish", "chunk-after-finish"] as const) {
+      const [text, setText] = createSignal("")
+      const [streaming, setStreaming] = createSignal(true)
+      const setup = await testRender(() => <box width={60}><Markdown text={text()} streaming={streaming()} /></box>, { width: 60, height: 8 })
+      try {
+        // Stream 3-char chunks up to the final "."
+        for (let i = 3; i <= prefix.length; i += 3) {
+          setText(prefix.slice(0, i))
+          await setup.renderOnce()
+        }
+        setText(prefix)
+        await setup.renderOnce()
+
+        if (ordering === "chunk-before-finish") {
+          setText(sentence)
+          await setup.renderOnce()
+          setStreaming(false)
+          await setup.renderOnce()
+        } else if (ordering === "chunk-with-finish") {
+          batch(() => {
+            setText(sentence)
+            setStreaming(false)
+          })
+          await setup.renderOnce()
+        } else {
+          setStreaming(false)
+          await setup.renderOnce()
+          setText(sentence)
+          await setup.renderOnce()
+        }
+
+        const lines = setup.captureCharFrame().split("\n").map((l) => l.trim()).filter(Boolean)
+        expect(lines, `ordering=${ordering}`).toEqual([sentence])
+      } finally {
+        setup.renderer.destroy()
+      }
+    }
+  })
+
+  test("chunked streaming transcript keeps single-paragraph sentence intact at both 15ms and 40ms intervals", async () => {
+    const sentence = "Alpha bravo charlie delta echo."
+    for (const delayMs of [15, 40] as const) {
+      app = await renderApp({
+        seed: {
+          sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }],
+          onTurn: (sid, body, backend) => {
+            const promptText = String((body.prompt as { text?: string } | undefined)?.text ?? "")
+            const uid = `u_${delayMs}`, mid = `a_${delayMs}`, pid = `${mid}_t`
+            void (async () => {
+              await Promise.resolve()
+              backend.emitUserMessage(sid, promptText, uid)
+              const list = backend.messages.get(sid) ?? []
+              backend.emitSession(sid, { messageStarted: { message: mid, role: "ROLE_ASSISTANT" } })
+              backend.emitSession(sid, { partStarted: { message: mid, part: pid, kind: "text" } })
+              for (let off = 0; off < sentence.length; off += 3) {
+                await Bun.sleep(delayMs)
+                backend.emitSession(sid, { partAppended: { message: mid, part: pid, textDelta: sentence.slice(off, off + 3) } })
+              }
+              list.push({ id: mid, role: "ROLE_ASSISTANT", agent: "hya-main", model: "fake/model", parts: [{ id: pid, text: { text: sentence } }], finish: "FINISH_REASON_STOP" })
+              backend.emitSession(sid, { partCompleted: { message: mid, part: pid } })
+              backend.emitSession(sid, { messageFinished: { message: mid, finish: "FINISH_REASON_STOP" } })
+            })()
+            return { id: uid, state: "TURN_STATE_RUNNING" }
+          },
+        },
+      })
+      await app.submit(`say it ${delayMs}`)
+      await app.waitForText(sentence, 2_500)
+      await app.waitFor(() => !app!.store.state.running, "turn idle", 2_000)
+      await app.render()
+      expect(app.lines().some((l) => l.includes(sentence)), `delayMs=${delayMs}`).toBe(true)
+      await app.dispose()
+      app = undefined
+    }
+  })
+
+  test("secondary/subagent transcript pane paginates earlier messages for an idle sub-session with >50 messages", async () => {
+    const subMessages: MessageInfo[] = Array.from({ length: 85 }, (_, i) => {
+      const n = String(i + 1).padStart(2, "0")
+      return {
+        id: `sub_m_${n}`,
+        role: i % 2 === 0 ? "ROLE_USER" : "ROLE_ASSISTANT",
+        agent: "hya-scout",
+        model: "fake/model",
+        finish: "FINISH_REASON_STOP",
+        parts: [{ id: `sub_p_${n}`, text: { text: `sub-entry-${n}` } }],
+      }
+    })
+    app = await renderApp({
+      seed: {
+        sessions: [
+          { id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } },
+          { id: "sub1", parent: "s1", agent: "hya-scout", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } },
+        ],
+        messages: {
+          s1: [{ id: "root_m_1", role: "ROLE_USER", finish: "FINISH_REASON_STOP", parts: [{ id: "root_p_1", text: { text: "primary-session-only" } }] }],
+          sub1: subMessages,
+        },
+      },
+    })
+
+    let secondaryScroller: TranscriptScroller | undefined
+    const secondarySetup = await testRender(
+      () => (
+        <AppContext.Provider value={{ store: app!.store, controller: app!.controller, server: "http://127.0.0.1", ui: {} }}>
+          <box width={80} height={24} flexDirection="column">
+            <EmbeddedTranscript
+              node={{ type: "transcript", sessionId: "sub1" }}
+              scroller={(sc, mounted) => { secondaryScroller = mounted ? sc : undefined }}
+            />
+          </box>
+        </AppContext.Provider>
+      ),
+      { width: 80, height: 24 },
+    )
+
+    try {
+      const waitSecondary = async (pred: () => boolean, what: string) => {
+        const deadline = Date.now() + 5_000
+        while (!pred()) {
+          await secondarySetup.renderOnce()
+          if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}\n${secondarySetup.captureCharFrame()}`)
+          await Bun.sleep(10)
+        }
+      }
+
+      // Initial load fetches only the tail (50 messages: sub-entry-36..sub-entry-85).
+      await waitSecondary(() => secondarySetup.captureCharFrame().includes("sub-entry-85") && secondaryScroller !== undefined, "sub-session tail")
+      expect(secondarySetup.captureCharFrame()).not.toContain("sub-entry-01")
+      expect(app.backend.calls.some((c) => c.method === "GET" && c.path.startsWith("/v2/sessions/sub1/messages?tail="))).toBe(true)
+
+      // Scroll to top: first reveals locally windowed messages (36..45), then paginates sub1's earlier page (01..35).
+      secondaryScroller!.top()
+      await secondarySetup.renderOnce()
+      secondaryScroller!.top()
+      await waitSecondary(
+        () => app!.backend.calls.some((c) => c.method === "GET" && c.path.startsWith("/v2/sessions/sub1/messages?before=")),
+        "sub1 before-cursor request",
+      )
+      await waitSecondary(() => {
+        secondaryScroller!.top()
+        return secondarySetup.captureCharFrame().includes("sub-entry-01")
+      }, "sub-entry-01 rendered after pagination")
+
+      expect(secondarySetup.captureCharFrame()).toContain("sub-entry-01")
+      // Pagination bound strictly to sub1; primary session s1 was never paginated.
+      expect(app.backend.calls.some((c) => c.path.startsWith("/v2/sessions/s1/messages?before="))).toBe(false)
+      expect(app.store.state.messages.map((m) => m.id)).toEqual(["root_m_1"])
+    } finally {
+      secondarySetup.renderer.destroy()
+    }
   })
 })

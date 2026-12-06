@@ -17,8 +17,9 @@ use tokio::runtime::{Builder, Handle, Id};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-const OBSERVER_QUEUE_CAP: usize = 256;
-const OBSERVER_BATCH_WAIT: Duration = Duration::from_millis(25);
+const OBSERVER_QUEUE_CAP: usize = 4096;
+const OBSERVER_BATCH_MAX: usize = 64;
+const OBSERVER_BATCH_WAIT: Duration = Duration::from_millis(1);
 
 pub(super) struct ObserverChainSet<T> {
     chains: [Option<T>; 4],
@@ -84,13 +85,31 @@ impl EventObserverDispatcher {
                     while let Some(task) = rx.recv().await {
                         match task {
                             ObserverTask::Deliver(chains, env) => {
+                                let mut batch = Vec::with_capacity(OBSERVER_BATCH_MAX);
+                                batch.push((chains, env));
+                                let mut flush = None;
+                                while batch.len() < OBSERVER_BATCH_MAX {
+                                    match rx.try_recv() {
+                                        Ok(ObserverTask::Deliver(c, e)) => batch.push((c, e)),
+                                        Ok(ObserverTask::Flush(done)) => {
+                                            flush = Some(done);
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
                                 let _ = tokio::task::spawn_blocking(move || {
-                                    let _pin = chains.scope_pin;
-                                    for c in chains.chains.into_iter().flatten() {
-                                        c.dispatch_legacy_event(&env);
+                                    for (chains, env) in batch {
+                                        let _pin = chains.scope_pin;
+                                        for c in chains.chains.into_iter().flatten() {
+                                            c.dispatch_legacy_event(&env);
+                                        }
                                     }
                                 })
                                 .await;
+                                if let Some(done) = flush {
+                                    let _ = done.send(());
+                                }
                             }
                             ObserverTask::Flush(done) => {
                                 let _ = done.send(());
@@ -167,6 +186,15 @@ impl SessionEngine {
     }
     pub(super) async fn emit(&self, session: SessionId, event: Event) -> Result<(), CoreError> {
         self.emit_batch_for_actor(None, session, vec![event]).await
+    }
+    pub(super) async fn emit_interactive(
+        &self,
+        session: SessionId,
+        event: Event,
+    ) -> Result<(), CoreError> {
+        let envs = self.store.append_interactive_event(session, event).await?;
+        self.emit_committed(envs).await;
+        Ok(())
     }
     pub async fn emit_for_actor(
         &self,

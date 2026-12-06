@@ -976,6 +976,198 @@ async fn v2_grpc_parity_suite_1() {
 }
 
 #[tokio::test]
+async fn http_message_cache_matches_grpc_and_cold_replay_after_same_ms_equal_length_replace() {
+    use hya_native_v3_wire::domain::{Event, MessageId, PartId, Role, SessionId, SessionKind};
+    use sqlx::Connection as _;
+
+    let dir = std::env::temp_dir().join(format!("hya-msg-cache-parity-{}", SessionId::new()));
+    std::fs::create_dir(&dir).unwrap();
+    let db = dir.join("parity.db");
+    let session = SessionId::new();
+    let user_msg = MessageId::new();
+    let user_part = PartId::new();
+    let asst_msg = MessageId::new();
+    let asst_part = PartId::new();
+
+    // Seed a user message and a finished assistant message via public store API.
+    {
+        let seed_store = hya_backend::store::SessionStore::connect(db.to_str().unwrap())
+            .await
+            .unwrap();
+        seed_store
+            .append_events(
+                session,
+                vec![
+                    Event::SessionCreated {
+                        session,
+                        parent: None,
+                        agent: "build".into(),
+                        model: "fake".into(),
+                        workdir: "/tmp".into(),
+                        project: None,
+                        kind: SessionKind::Project,
+                    },
+                    Event::MessageStarted {
+                        session,
+                        message: user_msg,
+                        role: Role::User,
+                        agent: None,
+                        model: None,
+                    },
+                    Event::TextStart {
+                        session,
+                        message: user_msg,
+                        part: user_part,
+                    },
+                    Event::TextDelta {
+                        session,
+                        message: user_msg,
+                        part: user_part,
+                        delta: "AAAA".into(),
+                    },
+                    Event::MessageStarted {
+                        session,
+                        message: asst_msg,
+                        role: Role::Assistant,
+                        agent: Some("build".into()),
+                        model: None,
+                    },
+                    Event::TextStart {
+                        session,
+                        message: asst_msg,
+                        part: asst_part,
+                    },
+                    Event::TextDelta {
+                        session,
+                        message: asst_msg,
+                        part: asst_part,
+                        delta: "1111".into(),
+                    },
+                    Event::MessageFinished {
+                        session,
+                        message: asst_msg,
+                        role: Role::Assistant,
+                        finish: FinishReason::Stop,
+                        cause: None,
+                        tokens: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let _ = seed_store.drain_for_exit(Duration::from_secs(5)).await;
+    }
+
+    // Pin initial rows' timestamps ahead of wall-clock `now` so the subsequent
+    // `TextReplace` appends keep `MessageProjection.time_updated` bit-identical
+    // (simulating a same-millisecond equal-length replacement deterministically).
+    {
+        let mut conn = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(&db),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE event_log SET ts = ts + 60000")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    let store = hya_backend::store::SessionStore::connect(db.to_str().unwrap())
+        .await
+        .unwrap();
+    let (engine, _asks) = engine_on(
+        store.clone(),
+        parity_provider(),
+        hya_backend::tool::PermissionRules::default(),
+    );
+    let state = state_of(engine, &dir).build();
+    let app = router(state.clone());
+    let mut grpc = pb::messages_client::MessagesClient::new(grpc_channel(state.clone()).await);
+
+    // Warm the HTTP per-message serialization cache for both messages.
+    let first_http = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await;
+    assert_eq!(
+        first_http["messages"][0]["parts"][0]["text"]["text"],
+        "AAAA"
+    );
+    assert_eq!(
+        first_http["messages"][1]["parts"][0]["text"]["text"],
+        "1111"
+    );
+    let before_ts_user = first_http["messages"][0]["timeUpdated"].clone();
+    let before_ts_asst = first_http["messages"][1]["timeUpdated"].clone();
+
+    // Apply equal-byte-length `TextReplace` keeping `time_updated`, part ID,
+    // parts count, and text byte length identical.
+    store
+        .append_events(
+            session,
+            vec![
+                Event::TextReplace {
+                    session,
+                    message: user_msg,
+                    part: user_part,
+                    text: "BBBB".into(),
+                },
+                Event::TextReplace {
+                    session,
+                    message: asst_msg,
+                    part: asst_part,
+                    text: "2222".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let http_after = ok_get(&app, &format!("/v2/sessions/{session}/messages")).await;
+    let grpc_after = grpc_json(
+        grpc.list_messages(pb::ListMessagesRequest {
+            session: session.to_string(),
+            ..Default::default()
+        })
+        .await,
+    );
+
+    // Verify `timeUpdated` did not change (proving the old length-based cache
+    // signature would have collided).
+    assert_eq!(http_after["messages"][0]["timeUpdated"], before_ts_user);
+    assert_eq!(http_after["messages"][1]["timeUpdated"], before_ts_asst);
+
+    // Cold replay from a brand-new read-only store instance.
+    let _ = store.drain_for_exit(Duration::from_secs(5)).await;
+    let cold_store = hya_backend::store::SessionStore::connect_read_only(db.to_str().unwrap())
+        .await
+        .unwrap();
+    let cold_proj = cold_store.read_projection_core(session).await.unwrap();
+    let cold_texts: Vec<&str> = cold_proj
+        .session
+        .messages
+        .iter()
+        .map(|m| match &m.parts[0] {
+            hya_native_v3_wire::domain::PartProjection::Text { text, .. } => text.as_str(),
+            other => panic!("expected text part, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(cold_texts, vec!["BBBB", "2222"]);
+
+    // HTTP, gRPC, and cold replay MUST agree identically.
+    assert_eq!(
+        http_after["messages"][0]["parts"][0]["text"]["text"],
+        "BBBB"
+    );
+    assert_eq!(
+        http_after["messages"][1]["parts"][0]["text"]["text"],
+        "2222"
+    );
+    assert_eq!(http_after, grpc_after);
+
+    drop(cold_store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn v2_grpc_parity_suite_2() {
     every_list_rpc_has_http_grpc_page_parity().await;
     one_server_and_extra_listener_share_http_grpc_state().await;

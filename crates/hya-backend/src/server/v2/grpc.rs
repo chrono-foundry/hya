@@ -127,6 +127,10 @@ impl Binding {
         dispatch! {
             "/hya.v2.Events/StreamSessionEvents" => server_streaming stream_session_events;
             "/hya.v2.Events/StreamGlobalEvents" => server_streaming stream_global_events;
+            "/hya.v2.Events/ListEvents" => unary list_events;
+            "/hya.v2.Messages/ListMessages" => unary list_messages;
+            "/hya.v2.Session/GetSession" => unary get_session;
+            "/hya.v2.Session/ListSessions" => unary list_sessions;
             "/hya.v2.Mcp/OpenMcpSession" => server_streaming open_mcp_session;
             "/hya.v2.Pty/StreamPty" => streaming stream_pty;
             "/hya.v2.BundleApi/InvokeSessionBundleApi" => unary invoke_session_bundle_api;
@@ -234,6 +238,46 @@ impl Binding {
     ) -> Result<GrpcResponse<pb::TurnInfo>, Status> {
         self.admit_call(&Call::of(&req))?;
         super::core::wait_turn_info(&self.state, req.into_inner())
+            .await
+            .map(GrpcResponse::new)
+            .map_err(|e| e.grpc_status())
+    }
+    async fn get_session(
+        self: Arc<Self>,
+        req: GrpcRequest<pb::GetSessionRequest>,
+    ) -> Result<GrpcResponse<pb::SessionInfo>, Status> {
+        self.admit_call(&Call::of(&req))?;
+        super::core::get_session_info(&self.state, &req.into_inner().session)
+            .await
+            .map(GrpcResponse::new)
+            .map_err(|e| e.grpc_status())
+    }
+    async fn list_sessions(
+        self: Arc<Self>,
+        req: GrpcRequest<pb::ListSessionsRequest>,
+    ) -> Result<GrpcResponse<pb::ListSessionsResponse>, Status> {
+        self.admit_call(&Call::of(&req))?;
+        super::core::list_sessions_resp(&self.state, req.into_inner())
+            .await
+            .map(GrpcResponse::new)
+            .map_err(|e| e.grpc_status())
+    }
+    async fn list_messages(
+        self: Arc<Self>,
+        req: GrpcRequest<pb::ListMessagesRequest>,
+    ) -> Result<GrpcResponse<pb::ListMessagesResponse>, Status> {
+        self.admit_call(&Call::of(&req))?;
+        super::extra::list_messages_resp(&self.state, req.into_inner())
+            .await
+            .map(GrpcResponse::new)
+            .map_err(|e| e.grpc_status())
+    }
+    async fn list_events(
+        self: Arc<Self>,
+        req: GrpcRequest<pb::ListEventsRequest>,
+    ) -> Result<GrpcResponse<pb::ListEventsResponse>, Status> {
+        self.admit_call(&Call::of(&req))?;
+        super::convert::list_events_resp(&self.state, req.into_inner())
             .await
             .map(GrpcResponse::new)
             .map_err(|e| e.grpc_status())

@@ -574,7 +574,7 @@ async fn full_observer_fifo_releases_lease_for_same_session_callback_turn() {
         .unwrap()
         .unwrap();
     fx.host
-        .append_events(fx.root, None, vec![titled("fill"); 256])
+        .append_events(fx.root, None, vec![titled("fill"); 4096])
         .await
         .unwrap();
     assert!(matches!(

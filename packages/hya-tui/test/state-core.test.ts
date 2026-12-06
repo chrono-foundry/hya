@@ -179,4 +179,37 @@ describe("ScrollFollow, formatting, statusline, dock, and startup lines", () => 
     expect(store.state.messages.map((m) => m.id)).toEqual(["m0"])
     expect(store.completionContext().panes?.length).toBeGreaterThan(0)
   })
+
+  test("setMessages preserves unchanged message/part references and patchSessionRows coalesces updates", () => {
+    const store = createAppStore()
+    store.openSession({ id: "s1", agent: "a", workdir: "/w" })
+    const p1 = { id: "p1", text: { text: "hello" } }
+    const p2 = { id: "p2", toolCall: { tool: "read", callId: "c1", state: "TOOL_EXECUTION_STATE_OK", inputJson: '{"path":"a.ts"}', outputJson: '{"ok":true}' } }
+    store.setMessages("s1", [
+      { id: "m1", role: "ROLE_USER", finish: "FINISH_REASON_STOP", parts: [p1] },
+      { id: "m2", role: "ROLE_ASSISTANT", parts: [p2] },
+    ])
+    const prevFirst = store.state.messages[0]!
+    const prevPart2 = store.state.messages[1]!.parts![0]!
+    // Fresh objects from projection refresh with identical content for m1 and p2 plus a new part p3.
+    store.setMessages("s1", [
+      { id: "m1", role: "ROLE_USER", finish: "FINISH_REASON_STOP", parts: [{ id: "p1", text: { text: "hello" } }] },
+      { id: "m2", role: "ROLE_ASSISTANT", parts: [{ id: "p2", toolCall: { tool: "read", callId: "c1", state: "TOOL_EXECUTION_STATE_OK", inputJson: '{"path":"a.ts"}', outputJson: '{"ok":true}' } }, { id: "p3", text: { text: "done" } }] },
+    ])
+    expect(store.state.messages[0]).toBe(prevFirst)
+    expect(store.state.messages[1]!.parts![0]).toBe(prevPart2)
+
+    store.setSessions([
+      { id: "s1", agent: "a", workdir: "/w", busy: false },
+      { id: "s2", parent: "s1", agent: "sub", workdir: "/w", busy: false },
+    ])
+    const res = store.patchSessionRows(new Map([["s2", { busy: true, title: "worker-1" }], ["missing", { busy: true }]]))
+    expect(res.unknown).toBe(true)
+    expect(store.state.sessions.find((s) => s.id === "s2")?.busy).toBe(true)
+    expect(store.state.sessions.find((s) => s.id === "s2")?.title).toBe("worker-1")
+    expect(store.inSelectedTree("s2")).toBe(true)
+    expect(store.waitingCallIds().size).toBe(0)
+    store.setInteractions([{ id: "i1", type: "INTERACTION_TYPE_PERMISSION", session: "s1", title: "Allow?", payload: { callId: "c1" } }])
+    expect(store.waitingCallIds().has("c1")).toBe(true)
+  })
 })

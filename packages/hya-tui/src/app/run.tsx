@@ -28,7 +28,19 @@ export function App() {
   extensionManager.configure({ release: () => { const c = paneLeaves(store.state.paneLayout.root).find((p) => p.kind === "composer"); if (c) store.setPaneLayout({ ...store.state.paneLayout, active: c.id }) }, close: (k) => { if (store.state.extensionOverlay === k) store.set("extensionOverlay", undefined) }, open: (k) => { if (extensionManager.replacement("project_view")?.key === k) store.set("extensionOverlay", k) }, executeCommand: (cmd, origin) => controller.hostCommand(cmd, origin), invokeBundleApi: (req) => controller.invokeBundleApi(req), readExtensionState: (bid, sid) => controller.readExtensionState(bid, sid), paneCommand: (cmd, origin) => controller.paneCommand(cmd, origin) })
   let paintTimer: ReturnType<typeof setTimeout> | undefined
   const paint = (ev: MouseEvent) => { if (ev.button !== 0) return; if (paintTimer !== undefined) clearTimeout(paintTimer); paintTimer = setTimeout(() => { paintTimer = undefined; paintSelection(renderer.root, colors.selection) }, 0) }
-  createEffect(() => extensionManager.setContext(extensionContext(store.state, size(), { server: shownServer(store.state, server), items: extensionManager.statusFields().map(({ label, value, priority }) => ({ label, text: value, priority })) })))
+  createEffect(() => {
+    if (!extensionManager.hasActiveExtensions()) return
+    const perms = extensionManager.activePermissions()
+    // Subscribe only to coarse signals relevant to active extensions, deferring context assembly into the 200ms timer.
+    void size(); void store.state.ready; void store.state.selected; void store.state.running; void store.state.connected; void store.state.backendStopped
+    if (perms.has("tui.sessions.read") || perms.has("tui.status.read")) { void store.state.sessions; void store.state.interactions; void store.state.activeProjectId }
+    if (perms.has("tui.projects.read") || perms.has("tui.workspace.read")) { void store.state.projects; void store.state.projectsError; void store.state.activeProjectId }
+    if (perms.has("tui.todos.read") || perms.has("tui.status.read")) void store.state.todos
+    if (perms.has("workspace.git.read") || perms.has("tui.status.read")) { void store.state.vcs; void store.state.gitBranch }
+    if (perms.has("tui.transcript.read") || perms.has("tui.status.read")) void store.state.mergedTranscript
+    if (perms.has("tui.status.read")) { void store.state.vim; void store.state.vimMode; void store.state.vimPending; void store.state.permissionModes; void store.state.pendingMode; void store.state.liveRound; void store.state.web; void store.state.serverVersion; void store.state.serverUrl; void store.state.serverLabel; void extensionManager.surfaceVersion() }
+    extensionManager.scheduleContext((activePerms) => extensionContext(store.state, size(), { server: shownServer(store.state, server), items: activePerms.has("tui.status.read") ? extensionManager.statusFields().map(({ label, value, priority }) => ({ label, text: value, priority })) : [] }, activePerms))
+  })
   createEffect(() => extensionManager.setRoots(store.state.projects.find((p) => p.id === store.state.activeProjectId)?.roots ?? []))
   createEffect(() => store.set("columns", size().width))
   return <box width="100%" height="100%" flexDirection="row" backgroundColor={colors.bg} onMouseDrag={paint}><CommandPane /><box width="100%" height="100%" flexGrow={1}><PaneWorkspace /></box><Show when={Boolean(store.state.activeView)}><ActiveViewOverlay /></Show><Show when={Boolean(store.state.picker)}><Picker /></Show><Show when={Boolean(store.state.extensionOverlay)}><ExtensionOverlay /></Show></box>

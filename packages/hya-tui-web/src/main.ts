@@ -67,20 +67,178 @@ export class UploadStore {
   clear(): void { rmSync(this.dir, { recursive: true, force: true }) }
 }
 
-export type HostOptions = { command: string[]; cwd?: string; env?: Record<string, string>; hostname?: string; port?: number; stopGraceMs?: number; shiftEnterLf?: boolean; staticDir?: string }
+export type HostOptions = {
+  command: string[]
+  cwd?: string
+  env?: Record<string, string>
+  hostname?: string
+  port?: number
+  stopGraceMs?: number
+  shiftEnterLf?: boolean
+  staticDir?: string
+  maxPendingOutputBytes?: number
+  wsBackpressureBytes?: number
+  maxFlushSliceBytes?: number
+}
 export type Host = { url: string; stop(): Promise<void> }
-type Conn = { cols: number; rows: number; proc?: Subprocess; uploads?: UploadStore }
+export interface OutputSocket {
+  readonly readyState: number
+  getBufferedAmount(): number
+  send(data: string | Uint8Array): number
+  close(code?: number, reason?: string): void
+}
+type Conn = { cols: number; rows: number; proc?: Subprocess; uploads?: UploadStore; queue?: PtyOutputQueue }
 
 const clamp = (v: string | null, fb: number): number => { const n = Number(v); return Number.isInteger(n) && n > 0 && n <= 4096 ? n : fb }
 const sameOrigin = (req: Request): boolean => { const o = req.headers.get("origin"); if (!o) return true; try { return new URL(o).host === req.headers.get("host") } catch { return false } }
 const alive = (p: Subprocess): boolean => p.exitCode === null && p.signalCode === null
+export const ptyBatchMs = 4
+export const maxFlushSliceBytes = 64 * 1024
+export const wsBackpressureBytes = 4 * 1024 * 1024
+export const maxPendingOutputBytes = 4 * 1024 * 1024
+
+export class PtyOutputQueue {
+  private chunks: Uint8Array[] = []
+  private head = 0
+  private headOffset = 0
+  private pending = 0
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private closed = false
+  private readonly maxPendingBytes: number
+  private readonly maxSliceBytes: number
+  private readonly backpressureBytes: number
+  private readonly batchMs: number
+  private readonly onOverflow: () => void
+
+  constructor(
+    private readonly ws: OutputSocket,
+    opts: { maxPendingBytes?: number; maxSliceBytes?: number; backpressureBytes?: number; batchMs?: number; onOverflow?: () => void } = {},
+  ) {
+    this.maxPendingBytes = Math.max(1, opts.maxPendingBytes ?? maxPendingOutputBytes)
+    this.maxSliceBytes = Math.max(1, Math.min(this.maxPendingBytes, opts.maxSliceBytes ?? maxFlushSliceBytes))
+    this.backpressureBytes = Math.max(0, opts.backpressureBytes ?? wsBackpressureBytes)
+    this.batchMs = Math.max(0, opts.batchMs ?? ptyBatchMs)
+    this.onOverflow = opts.onOverflow ?? (() => {})
+  }
+
+  get pendingBytes(): number { return this.pending }
+  get isClosed(): boolean { return this.closed }
+
+  enqueue(data: Uint8Array): boolean {
+    if (!data.byteLength || this.closed || this.ws.readyState !== WebSocket.OPEN) return false
+    if (data.byteLength > this.maxSliceBytes && this.pending + data.byteLength > this.maxPendingBytes) {
+      for (let off = 0; off < data.byteLength; off += this.maxSliceBytes) {
+        if (!this.enqueue(data.subarray(off, Math.min(data.byteLength, off + this.maxSliceBytes)))) return false
+      }
+      return true
+    }
+    if (this.pending + data.byteLength > this.maxPendingBytes) {
+      if (this.ws.getBufferedAmount() <= this.backpressureBytes) this.flush(false)
+      if (this.closed || this.ws.readyState !== WebSocket.OPEN) return false
+      if (this.pending + data.byteLength > this.maxPendingBytes) {
+        this.failSlowClient()
+        return false
+      }
+    }
+    const copy = new Uint8Array(data.byteLength)
+    copy.set(data)
+    this.chunks.push(copy)
+    this.pending += copy.byteLength
+    if (this.pending >= this.maxSliceBytes) this.flush(false)
+    else if (!this.timer) this.timer = setTimeout(() => this.flush(false), this.batchMs)
+    return true
+  }
+
+  flush(force = false): void {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+    if (this.pending === 0) return
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) { this.clear(); return }
+    while (this.pending > 0) {
+      const buffered = this.ws.getBufferedAmount()
+      if (!force && buffered > this.backpressureBytes) {
+        this.timer = setTimeout(() => this.flush(false), 16)
+        return
+      }
+      if (force && buffered > this.backpressureBytes + this.maxPendingBytes) {
+        this.failSlowClient()
+        return
+      }
+      const slice = this.takeSlice(this.maxSliceBytes)
+      if (!slice) return
+      const sent = this.ws.send(encodeServerFrame({ output: slice }))
+      if (sent === 0) { this.clear(); return }
+      if (!force && (sent === -1 || this.ws.getBufferedAmount() > this.backpressureBytes)) {
+        if (this.pending > 0) this.timer = setTimeout(() => this.flush(false), 16)
+        return
+      }
+    }
+  }
+
+  drain(): void {
+    if (!this.closed && this.pending > 0) this.flush(false)
+  }
+
+  close(): void {
+    this.closed = true
+    this.clear()
+  }
+
+  clear(): void {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
+    this.chunks.length = 0
+    this.head = 0
+    this.headOffset = 0
+    this.pending = 0
+  }
+
+  private failSlowClient(): void {
+    if (this.closed) return
+    this.closed = true
+    this.clear()
+    this.onOverflow()
+    if (this.ws.readyState === WebSocket.OPEN) this.ws.close(1008, "output buffer overflow: slow client")
+  }
+
+  private takeSlice(limit: number): Uint8Array | null {
+    if (this.pending === 0) return null
+    const take = Math.min(this.pending, limit)
+    const first = this.chunks[this.head]!
+    const avail = first.byteLength - this.headOffset
+    let out: Uint8Array
+    if (avail >= take) {
+      out = this.headOffset === 0 && avail === take ? first : first.subarray(this.headOffset, this.headOffset + take)
+      this.headOffset += take
+      if (this.headOffset >= first.byteLength) { this.head++; this.headOffset = 0 }
+    } else {
+      out = new Uint8Array(take)
+      let off = 0
+      while (off < take) {
+        const cur = this.chunks[this.head]!
+        const rem = cur.byteLength - this.headOffset
+        const n = Math.min(take - off, rem)
+        out.set(cur.subarray(this.headOffset, this.headOffset + n), off)
+        off += n
+        this.headOffset += n
+        if (this.headOffset >= cur.byteLength) { this.head++; this.headOffset = 0 }
+      }
+    }
+    this.pending -= take
+    if (this.pending === 0) { this.chunks.length = 0; this.head = 0; this.headOffset = 0 }
+    else if (this.head > 64 && this.head * 2 >= this.chunks.length) { this.chunks = this.chunks.slice(this.head); this.head = 0 }
+    return out
+  }
+}
 
 export function startHost(options: HostOptions): Host {
   const conns = new Set<ServerWebSocket<Conn>>(), procs = new Set<Subprocess>(), uploads = uploadRoot()
   const env = { ...process.env, TERM: "xterm-256color", COLORTERM: "truecolor", ...options.env }
   const staticAssets = options.staticDir ? loadStaticWeb(options.staticDir) : prebuiltWeb
+  const maxPendingBytes = options.maxPendingOutputBytes ?? maxPendingOutputBytes
+  const backpressureBytes = options.wsBackpressureBytes ?? wsBackpressureBytes
+  const maxSliceBytes = options.maxFlushSliceBytes ?? maxFlushSliceBytes
   let ids = 0
-  const close = (ws: ServerWebSocket<Conn>) => { conns.delete(ws); ws.data.uploads?.clear(); if (ws.data.proc?.exitCode === null) ws.data.proc.kill("SIGHUP") }
+  const stopProc = (proc?: Subprocess) => { proc?.terminal?.close(); if (proc && alive(proc)) proc.kill("SIGHUP") }
+  const close = (ws: ServerWebSocket<Conn>) => { ws.data.queue?.close(); conns.delete(ws); ws.data.uploads?.clear(); stopProc(ws.data.proc) }
 
   const server: Server<Conn> = Bun.serve<Conn>({
     hostname: options.hostname ?? "127.0.0.1", port: options.port ?? 7681, development: false,
@@ -104,14 +262,21 @@ export function startHost(options: HostOptions): Host {
       return srv.upgrade(req, { data: { cols: clamp(url.searchParams.get("cols"), 80), rows: clamp(url.searchParams.get("rows"), 24) } }) ? undefined : new Response("Expected a WebSocket upgrade", { status: 400 })
     },
     websocket: {
-      maxPayloadLength: maxFrameBytes, close,
+      maxPayloadLength: maxFrameBytes,
+      backpressureLimit: backpressureBytes,
+      close,
+      drain(ws) { ws.data.queue?.drain() },
       open(ws) {
         conns.add(ws); ws.data.uploads = new UploadStore(uploads, ++ids)
-        const proc = Bun.spawn(options.command, { cwd: options.cwd, env, terminal: { cols: ws.data.cols, rows: ws.data.rows, data: (_t, b) => ws.send(encodeServerFrame({ output: b })) } })
+        const queue = new PtyOutputQueue(ws, { maxPendingBytes, maxSliceBytes, backpressureBytes, onOverflow: () => stopProc(ws.data.proc) })
+        ws.data.queue = queue
+        const proc = Bun.spawn(options.command, { cwd: options.cwd, env, terminal: { cols: ws.data.cols, rows: ws.data.rows, data: (_t, b) => { queue.enqueue(b) } } })
         ws.data.proc = proc; procs.add(proc)
         void proc.exited.then(async (code) => {
           procs.delete(proc); await Bun.sleep(50); proc.terminal?.close()
-          if (ws.readyState === WebSocket.OPEN) { ws.send(encodeServerFrame({ exit: code })); ws.close(1000, "process exited") }
+          if (queue.isClosed || ws.readyState !== WebSocket.OPEN) return
+          queue.flush(true)
+          if (!queue.isClosed && ws.readyState === WebSocket.OPEN) { ws.send(encodeServerFrame({ exit: code })); ws.close(1000, "process exited") }
         })
       },
       message(ws, text) {

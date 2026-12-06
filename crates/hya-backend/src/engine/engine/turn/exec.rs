@@ -28,7 +28,10 @@ use super::super::roots::SessionWorkspace;
 use super::super::stream_governor::StreamGovernor;
 use super::super::tool_completion::{StagedEventsGuard, ToolHookContext, lock};
 use super::super::tool_error::{tool_error_message_value, tool_error_value};
-use super::super::tool_reservation::{self, Footprint, Reservation, ToolReservation};
+use super::super::tool_reservation::{
+    self, Footprint, Reservation, ToolReservation, WorkspaceEpoch, collect_effects_paths,
+    normalize_epoch_path,
+};
 use super::super::turn_gate::TurnHold;
 use super::super::{AgentSpec, SessionEngine, authorize_invocation};
 use super::messages::hidden_behind;
@@ -162,7 +165,7 @@ struct BashArtifactGuard {
 }
 
 impl BashArtifactGuard {
-    fn capture(tool: &str, output: Option<&Value>, wd: &Path) -> Self {
+    async fn capture(tool: &str, output: Option<&Value>, wd: &Path) -> Self {
         let bash = matches!(tool, "bash" | "shell");
         let out = output.filter(|_| bash);
         let yielded_path = out
@@ -170,9 +173,22 @@ impl BashArtifactGuard {
             .filter(|m| m["stillRunning"] == true)
             .and_then(|m| m["outputPath"].as_str())
             .map(str::to_owned);
+        let output_path = out
+            .and_then(|o| o["metadata"]["outputPath"].as_str())
+            .map(str::to_owned);
+        let artifact = match output_path {
+            Some(path) => {
+                let wd = wd.to_path_buf();
+                tokio::task::spawn_blocking(move || validate_artifact_path(path, &wd))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
         Self {
             bash,
-            artifact: out.and_then(|o| validate_artifact(o, wd)),
+            artifact,
             yielded_path,
         }
     }
@@ -197,16 +213,18 @@ impl BashArtifactGuard {
         }
     }
 
-    fn discard(&mut self) -> Result<(), CoreError> {
-        let Some(a) = self.artifact.as_ref() else {
+    async fn discard(&mut self) -> Result<(), CoreError> {
+        let Some(a) = self.artifact.take() else {
             return Ok(());
         };
-        match remove_artifact(a) {
-            Ok(()) => self.artifact = None,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.artifact = None,
-            Err(e) => return Err(ToolError::Io(e).into()),
+        let res = tokio::task::spawn_blocking(move || remove_artifact(&a))
+            .await
+            .map_err(|e| ToolError::Other(format!("artifact cleanup task failed: {e}")))?;
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(ToolError::Io(e).into()),
         }
-        Ok(())
     }
 
     fn disarm(&mut self) {
@@ -216,14 +234,19 @@ impl BashArtifactGuard {
 
 impl Drop for BashArtifactGuard {
     fn drop(&mut self) {
-        if let Some(a) = self.artifact.as_ref() {
-            let _ = remove_artifact(a);
+        if let Some(a) = self.artifact.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = remove_artifact(&a);
+                });
+            } else {
+                let _ = remove_artifact(&a);
+            }
         }
     }
 }
 
-fn validate_artifact(output: &Value, wd: &Path) -> Option<OwnedArtifact> {
-    let output_path = output["metadata"]["outputPath"].as_str()?.to_owned();
+fn validate_artifact_path(output_path: String, wd: &Path) -> Option<OwnedArtifact> {
     let p = Path::new(&output_path);
     let (name, parent) = (
         p.is_absolute().then(|| p.file_name()?.to_str())??,
@@ -738,7 +761,38 @@ struct Slot {
     call: ToolCall,
     prepared: Result<PreparedCall, String>,
     consent: Option<Result<CallConsent, PermissionError>>,
-    epoch: Option<u64>,
+    epoch: Option<WorkspaceEpoch>,
+}
+
+fn base_watch_paths(ctx: &TurnContext) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(1 + ctx.workspace.roots.len());
+    let wd = normalize_epoch_path(ctx.wd());
+    paths.push(wd);
+    for r in &ctx.workspace.roots {
+        let p = normalize_epoch_path(r);
+        if !paths.iter().any(|existing| existing == &p) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+fn step_watch_paths(ctx: &TurnContext, slots: &[Option<Slot>]) -> Vec<PathBuf> {
+    let mut paths = base_watch_paths(ctx);
+    for slot in slots.iter().flatten() {
+        if let Ok(p) = &slot.prepared {
+            if let Some(ef) = &p.effects {
+                collect_effects_paths(ef, &mut paths);
+            }
+            if let Some(cwd) = p.input["cwd"].as_str() {
+                let resolved = normalize_epoch_path(&tpath::resolve_file(ctx.wd(), cwd));
+                if !paths.iter().any(|existing| existing == &resolved) {
+                    paths.push(resolved);
+                }
+            }
+        }
+    }
+    paths
 }
 
 impl Slot {
@@ -1281,7 +1335,9 @@ impl TurnToolGate<'_> {
         last_batch: bool,
     ) -> Result<(), CoreError> {
         let ctx = self.ctx;
-        let mut epoch = tool_reservation::WORKSPACE.epoch();
+        let base_paths = base_watch_paths(&ctx);
+        let prepare_seq = tool_reservation::WORKSPACE.latest_write_seq();
+        let mut epoch = tool_reservation::WORKSPACE.epoch_for_paths(&base_paths);
         let (env, mut prepared) = match self.prepare(&calls, &mut before).await {
             Ok(v) => v,
             Err(e) => {
@@ -1309,6 +1365,16 @@ impl TurnToolGate<'_> {
                 })
             })
             .collect();
+        let mut watch_paths = step_watch_paths(&ctx, &slots);
+        let after_prepare = tool_reservation::WORKSPACE.epoch_for_paths(&watch_paths);
+        let mut prepared_dirty =
+            after_prepare.global != epoch.global || after_prepare.scoped > prepare_seq;
+        if !prepared_dirty && after_prepare != epoch {
+            epoch = after_prepare;
+            for slot in slots.iter_mut().flatten() {
+                slot.epoch = (!ctx.own_call).then_some(epoch);
+            }
+        }
         let finished = ctx.cancel.child_token();
         let _finish = finished.clone().drop_guard();
         let (mut parked, mut asks, mut groups) = (FuturesUnordered::new(), Vec::new(), Vec::new());
@@ -1395,9 +1461,11 @@ impl TurnToolGate<'_> {
         let mut r_ef = BTreeMap::<usize, RunningFootprint>::new();
         let mut ready = Vec::with_capacity(cap);
         let (mut failure, mut dirty, mut span): (Option<CoreError>, bool, Option<ShellSpan>) =
-            (None, false, None);
+            (None, prepared_dirty, None);
+        prepared_dirty = false;
+        let _ = prepared_dirty;
         while !pending.is_empty() {
-            let cur = tool_reservation::WORKSPACE.epoch();
+            let cur = tool_reservation::WORKSPACE.epoch_for_paths(&watch_paths);
             if !ctx.own_call && (cur != epoch || dirty) {
                 for slot in slots.iter_mut().flatten() {
                     if let Ok(p) = &mut slot.prepared
@@ -1409,7 +1477,11 @@ impl TurnToolGate<'_> {
                         }
                         p.effects = Some(ef);
                     }
-                    slot.epoch = Some(cur);
+                }
+                watch_paths = step_watch_paths(&ctx, &slots);
+                let refreshed = tool_reservation::WORKSPACE.epoch_for_paths(&watch_paths);
+                for slot in slots.iter_mut().flatten() {
+                    slot.epoch = Some(refreshed);
                 }
                 for fp in r_ef.values_mut() {
                     if let Some((r, i, rep)) = &fp.input {
@@ -1417,7 +1489,7 @@ impl TurnToolGate<'_> {
                         fp.current = (fp.original.as_ref() != Some(&c)).then_some(c);
                     }
                 }
-                (epoch, dirty) = (cur, false);
+                (epoch, dirty) = (refreshed, false);
             }
             span.take_if(|s| {
                 !r_ef.contains_key(&s.next)
@@ -1757,12 +1829,6 @@ impl TurnToolGate<'_> {
             };
             let auth = if let Some(e) = rejected {
                 Err(ToolError::Permission(e))
-            } else if let Err(e) =
-                ctx.engine
-                    .stream_governor
-                    .leaf(resolved, ctx.session, ctx.depth, false)
-            {
-                Err(e)
             } else {
                 env.authorize(
                     ctx,
@@ -1833,7 +1899,6 @@ impl TurnToolGate<'_> {
                     let perm = env.perm();
                     let mut stale = false;
                     let r = loop {
-                        ctx.validate().await?;
                         let fs_g = env.fs_gen.load(Ordering::Relaxed);
                         if stale
                             || auth
@@ -1841,6 +1906,7 @@ impl TurnToolGate<'_> {
                                 .as_ref()
                                 .is_some_and(|p| !p.current(&ctx.engine.workspace_watches, fs_g))
                         {
+                            ctx.validate().await?;
                             match env
                                 .authorize(
                                     ctx,
@@ -1887,7 +1953,6 @@ impl TurnToolGate<'_> {
                             Err(e) => break Err(e),
                         };
                         res = held;
-                        ctx.validate().await?;
                         let fs_g = env.fs_gen.load(Ordering::Relaxed);
                         if auth
                             .paths
@@ -1909,12 +1974,11 @@ impl TurnToolGate<'_> {
                                     if ctx.cancel.is_cancelled() {
                                         return Err(ToolError::Cancelled);
                                     }
-                                    *lock(&leaf) = ctx.engine.stream_governor.leaf(
-                                        resolved,
-                                        ctx.session,
-                                        ctx.depth,
-                                        true,
-                                    )?;
+                                    *lock(&leaf) = ctx
+                                        .engine
+                                        .stream_governor
+                                        .acquire_leaf(resolved, ctx.session, ctx.depth, &ctx.cancel)
+                                        .await?;
                                     if excl_shell && tname == "bash" {
                                         ran_shell = shell_cwd(ctx.wd(), &call.input);
                                         shared_shell = clean_span;
@@ -2010,7 +2074,7 @@ impl TurnToolGate<'_> {
             env.fs_gen.fetch_add(1, Ordering::Relaxed);
         }
         let artifact =
-            BashArtifactGuard::capture(call.name.as_str(), result.as_ref().ok(), ctx.wd());
+            BashArtifactGuard::capture(call.name.as_str(), result.as_ref().ok(), ctx.wd()).await;
         let time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let may_notify =
             !(ctx.own_call || ends_turn || notices != Notices::Allowed || defer_notices);
@@ -2208,23 +2272,44 @@ impl TurnToolGate<'_> {
             .extend(stamps.into_iter().map(|f| (f.path.clone(), f)));
         let withheld = r.notices != Notices::Allowed;
         state.defer_notices |= r.notices == Notices::NotInRound || (withheld && replaced);
-        let result = result.map(|o| {
-            if ctx.own_call {
-                cap_tool_output_with_policy(o, r.policy)
-            } else {
-                cap_tool_output_spilling(
-                    o,
-                    r.policy,
-                    &ctx.engine.artifacts.store(ctx.wd()),
-                    r.call.name.as_str(),
-                )
+        let result = match result {
+            Ok(o) if ctx.own_call => Ok(cap_tool_output_with_policy(o, r.policy)),
+            Ok(o) => {
+                let may_spill = o
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.len() > 16 * 1024)
+                    || o.as_str().is_some_and(|s| s.len() > 16 * 1024);
+                let store = ctx.engine.artifacts.store(ctx.wd());
+                if may_spill {
+                    let policy = r.policy;
+                    let name = r.call.name.clone();
+                    let capped = tokio::task::spawn_blocking(move || {
+                        cap_tool_output_spilling(o, policy, &store, name.as_str())
+                    })
+                    .await
+                    .map_err(|e| {
+                        CoreError::Tool(Arc::new(ToolError::Other(format!(
+                            "tool output spill task failed: {e}"
+                        ))))
+                    })?;
+                    Ok(capped)
+                } else {
+                    Ok(cap_tool_output_spilling(
+                        o,
+                        r.policy,
+                        &store,
+                        r.call.name.as_str(),
+                    ))
+                }
             }
-        });
+            Err(e) => Err(e),
+        };
         let retains = result.as_ref().is_ok_and(|o| r.artifact.retained_by(o));
         let cleanup_err = if retains {
             None
         } else {
-            r.artifact.discard().err()
+            r.artifact.discard().await.err()
         };
         let ok = result.is_ok() && cleanup_err.is_none();
         let err_text = result.as_ref().err().map(ToString::to_string);
@@ -2373,7 +2458,7 @@ pub(crate) async fn reserve_and_capture(
     effects: Option<&ToolCallEffects>,
     reported: Option<&ReportedEffects>,
     parent: Option<Arc<ToolReservation>>,
-    epoch: Option<u64>,
+    epoch: Option<WorkspaceEpoch>,
     span: Option<&(Arc<ToolReservation>, FileCapture)>,
 ) -> Result<Option<ReservedCapture>, ToolError> {
     let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &tctx.cancel).await?;
@@ -2391,8 +2476,14 @@ pub(crate) async fn reserve_and_capture(
                 &tc.workspace.roots,
             )
         };
+        let watch_paths = epoch.map(|_| base_watch_paths(tc));
         match tool_reservation::WORKSPACE
-            .reserve(&tctx.cancel, classify, parent, epoch)
+            .reserve(
+                &tctx.cancel,
+                classify,
+                parent,
+                epoch.zip(watch_paths.as_deref()).map(|(e, p)| (p, e)),
+            )
             .await?
         {
             Reservation::Held(h) => h,

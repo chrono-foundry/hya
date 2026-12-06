@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
+use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{Envelope, Event, PartId, PartProjection, Projection, SessionId};
 use serde_json::value::RawValue as RawJson;
 
-use crate::store::{StoreError, projection_size};
+use crate::store::StoreError;
 
 /// Maximum envelopes passed in one reducer boundary call.
 pub const STATEFUL_REDUCER_BATCH_EVENTS: usize = 32;
@@ -35,7 +36,7 @@ pub struct ReducerBatch {
     pub tool_output_overrides: Vec<(PartId, String)>,
 }
 
-/// Synchronous reducer interface injected into the store by the native loader.
+/// Synchronous and async reducer interface injected into the store by the native loader.
 ///
 /// Calls may run concurrently on independent chains. Apply must keep its base
 /// readable and return a new lease, or return the base ID for a clean batch.
@@ -66,6 +67,43 @@ pub trait StatefulReducer: Send + Sync {
     fn snapshot(&self, handle: StateHandle) -> Result<Arc<RawJson>, StoreError>;
     /// Release leases that the host no longer needs.
     fn release_states(&self, handles: &[StateHandle]);
+
+    /// Async counterpart to [`Self::create_initial`]. Default delegates to sync.
+    fn create_initial_async<'a>(
+        &'a self,
+        session: SessionId,
+    ) -> BoxFuture<'a, Result<ReducerState, StoreError>> {
+        Box::pin(std::future::ready(self.create_initial(session)))
+    }
+
+    /// Async counterpart to [`Self::restore_snapshot`]. Default delegates to sync.
+    fn restore_snapshot_async<'a>(
+        &'a self,
+        session: SessionId,
+        seq: u64,
+        json: &'a [u8],
+    ) -> BoxFuture<'a, Result<ReducerState, StoreError>> {
+        Box::pin(std::future::ready(
+            self.restore_snapshot(session, seq, json),
+        ))
+    }
+
+    /// Async counterpart to [`Self::apply_batch`]. Default delegates to sync.
+    fn apply_batch_async<'a>(
+        &'a self,
+        base: StateHandle,
+        events: &'a [&'a Envelope],
+    ) -> BoxFuture<'a, Result<ReducerBatch, StoreError>> {
+        Box::pin(std::future::ready(self.apply_batch(base, events)))
+    }
+
+    /// Async counterpart to [`Self::snapshot`]. Default delegates to sync.
+    fn snapshot_async<'a>(
+        &'a self,
+        handle: StateHandle,
+    ) -> BoxFuture<'a, Result<Arc<RawJson>, StoreError>> {
+        Box::pin(std::future::ready(self.snapshot(handle)))
+    }
 }
 
 #[derive(Default)]
@@ -155,12 +193,14 @@ impl Drop for Lease {
 }
 
 type Snapshot = Arc<OnceLock<Result<Arc<RawJson>, StoreError>>>;
+type ParsedSnapshot = Arc<OnceLock<Result<serde_json::Value, StoreError>>>;
 
 #[derive(Clone)]
 struct Generation {
     lease: Arc<Lease>,
     retained_bytes: usize,
     snapshot: Snapshot,
+    parsed: ParsedSnapshot,
 }
 
 impl Generation {
@@ -172,14 +212,46 @@ impl Generation {
             }),
             retained_bytes: state.retained_bytes,
             snapshot: Snapshot::default(),
+            parsed: ParsedSnapshot::default(),
         }
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> Result<&Arc<RawJson>, StoreError> {
         self.snapshot
             .get_or_init(|| self.lease.reducer.snapshot(self.lease.handle))
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    async fn snapshot_async(&self) -> Result<Arc<RawJson>, StoreError> {
+        if let Some(cached) = self.snapshot.get() {
+            return cached.clone();
+        }
+        let fetched = self.lease.reducer.snapshot_async(self.lease.handle).await;
+        let _ = self.snapshot.set(fetched.clone());
+        self.snapshot.get().cloned().unwrap_or(fetched)
+    }
+
+    #[cfg(test)]
+    fn parsed_value(&self) -> Result<&serde_json::Value, StoreError> {
+        self.parsed
+            .get_or_init(|| {
+                let raw = self.snapshot()?;
+                serde_json::from_slice(raw.get().as_bytes()).map_err(StoreError::from)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    async fn parsed_value_async(&self) -> Result<serde_json::Value, StoreError> {
+        if let Some(cached) = self.parsed.get() {
+            return cached.clone();
+        }
+        let raw = self.snapshot_async().await?;
+        let parsed = serde_json::from_slice(raw.get().as_bytes()).map_err(StoreError::from);
+        let _ = self.parsed.set(parsed.clone());
+        self.parsed.get().cloned().unwrap_or(parsed)
     }
 }
 
@@ -189,19 +261,21 @@ pub(crate) struct States {
 }
 
 impl States {
-    pub(crate) fn restore(
+    pub(crate) async fn restore_async(
         registry: &Registry,
         session: SessionId,
         projection: &mut Projection,
     ) -> Result<Arc<Self>, StoreError> {
         let mut states = Self::default();
         for (owner, reducer) in &registry.by_owner {
-            if let Some(value) = projection.extensions.remove(owner) {
-                let raw: Arc<RawJson> = serde_json::value::to_raw_value(&value)?.into();
-                let state =
-                    reducer.restore_snapshot(session, projection.last_seq, raw.get().as_bytes())?;
+            if let Some(value) = projection.extensions.get(owner) {
+                let raw: Arc<RawJson> = serde_json::value::to_raw_value(value)?.into();
+                let state = reducer
+                    .restore_snapshot_async(session, projection.last_seq, raw.get().as_bytes())
+                    .await?;
                 let generation = Generation::new(reducer, state);
                 let _ = generation.snapshot.set(Ok(raw));
+                let _ = generation.parsed.set(Ok(value.clone()));
                 states.generations.insert(owner.clone(), generation);
             }
         }
@@ -213,9 +287,10 @@ impl States {
         session: SessionId,
         reducers: &[Arc<dyn StatefulReducer>],
         events: &[&Envelope],
-    ) -> Result<Vec<(PartId, String)>, StoreError> {
+    ) -> Result<(Vec<(PartId, String)>, bool), StoreError> {
         let states = Arc::make_mut(states);
         let mut overrides = Vec::new();
+        let mut any_dirty = false;
         for reducer in reducers {
             let owner = reducer.bundle_id();
             let mut generation = match states.generations.remove(owner) {
@@ -227,6 +302,9 @@ impl States {
                 let mut next = Generation::new(reducer, batch.state);
                 if !batch.dirty {
                     next.snapshot = Arc::clone(&generation.snapshot);
+                    next.parsed = Arc::clone(&generation.parsed);
+                } else {
+                    any_dirty = true;
                 }
                 generation = next;
             } else if batch.dirty {
@@ -239,7 +317,47 @@ impl States {
             states.generations.insert(owner.to_owned(), generation);
             overrides.extend(batch.tool_output_overrides);
         }
-        Ok(overrides)
+        Ok((overrides, any_dirty))
+    }
+
+    pub(crate) async fn apply_async<'a>(
+        states: &mut Arc<Self>,
+        session: SessionId,
+        reducers: &'a [Arc<dyn StatefulReducer>],
+        events: &'a [&'a Envelope],
+    ) -> Result<(Vec<(PartId, String)>, bool), StoreError> {
+        let states = Arc::make_mut(states);
+        let mut overrides = Vec::new();
+        let mut any_dirty = false;
+        for reducer in reducers {
+            let owner = reducer.bundle_id();
+            let mut generation = match states.generations.remove(owner) {
+                Some(base) => base,
+                None => Generation::new(reducer, reducer.create_initial_async(session).await?),
+            };
+            let batch = reducer
+                .apply_batch_async(generation.lease.handle, events)
+                .await?;
+            if batch.state.handle != generation.lease.handle {
+                let mut next = Generation::new(reducer, batch.state);
+                if !batch.dirty {
+                    next.snapshot = Arc::clone(&generation.snapshot);
+                    next.parsed = Arc::clone(&generation.parsed);
+                } else {
+                    any_dirty = true;
+                }
+                generation = next;
+            } else if batch.dirty {
+                return Err(StoreError::Reducer(format!(
+                    "{owner} mutated its base generation"
+                )));
+            } else {
+                generation.retained_bytes = batch.state.retained_bytes;
+            }
+            states.generations.insert(owner.to_owned(), generation);
+            overrides.extend(batch.tool_output_overrides);
+        }
+        Ok((overrides, any_dirty))
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -249,57 +367,52 @@ impl States {
             .sum()
     }
 
-    pub(crate) fn view(&self, projection: &Arc<Projection>) -> Result<Arc<Projection>, StoreError> {
+    #[cfg(test)]
+    pub(crate) fn populate_extensions(
+        &self,
+        projection: &mut Projection,
+    ) -> Result<(), StoreError> {
+        for (owner, state) in &self.generations {
+            let value = state.parsed_value()?;
+            projection.extensions.insert(owner.clone(), value.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn snapshot_values_async(
+        &self,
+    ) -> Result<Vec<(String, serde_json::Value)>, StoreError> {
+        let mut out = Vec::with_capacity(self.generations.len());
+        for (owner, state) in &self.generations {
+            out.push((owner.clone(), state.parsed_value_async().await?));
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn view_async(
+        &self,
+        projection: &Arc<Projection>,
+    ) -> Result<Arc<Projection>, StoreError> {
         if self.generations.is_empty() {
             return Ok(Arc::clone(projection));
         }
+        let values = self.snapshot_values_async().await?;
         let mut view = Projection::clone(projection);
-        for (owner, state) in &self.generations {
-            view.restore_extension_snapshot(owner, state.snapshot()?.as_ref())?;
+        for (owner, value) in values {
+            view.extensions.insert(owner, value);
         }
         Ok(Arc::new(view))
     }
 }
 
-/// Sidecar for an exact projection revision. The reducer chain and the
-/// public projection are independently shared.
+/// Sidecar for an exact projection revision holding stateful reducer leases.
 pub(crate) struct Sidecar {
     pub(crate) states: Arc<States>,
-    view: OnceLock<Result<(Arc<Projection>, usize), StoreError>>,
 }
 
 impl Sidecar {
     pub(crate) fn new(states: Arc<States>) -> Option<Arc<Self>> {
-        (!states.generations.is_empty()).then(|| {
-            Arc::new(Self {
-                states,
-                view: OnceLock::new(),
-            })
-        })
-    }
-
-    pub(crate) fn view(
-        &self,
-        projection: &Arc<Projection>,
-    ) -> (Result<Arc<Projection>, StoreError>, bool) {
-        let mut initialized = false;
-        let result = self.view.get_or_init(|| {
-            initialized = true;
-            let view = self.states.view(projection)?;
-            let bytes = projection_size::projection_bytes(&view);
-            Ok((view, bytes))
-        });
-        (
-            result
-                .as_ref()
-                .map(|(view, _)| view.clone())
-                .map_err(Clone::clone),
-            initialized,
-        )
-    }
-
-    pub(crate) fn rendered(&self) -> Option<&(Arc<Projection>, usize)> {
-        self.view.get()?.as_ref().ok()
+        (!states.generations.is_empty()).then(|| Arc::new(Self { states }))
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -317,7 +430,6 @@ impl Sidecar {
                         .map(|raw| raw.get().len())
                 })
                 .sum::<usize>()
-            + self.rendered().map_or(0, |(_, bytes)| *bytes)
     }
 }
 

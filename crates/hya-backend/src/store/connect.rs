@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,9 +10,11 @@ use sqlx::error::BoxDynError;
 use sqlx::migrate::{MigrateError, Migration, MigrationSource, MigrationType, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+use crate::store::preferences::PreferenceCache;
 use crate::store::runtime_owner::{
     RuntimeOwnerLock, RuntimeOwnerState, acquire_runtime_owner_lock, runtime_owner_lock_error,
 };
+use crate::store::session_index::SessionSummaryIndex;
 use crate::store::wal::{self, WalCheckpointer, WalProgress};
 use crate::store::{
     DatabasePaths, ExitDrainReport, OPEN_TIMEOUT, ProjectionCache, READ_TIMEOUT, SessionStore,
@@ -56,6 +59,11 @@ pub(crate) const STORE_MIGRATIONS: EmbeddedMigrations = &[
         7,
         "session archive lookup",
         include_str!("../../migrations/0007_session_archive_lookup.sql"),
+    ),
+    (
+        8,
+        "perf event log indexes",
+        include_str!("../../migrations/0008_perf_event_log_indexes.sql"),
     ),
 ];
 
@@ -209,10 +217,13 @@ impl SessionStore {
     }
 
     pub(super) fn read_pool_size() -> u32 {
-        std::thread::available_parallelism().map_or(22, |cpus| cpus.get().clamp(22, 24)) as u32
+        std::thread::available_parallelism().map_or(4, |cpus| cpus.get().clamp(4, 16)) as u32
     }
 
-    fn read_pool_options(max_connections: u32) -> SqlitePoolOptions {
+    fn read_pool_options(
+        max_connections: u32,
+        read_interrupt_until: Arc<AtomicU64>,
+    ) -> SqlitePoolOptions {
         SqlitePoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(FILE_POOL_WAIT_TIMEOUT)
@@ -221,6 +232,7 @@ impl SessionStore {
             .max_lifetime(None)
             .idle_timeout(Some(Duration::from_secs(60)))
             .after_connect(move |conn, _| {
+                let interrupt_until = Arc::clone(&read_interrupt_until);
                 Box::pin(async move {
                     let mut handle = conn.lock_handle().await?;
                     // A retiring read-only connection must not attempt WAL
@@ -238,13 +250,13 @@ impl SessionStore {
                             "disable reader checkpoint-on-close: SQLite code {rc}"
                         )));
                     }
+                    // Persistent atomic progress handler avoids two lock_handle()
+                    // cross-thread roundtrips on every bounded read.
+                    handle.set_progress_handler(1_000, move || {
+                        let until = interrupt_until.load(Ordering::Relaxed);
+                        until == 0 || write_queue::now_mono_ms() >= until
+                    });
                     Ok(())
-                })
-            })
-            .after_release(|conn, _| {
-                Box::pin(async move {
-                    conn.lock_handle().await?.remove_progress_handler();
-                    Ok(true)
                 })
             })
     }
@@ -329,7 +341,9 @@ impl SessionStore {
             .create_if_missing(true)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(FILE_POOL_WAIT_TIMEOUT)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .pragma("cache_size", "-16384")
+            .pragma("temp_store", "MEMORY");
         let writer_opts = if fresh {
             // The owner lock protects creation. With no pages to roll back,
             // the extra FULL-mode journal sync during the WAL switch is redundant.
@@ -366,11 +380,15 @@ impl SessionStore {
         .execute(&writer_pool)
         .await?;
 
+        let read_interrupt_until = Arc::new(AtomicU64::new(0));
         let read_opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .read_only(true)
-            .busy_timeout(read_timeout.min(FILE_POOL_WAIT_TIMEOUT));
-        let read_pool_options = Self::read_pool_options(Self::read_pool_size());
+            .busy_timeout(read_timeout.min(FILE_POOL_WAIT_TIMEOUT))
+            .pragma("cache_size", "-16384")
+            .pragma("temp_store", "MEMORY");
+        let read_pool_options =
+            Self::read_pool_options(Self::read_pool_size(), Arc::clone(&read_interrupt_until));
         let interactive_reads = read_pool_options
             .clone()
             .max_connections(2)
@@ -386,11 +404,29 @@ impl SessionStore {
         );
         let projections = Arc::new(ProjectionCache::new());
         let placements = Arc::default();
+        let session_index = Arc::new(SessionSummaryIndex::new());
+        let has_pending_resume: i64 =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_resume LIMIT 1)")
+                .fetch_one(&writer_pool)
+                .await?;
+        let pending_resume_nonempty = Arc::new(AtomicBool::new(has_pending_resume != 0));
+        // Avoid a full-log GROUP BY scan at startup on large existing stores:
+        // empty databases enable the in-memory summary index immediately in O(1),
+        // while non-empty databases seed lazily under the writer barrier on the
+        // first full-listing query.
+        let has_events: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM event_log LIMIT 1)")
+            .fetch_one(&writer_pool)
+            .await?;
+        if has_events == 0 {
+            session_index.enable_empty();
+        }
         let write_queue = write_queue::WriteQueue::start(
             paths.database.clone(),
             writer_pool.clone(),
             Arc::clone(&projections),
             Arc::clone(&placements),
+            Arc::clone(&session_index),
+            Arc::clone(&pending_resume_nonempty),
             write_timeout,
             config,
             checkpointer,
@@ -410,6 +446,10 @@ impl SessionStore {
             runtime_owner: Arc::new(runtime_owner),
             projections,
             placements,
+            session_index,
+            preferences: Arc::new(PreferenceCache::new()),
+            pending_resume_nonempty,
+            read_interrupt_until,
             read_only: false,
             project_changes_indexed: true,
             memory_fallback: None,
@@ -634,13 +674,17 @@ impl SessionStore {
         else {
             return Self::connect_memory().await;
         };
+        let read_interrupt_until = Arc::new(AtomicU64::new(0));
         let opts = SqliteConnectOptions::new()
             .filename(&paths.database)
             .read_only(true)
-            .busy_timeout(READ_TIMEOUT);
-        let pool = Self::read_pool_options(Self::read_pool_size())
-            .connect_with(opts)
-            .await?;
+            .busy_timeout(READ_TIMEOUT)
+            .pragma("cache_size", "-16384")
+            .pragma("temp_store", "MEMORY");
+        let pool =
+            Self::read_pool_options(Self::read_pool_size(), Arc::clone(&read_interrupt_until))
+                .connect_with(opts)
+                .await?;
         let db_display = paths.database.display().to_string();
         let project_changes_indexed = Self::verify_read_only_schema(&pool, &db_display).await?;
         Ok(Self {
@@ -652,6 +696,10 @@ impl SessionStore {
             runtime_owner: Arc::new(RuntimeOwnerState::memory()),
             projections: Arc::new(ProjectionCache::new()),
             placements: Arc::default(),
+            session_index: Arc::new(SessionSummaryIndex::new()),
+            preferences: Arc::new(PreferenceCache::new()),
+            pending_resume_nonempty: Arc::new(AtomicBool::new(true)),
+            read_interrupt_until,
             read_only: true,
             project_changes_indexed,
             memory_fallback: None,
@@ -682,6 +730,10 @@ impl SessionStore {
             runtime_owner: Arc::new(RuntimeOwnerState::memory()),
             projections: Arc::new(ProjectionCache::new()),
             placements: Arc::default(),
+            session_index: Arc::new(SessionSummaryIndex::new()),
+            preferences: Arc::new(PreferenceCache::new()),
+            pending_resume_nonempty: Arc::new(AtomicBool::new(true)),
+            read_interrupt_until: Arc::new(AtomicU64::new(0)),
             read_only: false,
             project_changes_indexed: true,
             memory_fallback: None,

@@ -74,7 +74,7 @@ const defaultSpawn: Spawn = (argv) => Bun.spawn(argv, { env: {}, stdin: "pipe", 
 export class HostChannel {
   private readonly child: ChildProcess; private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: Timer; method: string }>(); private nextId = 1; private ended: string | undefined; private stopping = false; private readonly timeoutMs: number; private readonly maxLineBytes: number; private readonly maxPending: number
   constructor(private readonly options: HostChannelOptions) {
-    this.timeoutMs = options.timeoutMs ?? 5_000; this.maxLineBytes = options.maxLineBytes ?? MAX_FRAME_BYTES; this.maxPending = options.maxPending ?? 512; this.child = (options.spawn ?? defaultSpawn)(options.argv)
+    this.timeoutMs = options.timeoutMs ?? 5_000; this.maxLineBytes = options.maxLineBytes ?? MAX_FRAME_BYTES; this.maxPending = options.maxPending ?? 2048; this.child = (options.spawn ?? defaultSpawn)(options.argv)
     void this.readStream(this.child.stdout, (l) => this.handle(l), true)
     void this.readStream(this.child.stderr, (raw) => { const line = raw.slice(0, 4_000); if (!line.trim()) return; try { const p = JSON.parse(line) as { ext?: unknown; line?: unknown }; if (p && typeof p === "object" && typeof p.line === "string") return this.options.log(typeof p.ext === "string" ? p.ext : undefined, p.line) } catch {} this.options.log(undefined, line) }, false)
     void this.child.exited.then((c) => this.end(`exited with status ${c}`), () => this.end("exited"))
@@ -92,7 +92,23 @@ export class HostChannel {
   private end(r: string) { if (this.ended) return; this.ended = r; for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new HostChannelError(`extension host ${r} (during ${p.method})`)) } this.pending.clear(); if (!this.stopping) this.options.onExit(r) }
   private async readStream(stream: AsyncIterable<Uint8Array>, onLine: (l: string) => void, strict: boolean) {
     const dec = new TextDecoder(); let buf = ""
-    try { for await (const chunk of stream) { buf += dec.decode(chunk, { stream: true }); for (let nl: number; (nl = buf.indexOf("\n")) >= 0; ) { const l = buf.slice(0, nl).replace(/\r$/, ""); buf = buf.slice(nl + 1); if (l) onLine(l); if (strict && this.ended) return } if (strict && buf.length > this.maxLineBytes) return this.fail(`frame exceeds ${this.maxLineBytes} bytes`); if (!strict && buf.length > 4_000) buf = buf.slice(-4_000) } if (!strict && buf) onLine(buf) } catch {}
+    try {
+      for await (const chunk of stream) {
+        const next = dec.decode(chunk, { stream: true })
+        buf = buf ? buf + next : next
+        let pos = 0
+        for (let nl = buf.indexOf("\n", pos); nl >= 0; nl = buf.indexOf("\n", pos)) {
+          const end = nl > pos && buf.charCodeAt(nl - 1) === 13 ? nl - 1 : nl
+          const l = buf.slice(pos, end); pos = nl + 1
+          if (l) onLine(l)
+          if (strict && this.ended) return
+        }
+        buf = pos === 0 ? buf : pos >= buf.length ? "" : buf.slice(pos)
+        if (strict && buf.length > this.maxLineBytes) return this.fail(`frame exceeds ${this.maxLineBytes} bytes`)
+        if (!strict && buf.length > 4_000) buf = buf.slice(-4_000)
+      }
+      if (!strict && buf) onLine(buf)
+    } catch {}
   }
   private handle(line: string) {
     if (line.length > this.maxLineBytes) return this.fail(`frame exceeds ${this.maxLineBytes} bytes`)
