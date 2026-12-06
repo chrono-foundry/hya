@@ -27,12 +27,26 @@ type Params = Readonly<Record<string, JsonValue | undefined>>;
 const field = (p: Params, k: string) => { const v = p[k]; if (typeof v !== "string" || !v) throw new Error(`${k} required`); return v; }, unload = async (ext: string) => { jits.get(ext)?.stop(); jits.delete(ext); if (loaded.delete(ext)) await ask((seq) => ({ type: "unload", seq, ext })); };
 async function serve(method: string, p: Params): Promise<JsonValue> {
   if (method === "host/load") {
-    const ext = field(p, "ext"); await unload(ext); const jit = p.jit === true, deadlineMs = typeof p.deadlineMs === "number" && Number.isFinite(p.deadlineMs) && p.deadlineMs > 0 ? Math.floor(p.deadlineMs) : undefined, cached = typeof p.bundledPath === "string" && p.bundledPath ? p.bundledPath : undefined; if (!jit) loaded.add(ext); let built: string | undefined;
-    const load = (async () => { let script = cached ? await Bun.file(cached).text().catch(() => "") : ""; if (!script) { script = await bundleExtension(field(p, "entry")); if (p.returnBundled === true) built = script; } if (!jit) { await ask((seq) => ({ type: "load", seq, ext, script, ...(deadlineMs !== undefined ? { deadlineMs } : {}) })); return; } const t: JitThread = new JitThread(ext, (call, m, ps) => askTui(ext, m, ps, { call, jit: t }), (l) => log(ext, l), deadlineMs); jits.set(ext, t); await t.load(script); })();
-    loading.set(ext, load); try { await load; } catch (e) { if (loading.get(ext) === load) { loaded.delete(ext); jits.get(ext)?.stop(); jits.delete(ext); } throw e; } finally { if (loading.get(ext) === load) loading.delete(ext); }
+    const ext = field(p, "ext"), jit = p.jit === true, deadlineMs = typeof p.deadlineMs === "number" && Number.isFinite(p.deadlineMs) && p.deadlineMs > 0 ? Math.floor(p.deadlineMs) : undefined, cached = typeof p.bundledPath === "string" && p.bundledPath ? p.bundledPath : undefined, prev = loading.get(ext);
+    let built: string | undefined;
+    const load = (async () => {
+      await prev?.catch(() => undefined); await unload(ext);
+      try {
+        if (!jit) loaded.add(ext);
+        let script = cached ? await Bun.file(cached).text().catch(() => "") : ""; if (!script) { script = await bundleExtension(field(p, "entry")); if (p.returnBundled === true) built = script; }
+        if (!jit) { await ask((seq) => ({ type: "load", seq, ext, script, ...(deadlineMs !== undefined ? { deadlineMs } : {}) })); return; }
+        const t: JitThread = new JitThread(ext, (call, m, ps) => askTui(ext, m, ps, { call, jit: t }), (l) => log(ext, l), deadlineMs); jits.set(ext, t); await t.load(script);
+      } catch (e) { loaded.delete(ext); jits.get(ext)?.stop(); jits.delete(ext); throw e; }
+    })();
+    loading.set(ext, load); try { await load; } finally { if (loading.get(ext) === load) loading.delete(ext); }
     return built !== undefined ? { bundled: built } : null;
   }
-  if (method === "host/unload") { const ext = field(p, "ext"); await loading.get(ext)?.catch(() => undefined); await unload(ext); return null; }
+  if (method === "host/unload") {
+    const ext = field(p, "ext"), prev = loading.get(ext);
+    const done = (async () => { await prev?.catch(() => undefined); await unload(ext); })();
+    loading.set(ext, done); try { await done; } finally { if (loading.get(ext) === done) loading.delete(ext); }
+    return null;
+  }
   if (method === "ext/call") {
     const ext = field(p, "ext"); await loading.get(ext); const jit = jits.get(ext); if (!jit && !loaded.has(ext)) throw new Error(`extension not loaded: ${ext}`);
     const text = JSON.stringify(p.request ?? null), req = parseFrame(text); if (!req.ok || !("method" in req.frame)) throw new Error(`request required${req.ok ? "" : `: ${req.message}`}`);

@@ -229,15 +229,19 @@ describe("extension processes & security boundaries (real SDK, real bun)", () =>
     expect(extensions.list().map((e) => [e.id, e.state, e.jit])).toEqual([["acme/remote", "blocked", false], ["hya/first", "running", false]])
     await extensions.setEnabled("acme/remote", true)
     expect(extensions.list().find((e) => e.id === "acme/remote")?.state).toBe("running")
-    // Non-first-party replacement wins + local trust tiers + live setTrusted move
-    await extensions.load([
+    // Non-first-party replacement wins + local trust tiers + live setTrusted move (including concurrent catalog refresh)
+    const trustCatalog = [
       { ...catalogRow("hya/basic-tui-components", { "tui/main.ts": panel('"first"', 'replaces: "sessions",') }, ["tui.panel"]), firstParty: true },
       { ...catalogRow("hya/declined", { "tui/main.ts": panel('"declined"') }, ["tui.panel"]), firstParty: true },
       catalogRow("zzz/third", { "tui/main.ts": panel('"third"', 'replaces: "sessions",') }, ["tui.panel"]),
-    ], { enabled: () => undefined, remote: false, trusted: (id) => id === "hya/declined" ? false : undefined })
+    ]
+    await extensions.load(trustCatalog, { enabled: () => undefined, remote: false, trusted: (id) => id === "hya/declined" ? false : undefined })
     expect(extensions.replacement("sessions")?.extension).toBe("zzz/third")
     expect(extensions.list().map((e) => [e.id, e.jit])).toEqual([["hya/basic-tui-components", true], ["hya/declined", false], ["zzz/third", false]])
-    await extensions.setTrusted("zzz/third", true)
+    await Promise.all([
+      extensions.setTrusted("zzz/third", true),
+      extensions.load(trustCatalog, { enabled: () => undefined, remote: false, trusted: (id) => id === "hya/declined" ? false : id === "zzz/third" ? true : undefined }),
+    ])
     expect(extensions.list().find((e) => e.id === "zzz/third")).toMatchObject({ jit: true, state: "running" })
     expect(await until(() => extensions.panelView("zzz/third#p", 20, 1).node, "trusted")).toEqual({ kind: "text", text: "third" })
     await extensions.stopAll()

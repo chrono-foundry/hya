@@ -166,8 +166,12 @@ describe("shared host (VM & JIT)", () => {
           const bundled = (first.result as { bundled?: string } | undefined)?.bundled;
           expect(typeof bundled).toBe("string");
           const cachedFile = join(dir, "cached.js"); writeFileSync(cachedFile, bundled!);
-          const second = await h.request("host/load", { ext: "from-cache", entry: join(dir, "nonexistent.ts"), bundledPath: cachedFile, permissions: [], jit: true });
+          const [second, third] = await Promise.all([
+            h.request("host/load", { ext: "from-cache", entry: join(dir, "nonexistent.ts"), bundledPath: cachedFile, permissions: [], jit: true }),
+            h.request("host/load", { ext: "from-cache", entry: join(dir, "nonexistent.ts"), bundledPath: cachedFile, permissions: [], jit: true }),
+          ]);
           expect(second.error).toBeUndefined();
+          expect(third.error).toBeUndefined();
           await h.call("from-cache", "tui/initialize", { api_version: 2, sdk_version: "2.0.0", extension_id: "from-cache", permissions: [] });
           await h.call("from-cache", "tui/activate", { context: { terminal: { columns: 80, rows: 24 } } });
           expect((await h.render("from-cache", "hello")).result).toEqual({ root: { kind: "text", text: "hello ?" } });
